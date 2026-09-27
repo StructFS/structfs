@@ -26,6 +26,7 @@ import {
   labelOfStatus,
   statusOfLabel as statusOf,
 } from "./errors.ts";
+import { fnv1a64Hex } from "./hash.ts";
 import {
   RawJson,
   status,
@@ -106,16 +107,6 @@ const toStoreError = (failed: TranscriptError): StoreError => {
   return new StoreError(code, message, detail);
 };
 
-/// fnv1a-64 over UTF-8, hex — the digest the native runtime computes.
-export function fnv1a64(text: string): string {
-  let hash = 0xcbf29ce484222325n;
-  for (const byte of new TextEncoder().encode(text)) {
-    hash ^= BigInt(byte);
-    hash = (hash * 0x100000001b3n) & 0xffffffffffffffffn;
-  }
-  return hash.toString(16).padStart(16, "0");
-}
-
 /// Whether a payload's JSON rendering is unambiguous across hosts —
 /// the precondition for a cross-host-comparable digest.
 const unambiguous = (value: StoreValue): boolean =>
@@ -129,7 +120,7 @@ const unambiguous = (value: StoreValue): boolean =>
 /// runtime hashes; undefined when the rendering could differ by host.
 export function digestOf(value: StoreValue): string | undefined {
   if (!unambiguous(value)) return undefined;
-  return fnv1a64(`{"parsed":${valueText(value)}}`);
+  return fnv1a64Hex(`{"parsed":${valueText(value)}}`);
 }
 
 /// The found-answer envelope for a recorded value, as JSON text —

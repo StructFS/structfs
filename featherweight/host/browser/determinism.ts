@@ -13,27 +13,8 @@
 // Values that exceed 2^53 (the nanosecond clock, signed 64-bit ints)
 // travel as RawJson so no JavaScript number ever rounds them.
 
+import { fnv1a64, splitmix64 } from "./hash.ts";
 import { RawJson } from "./structfs-host.ts";
-
-const MASK64 = 0xffffffffffffffffn;
-
-/// splitmix64, as the native runtime computes it.
-const splitmix64 = (state: { value: bigint }): bigint => {
-  state.value = (state.value + 0x9e3779b97f4a7c15n) & MASK64;
-  let z = state.value;
-  z = ((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n) & MASK64;
-  z = ((z ^ (z >> 27n)) * 0x94d049bb133111ebn) & MASK64;
-  return (z ^ (z >> 31n)) & MASK64;
-};
-
-/// fnv1a-64 over UTF-8, as a bigint (the per-block seed derivation).
-const fnv1a64 = (text: string): bigint => {
-  let hash = 0xcbf29ce484222325n;
-  for (const byte of new TextEncoder().encode(text)) {
-    hash = ((hash ^ BigInt(byte)) * 0x100000001b3n) & MASK64;
-  }
-  return hash;
-};
 
 const EPOCH_NS = 946_684_800_000_000_000n; // 2000-01-01T00:00:00Z
 const TICK_NS = 1_000_000n; // 1ms per read
@@ -47,7 +28,7 @@ export class SeededSources {
   /// The sources for `block` (its assembly-scoped transcript key) under
   /// `seed` — the same stream the native runtime derives.
   constructor(seed: bigint | number, block: string) {
-    this.entropy = { value: (BigInt(seed) ^ fnv1a64(block)) & MASK64 };
+    this.entropy = { value: BigInt.asUintN(64, BigInt(seed) ^ fnv1a64(block)) };
   }
 
   /// The next `n` deterministic bytes.
