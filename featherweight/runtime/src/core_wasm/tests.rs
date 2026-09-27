@@ -310,14 +310,6 @@ fn no_op_store_write_echoes_path() {
     );
 }
 
-#[test]
-fn transfer_ranges_are_bounded_before_copying() {
-    assert!(checked_range(usize::MAX, 1, usize::MAX).is_err());
-    assert!(checked_range(0, MAX_TRANSFER_BYTES + 1, usize::MAX).is_err());
-    assert!(checked_range(65535, 2, 65536).is_err());
-    assert_eq!(checked_range(65536, 0, 65536).unwrap(), 65536..65536);
-}
-
 #[tokio::test]
 async fn malformed_import_ranges_trap_on_both_execution_paths() {
     for (ptr, len) in [(0, -1), (-1, 1), (65535, 2)] {

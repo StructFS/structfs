@@ -6,16 +6,29 @@
 //! touches a block — its namespace, its `/iso/` surface, and callers routed
 //! to its store — holds the same `Arc<BlockCell>`. Embedders and native
 //! blocks see it only through the read-only [`BlockView`].
+//!
+//! The mailbox (requests, signals, timers, response correlation) lives in
+//! `mailbox`; the embedder-facing view in `view`.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use structfs_core_store::{path, Error, Path, Value};
+use structfs_core_store::Value;
 use structfs_service::handles::{CancelToken, Gate};
 use tokio::sync::oneshot;
 use uuid::Uuid;
+
+mod mailbox;
+mod view;
+
+pub(crate) use mailbox::BlockEvent;
+#[cfg(test)]
+pub(crate) use mailbox::ServerRequest;
+pub use view::BlockView;
+
+use mailbox::{QueuedEvent, ResponseDelivery};
 
 /// Unique block identifier, assigned by the runtime. Opaque to blocks.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -117,100 +130,6 @@ impl ShutdownMode {
     }
 }
 
-/// A server-protocol request queued for a block
-/// ([spec 07](https://github.com/StructFS/structfs/blob/main/isotope/spec/07-server-protocol.md)).
-#[derive(Debug, Clone)]
-pub(crate) struct ServerRequest {
-    /// `"read"` or `"write"`.
-    pub(crate) op: &'static str,
-    /// Path relative to the block's store root.
-    pub(crate) path: Path,
-    /// Data for writes; `Value::Null` for reads.
-    pub(crate) data: Value,
-    /// Correlation token; the block responds by writing to
-    /// `iso/server/responses/{token}`.
-    pub(crate) token: u64,
-}
-
-impl ServerRequest {
-    /// Encode as the spec's request envelope.
-    pub(crate) fn to_value(&self) -> Value {
-        Value::Map(BTreeMap::from([
-            ("op".to_string(), Value::from(self.op)),
-            ("path".to_string(), Value::String(self.path.to_string())),
-            ("data".to_string(), self.data.clone()),
-            (
-                "respond_to".to_string(),
-                Value::String(format!("iso/server/responses/{}", self.token)),
-            ),
-        ]))
-    }
-}
-
-/// One event on the block's unified mailbox
-/// ([spec 09](https://github.com/StructFS/structfs/blob/main/isotope/spec/09-posix-closure.md)):
-/// served requests interleaved
-/// with runtime notifications.
-#[derive(Debug, Clone)]
-pub(crate) enum BlockEvent {
-    /// A server-protocol request (carries `respond_to`).
-    Request(ServerRequest),
-    /// A runtime- or host-originated signal. Fire-and-forget.
-    Signal { name: String, data: Value },
-    /// A delivery for a timer the block registered.
-    Timer { tag: Value },
-}
-
-impl BlockEvent {
-    /// Encode as the mailbox envelope; `op` distinguishes event kinds.
-    pub(crate) fn to_value(&self) -> Value {
-        match self {
-            BlockEvent::Request(request) => request.to_value(),
-            BlockEvent::Signal { name, data } => Value::Map(BTreeMap::from([
-                ("op".to_string(), Value::from("signal")),
-                ("signal".to_string(), Value::String(name.clone())),
-                ("data".to_string(), data.clone()),
-            ])),
-            BlockEvent::Timer { tag } => Value::Map(BTreeMap::from([
-                ("op".to_string(), Value::from("timer")),
-                ("tag".to_string(), tag.clone()),
-            ])),
-        }
-    }
-}
-
-/// Owns queue/correlation cleanup when a caller finishes, times out, or drops.
-pub(crate) struct PendingCall {
-    cell: Arc<BlockCell>,
-    token: u64,
-    receiver: oneshot::Receiver<ResponseDelivery>,
-    _charge: crate::admission::CallCharge,
-}
-impl std::future::Future for PendingCall {
-    type Output = Result<Value, oneshot::error::RecvError>;
-    fn poll(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Self::Output> {
-        std::pin::Pin::new(&mut self.receiver)
-            .poll(cx)
-            .map(|result| result.map(|delivery| delivery.value))
-    }
-}
-impl Drop for PendingCall {
-    fn drop(&mut self) {
-        let mut cell = self.cell.lock();
-        cell.responses.remove(&self.token);
-        if let Some(cancel) = cell.request_cancels.remove(&self.token) {
-            cancel.cancel();
-        }
-        cell.callers.remove(&self.token);
-        cell.queue.retain(
-            |event| !matches!(&event.event, BlockEvent::Request(request) if request.token == self.token),
-        );
-    }
-}
-
 #[derive(Default)]
 struct ShutdownFlags {
     requested: bool,
@@ -219,14 +138,6 @@ struct ShutdownFlags {
     exit_code: Option<i64>,
 }
 
-struct ResponseDelivery {
-    value: Value,
-    _charge: Option<crate::admission::CallCharge>,
-}
-struct QueuedEvent {
-    event: BlockEvent,
-    _charge: Option<crate::admission::CallCharge>,
-}
 struct CellState {
     state: BlockState,
     queue: VecDeque<QueuedEvent>,
@@ -407,261 +318,6 @@ impl BlockCell {
         self.started_at.elapsed().as_nanos() as i64
     }
 
-    // === Server protocol: caller side ===
-
-    /// Queue a request for this block and return the response receiver.
-    ///
-    /// The caller awaits the receiver; a dropped receiver (block reached a
-    /// terminal state) means the store is unavailable.
-    #[cfg(test)]
-    pub(crate) fn enqueue(
-        &self,
-        op: &'static str,
-        path: Path,
-        data: Value,
-    ) -> impl std::future::Future<Output = std::result::Result<Value, oneshot::error::RecvError>>
-    {
-        let receiver = self.enqueue_inner(op, path, data).1;
-        async move { receiver.await.map(|delivery| delivery.value) }
-    }
-
-    fn enqueue_inner(
-        &self,
-        op: &'static str,
-        path: Path,
-        data: Value,
-    ) -> (u64, oneshot::Receiver<ResponseDelivery>) {
-        let token = self.next_token.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = oneshot::channel();
-        {
-            let mut cell = self.lock();
-            if cell.state.is_terminal() || cell.shutdown.requested {
-                return (token, rx);
-            }
-            cell.responses.insert(token, tx);
-            cell.request_cancels.insert(token, CancelToken::new());
-            if self.sim.is_some() {
-                // Remember who parks on this token, so the response can
-                // make them runnable during the responder's turn.
-                if let Some(caller) = crate::turnstile::current_block() {
-                    cell.callers.insert(token, caller);
-                }
-            }
-            cell.queue.push_back(QueuedEvent {
-                event: BlockEvent::Request(ServerRequest {
-                    op,
-                    path,
-                    data,
-                    token,
-                }),
-                _charge: None,
-            });
-        }
-        self.gate.notify();
-        // A mailbox event landed: under simulation the owner, if idle,
-        // is now runnable (delivered during the caller's turn, so the
-        // runnable set stays a function of the run).
-        if let Some((key, turnstile)) = &self.sim {
-            turnstile.wake_mailbox(key);
-        }
-        (token, rx)
-    }
-
-    pub(crate) fn enqueue_owned(
-        self: &Arc<Self>,
-        op: &'static str,
-        path: Path,
-        data: Value,
-        charge: crate::admission::CallCharge,
-    ) -> PendingCall {
-        let (token, receiver) = self.enqueue_inner(op, path, data);
-        PendingCall {
-            cell: self.clone(),
-            token,
-            receiver,
-            _charge: charge,
-        }
-    }
-
-    /// Outstanding response identities and queued events, for overload diagnostics.
-    pub(crate) fn pending_counts(&self) -> (usize, usize) {
-        let cell = self.lock();
-        (cell.responses.len(), cell.queue.len())
-    }
-
-    /// Deliver a signal, failing explicitly if the event budget is full.
-    /// The charge is the logical weight of the envelope the block reads.
-    pub(crate) fn deliver_signal(&self, name: impl Into<String>, data: Value) -> Result<(), Error> {
-        let event = BlockEvent::Signal {
-            name: name.into(),
-            data,
-        };
-        let charge = self.reserve_event(&event.to_value())?;
-        self.deliver_event(event, charge)
-    }
-
-    pub(crate) fn reserve_event(
-        &self,
-        data: &Value,
-    ) -> Result<crate::admission::CallCharge, Error> {
-        self.events.acquire(&self.admission_id, &path!(""), data)
-    }
-
-    /// Reserve at registration, not expiry: an admitted timer cannot be lost
-    /// because signals fill the mailbox while the timer is sleeping.
-    pub(crate) fn deliver_event(
-        &self,
-        event: BlockEvent,
-        charge: crate::admission::CallCharge,
-    ) -> Result<(), Error> {
-        let mut cell = self.lock();
-        if cell.state.is_terminal() || cell.shutdown.requested {
-            return Err(Error::cancelled("event target stopped"));
-        }
-        cell.queue.push_back(QueuedEvent {
-            event,
-            _charge: Some(charge),
-        });
-        drop(cell);
-        self.gate.notify();
-        if let Some((key, turnstile)) = &self.sim {
-            turnstile.wake_mailbox(key);
-        }
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn deliver_timer(&self, tag: Value) -> Result<(), Error> {
-        let charge = self.reserve_event(&tag)?;
-        self.deliver_event(BlockEvent::Timer { tag }, charge)
-    }
-
-    // === Server protocol: block side ===
-
-    /// Take the next mailbox event, parking until one arrives or shutdown
-    /// is requested (which yields `None`, the spec's null-unblock).
-    pub(crate) async fn next_event(&self) -> Result<Option<BlockEvent>, Error> {
-        // First read of the mailbox marks the block Running (the spec's
-        // Starting -> Running transition: "begins reading").
-        {
-            let mut cell = self.lock();
-            if cell.state == BlockState::Starting {
-                cell.state = BlockState::Running;
-            }
-        }
-        // Under simulation the park goes through the turnstile: the
-        // empty-check runs while holding the turn (no producer can be
-        // mid-enqueue), and the wake that refills the queue marks this
-        // block runnable during the producer's turn.
-        if let Some((key, turnstile)) = &self.sim {
-            loop {
-                if self.cancel.is_cancelled() {
-                    return Err(structfs_core_store::Error::cancelled(
-                        "block shutdown (immediate)",
-                    ));
-                }
-                {
-                    let mut cell = self.lock();
-                    if let Some(event) = cell.queue.pop_front() {
-                        return Ok(Some(event.event));
-                    }
-                    if cell.shutdown.requested {
-                        return Ok(None);
-                    }
-                }
-                // Idle on the mailbox: quiescence, not a dependency.
-                turnstile.park(key, crate::turnstile::ParkKind::Mailbox);
-                turnstile.wait_turn(key).await;
-            }
-        }
-        self.gate
-            .wait_until_cancellable(&self.cancel, || {
-                let mut cell = self.lock();
-                if let Some(event) = cell.queue.pop_front() {
-                    return Some(Some(event.event));
-                }
-                if cell.shutdown.requested {
-                    return Some(None);
-                }
-                None
-            })
-            .await
-            .map_err(|c| c.into_error("block shutdown (immediate)"))
-    }
-
-    /// Drain all pending mailbox events without blocking.
-    pub(crate) fn pending_events(&self) -> Vec<BlockEvent> {
-        let mut cell = self.lock();
-        cell.queue.drain(..).map(|queued| queued.event).collect()
-    }
-
-    /// Cooperative cancellation for one served request. Missing/finished
-    /// identities return an already-cancelled token, never a new live scope.
-    pub(crate) fn request_cancellation(&self, token: u64) -> CancelToken {
-        self.lock()
-            .request_cancels
-            .get(&token)
-            .cloned()
-            .unwrap_or_else(|| {
-                let cancel = CancelToken::new();
-                cancel.cancel();
-                cancel
-            })
-    }
-
-    /// Fulfill a response for a correlation token. Unknown tokens are
-    /// ignored (the caller may have timed out and gone away).
-    pub(crate) fn respond(&self, token: u64, response: Value) {
-        let (sender, caller) = {
-            let mut cell = self.lock();
-            if let Some(cancel) = cell.request_cancels.remove(&token) {
-                cancel.cancel();
-            }
-            (cell.responses.remove(&token), cell.callers.remove(&token))
-        };
-        if let Some(sender) = sender {
-            let delivery = match self
-                .replies
-                .acquire(&self.admission_id, &path!(""), &response)
-            {
-                Ok(charge) => ResponseDelivery {
-                    value: response,
-                    _charge: Some(charge),
-                },
-                Err(error) => ResponseDelivery {
-                    value: crate::protocol::error_to_response(&error),
-                    _charge: None,
-                },
-            };
-            let _ = sender.send(delivery);
-        }
-        // The parked caller's answer exists: runnable, during this
-        // (the responder's) turn.
-        if let (Some((_, turnstile)), Some(caller)) = (&self.sim, caller) {
-            turnstile.wake_response(&caller);
-        }
-    }
-
-    /// Drop every in-flight response sender, failing callers awaiting
-    /// this block, and wake them so their calls return an error. Used
-    /// when the schedule wedges: a caller stuck in a call `.await` is
-    /// freed by its response never coming, and this makes "never" now.
-    pub(crate) fn fail_in_flight(&self) {
-        let callers = {
-            let mut cell = self.lock();
-            cell.responses.clear();
-            for (_, cancel) in std::mem::take(&mut cell.request_cancels) {
-                cancel.cancel();
-            }
-            std::mem::take(&mut cell.callers)
-        };
-        if let Some((_, turnstile)) = &self.sim {
-            for caller in callers.into_values() {
-                turnstile.wake_response(&caller);
-            }
-        }
-    }
-
     // === Shutdown ===
 
     /// Request shutdown; wakes parked request reads.
@@ -756,227 +412,9 @@ impl BlockCell {
     }
 }
 
-/// A read-only view of one block instance: identity, lifecycle, shutdown
-/// status, and accounting. Cheap to clone. Nothing reachable through it can
-/// change the block — lifecycle transitions, mailbox traffic, and responses
-/// belong to the runtime.
-#[derive(Clone)]
-pub struct BlockView(pub(crate) Arc<BlockCell>);
-
-impl BlockView {
-    /// The block's local name within its assembly.
-    pub fn name(&self) -> &str {
-        &self.0.name
-    }
-
-    /// The block's runtime-assigned identity.
-    pub fn id(&self) -> &BlockId {
-        &self.0.id
-    }
-
-    /// The failure policy from the assembly definition.
-    pub fn failure_policy(&self) -> FailurePolicy {
-        self.0.failure
-    }
-
-    /// Current lifecycle state.
-    pub fn state(&self) -> BlockState {
-        self.0.state()
-    }
-
-    /// The last recorded failure message, if any.
-    pub fn last_error(&self) -> Option<String> {
-        self.0.last_error()
-    }
-
-    /// The exit code: what the block declared via `shutdown/complete`,
-    /// defaulting to 0 for a clean stop and 1 for failure.
-    pub fn exit_code(&self) -> i64 {
-        self.0.exit_code()
-    }
-
-    /// Terminal-status envelope: `{name, state, code}`.
-    pub fn status_value(&self) -> Value {
-        self.0.status_value()
-    }
-
-    /// The interface the block declared at `iso/self/interface`, if any.
-    pub fn interface(&self) -> Option<Value> {
-        self.0.interface()
-    }
-
-    /// Outstanding response identities and queued mailbox events.
-    pub fn pending_counts(&self) -> (usize, usize) {
-        self.0.pending_counts()
-    }
-
-    /// A snapshot of the block's measured execution usage. The meter is
-    /// retained after teardown, so this remains valid for a stopped block.
-    pub fn usage(&self) -> crate::ExecutionUsage {
-        self.0.usage.snapshot()
-    }
-
-    /// The block's signal/timer event budget.
-    pub fn event_budget(&self) -> crate::CallBudgetSnapshot {
-        self.0.events.snapshot()
-    }
-
-    /// Whether shutdown has been requested.
-    pub fn shutdown_requested(&self) -> bool {
-        self.0.shutdown_requested()
-    }
-
-    /// The requested shutdown mode, if any.
-    pub fn shutdown_mode(&self) -> Option<ShutdownMode> {
-        self.0.shutdown_mode()
-    }
-
-    /// Whether the block wrote `iso/shutdown/complete`.
-    pub fn shutdown_complete(&self) -> bool {
-        self.0.shutdown_complete()
-    }
-
-    /// Whether immediate shutdown cancelled the block. Cooperative native
-    /// blocks poll this between units of work.
-    pub fn is_cancelled(&self) -> bool {
-        self.0.cancel.is_cancelled()
-    }
-
-    /// Whether the block runs under the deterministic scheduler.
-    pub fn simulated(&self) -> bool {
-        self.0.simulated()
-    }
-
-    /// Park until the block reaches a terminal state.
-    pub async fn wait_terminal(&self) {
-        self.0.wait_terminal().await
-    }
-}
-
-impl std::fmt::Debug for BlockView {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BlockView")
-            .field("name", &self.0.name)
-            .field("id", &self.0.id)
-            .field("state", &self.state())
-            .finish()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn replies_are_charged_until_consumed_and_oversize_is_typed() {
-        let cell = BlockCell::new("replies", FailurePolicy::FailFast);
-        let reply = cell.enqueue("read", path!("x"), Value::Null);
-        let event = cell.next_event().await.unwrap().unwrap();
-        let BlockEvent::Request(request) = event else {
-            panic!("not a request")
-        };
-        cell.respond(
-            request.token,
-            crate::protocol::ok_value(Value::from("answer")),
-        );
-        assert_eq!(cell.replies.usage().calls, 1);
-        reply.await.unwrap();
-        assert_eq!(cell.replies.usage().calls, 0);
-        cell.replies
-            .set_limits(crate::CallLimits::default().with_bytes(1));
-        let reply = cell.enqueue("read", path!("x"), Value::Null);
-        let BlockEvent::Request(request) = cell.next_event().await.unwrap().unwrap() else {
-            panic!("not a request")
-        };
-        cell.respond(request.token, Value::Bytes(vec![0; 100]));
-        let response = reply.await.unwrap();
-        assert!(matches!(
-            crate::protocol::decode_read_response(response),
-            Err(Error::Overloaded { .. })
-        ));
-        assert_eq!(cell.replies.usage().calls, 0);
-    }
-
-    #[tokio::test]
-    async fn enqueue_and_serve_round_trip() {
-        let cell = Arc::new(BlockCell::new("test", FailurePolicy::FailFast));
-        cell.set_state(BlockState::Starting);
-
-        let rx = cell.enqueue("read", path!("users/1"), Value::Null);
-
-        let event = cell.next_event().await.unwrap().unwrap();
-        let request = match event {
-            BlockEvent::Request(request) => request,
-            other => panic!("expected request, got {other:?}"),
-        };
-        assert_eq!(request.op, "read");
-        assert_eq!(request.path, path!("users/1"));
-        assert_eq!(cell.state(), BlockState::Running);
-
-        cell.respond(request.token, Value::from("response"));
-        assert_eq!(rx.await.unwrap(), Value::from("response"));
-    }
-
-    #[tokio::test]
-    async fn next_event_parks_until_enqueue() {
-        let cell = Arc::new(BlockCell::new("test", FailurePolicy::FailFast));
-        let server = {
-            let cell = cell.clone();
-            tokio::spawn(async move { cell.next_event().await })
-        };
-        tokio::task::yield_now().await;
-        let _rx = cell.enqueue("write", path!("k"), Value::from(1i64));
-        assert!(server.await.unwrap().unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn mailbox_interleaves_signals_and_timers() {
-        let cell = Arc::new(BlockCell::new("test", FailurePolicy::FailFast));
-        cell.set_state(BlockState::Running);
-        let _rx = cell.enqueue("read", path!("a"), Value::Null);
-        cell.deliver_signal("usr1", Value::from(1i64)).unwrap();
-        cell.deliver_timer(Value::from("flush")).unwrap();
-
-        assert!(matches!(
-            cell.next_event().await.unwrap().unwrap(),
-            BlockEvent::Request(_)
-        ));
-        assert!(matches!(
-            cell.next_event().await.unwrap().unwrap(),
-            BlockEvent::Signal { ref name, .. } if name == "usr1"
-        ));
-        assert!(matches!(
-            cell.next_event().await.unwrap().unwrap(),
-            BlockEvent::Timer { ref tag } if *tag == Value::from("flush")
-        ));
-    }
-
-    #[test]
-    fn signals_charge_their_envelope_and_refund_on_consumption() {
-        let cell = BlockCell::new("test", FailurePolicy::FailFast);
-        cell.deliver_signal("usr1", Value::from("payload")).unwrap();
-        let charged = cell.events.usage().bytes;
-        assert!(charged > "usr1payload".len(), "{charged}");
-        assert_eq!(cell.pending_events().len(), 1);
-        assert_eq!(cell.events.usage().bytes, 0);
-        cell.events.set_limits(event_limits().with_bytes(1));
-        assert!(cell.deliver_signal("big", Value::Null).is_err());
-    }
-
-    #[tokio::test]
-    async fn signal_wakes_parked_mailbox_read() {
-        let cell = Arc::new(BlockCell::new("test", FailurePolicy::FailFast));
-        let server = {
-            let cell = cell.clone();
-            tokio::spawn(async move { cell.next_event().await })
-        };
-        tokio::task::yield_now().await;
-        cell.deliver_signal("wake", Value::Null).unwrap();
-        assert!(matches!(
-            server.await.unwrap().unwrap(),
-            Some(BlockEvent::Signal { .. })
-        ));
-    }
 
     #[tokio::test]
     async fn graceful_shutdown_unblocks_with_none() {
@@ -1028,67 +466,46 @@ mod tests {
     }
 
     #[test]
-    fn the_view_reads_without_mutating() {
-        let cell = Arc::new(BlockCell::keyed("kv", FailurePolicy::Isolate, "demo/kv"));
-        cell.record_error("boom");
-        let view = BlockView(cell.clone());
-        assert_eq!(view.name(), "kv");
-        assert_eq!(view.id().as_str(), "block:demo/kv");
-        assert_eq!(view.failure_policy(), FailurePolicy::Isolate);
-        assert_eq!(view.state(), BlockState::Created);
-        assert_eq!(view.last_error().as_deref(), Some("boom"));
-        assert_eq!(view.pending_counts(), (0, 0));
-        assert!(!view.is_cancelled());
-        assert!(!view.usage().finished);
-        cell.request_shutdown(ShutdownMode::Immediate);
-        assert!(view.is_cancelled());
-        assert!(view.shutdown_requested());
-        assert_eq!(view.state(), BlockState::Stopped);
-    }
-
-    #[tokio::test]
-    async fn terminal_state_fails_inflight_callers() {
-        let cell = Arc::new(BlockCell::new("test", FailurePolicy::FailFast));
-        let rx = cell.enqueue("read", path!("x"), Value::Null);
-        cell.set_state(BlockState::Failed);
-        assert!(rx.await.is_err());
-    }
-
-    #[test]
-    fn pending_drains_queue() {
-        let cell = BlockCell::new("test", FailurePolicy::FailFast);
-        let _r1 = cell.enqueue("read", path!("a"), Value::Null);
-        let _r2 = cell.enqueue("read", path!("b"), Value::Null);
-        assert_eq!(cell.pending_events().len(), 2);
-        assert_eq!(cell.pending_events().len(), 0);
-    }
-
-    #[test]
-    fn request_envelope_shape() {
-        let request = ServerRequest {
-            op: "write",
-            path: path!("users/1"),
-            data: Value::from(5i64),
-            token: 9,
-        };
-        match request.to_value() {
-            Value::Map(map) => {
-                assert_eq!(map.get("op"), Some(&Value::from("write")));
-                assert_eq!(map.get("path"), Some(&Value::from("users/1")));
-                assert_eq!(map.get("data"), Some(&Value::Integer(5)));
-                assert_eq!(
-                    map.get("respond_to"),
-                    Some(&Value::from("iso/server/responses/9"))
-                );
-            }
-            _ => panic!("expected map"),
-        }
-    }
-
-    #[test]
     fn shutdown_of_created_block_stops_directly() {
         let cell = BlockCell::new("idle", FailurePolicy::Isolate);
         cell.request_shutdown(ShutdownMode::Graceful);
         assert_eq!(cell.state(), BlockState::Stopped);
+    }
+
+    #[test]
+    fn ids_states_and_modes_have_stable_spellings() {
+        let id = BlockId::named("demo/kv");
+        assert_eq!(id.to_string(), "block:demo/kv");
+        assert!(BlockId::default().as_str().starts_with("block-"));
+        assert_ne!(BlockId::new(), BlockId::new());
+        let states = [
+            (BlockState::Created, "created", false),
+            (BlockState::Starting, "starting", false),
+            (BlockState::Running, "running", false),
+            (BlockState::Stopping, "stopping", false),
+            (BlockState::Stopped, "stopped", true),
+            (BlockState::Failed, "failed", true),
+        ];
+        for (state, name, terminal) in states {
+            assert_eq!(state.as_str(), name);
+            assert_eq!(state.is_terminal(), terminal);
+        }
+        assert_eq!(ShutdownMode::Graceful.as_str(), "graceful");
+        assert_eq!(ShutdownMode::Immediate.as_str(), "immediate");
+        assert_eq!(FailurePolicy::default(), FailurePolicy::FailFast);
+    }
+
+    #[test]
+    fn start_is_won_once_and_errors_are_recorded() {
+        let cell = BlockCell::new("once", FailurePolicy::FailFast);
+        assert!(cell.try_begin_start());
+        assert!(!cell.try_begin_start());
+        assert_eq!(cell.last_error(), None);
+        cell.record_error("boom");
+        assert_eq!(cell.last_error().as_deref(), Some("boom"));
+        let first = cell.monotonic_nanos();
+        let second = cell.monotonic_nanos();
+        assert!(second >= first, "{first} then {second}");
+        assert!(!cell.simulated() && cell.sim().is_none());
     }
 }

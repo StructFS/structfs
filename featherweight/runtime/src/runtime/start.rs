@@ -1,0 +1,317 @@
+//! Block startup and execution: lazy start, the block's whole run (turn,
+//! transcript, namespace, driver), and recording the outcome.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use structfs_core_store::{Format, Path};
+
+use super::loader::WasmBlockDriver;
+use super::RtCtx;
+use crate::block::{BlockCell, BlockState, ShutdownMode};
+use crate::error::{Result, RuntimeError};
+use crate::iso::{IsoConfig, IsoSurface};
+use crate::namespace::{HostStore, Namespace, SessionWitness, WiringTable};
+use crate::native::NativeBlockFactory;
+use crate::spawn::SpawnProtocol;
+use crate::stdio::{HostStdio, NullStdio, Stdio};
+use crate::transcript::{BlockTranscript, TranscriptMode};
+
+/// How a block's code is executed.
+pub(crate) enum Driver {
+    /// A native Rust block from the builtin registry.
+    Native(Arc<dyn NativeBlockFactory>),
+    /// A wasm artifact, with its declared serialization format.
+    Wasm(Arc<dyn WasmBlockDriver>, Format),
+}
+
+/// Everything the runtime knows about one startable block.
+pub(crate) struct BlockRuntime {
+    pub(crate) cell: Arc<BlockCell>,
+    pub(super) driver: Driver,
+    pub(super) wiring: Arc<WiringTable>,
+    pub(super) provider_owner: structfs_service::OwnerHandle,
+    /// Sibling cells in the same assembly, for fail-fast propagation.
+    pub(super) siblings: Vec<Arc<BlockCell>>,
+    pub(super) env: Arc<BTreeMap<String, String>>,
+    pub(super) args: Arc<Vec<String>>,
+    pub(super) stdio_kind: String,
+    pub(super) spawn: bool,
+    pub(super) base_dir: std::path::PathBuf,
+    /// Assembly-scoped transcript identity (spec 12): `root/block`,
+    /// `root/nested/block`, with `#n` appended when a key recurs across
+    /// instantiations (the same definition spawned twice). Unlike
+    /// `cell.id` it is stable across runs, which is what lets a
+    /// recording made today replay tomorrow.
+    pub(super) transcript_key: String,
+    pub(super) task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl RtCtx {
+    fn stdio_for(&self, block: &BlockRuntime) -> Arc<dyn Stdio> {
+        if let Some(stdio) = (self.stdio_provider)(&block.cell.name) {
+            return stdio;
+        }
+        if block.stdio_kind == "host" {
+            Arc::new(HostStdio)
+        } else {
+            Arc::new(NullStdio)
+        }
+    }
+
+    /// Open the block's transcript store (spec 12). The provider is
+    /// synchronous and runs here, so a missing store fails the start; the
+    /// transcript's contents are loaded asynchronously by the block's task.
+    fn transcript_source(&self, block: &BlockRuntime) -> Result<Option<TranscriptSource>> {
+        let key = &block.transcript_key;
+        let opened = match &self.transcript_mode {
+            TranscriptMode::Off => return Ok(None),
+            TranscriptMode::Record(provider) => provider(key)
+                .map(TranscriptSource::Record)
+                .map_err(|e| format!("transcript store for block '{key}': {e}")),
+            TranscriptMode::Replay(provider) => provider(key)
+                .map(TranscriptSource::Replay)
+                .map_err(|e| format!("transcript for block '{key}': {e}")),
+            TranscriptMode::Seek { provider, to } => provider(key)
+                .map(|store| TranscriptSource::Seek(store, to(key)))
+                .map_err(|e| format!("seek transcript for block '{key}': {e}")),
+        };
+        opened.map(Some).map_err(RuntimeError::Assembly)
+    }
+
+    /// Start a block if it's still in `Created` (lazy startup).
+    pub(crate) fn ensure_started(self: &Arc<Self>, cell: &Arc<BlockCell>) -> Result<()> {
+        if !cell.try_begin_start() {
+            return Ok(());
+        }
+        let Some(block) = self.lock_blocks().get(&cell.id).cloned() else {
+            cell.set_state(BlockState::Failed);
+            return Err(RuntimeError::assembly(format!(
+                "no driver registered for block '{}'",
+                cell.name
+            )));
+        };
+        let transcript = match self.transcript_source(&block) {
+            Ok(source) => source,
+            Err(error) => {
+                cell.set_state(BlockState::Failed);
+                return Err(error);
+            }
+        };
+
+        let proc = block.spawn.then(|| {
+            SpawnProtocol::store(
+                self.runtime.clone(),
+                block.base_dir.clone(),
+                self.handle.clone(),
+                Some(block.wiring.clone()),
+            )
+        });
+        // The session log (spec 12) witnesses every mode — live,
+        // recording, and replay — under the block's stable key.
+        let session = self.session.clone().map(|log| SessionWitness {
+            log,
+            block: block.transcript_key.clone(),
+        });
+        let iso = IsoConfig {
+            cell: block.cell.clone(),
+            log: self.log.clone(),
+            stdio: self.stdio_for(&block),
+            env: block.env.clone(),
+            args: block.args.clone(),
+            proc,
+            handle: self.handle.clone(),
+            // Determinism (spec 12) is the orthogonal feature: it decides
+            // how the iso surface sources time and entropy, whether or not
+            // a transcript is being kept. Streams derive from the
+            // transcript key, not the bare name: identity that is stable
+            // across runs and unique across the assembly tree.
+            sources: self.determinism.sources_for(&block.transcript_key),
+            capabilities: block.wiring.prefixes().map(Path::to_string).collect(),
+            calls: self.call_budget.clone(),
+            execution: self.execution_scope(),
+        };
+
+        let sim_key = block.transcript_key.clone();
+        // Enroll before the task exists: the schedule's view of who is
+        // runnable follows instantiation order, never task-start races.
+        if let Some(turnstile) = &self.turnstile {
+            turnstile.enroll(&sim_key);
+        }
+        let identity = self.turnstile.as_ref().map(|_| sim_key.clone());
+        let run = run_block(self.clone(), block.clone(), iso, transcript, session);
+        // The handle is stored in the same critical section that spawns the
+        // task, so shutdown can never observe a started block without it.
+        let mut task = block.task.lock().unwrap_or_else(|e| e.into_inner());
+        *task = Some(
+            self.handle
+                .spawn(crate::turnstile::scope_block(identity, run)),
+        );
+        Ok(())
+    }
+}
+
+/// A transcript store opened for one block, awaiting its load.
+enum TranscriptSource {
+    Record(HostStore),
+    Replay(HostStore),
+    Seek(HostStore, Option<u64>),
+}
+
+impl TranscriptSource {
+    /// Load the transcript. A seek's prefix must be reconstructible for the
+    /// handoff to be sound: effects into wired peers were suppressed during
+    /// replay, and a live world missing the block's own effects is refused
+    /// loudly rather than handed a confused block. The profile also says
+    /// how far to fast-forward seeded sources.
+    async fn open(
+        self,
+        key: &str,
+        sources: &crate::determinism::IsoSources,
+    ) -> std::result::Result<BlockTranscript, String> {
+        match self {
+            TranscriptSource::Record(store) => Ok(BlockTranscript::recording(store)),
+            TranscriptSource::Replay(store) => BlockTranscript::replaying(store)
+                .await
+                .map_err(|e| format!("transcript for block '{key}': {e}")),
+            TranscriptSource::Seek(store, to) => {
+                let transcript = BlockTranscript::seeking(store, to)
+                    .await
+                    .map_err(|e| format!("seek transcript for block '{key}': {e}"))?;
+                let profile = transcript.preamble_profile();
+                if let Some((index, at)) = &profile.peer_write {
+                    return Err(format!(
+                        "cannot seek block '{key}' past entry {index}: the prefix writes \
+                         to '{at}', an effect the live world will not hold — seek \
+                         before it, or replay the whole run"
+                    ));
+                }
+                sources.fast_forward(profile.entropy_words, profile.clock_ticks);
+                Ok(transcript)
+            }
+        }
+    }
+}
+
+/// One block's whole run: wait for a turn (under simulation), load its
+/// transcript, build its namespace, drive its code, and record the outcome.
+async fn run_block(
+    ctx: Arc<RtCtx>,
+    block: Arc<BlockRuntime>,
+    iso: IsoConfig,
+    transcript: Option<TranscriptSource>,
+    session: Option<SessionWitness>,
+) {
+    let turnstile = ctx.turnstile.clone();
+    let key = block.transcript_key.clone();
+    if let Some(turnstile) = &turnstile {
+        turnstile.start(&key).await;
+    }
+    let mut run_guard = RunGuard(block.clone(), true);
+    let result = drive(&ctx, &block, iso, transcript, session).await;
+    if let Some(turnstile) = &turnstile {
+        turnstile.exit(&key);
+    }
+    finalize(&block, result);
+    run_guard.1 = false;
+}
+
+async fn drive(
+    ctx: &Arc<RtCtx>,
+    block: &Arc<BlockRuntime>,
+    iso: IsoConfig,
+    transcript: Option<TranscriptSource>,
+    session: Option<SessionWitness>,
+) -> std::result::Result<(), String> {
+    let transcript = match transcript {
+        Some(source) => Some(source.open(&block.transcript_key, &iso.sources).await?),
+        None => None,
+    };
+    let mut namespace = Namespace::new(
+        ctx.clone(),
+        Arc::new(IsoSurface::new(iso)),
+        block.wiring.clone(),
+        block.provider_owner.clone(),
+        block.cell.clone(),
+        transcript,
+        session,
+    );
+    // Spec 05 ties Running to "begins reading requests", but an
+    // interactive or client-only block may never read them; the
+    // strawman marks Running when the driver's code starts.
+    block.cell.set_state(BlockState::Running);
+
+    let _watch = ctx.execution_scope().map(|scope| {
+        let cell = block.cell.clone();
+        crate::execution::Watch(tokio::spawn(async move {
+            scope.ended().await;
+            cell.request_shutdown(ShutdownMode::Immediate);
+        }))
+    });
+    match &block.driver {
+        Driver::Native(factory) => {
+            let factory = factory.clone();
+            crate::turnstile::blocking(move || {
+                let mut native = factory.create();
+                native.run(&mut namespace).map_err(|e| e.to_string())
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()))
+        }
+        Driver::Wasm(driver, format) => driver
+            .clone()
+            .execute(crate::DriverContext {
+                id: block.cell.id.clone(),
+                namespace,
+                format: format.clone(),
+                metering: ctx.metering.clone(),
+                cancel: block.cell.cancel.clone(),
+                execution: ctx.execution_scope(),
+                calls: ctx.call_budget.clone(),
+                usage: block.cell.usage.clone(),
+            })
+            .await
+            .map_err(|e| e.to_string())
+            .map(|code| {
+                // Spec 11: run's return value is the exit code, unless the
+                // block already declared one via shutdown/complete.
+                if code != 0 && !block.cell.shutdown_complete() {
+                    block.cell.mark_shutdown_complete(code as i64);
+                }
+            }),
+    }
+}
+
+struct RunGuard(Arc<BlockRuntime>, bool);
+impl Drop for RunGuard {
+    fn drop(&mut self) {
+        if self.1 {
+            finalize(&self.0, Err("driver task aborted or panicked".into()));
+        }
+    }
+}
+
+/// Record a finished driver run on the cell and apply the failure policy.
+fn finalize(block: &BlockRuntime, result: std::result::Result<(), String>) {
+    block.cell.usage.finish();
+    match result {
+        Ok(()) => block.cell.set_state(BlockState::Stopped),
+        Err(message) => {
+            if block.cell.shutdown_requested() {
+                // Errors while tearing down (cancelled parked reads) are
+                // intentional termination, not failure.
+                block.cell.set_state(BlockState::Stopped);
+            } else {
+                block.cell.record_error(message);
+                block.cell.set_state(BlockState::Failed);
+                if block.cell.failure == crate::block::FailurePolicy::FailFast {
+                    for sibling in &block.siblings {
+                        if sibling.id != block.cell.id {
+                            sibling.request_shutdown(ShutdownMode::Graceful);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

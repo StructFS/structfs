@@ -300,3 +300,92 @@ impl CoreWasmBlock {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(host: u32) -> ExecutionOutcome<u32> {
+        ExecutionOutcome {
+            result: Ok(0),
+            host,
+            usage: ExecutionUsage::default(),
+            host_panicked: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_supervisor_refuses_and_returns_the_host() {
+        let supervisor = CleanupSupervisor::new(0).unwrap();
+        let refused = launch(
+            &supervisor,
+            7u32,
+            |host, _| async move { Some(outcome(host)) },
+        )
+        .err()
+        .expect("no owner capacity");
+        assert_eq!(refused.host, 7);
+        let debug = format!("{refused:?}");
+        assert!(debug.contains("ExecutionStartError"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn wait_joins_once_and_then_reports_already_joined() {
+        let supervisor = CleanupSupervisor::new(4).unwrap();
+        let mut owner = launch(&supervisor, 3u32, |host, _| async move {
+            Some(outcome(host + 1))
+        })
+        .unwrap();
+        assert!(!owner.cancellation().is_cancelled());
+        let joined = owner
+            .wait(Duration::from_secs(5))
+            .await
+            .unwrap()
+            .expect("joined in time");
+        assert_eq!(joined.host, 4);
+        assert!(owner.report().is_quiescent());
+        assert!(matches!(
+            owner.join().await,
+            Err(RuntimeError::AlreadyJoined)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_destroyed_host_is_reported_not_invented() {
+        let supervisor = CleanupSupervisor::new(4).unwrap();
+        let mut owner = launch(&supervisor, 1u32, |_host, _| async move { None }).unwrap();
+        assert!(matches!(
+            owner.join().await,
+            Err(RuntimeError::HostPanic(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn closing_cancels_the_run() {
+        let supervisor = CleanupSupervisor::new(4).unwrap();
+        let mut owner = launch(&supervisor, 9u32, |host, cancel: CancelToken| async move {
+            cancel.cancelled().await;
+            Some(outcome(host))
+        })
+        .unwrap();
+        let cancellation = owner.cancellation();
+        owner.close();
+        assert!(cancellation.is_cancelled());
+        assert_eq!(owner.join().await.unwrap().host, 9);
+    }
+
+    #[test]
+    fn policies_build_and_check_liveness() {
+        let policy = ExecutionPolicy::default()
+            .with_fuel(10)
+            .with_memory_bytes(65_536)
+            .with_growth_failure(GrowthFailure::ReturnFailure);
+        assert_eq!(policy.fuel, Some(10));
+        assert_eq!(policy.memory_bytes, Some(65_536));
+        assert_eq!(policy.growth_failure, GrowthFailure::ReturnFailure);
+        let cancel = CancelToken::new();
+        assert!(policy.ensure_active(&cancel).is_ok());
+        cancel.cancel();
+        assert!(policy.ensure_active(&cancel).is_err());
+    }
+}

@@ -94,3 +94,22 @@ pub fn arm_store<T: 'static>(
     });
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_zero_epoch_interval_is_refused() {
+        let engine = wasmtime::Engine::default();
+        let err = start_ticker(&engine, Duration::ZERO).err().unwrap();
+        assert!(err.to_string().contains("must be positive"), "{err}");
+    }
+
+    #[test]
+    fn a_ticker_needs_a_tokio_runtime() {
+        let engine = wasmtime::Engine::default();
+        let err = start_ticker(&engine, DEFAULT_EPOCH_INTERVAL).err().unwrap();
+        assert!(err.to_string().contains("Tokio runtime"), "{err}");
+    }
+}

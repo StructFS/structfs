@@ -50,3 +50,48 @@ impl Drop for Watch {
         self.0.abort();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn work_finishing_in_time_returns_its_result() {
+        let scope = ExecutionScope::new(Duration::from_secs(60));
+        assert!(scope.deadline() > Instant::now());
+        assert_eq!(scope.run(async { Ok(7) }).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn cancellation_fails_pending_work() {
+        let scope = ExecutionScope::new(Duration::from_secs(60));
+        let token = scope.cancellation();
+        scope.cancel();
+        assert!(token.is_cancelled());
+        let result = scope.run(std::future::pending::<Result<(), Error>>()).await;
+        assert!(matches!(result, Err(Error::Cancelled { .. })), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn the_deadline_fails_pending_work() {
+        let scope = ExecutionScope::new(Duration::from_millis(10));
+        let result = scope.run(std::future::pending::<Result<(), Error>>()).await;
+        assert!(
+            matches!(result, Err(Error::DeadlineExceeded { .. })),
+            "{result:?}"
+        );
+        assert!(matches!(
+            scope.ended().await,
+            Error::DeadlineExceeded { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn dropping_a_watch_aborts_its_task() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        let abort = task.abort_handle();
+        drop(Watch(task));
+        tokio::task::yield_now().await;
+        assert!(abort.is_finished());
+    }
+}

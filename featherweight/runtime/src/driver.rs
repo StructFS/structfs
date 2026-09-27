@@ -113,3 +113,125 @@ pub struct DriverContext {
     pub calls: Arc<CallBudget>,
     pub usage: ExecutionMeter,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use structfs_core_store::Error;
+
+    #[test]
+    fn a_fresh_meter_reports_nothing() {
+        assert_eq!(
+            ExecutionMeter::default().snapshot(),
+            ExecutionUsage::default()
+        );
+    }
+
+    #[test]
+    fn wasm_limits_and_samples_track_the_peak() {
+        let meter = ExecutionMeter::default();
+        meter.configure_wasm(Some(1_000), Some(65_536));
+        meter.sample_wasm(10, 4_096);
+        meter.sample_wasm(20, 1_024);
+        meter.sample_fuel(30);
+        let usage = meter.snapshot();
+        assert_eq!(usage.wasm_fuel_limit, Some(1_000));
+        assert_eq!(usage.linear_memory_limit_bytes, Some(65_536));
+        assert_eq!(usage.wasm_fuel_consumed, Some(30));
+        assert_eq!(usage.linear_memory_bytes, Some(1_024));
+        assert_eq!(usage.peak_linear_memory_bytes, Some(4_096));
+        assert!(!usage.finished);
+    }
+
+    #[test]
+    fn finishing_reclaims_sampled_memory() {
+        let meter = ExecutionMeter::default();
+        meter.sample_wasm(5, 2_048);
+        meter.finish();
+        let usage = meter.snapshot();
+        assert!(usage.finished);
+        assert_eq!(usage.linear_memory_bytes, Some(0));
+        assert_eq!(usage.peak_linear_memory_bytes, Some(2_048));
+    }
+
+    #[test]
+    fn finishing_an_unsampled_meter_reports_no_memory() {
+        let meter = ExecutionMeter::default();
+        meter.finish();
+        let usage = meter.snapshot();
+        assert!(usage.finished);
+        assert_eq!(usage.linear_memory_bytes, None);
+    }
+
+    #[test]
+    fn counters_record_and_update_values_in_their_unit() {
+        let meter = ExecutionMeter::default();
+        meter.counter("instructions", "x86-insn", 7).unwrap();
+        meter.counter("instructions", "x86-insn", 9).unwrap();
+        let usage = meter.snapshot();
+        assert_eq!(
+            usage.counters.get("instructions"),
+            Some(&DriverCounter {
+                unit: "x86-insn".into(),
+                value: 9
+            })
+        );
+    }
+
+    #[test]
+    fn counters_refuse_a_unit_change() {
+        let meter = ExecutionMeter::default();
+        meter.counter("time", "ns", 1).unwrap();
+        assert!(matches!(
+            meter.counter("time", "ms", 1),
+            Err(Error::Conflict { .. })
+        ));
+    }
+
+    #[test]
+    fn counter_labels_are_bounded() {
+        let meter = ExecutionMeter::default();
+        for (name, unit) in [
+            ("", "ns"),
+            ("time", ""),
+            (&*"n".repeat(129), "ns"),
+            ("time", &*"u".repeat(65)),
+        ] {
+            assert!(
+                matches!(
+                    meter.counter(name, unit, 1),
+                    Err(Error::ResourceLimit { .. })
+                ),
+                "{name:?}/{unit:?}"
+            );
+        }
+        assert!(meter.snapshot().counters.is_empty());
+    }
+
+    #[test]
+    fn counters_are_capped_at_sixty_four_names() {
+        let meter = ExecutionMeter::default();
+        for i in 0..64 {
+            meter.counter(&format!("c{i}"), "n", i).unwrap();
+        }
+        assert!(matches!(
+            meter.counter("c64", "n", 0),
+            Err(Error::ResourceLimit { .. })
+        ));
+        // Existing names still update at the cap.
+        meter.counter("c0", "n", 100).unwrap();
+        assert_eq!(meter.snapshot().counters["c0"].value, 100);
+    }
+
+    #[test]
+    fn usage_round_trips_through_serde() {
+        let meter = ExecutionMeter::default();
+        meter.configure_wasm(Some(1), None);
+        meter.counter("x", "y", 2).unwrap();
+        let usage = meter.snapshot();
+        let json = serde_json::to_string(&usage).unwrap();
+        let back: ExecutionUsage = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, usage);
+        assert!(format!("{:?}", back.counters["x"]).contains("y"));
+    }
+}

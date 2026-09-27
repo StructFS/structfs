@@ -1,0 +1,121 @@
+//! [`AssemblyInstance`]: a running (or runnable) assembly, its store
+//! surface, and the host's escape hatches into its blocks.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use structfs_core_store::{Error, Path, Value};
+
+use super::instantiate::KeyClaim;
+use super::RtCtx;
+use crate::block::{BlockCell, BlockView};
+
+/// A running (or runnable) assembly.
+#[non_exhaustive]
+pub struct AssemblyInstance {
+    pub(super) shutdown_lock: tokio::sync::Mutex<()>,
+    pub(super) provider_owner: structfs_service::Owner,
+    /// The assembly's name from its definition.
+    pub name: String,
+    pub(super) ctx: Arc<RtCtx>,
+    pub(super) cells: BTreeMap<String, Arc<BlockCell>>,
+    pub(super) public: Arc<BlockCell>,
+    pub(super) children: Vec<Arc<AssemblyInstance>>,
+    /// Transcript-key claims made for this subtree, so a failed parent
+    /// instantiation can release them.
+    pub(super) claims: Vec<KeyClaim>,
+}
+
+impl std::fmt::Debug for AssemblyInstance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut dbg = f.debug_struct("AssemblyInstance");
+        dbg.field("name", &self.name);
+        for (name, cell) in &self.cells {
+            dbg.field(name, &cell.state().as_str());
+        }
+        dbg.finish()
+    }
+}
+
+impl AssemblyInstance {
+    /// The public block — the assembly's identity from outside.
+    pub fn public_cell(&self) -> BlockView {
+        BlockView(self.public.clone())
+    }
+
+    /// Look up a block by local name.
+    pub fn cell(&self, name: &str) -> Option<BlockView> {
+        self.cells.get(name).map(|cell| BlockView(cell.clone()))
+    }
+
+    /// Read from the assembly's store (its public block).
+    pub async fn read(&self, path: Path) -> std::result::Result<Option<Value>, Error> {
+        self.ctx.call_read(&self.public, path).await
+    }
+
+    /// Write to the assembly's store (its public block).
+    pub async fn write(&self, path: Path, data: Value) -> std::result::Result<Path, Error> {
+        self.ctx.call_write(&self.public, path, data).await
+    }
+
+    /// Park until the public block reaches a terminal state.
+    pub async fn wait_public_terminal(&self) {
+        self.public.wait_terminal().await
+    }
+
+    /// Deliver a signal to a named block's mailbox. False when the block
+    /// does not exist, has stopped, or its event budget is full.
+    pub fn signal(&self, block: &str, name: impl Into<String>, data: Value) -> bool {
+        match self.cells.get(block) {
+            Some(cell) => cell.deliver_signal(name, data).is_ok(),
+            None => false,
+        }
+    }
+
+    /// Host escape hatch: read from a named internal block's store.
+    ///
+    /// Blocks cannot see each other except through wiring; the embedding
+    /// host can (for routing and diagnostics, like a gateway mounting
+    /// blocks behind HTTP routes).
+    pub async fn read_block(
+        &self,
+        name: &str,
+        path: Path,
+    ) -> std::result::Result<Option<Value>, Error> {
+        let cell = self.named(name)?;
+        self.ctx.call_read(cell, path).await
+    }
+
+    /// Host escape hatch: write to a named internal block's store.
+    pub async fn write_block(
+        &self,
+        name: &str,
+        path: Path,
+        data: Value,
+    ) -> std::result::Result<Path, Error> {
+        let cell = self.named(name)?;
+        self.ctx.call_write(cell, path, data).await
+    }
+
+    fn named(&self, name: &str) -> std::result::Result<&Arc<BlockCell>, Error> {
+        self.cells
+            .get(name)
+            .ok_or_else(|| Error::invalid_argument(format!("no block '{name}' in this assembly")))
+    }
+
+    pub(super) fn all_cells(&self) -> Vec<Arc<BlockCell>> {
+        let mut cells: Vec<_> = self.cells.values().cloned().collect();
+        for child in &self.children {
+            cells.extend(child.all_cells());
+        }
+        cells
+    }
+
+    pub(super) fn provider_owners(&self) -> Vec<structfs_service::OwnerHandle> {
+        let mut owners = vec![self.provider_owner.handle()];
+        for child in &self.children {
+            owners.extend(child.provider_owners());
+        }
+        owners
+    }
+}

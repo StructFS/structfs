@@ -1,0 +1,204 @@
+//! [`RuntimeConfig`]: everything a runtime is configured with, and the
+//! builder and registration methods that fill it in.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use super::loader::{ArtifactLoader, CoreWasmDriver, WasmBlockDriver};
+use crate::core_wasm::{CoreWasmBlock, CoreWasmEngine};
+use crate::determinism::Determinism;
+use crate::iso::{LogSink, StderrLog};
+use crate::metering::Metering;
+use crate::namespace::HostStore;
+use crate::native::NativeBlockFactory;
+use crate::stdio::Stdio;
+use crate::transcript::TranscriptMode;
+
+/// Picks the stdio backend for a block by name; `None` falls through to
+/// the block definition's `stdio` field.
+pub type StdioProvider = dyn Fn(&str) -> Option<Arc<dyn Stdio>> + Send + Sync;
+
+/// Everything a [`Runtime`] is configured with, fixed before it exists.
+///
+/// Build one with [`RuntimeConfig::new`] and the `with_*` methods, add
+/// registrations with the `register_*` methods, then hand it to
+/// [`Runtime::new`]. A running runtime cannot be reconfigured: every
+/// block of every assembly it instantiates sees the same configuration.
+///
+/// [`Runtime`]: crate::Runtime
+/// [`Runtime::new`]: crate::Runtime::new
+pub struct RuntimeConfig {
+    pub(super) handle: tokio::runtime::Handle,
+    pub(super) timeout: Duration,
+    pub(super) call_budget: Arc<crate::admission::CallBudget>,
+    pub(super) execution: Option<crate::execution::ExecutionScope>,
+    pub(super) log: Arc<dyn LogSink>,
+    pub(super) stdio_provider: Arc<StdioProvider>,
+    pub(super) metering: Metering,
+    pub(super) transcripts: TranscriptMode,
+    pub(super) determinism: Determinism,
+    pub(super) session: Option<HostStore>,
+    pub(super) core_engine: Option<Arc<CoreWasmEngine>>,
+    pub(super) builtins: HashMap<String, Arc<dyn NativeBlockFactory>>,
+    pub(super) loaders: Vec<Arc<dyn ArtifactLoader>>,
+    pub(super) artifacts: HashMap<String, Arc<dyn WasmBlockDriver>>,
+}
+
+impl RuntimeConfig {
+    /// Defaults: a 30 s per-operation deadline, an unbounded shared call
+    /// budget, stderr logging, no transcripts, live determinism, no fuel
+    /// cap, and no registrations. Blocks run on `handle`'s runtime.
+    pub fn new(handle: tokio::runtime::Handle) -> Self {
+        Self {
+            handle,
+            timeout: Duration::from_secs(30),
+            call_budget: crate::admission::CallBudget::shared(Default::default()),
+            execution: None,
+            log: Arc::new(StderrLog),
+            stdio_provider: Arc::new(|_| None),
+            metering: Metering::default(),
+            transcripts: TranscriptMode::Off,
+            determinism: Determinism::Live,
+            session: None,
+            core_engine: None,
+            builtins: HashMap::new(),
+            loaders: Vec::new(),
+            artifacts: HashMap::new(),
+        }
+    }
+
+    /// Set the per-operation deadline for routed calls (default 30s).
+    ///
+    /// A parked handle read can legitimately outlast this; callers of such
+    /// paths should use handles rather than long synchronous calls.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Share a live call budget across request runtimes; saturated calls
+    /// fail immediately as Overloaded. For per-request limits, pass a child
+    /// of the shared tenant/global budget. Update limits on the retained
+    /// budget handle rather than replacing it.
+    pub fn with_call_budget(mut self, budget: Arc<crate::admission::CallBudget>) -> Self {
+        self.call_budget = budget;
+        self
+    }
+
+    /// Apply one absolute deadline/cancellation scope to all blocks, routed
+    /// calls and providers in this runtime. Use a fresh runtime per request.
+    pub fn with_execution_scope(mut self, scope: crate::execution::ExecutionScope) -> Self {
+        self.execution = Some(scope);
+        self
+    }
+
+    /// Replace the log sink (default: stderr).
+    pub fn with_log_sink(mut self, log: Arc<dyn LogSink>) -> Self {
+        self.log = log;
+        self
+    }
+
+    /// Override stdio selection by block name (checked before the block
+    /// definition's `stdio` field). Used by tests and embedders.
+    pub fn with_stdio_provider(mut self, provider: Arc<StdioProvider>) -> Self {
+        self.stdio_provider = provider;
+        self
+    }
+
+    /// Set per-run guest metering (the fuel cap) for wasm blocks. Epoch
+    /// interruption is an engine concern and always on.
+    pub fn with_metering(mut self, metering: Metering) -> Self {
+        self.metering = metering;
+        self
+    }
+
+    /// Set the transcript mode (spec 12; default: [`TranscriptMode::Off`]).
+    ///
+    /// `Record` executes live and appends every boundary answer to each
+    /// block's transcript store; `Replay` answers every boundary operation
+    /// from the transcript and never consults the live world. Transcripts are
+    /// per-block, keyed by block name through the mode's provider.
+    /// Orthogonal to [`RuntimeConfig::with_determinism`] — mix and match.
+    pub fn with_transcripts(mut self, transcripts: TranscriptMode) -> Self {
+        self.transcripts = transcripts;
+        self
+    }
+
+    /// Set the determinism mode (spec 12; default: [`Determinism::Live`]).
+    ///
+    /// Three levels, chosen per run:
+    ///
+    /// - `Live` — the performance mode: real clock and entropy, blocks
+    ///   fully parallel, no scheduler, and the determinism hooks cost a
+    ///   `None` check.
+    /// - `Seeded` — deterministic sources: two runs with one seed see
+    ///   the same `/iso/time` and `/iso/random` answers; blocks still
+    ///   run in parallel at full speed.
+    /// - `Simulation` — Antithesis-style: `Seeded` plus the seeded
+    ///   deterministic scheduler, so cross-block interleaving — racy
+    ///   assemblies included — is one reproducible run per seed, with
+    ///   deadlocks detected. Blocks run one turn at a time: this trades
+    ///   throughput for reproducibility, which is why it is a mode and
+    ///   not the default. Deadlock detection exists only in this mode.
+    ///
+    /// Orthogonal to [`RuntimeConfig::with_transcripts`] — mix and match: a
+    /// seeded run can be recorded, and recording a live run is a record
+    /// of what happened, not a promise it can be reproduced.
+    pub fn with_determinism(mut self, determinism: Determinism) -> Self {
+        self.determinism = determinism;
+        self
+    }
+
+    /// Attach a session log (spec 12): an assembly-wide, arrival-order
+    /// forensic witness of every block's boundary operations, written to
+    /// `store` with the append-log convention. Observation-class — it
+    /// answers nothing, replay never reads it, and it works in every
+    /// mode: live (a flight recorder with no transcripts), recording
+    /// (entries link into the transcripts), and replay (the re-run's own
+    /// timeline). Orthogonal to transcripts and determinism — mix freely.
+    pub fn with_session_log(mut self, store: HostStore) -> Self {
+        self.session = Some(store);
+        self
+    }
+
+    /// Share one core-wasm engine with the built-in `.wasm` loader (and
+    /// with other runtimes). Without this, the runtime creates one engine
+    /// on first use (`CoreWasmEngine::new(1)`: at most 10,000 concurrent
+    /// core-wasm runs and 64 MiB per store) and shares it across every
+    /// artifact it loads. A block that starts when every slot is taken
+    /// waits, within its execution scope, until one frees.
+    pub fn with_core_engine(mut self, engine: Arc<CoreWasmEngine>) -> Self {
+        self.core_engine = Some(engine);
+        self
+    }
+
+    /// Register a native block under `builtin:{name}`.
+    pub fn register_builtin(
+        &mut self,
+        name: impl Into<String>,
+        factory: Arc<dyn NativeBlockFactory>,
+    ) {
+        self.builtins.insert(name.into(), factory);
+    }
+
+    /// Register a binding adapter's artifact loader. Registered loaders
+    /// are consulted before the built-in core-wasm loader, most recently
+    /// registered first.
+    pub fn register_loader(&mut self, loader: Arc<dyn ArtifactLoader>) {
+        self.loaders.insert(0, loader);
+    }
+
+    /// Register an already-prepared artifact from any external adapter
+    /// under an assembly artifact identifier. The host controls
+    /// preparation concurrency, caching and artifact identity.
+    pub fn register_artifact(&mut self, name: impl Into<String>, driver: Arc<dyn WasmBlockDriver>) {
+        self.artifacts.insert(name.into(), driver);
+    }
+
+    /// Register host-resolved core code under an assembly artifact identifier.
+    /// Share a prepared block across fresh session runtimes with this method.
+    pub fn register_core_artifact(&mut self, name: impl Into<String>, block: Arc<CoreWasmBlock>) {
+        self.register_artifact(name, Arc::new(CoreWasmDriver(block)));
+    }
+}

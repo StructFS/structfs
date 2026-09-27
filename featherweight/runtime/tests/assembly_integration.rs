@@ -923,6 +923,353 @@ async fn spawn_grants_attenuate_the_spawner_namespace() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn management_handles_route_to_the_child_store() {
+    use structfs_core_store::{DetachedReader, DetachedWriter};
+
+    let runtime = runtime();
+    let mut mgmt = runtime.management_store(&base_dir());
+    // `{definition}` without grants is the same as a bare definition.
+    let request = structfs_serde_store::json_to_value(serde_json::json!({
+        "definition": {"assembly": "routed", "blocks": {"kv": "builtin:kv"}, "public": "kv"}
+    }));
+    let handle = mgmt
+        .write_detached(&path!(""), Record::parsed(request))
+        .await
+        .unwrap();
+
+    // Writes under store/ reach the child's public block; the result path
+    // comes back in the handle's namespace.
+    let written = mgmt
+        .write_detached(
+            &handle.join(&path!("store/users/alice")),
+            Record::parsed(Value::from("Alice")),
+        )
+        .await
+        .unwrap();
+    assert_eq!(written, handle.join(&path!("store/users/alice")));
+    let read = mgmt
+        .read_detached(&handle.join(&path!("store/users/alice")))
+        .await
+        .unwrap()
+        .and_then(|record| record.as_value().cloned());
+    assert_eq!(read, Some(Value::from("Alice")));
+
+    // Anything else on the handle is absent (reads) or refused (writes).
+    assert!(mgmt
+        .read_detached(&handle.join(&path!("elsewhere")))
+        .await
+        .unwrap()
+        .is_none());
+    let refused = mgmt
+        .write_detached(
+            &handle.join(&path!("elsewhere")),
+            Record::parsed(Value::from(1i64)),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::PermissionDenied { .. }),
+        "{refused}"
+    );
+
+    mgmt.write_detached(&handle, Record::parsed(Value::Null))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_cancellation_accepts_only_this_blocks_response_paths() {
+    /// Answers each request with how `request_cancellation` treats three
+    /// paths: its own live response path, a non-numeric token, and a path
+    /// that is not a response path at all.
+    struct CancelProbe;
+    impl NativeBlock for CancelProbe {
+        fn run(&mut self, ns: &mut featherweight_runtime::Namespace) -> Result<(), Error> {
+            native::serve_only_requests(ns, |ns, request| {
+                let live = ns
+                    .request_cancellation(&request.respond_to)
+                    .map(|token| token.is_cancelled());
+                let bad_token =
+                    ns.request_cancellation(&path!("iso/server/responses/not_a_number"));
+                let elsewhere = ns.request_cancellation(&path!("services/kv"));
+                let mut report = std::collections::BTreeMap::new();
+                report.insert("live".into(), Value::Bool(matches!(live, Ok(false))));
+                report.insert(
+                    "bad_token".into(),
+                    Value::Bool(matches!(bad_token, Err(Error::InvalidArgument { .. }))),
+                );
+                report.insert(
+                    "elsewhere".into(),
+                    Value::Bool(matches!(elsewhere, Err(Error::PermissionDenied { .. }))),
+                );
+                protocol::ok_value(Value::Map(report))
+            })
+        }
+    }
+
+    let runtime = runtime_with("probe", || Box::new(CancelProbe) as Box<dyn NativeBlock>);
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "probe", "blocks": {"p": "builtin:probe"}, "public": "p"}"#,
+    )
+    .unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), &base_dir())
+        .unwrap();
+    let report = assembly.read(path!("anything")).await.unwrap().unwrap();
+    let Value::Map(report) = report else {
+        panic!("expected a report map, got {report:?}")
+    };
+    for key in ["live", "bad_token", "elsewhere"] {
+        assert_eq!(
+            report.get(key),
+            Some(&Value::Bool(true)),
+            "{key}: {report:?}"
+        );
+    }
+    assembly.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_runs_commands_from_scripted_stdio() {
+    use featherweight_runtime::ScriptedStdio;
+
+    let stdio = ScriptedStdio::with_input([
+        "",
+        "help",
+        "write kv/greeting \"hi\"",
+        "read kv/greeting",
+        "read kv/missing",
+        "write kv/bad {not json",
+        "read bad//path",
+        "ls kv",
+        "ls kv/greeting",
+        "ls nowhere",
+        "ls",
+        "id",
+        "log info hello from the shell",
+        "spawn {not json",
+        "spawn {\"assembly\": \"x\", \"blocks\": {\"kv\": \"builtin:kv\"}, \"public\": \"kv\"}",
+        "frobnicate",
+    ]);
+    let provided = stdio.clone();
+    let config = config().with_stdio_provider(Arc::new(move |_| {
+        Some(Arc::new(provided.clone()) as Arc<dyn featherweight_runtime::Stdio>)
+    }));
+    let runtime = Runtime::new(config);
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "sh",
+            "blocks": {"shell": "builtin:shell", "kv": "builtin:kv"},
+            "public": "shell",
+            "config": {"shell": {"prompt": "$ "}},
+            "wiring": ["shell:/kv -> kv"]}"#,
+    )
+    .unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), &base_dir())
+        .unwrap();
+    // The script ends in EOF, which exits the shell cleanly.
+    tokio::time::timeout(Duration::from_secs(10), assembly.wait_public_terminal())
+        .await
+        .expect("shell did not exit at EOF");
+    assert_eq!(assembly.public_cell().state(), BlockState::Stopped);
+    assert_eq!(assembly.public_cell().exit_code(), 0);
+
+    let output = stdio.output();
+    for expected in [
+        "featherweight isotope shell",
+        "$ ",
+        "commands:",
+        "-> kv/greeting",
+        "\"hi\"",
+        "(absent)",
+        "error: bad JSON",
+        "greeting",
+        "(leaf)",
+        "block:sh/shell",
+        "unknown command: frobnicate",
+    ] {
+        assert!(
+            output.contains(expected),
+            "missing {expected:?} in:\n{output}"
+        );
+    }
+    // The ungranted spawn is refused, and the bad path is reported.
+    assert!(output.matches("error:").count() >= 4, "{output}");
+    assembly.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_exit_command_stops_before_the_rest_of_the_script() {
+    use featherweight_runtime::ScriptedStdio;
+
+    let stdio = ScriptedStdio::with_input(["exit", "help"]);
+    let provided = stdio.clone();
+    let config = config().with_stdio_provider(Arc::new(move |_| {
+        Some(Arc::new(provided.clone()) as Arc<dyn featherweight_runtime::Stdio>)
+    }));
+    let runtime = Runtime::new(config);
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "sh", "blocks": {"shell": "builtin:shell"}, "public": "shell"}"#,
+    )
+    .unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), &base_dir())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), assembly.wait_public_terminal())
+        .await
+        .expect("shell did not exit");
+    let output = stdio.output();
+    // No config wired: the default prompt; `exit` stops before `help`.
+    assert!(output.contains("fw> "), "{output}");
+    assert!(!output.contains("commands:"), "{output}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logger_turns_writes_into_log_lines() {
+    #[derive(Default)]
+    struct Capture(std::sync::Mutex<Vec<(String, String, Value)>>);
+    impl featherweight_runtime::LogSink for Capture {
+        fn log(&self, block: &str, level: &str, message: &Value) {
+            self.0
+                .lock()
+                .unwrap()
+                .push((block.into(), level.into(), message.clone()));
+        }
+    }
+    let capture = Arc::new(Capture::default());
+    let runtime = Runtime::new(config().with_log_sink(capture.clone()));
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "logs", "blocks": {"logger": "builtin:logger"}, "public": "logger"}"#,
+    )
+    .unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), &base_dir())
+        .unwrap();
+    assert_eq!(
+        assembly
+            .write(path!("app"), Value::from("started"))
+            .await
+            .unwrap(),
+        path!("app")
+    );
+    assert_eq!(
+        assembly.read(path!("anything")).await.unwrap(),
+        Some(Value::from("logger: write to log"))
+    );
+    let lines = capture.0.lock().unwrap().clone();
+    assert!(
+        lines.iter().any(|(block, level, message)| block == "logger"
+            && level == "info"
+            && *message == Value::from("started")),
+        "{lines:?}"
+    );
+    assembly.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn request_scopes_and_host_escape_hatches() {
+    struct Quiet;
+    impl featherweight_runtime::LogSink for Quiet {
+        fn log(&self, _block: &str, _level: &str, _message: &Value) {}
+    }
+    let runtime = Runtime::new(config().with_log_sink(Arc::new(Quiet)));
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "scoped", "blocks": {"front": "builtin:kv", "back": "builtin:kv"},
+            "public": "front"}"#,
+    )
+    .unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), &base_dir())
+        .unwrap();
+    let debug = format!("{assembly:?}");
+    assert!(
+        debug.contains("scoped") && debug.contains("back"),
+        "{debug}"
+    );
+
+    // A request scope reads and writes the public block under its budget.
+    let request = assembly.request(
+        Duration::from_secs(5),
+        featherweight_runtime::CallLimits::default(),
+    );
+    assert_eq!(
+        request.write(path!("k"), Value::from(1i64)).await.unwrap(),
+        path!("k")
+    );
+    assert_eq!(
+        request.read(path!("k")).await.unwrap(),
+        Some(Value::from(1i64))
+    );
+    assert_eq!(request.budget().usage().calls, 0);
+    // Cancelling fails later calls without touching the instance.
+    request.cancel();
+    let err = request.read(path!("k")).await.unwrap_err();
+    assert!(err.is_cancelled(), "{err}");
+    drop(request);
+    assert_eq!(
+        assembly.read(path!("k")).await.unwrap(),
+        Some(Value::from(1i64))
+    );
+
+    // The host can reach internal blocks by name, and only existing ones.
+    assert_eq!(
+        assembly
+            .write_block("back", path!("hidden"), Value::from("h"))
+            .await
+            .unwrap(),
+        path!("hidden")
+    );
+    assert_eq!(
+        assembly.read_block("back", path!("hidden")).await.unwrap(),
+        Some(Value::from("h"))
+    );
+    let missing = assembly
+        .write_block("nobody", path!("x"), Value::Null)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(missing, Error::InvalidArgument { .. }),
+        "{missing}"
+    );
+    assert!(assembly.read_block("nobody", path!("x")).await.is_err());
+    assert!(assembly.cell("nobody").is_none());
+    assert!(!assembly.signal("nobody", "usr1", Value::Null));
+
+    let report = assembly.shutdown(Duration::from_secs(2)).await;
+    assert!(report.complete(), "{report:?}");
+    // A stopped block is unavailable, not an error about its internals.
+    let gone = assembly.read(path!("k")).await.unwrap_err();
+    assert!(matches!(gone, Error::Overloaded { .. }), "{gone}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn management_surface_rejects_bad_definitions() {
+    use structfs_core_store::DetachedWriter;
+
+    let runtime = runtime();
+    let mut mgmt = runtime.management_store(&base_dir());
+    // Not an assembly definition at all.
+    let err = mgmt
+        .write_detached(&path!(""), Record::parsed(Value::from("nonsense")))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+    // Well-formed, but naming a builtin nobody registered.
+    let unknown = structfs_serde_store::json_to_value(serde_json::json!({
+        "assembly": "missing", "blocks": {"x": "builtin:nope"}, "public": "x"
+    }));
+    let err = mgmt
+        .write_detached(&path!(""), Record::parsed(unknown))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, Error::InvalidArgument { message } if message.contains("nope")),
+        "{err}"
+    );
+    assert_eq!(runtime.registered_blocks(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn management_surface_rejects_grants() {
     use structfs_core_store::DetachedWriter;
 

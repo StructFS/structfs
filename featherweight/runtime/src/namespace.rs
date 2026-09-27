@@ -630,4 +630,32 @@ mod async_provider_tests {
         .await
         .expect("provider lock was held across an await");
     }
+
+    #[tokio::test]
+    async fn service_host_stores_round_trip() {
+        let store = service_host_store(Arc::new(structfs_service::ImmediateStore::new(
+            structfs_core_store::MemoryStore::new(),
+        )));
+        assert_eq!(
+            store
+                .write(&path!("a/b"), Record::parsed(Value::from(3i64)))
+                .await
+                .unwrap(),
+            path!("a/b")
+        );
+        let read = store.read(&path!("a/b")).await.unwrap().unwrap();
+        assert_eq!(read.as_value(), Some(&Value::from(3i64)));
+        assert!(store.read(&path!("missing")).await.unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sync_host_stores_round_trip_on_the_blocking_pool() {
+        let store = host_store(structfs_core_store::MemoryStore::new());
+        store
+            .write(&path!("k"), Record::parsed(Value::from("v")))
+            .await
+            .unwrap();
+        let read = store.read(&path!("k")).await.unwrap().unwrap();
+        assert_eq!(read.as_value(), Some(&Value::from("v")));
+    }
 }
