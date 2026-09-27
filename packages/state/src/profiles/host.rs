@@ -1,11 +1,11 @@
-use crate::*;
+use super::*;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 use structfs_core_store::{DetachedFuture, Error, NoCodec, Record, Value};
-use structfs_handles::{CancelToken, Gate};
 use structfs_serde_store::{from_value, to_value};
+use structfs_service::handles::{CancelToken, Gate};
 use structfs_service::{
     CallContext, Operation, OwnerHandle, Registration, ResourceKind, Response, Service,
 };

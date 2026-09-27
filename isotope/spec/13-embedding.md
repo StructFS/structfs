@@ -98,7 +98,7 @@ explicit provider contract and host authority; this release does not prescribe a
 universal network manager. Likewise, it does not prescribe database transactions
 or durable filesystem semantics. Their grants retain their own schemas.
 
-`structfs-handles::DuplexStream` implements the consuming stream profile:
+`structfs_service::handles::DuplexStream` implements the consuming stream profile:
 `ready/read`, `ready/write` and `ready/both` park for advisory readiness; Null to
 `shutdown` half-closes transmit; Null to the root releases both directions. Every
 buffer has a capacity, oversized chunks fail and full buffers park writers.
@@ -152,7 +152,7 @@ provide a universal snapshot/restore or debugger ABI.
 sessions, an optional configuration-store acknowledgment convention, and fixture-only
 process grants. These are ordinary granted providers, not additional `iso/`
 branches or core-Wasm imports. Rust and portable guest schemas are in
-`structfs-profiles`; reusable state is in `structfs-state`.
+`structfs_state::profiles`; reusable state is in `structfs-state`.
 
 The [implementation and support matrix](../../docs/design/2026-09-12-application-profiles-and-fixtures.md)
 records archive-built migration fixtures and platform limits.

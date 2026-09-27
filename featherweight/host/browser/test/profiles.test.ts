@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { HeadlessSession, validate } from "../profiles.ts";
 import type { InputEnvelope } from "../profiles.ts";
 test("interactive v1 shared corpus and independent acknowledgments", () => {
- const cases = JSON.parse(readFileSync(new URL("../../../../packages/profiles/tests/fixtures/input-v1.json", import.meta.url), "utf8")) as { event: Omit<InputEnvelope,"sequence"> & {sequence:number}; ok:boolean }[];
+ const cases = JSON.parse(readFileSync(new URL("../../../../packages/state/tests/fixtures/input-v1.json", import.meta.url), "utf8")) as { event: Omit<InputEnvelope,"sequence"> & {sequence:number}; ok:boolean }[];
  let last = 0n;
  for (const c of cases) { const e = {...c.event,sequence:BigInt(c.event.sequence)}; if(c.ok){validate(e,"s",last);last=e.sequence;}else assert.throws(()=>validate(e,"s",last)); }
  const a = new HeadlessSession("a",2,1024); const b = new HeadlessSession("b",1,1024);

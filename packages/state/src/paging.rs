@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 
 use structfs_core_store::{Path, Value};
+use structfs_service::Page;
 
 use crate::limits::{limit, size, StateLimits, PAGE_OVERHEAD};
 use crate::{Change, ChangePage, Fault, Node, ReadLimits, SnapshotPage, Token};
@@ -90,26 +91,25 @@ pub(crate) fn snapshot_page(
     if cursor > total {
         return Err(invalid_cursor());
     }
-    let mut page = SnapshotPage {
-        token: token.clone(),
-        items: vec![],
-        next: cursor,
-        done: cursor == total,
-    };
+    let mut items = vec![];
+    let mut next = cursor;
     let mut bytes = PAGE_OVERHEAD;
     for sized in nodes.iter().skip(cursor as usize).take(limits.page_items) {
         if sized.bytes > limits.page_bytes.saturating_sub(bytes) {
             break;
         }
         bytes += sized.bytes;
-        page.items.push(sized.node.clone());
-        page.next += 1;
+        items.push(sized.node.clone());
+        next += 1;
     }
-    page.done = page.next == total;
-    if page.items.is_empty() && !page.done {
+    let done = next == total;
+    if items.is_empty() && !done {
         return Err(limit("snapshot page"));
     }
-    Ok(page)
+    Ok(SnapshotPage::new(
+        token.clone(),
+        Page::new(items, next, done),
+    ))
 }
 
 fn invalid_cursor() -> Fault {
@@ -152,11 +152,7 @@ pub(crate) struct ChangePageBuilder {
 impl ChangePageBuilder {
     pub(crate) fn new(from: Token, limits: ReadLimits) -> Self {
         Self {
-            page: ChangePage {
-                items: vec![],
-                next: from,
-                done: false,
-            },
+            page: Page::new(vec![], from, false),
             bytes: PAGE_OVERHEAD,
             limits,
         }

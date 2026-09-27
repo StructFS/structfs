@@ -368,7 +368,7 @@ impl Namespace {
     pub fn request_cancellation(
         &self,
         response: &Path,
-    ) -> Result<structfs_handles::CancelToken, Error> {
+    ) -> Result<structfs_service::handles::CancelToken, Error> {
         let parts: Vec<_> = response.iter().collect();
         match parts.as_slice() {
             ["iso", "server", "responses", token] => {

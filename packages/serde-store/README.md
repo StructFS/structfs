@@ -6,7 +6,7 @@ Checked Serde conversion and bounded codecs for StructFS Values.
 
 `to_value`/`from_value` convert typed data directly. `ValueCodec` selects tagged
 JSON, native JSON, CBOR or FlexBuffers with explicit limits — pick one with
-`CodecProfile` (so named because `structfs-profiles` uses `Profile` for
+`CodecProfile` (so named because `structfs_state::profiles` uses `Profile` for
 capability contracts). Tagged JSON v1 preserves bytes, full u64 values and
 non-finite floats. Plain JSON rejects shapes it cannot preserve.
 `ExplicitOption` represents null-valued Some explicitly. Enable `async` for

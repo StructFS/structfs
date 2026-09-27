@@ -92,15 +92,15 @@ pub trait Reader: Send + Sync {
     /// Returns `Ok(None)` if the path doesn't exist, and `Ok(Some(names))`
     /// otherwise — an empty vec for leaf values.
     ///
-    /// The default implementation reads the path and projects children from
-    /// the parsed value: map keys, or indices for arrays. Stores that can
-    /// enumerate more cheaply should override this; stores that serve
-    /// `Record::Raw` *must*, since the default cannot inspect raw bytes and
-    /// returns `Error::UnsupportedFormat` with the record's format.
-    ///
-    /// Listing-style stores (such as `MountStore`'s `ctx/mounts`) may return
-    /// multi-segment names like `ctx/sys`, which are readable only when
-    /// joined onto `from` as a whole path, not as a single component.
+    /// Names are addresses: each is one path component, readable at
+    /// `from.child(name)`. The default implementation reads the path and
+    /// projects children from the parsed value: each map key's
+    /// [`PathComponent::encode`](crate::PathComponent::encode) spelling
+    /// (the key itself when it is already a plain component), or indices for
+    /// arrays. Stores that can enumerate more cheaply should override this;
+    /// stores that serve `Record::Raw` *must*, since the default cannot
+    /// inspect raw bytes and returns `Error::UnsupportedFormat` with the
+    /// record's format.
     fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
         let Some(record) = self.read(from)? else {
             return Ok(None);

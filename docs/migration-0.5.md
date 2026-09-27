@@ -21,7 +21,9 @@ module, and module names no longer shadow common crates under `use structfs::*`.
 | `structfs::{PathPattern, matches_prefix_suffix}` | `structfs::pattern::{...}` |
 | `structfs::{mount_store, overlay_store, path_trie}` modules | items at the root |
 | `structfs::MountConfig` | `structfs_repl::MountConfig` |
-| (none) | `handles` feature, `structfs::handles` |
+| (none; handles were only reachable as `structfs-handles`) | `service` feature (portable), `structfs::service::handles::X` |
+| `service`, `structfs::service::X` | `service-runtime` (native), `structfs::service::X` |
+| `profiles`, `structfs::profiles::X` | `state`, `structfs::state::profiles::X` |
 
 Feature implications changed too. `http-streaming` implied the blocking stores;
 `net-streaming` implies only `net` and `async`, so add `net-blocking` if you
@@ -94,6 +96,114 @@ use `structfs::typed`. `persist` still implies `typed`.
 
 ## Handles, service, state, profiles
 
+### Merged crates
+
+`structfs-handles` is now the `handles` module of `structfs-service`, and
+`structfs-profiles` the `profiles` module of `structfs-state`. Both crates
+stop at their last published version, 0.4.0. Replace the dependencies:
+
+```toml
+# 0.4
+structfs-handles = "0.4.0"                                   # portable use
+structfs-profiles = { version = "0.4.0", default-features = false }
+# 0.5
+structfs-service = { version = "0.5.0", default-features = false }   # portable (was handles)
+structfs-service = "0.5.0"              # native: default `runtime` feature
+structfs-state = { version = "0.5.0", default-features = false }     # schemas (was profiles)
+structfs-state = "0.5.0"                # provider and profile host: default `service`
+```
+
+| 0.4 path | 0.5 path |
+| --- | --- |
+| `structfs_handles::CancelToken` (and 0.4's `structfs_service::CancelToken`) | `structfs_service::handles::CancelToken` |
+| `structfs_handles::Cancelled` | `structfs_service::handles::Cancelled` |
+| `structfs_handles::Gate` | `structfs_service::handles::Gate` |
+| `structfs_handles::DuplexStream` | `structfs_service::handles::DuplexStream` |
+| `structfs_handles::StreamReadiness` | `structfs_service::handles::StreamReadiness` |
+| `structfs_handles::StreamStore` | `structfs_service::handles::StreamStore` |
+| `structfs_handles::HandleStore` | `structfs_service::handles::HandleStore` |
+| `structfs_handles::HandleProtocol` | `structfs_service::handles::HandleProtocol` (new `open` signature, below) |
+| `structfs_handles::HandleCx` | `structfs_service::handles::HandleCx` |
+| `structfs_handles::conformance::X` | `structfs_service::handles::conformance::X` (the individual checks take a mint path) |
+| `structfs_handles::{Error, Path, Record, Value, Detached*}` re-exports | `structfs_core_store::X` |
+| (none) | `structfs_service::handles::{HandleConfig, Opened, Principal, Caller}` |
+| `structfs_service::{SupervisedProtocol, SupervisedHandle}` | removed: `HandleStore::with_config(p, HandleConfig::default().with_owner(owner).with_cleanup_timeout(t))` |
+| `structfs_service::TailRead` | `structfs_service::Page<Vec<u8>>` |
+| `structfs_profiles::{Profile, Implementation, Declaration}` | `structfs_state::profiles::{Profile, Implementation, Declaration}` |
+| `structfs_profiles::{Input, InputEnvelope, SessionStatus}` | `structfs_state::profiles::{Input, InputEnvelope, SessionStatus}` |
+| `structfs_profiles::{Phase, OperationStatus}` | `structfs_state::profiles::{Phase, OperationStatus}` |
+| `structfs_profiles::{Durability, CommitAck, Approval, ProcessRequest}` | `structfs_state::profiles::{Durability, CommitAck, Approval, ProcessRequest}` |
+| `structfs_profiles::{Profiled, HeadlessHost, Session, OperationHandle}` (`host` feature) | `structfs_state::profiles::{Profiled, HeadlessHost, Session, OperationHandle}` (`service` feature) |
+| `structfs_state::ChangePage { items, next, done }` | `structfs_state::ChangePage` = `Page<Change, Token>` (same fields) |
+| `structfs_state::SnapshotPage { token, items, next, done }` | `SnapshotPage { token, page: Page<Node> }`: read `page.page.items`, `page.page.next`, `page.page.done` |
+| featherweight-guest `profiles` feature, `featherweight_guest::profiles` | `state` feature; `featherweight_guest::profiles` (= `structfs_state::profiles`) |
+| facade `handles`, `structfs::handles::X` | facade `service`, `structfs::service::handles::X` |
+| facade `service` | facade `service-runtime` (portable `service` holds only handles and `Page`) |
+| facade `profiles`, `structfs::profiles::X` | facade `state`, `structfs::state::profiles::X` |
+
+`Profiled` did not move into `structfs-service`: it validates `Declaration`s,
+which live in `structfs-state`, and service does not depend on state.
+
+### Handle protocols
+
+`HandleProtocol::open` is asynchronous, gets the caller, and can answer with a
+typed fault instead of an error:
+
+```rust
+// 0.4
+fn open(&self, cx: HandleCx, request: Value) -> Result<Self::Handle, Error>;
+// 0.5
+fn open(&self, cx: HandleCx, request: Value) -> DetachedFuture<Opened<Self::Handle>>;
+//   Box::pin(async move { Ok(Opened::Handle(handle)) })
+//   Box::pin(async move { Ok(Opened::Fault(value)) })   // readable at the returned path
+```
+
+`cx.caller` names the `Principal` (and, with `runtime`, `cx.caller.call()` is
+the `CallContext`: owner, deadline, cancellation); `cx.admit(bytes)` takes the
+handle's budget slot and owner registration at your commit point (otherwise the
+store admits when `open` returns). The open runs when the mint future is
+polled, not when `write_detached` is called.
+
+`close_wait`/`close_complete` are gone. Put the "wait for the producer" half of
+cleanup in `HandleProtocol::join`. A store configured `with_owner` (or reached
+by an owner-bound caller) registers `close` + `join` with that owner, which is
+what `SupervisedProtocol` did; without an owner the release future awaits
+`join` and the entry is removed immediately. `HandleStore` confines handles to
+the principal that opened them: the detached store traits act as
+`Principal::ANONYMOUS`; use `read_as`/`write_as` with a `Caller` to name one.
+Budgets, faults, random ids, ageing and supervision come from `HandleConfig`.
+Random ids come from the OS CSPRNG (`getrandom`); on `wasm32-unknown-unknown`
+a store configured `with_random_ids` refuses to open handles, because that
+target has no randomness source without embedder configuration. Opens
+abandoned after `cx.admit` under an owner are finished by the owner, which
+then closes and joins the handle; before admission, or without an owner, an
+abandoned open future is simply dropped — so do the work that needs cleanup
+inside the future, after `admit`.
+
+### State wire changes
+
+A state view's outstanding handles are a `HandleStore`:
+
+| 0.4 | 0.5 |
+| --- | --- |
+| released/unknown/foreign `outstanding/{id}` reads `Reply::Error(Closed)` | reads absent (`None`); `StateClient` and the guest SDK still return `Fault::Closed` |
+| release: write Null to `outstanding/{id}/release` | write Null to `outstanding/{id}` (the old path is still accepted) |
+| non-Null write to `outstanding/{id}` | `Conflict` |
+| read `outstanding` | lists the view's live handles as `{"items": ["outstanding/{id}", …]}` |
+
+Page wire forms are unchanged. Every page is `structfs_service::Page`:
+
+```json
+{"items": [ ... ], "next": <cursor>, "done": false}
+```
+
+with a `u64` cursor for `OwnedTail` reads and snapshot pages, and a `Token`
+cursor for change pages. A snapshot page flattens its page beside the pinned
+snapshot's token: `{"token": {"epoch": "…", "revision": 3}, "items": [ … ],
+"next": 4, "done": true}`.
+
+### Renames and constructors
+
 | 0.4 | 0.5 |
 | --- | --- |
 | `Owner::cancel()` | `Owner::close()` |
@@ -111,10 +221,9 @@ use `structfs::typed`. `persist` still implies `typed`.
 | `Router::new(..)` returning `Arc` | `Router::shared(..)` (or `Arc::new(Router::new(..))`) |
 | `CallBudget::new(..)` returning `Arc` | `CallBudget::shared(..)` |
 | `State::new(..)` | `State::shared(..)` |
-| `structfs_service::CancelToken` | `structfs_handles::CancelToken` |
 | `structfs_profiles::Token` | `structfs_state::Token` |
 | `SyncBridge`, `sync-bridge` feature | removed; drive futures with your runtime |
-| `TailLog`/`TailPage`, handles `ByteStream` | `service::OwnedTail`, `DuplexStream` |
+| `TailLog`/`TailPage`, handles `ByteStream` | `service::OwnedTail`, `service::handles::DuplexStream` |
 
 `close()` requests cleanup without blocking and `join(timeout)` waits, with
 two exceptions: `StateHandle::close` is `async` and returns
@@ -135,8 +244,9 @@ Construct `#[non_exhaustive]` limit and schema types with `Default` plus
 
 Removed from service: `RetainedBytes` and `Lease::strong_count`. On the wire,
 a released supervised handle reads `Ok(None)`, a `HandleStore` write to a path
-that is not a handle path (or below an unknown handle) is `NotFound`, and
-`StreamReadiness` serializes `closed` instead of `released`.
+that is not a handle path, below an unknown handle, or (non-Null) to an
+unknown handle is `NotFound`, and `StreamReadiness` serializes `closed` instead
+of `released`.
 
 State handle ids are random decimal `u64`s and are visible only to the view and
 owner that opened them. Give each block or tenant its own `state.view()` (or
@@ -252,3 +362,82 @@ has its own `method` or `path` key, wrap it:
 - repl's public data types (`DefaultMount`, `DocsManifest`, `RedirectInfo`,
   `HelpStoreState`, `CommandSpec`, `InputLine`, `Output`, `PromptConfig`) and
   enums (`CommandResult`, `ContextError`) are `#[non_exhaustive]`.
+- Lens stores follow the read-consistency rule (every key a read lists reads
+  back beneath it; see `conformance::check_read_consistency`). Paths that
+  moved or changed shape:
+  - fs `meta/handles/{id}`: `at` links to `meta/handles/{id}/at` (0.4:
+    `handles/{id}/at`, which was never readable); new `meta` link; the
+    `encoding` link now resolves to a described entry.
+  - fs action paths (`open`, `stat`, `readdir`, `mkdir`, `rmdir`, `unlink`,
+    `rename`) now read as their schema instead of `None`.
+  - fs reads of an unknown handle id (`handles/{id}...`,
+    `meta/handles/{id}...`) are absent instead of `NotFound`; a malformed
+    `results/{name}` is `InvalidArgument` instead of absent (writes are
+    unchanged).
+  - sys `docs` gains `children` (the subsystem names).
+  - `read /ctx/registers` is a map from register name to a Reference
+    (`{"alpha": {"path": "alpha", "type": {"name": "register"}}}`) instead of
+    an array of names. Take the keys (`StoreContext::list_registers` does);
+    `ls` and `read_children` are unchanged for plain names.
+  - `read /ctx/help` is a map from topic to a Reference to the topic's
+    address, `PathComponent::encode(topic)` (`{"ctx/sys": {"path":
+    "_N_…", "type": {"name": "help-topic"}}}`) instead of an array of topic
+    names. Both `/ctx/help/{spelling}` and `/ctx/help/ctx/sys` read the
+    docs through redirects (an unmounted `HelpStore` answers the spelled
+    address with a `{title, description?, path}` summary). A mount whose
+    help address would be `meta` or `search` gets no redirect and is no
+    topic; `HelpStoreState::index_docs`/`register_redirect` return
+    `Result` and refuse those names. `RegisterStore::set` returns `Result`
+    and, like writes, refuses a register named `docs`.
+  - `read /ctx/mounts` is a map from mount name to config instead of an
+    array of `{path, config}`: iterate the map's entries. A name like
+    `ctx/sys` is keyed and listed by name but read at its spelling
+    (`/ctx/mounts/{encode("ctx/sys")}`; `/ctx/mounts/ctx/sys` still works);
+    `ls /ctx/mounts` shows `ctx/sys (_N_…)`. Writes resolve names the same
+    way (`MountStore::mount_name_of`): when `data` is mounted,
+    `write /ctx/mounts/data/x …` is `InvalidArgument` (write the spelling of
+    `data/x` instead), and mount names starting with `_N_` are refused.
+  - `read /ctx/help/meta` is redirect info keyed by topic instead of an
+    array; one topic is `meta/{encode(topic)}[/field]` (`meta/{n}` and
+    0.4's first-component lookup are gone).
+  - help `search` (no query) reads as a usage string instead of an
+    `{error, usage}` map. `search/{query}` takes one component; later
+    components navigate the result (`search/time/count`), so 0.4's
+    `search/ctx/sys` (query `ctx/sys`) is now `search/{encoded}` with the
+    query spelled by `PathComponent::encode`.
+- Key addressing: `Value::get`/`set`/`remove`/`get_mut` and `MemoryStore`
+  address map key `k` only by `PathComponent::encode(k)`. A literal key that
+  starts with `_N_` is no longer reached by that literal component (use
+  `encode`), a `_N_` component that is no key's spelling addresses nothing
+  (`set` rejects it), and `read_children` (so `read_children_typed`, and
+  `ls`'s capture) returns spellings, not raw keys: recover a key with
+  `PathComponent::key_of(name)`.
+- **Persisted trees with literal `_N_…` keys.** In 0.4 a write through an
+  encoded component (`files/_N_my_file__…`, as featherweight-wasi file names
+  are spelled) stored the spelling itself as the key. In 0.5 the same path
+  addresses the *decoded* key (`my-file`), so a tree persisted by 0.4
+  (`JsonFileBacking`, `local` mounts, snapshots) is no longer reached by the
+  paths that wrote it. Decode the keys once, before first use:
+
+  ```rust
+  use structfs_core_store::{PathComponent, Value};
+
+  fn decode_keys(value: Value) -> Value {
+      match value {
+          Value::Map(map) => Value::Map(
+              map.into_iter()
+                  .map(|(key, child)| {
+                      let key = PathComponent::key_of(&key)
+                          .map(|k| k.into_owned())
+                          .unwrap_or(key);
+                      (key, decode_keys(child))
+                  })
+                  .collect(),
+          ),
+          Value::Array(items) => Value::Array(items.into_iter().map(decode_keys).collect()),
+          other => other,
+      }
+  }
+  ```
+
+  Keys that were plain components are unchanged by this.

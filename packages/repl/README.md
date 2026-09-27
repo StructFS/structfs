@@ -65,7 +65,16 @@ confined to a directory. Embedders that need confinement use
 ## Mount types
 
 Write a config to `/ctx/mounts/<name>` to mount a store at `/<name>`;
-write `null` to unmount.
+write `null` to unmount. `read /ctx/mounts` is a map from mount name to
+config. Names that are not one path component (`ctx/sys`) are listed, and
+read, by their `PathComponent::encode` spelling (`ls` shows both, e.g.
+`ctx/sys (_N_…)`); `/ctx/mounts/ctx/sys` also still reads the config.
+
+Listings keyed by name are maps: `read /ctx/registers` maps each register
+to a link, `read /ctx/help` maps each topic to a link to its docs (at the
+topic's spelled address). The names `meta` and `search` (help) and `docs`
+(registers) are reserved: a mount at `/meta` is no help topic, and a
+register named `docs` is refused.
 
 | `type` | Fields | Store |
 |--------|--------|-------|

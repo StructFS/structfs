@@ -13,8 +13,7 @@ categories = ["wasm", "virtualization", "asynchronous"]
 [dependencies]
 structfs-core-store = { workspace = true, features = ["async"] }
 structfs-serde-store = { workspace = true }
-structfs-handles = { workspace = true }
-structfs-service = { workspace = true }
+structfs-service = { workspace = true, features = ["runtime"] }
 bytes = "1.9"
 async-trait = { workspace = true }
 

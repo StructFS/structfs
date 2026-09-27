@@ -3,7 +3,7 @@
 //! retention to their minimum cursor. Disconnect removes a reader explicitly;
 //! it must not silently evict unread items from another reader's history.
 use std::{collections::BTreeMap, io::Write, time::Duration};
-use structfs_handles::CancelToken;
+use structfs_service::handles::CancelToken;
 use structfs_service::{CleanupSupervisor, OwnedTail, OwnerLimits};
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Event {

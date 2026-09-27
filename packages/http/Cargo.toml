@@ -16,7 +16,7 @@ streaming = ["dep:reqwest", "dep:bytes"]
 blocking = [
     "dep:reqwest",
     "reqwest/blocking",
-    "dep:structfs-handles",
+    "dep:structfs-service",
     "dep:structfs-serde-store",
     "dep:collection_literals",
     "dep:tokio",
@@ -25,7 +25,8 @@ blocking = [
 [dependencies]
 structfs-core-store = { workspace = true, features = ["async"] }
 structfs-serde-store = { workspace = true, optional = true }
-structfs-handles = { workspace = true, optional = true }
+# Only the portable handle store: the broker owns its own runtime.
+structfs-service = { workspace = true, optional = true }
 
 serde = { workspace = true }
 serde_json = { workspace = true }

@@ -5,6 +5,15 @@ candidate. It builds on the first letter's work; publication remains separate.
 
 ## Handle release
 
+> **Superseded in 0.5:** `structfs-handles` merged into `structfs-service`
+> (`structfs_service::handles`), and owner supervision moved into
+> `HandleStore` itself (`HandleConfig::with_owner`, or an owner-bound caller).
+> `close_wait`/`close_complete` and `SupervisedProtocol` are gone; the owner
+> runs `close` then `HandleProtocol::join`. The semantics below — early
+> inaccessibility, shared waits for repeated releases, tombstones until the
+> owner reports completion, the open-time registration handoff, panic
+> reporting — are unchanged. See [migration-0.5](../migration-0.5.md).
+
 `HandleStore` makes a released handle inaccessible immediately and requests
 `HandleProtocol::close` once. The Null-write future then awaits `close_wait`.
 Repeated/concurrent releases wait for the same cleanup. Abandoning a future does

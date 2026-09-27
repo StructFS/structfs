@@ -1,8 +1,13 @@
 //! A store that manages mounts through read/write operations.
 //!
 //! This store exposes mount management through the StructFS interface itself:
-//! - Read `/ctx/mounts` to list all mounts
-//! - Write to `/ctx/mounts/<name>` to create a mount at `/<name>`
+//! - Read `/ctx/mounts` to list all mounts: a map from mount name to config
+//!   (`null` for stores mounted without one)
+//! - Read `/ctx/mounts/<spelling>` for one config, the name spelled by
+//!   `PathComponent::encode` (`ctx/sys` also reads at `/ctx/mounts/ctx/sys`,
+//!   an unlisted alias that never shadows a listed spelling)
+//! - Write to `/ctx/mounts/<name>` to create a mount at `/<name>` (either
+//!   form of the name)
 //! - Write `null` to `/ctx/mounts/<name>` to unmount
 //!
 //! `MountStore` owns only the mechanism. What a mount configuration looks
@@ -12,16 +17,18 @@
 //! store. The REPL's factory, for example, accepts maps such as
 //! `{"type": "memory"}`.
 //!
-//! Every mount also registers a read-only redirect from `ctx/help/<name>`
-//! to `<name>/docs` (the docs protocol), so `read /ctx/help/<name>` reaches
-//! the store's own documentation. Mounting never reads the store: whether
-//! docs exist is discovered by the first read through the redirect.
+//! Every mount also registers a read-only redirect from
+//! `ctx/help/<spelling>` (and from `ctx/help/<name>` at the name's own path,
+//! when that differs) to `<name>/docs` (the docs protocol), so the help
+//! topic's listed address reaches the store's own documentation. Names
+//! whose help address would land on [`HELP_RESERVED`] get no redirect there.
+//! Mounting never reads the store: whether docs exist is discovered by the
+//! first read through the redirect.
 
-use collection_literals::btree;
 use std::collections::BTreeMap;
 
 use crate::overlay_store::{OverlayStore, RedirectMode, StoreBox};
-use crate::{path, Error, Path, Reader, Record, Value, Writer};
+use crate::{path, Error, Path, PathComponent, Reader, Record, Value, Writer};
 
 /// Creates stores from mount configurations and defines their wire form.
 ///
@@ -60,6 +67,12 @@ pub struct MountStore<F: StoreFactory> {
 
 const MOUNTS_PREFIX: [&str; 2] = ["ctx", "mounts"];
 
+/// The names under `ctx/help` that the help lens serves itself (`meta`,
+/// `search`). A mount whose help address would start with one gets no
+/// redirect there: a mount at `/meta` is not a help topic, and one at
+/// `/search/x` is a topic only through its spelled address.
+pub const HELP_RESERVED: [&str; 2] = ["meta", "search"];
+
 impl<F: StoreFactory> MountStore<F> {
     pub fn new(factory: F) -> Self {
         Self {
@@ -95,9 +108,19 @@ impl<F: StoreFactory> MountStore<F> {
 
     /// Validate `name` as a mount path and check it is free. Names are
     /// compared as normalized paths, so `a/` and `a` are the same mount.
+    ///
+    /// A name that is itself a `_N_` spelling (`PathComponent::key_of(name)`
+    /// is not the name) is `InvalidArgument`: its help alias could equal
+    /// another mount's spelled help address.
     fn reserve(&self, name: &str) -> Result<Path, Error> {
         let mount_path = Path::parse(name)?;
         let key = mount_path.to_string();
+        if PathComponent::key_of(&key).as_deref() != Some(key.as_str()) {
+            return Err(Error::invalid_argument(format!(
+                "'{key}' is spelled like an encoded name; mount names may not \
+                 start with `_N_`"
+            )));
+        }
         if self.mounts.contains_key(&key) {
             return Err(Error::conflict(format!("'{key}' is already mounted")));
         }
@@ -110,19 +133,46 @@ impl<F: StoreFactory> MountStore<F> {
         self.overlay.mount_boxed(mount_path.clone(), store);
         self.mounts.insert(name.clone(), config);
 
-        // `ctx/help/<name>` -> `<name>/docs`. Registered without reading the
-        // store: a mount must not perform operations on the store it mounts.
-        // (Mounting at `ctx` or `ctx/help` itself would alias the help tree
-        // onto itself, so those names get no redirect.)
+        // `ctx/help/<spelling>` -> `<name>/docs`, plus `ctx/help/<name...>`
+        // at the name's own path when that differs. Registered without
+        // reading the store: a mount must not perform operations on the
+        // store it mounts. (Mounting at `ctx` or `ctx/help` itself would
+        // alias the help tree onto itself, so those names get no redirect,
+        // and neither does an address that would land on a path the help
+        // lens serves itself, `HELP_RESERVED`.)
         let help_prefix = path!("ctx/help");
-        if !help_prefix.has_prefix(&mount_path) {
+        if help_prefix.has_prefix(&mount_path) {
+            return;
+        }
+        let docs = mount_path.join(&path!("docs"));
+        let spelled = help_prefix.child(PathComponent::encode(&name));
+        let at_path = help_prefix.join(&mount_path);
+        let mut addresses = vec![spelled];
+        if at_path != addresses[0] {
+            addresses.push(at_path);
+        }
+        for from in addresses {
+            if HELP_RESERVED.contains(&&from[2]) {
+                continue;
+            }
             self.overlay.add_redirect(
-                help_prefix.join(&mount_path),
-                mount_path.join(&path!("docs")),
+                from,
+                docs.clone(),
                 RedirectMode::ReadOnly,
-                Some(name),
+                Some(name.clone()),
             );
         }
+    }
+
+    /// The help redirect that makes `name` a help topic: the one at the
+    /// topic's listed address, `ctx/help/{PathComponent::encode(name)}`.
+    /// `None` when the name gets no redirect (see [`HELP_RESERVED`]).
+    pub fn help_redirect(&self, name: &str) -> Option<(Path, Path, RedirectMode)> {
+        let spelled =
+            path!("ctx/help").child(PathComponent::encode(&Path::parse(name).ok()?.to_string()));
+        self.list_redirects()
+            .into_iter()
+            .find(|(from, _, _)| *from == spelled)
     }
 
     /// Unmount the store at `name`, along with any redirects it created.
@@ -176,53 +226,87 @@ impl<F: StoreFactory> MountStore<F> {
         path.len() >= 2 && &path[0] == MOUNTS_PREFIX[0] && &path[1] == MOUNTS_PREFIX[1]
     }
 
-    fn get_mount_name(path: &Path) -> Option<String> {
-        if path.len() >= 3 && &path[0] == MOUNTS_PREFIX[0] && &path[1] == MOUNTS_PREFIX[1] {
-            Some(path.slice(2, path.len()).to_string())
-        } else {
-            None
+    /// The mount name a write to `path` under `ctx/mounts` addresses, or
+    /// `None` when `path` is not beneath `ctx/mounts/`.
+    ///
+    /// One component is a spelled name (`PathComponent::encode`, so
+    /// `ctx/sys` may be written as its spelling); several components are
+    /// the name's own path (`ctx/mounts/ctx/sys`). Writes follow the same
+    /// precedence as reads: a multi-segment path whose first component
+    /// spells an existing mount addresses that mount's config, not a mount,
+    /// so it is `InvalidArgument` (use the spelling). Callers that track
+    /// mounts by name (help topics) use this to name what a write mounted.
+    pub fn mount_name_of(&self, path: &Path) -> Result<Option<String>, Error> {
+        if !(path.len() >= 3 && &path[0] == MOUNTS_PREFIX[0] && &path[1] == MOUNTS_PREFIX[1]) {
+            return Ok(None);
         }
+        let first = PathComponent::key_of(&path[2]).ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "'{}' is not the PathComponent::encode spelling of a mount name",
+                &path[2]
+            ))
+        })?;
+        if path.len() == 3 {
+            return Ok(Some(first.into_owned()));
+        }
+        let name = path.slice(2, path.len()).to_string();
+        if self.mounts.contains_key(first.as_ref()) {
+            return Err(Error::invalid_argument(format!(
+                "ctx/mounts/{} addresses the config of mount '{first}'; write the \
+                 mount '{name}' at ctx/mounts/{}",
+                path.slice(2, path.len()),
+                PathComponent::encode(&name)
+            )));
+        }
+        Ok(Some(name))
     }
 
-    /// The mount listing as a Value: `[{"path": name, "config": {...}|null}]`.
+    /// The mount listing as a Value: `{name: config|null}`, each name
+    /// addressed by its `PathComponent::encode` spelling.
     fn mounts_to_value(&self) -> Result<Value, Error> {
-        let arr = self
+        let map = self
             .mounts
             .iter()
-            .map(|(path, config)| {
-                Ok(Value::Map(btree! {
-                    "path".to_string() => Value::String(path.clone()),
-                    "config".to_string() => self.encode(config.as_ref())?,
-                }))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        Ok(Value::Array(arr))
+            .map(|(name, config)| Ok((name.clone(), self.encode(config.as_ref())?)))
+            .collect::<Result<BTreeMap<_, _>, Error>>()?;
+        Ok(Value::Map(map))
     }
 
     /// The value served at `ctx/mounts...`, if `from` addresses that tree.
+    ///
+    /// `ctx/mounts/{spelling}[/...]` reads a config (and navigates into it).
+    /// A multi-segment name is also readable at its own path
+    /// (`ctx/mounts/ctx/sys`), an unlisted alias consulted only when the
+    /// first component names no mount, so it never shadows a listed
+    /// spelling.
     fn read_mounts_value(&self, from: &Path) -> Option<Result<Option<Value>, Error>> {
         if !Self::is_mounts_path(from) {
             return None;
         }
-        if from.len() == 2 {
-            return Some(self.mounts_to_value().map(Some));
+        let listing = match self.mounts_to_value() {
+            Ok(listing) => listing,
+            Err(e) => return Some(Err(e)),
+        };
+        let within = from.slice(2, from.len());
+        if let Some(value) = listing.get(&within) {
+            return Some(Ok(Some(value.clone())));
         }
-        let name = Self::get_mount_name(from)?;
+        let first_is_mount = PathComponent::key_of(&within[0])
+            .is_some_and(|name| self.mounts.contains_key(name.as_ref()));
+        if first_is_mount {
+            return Some(Ok(None));
+        }
         Some(
             self.mounts
-                .get(&name)
+                .get(&within.to_string())
                 .map(|config| self.encode(config.as_ref()))
                 .transpose(),
         )
     }
 
-    /// Child names under `ctx/mounts...`, if `from` addresses that tree.
-    /// The listing's children are the mount names (which may contain `/`),
-    /// not array indices; a config's children are its keys.
+    /// Child names under `ctx/mounts...`, if `from` addresses that tree:
+    /// the spellings of the mount names, then a config's keys.
     fn mounts_children(&self, from: &Path) -> Option<Result<Option<Vec<String>>, Error>> {
-        if Self::is_mounts_path(from) && from.len() == 2 {
-            return Some(Ok(Some(self.mounts.keys().cloned().collect())));
-        }
         self.read_mounts_value(from)
             .map(|value| value.map(|value| value.as_ref().map(crate::children::names_of_value)))
     }
@@ -265,7 +349,7 @@ impl<F: StoreFactory> Writer for MountStore<F> {
     fn write(&mut self, destination: &Path, data: Record) -> Result<Path, Error> {
         if Self::is_mounts_path(destination) {
             // Handle writes to /ctx/mounts/*
-            let Some(name) = Self::get_mount_name(destination) else {
+            let Some(name) = self.mount_name_of(destination)? else {
                 return Err(Error::permission_denied(
                     "cannot write directly to ctx/mounts; write a config to ctx/mounts/<name>",
                 ));
@@ -292,6 +376,7 @@ impl<F: StoreFactory> Writer for MountStore<F> {
 mod tests {
     use super::*;
     use crate::{path, MemoryStore, NoCodec};
+    use collection_literals::btree;
 
     /// A config the tests' factories understand: any map with a string
     /// `type`. The mechanism never looks inside it.
@@ -372,12 +457,13 @@ mod tests {
         let record = store.read(&path!("ctx/mounts")).unwrap().unwrap();
         let value = record.into_value(&NoCodec).unwrap();
 
-        match value {
-            Value::Array(arr) => {
-                assert_eq!(arr.len(), 2);
-            }
-            _ => panic!("expected array"),
-        }
+        assert_eq!(
+            value,
+            Value::Map(btree! {
+                "data".to_string() => memory().0,
+                "local".to_string() => local("/tmp").0,
+            })
+        );
         assert_eq!(
             store.list_mounts(),
             vec![
@@ -619,6 +705,112 @@ mod tests {
     }
 
     #[test]
+    fn multi_segment_and_reserved_names_get_the_right_help_redirects() {
+        let mut store = MountStore::new(TestFactory);
+        store.mount("ctx/sys", memory()).unwrap();
+        store.mount("meta", memory()).unwrap();
+        store.mount("search/x", memory()).unwrap();
+        let spelled = |name: &str| path!("ctx/help").child(PathComponent::encode(name));
+        let from: Vec<Path> = store
+            .list_redirects()
+            .into_iter()
+            .map(|(from, _, _)| from)
+            .collect();
+        // `ctx/sys`: its listed (spelled) address and its own path.
+        assert!(from.contains(&spelled("ctx/sys")));
+        assert!(from.contains(&path!("ctx/help/ctx/sys")));
+        // `meta` would shadow the help lens: no redirect, no topic.
+        assert!(!from.contains(&path!("ctx/help/meta")));
+        assert!(store.help_redirect("meta").is_none());
+        // `search/x` is a topic only through its spelling.
+        assert!(from.contains(&spelled("search/x")));
+        assert!(!from.contains(&path!("ctx/help/search/x")));
+        assert_eq!(
+            store.help_redirect("ctx/sys").map(|(_, to, _)| to),
+            Some(path!("ctx/sys/docs"))
+        );
+        store.unmount("ctx/sys").unwrap();
+        assert!(store.help_redirect("ctx/sys").is_none());
+        assert!(!store
+            .list_redirects()
+            .iter()
+            .any(|(from, _, _)| *from == path!("ctx/help/ctx/sys")));
+    }
+
+    #[test]
+    fn mounts_listing_is_read_consistent_and_keyed_by_spelling() {
+        let mut store = MountStore::new(TestFactory);
+        store.mount("data", memory()).unwrap();
+        store.mount("ctx/sys", local("/tmp")).unwrap();
+        store
+            .mount_store("bare", Box::new(MemoryStore::new()))
+            .unwrap();
+        crate::conformance::check_read_consistency(&mut store, &path!("ctx/mounts"), 4);
+
+        let spelled = path!("ctx/mounts").child(PathComponent::encode("ctx/sys"));
+        let read = |store: &mut MountStore<TestFactory>, at: &Path| {
+            store.read(at).unwrap().and_then(|r| r.as_value().cloned())
+        };
+        assert_eq!(read(&mut store, &spelled), Some(local("/tmp").0));
+        assert_eq!(
+            read(&mut store, &spelled.join(&path!("type"))),
+            Some(Value::from("local"))
+        );
+        // The multi-segment path is an unlisted alias for the same config.
+        assert_eq!(
+            read(&mut store, &path!("ctx/mounts/ctx/sys")),
+            Some(local("/tmp").0)
+        );
+        // No index addressing.
+        assert_eq!(read(&mut store, &path!("ctx/mounts/0")), None);
+        let mut names = store.read_children(&path!("ctx/mounts")).unwrap().unwrap();
+        names.sort();
+        let mut expected = vec![
+            "bare".to_string(),
+            "data".into(),
+            PathComponent::encode("ctx/sys").into_string(),
+        ];
+        expected.sort();
+        assert_eq!(names, expected);
+
+        // A listed spelling wins over an alias: with `data` mounted,
+        // `ctx/mounts/data/type` is data's config field, not a mount
+        // named `data/type`.
+        store.mount("data/type", memory()).unwrap();
+        assert_eq!(
+            read(&mut store, &path!("ctx/mounts/data/type")),
+            Some(Value::from("memory"))
+        );
+        // Writes follow the same precedence: the alias cannot unmount
+        // `data/type` while it reads as data's config field...
+        assert!(matches!(
+            store.write(&path!("ctx/mounts/data/type"), Record::parsed(Value::Null)),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(store
+            .list_mounts()
+            .iter()
+            .any(|(name, _)| name == "data/type"));
+        // ...the spelling can.
+        let data_type = path!("ctx/mounts").child(PathComponent::encode("data/type"));
+        store
+            .write(&data_type, Record::parsed(Value::Null))
+            .unwrap();
+        assert!(!store
+            .list_mounts()
+            .iter()
+            .any(|(name, _)| name == "data/type"));
+
+        // Unmounting through the spelling reaches the multi-segment mount.
+        store.write(&spelled, Record::parsed(Value::Null)).unwrap();
+        assert!(read(&mut store, &spelled).is_none());
+        assert!(matches!(
+            store.write(&path!("ctx/mounts/_N_bogus"), Record::parsed(memory().0)),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
     fn mounting_the_help_tree_itself_adds_no_self_redirect() {
         let mut store = MountStore::new(TestFactory);
         store
@@ -771,13 +963,13 @@ mod tests {
             .mount_store("nested/name", Box::new(MemoryStore::new()))
             .unwrap();
 
-        // The listing's children are mount names, not array indices.
+        // The listing's children are the mount names' spellings.
         assert_eq!(
             store.read_children(&path!("ctx/mounts")).unwrap(),
             Some(vec![
                 "a".to_string(),
                 "b".to_string(),
-                "nested/name".to_string()
+                PathComponent::encode("nested/name").into_string(),
             ])
         );
         let page = store
@@ -840,24 +1032,53 @@ mod tests {
     }
 
     #[test]
-    fn get_mount_name_variations() {
-        // Test the get_mount_name helper
+    fn mount_name_of_variations() {
+        let mut store = MountStore::new(TestFactory);
+        let name = |store: &MountStore<TestFactory>, p: Path| store.mount_name_of(&p).unwrap();
         assert_eq!(
-            MountStore::<TestFactory>::get_mount_name(&path!("ctx/mounts/foo")),
+            name(&store, path!("ctx/mounts/foo")),
             Some("foo".to_string())
         );
         assert_eq!(
-            MountStore::<TestFactory>::get_mount_name(&path!("ctx/mounts/foo/bar")),
+            name(&store, path!("ctx/mounts/foo/bar")),
             Some("foo/bar".to_string())
         );
-        assert_eq!(
-            MountStore::<TestFactory>::get_mount_name(&path!("ctx/mounts")),
-            None
-        );
-        assert_eq!(
-            MountStore::<TestFactory>::get_mount_name(&path!("ctx")),
-            None
-        );
+        let spelled = path!("ctx/mounts").child(PathComponent::encode("foo/bar"));
+        assert_eq!(name(&store, spelled), Some("foo/bar".to_string()));
+        assert_eq!(name(&store, path!("ctx/mounts")), None);
+        assert_eq!(name(&store, path!("ctx")), None);
+        assert!(store.mount_name_of(&path!("ctx/mounts/_N_bogus")).is_err());
+        // Once `foo` is mounted, `ctx/mounts/foo/bar` is foo's config field,
+        // for writes as for reads.
+        store.mount("foo", memory()).unwrap();
+        assert!(matches!(
+            store.mount_name_of(&path!("ctx/mounts/foo/bar")),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn names_spelled_like_encodings_are_refused() {
+        let mut store = MountStore::new(TestFactory);
+        let spelling = PathComponent::encode("a-b").into_string();
+        for name in [spelling.as_str(), "_N_bogus"] {
+            assert!(
+                matches!(
+                    store.mount(name, memory()),
+                    Err(Error::InvalidArgument { .. })
+                ),
+                "{name}"
+            );
+        }
+        // Through the listing, the spelling names the decoded mount instead.
+        assert!(matches!(
+            store.write(
+                &path!("ctx/mounts").child(PathComponent::encode(&spelling)),
+                Record::parsed(memory().0)
+            ),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(store.list_mounts().is_empty());
     }
 
     #[test]

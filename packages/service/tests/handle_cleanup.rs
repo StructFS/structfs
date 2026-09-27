@@ -1,3 +1,8 @@
+//! Owner-supervised handle cleanup, built into `HandleStore`: a handle opened
+//! in a store configured with an owner registers `close` + `join` with that
+//! owner, so cleanup is joined even when release futures, or the store
+//! itself, are dropped.
+#![cfg(feature = "runtime")]
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -8,8 +13,10 @@ use std::{
 use structfs_core_store::{
     path, DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record, Value,
 };
-use structfs_handles::{CancelToken, HandleCx, HandleProtocol, HandleStore};
-use structfs_service::{CleanupSupervisor, OwnerLimits, SupervisedProtocol};
+use structfs_service::handles::{
+    CancelToken, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
+};
+use structfs_service::{CleanupSupervisor, OwnerHandle, OwnerLimits};
 #[derive(Default)]
 struct Protocol {
     release: Arc<tokio::sync::Notify>,
@@ -30,9 +37,8 @@ impl Drop for Resource {
         self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
-impl HandleProtocol for Protocol {
-    type Handle = Handle;
-    fn open(&self, cx: HandleCx, _: Value) -> Result<Handle, Error> {
+impl Protocol {
+    fn start(&self, cx: HandleCx) -> Handle {
         self.alive.fetch_add(1, Ordering::SeqCst);
         let resource = Resource(self.alive.clone());
         let cancel = cx.cancel.clone();
@@ -48,15 +54,33 @@ impl HandleProtocol for Protocol {
                 Ok(())
             }
         });
-        Ok(Handle {
+        Handle {
             terminal: self.terminal.clone(),
             cancel: cx.cancel,
             task: Mutex::new(Some(task)),
-        })
+        }
+    }
+}
+impl HandleProtocol for Protocol {
+    type Handle = Handle;
+    fn open(&self, cx: HandleCx, _: Value) -> DetachedFuture<Opened<Handle>> {
+        let handle = self.start(cx);
+        Box::pin(async move { Ok(Opened::Handle(handle)) })
     }
     fn close(&self, _: Arc<Handle>) {
         self.close_calls.fetch_add(1, Ordering::SeqCst);
         assert!(!self.panic_on_close, "injected shutdown-hook panic");
+    }
+    fn join(&self, h: Arc<Handle>) -> DetachedFuture<()> {
+        Box::pin(async move {
+            let task = h.task.lock().unwrap().take();
+            let Some(task) = task else { return Ok(()) };
+            let result = task
+                .await
+                .map_err(|e| Error::store("producer", "join", e.to_string()));
+            h.terminal.store(true, Ordering::SeqCst);
+            result?
+        })
     }
     fn read(&self, h: Arc<Handle>, _: Path) -> DetachedFuture<Option<Record>> {
         Box::pin(async move {
@@ -68,13 +92,17 @@ impl HandleProtocol for Protocol {
         Box::pin(async { Ok(path) })
     }
 }
-async fn join(h: Arc<Handle>) -> Result<(), Error> {
-    let task = h.task.lock().unwrap().take().unwrap();
-    let result = task
-        .await
-        .map_err(|e| Error::store("producer", "join", e.to_string()));
-    h.terminal.store(true, Ordering::SeqCst);
-    result?
+fn supervised<P: HandleProtocol>(
+    protocol: P,
+    owner: OwnerHandle,
+    timeout: Duration,
+) -> HandleStore<P> {
+    HandleStore::with_config(
+        protocol,
+        HandleConfig::default()
+            .with_owner(owner)
+            .with_cleanup_timeout(timeout),
+    )
 }
 async fn assert_pending<F: std::future::Future + Unpin>(future: &mut F) {
     std::future::poll_fn(|cx| {
@@ -91,7 +119,7 @@ async fn release_waits_for_resources_and_repeated_release_and_abandonment_are_sa
     let alive = Arc::new(AtomicUsize::new(0));
     let terminal = Arc::new(AtomicBool::new(false));
     let close_calls = Arc::new(AtomicUsize::new(0));
-    let mut store = HandleStore::new(SupervisedProtocol::new(
+    let mut store = supervised(
         Protocol {
             release: release.clone(),
             alive: alive.clone(),
@@ -102,8 +130,7 @@ async fn release_waits_for_resources_and_repeated_release_and_abandonment_are_sa
         },
         owner.handle(),
         Duration::from_millis(10),
-        join,
-    ));
+    );
     let handle = store
         .write_detached(&path!(""), Record::parsed(Value::Null))
         .await
@@ -117,6 +144,7 @@ async fn release_waits_for_resources_and_repeated_release_and_abandonment_are_sa
     assert!(parked.await.is_err());
     assert_eq!(store.live_handles(), 0);
     assert!(store.read_detached(&handle).await.unwrap().is_none());
+    // Pending cleanup remains visible to repeated releases.
     assert!(store
         .write_detached(&handle, Record::parsed(Value::Null))
         .await
@@ -145,7 +173,7 @@ async fn final_store_drop_retains_cleanup_and_reports_producer_failure() {
         let owner = supervisor.owner(OwnerLimits::default()).unwrap();
         let release = Arc::new(tokio::sync::Notify::new());
         let alive = Arc::new(AtomicUsize::new(0));
-        let mut store = HandleStore::new(SupervisedProtocol::new(
+        let mut store = supervised(
             Protocol {
                 release: release.clone(),
                 alive: alive.clone(),
@@ -154,8 +182,7 @@ async fn final_store_drop_retains_cleanup_and_reports_producer_failure() {
             },
             owner.handle(),
             Duration::from_millis(10),
-            join,
-        ));
+        );
         store
             .write_detached(&path!(""), Record::parsed(Value::Null))
             .await
@@ -188,7 +215,7 @@ async fn shutdown_hook_panic_still_joins_and_publishes_terminal_state() {
     let terminal = Arc::new(AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
     let alive = Arc::new(AtomicUsize::new(0));
-    let mut store = HandleStore::new(SupervisedProtocol::new(
+    let mut store = supervised(
         Protocol {
             terminal: terminal.clone(),
             release: release.clone(),
@@ -198,8 +225,7 @@ async fn shutdown_hook_panic_still_joins_and_publishes_terminal_state() {
         },
         owner.handle(),
         Duration::from_millis(50),
-        join,
-    ));
+    );
     let handle = store
         .write_detached(&path!(""), Record::parsed(Value::Null))
         .await
@@ -222,6 +248,8 @@ async fn shutdown_hook_panic_still_joins_and_publishes_terminal_state() {
 
 #[tokio::test]
 async fn owner_close_during_open_does_not_block_executor_and_joins_late_handle() {
+    /// Admits (registering cleanup with the owner) and then blocks, so the
+    /// owner can close while the open is still in progress.
     struct Opening {
         protocol: Protocol,
         entered: Arc<tokio::sync::Notify>,
@@ -229,7 +257,10 @@ async fn owner_close_during_open_does_not_block_executor_and_joins_late_handle()
     }
     impl HandleProtocol for Opening {
         type Handle = Handle;
-        fn open(&self, cx: HandleCx, request: Value) -> Result<Handle, Error> {
+        fn open(&self, cx: HandleCx, request: Value) -> DetachedFuture<Opened<Handle>> {
+            if let Err(error) = cx.admit(0) {
+                return Box::pin(async move { Err(error) });
+            }
             self.entered.notify_one();
             self.proceed
                 .lock()
@@ -247,6 +278,9 @@ async fn owner_close_during_open_does_not_block_executor_and_joins_late_handle()
         fn close(&self, h: Arc<Handle>) {
             self.protocol.close(h);
         }
+        fn join(&self, h: Arc<Handle>) -> DetachedFuture<()> {
+            self.protocol.join(h)
+        }
     }
     let supervisor = CleanupSupervisor::new(1).unwrap();
     let owner = supervisor.owner(OwnerLimits::default()).unwrap();
@@ -254,7 +288,7 @@ async fn owner_close_during_open_does_not_block_executor_and_joins_late_handle()
     let terminal = Arc::new(AtomicBool::new(false));
     let release = Arc::new(tokio::sync::Notify::new());
     let (proceed, receiver) = std::sync::mpsc::channel();
-    let protocol = SupervisedProtocol::new(
+    let mut store = supervised(
         Opening {
             protocol: Protocol {
                 terminal: terminal.clone(),
@@ -266,25 +300,24 @@ async fn owner_close_during_open_does_not_block_executor_and_joins_late_handle()
         },
         owner.handle(),
         Duration::from_secs(1),
-        join,
     );
-    let opening = tokio::task::spawn_blocking(move || {
-        let mut store = HandleStore::new(protocol);
-        let delivery = store.write_detached(&path!(""), Record::parsed(Value::Null));
-        (store, delivery)
-    });
+    // Opens run when polled; drive this one on a blocking thread so the open
+    // can block without stalling the test's executor.
+    let delivery = store.write_detached(&path!(""), Record::parsed(Value::Null));
+    let runtime = tokio::runtime::Handle::current();
+    let opening = tokio::task::spawn_blocking(move || runtime.block_on(delivery));
     entered.notified().await;
     let start = std::time::Instant::now();
     let report = owner.join(Duration::from_millis(20)).await;
-    // The old blocking handoff stalls this current-thread executor until the
+    // A blocking handoff would stall this current-thread executor until the
     // opening watchdog expires. The async handoff leaves timers runnable.
     assert!(start.elapsed() < Duration::from_secs(1));
     assert!(!report.is_quiescent());
     proceed.send(()).unwrap();
-    let (mut store, delivery) = opening.await.unwrap();
-    let handle = delivery.await.unwrap(); // the late allocation still lands
-                                          // The owner closed during `open`, so the store must agree the handle is
-                                          // gone: not listed, and reads report absence rather than `Cancelled`.
+    // The late allocation still lands.
+    let handle = opening.await.unwrap().unwrap();
+    // The owner closed during `open`, so the store must agree the handle is
+    // gone: not listed, and reads report absence rather than `Cancelled`.
     assert_eq!(store.live_handles(), 0);
     assert!(store.read_detached(&handle).await.unwrap().is_none());
     drop(store);

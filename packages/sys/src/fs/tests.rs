@@ -146,6 +146,12 @@ fn offsets_lengths_and_position() {
     let (_dir, file) = fixture("digits", "0123456789");
     let mut store = FsStore::new();
     let handle = open(&mut store, os(&file), "readwrite", Some("utf8"));
+    let position = handle.join(&path!("position"));
+    assert_eq!(
+        read(&mut store, &position),
+        Some(req(&[("position", Value::Integer(0))])),
+        "a fresh handle starts at offset 0"
+    );
     assert_eq!(
         read(&mut store, &handle.join(&path!("at/5"))),
         Some(s("56789"))
@@ -154,7 +160,6 @@ fn offsets_lengths_and_position() {
         read(&mut store, &handle.join(&path!("at/2/len/3"))),
         Some(s("234"))
     );
-    let position = handle.join(&path!("position"));
     assert_eq!(
         read(&mut store, &position),
         Some(req(&[("position", Value::Integer(5))]))
@@ -297,14 +302,33 @@ fn handle_path_errors() {
     let (_dir, file) = fixture("f", "x");
     let mut store = FsStore::new();
     let handle = open(&mut store, os(&file), "read", None);
-    assert!(matches!(
-        store.read(&path!("handles/invalid")),
-        Err(Error::InvalidArgument { .. })
-    ));
-    assert!(matches!(
-        store.read(&path!("handles/999")),
-        Err(Error::NotFound { .. })
-    ));
+    // Every id-keyed collection reads the same way: a malformed id is
+    // InvalidArgument, a well-formed id that names nothing is absent.
+    for malformed in ["handles/invalid", "results/invalid", "meta/handles/invalid"] {
+        assert!(
+            matches!(
+                store.read(&Path::parse(malformed).unwrap()),
+                Err(Error::InvalidArgument { .. })
+            ),
+            "{malformed}"
+        );
+    }
+    for unknown in [
+        "handles/999",
+        "handles/999/position",
+        "results/999",
+        "meta/handles/999",
+        "handles/items/5",
+        "results/items/5",
+    ] {
+        assert!(
+            store
+                .read(&Path::parse(unknown).unwrap())
+                .unwrap()
+                .is_none(),
+            "{unknown}"
+        );
+    }
     assert!(matches!(
         store.read(&handle.join(&path!("close"))),
         Err(Error::PermissionDenied { .. })
@@ -859,26 +883,100 @@ fn meta_lens_describes_actions() {
     let Some(Value::Map(root)) = read(&mut store, &path!("meta")) else {
         panic!("expected meta root")
     };
+    assert_eq!(
+        root.get("type").and_then(|t| t.get(&path!("name"))),
+        Some(&s("store"))
+    );
     for key in [
         "open", "handles", "stat", "readdir", "mkdir", "rmdir", "unlink", "rename",
     ] {
         assert!(root.contains_key(key), "{key}");
     }
+    assert_eq!(
+        root.get("open").and_then(|r| r.get(&path!("path"))),
+        Some(&s("meta/open")),
+        "meta.open is a Reference"
+    );
     let open_modes = read(&mut store, &path!("meta/open/accepts/mode/values"));
     assert_eq!(
         open_modes,
         Some(Value::Array(OpenMode::NAMES.iter().map(|n| s(n)).collect()))
     );
-    for action in ["stat", "readdir", "mkdir", "rmdir", "unlink", "rename"] {
+    // (action, whether its schema declares a `returns` result)
+    for (action, returns) in [
+        ("open", true),
+        ("stat", true),
+        ("readdir", true),
+        ("mkdir", false),
+        ("rmdir", false),
+        ("unlink", false),
+        ("rename", false),
+    ] {
         let Some(Value::Map(schema)) =
             read(&mut store, &Path::parse(&format!("meta/{action}")).unwrap())
         else {
             panic!("expected schema for {action}")
         };
-        assert_eq!(schema.get("method"), Some(&s("write")));
-        assert!(schema.contains_key("accepts"));
+        assert_eq!(
+            schema.get("type").and_then(|t| t.get(&path!("name"))),
+            Some(&s("action")),
+            "{action}"
+        );
+        assert_eq!(schema.get("method"), Some(&s("write")), "{action}");
+        assert_eq!(
+            schema.get("target").and_then(|t| t.get(&path!("path"))),
+            Some(&s(action)),
+            "{action}"
+        );
+        assert!(schema.contains_key("accepts"), "{action}");
+        assert_eq!(schema.contains_key("returns"), returns, "{action}");
+        // The write-only action path reads as the same schema.
+        assert_eq!(
+            read(&mut store, &Path::parse(action).unwrap()),
+            Some(Value::Map(schema)),
+            "{action}"
+        );
     }
+    assert_eq!(
+        read(&mut store, &path!("meta/open/returns/type/name")),
+        Some(s("handle"))
+    );
+    assert_eq!(
+        read(&mut store, &path!("open/accepts/path/required")),
+        Some(Value::Bool(true))
+    );
+    assert_eq!(read(&mut store, &path!("meta/type/name")), Some(s("store")));
     assert!(read(&mut store, &path!("meta/unknown")).is_none());
+}
+
+#[test]
+fn every_listed_path_reads_back() {
+    let (dir, file) = fixture("f", "0123456789");
+    let mut store = FsStore::new();
+    let handle = open(&mut store, os(&file), "readwrite", Some("utf8"));
+    // Reading a handle consumes from its cursor. Drain it first so the
+    // walk's repeated reads (of the content link, and of the position)
+    // agree with each other.
+    assert_eq!(read(&mut store, &handle), Some(s("0123456789")));
+    write(&mut store, &path!("stat"), req(&[("path", os(&file))])).unwrap();
+    write(
+        &mut store,
+        &path!("readdir"),
+        req(&[("path", os(dir.path()))]),
+    )
+    .unwrap();
+
+    structfs_core_store::conformance::check_read_consistency(&mut store, &path!(""), 8);
+
+    assert_eq!(
+        read(&mut store, &path!("handles/items/0/path")),
+        Some(s("handles/0"))
+    );
+    assert_eq!(
+        read(&mut store, &path!("results/items/1/path")),
+        Some(s("results/2"))
+    );
+    assert_eq!(read(&mut store, &path!("results/2/0/name")), Some(s("f")));
 }
 
 #[test]
@@ -886,6 +984,19 @@ fn meta_lens_describes_handles() {
     let (_dir, file) = fixture("f", "0123456789");
     let mut store = FsStore::new();
     open(&mut store, os(&file), "read", Some("utf8"));
+    let Some(Value::Map(handles)) = read(&mut store, &path!("meta/handles")) else {
+        panic!("expected handles collection")
+    };
+    assert_eq!(
+        handles.get("type").and_then(|t| t.get(&path!("name"))),
+        Some(&s("collection"))
+    );
+    let Some(Value::Array(items)) = handles.get("items") else {
+        panic!("expected items")
+    };
+    let item_paths: Vec<_> = items.iter().map(|i| i.get(&path!("path"))).collect();
+    assert_eq!(item_paths, [Some(&s("meta/handles/0"))]);
+
     let Some(Value::Map(handle)) = read(&mut store, &path!("meta/handles/0")) else {
         panic!("expected handle meta")
     };
@@ -894,9 +1005,47 @@ fn meta_lens_describes_handles() {
     };
     assert_eq!(state.get("mode"), Some(&s("read")));
     assert_eq!(state.get("encoding"), Some(&s("utf8")));
-    for key in ["position", "encoding", "close", "content", "at"] {
+    assert_eq!(state.get("position"), Some(&Value::Integer(0)));
+    assert_eq!(state.get("file"), Some(&os(&file)));
+    for key in ["position", "encoding", "close", "content", "at", "meta"] {
         assert!(handle.contains_key(key), "{key}");
     }
+    // Every entry but the data stream links into the meta lens itself.
+    for (key, target) in [
+        ("position", "meta/handles/0/position"),
+        ("encoding", "meta/handles/0/encoding"),
+        ("meta", "meta/handles/0/meta"),
+        ("at", "meta/handles/0/at"),
+        ("close", "meta/handles/0/close"),
+        ("content", "handles/0"),
+    ] {
+        assert_eq!(
+            handle.get(key).and_then(|p| p.get(&path!("path"))),
+            Some(&s(target)),
+            "{key}"
+        );
+    }
+    assert_eq!(
+        read(&mut store, &path!("meta/handles/0/state")),
+        handle.get("state").cloned()
+    );
+    assert_eq!(
+        read(&mut store, &path!("meta/handles/0/encoding/value")),
+        Some(s("utf8"))
+    );
+    assert_eq!(
+        read(&mut store, &path!("meta/handles/items/0/path")),
+        Some(s("meta/handles/0"))
+    );
+
+    // Before any I/O the position entry is a readable, writable offset of 0.
+    let Some(Value::Map(position)) = read(&mut store, &path!("meta/handles/0/position")) else {
+        panic!("expected position entry")
+    };
+    assert_eq!(position.get("readable"), Some(&Value::Bool(true)));
+    assert_eq!(position.get("writable"), Some(&Value::Bool(true)));
+    assert_eq!(position.get("value"), Some(&Value::Integer(0)));
+    assert!(position.contains_key("description"));
 
     write(
         &mut store,
@@ -908,12 +1057,22 @@ fn meta_lens_describes_handles() {
         read(&mut store, &path!("meta/handles/0/position/value")),
         Some(Value::Integer(5))
     );
-    for sub in ["meta", "at", "close"] {
-        assert!(read(
+    // (sub-entry, readable, writable)
+    for (sub, readable, writable) in [
+        ("meta", true, false),
+        ("at", true, true),
+        ("close", false, true),
+    ] {
+        let Some(Value::Map(entry)) = read(
             &mut store,
-            &Path::parse(&format!("meta/handles/0/{sub}")).unwrap()
-        )
-        .is_some());
+            &Path::parse(&format!("meta/handles/0/{sub}")).unwrap(),
+        ) else {
+            panic!("expected {sub} entry")
+        };
+        let flag = |key: &str| entry.get(key) == Some(&Value::Bool(true));
+        assert_eq!(flag("readable"), readable, "{sub}");
+        assert_eq!(flag("writable"), writable, "{sub}");
+        assert!(entry.contains_key("description"), "{sub}");
     }
     assert!(read(&mut store, &path!("meta/handles/0/unknown")).is_none());
     assert!(matches!(
@@ -924,10 +1083,11 @@ fn meta_lens_describes_handles() {
         store.read(&path!("meta/handles/abc")),
         Err(Error::InvalidArgument { .. })
     ));
-    assert!(matches!(
-        store.read(&path!("meta/handles/99")),
-        Err(Error::NotFound { .. })
-    ));
+    assert!(store.read(&path!("meta/handles/99")).unwrap().is_none());
+    assert!(store
+        .read(&path!("meta/handles/99/state"))
+        .unwrap()
+        .is_none());
     for bad in [path!("meta/open"), path!("meta/handles/0/close")] {
         assert!(matches!(
             write(&mut store, &bad, Value::Integer(1)),
@@ -942,8 +1102,17 @@ fn meta_lens_describes_handles() {
         ),
         Err(Error::NotFound { .. })
     ));
-    assert!(matches!(
-        write(&mut store, &path!("meta/handles/0/position"), s("5")),
-        Err(Error::InvalidArgument { .. })
-    ));
+    // A malformed id is rejected like the read side does, not as unwritable.
+    for (at, value) in [
+        (path!("meta/handles/abc/position"), Value::Integer(0)),
+        (path!("meta/handles/0/position"), s("5")),
+    ] {
+        assert!(
+            matches!(
+                write(&mut store, &at, value),
+                Err(Error::InvalidArgument { .. })
+            ),
+            "{at}"
+        );
+    }
 }

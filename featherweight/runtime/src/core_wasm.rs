@@ -24,7 +24,7 @@ use structfs_core_store::{
     AsyncReader, AsyncWriter, Codec, Error as StoreError, Format, NoCodec, Path, Reader, Record,
     Writer,
 };
-use structfs_handles::CancelToken;
+use structfs_service::handles::CancelToken;
 use wasmtime::{Caller, Engine, Extern, Linker, Module, Store, TypedFunc};
 
 use crate::adapter;

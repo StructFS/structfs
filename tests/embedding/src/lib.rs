@@ -35,7 +35,7 @@ mod tests {
     use featherweight_runtime::*;
     use std::{collections::HashMap, sync::Arc, time::Duration};
     use structfs_core_store::{path, AsyncReader, AsyncWriter, NoCodec, Record, Value};
-    use structfs_handles::{CancelToken, DuplexStream};
+    use structfs_service::handles::{CancelToken, DuplexStream};
 
     #[tokio::test]
     async fn released_native_router_is_a_store_client() {

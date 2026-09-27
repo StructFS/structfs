@@ -1,11 +1,12 @@
 //! Bounded, consuming byte streams: consumed bytes are reclaimed, and each
 //! direction has an independent capacity and EOF state.
-use crate::{
-    CancelToken, DetachedFuture, DetachedReader, DetachedWriter, Error, Gate, Path, Record, Value,
-};
+use super::{CancelToken, Gate};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
+};
+use structfs_core_store::{
+    DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record, Value,
 };
 
 struct State {

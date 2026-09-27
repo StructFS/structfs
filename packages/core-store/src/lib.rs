@@ -32,6 +32,22 @@
 //! [`MemoryStore`] is the reference implementation that passes it — use it
 //! in tests instead of a hand-rolled map.
 //!
+//! Every map key `k` has exactly one address, the component
+//! [`PathComponent::encode(k)`](PathComponent::encode);
+//! [`PathComponent::key_of`] inverts it, and every [`Value`] path method
+//! resolves keys through it.
+//!
+//! Every store, read-only lenses (`meta`, `docs`) included, also keeps
+//! *read consistency*: when `read(p)` is a map (or array), each key `k`
+//! (index `i`) reads back — `read(p/k)` equals `read(p)[k]`, or `read(p)[k]`
+//! is a [`Reference`] abbreviating the child whose target reads the same.
+//! References never dangle, and [`Reader::read_children`] names are single
+//! readable components. A lens store builds its node and serves the rest of
+//! the path with [`Value::get`]; a listing keyed by name is a map, not an
+//! array of names; an action path that is only written to reads as its
+//! schema rather than being listed without a readable child.
+//! [`conformance::check_read_consistency`] certifies the rule.
+//!
 //! Names-only discovery is part of the `Reader` contract:
 //! [`Reader::read_children`] enumerates a path's children and
 //! [`Reader::read_children_page`] pages them; [`ChildNames`] exposes paging

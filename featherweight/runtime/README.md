@@ -278,7 +278,7 @@ bounded until consumption; oversized responses become typed overload errors.
 `AssemblyInstance::signal` returns false when the event budget is full.
 
 The independent consumer fixture lives in `tests/embedding` in the repository.
-`python3.12 scripts/check-featherweight-release.py` builds actual Cargo archives,
+`scripts/check-featherweight-release.sh` builds actual Cargo archives,
 runs that consumer and runtime/handle tests against the extracted packages, builds
 the guest SDK feature modes for wasm32, and checks documentation. It never
 publishes. See Isotope spec 13 for the detailed embedding and service contracts.

@@ -1,7 +1,8 @@
 # Application capability profiles v1
 
 These profiles version independently of the two-import core-Wasm ABI. Portable
-Rust schemas live in `structfs-profiles`; the state schema lives in `structfs-state`.
+Rust schemas live in `structfs-state`: the profile schemas in its `profiles` module,
+the state schema at its root.
 All payloads use StructFS Value v1. Profile versions are positive integers, not
 crate versions. This release implements version 1.
 
@@ -34,7 +35,7 @@ other than 1 are rejected. `reference` identifies a reusable implementation;
 identifies executable contract examples without a production adapter promise.
 Declarations are provider assertions, not runtime certification. Unknown required
 versions must fail explicitly; absence is not evidence that a profile is supported.
-The guest `profiles` feature exposes `sdk::profiles(root, codec)` and portable types.
+The guest `state` feature exposes `sdk::profiles(root, codec)` and the portable types.
 
 ## State: `structfs.state`
 
@@ -80,7 +81,7 @@ profile can forcibly stop arbitrary native code or promise rollback.
 
 ## Binary stream: `structfs.binary_stream`
 
-Reuse `structfs-handles::DuplexStream`: read `rx/{max}` consumes Bytes; empty Bytes
+Reuse `structfs_service::handles::DuplexStream`: read `rx/{max}` consumes Bytes; empty Bytes
 means EOF; write `tx` transfers Bytes with bounded backpressure. `ready/read`,
 `ready/write`, `ready/both` park for advisory readiness. Null to `shutdown` closes
 transmit after accepted data, and Null to the root releases both directions. EOF

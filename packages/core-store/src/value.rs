@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::{Error, Path};
+use crate::{Error, Path, PathComponent};
 
 /// A tree-shaped value that can be read from or written to a Store.
 ///
@@ -109,11 +109,34 @@ impl Value {
     ///
     /// Returns `None` if the path doesn't exist or can't be navigated
     /// (e.g., trying to index into a string).
+    ///
+    /// Map keys are addressed the way stores address them: key `k` by the
+    /// component [`PathComponent::encode(k)`](PathComponent::encode), and by
+    /// nothing else (see [`PathComponent::key_of`]). So a key that is not a
+    /// valid component (`my-key`, `read env/HOME`) is reachable through its
+    /// Namecode spelling, and no key has two addresses. Every `Value` path
+    /// method ([`get_mut`](Self::get_mut), [`set`](Self::set),
+    /// [`remove`](Self::remove)) resolves keys the same way.
+    ///
+    /// This is the helper for lens stores that build a node and then serve
+    /// every path beneath it: `node.get(&rest).cloned()` answers
+    /// `read(p/rest)` consistently with `read(p)`, which is what
+    /// [`conformance::check_read_consistency`](crate::conformance::check_read_consistency)
+    /// certifies.
+    ///
+    /// ```
+    /// use structfs_core_store::{path, PathComponent, Path, Value};
+    ///
+    /// let node = Value::Map([("my-key".to_string(), Value::from(1i64))].into());
+    /// let spelled = Path::parse(PathComponent::encode("my-key").as_str()).unwrap();
+    /// assert_eq!(node.get(&spelled), Some(&Value::from(1i64)));
+    /// assert_eq!(node.get(&path!("missing")), None);
+    /// ```
     pub fn get(&self, path: &Path) -> Option<&Value> {
         let mut current = self;
         for component in path.iter() {
             current = match current {
-                Value::Map(map) => map.get(component)?,
+                Value::Map(map) => map.get(PathComponent::key_of(component)?.as_ref())?,
                 Value::Array(arr) => {
                     let index: usize = component.parse().ok()?;
                     arr.get(index)?
@@ -129,7 +152,7 @@ impl Value {
         let mut current = self;
         for component in path.iter() {
             current = match current {
-                Value::Map(map) => map.get_mut(component)?,
+                Value::Map(map) => map.get_mut(PathComponent::key_of(component)?.as_ref())?,
                 Value::Array(arr) => {
                     let index: usize = component.parse().ok()?;
                     arr.get_mut(index)?
@@ -146,8 +169,9 @@ impl Value {
     ///
     /// Returns [`Error::InvalidArgument`] if the path traverses through a
     /// non-container value (e.g., trying to set `foo/bar` when `foo` is a
-    /// string), or names an array index that is not numeric or is out of
-    /// bounds.
+    /// string), names an array index that is not numeric or is out of
+    /// bounds, or spells a map key with a `_N_` component that is not any
+    /// key's [`PathComponent::encode`] spelling.
     pub fn set(&mut self, path: &Path, value: Value) -> Result<(), Error> {
         if path.is_empty() {
             *self = value;
@@ -164,7 +188,7 @@ impl Value {
                 // Set the value at the last component
                 match current {
                     Value::Map(map) => {
-                        map.insert(component.to_string(), value);
+                        map.insert(map_key(component)?, value);
                         return Ok(());
                     }
                     Value::Array(arr) => {
@@ -195,7 +219,7 @@ impl Value {
                 match current {
                     Value::Map(map) => {
                         current = map
-                            .entry(component.to_string())
+                            .entry(map_key(component)?)
                             .or_insert_with(|| Value::Map(BTreeMap::new()));
                     }
                     Value::Array(arr) => {
@@ -241,7 +265,9 @@ impl Value {
         };
 
         match parent {
-            Value::Map(map) => Ok(map.remove(last_component)),
+            Value::Map(map) => {
+                Ok(PathComponent::key_of(last_component).and_then(|k| map.remove(k.as_ref())))
+            }
             Value::Array(arr) => {
                 let index: usize = last_component.parse().map_err(|_| {
                     Error::invalid_argument(format!("invalid array index: {}", last_component))
@@ -255,6 +281,18 @@ impl Value {
             _ => Ok(None),
         }
     }
+}
+
+/// The map key `component` addresses, for a write: a `_N_` spelling that is
+/// not any key's encoding is an [`Error::InvalidArgument`].
+fn map_key(component: &str) -> Result<String, Error> {
+    PathComponent::key_of(component)
+        .map(|key| key.into_owned())
+        .ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "'{component}' is not the PathComponent::encode spelling of any key"
+            ))
+        })
 }
 
 // Conversion from common types
@@ -376,6 +414,79 @@ mod tests {
         assert_eq!(value.get(&path!("items/1")), Some(&Value::from("b")));
         assert_eq!(value.get(&path!("items/2")), Some(&Value::from("c")));
         assert_eq!(value.get(&path!("items/3")), None);
+    }
+
+    /// The keys that are not plain components: punctuation, empty, a
+    /// slash, and literals that look like encodings.
+    const ODD_KEYS: [&str; 6] = ["a-b", "", "_N_x", "a/b", "two words", "_N_"];
+
+    fn spelled(key: &str) -> Path {
+        Path::parse(PathComponent::encode(key).as_str()).unwrap()
+    }
+
+    #[test]
+    fn every_key_has_exactly_its_encoded_address() {
+        let mut node = Value::map();
+        for (i, key) in ODD_KEYS.iter().chain(["plain", "0"].iter()).enumerate() {
+            node.set(&spelled(key), Value::from(i as i64)).unwrap();
+        }
+        let Value::Map(map) = &node else { panic!() };
+        // Writes through the spelling store the key itself.
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected: Vec<&str> = ODD_KEYS
+            .iter()
+            .chain(["plain", "0"].iter())
+            .copied()
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+
+        for key in map.keys() {
+            let address = PathComponent::encode(key);
+            assert_eq!(node.get(&spelled(key)), map.get(key), "{key:?}");
+            // No other spelling addresses the same key: not the raw key,
+            // not a `_N_`-prefixed literal, not a double encoding.
+            let others = [
+                key.clone(),
+                format!("_N_{key}"),
+                PathComponent::encode(address.as_str()).into_string(),
+            ];
+            for other in others {
+                if other != address.as_str() && PathComponent::try_new(other.as_str()).is_ok() {
+                    assert_ne!(
+                        PathComponent::key_of(&other).as_deref(),
+                        Some(key.as_str()),
+                        "{key:?} is also addressed by {other:?}"
+                    );
+                }
+            }
+        }
+        // `_N_plain` is not how `plain` is spelled: no second address.
+        assert_eq!(node.get(&path!("_N_plain")), None);
+        assert!(matches!(
+            node.set(&path!("_N_plain"), Value::Null),
+            Err(Error::InvalidArgument { .. })
+        ));
+
+        // Deep writes, get_mut and remove use the same addresses.
+        node.set(&spelled("a-b").join(&spelled("c/d")), Value::from("deep"))
+            .unwrap_err(); // `a-b` holds an integer
+        node.set(&spelled("a-b"), Value::map()).unwrap();
+        node.set(&spelled("a-b").join(&spelled("c/d")), Value::from("deep"))
+            .unwrap();
+        assert_eq!(
+            node.get(&spelled("a-b").join(&spelled("c/d"))),
+            Some(&Value::from("deep"))
+        );
+        *node.get_mut(&spelled("_N_x")).unwrap() = Value::from("changed");
+        assert_eq!(node.get(&spelled("_N_x")), Some(&Value::from("changed")));
+        for key in ODD_KEYS {
+            assert!(node.remove(&spelled(key)).unwrap().is_some(), "{key:?}");
+            assert_eq!(node.get(&spelled(key)), None, "{key:?}");
+        }
+        assert_eq!(node.remove(&path!("_N_plain")).unwrap(), None);
+        assert_eq!(node.get(&path!("plain")), Some(&Value::from(6i64)));
     }
 
     #[test]

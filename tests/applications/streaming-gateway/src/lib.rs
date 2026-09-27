@@ -14,7 +14,7 @@ mod tests {
         time::{Duration, Instant},
     };
     use structfs_core_store::{DetachedFuture, Error, Record, Value};
-    use structfs_handles::{CancelToken, DuplexStream};
+    use structfs_service::handles::{CancelToken, DuplexStream};
     use structfs_service::*;
     struct Upstream {
         payload: Vec<u8>,

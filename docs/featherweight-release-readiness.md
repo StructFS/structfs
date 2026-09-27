@@ -44,8 +44,8 @@ rustup target add wasm32-unknown-unknown
 scripts/check-featherweight-release.sh
 ```
 
-The script selects a Python interpreter with `tomllib` and safe tar extraction
-(Python 3.12 recommended). Its Cargo operations are offline after dependency
+The script needs bash, jq, tar and `python3` (3.9+, stdlib only, for the
+independent Value v1 reference). Its Cargo operations are offline after dependency
 fetching. It never publishes or tags. Extracted packages are patched together in
 an isolated workspace; the consumer manifest has no source-checkout paths.
 Every publishable archive is also checked with all targets enabled. This avoids

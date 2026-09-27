@@ -27,9 +27,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use bytes::Bytes;
 use structfs_core_store::{Codec, CoreToLL, Format, NoCodec, Reader, Writer};
-use structfs_handles::CancelToken;
 use structfs_ll_store::{LLReader, LLWriter};
 use structfs_serde_store::MultiCodec;
+use structfs_service::handles::CancelToken;
 use wasmtime::component::{bindgen, Component, Linker};
 use wasmtime::{Config, Engine, Store};
 

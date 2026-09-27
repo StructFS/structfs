@@ -2,8 +2,9 @@
 //! native workspace dependencies through the facade's portable features.
 //! Native hosts opt into their executor features.
 use store_core::{path, DetachedFuture, MemoryStore, Path, Shared};
-use structfs::handles::CancelToken;
 use structfs::net::{HttpRequest, HttpResponse};
+use structfs::service::handles::CancelToken;
+use structfs::service::Page;
 use structfs::typed::{DetachedTypedReader, DetachedTypedWriter};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -23,6 +24,11 @@ pub fn independent_operations() -> (DetachedFuture<Path>, DetachedFuture<Option<
 
 pub async fn cancellation(cancel: CancelToken) {
     cancel.cancelled().await;
+}
+
+/// The one page envelope is part of the portable surface.
+pub fn empty_page() -> Page<HttpResponse> {
+    Page::new(Vec::new(), 0, true)
 }
 
 #[cfg(feature = "native")]

@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 use structfs_core_store::{AsyncReader, AsyncWriter, Codec, Format, Reader, Writer};
-use structfs_handles::CancelToken;
+use structfs_service::handles::CancelToken;
 use structfs_service::{CleanupSupervisor, Owner, OwnerLimits};
 
 /// Whether a denied linear-memory growth traps or returns Wasm's failure value.

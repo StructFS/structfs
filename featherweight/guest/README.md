@@ -78,10 +78,12 @@ and the portable `structfs-state` protocol for batches, snapshots, and observati
 State faults remain typed reply values. The host owns handles across guest traps;
 release handles explicitly when done. Batches never retry automatically.
 
-The optional `profiles` feature adds `sdk::profiles(root, codec)` to read a
-granted provider's `meta/profiles`, plus portable input, operation, approval,
-configuration-acknowledgment and process-request schemas. It implies
-`value-codecs` and adds no imports. Discovery does not invoke the provider's
+The same feature adds `sdk::profiles(root, codec)` to read a granted
+provider's `meta/profiles`, and re-exports the portable profile schemas
+(`structfs_state::profiles`: declarations, input, operation, approval,
+configuration-acknowledgment and process-request) as `profiles`. 0.4's
+separate `profiles` feature is gone; enable `state`. It implies `value-codecs`
+and adds no imports. Discovery does not invoke the provider's
 effectful start/read operations. Profile declarations describe support; they do
 not grant authority.
 

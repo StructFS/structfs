@@ -1,11 +1,11 @@
-use crate::{OperationStatus, Phase};
+use super::{OperationStatus, Phase};
 use std::{
     future::Future,
     sync::{Arc, Mutex},
 };
 use structfs_core_store::{DetachedFuture, Error, Record, Value};
-use structfs_handles::CancelToken;
 use structfs_serde_store::to_value;
+use structfs_service::handles::CancelToken;
 use structfs_service::{
     CallContext, Lease, Operation, OwnerHandle, Registration, ResourceId, ResourceKind, Response,
     Service,
@@ -154,7 +154,7 @@ impl OperationHandle {
     /// slot to be released, and report the owner's remaining resources. The
     /// work itself is joined by the owner; see [`OperationStatus::joined`].
     ///
-    /// [`OperationStatus::joined`]: crate::OperationStatus::joined
+    /// [`OperationStatus::joined`]: super::OperationStatus::joined
     pub async fn join(&self, timeout: std::time::Duration) -> structfs_service::CloseReport {
         self.close();
         self.registration.join(timeout).await

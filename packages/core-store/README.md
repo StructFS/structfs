@@ -27,6 +27,18 @@ MemoryStore::root returns Option<&Value>; imported Null can be present, while an
 ordinary Null write deletes. Store conventions describe exposed behavior, not a
 restriction on every internal representation.
 
+Key addressing: every map key `k` has exactly one address, the component
+`PathComponent::encode(k)`; `PathComponent::key_of` is its inverse, and every
+`Value` path method (`get`, `get_mut`, `set`, `remove`) resolves keys through
+it, so MemoryStore reads, writes, deletes and `read_children` names agree.
+
+Read consistency: every key (or index) a read lists reads back beneath it,
+either equal or abbreviated by a `Reference` whose target reads the same;
+references never dangle. Lens stores build the node and serve the rest of the
+path with `Value::get`. `conformance::check_read_consistency` certifies it
+for any `Reader` (reference targets are read, by default only inside the
+checked root; `check_read_consistency_with` takes a read budget and scope).
+
 With `async`, SharedReader and SharedWriter provide object-safe shared access with
 owned arguments and Send + 'static futures. DetachedShared holds its mutex only
 while constructing an operation. Acceptance and future-drop semantics remain

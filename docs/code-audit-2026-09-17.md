@@ -421,16 +421,19 @@ The 0.5 cleanup (see [CHANGELOG](../CHANGELOG.md) and
 [migration-0.5](migration-0.5.md)) acted on most of the list above. These
 recommendations were deliberately not followed:
 
-- **Substrate crates not merged.** `handles` is portable (builds for `wasm32`,
-  no native scheduling) while `service` needs Tokio's `rt`/`time`; the guest SDK
-  enables `state` and `profiles` as separate optional features.
-- **`state` not rebuilt on `HandleStore`.** `HandleProtocol::open` is
-  synchronous and its `HandleCx` carries no call context, but state handles
-  answer only to the opening view/owner principal; the move would also change
-  the wire (random decimal ids vs `HandleStore`'s `outstanding/{id}` counter).
-- **`Profiled` not moved into `service`.** It is built on `profiles`'
-  `Declaration` schema and `serde-store` conversion; `service` depends on
-  neither and should not.
+- **`Profiled` not moved into `service`.** With `profiles` merged into
+  `state`, it lives at `structfs_state::profiles::Profiled` (behind state's
+  `service` feature): it validates and serves `Declaration`s, which are state's
+  schema, and `service` does not depend on `state`.
+
+The substrate consolidation (recommendation 7) was carried out after the
+first round: `handles` is `structfs_service::handles` (portable with the
+service crate's `runtime` feature disabled), `profiles` is
+`structfs_state::profiles`, `HandleStore` gained per-principal confinement,
+budgets, typed faults, random ids, call context, ageing and owner-supervised
+cleanup (retiring `SupervisedProtocol` and the `close_wait`/`close_complete`
+hooks), state's outstanding handles are a `HandleStore`, and `service::Page`
+is the one page envelope.
 - **`OverlayStore` keeps `Err(NoRoute)`** for unrouted paths; this is now
   documented on the type and in the `Reader::read` contract.
 - **Per-call owned-wrapper allocation kept.** `Client::call` wraps the provider

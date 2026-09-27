@@ -55,11 +55,11 @@ pub mod sdk {
     }
 
     /// Side-effect-free capability discovery; declarations do not grant authority.
-    #[cfg(feature = "profiles")]
+    #[cfg(feature = "state")]
     pub fn profiles(
         root: &structfs_serde_store::Path,
         codec: &structfs_serde_store::ValueCodec,
-    ) -> Result<Vec<structfs_profiles::Declaration>, ValueError> {
+    ) -> Result<Vec<structfs_state::profiles::Declaration>, ValueError> {
         let path = root.join(&structfs_serde_store::path!("meta/profiles"));
         let value = read_value(&path.to_string(), codec)?
             .ok_or_else(|| ValueError::Protocol("profile discovery unavailable".into()))?;
@@ -341,8 +341,9 @@ mod reference {
 #[cfg(feature = "state")]
 pub mod state;
 
-#[cfg(feature = "profiles")]
-pub use structfs_profiles as profiles;
+/// Capability-profile schemas (`structfs_state::profiles`).
+#[cfg(feature = "state")]
+pub use structfs_state::profiles;
 
 #[cfg(test)]
 mod codec_diagnostic_tests {

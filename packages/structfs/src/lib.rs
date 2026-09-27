@@ -36,12 +36,13 @@
 //! - **Every feature-gated area is a module named after its feature**, and its
 //!   items appear only there: `structfs::typed::JsonCodec`, never
 //!   `structfs::JsonCodec`.
-//! - `typed`, `persist`, `net`, `os` and `handles` list their items one by
-//!   one, because those crates also re-export core types for their own
-//!   callers. `service`, `state` and `profiles` are flat single-module crates
-//!   that re-export nothing from other crates, so each is aliased whole
-//!   (`structfs::service` *is* `structfs_service`) without creating a second
-//!   path to anything.
+//! - `typed`, `persist`, `net` and `os` list their items one by one, because
+//!   those crates also re-export core types for their own callers. `service`
+//!   and `state` re-export nothing from other crates, so each is aliased
+//!   whole (`structfs::service` *is* `structfs_service`, handles included at
+//!   `structfs::service::handles`; capability profiles are
+//!   `structfs::state::profiles`) without creating a second path to
+//!   anything.
 //!
 //! Module names are chosen so that `use structfs::*;` never shadows a
 //! well-known crate: there is no `structfs::serde`, `structfs::http`,
@@ -76,15 +77,15 @@
 //! | `net-blocking` | `net` | Native blocking HTTP stores and `BlockingReqwestExecutor` | `net` |
 //! | `net-streaming` | `net::streaming` | Native async streaming executor | `net`, `async` |
 //! | `os` | `os` (`structfs-sys`) | `SysStore` — env, time, random, proc, fs, docs | |
-//! | `handles` | `handles` (`structfs-handles`) | Handle stores, gates, cancellation, duplex streams | `async` |
-//! | `service` | `service` (`structfs-service`) | Shared async routing and owned providers | `handles`, `async` |
-//! | `state` | `state` (`structfs-state`) | Revisioned state and bounded observation | `service` |
-//! | `profiles` | `profiles` (`structfs-profiles`) | Capability profiles and headless interactive sessions | `service` |
+//! | `service` | `service` (`structfs-service`) | Portable: `service::handles` (handle stores, gates, cancellation, duplex streams) and `service::Page` | `async` |
+//! | `service-runtime` | `service` | Native: routing, call contexts, owners and supervisors, adapters, owned tails | `service` |
+//! | `state` | `state` (`structfs-state`) | Revisioned state, bounded observation and `state::profiles` (capability profiles, headless sessions), with the reference provider | `service-runtime` |
 //! | `full` | all | Every feature above | |
 //!
-//! The core, `async`, `typed`, `net` and `handles` are browser-shareable
-//! (checked for `wasm32-unknown-unknown`); `net-blocking` and `net-streaming`
-//! pull in a native HTTP client. See `docs/platforms.md` in the repository.
+//! The core, `async`, `typed`, `net` and `service` are browser-shareable
+//! (checked for `wasm32-unknown-unknown`); `net-blocking`, `net-streaming`
+//! and `service-runtime` need native Tokio scheduling or a native HTTP
+//! client. See `docs/platforms.md` in the repository.
 
 // ── Core vocabulary: always available ───────────────────────────────
 
@@ -147,7 +148,7 @@ pub mod typed {
     //!
     //! Named `typed` rather than `serde` so that `use structfs::*` does not
     //! shadow the `serde` crate. [`CodecProfile`] is the codec wire profile —
-    //! unrelated to the capability contracts in `structfs::profiles`.
+    //! unrelated to the capability contracts in `structfs::state::profiles`.
     pub use structfs_serde_store::{
         from_value, from_value_with_limits, json_to_value, to_value, to_value_with_limits,
         transcode, value_to_json, CborCodec, CodecProfile, ExplicitOption, FlexbuffersCodec,
@@ -216,27 +217,13 @@ pub mod os {
     };
 }
 
-#[cfg(feature = "handles")]
-pub mod handles {
-    //! Handle-store and streaming primitives (`structfs-handles`):
-    //! `outstanding/{id}` scaffolding, lost-wakeup-proof gates, cancellation
-    //! and bounded duplex streams.
-    pub use structfs_handles::conformance;
-    pub use structfs_handles::{
-        CancelToken, Cancelled, DuplexStream, Gate, HandleCx, HandleProtocol, HandleStore,
-        StreamReadiness, StreamStore,
-    };
-}
-
-/// Native async service routing and provider adapters (`structfs-service`).
+/// The async substrate (`structfs-service`): `service::handles` and
+/// `service::Page` with the `service` feature; routing, ownership, admission
+/// and adapters with `service-runtime`.
 #[cfg(feature = "service")]
 pub use structfs_service as service;
 
-/// Revisioned state, snapshots, and bounded observation (`structfs-state`).
+/// Revisioned state, snapshots, bounded observation, and capability profiles
+/// (`structfs-state`, with its reference provider and profile host).
 #[cfg(feature = "state")]
 pub use structfs_state as state;
-
-/// Versioned capability profiles and headless interactive sessions
-/// (`structfs-profiles`).
-#[cfg(feature = "profiles")]
-pub use structfs_profiles as profiles;

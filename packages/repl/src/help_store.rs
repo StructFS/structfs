@@ -1,10 +1,21 @@
 //! Help store that provides documentation aggregation, search, and metadata.
 //!
 //! Mount at `/ctx/help` to provide:
-//! - `read /ctx/help` - List all available topics
-//! - `read /ctx/help/meta` - All redirect mappings
-//! - `read /ctx/help/meta/{topic}` - Single redirect info
-//! - `read /ctx/help/search/{query}` - Search across all topics
+//! - `read /ctx/help` - Every topic, as a map from topic name to a
+//!   Reference to its address (`PathComponent::encode(topic)`)
+//! - `read /ctx/help/meta` - Redirect info keyed by topic;
+//!   `meta/{topic}[/field]` with the topic spelled by `PathComponent::encode`
+//!   (`meta/sys/to`)
+//! - `read /ctx/help/search/{query}` - Search across all topics; the query is
+//!   one component (spelled by `PathComponent::encode`) and a field of the
+//!   result may follow (`search/time/count`)
+//!
+//! Every key a read lists reads back beneath it (see
+//! `structfs_core_store::conformance::check_read_consistency`). Mounted, a
+//! topic's spelled address reads as its docs through the mount redirect;
+//! only an unmounted help store answers it itself, with the topic's
+//! `{title, description?, path}` summary. Topics whose spelling would be
+//! `meta` or `search` are refused (`reserved_topic`).
 //!
 //! ## Docs Protocol
 //!
@@ -23,8 +34,12 @@ use collection_literals::btree;
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
+use structfs_core_store::mount_store::HELP_RESERVED;
 use structfs_core_store::overlay_store::RedirectMode;
-use structfs_core_store::{Error, Path, Reader, Record, Value, Writer};
+use structfs_core_store::{Error, Path, PathComponent, Reader, Record, Reference, Value, Writer};
+
+/// What bare `search` reads as.
+const SEARCH_USAGE: &str = "Search every help topic: read /ctx/help/search/<query>";
 
 /// Manifest for a docs topic (used for search indexing).
 #[derive(Debug, Clone)]
@@ -225,8 +240,16 @@ impl HelpStoreState {
     }
 
     /// Called when a docs redirect is created.
-    pub fn index_docs(&mut self, topic: &str, manifest: Option<Value>) {
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a topic whose address would be one of the
+    /// paths the help store serves itself (`meta`, `search`; see
+    /// [`reserved_topic`]).
+    pub fn index_docs(&mut self, topic: &str, manifest: Option<Value>) -> Result<(), Error> {
+        reserved_topic(topic)?;
         self.index.add_topic(topic, manifest);
+        Ok(())
     }
 
     /// Called when a docs redirect is removed.
@@ -236,7 +259,18 @@ impl HelpStoreState {
     }
 
     /// Register a redirect for introspection.
-    pub fn register_redirect(&mut self, topic: &str, from: &str, to: &str, mode: RedirectMode) {
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a reserved topic, as [`index_docs`](Self::index_docs).
+    pub fn register_redirect(
+        &mut self,
+        topic: &str,
+        from: &str,
+        to: &str,
+        mode: RedirectMode,
+    ) -> Result<(), Error> {
+        reserved_topic(topic)?;
         self.redirects.insert(
             topic.to_string(),
             RedirectInfo {
@@ -245,7 +279,22 @@ impl HelpStoreState {
                 mode,
             },
         );
+        Ok(())
     }
+}
+
+/// Refuse a topic whose listed address, `PathComponent::encode(topic)`,
+/// is a path the help store serves itself
+/// ([`HELP_RESERVED`]:
+/// `meta`, `search`). The mount store gives such names no help redirect.
+pub fn reserved_topic(topic: &str) -> Result<(), Error> {
+    let spelled = PathComponent::encode(topic);
+    if HELP_RESERVED.contains(&spelled.as_str()) {
+        return Err(Error::invalid_argument(format!(
+            "'{topic}' is reserved in the help tree"
+        )));
+    }
+    Ok(())
 }
 
 /// Handle to shared HelpStore state for external updates.
@@ -293,60 +342,90 @@ impl HelpStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// `meta` maps each topic to its redirect info; `meta/{topic}[/field]`
+    /// navigates it, with the topic spelled by [`PathComponent::encode`]
+    /// (`meta/sys/to`; `ctx/sys` is `meta/{encode("ctx/sys")}`).
     fn read_meta(&self, path: &Path) -> Result<Option<Record>, Error> {
-        let state = self.state();
-
-        if path.is_empty() {
-            // GET /ctx/help/meta -> all redirects
-            return Ok(Some(Record::parsed(Self::list_all_redirects(&state))));
-        }
-
-        // GET /ctx/help/meta/{topic} -> single redirect
-        let topic = &path[0];
-        Ok(Self::get_redirect_info(&state, topic).map(Record::parsed))
+        let all = Self::list_all_redirects(&self.state());
+        Ok(all.get(path).cloned().map(Record::parsed))
     }
 
     fn list_all_redirects(state: &HelpStoreState) -> Value {
-        let redirects: Vec<Value> = state
-            .redirects
-            .iter()
-            .map(|(topic, info)| {
-                Value::Map(btree! {
-                    "topic".into() => Value::String(topic.clone()),
-                    "from".into() => Value::String(info.from.clone()),
-                    "to".into() => Value::String(info.to.clone()),
-                    "mode".into() => Value::String(format!("{:?}", info.mode)),
+        Value::Map(
+            state
+                .redirects
+                .iter()
+                .map(|(topic, info)| {
+                    let info = Value::Map(btree! {
+                        "topic".into() => Value::String(topic.clone()),
+                        "from".into() => Value::String(info.from.clone()),
+                        "to".into() => Value::String(info.to.clone()),
+                        "mode".into() => Value::String(format!("{:?}", info.mode)),
+                    });
+                    (topic.clone(), info)
                 })
-            })
-            .collect();
-        Value::Array(redirects)
+                .collect(),
+        )
     }
 
-    fn get_redirect_info(state: &HelpStoreState, topic: &str) -> Option<Value> {
-        state.redirects.get(topic).map(|info| {
-            Value::Map(btree! {
-                "topic".into() => Value::String(topic.to_string()),
-                "from".into() => Value::String(info.from.clone()),
-                "to".into() => Value::String(info.to.clone()),
-                "mode".into() => Value::String(format!("{:?}", info.mode)),
-            })
-        })
+    /// `read /ctx/help`: each topic linked to its address,
+    /// `{topic: {"path": encode(topic), "type": {"name": "help-topic"}}}`.
+    /// Mounted, every topic's spelled address is a redirect to its docs
+    /// (the mount store registers one at `ctx/help/{encode(name)}`), so the
+    /// link always reaches the docs. Only an unmounted help store answers
+    /// the address itself, with [`topic_summary`](Self::topic_summary).
+    fn topic_links(state: &HelpStoreState) -> Value {
+        Value::Map(
+            state
+                .index
+                .topics
+                .keys()
+                .map(|topic| {
+                    let link = Reference::with_type(
+                        PathComponent::encode(topic).into_string(),
+                        "help-topic",
+                    );
+                    (topic.clone(), link.to_value())
+                })
+                .collect(),
+        )
     }
 
-    fn read_search(&self, path: &Path) -> Result<Option<Record>, Error> {
+    /// What a topic's spelled address reads as when no redirect answers it:
+    /// `{title, description?, path}`, with `path` the docs redirect.
+    fn topic_summary(&self, path: &Path) -> Option<Value> {
         let state = self.state();
-
-        if path.is_empty() {
-            // No query provided
-            return Ok(Some(Record::parsed(Value::Map(btree! {
-                "error".into() => Value::String("No search query provided".into()),
-                "usage".into() => Value::String("read /ctx/help/search/<query>".into()),
-            }))));
+        let topic = PathComponent::key_of(&path[0])?;
+        let manifest = state.index.topics.get(topic.as_ref())?;
+        let mut summary = btree! {
+            "title".into() => Value::String(manifest.title.clone()),
+            "path".into() => Value::String(format!("/ctx/help/{topic}")),
+        };
+        if let Some(description) = &manifest.description {
+            summary.insert("description".into(), Value::String(description.clone()));
         }
+        Value::Map(summary).get(&path.slice(1, path.len())).cloned()
+    }
 
-        // The query is the full remaining path (allows multi-word queries)
-        let query = path.to_string();
-        Ok(Some(Record::parsed(state.index.search(&query))))
+    /// `search/{query}` is one component (a query that is not a valid
+    /// component — `ctx/sys`, `two words` — is addressed by its
+    /// [`PathComponent::encode`] spelling); anything after it navigates the
+    /// result (`search/time/count`). Bare `search` reads as a usage string:
+    /// a map there would list keys that read back as searches.
+    fn read_search(&self, path: &Path) -> Result<Option<Record>, Error> {
+        let Some(first) = path.iter().next() else {
+            return Ok(Some(Record::parsed(Value::String(SEARCH_USAGE.into()))));
+        };
+        // Exactly one spelling per query: a `_N_` component that is no
+        // query's encoding searches nothing.
+        let Some(query) = PathComponent::key_of(first) else {
+            return Ok(None);
+        };
+        let result = self.state().index.search(&query);
+        Ok(result
+            .get(&path.slice(1, path.len()))
+            .cloned()
+            .map(Record::parsed))
     }
 }
 
@@ -359,14 +438,15 @@ impl Default for HelpStore {
 impl Reader for HelpStore {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
         if from.is_empty() {
-            // GET /ctx/help -> list all topics
-            return Ok(Some(Record::parsed(self.state().index.list_topics())));
+            // GET /ctx/help -> every topic, linked
+            return Ok(Some(Record::parsed(Self::topic_links(&self.state()))));
         }
 
         match &from[0] {
             "meta" => self.read_meta(&from.slice(1, from.len())),
             "search" => self.read_search(&from.slice(1, from.len())),
-            _ => Ok(None), // Everything else handled by redirects
+            // A topic's spelled address, when no redirect answered it.
+            _ => Ok(self.topic_summary(from).map(Record::parsed)),
         }
     }
 }
@@ -390,78 +470,81 @@ mod tests {
     #[test]
     fn test_help_root_empty() {
         let mut help = HelpStore::new();
-        let value = read_help(&mut help, "");
-        match value {
-            Value::Array(arr) => {
-                assert!(arr.is_empty());
-            }
-            _ => panic!("Expected array"),
-        }
+        assert_eq!(read_help(&mut help, ""), Value::map());
     }
 
     #[test]
     fn test_help_root_with_topics() {
         let state = Arc::new(RwLock::new(HelpStoreState::new()));
-        state.write().unwrap().index_docs("sys", None);
-        state.write().unwrap().index_docs("repl", None);
+        state.write().unwrap().index_docs("sys", None).unwrap();
+        state.write().unwrap().index_docs("ctx/repl", None).unwrap();
 
         let mut help = HelpStore::with_shared_state(state);
-        let value = read_help(&mut help, "");
-        match value {
-            Value::Array(arr) => {
-                assert_eq!(arr.len(), 2);
-                assert!(arr.contains(&Value::String("sys".into())));
-                assert!(arr.contains(&Value::String("repl".into())));
-            }
-            _ => panic!("Expected array"),
-        }
+        let Value::Map(topics) = read_help(&mut help, "") else {
+            panic!("Expected map")
+        };
+        assert_eq!(topics.len(), 2);
+        assert_eq!(
+            topics.get("sys"),
+            Some(&Reference::with_type("sys", "help-topic").to_value())
+        );
+        assert_eq!(
+            topics.get("ctx/repl"),
+            Some(
+                &Reference::with_type(
+                    PathComponent::encode("ctx/repl").into_string(),
+                    "help-topic"
+                )
+                .to_value()
+            )
+        );
     }
 
     #[test]
     fn test_help_meta_empty() {
         let mut help = HelpStore::new();
-        let value = read_help(&mut help, "meta");
-        match value {
-            Value::Array(arr) => {
-                assert!(arr.is_empty());
-            }
-            _ => panic!("Expected array"),
-        }
+        assert_eq!(read_help(&mut help, "meta"), Value::map());
     }
 
     #[test]
     fn test_help_meta_with_redirects() {
         let state = Arc::new(RwLock::new(HelpStoreState::new()));
-        state.write().unwrap().register_redirect(
-            "sys",
-            "/ctx/help/sys",
-            "/ctx/sys/docs",
-            RedirectMode::ReadOnly,
-        );
+        state
+            .write()
+            .unwrap()
+            .register_redirect(
+                "sys",
+                "/ctx/help/sys",
+                "/ctx/sys/docs",
+                RedirectMode::ReadOnly,
+            )
+            .unwrap();
 
         let mut help = HelpStore::with_shared_state(state);
-        let value = read_help(&mut help, "meta");
-        match value {
-            Value::Array(arr) => {
-                assert_eq!(arr.len(), 1);
-                if let Value::Map(map) = &arr[0] {
-                    assert_eq!(map.get("topic"), Some(&Value::String("sys".into())));
-                    assert_eq!(map.get("to"), Some(&Value::String("/ctx/sys/docs".into())));
-                }
-            }
-            _ => panic!("Expected array"),
-        }
+        let Value::Map(meta) = read_help(&mut help, "meta") else {
+            panic!("Expected map")
+        };
+        assert_eq!(meta.len(), 1);
+        let Some(Value::Map(info)) = meta.get("sys") else {
+            panic!("Expected sys redirect")
+        };
+        assert_eq!(info.get("topic"), Some(&Value::String("sys".into())));
+        assert_eq!(info.get("to"), Some(&Value::String("/ctx/sys/docs".into())));
     }
 
     #[test]
     fn test_help_meta_single() {
         let state = Arc::new(RwLock::new(HelpStoreState::new()));
-        state.write().unwrap().register_redirect(
-            "sys",
-            "/ctx/help/sys",
-            "/ctx/sys/docs",
-            RedirectMode::ReadOnly,
-        );
+        state
+            .write()
+            .unwrap()
+            .register_redirect(
+                "sys",
+                "/ctx/help/sys",
+                "/ctx/sys/docs",
+                RedirectMode::ReadOnly,
+            )
+            .unwrap();
 
         let mut help = HelpStore::with_shared_state(state);
         let value = read_help(&mut help, "meta/sys");
@@ -484,30 +567,145 @@ mod tests {
     fn test_help_search_no_query() {
         let mut help = HelpStore::new();
         let value = read_help(&mut help, "search");
-        match value {
-            Value::Map(map) => {
-                assert!(map.contains_key("error"));
-                assert!(map.contains_key("usage"));
+        assert_eq!(value, Value::String(SEARCH_USAGE.into()));
+    }
+
+    /// A help store with two topics (one spanning components) and their
+    /// redirects registered, as `StoreContext` would set it up.
+    fn populated() -> HelpStore {
+        let state = Arc::new(RwLock::new(HelpStoreState::new()));
+        {
+            let mut guard = state.write().unwrap();
+            for (topic, title) in [("ctx/sys", "System Primitives"), ("data", "Data")] {
+                guard
+                    .index_docs(
+                        topic,
+                        Some(Value::Map(btree! {
+                            "title".into() => Value::String(title.into()),
+                            "keywords".into() => Value::Array(vec![Value::String("time".into())]),
+                        })),
+                    )
+                    .unwrap();
+                guard
+                    .register_redirect(
+                        topic,
+                        &format!("/ctx/help/{topic}"),
+                        &format!("/{topic}/docs"),
+                        RedirectMode::ReadOnly,
+                    )
+                    .unwrap();
             }
-            _ => panic!("Expected map"),
         }
+        HelpStore::with_shared_state(state)
+    }
+
+    #[test]
+    fn every_listed_key_reads_back() {
+        use structfs_core_store::conformance::check_read_consistency;
+
+        let mut help = populated();
+        for root in ["", "meta", "search/time", "search"] {
+            check_read_consistency(&mut help, &Path::parse(root).unwrap(), 6);
+        }
+        let ctx_sys = PathComponent::encode("ctx/sys");
+        let spelled = |base: &str, rest: &str| {
+            Path::parse(base)
+                .unwrap()
+                .child(ctx_sys.clone())
+                .join(&Path::parse(rest).unwrap())
+        };
+        let read_at = |help: &mut HelpStore, at: &Path| {
+            help.read(at)
+                .unwrap()
+                .and_then(|r| r.into_value(&NoCodec).ok())
+        };
+        assert_eq!(
+            read_at(&mut help, &spelled("meta", "to")),
+            Some(Value::String("/ctx/sys/docs".into()))
+        );
+        assert_eq!(
+            read_help(&mut help, "meta/data/from"),
+            Value::String("/ctx/help/data".into())
+        );
+        // Unmounted, a topic's address reads as its summary.
+        assert_eq!(
+            read_at(&mut help, &spelled("", "path")),
+            Some(Value::String("/ctx/help/ctx/sys".into()))
+        );
+        assert_eq!(
+            read_help(&mut help, "data/title"),
+            Value::String("Data".into())
+        );
+        assert_eq!(read_help(&mut help, "search/time/count"), Value::Integer(2));
+        assert_eq!(read_help(&mut help, "search/Data/count"), Value::Integer(1));
+        // A query that is not a path component travels encoded.
+        let encoded = PathComponent::encode("ctx/sys");
+        let at = path!("search")
+            .child(encoded)
+            .join(&path!("results/0/topic"));
+        assert_eq!(
+            help.read(&at)
+                .unwrap()
+                .and_then(|r| r.into_value(&NoCodec).ok()),
+            Some(Value::String("ctx/sys".into()))
+        );
+        // No index hacks, no multi-component aliases, and exactly one
+        // spelling per query (`_N_plain` is not how `plain` is spelled).
+        for absent in [
+            "0",
+            "meta/0",
+            "meta/ctx",
+            "meta/ctx/sys",
+            "ctx/sys",
+            "data/nope",
+            "search/time/nope",
+            "search/_N_time",
+        ] {
+            assert!(
+                help.read(&Path::parse(absent).unwrap()).unwrap().is_none(),
+                "{absent}"
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_topics_are_refused() {
+        let mut state = HelpStoreState::new();
+        for reserved in ["meta", "search"] {
+            assert!(matches!(
+                state.index_docs(reserved, None),
+                Err(Error::InvalidArgument { .. })
+            ));
+            assert!(matches!(
+                state.register_redirect(reserved, "/a", "/b", RedirectMode::ReadOnly),
+                Err(Error::InvalidArgument { .. })
+            ));
+        }
+        // A multi-component topic under a reserved name is addressed by its
+        // spelling, which cannot collide.
+        state.index_docs("meta/x", None).unwrap();
+        assert!(state.index.topics.contains_key("meta/x"));
     }
 
     #[test]
     fn test_help_search_finds_topics() {
         let state = Arc::new(RwLock::new(HelpStoreState::new()));
-        state.write().unwrap().index_docs(
-            "sys",
-            Some(Value::Map({
-                let mut m = BTreeMap::new();
-                m.insert("title".into(), Value::String("System Primitives".into()));
-                m.insert(
-                    "keywords".into(),
-                    Value::Array(vec![Value::String("time".into())]),
-                );
-                m
-            })),
-        );
+        state
+            .write()
+            .unwrap()
+            .index_docs(
+                "sys",
+                Some(Value::Map({
+                    let mut m = BTreeMap::new();
+                    m.insert("title".into(), Value::String("System Primitives".into()));
+                    m.insert(
+                        "keywords".into(),
+                        Value::Array(vec![Value::String("time".into())]),
+                    );
+                    m
+                })),
+            )
+            .unwrap();
 
         let mut help = HelpStore::with_shared_state(state);
         let value = read_help(&mut help, "search/time");
@@ -526,7 +724,7 @@ mod tests {
     #[test]
     fn test_help_search_no_results() {
         let state = Arc::new(RwLock::new(HelpStoreState::new()));
-        state.write().unwrap().index_docs("sys", None);
+        state.write().unwrap().index_docs("sys", None).unwrap();
 
         let mut help = HelpStore::with_shared_state(state);
         let value = read_help(&mut help, "search/nonexistent");
@@ -560,43 +758,33 @@ mod tests {
     #[test]
     fn test_index_and_unindex() {
         let state = Arc::new(RwLock::new(HelpStoreState::new()));
-        state.write().unwrap().index_docs("test", None);
-        state.write().unwrap().register_redirect(
-            "test",
-            "/ctx/help/test",
-            "/test/docs",
-            RedirectMode::ReadOnly,
-        );
+        state.write().unwrap().index_docs("test", None).unwrap();
+        state
+            .write()
+            .unwrap()
+            .register_redirect(
+                "test",
+                "/ctx/help/test",
+                "/test/docs",
+                RedirectMode::ReadOnly,
+            )
+            .unwrap();
 
         let mut help = HelpStore::with_shared_state(Arc::clone(&state));
 
         // Should have topic and redirect
-        let topics = read_help(&mut help, "");
-        match topics {
-            Value::Array(arr) => assert_eq!(arr.len(), 1),
-            _ => panic!("Expected array"),
-        }
-
-        let meta = read_help(&mut help, "meta");
-        match meta {
-            Value::Array(arr) => assert_eq!(arr.len(), 1),
-            _ => panic!("Expected array"),
-        }
+        let len = |value: Value| match value {
+            Value::Map(map) => map.len(),
+            other => panic!("Expected map, got {other:?}"),
+        };
+        assert_eq!(len(read_help(&mut help, "")), 1);
+        assert_eq!(len(read_help(&mut help, "meta")), 1);
 
         // Unindex via shared state
         state.write().unwrap().unindex_docs("test");
 
-        let topics = read_help(&mut help, "");
-        match topics {
-            Value::Array(arr) => assert!(arr.is_empty()),
-            _ => panic!("Expected array"),
-        }
-
-        let meta = read_help(&mut help, "meta");
-        match meta {
-            Value::Array(arr) => assert!(arr.is_empty()),
-            _ => panic!("Expected array"),
-        }
+        assert_eq!(len(read_help(&mut help, "")), 0);
+        assert_eq!(len(read_help(&mut help, "meta")), 0);
     }
 
     #[test]
@@ -754,16 +942,11 @@ mod tests {
         let handle = help.handle();
 
         // Modify via handle
-        handle.write().unwrap().index_docs("test", None);
+        handle.write().unwrap().index_docs("test", None).unwrap();
 
         // Should be visible through HelpStore
         let mut help = HelpStore::with_shared_state(handle);
         let value = read_help(&mut help, "");
-        match value {
-            Value::Array(arr) => {
-                assert_eq!(arr.len(), 1);
-            }
-            _ => panic!("Expected array"),
-        }
+        assert!(matches!(value, Value::Map(map) if map.contains_key("test")));
     }
 }

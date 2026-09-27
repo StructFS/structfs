@@ -63,6 +63,14 @@ applications select and compose them. The runtime does not provide these guarant
 | `outstanding/{id}/changes/{revision}` | Read/park for a bounded change page |
 | `outstanding/{id}/release` | Write to release the handle; idempotent |
 
+> **Superseded in 0.5:** the outstanding handles are a
+> `structfs_service::handles::HandleStore`. Release is a Null write to
+> `outstanding/{id}` (the `release` path above is still accepted); a non-Null
+> write to a handle is `Conflict`; released, aged-out, unknown and foreign
+> handles read as absent rather than as a `closed` fault (clients still report
+> `Closed`); a rejected command's fault takes no handle slot. Pages use
+> `structfs_service::Page`. See [migration-0.5](../migration-0.5.md).
+
 Commands are `batch {expected?, mutations}`, `snapshot {prefix, limits}`,
 `observe {prefix, limits}`, and `watch {prefix, after, limits}`. Mutations are
 `set {path,value}` and `delete {path}`. Page limits specify bytes and item count.

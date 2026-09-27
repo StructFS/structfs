@@ -17,10 +17,9 @@ structfs-json-store = { workspace = true, optional = true }
 # Workspace entry disables `blocking`, so `net` alone stays portable.
 structfs-http = { workspace = true, optional = true }
 structfs-sys = { workspace = true, optional = true }
-structfs-handles = { workspace = true, optional = true }
+# Workspace entry disables `runtime`, so `service` alone stays portable.
 structfs-service = { workspace = true, optional = true }
 structfs-state = { workspace = true, features = ["service"], optional = true }
-structfs-profiles = { workspace = true, features = ["host"], optional = true }
 
 [dev-dependencies]
 serde = { workspace = true }
@@ -40,11 +39,12 @@ net-blocking = ["net", "structfs-http/blocking"]
 # Native async streaming executor over reqwest.
 net-streaming = ["net", "async", "structfs-http/streaming"]
 os = ["dep:structfs-sys"]
-handles = ["dep:structfs-handles", "async"]
-# Implies `handles`: `SupervisedProtocol` wraps a `handles::HandleProtocol`.
-service = ["dep:structfs-service", "handles", "async"]
-state = ["dep:structfs-state", "service"]
-profiles = ["dep:structfs-profiles", "service"]
+# Portable: handle stores, gates, cancellation, duplex streams, `Page`.
+service = ["dep:structfs-service", "async"]
+# Native: routing, call contexts, owners and supervisors, adapters, owned tails.
+service-runtime = ["service", "structfs-service/runtime"]
+# Revisioned state and capability profiles, with their native provider/host.
+state = ["dep:structfs-state", "service-runtime"]
 full = [
     "async",
     "typed",
@@ -53,10 +53,9 @@ full = [
     "net-blocking",
     "net-streaming",
     "os",
-    "handles",
     "service",
+    "service-runtime",
     "state",
-    "profiles",
 ]
 
 [[example]]

@@ -6,7 +6,7 @@
 use nu_ansi_term::Color;
 use serde_json::Value as JsonValue;
 
-use structfs_core_store::{path, Path, Value};
+use structfs_core_store::{path, Path, PathComponent, Value};
 use structfs_serde_store::{json_to_value, value_to_json};
 
 use crate::command_table;
@@ -252,13 +252,23 @@ fn cmd_ls(args: &str, ctx: &mut StoreContext) -> CommandResult {
         Err(e) => return CommandResult::Error(e),
     };
     match ctx.read_children(&path) {
+        // Names are addressable spellings (`PathComponent::encode`). Show
+        // each decoded, with the spelling to navigate by when it differs;
+        // the capture keeps the spellings, so `*@reg` paths stay valid.
         Ok(Some(names)) => {
             let display = if names.is_empty() {
                 format!("{}", Color::Yellow.paint("(no children)"))
             } else {
                 names
                     .iter()
-                    .map(|name| format!("  {}", Color::Cyan.paint(name)))
+                    .map(|name| match PathComponent::key_of(name) {
+                        Some(key) if key != name.as_str() => format!(
+                            "  {} {}",
+                            Color::Cyan.paint(key.as_ref()),
+                            Color::White.dimmed().paint(format!("({name})"))
+                        ),
+                        _ => format!("  {}", Color::Cyan.paint(name)),
+                    })
                     .collect::<Vec<_>>()
                     .join("\n")
             };
@@ -278,22 +288,18 @@ fn cmd_ls(args: &str, ctx: &mut StoreContext) -> CommandResult {
 fn cmd_mounts(ctx: &mut StoreContext) -> CommandResult {
     let listing = match ctx.read(&path!("ctx/mounts")) {
         Ok(Some(listing)) => listing,
-        Ok(None) => Value::Array(Vec::new()),
+        Ok(None) => Value::map(),
         Err(e) => return CommandResult::Error(format!("Read error: {}", e)),
     };
-    let Value::Array(entries) = &listing else {
+    // `{name: config|null}`.
+    let Value::Map(entries) = &listing else {
         return CommandResult::ok_with_capture(format_ir_value(&listing), listing);
     };
     let mut lines = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let Value::Map(entry) = entry else { continue };
-        let name = match entry.get("path") {
-            Some(Value::String(name)) => name.as_str(),
-            _ => "?",
-        };
-        let config = match entry.get("config") {
-            None | Some(Value::Null) => Color::White.dimmed().paint("(built in)").to_string(),
-            Some(config) => value_to_json(config.clone())
+    for (name, config) in entries {
+        let config = match config {
+            Value::Null => Color::White.dimmed().paint("(built in)").to_string(),
+            config => value_to_json(config.clone())
                 .map(|json| json.to_string())
                 .unwrap_or_else(|_| format_ir_value(config)),
         };
@@ -971,11 +977,15 @@ mod tests {
         let result = execute("mounts", &mut ctx);
         let CommandResult::Ok {
             display: Some(display),
-            capture: Some(Value::Array(entries)),
+            capture: Some(Value::Map(entries)),
         } = result
         else {
             panic!("expected a listing");
         };
+        assert_eq!(
+            entries.get("data"),
+            Some(&MountConfig::Memory.to_value().unwrap())
+        );
         let display = strip_ansi_codes(&display);
         assert!(display.contains("/data"), "{display}");
         assert!(display.contains("\"type\":\"memory\""), "{display}");
@@ -1051,11 +1061,25 @@ mod tests {
         assert_eq!(capture_of(execute("ls @", &mut ctx)), names);
         assert_eq!(capture_of(execute("ls /ctx/registers", &mut ctx)), names);
 
+        // Mount names like `ctx/sys` are listed by their addressable
+        // spelling; the display shows the decoded name beside it.
+        let spelled = structfs_core_store::PathComponent::encode("ctx/sys").into_string();
         let Value::Array(mounts) = capture_of(execute("ls /ctx/mounts", &mut ctx)) else {
             panic!("mount names");
         };
-        assert!(mounts.contains(&Value::from("ctx/sys")), "{mounts:?}");
+        assert!(
+            mounts.contains(&Value::from(spelled.as_str())),
+            "{mounts:?}"
+        );
         assert!(!mounts.contains(&Value::from("0")));
+        let display = strip_ansi_codes(&display_of(execute("ls /ctx/mounts", &mut ctx)));
+        assert!(
+            display.contains(&format!("ctx/sys ({spelled})")),
+            "{display}"
+        );
+        // Navigating by the spelling reaches the mount's config.
+        let config = capture_of(execute(&format!("read /ctx/mounts/{spelled}"), &mut ctx));
+        assert!(matches!(config, Value::Map(map) if map.contains_key("type")));
     }
 
     #[test]

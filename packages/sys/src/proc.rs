@@ -54,6 +54,11 @@ impl ProcStore {
         Ok(Value::Map(map))
     }
 
+    /// Build the smallest node that covers `path`, then navigate the rest,
+    /// so every listed key reads back (`self/args/0`, `self/env/HOME`; an
+    /// environment variable whose name is not a path component is reached
+    /// by its [`PathComponent::encode`](structfs_core_store::PathComponent::encode)
+    /// spelling).
     fn read_value(path: &Path) -> Result<Option<Value>, Error> {
         match path.len() {
             0 => Ok(Some(Value::Map(BTreeMap::from([(
@@ -61,7 +66,8 @@ impl ProcStore {
                 Self::self_map()?,
             )])))),
             1 if &path[0] == "self" => Ok(Some(Self::self_map()?)),
-            2 if &path[0] == "self" => Self::entry(&path[1]),
+            _ if &path[0] == "self" => Ok(Self::entry(&path[1])?
+                .and_then(|entry| entry.get(&path.slice(2, path.len())).cloned())),
             _ => Ok(None),
         }
     }
@@ -119,6 +125,22 @@ mod tests {
         assert_eq!(read(&path!("self/nonexistent")), None);
         assert_eq!(read(&path!("self/pid/extra")), None);
         assert_eq!(read(&path!("nonexistent")), None);
+    }
+
+    #[test]
+    fn every_listed_entry_reads_back() {
+        structfs_core_store::conformance::check_read_consistency(
+            &mut ProcStore::new(),
+            &path!(""),
+            4,
+        );
+        let Some(Value::Array(args)) = read(&path!("self/args")) else {
+            panic!("expected args")
+        };
+        assert_eq!(read(&path!("self/args/0")), args.first().cloned());
+        if let Ok(home) = std::env::var("HOME") {
+            assert_eq!(read(&path!("self/env/HOME")), Some(Value::String(home)));
+        }
     }
 
     #[test]

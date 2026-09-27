@@ -1,9 +1,9 @@
+use crate::handles::Gate;
 use crate::{CallContext, Operation, Response, Service};
 use std::sync::{Arc, Mutex};
 use structfs_core_store::{
     DetachedFuture, DetachedShared, DetachedStore, Error, SharedReader, SharedWriter, Store,
 };
-use structfs_handles::Gate;
 
 /// Every adapter here uses one poison policy: recover the guard with
 /// `into_inner` rather than failing forever. A provider whose store panicked

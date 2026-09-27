@@ -10,8 +10,11 @@ done
 cargo test --workspace --all-features --locked --offline
 cargo clippy --workspace --all-features --all-targets --locked --offline -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked --offline
+# Portable builds must not link to runtime-only items.
+RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-service --no-default-features --no-deps --locked --offline
+RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-state --no-default-features --no-deps --locked --offline
 # Avoid workspace feature unification hiding missing feature dependencies.
-for feature in '' async typed persist net net-blocking net-streaming os handles service state profiles full; do
+for feature in '' async typed persist net net-blocking net-streaming os service service-runtime state full; do
     if [[ -z "$feature" ]]; then
         cargo check -p structfs --no-default-features --locked --offline
     else

@@ -1,7 +1,7 @@
 //! One absolute deadline and cancellation token for a fresh execution session.
 use std::{future::Future, time::Duration};
 use structfs_core_store::Error;
-use structfs_handles::CancelToken;
+use structfs_service::handles::CancelToken;
 use tokio::time::Instant;
 
 #[derive(Clone)]

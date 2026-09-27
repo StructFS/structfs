@@ -1,4 +1,4 @@
-use structfs_profiles::*;
+use structfs_state::profiles::*;
 use structfs_state::Token;
 #[test]
 fn shared_input_corpus() {
@@ -17,11 +17,11 @@ fn shared_input_corpus() {
     }
     assert_eq!(last, 6);
 }
-#[cfg(feature = "host")]
+#[cfg(feature = "service")]
 #[tokio::test(flavor = "current_thread")]
 async fn queue_bounds_identity_and_presentation_are_independent() {
     use std::{sync::Arc, time::Duration};
-    use structfs_handles::CancelToken;
+    use structfs_service::handles::CancelToken;
     use structfs_service::{CleanupSupervisor, OwnerLimits};
     let supervisor = CleanupSupervisor::new(2).unwrap();
     let owner = supervisor.owner(OwnerLimits::default()).unwrap();
@@ -51,7 +51,7 @@ async fn queue_bounds_identity_and_presentation_are_independent() {
     assert!(!replacement.status().closed);
 }
 
-#[cfg(feature = "host")]
+#[cfg(feature = "service")]
 #[tokio::test]
 async fn discovery_is_pure_read_only_and_version_checked() {
     use std::sync::{
@@ -113,7 +113,7 @@ fn persistence_acknowledgments_cannot_claim_memory_is_durable() {
     ack.validate().unwrap();
 }
 
-#[cfg(feature = "host")]
+#[cfg(feature = "service")]
 #[tokio::test]
 async fn shared_service_client_preserves_session_acceptance_and_release() {
     use std::{sync::Arc, time::Duration};

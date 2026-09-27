@@ -29,7 +29,7 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use structfs_core_store::{path, DetachedFuture, Error, Path, Record, Value};
-use structfs_handles::{CancelToken, HandleCx, HandleProtocol, HandleStore};
+use structfs_service::handles::{CancelToken, HandleCx, HandleProtocol, HandleStore, Opened};
 use structfs_service::OwnerLimits;
 
 use crate::assembly::AssemblyDef;
@@ -41,9 +41,15 @@ pub type ProcStore = HandleStore<SpawnProtocol>;
 
 /// The handle protocol for spawned assemblies.
 pub struct SpawnProtocol {
+    spawner: Arc<Spawner>,
+    handle: tokio::runtime::Handle,
+}
+
+/// What an open needs to instantiate an assembly, shared with the open
+/// future so the work runs when the store polls it.
+struct Spawner {
     runtime: Weak<RuntimeInner>,
     base_dir: PathBuf,
-    handle: tokio::runtime::Handle,
     /// The spawner's wiring, for resolving grants. `None` for the
     /// management surface, which has no namespace to delegate from.
     spawner_wiring: Option<Arc<WiringTable>>,
@@ -57,13 +63,17 @@ impl SpawnProtocol {
         spawner_wiring: Option<Arc<WiringTable>>,
     ) -> ProcStore {
         HandleStore::new(Self {
-            runtime,
-            base_dir,
+            spawner: Arc::new(Spawner {
+                runtime,
+                base_dir,
+                spawner_wiring,
+            }),
             handle,
-            spawner_wiring,
         })
     }
+}
 
+impl Spawner {
     /// Split a spawn request into its definition and grant bindings.
     fn parse_request(request: &Value) -> (Value, BTreeMap<String, String>) {
         if let Value::Map(map) = request {
@@ -128,26 +138,10 @@ pub struct SpawnedAssembly {
 impl HandleProtocol for SpawnProtocol {
     type Handle = SpawnedAssembly;
 
-    fn open(&self, cx: HandleCx, request: Value) -> Result<Self::Handle, Error> {
-        let runtime = self
-            .runtime
-            .upgrade()
-            .ok_or_else(|| Error::overloaded("runtime is shutting down"))?;
-        let (definition, grants) = Self::parse_request(&request);
-        let def = AssemblyDef::from_value(&definition)
-            .map_err(|e| Error::invalid_argument(e.to_string()))?;
-        let imports = self.resolve_grants(&runtime, grants)?;
-        let instance = runtime
-            .instantiate(&def, imports, &self.base_dir)
-            .map_err(|e| match e {
-                crate::RuntimeError::Store(error) => error,
-                crate::RuntimeError::Assembly(message) => Error::invalid_argument(message),
-                other => Error::store("proc", "spawn", other.to_string()),
-            })?;
-        Ok(SpawnedAssembly {
-            instance,
-            cancel: cx.cancel,
-        })
+    fn open(&self, cx: HandleCx, request: Value) -> DetachedFuture<Opened<Self::Handle>> {
+        // Instantiation is synchronous, and runs when the store polls the open.
+        let spawner = self.spawner.clone();
+        Box::pin(async move { spawner.spawn(cx, request).map(Opened::Handle) })
     }
 
     fn read(&self, handle: Arc<Self::Handle>, sub: Path) -> DetachedFuture<Option<Record>> {
@@ -199,6 +193,37 @@ impl HandleProtocol for SpawnProtocol {
     }
 
     fn close(&self, handle: Arc<Self::Handle>) {
+        self.shut_down(handle);
+    }
+}
+
+impl Spawner {
+    /// Instantiate the requested assembly.
+    fn spawn(&self, cx: HandleCx, request: Value) -> Result<SpawnedAssembly, Error> {
+        let runtime = self
+            .runtime
+            .upgrade()
+            .ok_or_else(|| Error::overloaded("runtime is shutting down"))?;
+        let (definition, grants) = Self::parse_request(&request);
+        let def = AssemblyDef::from_value(&definition)
+            .map_err(|e| Error::invalid_argument(e.to_string()))?;
+        let imports = self.resolve_grants(&runtime, grants)?;
+        let instance = runtime
+            .instantiate(&def, imports, &self.base_dir)
+            .map_err(|e| match e {
+                crate::RuntimeError::Store(error) => error,
+                crate::RuntimeError::Assembly(message) => Error::invalid_argument(message),
+                other => Error::store("proc", "spawn", other.to_string()),
+            })?;
+        Ok(SpawnedAssembly {
+            instance,
+            cancel: cx.cancel,
+        })
+    }
+}
+
+impl SpawnProtocol {
+    fn shut_down(&self, handle: Arc<SpawnedAssembly>) {
         // kill(2): release triggers shutdown. Request graceful shutdown
         // synchronously — parked blocks unblock even if the runtime is
         // torn down before the escalation task runs — then escalate
@@ -224,7 +249,7 @@ impl HandleProtocol for SpawnProtocol {
                 report.remaining.len()
             )))
         };
-        let supervised = self.runtime.upgrade().and_then(|runtime| {
+        let supervised = self.spawner.runtime.upgrade().and_then(|runtime| {
             runtime
                 .ctx()
                 .cleanup()

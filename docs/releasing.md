@@ -18,7 +18,7 @@ For the 0.4 release, acceptance is local: the complete release dry-run, rebuilt
 browser-host tests, and review of the resulting artifacts. Remote CI status is not
 a prerequisite for this release. This does not claim validation on other hosts.
 
-Use Rust 1.96+, Python 3.12 (archive extraction), Node 25.9.0 and npm:
+Use Rust 1.96+, Python 3.9+ (stdlib only), jq, Node 25.9.0 and npm:
 
 ```sh
 rustup target add wasm32-unknown-unknown

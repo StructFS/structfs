@@ -11,12 +11,12 @@ mod tests {
         time::Duration,
     };
     use structfs_core_store::{path, DetachedFuture, Error, Path, Record, Value};
-    use structfs_handles::CancelToken;
-    use structfs_profiles::{
+    use structfs_serde_store::{from_value, to_value};
+    use structfs_service::handles::CancelToken;
+    use structfs_service::*;
+    use structfs_state::profiles::{
         Declaration, HeadlessHost, Implementation, Input, InputEnvelope, Profile, Profiled, Session,
     };
-    use structfs_serde_store::{from_value, to_value};
-    use structfs_service::*;
     use structfs_state::*;
     fn client(service: Arc<dyn Service>, owner: &OwnerHandle, budget: Arc<CallBudget>) -> Client {
         Router::shared(vec![Mount::new(

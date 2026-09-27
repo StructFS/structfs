@@ -78,8 +78,11 @@ pub trait TypedReader: Reader {
 
     /// Enumerate children at a prefix and deserialize each into `T`.
     ///
-    /// Returns pairs of `(child_name, value)`. Children that are absent
-    /// between the enumeration and the read are skipped.
+    /// Returns pairs of `(child_name, value)`. Names are the addressable
+    /// spellings `read_children` returns (a map key `a-b` is named by its
+    /// [`PathComponent::encode`](structfs_core_store::PathComponent::encode)
+    /// spelling; recover the key with `PathComponent::key_of`). Children
+    /// that are absent between the enumeration and the read are skipped.
     fn read_children_typed<T: DeserializeOwned>(
         &mut self,
         from: &Path,
@@ -151,7 +154,7 @@ impl<W: Writer + ?Sized> TypedWriter for W {}
 pub(crate) mod tests {
     use super::*;
     use serde::{Deserialize, Serialize};
-    use structfs_core_store::{path, Format, MemoryStore};
+    use structfs_core_store::{path, Format, MemoryStore, Value};
 
     /// The type the sync, async and detached typed tests all round-trip, so
     /// the three flavours are checked against the same shape.
@@ -228,6 +231,33 @@ pub(crate) mod tests {
         // A missing path is None, not an error, even with a codec.
         let missing: Option<TestUser> = store.read_as(&path!("nonexistent"), codec).unwrap();
         assert!(missing.is_none());
+    }
+
+    /// A codec that fails the test if any of its methods is called.
+    struct UntouchableCodec;
+
+    impl Codec for UntouchableCodec {
+        fn decode(&self, _: &crate::Bytes, format: &Format) -> Result<Value, Error> {
+            panic!("decode({format:?}) called on a parsed record")
+        }
+        fn encode(&self, _: &Value, format: &Format) -> Result<crate::Bytes, Error> {
+            panic!("encode({format:?}) called on a parsed record")
+        }
+        fn supports(&self, format: &Format) -> bool {
+            panic!("supports({format:?}) called on a parsed record")
+        }
+    }
+
+    #[test]
+    fn read_as_returns_parsed_records_without_the_codec() {
+        let mut store = MemoryStore::new();
+        store.write_typed(&path!("users/alice"), &alice()).unwrap();
+        let codec: Arc<dyn Codec> = Arc::new(UntouchableCodec);
+        let user: TestUser = store
+            .read_as(&path!("users/alice"), codec)
+            .unwrap()
+            .unwrap();
+        assert_eq!(user, alice());
     }
 
     #[test]

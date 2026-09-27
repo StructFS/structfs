@@ -1,3 +1,4 @@
+#![cfg(feature = "runtime")]
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -6,7 +7,7 @@ use std::{
     time::Duration,
 };
 use structfs_core_store::{path, DetachedFuture, Error, MemoryStore, Record};
-use structfs_handles::CancelToken;
+use structfs_service::handles::CancelToken;
 use structfs_service::*;
 const WAIT: Duration = Duration::from_secs(2);
 fn mount(service: Arc<dyn Service>, budget: Arc<CallBudget>) -> Mount {

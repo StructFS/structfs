@@ -1,7 +1,7 @@
-#![cfg(feature = "host")]
+#![cfg(feature = "service")]
 use std::time::Duration;
-use structfs_profiles::{OperationHandle, Phase};
 use structfs_service::{CleanupSupervisor, OwnerLimits};
+use structfs_state::profiles::{OperationHandle, Phase};
 
 #[tokio::test]
 async fn cancel_is_not_completion_close_retains_noncooperative_charge() {

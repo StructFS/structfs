@@ -5,14 +5,17 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Revisioned tree state, atomic batches, and bounded observation for StructFS"
+description = "Revisioned tree state, atomic batches, bounded observation, and versioned capability profiles for StructFS"
 readme = "README.md"
 
 [features]
 default = ["service"]
+# The in-memory reference provider and its client, plus the profile host
+# pieces (`Profiled`, `HeadlessHost`/`Session`, `OperationHandle`). Native:
+# needs the service runtime. Without it the crate is the portable protocol and
+# profile schemas, usable from core-Wasm guests.
 service = [
-    "dep:structfs-service",
-    "dep:structfs-handles",
+    "structfs-service/runtime",
     "dep:tokio",
     "dep:uuid",
 ]
@@ -20,11 +23,11 @@ service = [
 [dependencies]
 structfs-core-store.workspace = true
 structfs-serde-store.workspace = true
+structfs-service.workspace = true
 serde.workspace = true
-structfs-service = { workspace = true, optional = true }
-structfs-handles = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
 uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util", "rt-multi-thread"] }

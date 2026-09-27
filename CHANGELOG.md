@@ -12,6 +12,14 @@
   `Conflict` (state conflicts) and `ResourceLimit` (capacity).
 - core-store: `OverlayStore` and `MountStore` forward `read_children` and
   `read_children_page`; conformance checks paging and raw-record writes.
+- core-store: `conformance::check_read_consistency(store, root, max_depth)`
+  (and `check_read_consistency_with` + `ReadConsistency` for a read budget
+  and reference-resolution scope) certifies the read-consistency rule: every
+  key or index a read lists reads back beneath it, equal or abbreviated by a
+  `Reference` whose target reads the same; `read_children` names are single
+  readable components. `conformance::check_non_component_keys` (part of
+  `check_conventions`) certifies key addressing. `PathComponent::key_of`
+  inverts `PathComponent::encode`.
 - core-store: `ChildPage::new`, `TypeInfo::with_schema`, `CodecOperation::as_str`,
   `FromStr` for `CodecErrorKind`/`CodecOperation`, `MountStore::factory()`.
 - namecode: `encode_forced`, `is_encoded`, `DecodeError::NonCanonical`.
@@ -19,14 +27,33 @@
   `write_typed_async`, `Debug` for `MultiCodec`.
 - json_store: `with_limits` on `JsonFileBacking`/`JsonlFileBacking`;
   `last_failure_ambiguous()` on both backing traits.
-- handles/service/state/profiles: `join(timeout)` on every owned resource with
-  cleanup to wait for; `OwnerHandle::register_with_cancellation`; `with_*`
-  setters on `OwnerLimits`, `CallLimits`, `StateLimits` (incl. `max_faults`),
-  `ReadLimits`; `new` constructors for the request and input types callers
-  build (`Mount`, `Request`, `Node`, `Token`, `Declaration`, `InputEnvelope`,
-  `Approval`, `CommitAck`, `ProcessRequest`, `HandleCx`, …). Response and
-  report types (`CloseReport`, `TailRead`, `Descriptor`, `SnapshotPage`,
-  `SessionStatus`, …) are read-only.
+- service/state (including the merged handles and profiles): `join(timeout)`
+  on every owned resource with cleanup to wait for;
+  `OwnerHandle::register_with_cancellation`; `with_*` setters on
+  `OwnerLimits`, `CallLimits`, `StateLimits` (incl. `max_faults`),
+  `ReadLimits`, `HandleConfig`; `new` constructors for the request and input
+  types callers build (`Mount`, `Request`, `Node`, `Token`, `Declaration`,
+  `InputEnvelope`, `Approval`, `CommitAck`, `ProcessRequest`, `HandleCx`,
+  `Page`, `SnapshotPage`, …). Response and report types (`CloseReport`,
+  `Descriptor`, `SessionStatus`, …) are read-only.
+- service `handles`: features every `HandleProtocol` gets from `HandleStore`,
+  configured by `HandleConfig` — per-`Principal` confinement (`Caller`,
+  `read_as`/`write_as`, `handle_for`), per-principal and global handle budgets
+  (`handles`, `max_handles`), typed faults returned as values
+  (`Opened::Fault`, readable until released or aged out, bounded by `faults`
+  and `max_faults`), random decimal `u64` ids from the OS CSPRNG
+  (`with_random_ids`, via `getrandom`; refused on `wasm32-unknown-unknown`,
+  which has no randomness source), and with
+  `runtime` the call context in `HandleCx` (`caller.call()`: owner, deadline,
+  cancellation; a provider grant via `Caller::with_grant`), handle and fault
+  ageing (`max_age`, `HandleCx::expires`) and owner-supervised cleanup
+  (`with_owner`, `cleanup_timeout`; the calling owner wins).
+  `HandleCx::admit(bytes)` takes the budget slot and owner registration at the
+  protocol's commit point. Also `HandleStore::{close, protocol}`, a `Service`
+  impl for `HandleStore`, `conformance::check_handle_conventions_at` (custom
+  mint path), `ResourceKind::Handle`.
+- service: `Page<T, C = u64>`, the one page envelope (`items`, `next`,
+  `done`), portable.
 - http: `HttpRequest::url()`, `Method::{CONNECT, TRACE}`,
   `Error::{ClientBuild, Status}`, `SseFramer::{reconnection_time, last_event_id}`,
   `HttpResponse` builders.
@@ -37,7 +64,8 @@
   `{"type":"http"}` (`HttpClientStore`) mounts; nested register writes
   (`write @reg/child v`); `EditMode` with flag > `STRUCTFS_EDIT_MODE` >
   vi-family `EDITOR`/`VISUAL` > inputrc > emacs precedence.
-- structfs facade: `handles` feature; portable `net` feature (no reqwest).
+- structfs facade: portable `service` feature (handles and `Page`) beside the
+  native `service-runtime`; portable `net` feature (no reqwest).
 - featherweight: frozen `RuntimeConfig` (`RuntimeConfig::new(handle)`,
   `with_*`, `register_*`, then `Runtime::new(config)`), including
   `with_core_engine` to share one engine across runtimes; read-only
@@ -55,12 +83,39 @@
 
 ### Changed
 
+- **Substrate consolidation.** `structfs-handles` is merged into
+  `structfs-service` as the module `structfs_service::handles` (every item
+  keeps its name), and `structfs-profiles` into `structfs-state` as
+  `structfs_state::profiles`. Both merged crates' last published version is
+  0.4.0; they will not be published again. `structfs-service` gains a default
+  `runtime` feature holding everything that needs Tokio `rt`/`time`; with
+  default features disabled it (handles and `Page`) builds for
+  `wasm32-unknown-unknown`, as `structfs-handles` did. The profile host pieces
+  (`Profiled`, `HeadlessHost`, `Session`, `OperationHandle`) sit behind
+  state's `service` feature (0.4: profiles' `host`); `Profiled` stays beside
+  the `Declaration` schema it validates rather than moving to service. The
+  guest SDK's `profiles` feature is folded into `state`.
+- **Handle protocol.** `HandleProtocol::open(cx, request)` is asynchronous and
+  returns `Opened::Handle(h)` or `Opened::Fault(value)`; opens run when the
+  mint future is polled (dropping it unpolled opens nothing). `close_wait` and
+  `close_complete` are replaced by `join`, and `SupervisedProtocol` by
+  `HandleConfig::with_owner`: owner-supervised cleanup is built into
+  `HandleStore`. An unsupervised release removes the entry at once (no
+  tombstone). A non-Null write to an unknown handle is `NotFound` (was
+  `Conflict`).
+- **One page envelope.** `service::TailRead` is `service::Page<Vec<u8>>`;
+  state's `ChangePage` is `Page<Change, Token>` and `SnapshotPage` is
+  `{ token, page: Page<Node> }`. Wire forms are unchanged: `items`/`next`/
+  `done` at the top level, and a snapshot page's `token` beside them.
 - **Facade layout.** Every item has one path. Features and modules renamed so
   `use structfs::*` no longer shadows the `serde`/`http` crates: `serde`→`typed`,
   `json`→`persist`, `http`→`net-blocking` (new `net` is schema only),
   `http-streaming`→`net-streaming`, `sys`→`os`. Byte-layer types moved to
   `structfs::ll`; `PathPattern`/`matches_prefix_suffix` to `structfs::pattern`.
-  `service` implies `handles`.
+  Handles are `structfs::service::handles` under the portable `service`
+  feature; routing and ownership need `service-runtime`; capability profiles
+  are `structfs::state::profiles` under `state` (no `handles` or `profiles`
+  feature).
 - **Mount configuration.** `MountConfig` moved from core-store to
   `structfs_repl::MountConfig`. `StoreFactory` gains `type Config` plus
   `config_from_value`/`config_to_value`; `MountStore<F>` stores `F::Config`.
@@ -111,18 +166,25 @@
   `Router::shared`/`CallBudget::shared` wrap in `Arc`. `DuplexStream::pair`
   returns `Result<(Self, Self), Error>`, and `DuplexStream::store` takes
   `self: &Arc<Self>`. `State::shared` is the only `State` constructor.
-- **State provider.** Handle ids are random decimal `u64`; handles and faults
-  are scoped to the opening view and owner (clients sharing a view without an
-  owner share it); foreign releases are silent no-ops. Rejected commands take
-  no handle slot; faults and live handles are each bounded per principal
+- **State provider.** The outstanding handles are a `HandleStore` (and a view
+  passes the handle conformance suite, minting at `operations`). Handle ids
+  are random decimal `u64`; handles and faults are scoped to the opening view
+  and owner (clients sharing a view without an owner share it); foreign
+  releases are silent no-ops. Rejected commands take no handle slot or owner
+  registration; faults and live handles are each bounded per principal
   (`handles`) and globally (`max_faults`, `max_handles`), so one view or owner
   holding its whole budget no longer makes every other view `Overloaded`.
   Batches cost three round trips; `changes` checks the epoch locally.
 - **Wire changes.** `StreamReadiness` key `released`→`closed`. A released
   supervised handle reads `Ok(None)`. Error reclassifications to
   `InvalidArgument` across core-store, handles, service, state, profiles, http,
-  sys; a `HandleStore` write to a non-handle path or below an unknown handle
-  is `NotFound`.
+  sys; a `HandleStore` write to a non-handle path, below an unknown handle, or
+  (non-Null) to an unknown handle is `NotFound`. State: a released, aged-out,
+  unknown or foreign handle reads as absent (0.4: `Reply::Error(Closed)`;
+  `StateClient` and the guest SDK still report `Fault::Closed`); release is a
+  Null write to `outstanding/{id}` (the 0.4 `outstanding/{id}/release` write is
+  still accepted); a non-Null write to a handle is `Conflict`; reading
+  `outstanding` lists the view's live handles.
 - **http.** Renames: `AsyncHttpBrokerStore`→`BackgroundHttpBrokerStore`,
   `HttpExecutor`→`BlockingHttpExecutor` (returns `crate::Error`),
   `ReqwestExecutor`→`BlockingReqwestExecutor`; `From<http::Method>` is
@@ -200,6 +262,47 @@
   whose tuple constructor is the API).
 - core-store: `SyncToAsync` is a thin view over `Shared` (one lock, one poison
   policy).
+- core-store: **key addressing is a bijection.** `Value::get`/`get_mut`/
+  `set`/`remove` (and so `MemoryStore` reads, writes, deep writes, Null
+  deletes and `read_children`) address map key `k` by exactly
+  `PathComponent::encode(k)`. A key that is not a path component (`a-b`,
+  `""`, `a/b`) is reachable through its spelling; a `_N_` component is
+  decoded only when it is exactly some key's spelling, and otherwise
+  addresses nothing (`set` rejects it with `InvalidArgument`); a key
+  literally named `_N_x` is addressed by `encode("_N_x")`, not `_N_x`.
+  `read_children` returns spellings, not raw keys.
+- Lens stores follow the read-consistency rule (see
+  [migration](docs/migration-0.5.md#sys-and-repl)). sys fs: write-only action
+  paths (`open`, `stat`, ...) read as their schema, the node the root's
+  References point at; `meta/handles/{id}` links `at` to
+  `meta/handles/{id}/at` and adds a `meta` link; an unknown handle id reads as
+  absent (was `NotFound`) and a malformed `results/{id}` is `InvalidArgument`
+  (was absent). sys `docs` lists its topics under `children`.
+- repl: **name-keyed listings are maps.** `read /ctx/registers` is
+  `{name: Reference}` (was an array of names); `read /ctx/help` is
+  `{topic: Reference to encode(topic)}` (was an array of topic names);
+  `read /ctx/help/meta` is redirect info keyed by topic (was an array), read
+  per topic at `meta/{encode(topic)}`. Bare `search` reads as a usage string;
+  `search/{query}` takes one component (its `PathComponent::key_of`) and
+  navigates the result beneath it. `ls` shows decoded names beside their
+  spellings. `HelpStoreState::{index_docs, register_redirect}` and
+  `RegisterStore::set` return `Result`, refusing the reserved names `meta`,
+  `search` (help topics) and `docs` (registers) with `InvalidArgument`.
+- core-store: **`MountStore`'s `ctx/mounts` is a map** from mount name to
+  config (was an array of `{path, config}`); each name is read at its
+  `PathComponent::encode` spelling (`ctx/mounts/ctx/sys` stays an unlisted
+  alias) and `read_children` lists spellings. Every mount now also gets a
+  help redirect at `ctx/help/{encode(name)}` (the topic's listed address),
+  none at an address under `HELP_RESERVED` (`meta`, `search`);
+  `MountStore::help_redirect(name)` finds it. `Reader::read_children`'s
+  multi-segment-name exception is gone. `MountStore::mount_name_of(path)`
+  names the mount a `ctx/mounts/...` write addresses; a multi-segment write
+  whose first component is an existing mount is `InvalidArgument` (it
+  addresses that mount's config, as reads do), and names spelled like
+  encodings (`_N_…`) are refused.
+- core-store: `ReadConsistency::link_base` (References are relative to the
+  store that minted them; set the base to its mount point when checking a
+  mount tree).
 
 ### Removed
 
@@ -217,11 +320,18 @@
   `AsyncLLReader`, `AsyncLLWriter`, `AsyncLLStore`, `AsyncCoreToLL`,
   `AsyncLLToCore` (import the survivors from core-store).
 - json_store: `InMemoryStore`, `in_memory`, `value_utils` (use `MemoryStore`).
+- The `structfs-handles` and `structfs-profiles` crates (merged into
+  `structfs-service` and `structfs-state`; last published as 0.4.0).
 - handles: `SyncBridge` and the `sync-bridge` feature, `TailLog`, `TailPage`,
-  `ByteStream`, `ByteChunk`. service: `RetainedBytes`, `Lease::strong_count`,
-  `CancelToken` re-export (use `structfs_handles::CancelToken`), the
-  `AsyncReader`/`AsyncWriter`/`DetachedReader`/`DetachedWriter` impls on
+  `ByteStream`, `ByteChunk`, `HandleProtocol::{close_wait, close_complete}`,
+  and the re-exports of core types (`Error`, `Path`, `Record`, `Value`,
+  `Detached*`; import them from core-store). service: `RetainedBytes`,
+  `Lease::strong_count`, `SupervisedProtocol`/`SupervisedHandle` (use
+  `HandleConfig::with_owner`), `TailRead` (use `Page`), the `CancelToken`
+  re-export at the crate root (use `structfs_service::handles::CancelToken`),
+  the `AsyncReader`/`AsyncWriter`/`DetachedReader`/`DetachedWriter` impls on
   `Client`. profiles: `Token` re-export (use `structfs_state::Token`).
+  structfs facade: the `handles` and `profiles` features and modules.
 - http: `SerializableReference`, `SerializableTypeInfo` (core `Reference` now
   derives serde with the same wire form).
 - repl: `{"type":"structfs"}` mount (never implemented), `ContextError::Http`,
@@ -241,8 +351,9 @@
 
 - Unsound safe `Path::from_ll_unchecked` removed.
 - `HandleStore` no longer leaks a tombstone per abandoned release, and reaps
-  owner-cancelled handles; supervised handles no longer linger as zombies after
-  an owner closes during open.
+  owner-cancelled and aged-out handles; supervised handles no longer linger as
+  zombies after an owner closes during open; a panicking protocol `close` is
+  reported as a cleanup failure instead of unwinding through the release.
 - State provider: validation no longer re-encodes the whole tree per mutation
   under its lock; faults cannot exhaust handle slots or be read, released or
   evicted by other views.
@@ -280,6 +391,19 @@
   no longer exist.
 - repl help: the docs redirect example is `/ctx/help/ctx/sys`; the "Make HTTP
   request" example uses the execute-on-read `/ctx/http_sync` broker.
+- Listed keys that did not read back: sys fs `meta/type`,
+  `meta/handles/{type,items}` and `handles/items` (`InvalidArgument`),
+  `results/items`, `meta/handles/{id}/state`, and the dangling
+  `meta/handles/{id}` `encoding` and `at` References; sys docs `docs/title`
+  and every `docs/{topic}/{key}`; sys proc `self/args/0`, `self/env/{name}`;
+  repl `docs/title` and `docs/{section}/{key}`; help `meta/{topic}/{field}`
+  (returned the whole redirect), array indices of the topic and redirect
+  lists (now maps), and multi-component topics (now addressed by
+  `PathComponent::encode`); registers `docs/{key}` (returned the whole
+  document) and array indices of the name list (now a map).
+- core-store: `MemoryStore` could hold a key with no address (`a-b` written
+  inside a map value), and a `_N_` component could reach a plain key a second
+  way; writing through a spelling inserted a shadowing literal key.
 - tests/embedding exercises owned execution (`start_async` under a
   `CleanupSupervisor`, `ExecutionOwner::close`/`join`) as an outside
   consumer, replacing the deleted copy of the runtime's own suite.

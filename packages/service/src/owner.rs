@@ -1,5 +1,6 @@
 //! Explicit ownership and a retained, bounded cleanup supervisor.
-use crate::{next_id, CancelToken, Error};
+use crate::handles::{CancelToken, Gate};
+use crate::next_id;
 use std::{
     collections::BTreeMap,
     future::Future,
@@ -7,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use structfs_handles::Gate;
+use structfs_core_store::Error;
 
 type Cleanup = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> + Send>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -20,6 +21,8 @@ pub enum ResourceKind {
     Registration,
     Retained,
     Child,
+    /// A [`crate::handles::HandleStore`] handle whose cleanup the owner joins.
+    Handle,
 }
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
@@ -515,7 +518,7 @@ impl OwnerHandle {
     /// token instead of a fresh one.
     ///
     /// Use this when another structure already owns a token that must mean
-    /// "this resource is gone" — a [`structfs_handles::HandleStore`] entry,
+    /// "this resource is gone" — a [`crate::handles::HandleStore`] entry,
     /// for instance. Sharing one token keeps the two views from disagreeing
     /// about whether the resource is still live.
     pub fn register_with_cancellation<F, Fut>(

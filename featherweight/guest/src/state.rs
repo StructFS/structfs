@@ -68,8 +68,10 @@ impl Handle<'_> {
             &Path::parse(suffix)
                 .map_err(|_| ValueError::Protocol("invalid handle suffix".into()))?,
         );
-        let v = sdk::read_value(&path.to_string(), &self.client.codec)?
-            .ok_or_else(|| ValueError::Protocol("missing state handle".into()))?;
+        // Released, aged-out, unknown and foreign handles all read as absent.
+        let Some(v) = sdk::read_value(&path.to_string(), &self.client.codec)? else {
+            return Err(Error::State(Fault::Closed));
+        };
         let reply: structfs_state::Reply<T> = from_value(v).map_err(ValueError::Codec)?;
         reply.into_result().map_err(Error::State)
     }
@@ -92,11 +94,8 @@ impl Handle<'_> {
     /// Idempotent; the host also reclaims it when the owning request or
     /// instance ends. There is no `join`: cleanup finishes inside this write.
     pub fn close(&self) -> Result<(), Error> {
-        sdk::write_value(
-            &self.path.join(&path!("release")).to_string(),
-            &Value::Null,
-            &self.client.codec,
-        )?;
+        // The handle-store release: Null written to the handle itself.
+        sdk::write_value(&self.path.to_string(), &Value::Null, &self.client.codec)?;
         Ok(())
     }
 }

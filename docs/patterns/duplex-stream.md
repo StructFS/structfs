@@ -1,6 +1,6 @@
 # Bounded consuming streams
 
-`structfs_handles::DuplexStream::pair(capacity_per_direction)` creates two
+`structfs_service::handles::DuplexStream::pair(capacity_per_direction)` creates two
 endpoints with independent receive and transmit buffers. Consumed bytes are
 reclaimed. This is a transport primitive. (The append-only, cursor-addressed
 `ByteStream` was removed in 0.5; see [bytestream.md](bytestream.md).)

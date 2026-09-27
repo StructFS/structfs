@@ -5,7 +5,7 @@ use structfs_core_store::{Codec, CodecErrorKind, CodecOperation, Error, Format, 
 
 /// Explicitly selected StructFS v1 codec contract.
 ///
-/// Named `CodecProfile` rather than `Profile` because `structfs-profiles`
+/// Named `CodecProfile` rather than `Profile` because `structfs_state::profiles`
 /// uses the latter for capability contracts, which are an unrelated concept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

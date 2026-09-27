@@ -1,4 +1,10 @@
 //! The in-memory reference state provider: commits, handles and retention.
+//!
+//! Outstanding handles are a [`HandleStore`] over [`StateProtocol`]: the store
+//! owns ids (random decimal `u64`s), per-principal confinement, the
+//! per-principal and global handle and fault budgets, ageing, and owner
+//! registration; this module owns what a handle *is* — a pinned snapshot, a
+//! change cursor, or a committed-batch receipt — and the commit itself.
 
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -8,58 +14,45 @@ use std::{
     },
 };
 
-use structfs_core_store::{Error, Path, Value};
-use structfs_handles::Gate;
-use structfs_service::{CallContext, OwnerHandle, Registration, ResourceKind, Service};
+use structfs_core_store::{DetachedFuture, Error, Path, Record, Value};
+use structfs_serde_store::{from_value, to_value};
+use structfs_service::handles::{
+    CancelToken, Gate, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
+};
+use structfs_service::{OwnerHandle, Registration, ResourceKind, Service};
 use tokio::time::Instant;
 
-use crate::faults::Faults;
 use crate::limits::{invalid, limit, size, validate, validate_shape, StateLimits};
-use crate::paging::{flatten, SizedNode};
-use crate::{Change, Command, Descriptor, Fault, Mutation, ReadLimits, Request, Token};
+use crate::paging::{flatten, project_change, snapshot_page, ChangePageBuilder, SizedNode};
+use crate::{
+    Change, ChangePage, Command, Descriptor, Fault, Mutation, ReadLimits, Reply, Request,
+    SnapshotPage, Token,
+};
 
 pub(crate) struct History {
     pub(crate) change: Change,
     pub(crate) bytes: usize,
 }
 
-/// Who submitted a command: the view it arrived through and, when the call
-/// was bound to an owner (`Client::owned_by`), that owner.
-///
-/// Handles and faults answer only to the principal that created them. Two
-/// views granted the same subtree are still different principals, so one
-/// tenant cannot read, release or erase another tenant's handles by guessing
-/// ids — and ids are random besides.
-///
-/// **Isolation is per view, by design.** Every client that reaches the same
-/// `View` instance without an owner binding is the *same* principal: the view
-/// is the grant, and whoever holds the grant holds its handles. A host that
-/// needs isolation between blocks or tenants must call `State::view` once per
-/// block or tenant (or bind each caller's client with `owned_by`), never share
-/// one view among them.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct Principal {
-    pub(crate) view: u64,
-    pub(crate) owner: Option<u64>,
+/// The grant a view attaches to every call: the subtree it exposes and
+/// whether it may commit. The view's id is the caller's principal scope, so
+/// two views granted the same subtree are still different principals.
+pub(crate) struct Grant {
+    pub(crate) base: Path,
+    pub(crate) writable: bool,
 }
 
-/// A live handle: either a pinned read (snapshot/watch) or a committed batch
-/// receipt. Every one of these holds an owner registration and charges the
-/// retention budget.
-pub(crate) struct Handle {
-    pub(crate) principal: Principal,
-    pub(crate) prefix: Path,
+/// A live handle: a pinned read (snapshot/observe/watch) or a committed batch
+/// receipt. Its bytes are charged to the state's retention budget and to the
+/// owner registration the handle store made for it.
+pub(crate) struct Pinned {
+    prefix: Path,
     pub(crate) descriptor: Descriptor,
-    pub(crate) nodes: Vec<SizedNode>,
-    pub(crate) snapshot_bytes: usize,
-    pub(crate) limits: ReadLimits,
-    pub(crate) expires: Instant,
-    registration: Registration,
-}
-impl Handle {
-    pub(crate) fn is_released(&self) -> bool {
-        self.registration.cancellation().is_cancelled()
-    }
+    nodes: Vec<SizedNode>,
+    snapshot_bytes: usize,
+    limits: ReadLimits,
+    expires: Instant,
+    cancel: CancelToken,
 }
 
 pub(crate) struct Inner {
@@ -67,10 +60,7 @@ pub(crate) struct Inner {
     pub(crate) revision: u64,
     pub(crate) history: VecDeque<History>,
     history_bytes: usize,
-    pub(crate) handles: BTreeMap<String, Handle>,
-    /// Commands that never became a handle; see [`crate::faults`] for the
-    /// per-principal and global bounds.
-    faults: Faults,
+    /// Bytes pinned by live handles; released through [`StateProtocol::close`].
     snapshot_bytes: usize,
     pub(crate) closed: bool,
 }
@@ -83,20 +73,33 @@ pub struct State {
     pub(crate) limits: StateLimits,
     pub(crate) owner: OwnerHandle,
     pub(crate) gate: Gate,
+    pub(crate) handles: HandleStore<StateProtocol>,
     next_view: AtomicU64,
     lifetime: Mutex<Option<Registration>>,
 }
 
+/// What one evaluation of a handle read decided.
+enum Step {
+    /// A reply is ready.
+    Reply(Result<Option<Record>, Error>),
+    /// Nothing to report yet; park until a commit, release or expiry.
+    Park,
+}
+
+/// Encode a typed reply the way every state read answers.
+pub(crate) fn reply<T: serde::Serialize>(
+    result: Result<T, Fault>,
+) -> Result<Option<Record>, Error> {
+    to_value(&match result {
+        Ok(v) => Reply::Ok(v),
+        Err(e) => Reply::Error(e),
+    })
+    .map(Record::parsed)
+    .map(Some)
+}
+
 impl State {
-    /// Build the state without registering its lifetime. Private: a `State`
-    /// that has not registered its teardown and retained-bytes reservation
-    /// with its owner is not a correct `State`, so [`State::shared`] is the
-    /// only public constructor.
-    fn new(
-        owner: &OwnerHandle,
-        initial: Option<Value>,
-        limits: StateLimits,
-    ) -> Result<Self, Error> {
+    fn check_limits(limits: &StateLimits) -> Result<(), Error> {
         if limits.history_records == 0
             || limits.change_bytes == 0
             || limits.change_bytes > limits.history_bytes
@@ -111,27 +114,7 @@ impl State {
         {
             return Err(Error::invalid_argument("incompatible state limits"));
         }
-        if let Some(v) = &initial {
-            validate(v, &limits).map_err(|e| Error::resource_limit(e.to_string()))?;
-        }
-        Ok(Self {
-            inner: Mutex::new(Inner {
-                root: initial,
-                revision: 0,
-                history: VecDeque::new(),
-                history_bytes: 0,
-                handles: BTreeMap::new(),
-                faults: Faults::default(),
-                snapshot_bytes: 0,
-                closed: false,
-            }),
-            epoch: uuid::Uuid::new_v4().to_string(),
-            limits,
-            owner: owner.clone(),
-            gate: Gate::new(),
-            next_view: AtomicU64::new(0),
-            lifetime: Mutex::new(None),
-        })
+        Ok(())
     }
 
     /// Create a state owned by `owner`, returned shared.
@@ -146,28 +129,57 @@ impl State {
         initial: Option<Value>,
         limits: StateLimits,
     ) -> Result<Arc<Self>, Error> {
-        let state = Arc::new(Self::new(owner, initial, limits)?);
-        let weak = Arc::downgrade(&state);
-        let reserved = state
-            .limits
+        Self::check_limits(&limits)?;
+        if let Some(v) = &initial {
+            validate(v, &limits).map_err(|e| Error::resource_limit(e.to_string()))?;
+        }
+        let reserved = limits
             .state_bytes
             .checked_mul(2)
-            .and_then(|n| n.checked_add(state.limits.history_bytes))
-            .and_then(|n| n.checked_add(state.limits.snapshot_bytes))
+            .and_then(|n| n.checked_add(limits.history_bytes))
+            .and_then(|n| n.checked_add(limits.snapshot_bytes))
             .ok_or_else(|| Error::resource_limit("state reservation overflow"))?;
+        // Handles and faults are bounded per principal (`handles`) and
+        // globally (`max_handles`, `max_faults`), age out after `handle_age`,
+        // and register their cleanup with the calling owner or, failing
+        // that, the state's own owner.
+        let config = HandleConfig::default()
+            .with_handles(limits.handles)
+            .with_max_handles(limits.max_handles)
+            .with_faults(limits.handles)
+            .with_max_faults(limits.max_faults)
+            .with_random_ids()
+            .with_max_age(limits.handle_age)
+            .with_owner(owner.clone());
+        let state = Arc::new_cyclic(|weak: &Weak<Self>| Self {
+            inner: Mutex::new(Inner {
+                root: initial,
+                revision: 0,
+                history: VecDeque::new(),
+                history_bytes: 0,
+                snapshot_bytes: 0,
+                closed: false,
+            }),
+            epoch: uuid::Uuid::new_v4().to_string(),
+            limits,
+            owner: owner.clone(),
+            gate: Gate::new(),
+            handles: HandleStore::with_config(
+                StateProtocol {
+                    state: weak.clone(),
+                },
+                config,
+            ),
+            // Scope 0 is the handle store's anonymous principal; views start
+            // at 1 so no view ever shares it.
+            next_view: AtomicU64::new(1),
+            lifetime: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&state);
         let registration =
             owner.register(ResourceKind::Retained, reserved, move || async move {
                 if let Some(s) = weak.upgrade() {
-                    let mut inner = s.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    inner.closed = true;
-                    inner.root = None;
-                    inner.history.clear();
-                    inner.history_bytes = 0;
-                    inner.handles.clear();
-                    inner.faults.clear();
-                    inner.snapshot_bytes = 0;
-                    drop(inner);
-                    s.gate.notify();
+                    s.close();
                 }
                 Ok(())
             })?;
@@ -175,21 +187,37 @@ impl State {
         Ok(state)
     }
 
+    /// Tear the state down: drop the tree and history, release every handle
+    /// and fault, and refuse further commands.
+    fn close(&self) {
+        {
+            let mut inner = self.lock();
+            inner.closed = true;
+            inner.root = None;
+            inner.history.clear();
+            inner.history_bytes = 0;
+        }
+        // Never under the state lock: releasing runs `StateProtocol::close`,
+        // which takes it.
+        self.handles.close();
+        self.lock().snapshot_bytes = 0;
+        self.gate.notify();
+    }
+
     /// A restricted service over `base`. Every call creates a distinct
     /// principal: handles opened through one view are invisible to another,
     /// even one granted the same subtree.
     pub fn view(self: &Arc<Self>, base: Path, writable: bool) -> Arc<dyn Service> {
         let id = self.next_view.fetch_add(1, Ordering::Relaxed);
-        Arc::new(crate::view::View::new(self.clone(), id, base, writable))
+        Arc::new(crate::view::View::new(
+            self.clone(),
+            id,
+            Arc::new(Grant { base, writable }),
+        ))
     }
 
     pub fn token(&self) -> Token {
-        self.token_at(
-            self.inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .revision,
-        )
+        self.token_at(self.lock().revision)
     }
     pub(crate) fn token_at(&self, revision: u64) -> Token {
         Token {
@@ -198,65 +226,8 @@ impl State {
         }
     }
 
-    /// Drop a handle's table entry. Only the handle's own registration
-    /// cleanup and [`State::release`] call this.
-    fn remove_handle(inner: &mut Inner, id: &str) {
-        if let Some(h) = inner.handles.remove(id) {
-            inner.snapshot_bytes -= h.snapshot_bytes;
-        }
-    }
-
-    /// Release `id` on behalf of `principal`: a handle or fault it owns is
-    /// dropped. An id it does not own behaves exactly like an unknown id — a
-    /// no-op — so, as with reads, probing ids reveals nothing. The one refusal
-    /// is releasing the caller's *own* committed-batch receipt through a
-    /// read-only view.
-    pub(crate) fn release(
-        inner: &mut Inner,
-        id: &str,
-        principal: &Principal,
-        writable: bool,
-    ) -> Result<(), Error> {
-        if let Some(handle) = Self::handle(inner, id, principal) {
-            if handle.descriptor.committed && !writable {
-                return Err(Error::permission_denied(
-                    "releasing a write receipt requires a writable view",
-                ));
-            }
-            Self::remove_handle(inner, id);
-        } else {
-            inner.faults.release(id, principal);
-        }
-        Ok(())
-    }
-
-    pub(crate) fn reap(inner: &mut Inner) {
-        let now = Instant::now();
-        let ids: Vec<_> = inner
-            .handles
-            .iter()
-            .filter(|(_, h)| h.expires <= now || h.is_released())
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in ids {
-            Self::remove_handle(inner, &id);
-        }
-        inner.faults.expire(now);
-    }
-
-    /// The live handle `id`, if `principal` owns it.
-    pub(crate) fn handle<'a>(
-        inner: &'a Inner,
-        id: &str,
-        principal: &Principal,
-    ) -> Option<&'a Handle> {
-        inner.handles.get(id).filter(|h| &h.principal == principal)
-    }
-
-    /// The fault recorded for a rejected command, if `principal` owns it and
-    /// it has been neither released nor aged out.
-    pub(crate) fn fault(inner: &Inner, id: &str, principal: &Principal) -> Option<Fault> {
-        inner.faults.get(id, principal).cloned()
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(crate) fn check_token(&self, inner: &Inner, after: &Token) -> Result<(), Fault> {
@@ -295,66 +266,44 @@ impl State {
         Ok(())
     }
 
-    /// A fresh id: a random `u64`, decimal on the wire. Principal checks are
-    /// the access control; unguessable ids are defence in depth.
-    fn mint_id(inner: &Inner) -> String {
-        loop {
-            let id = uuid::Uuid::new_v4().as_u64_pair().0.to_string();
-            if !inner.handles.contains_key(&id) && !inner.faults.contains(&id) {
-                return id;
-            }
-        }
-    }
-
-    /// Record a rejected command without minting a handle or a registration.
-    /// Bounded by `principal`'s own budget (`limits.handles`) and by the
-    /// global `limits.max_faults`.
-    fn record_fault(&self, inner: &mut Inner, principal: &Principal, fault: Fault) -> String {
-        let id = Self::mint_id(inner);
-        let expires = Instant::now()
-            .checked_add(self.limits.handle_age)
-            .unwrap_or_else(Instant::now);
-        inner.faults.insert(
-            id.clone(),
-            principal,
-            fault,
-            expires,
-            self.limits.handles,
-            self.limits.max_faults,
-        );
-        id
-    }
-
-    /// Accept a command and return the handle id to read its reply from.
+    /// Open a handle for a command: the state half of [`HandleStore`]'s open.
+    ///
+    /// A rejected command becomes a typed fault reply, never an error, and
+    /// takes no handle slot or owner registration. An accepted one is
+    /// admitted — its principal's budget slot and its owner registration,
+    /// charged with its pinned bytes — *before* anything is committed, so a
+    /// refused admission cannot commit.
     ///
     /// The expensive half — canonical-encoding every mutation payload — runs
     /// before the state lock is taken. Under the lock the proposed tree is
     /// encoded exactly once, no matter how many mutations the batch carries.
-    pub(crate) fn command(
-        self: &Arc<Self>,
-        base: &Path,
-        principal: &Principal,
-        writable: bool,
-        context: &CallContext,
-        request: Request,
-    ) -> Result<String, Error> {
-        context.ensure_active()?;
+    fn open(&self, cx: HandleCx, request: Value) -> Result<Opened<Pinned>, Error> {
+        let Some(grant) = cx.caller.grant::<Grant>() else {
+            return Err(Error::permission_denied(
+                "state handles are opened through a view",
+            ));
+        };
+        let call = cx.caller.call();
+        if let Some(call) = call {
+            call.ensure_active()?;
+        }
         self.owner.ensure_open()?;
+        let request: Request = from_value(request)?;
 
         // Lock-free pre-flight. A malformed command is rejected here, before
         // it can touch the single state mutex at all.
-        let precheck = self.precheck(&request, writable);
+        let precheck = self.precheck(&request, grant.writable);
 
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        Self::reap(&mut inner);
+        let mut inner = self.lock();
         if inner.closed {
             return Err(Error::cancelled("state closed"));
         }
         if let Err(fault) = precheck {
-            return Ok(self.record_fault(&mut inner, principal, fault));
+            return refused(fault);
         }
 
         let current = self.token_at(inner.revision);
+        let base = &grant.base;
         let prepared = match request.command {
             Command::Batch {
                 expected,
@@ -400,22 +349,9 @@ impl State {
         };
         let prepared = match prepared {
             Ok(prepared) => prepared,
-            Err(fault) => return Ok(self.record_fault(&mut inner, principal, fault)),
+            Err(fault) => return refused(fault),
         };
 
-        // Per principal first, like faults, so one view or owner holding its
-        // whole budget cannot starve another; then the global ceiling.
-        let held = inner
-            .handles
-            .values()
-            .filter(|h| &h.principal == principal)
-            .count();
-        if held >= self.limits.handles {
-            return Err(Error::overloaded("state handle limit for this principal"));
-        }
-        if inner.handles.len() >= self.limits.max_handles {
-            return Err(Error::overloaded("state handle limit"));
-        }
         if prepared.bytes
             > self
                 .limits
@@ -424,27 +360,18 @@ impl State {
         {
             return Err(Error::overloaded("retained handle bytes"));
         }
-        let expires = Instant::now()
-            .checked_add(self.limits.handle_age)
+        let expires = cx
+            .expires()
             .ok_or_else(|| Error::resource_limit("handle age overflow"))?;
-
-        let id = Self::mint_id(&inner);
-        let weak: Weak<Self> = Arc::downgrade(self);
-        let cleanup_id = id.clone();
-        let owner = context.owner().unwrap_or(&self.owner);
-        let registration =
-            owner.register(ResourceKind::Retained, prepared.bytes, move || async move {
-                if let Some(state) = weak.upgrade() {
-                    Self::remove_handle(
-                        &mut state.inner.lock().unwrap_or_else(|e| e.into_inner()),
-                        &cleanup_id,
-                    );
-                    state.gate.notify();
-                }
-                Ok(())
-            })?;
-        context.ensure_active()?;
-        owner.ensure_open()?;
+        // Per principal first, then the global ceiling, then the owner
+        // registration: all before the commit below.
+        cx.admit(prepared.bytes)?;
+        if let Some(call) = call {
+            call.ensure_active()?;
+            if let Some(owner) = call.owner() {
+                owner.ensure_open()?;
+            }
+        }
         self.owner.ensure_open()?;
 
         if let Some((root, history)) = prepared.commit {
@@ -459,22 +386,17 @@ impl State {
             }
         }
         inner.snapshot_bytes += prepared.bytes;
-        inner.handles.insert(
-            id.clone(),
-            Handle {
-                principal: principal.clone(),
-                prefix: prepared.prefix,
-                descriptor: prepared.descriptor,
-                nodes: prepared.nodes,
-                snapshot_bytes: prepared.bytes,
-                limits: prepared.limits,
-                expires,
-                registration,
-            },
-        );
         drop(inner);
         self.gate.notify();
-        Ok(id)
+        Ok(Opened::Handle(Pinned {
+            prefix: prepared.prefix,
+            descriptor: prepared.descriptor,
+            nodes: prepared.nodes,
+            snapshot_bytes: prepared.bytes,
+            limits: prepared.limits,
+            expires,
+            cancel: cx.cancel,
+        }))
     }
 
     /// Everything that can be decided without the state lock: protocol
@@ -641,6 +563,180 @@ impl State {
             commit: None,
         })
     }
+
+    /// Serve a read below a handle, parking a caught-up change read until a
+    /// commit, the handle's release, or its expiry.
+    async fn read_handle(&self, handle: &Pinned, sub: &Path) -> Result<Option<Record>, Error> {
+        if let Step::Reply(reply) = self.step(handle, sub)? {
+            return reply;
+        }
+        // The gate re-runs `step` on every commit with enable-before-check
+        // ordering, so a commit racing the evaluation is never lost.
+        let parked =
+            self.gate
+                .wait_until_cancellable(&handle.cancel, || match self.step(handle, sub) {
+                    Ok(Step::Park) => None,
+                    Ok(Step::Reply(reply)) => Some(reply),
+                    Err(error) => Some(Err(error)),
+                });
+        tokio::select! { biased;
+            // Expiry, even with no commit to wake the gate: absent, like any
+            // aged-out handle.
+            _ = tokio::time::sleep_until(handle.expires) => Ok(None),
+            reply = parked => match reply {
+                Ok(reply) => reply,
+                // Released while parked: absent, like any released handle.
+                Err(_released) => Ok(None),
+            },
+        }
+    }
+
+    /// Evaluate one handle read against the current state.
+    ///
+    /// Everything here is synchronous and holds the state lock only for the
+    /// duration of the evaluation; parking happens outside, on the state's
+    /// gate, so the enable-before-check ordering is the gate's problem and not
+    /// a hand-rolled `Notify` dance.
+    fn step(&self, handle: &Pinned, sub: &Path) -> Result<Step, Error> {
+        self.owner.ensure_open()?;
+        if handle.cancel.is_cancelled() || handle.expires <= Instant::now() {
+            return Ok(Step::Reply(Ok(None)));
+        }
+        let inner = self.lock();
+        if inner.closed {
+            return Ok(Step::Reply(Ok(None)));
+        }
+        if sub.is_empty() {
+            return Ok(Step::Reply(reply(Ok(handle.descriptor.clone()))));
+        }
+        if sub.len() != 2 {
+            return Err(Error::not_found(sub.clone()));
+        }
+        let cursor: u64 = sub[1]
+            .parse()
+            .map_err(|_| Error::invalid_argument("state cursor must be a number"))?;
+
+        if &sub[0] == "snapshot" && handle.descriptor.snapshot {
+            return Ok(Step::Reply(reply::<SnapshotPage>(snapshot_page(
+                &handle.descriptor.token,
+                &handle.nodes,
+                cursor,
+                &handle.limits,
+            ))));
+        }
+        if &sub[0] != "changes" || !handle.descriptor.watch {
+            return Err(Error::permission_denied("state handle operation"));
+        }
+        if cursor < handle.descriptor.token.revision {
+            return Ok(Step::Reply(reply::<ChangePage>(Err(invalid(
+                "cursor precedes watch grant",
+            )))));
+        }
+        // The path carries only a revision, so this checks retention and
+        // future cursors; the epoch of the caller's token is compared by
+        // `StateHandle::changes` against the epoch it was granted.
+        if let Err(e) = self.check_token(&inner, &self.token_at(cursor)) {
+            return Ok(Step::Reply(reply::<ChangePage>(Err(e))));
+        }
+        match self.change_page(&inner, handle, cursor)? {
+            Some(page) => Ok(Step::Reply(reply(Ok(page)))),
+            None => Ok(Step::Park),
+        }
+    }
+
+    /// Assemble a change page, or `None` when the caller is already current
+    /// and should park.
+    fn change_page(
+        &self,
+        inner: &Inner,
+        handle: &Pinned,
+        cursor: u64,
+    ) -> Result<Option<ChangePage>, Error> {
+        let mut builder = ChangePageBuilder::new(self.token_at(cursor), handle.limits.clone());
+        for history in inner
+            .history
+            .iter()
+            .filter(|c| c.change.token.revision > cursor)
+        {
+            match project_change(&history.change, &handle.prefix) {
+                // A commit this handle cannot see still advances the cursor,
+                // so a filtered watch does not rescan the same history.
+                None => builder.skip_to(history.change.token.clone()),
+                Some(change) => {
+                    let fitted = builder
+                        .push(change)
+                        .map_err(|e| Error::resource_limit(e.to_string()))?;
+                    if !fitted {
+                        break;
+                    }
+                }
+            }
+        }
+        if builder.cursor().revision != cursor {
+            return Ok(Some(builder.finish()));
+        }
+        if cursor < inner.revision {
+            // Every retained commit is invisible to this handle, yet the
+            // cursor cannot advance: the page budget cannot fit even one.
+            return Err(Error::resource_limit("change page"));
+        }
+        Ok(None)
+    }
+}
+
+/// A rejected command's typed reply, recorded by the handle store as a fault.
+fn refused(fault: Fault) -> Result<Opened<Pinned>, Error> {
+    Ok(Opened::Fault(to_value(&Reply::<Descriptor>::Error(fault))?))
+}
+
+/// The state's handle protocol: opening runs a command, reading pages a
+/// pinned snapshot or parks on the change stream, closing returns the
+/// handle's pinned bytes.
+pub(crate) struct StateProtocol {
+    state: Weak<State>,
+}
+
+impl HandleProtocol for StateProtocol {
+    type Handle = Pinned;
+
+    fn open(&self, cx: HandleCx, request: Value) -> DetachedFuture<Opened<Pinned>> {
+        let state = self.state.clone();
+        // All work happens when the future is polled; the command has no
+        // await point, so it commits (or not) in a single poll.
+        Box::pin(async move {
+            match state.upgrade() {
+                Some(state) => state.open(cx, request),
+                None => Err(Error::cancelled("state closed")),
+            }
+        })
+    }
+
+    fn read(&self, handle: Arc<Pinned>, sub: Path) -> DetachedFuture<Option<Record>> {
+        let state = self.state.clone();
+        Box::pin(async move {
+            match state.upgrade() {
+                Some(state) => state.read_handle(&handle, &sub).await,
+                None => Ok(None),
+            }
+        })
+    }
+
+    fn write(&self, _handle: Arc<Pinned>, sub: Path, _data: Record) -> DetachedFuture<Path> {
+        Box::pin(async move {
+            Err(Error::permission_denied(format!(
+                "state handles are read only (write Null to the handle to release it): {sub}"
+            )))
+        })
+    }
+
+    fn close(&self, handle: Arc<Pinned>) {
+        if let Some(state) = self.state.upgrade() {
+            let mut inner = state.lock();
+            inner.snapshot_bytes = inner.snapshot_bytes.saturating_sub(handle.snapshot_bytes);
+            drop(inner);
+            state.gate.notify();
+        }
+    }
 }
 
 fn parse_relative(s: &str) -> Result<Path, Fault> {
@@ -668,308 +764,5 @@ struct Prepared {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::limits::counter;
-
-    fn set(path: &str, value: Value) -> Mutation {
-        Mutation::Set {
-            path: path.into(),
-            value,
-        }
-    }
-    fn me() -> Principal {
-        Principal {
-            view: 0,
-            owner: None,
-        }
-    }
-    fn other() -> Principal {
-        Principal {
-            view: 1,
-            owner: None,
-        }
-    }
-
-    async fn state_with(
-        initial: Value,
-        limits: StateLimits,
-    ) -> (structfs_service::Owner, Arc<State>) {
-        let supervisor = structfs_service::CleanupSupervisor::new(1).unwrap();
-        let owner = supervisor
-            .owner(structfs_service::OwnerLimits::default().with_resources(4096))
-            .unwrap();
-        let state = State::shared(&owner.handle(), Some(initial), limits).unwrap();
-        // Keep the supervisor alive for the owner's lifetime.
-        std::mem::forget(supervisor);
-        (owner, state)
-    }
-    async fn state(limits: StateLimits) -> (structfs_service::Owner, Arc<State>) {
-        state_with(Value::Map(BTreeMap::new()), limits).await
-    }
-
-    #[tokio::test]
-    async fn revision_overflow_fails_before_commit() {
-        let (_owner, state) = state_with(Value::Null, StateLimits::default()).await;
-        state.inner.lock().unwrap().revision = u64::MAX;
-        let id = state
-            .command(
-                &Path::parse("").unwrap(),
-                &me(),
-                true,
-                &CallContext::default(),
-                Request::new(Command::Batch {
-                    expected: None,
-                    mutations: vec![set("", 1i64.into())],
-                }),
-            )
-            .unwrap();
-        let inner = state.inner.lock().unwrap();
-        assert_eq!(inner.root, Some(Value::Null));
-        assert_eq!(inner.revision, u64::MAX);
-        // The rejected command left a readable fault but no handle at all.
-        assert!(inner.handles.is_empty());
-        assert!(matches!(
-            State::fault(&inner, &id, &me()),
-            Some(Fault::ResourceLimit { .. })
-        ));
-        // Faults are readable only by their principal, and repeatably.
-        assert!(State::fault(&inner, &id, &other()).is_none());
-        assert!(State::fault(&inner, &id, &me()).is_some());
-    }
-
-    fn empty_batch() -> Request {
-        // Rejected by the pre-flight check.
-        Request::new(Command::Batch {
-            expected: None,
-            mutations: vec![],
-        })
-    }
-
-    #[tokio::test]
-    async fn fault_budgets_are_per_principal_and_faults_survive_until_released() {
-        let (_owner, state) = state(StateLimits::default().with_handles(2)).await;
-        let base = Path::parse("").unwrap();
-        let cx = CallContext::default();
-        let mine = state
-            .command(&base, &me(), true, &cx, empty_batch())
-            .unwrap();
-        // A noisy neighbour floods its own fault budget many times over.
-        for _ in 0..64 {
-            state
-                .command(&base, &other(), true, &cx, empty_batch())
-                .unwrap();
-        }
-        let mut inner = state.inner.lock().unwrap();
-        // The neighbour holds at most its own budget; my fault is untouched.
-        assert_eq!(inner.faults.count_for(&other()), 2);
-        assert!(State::fault(&inner, &mine, &me()).is_some());
-        // The neighbour cannot erase it either: its release is a silent no-op,
-        // indistinguishable from releasing an unknown id.
-        State::release(&mut inner, &mine, &other(), true).unwrap();
-        assert!(State::fault(&inner, &mine, &me()).is_some());
-        State::release(&mut inner, &mine, &me(), false).unwrap();
-        assert!(State::fault(&inner, &mine, &me()).is_none());
-    }
-
-    #[tokio::test]
-    async fn many_principals_cannot_grow_faults_past_the_global_cap() {
-        let (_owner, state) =
-            state(StateLimits::default().with_handles(4).with_max_faults(8)).await;
-        let base = Path::parse("").unwrap();
-        let cx = CallContext::default();
-        let first = state
-            .command(&base, &me(), true, &cx, empty_batch())
-            .unwrap();
-        // One fault each from many distinct principals: every one is within
-        // its own budget, so only the global cap can hold the line.
-        for view in 1..=100 {
-            let principal = Principal { view, owner: None };
-            state
-                .command(&base, &principal, true, &cx, empty_batch())
-                .unwrap();
-            assert!(state.inner.lock().unwrap().faults.len() <= 8);
-        }
-        let inner = state.inner.lock().unwrap();
-        assert_eq!(inner.faults.len(), 8);
-        // The globally oldest went first, and reads as Closed like any
-        // released handle.
-        assert!(State::fault(&inner, &first, &me()).is_none());
-    }
-
-    fn snapshot() -> Request {
-        Request::new(Command::Snapshot {
-            prefix: String::new(),
-            limits: ReadLimits::default(),
-        })
-    }
-
-    #[tokio::test]
-    async fn one_principal_cannot_starve_another_of_handles() {
-        let (_owner, state) =
-            state(StateLimits::default().with_handles(2).with_max_handles(3)).await;
-        let base = Path::parse("").unwrap();
-        let cx = CallContext::default();
-        // The greedy principal fills its own budget and is then refused...
-        for _ in 0..2 {
-            state
-                .command(&base, &other(), true, &cx, snapshot())
-                .unwrap();
-        }
-        assert!(matches!(
-            state.command(&base, &other(), true, &cx, snapshot()),
-            Err(Error::Overloaded { .. })
-        ));
-        // ...while another principal still gets a handle.
-        state.command(&base, &me(), true, &cx, snapshot()).unwrap();
-        // The global ceiling still bounds the sum across principals.
-        let third = Principal {
-            view: 2,
-            owner: None,
-        };
-        assert!(matches!(
-            state.command(&base, &third, true, &cx, snapshot()),
-            Err(Error::Overloaded { .. })
-        ));
-        assert_eq!(state.inner.lock().unwrap().handles.len(), 3);
-    }
-
-    #[tokio::test]
-    async fn handles_answer_only_to_their_principal() {
-        let (_owner, state) = state(StateLimits::default()).await;
-        let base = Path::parse("").unwrap();
-        let cx = CallContext::default();
-        let receipt = state
-            .command(
-                &base,
-                &me(),
-                true,
-                &cx,
-                Request::new(Command::Batch {
-                    expected: None,
-                    mutations: vec![set("x", 1i64.into())],
-                }),
-            )
-            .unwrap();
-        // Ids are random, not a counter.
-        let second = state
-            .command(
-                &base,
-                &me(),
-                true,
-                &cx,
-                Request::new(Command::Snapshot {
-                    prefix: String::new(),
-                    limits: ReadLimits::default(),
-                }),
-            )
-            .unwrap();
-        assert_ne!(
-            receipt.parse::<u64>().unwrap().wrapping_add(1),
-            second.parse::<u64>().unwrap()
-        );
-        let mut inner = state.inner.lock().unwrap();
-        assert!(State::handle(&inner, &receipt, &other()).is_none());
-        // A foreign release is a no-op, exactly like an unknown id.
-        State::release(&mut inner, &receipt, &other(), true).unwrap();
-        assert!(State::handle(&inner, &receipt, &me()).is_some());
-        // Releasing a write receipt needs a writable view, even for its owner.
-        assert!(State::release(&mut inner, &receipt, &me(), false).is_err());
-        assert!(State::handle(&inner, &receipt, &me()).is_some());
-        State::release(&mut inner, &receipt, &me(), true).unwrap();
-        assert!(State::handle(&inner, &receipt, &me()).is_none());
-        // Unknown ids are a no-op.
-        State::release(&mut inner, "12345", &other(), false).unwrap();
-    }
-
-    #[tokio::test]
-    async fn rejected_commands_do_not_consume_handle_slots() {
-        // The handle budget is one. Sixty-four malformed batches must not
-        // make the sixty-fifth legitimate reader wait out the handle age.
-        let (_owner, state) = state(StateLimits::default().with_handles(1)).await;
-        let base = Path::parse("").unwrap();
-        for _ in 0..64 {
-            state
-                .command(
-                    &base,
-                    &me(),
-                    true,
-                    &CallContext::default(),
-                    // Empty batches are rejected by the pre-flight check.
-                    Request::new(Command::Batch {
-                        expected: None,
-                        mutations: vec![],
-                    }),
-                )
-                .unwrap();
-        }
-        assert!(state.inner.lock().unwrap().handles.is_empty());
-        // A legitimate reader still gets the single slot.
-        state
-            .command(
-                &base,
-                &me(),
-                true,
-                &CallContext::default(),
-                Request::new(Command::Snapshot {
-                    prefix: String::new(),
-                    limits: ReadLimits::default(),
-                }),
-            )
-            .unwrap();
-        assert_eq!(state.inner.lock().unwrap().handles.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn batch_size_does_not_multiply_whole_tree_encoding() {
-        let (_owner, state) = state(StateLimits::default()).await;
-        let base = Path::parse("").unwrap();
-        // A tree big enough that re-encoding it per mutation would dominate.
-        let wide = Value::Map(
-            (0..200)
-                .map(|i| (format!("k{i}"), Value::String("x".repeat(64))))
-                .collect(),
-        );
-        state
-            .command(
-                &base,
-                &me(),
-                true,
-                &CallContext::default(),
-                Request::new(Command::Batch {
-                    expected: None,
-                    mutations: vec![set("tree", wide)],
-                }),
-            )
-            .unwrap();
-        let tree_bytes = {
-            let inner = state.inner.lock().unwrap();
-            size(inner.root.as_ref().unwrap()).unwrap()
-        };
-        assert!(tree_bytes > 10_000, "tree should be large: {tree_bytes}");
-
-        let mutations: Vec<_> = (0..32)
-            .map(|i| set(&format!("n{i}"), 1i64.into()))
-            .collect();
-        counter::reset();
-        state
-            .command(
-                &base,
-                &me(),
-                true,
-                &CallContext::default(),
-                Request::new(Command::Batch {
-                    expected: None,
-                    mutations,
-                }),
-            )
-            .unwrap();
-        let encoded = counter::encoded_bytes();
-        // One whole-tree encoding, plus small per-mutation payloads and the
-        // change record. Quadratic behaviour would be ~32 tree encodings.
-        assert!(
-            encoded < tree_bytes * 3,
-            "32 mutations encoded {encoded} bytes against a {tree_bytes}-byte tree"
-        );
-    }
-}
+#[path = "provider_tests.rs"]
+mod tests;

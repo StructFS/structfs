@@ -1,30 +1,47 @@
 //! Conformance checks for the handle-store protocol.
 //!
 //! Run these from a handle store's test suite to certify it follows the
-//! `outstanding/{id}` rules — whether it's built on [`crate::HandleStore`]
-//! or hand-rolled. Each check panics with a descriptive message on
-//! violation.
+//! `outstanding/{id}` rules — whether it's built on
+//! [`HandleStore`](super::HandleStore) or hand-rolled. Each check panics with
+//! a descriptive message on violation.
+//!
+//! Handles are opened by a write to the *mint path*: the store root for
+//! [`check_handle_conventions`], or any path for
+//! [`check_handle_conventions_at`] (a state view opens handles by writing to
+//! `operations`). Handle paths are `outstanding/{id}` relative to the store,
+//! with a decimal `u64` id, whatever the mint path.
 
 use structfs_core_store::{DetachedStore, Error, Path, Record, Value};
 
-fn root() -> Path {
-    Path::parse("").unwrap()
-}
-
-/// Run every handle-protocol check against a fresh store.
+/// Run every handle-protocol check against a store that opens handles on a
+/// root write.
 ///
 /// `request` is a value the store accepts as a mint request.
 pub async fn check_handle_conventions<S: DetachedStore>(store: &mut S, request: Value) {
-    check_mint_returns_handle_path(store, request.clone()).await;
-    check_overwrite_conflicts(store, request.clone()).await;
-    check_release_and_absence(store, request.clone()).await;
-    check_release_idempotent(store, request).await;
+    check_handle_conventions_at(store, &Path::parse("").unwrap(), request).await;
 }
 
-/// A root write mints a handle at `outstanding/{id}`.
-pub async fn check_mint_returns_handle_path<S: DetachedStore>(store: &mut S, request: Value) {
+/// Run every handle-protocol check against a store that opens handles on a
+/// write to `mint`.
+pub async fn check_handle_conventions_at<S: DetachedStore>(
+    store: &mut S,
+    mint: &Path,
+    request: Value,
+) {
+    check_mint_returns_handle_path(store, mint, request.clone()).await;
+    check_overwrite_conflicts(store, mint, request.clone()).await;
+    check_release_and_absence(store, mint, request.clone()).await;
+    check_release_idempotent(store, mint, request).await;
+}
+
+/// A write to `mint` opens a handle at `outstanding/{id}`, readable while live.
+pub async fn check_mint_returns_handle_path<S: DetachedStore>(
+    store: &mut S,
+    mint: &Path,
+    request: Value,
+) {
     let path = store
-        .write_detached(&root(), Record::parsed(request))
+        .write_detached(mint, Record::parsed(request))
         .await
         .expect("mint write failed");
     assert!(
@@ -40,9 +57,13 @@ pub async fn check_mint_returns_handle_path<S: DetachedStore>(store: &mut S, req
 }
 
 /// A non-Null write directly to a handle is a conflict.
-pub async fn check_overwrite_conflicts<S: DetachedStore>(store: &mut S, request: Value) {
+pub async fn check_overwrite_conflicts<S: DetachedStore>(
+    store: &mut S,
+    mint: &Path,
+    request: Value,
+) {
     let path = store
-        .write_detached(&root(), Record::parsed(request))
+        .write_detached(mint, Record::parsed(request))
         .await
         .expect("mint write failed");
     let err = store
@@ -57,9 +78,13 @@ pub async fn check_overwrite_conflicts<S: DetachedStore>(store: &mut S, request:
 }
 
 /// A Null write releases the handle; released handles read as absent.
-pub async fn check_release_and_absence<S: DetachedStore>(store: &mut S, request: Value) {
+pub async fn check_release_and_absence<S: DetachedStore>(
+    store: &mut S,
+    mint: &Path,
+    request: Value,
+) {
     let path = store
-        .write_detached(&root(), Record::parsed(request))
+        .write_detached(mint, Record::parsed(request))
         .await
         .expect("mint write failed");
     store
@@ -74,9 +99,13 @@ pub async fn check_release_and_absence<S: DetachedStore>(store: &mut S, request:
 }
 
 /// Releasing twice, or releasing an unknown handle, is a no-op.
-pub async fn check_release_idempotent<S: DetachedStore>(store: &mut S, request: Value) {
+pub async fn check_release_idempotent<S: DetachedStore>(
+    store: &mut S,
+    mint: &Path,
+    request: Value,
+) {
     let path = store
-        .write_detached(&root(), Record::parsed(request))
+        .write_detached(mint, Record::parsed(request))
         .await
         .expect("mint write failed");
     store

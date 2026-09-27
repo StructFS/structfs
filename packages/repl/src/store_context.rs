@@ -8,7 +8,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use structfs_core_store::{
     mount_store::{MountStore, StoreFactory},
-    path, Error as CoreError, NoCodec, Path, Reader, Record, Value, Writer,
+    path, Error as CoreError, NoCodec, Path, PathComponent, Reader, Record, Reference, Value,
+    Writer,
 };
 
 use crate::help_store::{HelpStore, HelpStoreHandle, HelpStoreState};
@@ -24,12 +25,29 @@ pub enum ContextError {
     InvalidPath(String),
 }
 
+/// The register-store path that serves its documentation; no register may
+/// take this name.
+const REGISTER_DOCS: &str = "docs";
+
+fn reserved_register(name: &str) -> Result<(), CoreError> {
+    if name == REGISTER_DOCS {
+        return Err(CoreError::invalid_argument(
+            "'docs' is reserved for the register store's documentation",
+        ));
+    }
+    Ok(())
+}
+
 /// Session-local named values, mounted at `/ctx/registers`.
 ///
-/// Reading the root lists register names; `name/sub/path` reads into a
-/// register's value. Writing `name` replaces a register; writing
-/// `name/sub/path` sets that child inside the register's value (creating
-/// the register as a map, and intermediate maps, as needed).
+/// Reading the root maps each register name to a Reference to it
+/// (`{"alpha": {"path": "alpha", "type": {"name": "register"}}}`);
+/// `name/sub/path` reads into a register's value and `docs/...` into the
+/// docs. A name that is not a path component is addressed by its
+/// `PathComponent::encode` spelling; `docs` is reserved and refused
+/// (`InvalidArgument`). Writing `name` replaces a register;
+/// writing `name/sub/path` sets that child inside the register's value
+/// (creating the register as a map, and intermediate maps, as needed).
 pub struct RegisterStore {
     registers: BTreeMap<String, Value>,
 }
@@ -47,8 +65,15 @@ impl RegisterStore {
     }
 
     /// Set a register value.
-    pub fn set(&mut self, name: &str, value: Value) {
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for the reserved name `docs`, where the store
+    /// serves its documentation.
+    pub fn set(&mut self, name: &str, value: Value) -> Result<(), CoreError> {
+        reserved_register(name)?;
         self.registers.insert(name.to_string(), value);
+        Ok(())
     }
 
     /// List all register names.
@@ -92,50 +117,30 @@ impl Default for RegisterStore {
 impl Reader for RegisterStore {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, CoreError> {
         if from.is_empty() {
-            // List all registers
-            let list: Vec<Value> = self
+            // Every register, linked: name -> {"path": encode(name)}.
+            let links = self
                 .registers
                 .keys()
-                .map(|k| Value::String(k.clone()))
+                .map(|name| {
+                    let path = PathComponent::encode(name).into_string();
+                    (
+                        name.clone(),
+                        Reference::with_type(path, "register").to_value(),
+                    )
+                })
                 .collect();
-            return Ok(Some(Record::parsed(Value::Array(list))));
+            return Ok(Some(Record::parsed(Value::Map(links))));
         }
 
-        // Handle docs path
-        if &from[0] == "docs" {
-            return Ok(Some(Record::parsed(Self::docs())));
-        }
-
-        let register_name = &from[0];
-        let sub_path = from.slice(1, from.len());
-
-        let register_value = match self.registers.get(register_name) {
-            Some(v) => v,
-            None => return Ok(None),
+        let rest = from.slice(1, from.len());
+        let value = if &from[0] == REGISTER_DOCS {
+            Self::docs().get(&rest).cloned()
+        } else {
+            PathComponent::key_of(&from[0])
+                .and_then(|name| self.registers.get(name.as_ref()))
+                .and_then(|register| register.get(&rest).cloned())
         };
-
-        let value = match register_value.get(&sub_path) {
-            Some(v) => v.clone(),
-            None => return Ok(None),
-        };
-
-        Ok(Some(Record::parsed(value)))
-    }
-
-    /// The root's children are the register names (the root reads as an
-    /// array of them, whose default children would be indices).
-    fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, CoreError> {
-        if from.is_empty() {
-            return Ok(Some(self.registers.keys().cloned().collect()));
-        }
-        Ok(self
-            .read(from)?
-            .and_then(|record| record.into_value(&NoCodec).ok())
-            .map(|value| match value {
-                Value::Map(map) => map.into_keys().collect(),
-                Value::Array(items) => (0..items.len()).map(|i| i.to_string()).collect(),
-                _ => Vec::new(),
-            }))
+        Ok(value.map(Record::parsed))
     }
 }
 
@@ -148,15 +153,23 @@ impl Writer for RegisterStore {
         }
 
         let value = data.into_value(&NoCodec)?;
-        let register_name = &to[0];
+        let register_name = PathComponent::key_of(&to[0])
+            .ok_or_else(|| {
+                CoreError::invalid_argument(format!(
+                    "'{}' is not the PathComponent::encode spelling of any name",
+                    &to[0]
+                ))
+            })?
+            .into_owned();
+        reserved_register(&register_name)?;
         let sub_path = to.slice(1, to.len());
 
         if sub_path.is_empty() {
-            self.registers.insert(register_name.to_string(), value);
+            self.registers.insert(register_name, value);
         } else {
             let register = self
                 .registers
-                .entry(register_name.to_string())
+                .entry(register_name)
                 .or_insert_with(Value::map);
             register.set(&sub_path, value)?;
         }
@@ -309,13 +322,9 @@ impl<F: StoreFactory> StoreContext<F> {
         let Ok(mount_path) = Path::parse(name) else {
             return;
         };
-        let from = path!("ctx/help").join(&mount_path);
-        let Some((from, to, mode)) = self
-            .store
-            .list_redirects()
-            .into_iter()
-            .find(|(redirect, _, _)| *redirect == from)
-        else {
+        // The redirect at the topic's listed address,
+        // `ctx/help/{encode(name)}`; reserved names have none.
+        let Some((from, to, mode)) = self.store.help_redirect(name) else {
             return;
         };
         let Some(manifest) = self
@@ -330,8 +339,12 @@ impl<F: StoreFactory> StoreContext<F> {
         // Topic name: /ctx/help/ctx/sys -> "ctx/sys"
         let topic = mount_path.to_string();
         if let Some(mut guard) = self.help_guard() {
-            guard.index_docs(&topic, Some(manifest));
-            guard.register_redirect(&topic, &format!("/{from}"), &format!("/{to}"), mode);
+            // The mount store gives reserved names no redirect, so these
+            // cannot be refused here.
+            let indexed = guard.index_docs(&topic, Some(manifest)).and_then(|()| {
+                guard.register_redirect(&topic, &format!("/{from}"), &format!("/{to}"), mode)
+            });
+            debug_assert!(indexed.is_ok(), "{indexed:?}");
         }
     }
 
@@ -399,17 +412,11 @@ impl<F: StoreFactory> StoreContext<F> {
 
     /// List all register names.
     ///
-    /// Reads from `/ctx/registers/` which returns an array of names.
+    /// Reads from `/ctx/registers/`, a map keyed by register name.
     pub fn list_registers(&mut self) -> Vec<String> {
         match self.store.read(&registers_root()) {
             Ok(Some(record)) => match record.into_value(&NoCodec) {
-                Ok(Value::Array(arr)) => arr
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        Value::String(s) => Some(s),
-                        _ => None,
-                    })
-                    .collect(),
+                Ok(Value::Map(map)) => map.into_keys().collect(),
                 _ => vec![],
             },
             _ => vec![],
@@ -479,9 +486,11 @@ impl<F: StoreFactory> StoreContext<F> {
     /// add or drop its help topic.
     pub fn write(&mut self, path: &Path, value: Value) -> Result<Path, ContextError> {
         let unmounting = value.is_null();
+        // Resolve the mount name as the mount store will (a spelled name
+        // decodes), before the write changes which names exist.
+        let mount_name = self.store.mount_name_of(path)?;
         let written = self.store.write(path, Record::parsed(value))?;
-        if path.len() > 2 && path.has_prefix(&path!("ctx/mounts")) {
-            let name = path.slice(2, path.len()).to_string();
+        if let Some(name) = mount_name {
             if unmounting {
                 self.unindex_mount(&name);
             } else {
@@ -548,16 +557,29 @@ mod tests {
     #[test]
     fn register_store_get_set() {
         let mut store = RegisterStore::new();
-        store.set("foo", Value::String("bar".to_string()));
+        store.set("foo", Value::String("bar".to_string())).unwrap();
         assert_eq!(store.get("foo"), Some(&Value::String("bar".to_string())));
         assert_eq!(store.get("nonexistent"), None);
+        // `docs` is the store's documentation, never a register.
+        assert!(matches!(
+            store.set("docs", Value::Null),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            store.write(&path!("docs"), Record::parsed(Value::Null)),
+            Err(CoreError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            store.write(&path!("docs/deep"), Record::parsed(Value::Null)),
+            Err(CoreError::InvalidArgument { .. })
+        ));
     }
 
     #[test]
     fn register_store_list() {
         let mut store = RegisterStore::new();
-        store.set("a", Value::Integer(1));
-        store.set("b", Value::Integer(2));
+        store.set("a", Value::Integer(1)).unwrap();
+        store.set("b", Value::Integer(2)).unwrap();
         let list = store.list();
         assert_eq!(list.len(), 2);
         assert!(list.contains(&&"a".to_string()));
@@ -567,22 +589,26 @@ mod tests {
     #[test]
     fn register_store_read_root() {
         let mut store = RegisterStore::new();
-        store.set("x", Value::Integer(42));
-        store.set("y", Value::Integer(99));
+        store.set("x", Value::Integer(42)).unwrap();
+        store.set("y", Value::Integer(99)).unwrap();
         let result = store.read(&path!("")).unwrap().unwrap();
         let value = result.into_value(&NoCodec).unwrap();
-        match value {
-            Value::Array(arr) => {
-                assert_eq!(arr.len(), 2);
-            }
-            _ => panic!("Expected array"),
-        }
+        let Value::Map(map) = value else {
+            panic!("Expected map")
+        };
+        assert_eq!(map.len(), 2);
+        assert_eq!(
+            map.get("x"),
+            Some(&Reference::with_type("x", "register").to_value())
+        );
     }
 
     #[test]
     fn register_store_read_register() {
         let mut store = RegisterStore::new();
-        store.set("test", Value::String("hello".to_string()));
+        store
+            .set("test", Value::String("hello".to_string()))
+            .unwrap();
         let result = store.read(&path!("test")).unwrap().unwrap();
         let value = result.into_value(&NoCodec).unwrap();
         assert_eq!(value, Value::String("hello".to_string()));
@@ -600,7 +626,7 @@ mod tests {
         let mut store = RegisterStore::new();
         let mut map = BTreeMap::new();
         map.insert("inner".to_string(), Value::String("value".to_string()));
-        store.set("outer", Value::Map(map));
+        store.set("outer", Value::Map(map)).unwrap();
 
         let result = store.read(&path!("outer/inner")).unwrap().unwrap();
         let value = result.into_value(&NoCodec).unwrap();
@@ -610,14 +636,16 @@ mod tests {
     #[test]
     fn register_store_read_nested_array() {
         let mut store = RegisterStore::new();
-        store.set(
-            "arr",
-            Value::Array(vec![
-                Value::Integer(10),
-                Value::Integer(20),
-                Value::Integer(30),
-            ]),
-        );
+        store
+            .set(
+                "arr",
+                Value::Array(vec![
+                    Value::Integer(10),
+                    Value::Integer(20),
+                    Value::Integer(30),
+                ]),
+            )
+            .unwrap();
 
         let result = store.read(&path!("arr/1")).unwrap().unwrap();
         let value = result.into_value(&NoCodec).unwrap();
@@ -627,7 +655,7 @@ mod tests {
     #[test]
     fn register_store_read_nested_invalid_path() {
         let mut store = RegisterStore::new();
-        store.set("scalar", Value::Integer(42));
+        store.set("scalar", Value::Integer(42)).unwrap();
         let result = store.read(&path!("scalar/invalid")).unwrap();
         assert!(result.is_none());
     }
@@ -635,7 +663,9 @@ mod tests {
     #[test]
     fn register_store_read_nested_array_invalid_index() {
         let mut store = RegisterStore::new();
-        store.set("arr", Value::Array(vec![Value::Integer(1)]));
+        store
+            .set("arr", Value::Array(vec![Value::Integer(1)]))
+            .unwrap();
         let result = store.read(&path!("arr/notanumber")).unwrap();
         assert!(result.is_none());
     }
@@ -643,7 +673,9 @@ mod tests {
     #[test]
     fn register_store_read_nested_array_out_of_bounds() {
         let mut store = RegisterStore::new();
-        store.set("arr", Value::Array(vec![Value::Integer(1)]));
+        store
+            .set("arr", Value::Array(vec![Value::Integer(1)]))
+            .unwrap();
         let result = store.read(&path!("arr/100")).unwrap();
         assert!(result.is_none());
     }
@@ -845,14 +877,19 @@ mod tests {
         ctx.write(&path!("ctx/mounts/c"), Value::Null).unwrap();
         assert_eq!(reads.load(Ordering::SeqCst), 2);
 
-        let topics = ctx.read(&path!("ctx/help")).unwrap().unwrap();
-        let Value::Array(topics) = topics else {
-            panic!("topic list")
-        };
-        assert!(topics.contains(&Value::from("a")));
-        assert!(!topics.contains(&Value::from("b")));
-        assert!(!topics.contains(&Value::from("c")));
-        assert!(topics.contains(&Value::from("ctx/sys")));
+        let topics = help_topics(&mut ctx);
+        assert!(topics.contains(&"a".to_string()));
+        assert!(!topics.contains(&"b".to_string()));
+        assert!(!topics.contains(&"c".to_string()));
+        assert!(topics.contains(&"ctx/sys".to_string()));
+    }
+
+    /// The topic names `read /ctx/help` lists (the keys of its map).
+    fn help_topics<F: StoreFactory>(ctx: &mut StoreContext<F>) -> Vec<String> {
+        match ctx.read(&path!("ctx/help")).unwrap().unwrap() {
+            Value::Map(map) => map.into_keys().collect(),
+            other => panic!("Expected a topic map, got {other:?}"),
+        }
     }
 
     #[test]
@@ -860,18 +897,56 @@ mod tests {
         let mut ctx = StoreContext::new();
         ctx.write(&path!("ctx/mounts/ctx/sys"), Value::Null)
             .unwrap();
-        let topics = ctx.read(&path!("ctx/help")).unwrap().unwrap();
-        assert!(!matches!(&topics, Value::Array(a) if a.contains(&Value::from("ctx/sys"))));
+        assert!(!help_topics(&mut ctx).contains(&"ctx/sys".to_string()));
         ctx.write(
             &path!("ctx/mounts/ctx/sys"),
             MountConfig::Sys.to_value().unwrap(),
         )
         .unwrap();
-        let topics = ctx.read(&path!("ctx/help")).unwrap().unwrap();
-        assert!(
-            matches!(&topics, Value::Array(a) if a.contains(&Value::from("ctx/sys"))),
-            "{topics:?}"
-        );
+        let topics = help_topics(&mut ctx);
+        assert!(topics.contains(&"ctx/sys".to_string()), "{topics:?}");
+    }
+
+    #[test]
+    fn mounting_and_unmounting_through_a_spelling_tracks_the_help_topic() {
+        use structfs_core_store::conformance::{check_read_consistency_with, ReadConsistency};
+
+        let mut ctx = StoreContext::new();
+        let spelled = path!("ctx/mounts").child(PathComponent::encode("data/x"));
+        let walk_help = |ctx: &mut StoreContext| {
+            for root in ["ctx/help", "ctx/help/meta"] {
+                let options = ReadConsistency::new(if root == "ctx/help" { 1 } else { 4 })
+                    .with_link_base(path!("ctx/help"));
+                check_read_consistency_with(&mut ctx.store, &Path::parse(root).unwrap(), &options);
+            }
+        };
+        let meta_topics = |ctx: &mut StoreContext| match ctx.read(&path!("ctx/help/meta")).unwrap()
+        {
+            Some(Value::Map(map)) => map.into_keys().collect::<Vec<_>>(),
+            other => panic!("expected meta map, got {other:?}"),
+        };
+
+        ctx.write(&spelled, MountConfig::Sys.to_value().unwrap())
+            .unwrap();
+        assert!(help_topics(&mut ctx).contains(&"data/x".to_string()));
+        assert!(meta_topics(&mut ctx).contains(&"data/x".to_string()));
+        walk_help(&mut ctx);
+
+        ctx.write(&spelled, Value::Null).unwrap();
+        assert!(!help_topics(&mut ctx).contains(&"data/x".to_string()));
+        assert!(!meta_topics(&mut ctx).contains(&"data/x".to_string()));
+        walk_help(&mut ctx);
+
+        // The multi-segment form cannot reach past an existing mount's
+        // config: with `data` mounted, `ctx/mounts/data/x` is data's field.
+        ctx.mount("data", MountConfig::Memory).unwrap();
+        assert!(matches!(
+            ctx.write(
+                &path!("ctx/mounts/data/x"),
+                MountConfig::Sys.to_value().unwrap()
+            ),
+            Err(ContextError::Store(CoreError::InvalidArgument { .. }))
+        ));
     }
 
     #[test]
@@ -927,14 +1002,67 @@ mod tests {
         ctx.write(&path!("ctx/registers/y"), Value::Integer(2))
             .unwrap();
         let value = ctx.read(&path!("ctx/registers")).unwrap().unwrap();
-        match value {
-            Value::Array(arr) => {
-                assert_eq!(arr.len(), 2);
-                assert!(arr.contains(&Value::String("x".into())));
-                assert!(arr.contains(&Value::String("y".into())));
-            }
-            _ => panic!("Expected array"),
-        }
+        let Value::Map(map) = value else {
+            panic!("Expected map")
+        };
+        assert_eq!(map.keys().collect::<Vec<_>>(), ["x", "y"]);
+        assert_eq!(ctx.list_registers(), ["x", "y"]);
+    }
+
+    #[test]
+    fn register_store_reads_back_every_listed_key() {
+        use structfs_core_store::conformance::check_read_consistency;
+
+        let mut store = RegisterStore::new();
+        store
+            .set(
+                "alpha",
+                Value::Map(btree! {
+                    "list".into() => Value::Array(vec![Value::from("a"), Value::from(1i64)]),
+                    "odd-key".into() => Value::from("encoded"),
+                }),
+            )
+            .unwrap();
+        store.set("beta", Value::Integer(2)).unwrap();
+        // Numeric and non-component names are listed and addressed like any
+        // other: by their encoded spelling, never by position.
+        store.set("0", Value::from("zero")).unwrap();
+        store.set("my reg", Value::from("spaced")).unwrap();
+        check_read_consistency(&mut store, &path!(""), 6);
+        check_read_consistency(&mut store, &path!("docs"), 6);
+
+        let read = |store: &mut RegisterStore, at: &Path| {
+            store
+                .read(at)
+                .unwrap()
+                .and_then(|r| r.into_value(&NoCodec).ok())
+        };
+        assert_eq!(read(&mut store, &path!("0")), Some(Value::from("zero")));
+        assert_eq!(read(&mut store, &path!("1")), None);
+        let spaced = path!("").child(PathComponent::encode("my reg"));
+        assert_eq!(read(&mut store, &spaced), Some(Value::from("spaced")));
+        let mut names = store.read_children(&path!("")).unwrap().unwrap();
+        names.sort();
+        let mut expected = vec![
+            "0".to_string(),
+            "alpha".into(),
+            "beta".into(),
+            PathComponent::encode("my reg").into_string(),
+        ];
+        expected.sort();
+        assert_eq!(names, expected);
+        store
+            .write(&spaced, Record::parsed(Value::from("again")))
+            .unwrap();
+        assert_eq!(store.get("my reg"), Some(&Value::from("again")));
+        assert_eq!(
+            read(&mut store, &path!("docs/title")),
+            Some(Value::from("Registers"))
+        );
+        assert_eq!(
+            read(&mut store, &path!("alpha/list/0")),
+            Some(Value::from("a"))
+        );
     }
 
     #[test]
@@ -1063,10 +1191,7 @@ mod tests {
         let mut ctx = StoreContext::new();
         ctx.set_register("a", Value::Integer(1)).unwrap();
         let value = ctx.read_register("@").unwrap().unwrap();
-        match value {
-            Value::Array(arr) => assert_eq!(arr.len(), 1),
-            _ => panic!("Expected array"),
-        }
+        assert!(matches!(value, Value::Map(map) if map.len() == 1 && map.contains_key("a")));
     }
 
     #[test]
@@ -1106,30 +1231,13 @@ mod tests {
         let mut ctx = StoreContext::new();
         let value = ctx.read(&path!("ctx/help")).unwrap();
         assert!(value.is_some());
-        // HelpStore returns an array of indexed topic names
-        match value.unwrap() {
-            Value::Array(topics) => {
-                // Should include topics from mounted stores with docs
-                assert!(!topics.is_empty(), "Expected at least one help topic");
-                // Should include sys (has docs)
-                assert!(
-                    topics.contains(&Value::String("ctx/sys".into())),
-                    "Expected ctx/sys topic, got: {:?}",
-                    topics
-                );
-                // Should include repl (has docs)
-                assert!(
-                    topics.contains(&Value::String("ctx/repl".into())),
-                    "Expected ctx/repl topic"
-                );
-                // Should include registers (has docs)
-                assert!(
-                    topics.contains(&Value::String("ctx/registers".into())),
-                    "Expected ctx/registers topic, got: {:?}",
-                    topics
-                );
-            }
-            _ => panic!("Expected array of topics"),
+        // HelpStore returns a map keyed by indexed topic name, each a link
+        let topics = help_topics(&mut ctx);
+        for topic in ["ctx/sys", "ctx/repl", "ctx/registers"] {
+            assert!(
+                topics.contains(&topic.to_string()),
+                "Expected {topic} topic, got: {topics:?}"
+            );
         }
     }
 
@@ -1170,20 +1278,62 @@ mod tests {
         let mut ctx = StoreContext::new();
         let value = ctx.read(&path!("ctx/help/meta")).unwrap();
         assert!(value.is_some());
-        match value.unwrap() {
-            Value::Array(redirects) => {
-                // Should have redirects for stores with docs
-                assert!(!redirects.is_empty());
-                // Each redirect should have topic, from, to, mode
-                if let Value::Map(first) = &redirects[0] {
-                    assert!(first.contains_key("topic"));
-                    assert!(first.contains_key("from"));
-                    assert!(first.contains_key("to"));
-                    assert!(first.contains_key("mode"));
-                }
-            }
-            _ => panic!("Expected array of redirects"),
+        let Value::Map(redirects) = value.unwrap() else {
+            panic!("Expected a map of redirects keyed by topic")
+        };
+        // Should have redirects for stores with docs, each with topic,
+        // from, to and mode.
+        let Some(Value::Map(sys)) = redirects.get("ctx/sys") else {
+            panic!("Expected the ctx/sys redirect: {redirects:?}")
+        };
+        for key in ["topic", "from", "to", "mode"] {
+            assert!(sys.contains_key(key), "{key}");
         }
+        // Reached through the topic's encoded spelling.
+        let at = path!("ctx/help/meta")
+            .child(PathComponent::encode("ctx/sys"))
+            .join(&path!("to"));
+        assert_eq!(
+            ctx.read(&at).unwrap(),
+            Some(Value::String("/ctx/sys/docs".into()))
+        );
+    }
+
+    #[test]
+    fn mounted_help_and_registers_read_back_every_listed_key() {
+        use structfs_core_store::conformance::{check_read_consistency_with, ReadConsistency};
+
+        let mut ctx = StoreContext::new();
+        ctx.set_register("alpha", Value::Integer(1)).unwrap();
+        ctx.mount("data/odd", MountConfig::Memory).unwrap();
+        // (walk root, the minting store's mount point, depth). References
+        // are relative to the store that minted them, so each walk resolves
+        // links from its store's mount point; every link on these walks is
+        // read and must agree with the child it abbreviates.
+        let walks = [
+            // Each topic's spelled address is a redirect to its docs, for
+            // plain (`ctx/sys`... spelled) and multi-component topics alike.
+            // Depth 1 reads every topic's docs through its link without
+            // walking into them (the http brokers' docs are not certified
+            // here).
+            ("ctx/help", "ctx/help", 1),
+            ("ctx/help/meta", "ctx/help", 4),
+            ("ctx/registers", "ctx/registers", 4),
+            ("ctx/repl/docs", "ctx/repl", 6),
+            ("ctx/mounts", "", 4),
+            ("ctx/sys/fs", "ctx/sys/fs", 8),
+            ("ctx/sys/docs", "ctx/sys/docs", 6),
+        ];
+        for (root, base, depth) in walks {
+            let options = ReadConsistency::new(depth).with_link_base(Path::parse(base).unwrap());
+            check_read_consistency_with(&mut ctx.store, &Path::parse(root).unwrap(), &options);
+        }
+        // The help links are real: reading one yields the topic's docs.
+        let sys_link = path!("ctx/help").child(PathComponent::encode("ctx/sys"));
+        assert!(matches!(
+            ctx.read(&sys_link.join(&path!("title"))).unwrap(),
+            Some(Value::String(title)) if title == "System Primitives"
+        ));
     }
 
     #[test]
@@ -1209,33 +1359,19 @@ mod tests {
         let mut ctx = StoreContext::new();
 
         // Get initial topic count
-        let initial_topics = match ctx.read(&path!("ctx/help")).unwrap().unwrap() {
-            Value::Array(arr) => arr.len(),
-            _ => panic!("Expected array"),
-        };
+        let initial_topics = help_topics(&mut ctx).len();
 
         // Unmount the sys store (has docs)
         ctx.unmount("ctx/sys").unwrap();
-        let after_unmount = match ctx.read(&path!("ctx/help")).unwrap().unwrap() {
-            Value::Array(arr) => arr.len(),
-            _ => panic!("Expected array"),
-        };
+        let topics = help_topics(&mut ctx);
         assert!(
-            after_unmount < initial_topics,
+            topics.len() < initial_topics,
             "Unmounting sys should remove its help topic"
         );
-
-        // Verify ctx/sys is no longer in the topic list
-        let topics = ctx.read(&path!("ctx/help")).unwrap().unwrap();
-        match topics {
-            Value::Array(arr) => {
-                assert!(
-                    !arr.contains(&Value::String("ctx/sys".into())),
-                    "ctx/sys should not be in topics after unmount"
-                );
-            }
-            _ => panic!("Expected array"),
-        }
+        assert!(
+            !topics.contains(&"ctx/sys".to_string()),
+            "ctx/sys should not be in topics after unmount"
+        );
     }
 
     #[test]
@@ -1246,37 +1382,26 @@ mod tests {
         ctx.unmount("ctx/sys").unwrap();
 
         // Verify ctx/sys is NOT in topics
-        let topics_before = ctx.read(&path!("ctx/help")).unwrap().unwrap();
-        let count_before = match &topics_before {
-            Value::Array(arr) => {
-                assert!(
-                    !arr.contains(&Value::String("ctx/sys".into())),
-                    "ctx/sys should not be in topics after unmount"
-                );
-                arr.len()
-            }
-            _ => panic!("Expected array"),
-        };
+        let topics_before = help_topics(&mut ctx);
+        assert!(
+            !topics_before.contains(&"ctx/sys".to_string()),
+            "ctx/sys should not be in topics after unmount"
+        );
 
         // Remount sys (which has docs)
         ctx.mount("ctx/sys", MountConfig::Sys).unwrap();
 
         // Verify ctx/sys IS now in topics
-        let topics_after = ctx.read(&path!("ctx/help")).unwrap().unwrap();
-        match topics_after {
-            Value::Array(arr) => {
-                assert!(
-                    arr.contains(&Value::String("ctx/sys".into())),
-                    "ctx/sys should be in topics after mount"
-                );
-                assert_eq!(
-                    arr.len(),
-                    count_before + 1,
-                    "Topic count should increase by 1"
-                );
-            }
-            _ => panic!("Expected array"),
-        }
+        let topics_after = help_topics(&mut ctx);
+        assert!(
+            topics_after.contains(&"ctx/sys".to_string()),
+            "ctx/sys should be in topics after mount"
+        );
+        assert_eq!(
+            topics_after.len(),
+            topics_before.len() + 1,
+            "Topic count should increase by 1"
+        );
 
         // Verify we can read the docs via help redirect
         let docs = ctx.read(&path!("ctx/help/ctx/sys")).unwrap();

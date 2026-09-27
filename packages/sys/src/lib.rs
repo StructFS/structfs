@@ -177,6 +177,27 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::default_constructed_unit_structs,
+        reason = "the Default impls are what is under test"
+    )]
+    fn defaults_construct_working_stores() {
+        fn root_of(mut store: impl Reader) -> Option<Record> {
+            store.read(&path!("")).unwrap()
+        }
+        let roots = [
+            ("proc", root_of(ProcStore::default())),
+            ("random", root_of(RandomStore::default())),
+            ("time", root_of(TimeStore::default())),
+            ("docs", root_of(DocsStore::default())),
+            ("fs", root_of(FsStore::default())),
+        ];
+        for (name, root) in roots {
+            assert!(root.is_some(), "{name} root should be readable");
+        }
+    }
+
+    #[test]
     fn env_writes_do_not_touch_the_process_environment() {
         let mut store = SysStore::new();
         let var = path!("STRUCTFS_SYS_OVERLAY_TEST");

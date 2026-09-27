@@ -1,14 +1,43 @@
-//! Revisioned state protocol and, with `service`, the in-memory reference provider.
-//! The protocol-only build is usable from core-Wasm guests.
+//! Revisioned state protocol and capability profiles; with `service`, the
+//! in-memory reference provider, its client, and the profile host pieces.
+//!
+//! # Layout
+//!
+//! - The root holds the revisioned-state protocol: [`Request`]/[`Command`],
+//!   [`Descriptor`], [`Fault`]/[`Reply`], the page types, [`Projection`];
+//!   with `service`, `State`, `StateClient` and `StateHandle`.
+//! - [`profiles`] holds the capability-profile schemas (formerly the
+//!   `structfs-profiles` crate) and, with `service`, `Profiled`,
+//!   `HeadlessHost`/`Session` and `OperationHandle`.
+//!
+//! The protocol and profile schemas build with `default-features = false`
+//! and are usable from core-Wasm guests.
+//!
+//! # Wire surface of a state view
+//!
+//! | Path | Operation |
+//! | --- | --- |
+//! | (root) | read [`Capabilities`] |
+//! | `data/...` | read committed values |
+//! | `operations` | write a [`Request`]; returns `outstanding/{id}` |
+//! | `outstanding/{id}` | read a [`Reply`] of the [`Descriptor`] (or the command's [`Fault`]); write Null to release |
+//! | `outstanding/{id}/snapshot/{offset}` | read a [`SnapshotPage`] |
+//! | `outstanding/{id}/changes/{revision}` | read (parking) a [`ChangePage`] |
+//! | `outstanding` | list the caller's live handles |
+//!
+//! The outstanding handles are a `structfs_service::handles::HandleStore`:
+//! released, aged-out, unknown and foreign handles read as absent, and a
+//! non-Null write to a handle is `Conflict`. `outstanding/{id}/release` (Null)
+//! is still accepted as an alias for the release write.
 //!
 //! # Conventions
 //!
 //! **Constructors return `Self`**, matching `structfs-service` — with one
-//! exception: [`State::shared`] is the only way to build a [`State`], and it
+//! exception: `State::shared` is the only way to build a `State`, and it
 //! returns `Arc<State>`, because the state registers its own teardown and
 //! retained-bytes reservation with its owner through a weak reference.
 //!
-//! **Stop verbs**: [`StateHandle::close`] is the only one here, and it is
+//! **Stop verbs**: `StateHandle::close` is the only one here, and it is
 //! `async` because releasing a handle is a write to the provider; there is
 //! no `join` because cleanup finishes inside that write.
 //!
@@ -16,20 +45,25 @@
 //! opened through, plus the owner when the client is bound with `owned_by`.
 //! Clients sharing one view without an owner share its handles by design —
 //! the view is the grant — so hosts should call `State::view` once per block
-//! or tenant. Another view's handle reads as `Fault::Closed`, and releasing
-//! it is a silent no-op, exactly like an unknown id.
+//! or tenant. Another view's handle reads as absent (the client reports
+//! `Fault::Closed`), and releasing it is a silent no-op, exactly like an
+//! unknown id.
 //!
-//! **One page envelope.** [`SnapshotPage`], [`ChangePage`] and
-//! `structfs_service::TailRead` all carry `items` (this page's entries),
-//! `next` (the cursor to pass to the following read) and `done` (no further
-//! entries will ever arrive). Only the cursor type differs: a `u64` offset
-//! into a pinned snapshot, a [`Token`] for a change stream.
+//! **One page envelope.** [`SnapshotPage`] and [`ChangePage`] are built on
+//! `structfs_service::Page`, as is `OwnedTail`'s tail read: `items` (this
+//! page's entries), `next` (the cursor to pass to the following read) and
+//! `done` (no further entries will ever arrive). Only the cursor type
+//! differs: a `u64` offset into a pinned snapshot, a [`Token`] for a change
+//! stream. A snapshot page also names the snapshot's `token`.
 //!
 //! **`#[non_exhaustive]`.** Every wire type here can gain fields. Build the
 //! limit types from `default()` plus their `with_*` setters, and build
 //! [`Token`] with [`Token::new`].
 use serde::{Deserialize, Serialize};
 use structfs_core_store::Value;
+use structfs_service::Page;
+
+pub mod profiles;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,14 +180,23 @@ impl Node {
         Self { path, value }
     }
 }
-/// One page of a pinned snapshot. See the crate-level "one page envelope" note.
+/// One page of a pinned snapshot: the snapshot's `token` plus a
+/// [`Page`] of preorder nodes whose cursor is a node offset.
+///
+/// Wire form: the page's keys flattened beside the token,
+/// `{"token": {...}, "items": [...], "next": 3, "done": false}`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SnapshotPage {
+    /// The revision the snapshot was pinned at.
     pub token: Token,
-    pub items: Vec<Node>,
-    pub next: u64,
-    pub done: bool,
+    #[serde(flatten)]
+    pub page: Page<Node>,
+}
+impl SnapshotPage {
+    pub fn new(token: Token, page: Page<Node>) -> Self {
+        Self { token, page }
+    }
 }
 /// Authoritative commit invalidations, not a value diff or an operation trace.
 /// Paths conservatively include the parents of mutations (including array shifts).
@@ -163,14 +206,10 @@ pub struct Change {
     pub token: Token,
     pub paths: Vec<String>,
 }
-/// One page of a change stream. See the crate-level "one page envelope" note.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct ChangePage {
-    pub items: Vec<Change>,
-    pub next: Token,
-    pub done: bool,
-}
+/// One page of a change stream: changes after the requested revision, and
+/// the token to resume from. Wire form: `{"items": [...], "next": {...},
+/// "done": false}` (see `structfs_service::Page`).
+pub type ChangePage = Page<Change, Token>;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -224,8 +263,6 @@ impl<T> Reply<T> {
         }
     }
 }
-#[cfg(feature = "service")]
-mod faults;
 #[cfg(feature = "service")]
 mod limits;
 #[cfg(feature = "service")]

@@ -1,22 +1,32 @@
-//! Optional, independently versioned store contracts above StructFS core.
+//! Versioned capability profiles: optional, independently versioned store
+//! contracts above StructFS core (formerly the `structfs-profiles` crate).
 //! Stores implement their semantics; the runtime does not supply them.
 //! Profile discovery never invokes effects.
+//!
+//! The schema types are portable (available with `default-features = false`,
+//! including in core-Wasm guests). The host pieces — `Profiled` (the
+//! `meta/profiles` decorator), `HeadlessHost`/`Session` and
+//! `OperationHandle` — need the crate's `service` feature.
+//!
+//! `Profiled` lives here rather than in `structfs-service` because it
+//! validates and serves [`Declaration`]s, which are this module's schema;
+//! `structfs-service` does not depend on `structfs-state`.
 //!
 //! # Conventions
 //!
 //! **Constructors return `Self`**, matching `structfs-service`: wrap a
-//! [`Session`] or [`OperationHandle`] in `Arc` yourself to mount it.
+//! `Session` or `OperationHandle` in `Arc` yourself to mount it.
 //!
-//! **Stop verbs**: [`Session`] and [`OperationHandle`] have `close()`, which
+//! **Stop verbs**: `Session` and `OperationHandle` have `close()`, which
 //! requests cleanup without blocking, and `join(timeout)`, which waits for it
 //! and returns the owner's report.
-//! [`OperationHandle::cancel`] is deliberately *not* a stop verb — it asks the
+//! `OperationHandle::cancel` is deliberately *not* a stop verb — it asks the
 //! running work to stop while keeping the result slot.
 //!
 //! **`#[non_exhaustive]`.** Every schema type here is a wire form that can
 //! gain variants or fields; match with a wildcard arm.
+use crate::Token;
 use serde::{Deserialize, Serialize};
-use structfs_state::Token;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum Profile {
@@ -228,11 +238,11 @@ impl ProcessRequest {
         }
     }
 }
-#[cfg(feature = "host")]
+#[cfg(feature = "service")]
 mod host;
-#[cfg(feature = "host")]
+#[cfg(feature = "service")]
 pub use host::{HeadlessHost, Profiled, Session};
-#[cfg(feature = "host")]
+#[cfg(feature = "service")]
 mod operation;
-#[cfg(feature = "host")]
+#[cfg(feature = "service")]
 pub use operation::OperationHandle;

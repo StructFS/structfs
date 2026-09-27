@@ -16,7 +16,7 @@ featherweight-runtime = { version = "0.4.0", path = "../runtime" }
 structfs-core-store = { workspace = true }
 structfs-ll-store = { workspace = true }
 structfs-serde-store = { workspace = true }
-structfs-handles = { workspace = true }
+structfs-service = { workspace = true }
 bytes = "1.9"
 wasmtime = { workspace = true, default-features = true, features = ["component-model"] }
 

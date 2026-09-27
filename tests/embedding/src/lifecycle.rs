@@ -15,7 +15,7 @@ use std::{
 use structfs_core_store::{
     path, DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record,
 };
-use structfs_handles::CancelToken;
+use structfs_service::handles::CancelToken;
 use structfs_service::{CleanupSupervisor, OwnedResource, OwnerHandle, OwnerLimits};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

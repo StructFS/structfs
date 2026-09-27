@@ -416,7 +416,6 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "structfs-core-store",
- "structfs-handles",
  "structfs-serde-store",
  "structfs-service",
  "thiserror",
@@ -533,13 +532,25 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi 5.3.0",
+ "wasip2",
+]
+
+[[package]]
+name = "getrandom"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
 dependencies = [
  "cfg-if",
  "libc",
- "r-efi",
+ "r-efi 6.0.0",
 ]
 
 [[package]]
@@ -822,6 +833,12 @@ dependencies = [
 
 [[package]]
 name = "r-efi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
+
+[[package]]
+name = "r-efi"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
@@ -1017,14 +1034,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "structfs-handles"
-version = "0.4.0"
-dependencies = [
- "structfs-core-store",
- "tokio",
-]
-
-[[package]]
 name = "structfs-ll-store"
 version = "0.4.0"
 dependencies = [
@@ -1049,20 +1058,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "structfs-profiles"
-version = "0.4.0"
-dependencies = [
- "serde",
- "structfs-core-store",
- "structfs-handles",
- "structfs-serde-store",
- "structfs-service",
- "structfs-state",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "structfs-reactive-screen-check"
 version = "0.0.0"
 dependencies = [
@@ -1070,8 +1065,6 @@ dependencies = [
  "serde",
  "serde_json",
  "structfs-core-store",
- "structfs-handles",
- "structfs-profiles",
  "structfs-serde-store",
  "structfs-service",
  "structfs-state",
@@ -1094,9 +1087,9 @@ dependencies = [
 name = "structfs-service"
 version = "0.4.0"
 dependencies = [
+ "getrandom 0.3.4",
  "serde",
  "structfs-core-store",
- "structfs-handles",
  "tokio",
  "tracing",
 ]
@@ -1107,7 +1100,6 @@ version = "0.4.0"
 dependencies = [
  "serde",
  "structfs-core-store",
- "structfs-handles",
  "structfs-serde-store",
  "structfs-service",
  "tokio",
@@ -1281,7 +1273,7 @@ version = "1.26.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b5772d71c9be8a8a6ac2117d949c5b224c1b72241bb611d9a3012edcf8af7812"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.3",
  "js-sys",
  "wasm-bindgen",
 ]
@@ -1291,6 +1283,15 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "wasip2"
+version = "1.0.4+wasi-0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
+dependencies = [
+ "wit-bindgen",
+]
 
 [[package]]
 name = "wasm-bindgen"
@@ -1712,6 +1713,12 @@ checksum = "f593a95398737aeed53e489c785df13f3618e41dbcd6718c6addbf1395aa6876"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "wit-bindgen"
+version = "0.57.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wit-component"

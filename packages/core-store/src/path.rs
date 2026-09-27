@@ -383,6 +383,39 @@ impl PathComponent {
         }
     }
 
+    /// The map key a path component addresses: the exact inverse of
+    /// [`encode`](Self::encode).
+    ///
+    /// Every map key `k` has exactly one address, `encode(k)`, and every
+    /// component addresses at most one key:
+    ///
+    /// - a component without the `_N_` prefix addresses itself;
+    /// - a `_N_`-prefixed component addresses the key it decodes to, but only
+    ///   when that key encodes back to exactly this component;
+    /// - any other `_N_`-prefixed component addresses no key (`None`).
+    ///
+    /// [`Value::get`](crate::Value::get) and the rest of the `Value` path
+    /// methods resolve map keys through this function, so a store serving
+    /// `Value` trees gives a key such as `my-key`, `a/b` or `""` exactly one
+    /// path.
+    ///
+    /// ```
+    /// use structfs_core_store::PathComponent;
+    ///
+    /// assert_eq!(PathComponent::key_of("plain").as_deref(), Some("plain"));
+    /// let spelled = PathComponent::encode("a/b");
+    /// assert_eq!(PathComponent::key_of(spelled.as_str()).as_deref(), Some("a/b"));
+    /// // `_N_plain` is not how `plain` is spelled, so it addresses nothing.
+    /// assert_eq!(PathComponent::key_of("_N_plain"), None);
+    /// ```
+    pub fn key_of(component: &str) -> Option<std::borrow::Cow<'_, str>> {
+        if !component.starts_with(NAMECODE_PREFIX) {
+            return Some(std::borrow::Cow::Borrowed(component));
+        }
+        let key = namecode::decode(component).ok()?;
+        (Self::encode(&key).as_str() == component).then_some(std::borrow::Cow::Owned(key))
+    }
+
     /// Get the validated string.
     pub fn as_str(&self) -> &str {
         &self.0

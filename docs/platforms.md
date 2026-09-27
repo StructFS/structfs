@@ -14,7 +14,10 @@ browser support for OS I/O or native Wasmtime execution.
 | Core paths, values, patterns, wrappers | Yes | Yes | `structfs-core-store`; `async` enables both async trait families | Same |
 | Typed Serde and codecs | Yes | Yes | `structfs-serde-store`; `async` adds borrowing and detached helpers | Same |
 | Facade core/typed/async | Yes | Yes | `structfs`, defaults disabled, `typed,async` | Facade feature `serde` instead of `typed` |
-| Cancellation, gates, streams, handle stores | Yes | Yes | `structfs-handles` (no optional features), or facade `handles` | `structfs-handles` with `default-features = false` (its default `sync-bridge` feature is native); no facade feature |
+| Cancellation, gates, streams, handle stores, `Page` | Yes | Yes | `structfs-service`, defaults disabled (`structfs_service::handles`), or facade `service` | `structfs-handles` with `default-features = false` (its default `sync-bridge` feature is native); no facade feature |
+| Service routing, owners, adapters, owned tails | Yes | No | `structfs-service` `runtime` (enabled by default), or facade `service-runtime` | `structfs-service`, or facade `service` |
+| Revisioned-state protocol and capability-profile schemas | Yes | Yes | `structfs-state`, defaults disabled (profiles at `structfs_state::profiles`) | `structfs-state` and `structfs-profiles`, defaults disabled |
+| State provider and profile host (`Profiled`, sessions, operations) | Yes | No | `structfs-state` `service` (enabled by default), or facade `state` | `structfs-state` `service` and `structfs-profiles` `host`, or facade `state`/`profiles` |
 | HTTP request/response/status schemas | Yes | Yes | `structfs-http`, defaults disabled, or facade `net` | `structfs-http`, defaults disabled; the facade `http` feature enables `blocking` |
 | HTTP stores and BlockingReqwestExecutor | Yes | No | HTTP `blocking` (enabled by default), or facade `net-blocking`; includes native executor | HTTP `blocking`, or facade `http`; the executor is `ReqwestExecutor` |
 | HTTP streaming executor | Yes | No | HTTP `streaming`, or facade `net-streaming` | HTTP `streaming`, or facade `http-streaming` |
@@ -30,15 +33,18 @@ structfs-http = { version = "0.4.0", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # 0.4 only: structfs-handles also offered features = ["sync-bridge"] here.
-# From 0.5 the handles crate has no optional features.
 structfs-http = { version = "0.4.0", features = ["blocking"] }
 ```
 
-These versions describe the published 0.4.0 line. Cargo features are additive:
+These versions describe the published 0.4.0 line. From 0.5 the handles crate
+is merged into `structfs-service`; the portable selection is
+`structfs-service = { version = "0.5.0", default-features = false }`, and native
+hosts add `features = ["runtime"]` (the default). Cargo features are additive:
 `default-features = false` on one dependency cannot undo a native feature enabled
 elsewhere in the selected dependency graph. Library crates should request only
 the features they use; executables select their executor. Tokio synchronization
-primitives remain a dependency of portable handles, but native scheduling is not.
+primitives remain a dependency of portable handles, but native scheduling
+(Tokio `rt`/`time`, behind `structfs-service`'s `runtime` feature) is not.
 
 On the 0.5 development line the same split is reachable through the facade
 alone. `0.5.0` below is the version these crates will carry when released; in
@@ -46,14 +52,14 @@ this checkout they are still numbered 0.4.0 and consumed by path:
 
 ```toml
 [dependencies]
-structfs = { version = "0.5.0", default-features = false, features = ["typed", "async", "net", "handles"] }
+structfs = { version = "0.5.0", default-features = false, features = ["typed", "async", "net", "service"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-structfs = { version = "0.5.0", features = ["net-blocking"] }
+structfs = { version = "0.5.0", features = ["net-blocking", "service-runtime"] }
 ```
 
 `tests/portable` consumes exactly this profile (its `native` feature enables
-`structfs/net-blocking`).
+`structfs/net-blocking` and `structfs/service-runtime`).
 
 Independent consumer checks (also run against extracted Cargo archives):
 

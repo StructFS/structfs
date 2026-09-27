@@ -133,20 +133,21 @@ fn os_module() {
     let _ = structfs::os::MAX_SLEEP;
 }
 
-#[cfg(feature = "handles")]
-#[test]
-fn handles_module() {
-    let token = structfs::handles::CancelToken::new();
-    token.cancel();
-    assert!(token.is_cancelled());
-    let _: Option<structfs::handles::Gate> = None;
-    let _: Option<structfs::handles::DuplexStream> = None;
-    fn _bounds<T: structfs::handles::HandleProtocol>() {}
-}
-
 #[cfg(feature = "service")]
 #[test]
-fn service_module() {
+fn service_handles_module() {
+    let token = structfs::service::handles::CancelToken::new();
+    token.cancel();
+    assert!(token.is_cancelled());
+    let _: Option<structfs::service::handles::Gate> = None;
+    let _: Option<structfs::service::handles::DuplexStream> = None;
+    let _: structfs::service::Page<u8> = structfs::service::Page::new(vec![], 0, true);
+    fn _bounds<T: structfs::service::handles::HandleProtocol>() {}
+}
+
+#[cfg(feature = "service-runtime")]
+#[test]
+fn service_runtime_module() {
     let _: Option<structfs::service::CleanupSupervisor> = None;
 }
 
@@ -154,10 +155,6 @@ fn service_module() {
 #[test]
 fn state_module() {
     let _: Option<structfs::state::State> = None;
-}
-
-#[cfg(feature = "profiles")]
-#[test]
-fn profiles_module() {
-    let _: Option<structfs::profiles::HeadlessHost> = None;
+    let _: Option<structfs::state::profiles::HeadlessHost> = None;
+    let _: Option<structfs::state::profiles::Declaration> = None;
 }

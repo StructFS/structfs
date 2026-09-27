@@ -783,7 +783,8 @@ acceptance tests in Ox. The generic fixture does not replace their domain checks
 
 ### 14.5 Packaging and host matrix
 
-Extend `scripts/check-featherweight-release.py` to build all three consumers from
+Extend the package gate (then `scripts/check-featherweight-release.py`,
+now `scripts/check-featherweight-release.sh`) to build all three consumers from
 extracted Cargo archives without sibling-repository or source-checkout dependencies.
 Verify minimal feature combinations, core guest SDK modes, docs, and the selected
 MSRV/targets. Include a current-thread executor scenario to expose hidden blocking

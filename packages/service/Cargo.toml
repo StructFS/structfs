@@ -5,16 +5,34 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Scoped async service routing, provider adapters, and shared call admission for StructFS"
+description = "StructFS async substrate: handle stores, cancellation and streams, scoped service routing, owned cleanup, and call admission"
 readme = "README.md"
+keywords = ["store", "handle", "service", "async", "streaming"]
+categories = ["asynchronous", "data-structures"]
+
+[features]
+default = ["runtime"]
+# Routing, call contexts, owners and supervisors, adapters, owned tails, and
+# the handle-store features built on them. Needs Tokio's `rt` and `time`.
+# Without it the crate (handles + Page) builds for wasm32-unknown-unknown.
+runtime = ["tokio/rt", "tokio/time", "dep:tracing"]
 
 [dependencies]
 structfs-core-store = { workspace = true, features = ["async"] }
-structfs-handles = { workspace = true }
-tokio = { workspace = true, features = ["sync", "rt", "time"] }
+tokio = { workspace = true, features = ["sync"] }
 serde.workspace = true
-tracing.workspace = true
+tracing = { workspace = true, optional = true }
+
+# Random handle ids come from the OS CSPRNG. wasm32-unknown-unknown has no
+# backend without embedder configuration, so random-id stores refuse to open
+# handles there instead (see `HandleConfig::with_random_ids`).
+[target.'cfg(not(all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+getrandom = "0.3"
 
 [dev-dependencies]
 serde_json.workspace = true
-tokio = { workspace = true, features = ["sync", "rt-multi-thread", "time", "macros"] }
+tokio = { workspace = true, features = ["sync", "rt-multi-thread", "time", "macros", "test-util"] }
+
+[[example]]
+name = "typed_tail"
+required-features = ["runtime"]

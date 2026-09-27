@@ -62,23 +62,22 @@ pub fn format_help() -> String {
     help
 }
 
-/// Root help: the built-in commands plus the topics the help store indexes.
+/// Root help: the built-in commands plus the topics the help store indexes
+/// (`read /ctx/help`, a map keyed by topic name).
 pub fn format_help_root(topics: &Value) -> String {
     let mut output = format_help();
 
-    if let Value::Array(topic_list) = topics {
-        if !topic_list.is_empty() {
+    if let Value::Map(topic_map) = topics {
+        if !topic_map.is_empty() {
             output.push_str(&format!("\n{}\n", heading("Available Help Topics")));
-            for topic in topic_list {
-                if let Value::String(t) = topic {
-                    output.push_str(&format!(
-                        "  {} {}\n",
-                        Color::Cyan.paint(format!("help {}", t)),
-                        Color::White
-                            .dimmed()
-                            .paint(format!("(read /ctx/help/{})", t))
-                    ));
-                }
+            for t in topic_map.keys() {
+                output.push_str(&format!(
+                    "  {} {}\n",
+                    Color::Cyan.paint(format!("help {}", t)),
+                    Color::White
+                        .dimmed()
+                        .paint(format!("(read /ctx/help/{})", t))
+                ));
             }
         }
     }
@@ -418,10 +417,11 @@ mod tests {
 
     #[test]
     fn root_help_lists_topics() {
-        let plain = strip_ansi_codes(&format_help_root(&Value::Array(vec![s("ctx/sys")])));
+        let topics = Value::Map([("ctx/sys".to_string(), s("link"))].into());
+        let plain = strip_ansi_codes(&format_help_root(&topics));
         assert!(plain.contains("Available Help Topics"));
         assert!(plain.contains("help ctx/sys"));
-        let bare = strip_ansi_codes(&format_help_root(&Value::Array(vec![])));
+        let bare = strip_ansi_codes(&format_help_root(&Value::map()));
         assert!(!bare.contains("Available Help Topics"));
     }
 }

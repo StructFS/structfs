@@ -122,11 +122,10 @@ pub struct StateHandle {
 }
 impl StateHandle {
     async fn read<T: serde::de::DeserializeOwned>(&self, suffix: &Path) -> Result<T, ClientError> {
-        let r = self
-            .client
-            .read(&self.path.join(suffix))
-            .await?
-            .ok_or_else(|| Error::not_found(self.path.clone()))?;
+        // Released, aged-out, unknown and foreign handles all read as absent.
+        let Some(r) = self.client.read(&self.path.join(suffix)).await? else {
+            return Err(ClientError::State(Fault::Closed));
+        };
         let reply: Reply<T> = from_value(r.into_value(&structfs_core_store::NoCodec)?)?;
         reply.into_result().map_err(ClientError::State)
     }
@@ -157,11 +156,9 @@ impl StateHandle {
     /// Request release of the handle. Idempotent; the provider also reclaims
     /// it when the handle ages out or its owner closes.
     pub async fn close(&self) -> Result<(), ClientError> {
+        // The handle-store release: Null written to the handle itself.
         self.client
-            .write(
-                &self.path.join(&path!("release")),
-                Record::parsed(Value::Null),
-            )
+            .write(&self.path, Record::parsed(Value::Null))
             .await?;
         Ok(())
     }
@@ -188,8 +185,8 @@ impl StateHandle {
             structfs_serde_store::ValueCodec::new(structfs_serde_store::CodecProfile::ValueJson)
                 .canonical()?;
         loop {
-            let page = self.snapshot(cursor).await?;
-            if page.token != descriptor.token
+            let SnapshotPage { token, page, .. } = self.snapshot(cursor).await?;
+            if token != descriptor.token
                 || page.next != cursor + page.items.len() as u64
                 || (!page.done && page.next == cursor)
             {

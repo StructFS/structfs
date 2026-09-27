@@ -1,3 +1,4 @@
+#![cfg(feature = "runtime")]
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -7,7 +8,7 @@ use structfs_core_store::{
     path, DetachedFuture, DetachedReader, DetachedWriter, Error, MemoryStore, Path, Reader, Record,
     Value, Writer,
 };
-use structfs_handles::CancelToken;
+use structfs_service::handles::{CancelToken, Gate};
 use structfs_service::*;
 fn mount(service: Arc<dyn Service>, budget: Arc<CallBudget>, prefix: Path, base: Path) -> Mount {
     Mount::new(
@@ -179,7 +180,7 @@ async fn longest_prefix_denial_does_not_fall_back() {
     .is_err());
 }
 struct Park {
-    gate: Arc<structfs_handles::Gate>,
+    gate: Arc<Gate>,
     ready: Arc<AtomicUsize>,
 }
 impl DetachedReader for Park {
@@ -211,7 +212,7 @@ async fn detached_dispatch_releases_lock_and_clients_are_concurrent() {
     let ready = Arc::new(AtomicUsize::new(0));
     let b = budget(2);
     let p = Arc::new(DetachedProvider::new(Park {
-        gate: Arc::new(structfs_handles::Gate::new()),
+        gate: Arc::new(Gate::new()),
         ready: ready.clone(),
     }));
     let client = Router::shared(vec![mount(p, b.clone(), path!(""), path!(""))])

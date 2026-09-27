@@ -273,6 +273,10 @@ mod tests {
             "__",
             "foo__bar",
             "a___b",
+            "__a",
+            "___a",
+            "____a",
+            "a____b",
         ] {
             assert_eq!(encode(s), s, "should pass through: {s:?}");
             assert!(!is_encoded(s), "{s:?} should not read as an encoding");

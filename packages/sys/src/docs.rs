@@ -145,11 +145,19 @@ fn root_docs() -> Value {
                 .collect(),
         ),
         "keywords".into() => strings(["sys", "env", "time", "random", "proc", "fs", "filesystem"]),
+        "children".into() => strings(SUBSYSTEMS.iter().map(|s| s.name)),
     })
 }
 
 /// Documentation store for sys primitives: `docs` is the overview and
-/// `docs/{env,time,random,proc,fs}` document each sub-store.
+/// `docs/{env,time,random,proc,fs}` document each sub-store (the overview's
+/// `children`, per the docs protocol).
+///
+/// Every key of a document reads back beneath it: `docs/title`,
+/// `docs/fs/paths/{op}` (an operation key such as `read env/HOME` is not a
+/// path component, so it is addressed by its
+/// [`PathComponent::encode`](structfs_core_store::PathComponent::encode)
+/// spelling).
 pub struct DocsStore;
 
 impl DocsStore {
@@ -166,13 +174,15 @@ impl Default for DocsStore {
 
 impl Reader for DocsStore {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        let docs = match from.len() {
-            0 => Some(root_docs()),
-            1 => SUBSYSTEMS
-                .iter()
-                .find(|s| s.name == &from[0])
-                .map(subsystem_docs),
-            _ => None,
+        let subsystem = from
+            .iter()
+            .next()
+            .and_then(|first| SUBSYSTEMS.iter().find(|s| s.name == first));
+        let docs = match subsystem {
+            Some(subsystem) => subsystem_docs(subsystem)
+                .get(&from.slice(1, from.len()))
+                .cloned(),
+            None => root_docs().get(from).cloned(),
         };
         Ok(docs.map(Record::parsed))
     }
@@ -217,7 +227,8 @@ mod tests {
             let Some(Value::Map(map)) = read(&at) else {
                 panic!("expected docs for {}", subsystem.name)
             };
-            assert!(map.contains_key("title"));
+            assert!(map.contains_key("title"), "{}", subsystem.name);
+            assert!(map.contains_key("description"), "{}", subsystem.name);
             assert!(
                 matches!(map.get("paths"), Some(Value::Map(paths)) if paths.len() == subsystem.paths.len())
             );
@@ -228,6 +239,41 @@ mod tests {
     fn unknown_and_nested_topics_are_absent() {
         assert_eq!(read(&path!("nonexistent")), None);
         assert_eq!(read(&path!("env/anything")), None);
+    }
+
+    #[test]
+    fn every_listed_key_reads_back() {
+        structfs_core_store::conformance::check_read_consistency(
+            &mut DocsStore::new(),
+            &path!(""),
+            6,
+        );
+        let Some(Value::Map(root)) = read(&path!("")) else {
+            panic!("expected map")
+        };
+        for subsystem in SUBSYSTEMS {
+            assert!(
+                !root.contains_key(subsystem.name),
+                "subsystem {} would shadow an overview key",
+                subsystem.name
+            );
+            let at = Path::parse(subsystem.name).unwrap();
+            structfs_core_store::conformance::check_read_consistency(&mut DocsStore::new(), &at, 6);
+        }
+        assert_eq!(
+            read(&path!("title")),
+            Some(Value::String("System Primitives".into()))
+        );
+        assert_eq!(
+            read(&path!("fs/title")),
+            Some(Value::String("Filesystem Operations".into()))
+        );
+        let op = structfs_core_store::PathComponent::encode("read env/HOME");
+        assert!(matches!(
+            read(&path!("env/paths").child(op)),
+            Some(Value::String(what)) if what.starts_with("One variable")
+        ));
+        assert_eq!(read(&path!("children/4")), Some(Value::String("fs".into())));
     }
 
     #[test]

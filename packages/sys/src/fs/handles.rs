@@ -76,12 +76,6 @@ impl FsStore {
             .ok_or_else(|| Error::not_found(handle_path(id)))
     }
 
-    pub(super) fn handle(&self, id: u64) -> Result<&FileHandle, Error> {
-        self.handles
-            .get(&id)
-            .ok_or_else(|| Error::not_found(handle_path(id)))
-    }
-
     /// `read handles`: the open handles, in id order.
     pub(super) fn handles_listing(&self) -> Value {
         let items = self

@@ -10,6 +10,11 @@ use crate::{Error, NoCodec, Path, Reader, Record, Value, Writer};
 ///   (component-wise: deleting `accounts` does not touch `accounts_other`).
 /// - **Writing a `Value::Map` at a parent replaces the full state** under
 ///   that path — stale descendants do not survive.
+/// - **Every key has exactly one address**: key `k` is read, written and
+///   deleted at the component
+///   [`PathComponent::encode(k)`](crate::PathComponent::encode) and nowhere
+///   else (see [`PathComponent::key_of`](crate::PathComponent::key_of)), and
+///   `read_children` returns those spellings.
 ///
 /// This is the reference implementation certified by the
 /// [`conformance`](crate::conformance) suite; use that suite to verify
@@ -116,7 +121,12 @@ impl Reader for MemoryStore {
         }
         let end = offset.saturating_add(limit).min(len);
         let names = match value {
-            Value::Map(m) => m.keys().skip(offset).take(limit).cloned().collect(),
+            Value::Map(m) => m
+                .keys()
+                .skip(offset)
+                .take(limit)
+                .map(|key| crate::PathComponent::encode(key).into_string())
+                .collect(),
             Value::Array(_) => (offset..end).map(|n| n.to_string()).collect(),
             _ => Vec::new(),
         };

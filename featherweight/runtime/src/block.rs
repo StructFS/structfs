@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use structfs_core_store::{path, Error, Path, Value};
-use structfs_handles::{CancelToken, Gate};
+use structfs_service::handles::{CancelToken, Gate};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 

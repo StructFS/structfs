@@ -14,6 +14,13 @@ not runtime features. Applications choose stores with the semantics they need.
 
 ## Shipped surface
 
+> **Superseded in 0.5:** `structfs-profiles` (last published as 0.4.0) is
+> merged into `structfs-state` as `structfs_state::profiles`. Its `host`
+> feature is state's `service` feature; the `structfs` facade's `profiles`
+> feature and the guest SDK's `profiles` feature are both replaced by `state`
+> (`structfs::state::profiles`, `featherweight_guest::profiles`). See
+> [migration-0.5](../migration-0.5.md).
+
 `structfs-profiles` adds portable declarations, interactive input/status, operation
 status, approval/process request schemas and an optional store acknowledgment
 schema with field-consistency validation.
@@ -85,12 +92,13 @@ interaction.
 
 ## Reproducible gates
 
-From the repository root, with cached dependencies, Python 3.11+ and the Wasm target:
+From the repository root, with cached dependencies, `jq` and the Wasm target
+(the package gate was a Python 3.11+ script until 0.5 ported it to bash):
 
 ```sh
 cargo test --workspace --all-features --locked --offline
 cargo clippy --workspace --all-features --all-targets --locked --offline -- -D warnings
-python3.12 scripts/check-featherweight-release.py
+scripts/check-featherweight-release.sh
 ```
 
 The archive gate checks every extracted publishable crate, runs runtime/service/

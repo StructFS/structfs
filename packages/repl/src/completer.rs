@@ -84,6 +84,24 @@ mod tests {
         }
         assert!(!all.contains(&"r") && !all.contains(&"q"));
         assert!(all.contains(&"ls") && all.contains(&"mounts"));
+
+        // Each multi-letter spelling is offered exactly once.
+        let mut offered = all.clone();
+        offered.sort_unstable();
+        if let Some(pair) = offered.windows(2).find(|pair| pair[0] == pair[1]) {
+            panic!("`{}` is offered more than once: {all:?}", pair[0]);
+        }
+        let expected: Vec<&str> = COMMANDS
+            .iter()
+            .flat_map(|spec| spec.spellings())
+            .filter(|s| s.len() > 1)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        assert_eq!(
+            offered, expected,
+            "offered suggestions (left) must be exactly the multi-letter spellings (right)"
+        );
     }
 
     #[test]

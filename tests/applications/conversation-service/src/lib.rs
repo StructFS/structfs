@@ -18,13 +18,13 @@ mod tests {
         time::Duration,
     };
     use structfs_core_store::{path, DetachedFuture, Error, MemoryStore, ReadOnly, Value};
-    use structfs_handles::CancelToken;
-    use structfs_profiles::{
+    use structfs_serde_store::{from_value, to_value};
+    use structfs_service::handles::CancelToken;
+    use structfs_service::*;
+    use structfs_state::profiles::{
         Approval, CommitAck, Declaration, Durability, Implementation, ProcessRequest, Profile,
         Profiled,
     };
-    use structfs_serde_store::{from_value, to_value};
-    use structfs_service::*;
     use structfs_state::{
         ClientError, Command, Fault, ReadLimits, State, StateClient, StateLimits,
     };
@@ -428,8 +428,8 @@ mod tests {
         std::fs::remove_file(temp).unwrap();
     }
     struct FakeProcess {
-        operation: Arc<structfs_profiles::OperationHandle>,
-        stream: Arc<structfs_handles::DuplexStream>,
+        operation: Arc<structfs_state::profiles::OperationHandle>,
+        stream: Arc<structfs_service::handles::DuplexStream>,
         _registration: Registration,
     }
     fn fake_process(owner: &OwnerHandle, request: ProcessRequest) -> Result<FakeProcess, Error> {
@@ -441,14 +441,14 @@ mod tests {
         {
             return Err(Error::permission_denied("fake process grant"));
         }
-        let (process, client) = structfs_handles::DuplexStream::pair(8)?;
+        let (process, client) = structfs_service::handles::DuplexStream::pair(8)?;
         let (process, client) = (Arc::new(process), Arc::new(client));
         let cleanup = process.clone();
         let registration = owner.register(ResourceKind::Registration, 16, move || async move {
             cleanup.close();
             Ok(())
         })?;
-        let operation = structfs_profiles::OperationHandle::start(
+        let operation = structfs_state::profiles::OperationHandle::start(
             owner,
             request.operation,
             64,
@@ -503,7 +503,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             pending.status().phase,
-            structfs_profiles::Phase::Failed
+            structfs_state::profiles::Phase::Failed
         ));
         assert!(owner.join(Duration::from_secs(1)).await.is_quiescent());
     }

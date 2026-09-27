@@ -1,7 +1,62 @@
 # structfs-service
 
-Native async providers, scoped cloneable clients, component-wise routing, and
-shared call admission. This crate does not depend on Featherweight or Wasmtime.
+The StructFS async substrate: handle stores and parking primitives, native async
+providers, scoped cloneable clients, component-wise routing, explicit ownership
+with supervised cleanup, and shared call admission. This crate does not depend on
+Featherweight or Wasmtime. It absorbs the former `structfs-handles` crate (last
+published as 0.4.0): every handles item lives in `structfs_service::handles`
+under its old name.
+
+## Layout and features
+
+- `handles` — `HandleStore`/`HandleProtocol` (`outstanding/{id}` scaffolding),
+  `Gate`/`CancelToken` (lost-wakeup-proof parking and cancellation),
+  `DuplexStream`, and the `conformance` checks. Portable.
+- `Page` (root) — the one page envelope, `{items, next, done}`. Portable.
+- The root service layer — `Service`, `Router`, `Client`, `CallContext`,
+  owners and supervisors, `CallBudget`, adapters, `OwnedTail` — needs the
+  default `runtime` feature (Tokio `rt` and `time`).
+
+With `default-features = false` the crate builds for `wasm32-unknown-unknown`
+using only Tokio's `sync` primitives.
+
+## Handle stores
+
+`HandleStore` owns the `outstanding/{id}` lifecycle: a root write opens a handle
+(the protocol's asynchronous `open`), reads and writes below
+`outstanding/{id}` reach the protocol, a non-Null write to a live handle is
+`Conflict`, and a Null write releases it (cancel, `close`, then `join`). Every
+protocol also gets, through `HandleConfig`:
+
+- **confinement**: each handle and fault belongs to the `Principal` (scope, plus
+  owner) that opened it; other principals see absence and their releases are
+  silent no-ops. Name the caller with `read_as`/`write_as`; the detached store
+  traits act anonymously, and the `Service` impl uses the call's owner;
+- **budgets**: live handles per principal and globally, faults per principal and
+  globally (oldest evicted);
+- **typed faults**: `open` may return `Opened::Fault(value)`, readable at the
+  returned path by its principal until released or aged out, without taking a
+  handle slot or owner registration;
+- **random ids**: decimal `u64`s from the OS CSPRNG (`getrandom`) instead of a
+  counter, collision-checked. On `wasm32-unknown-unknown`, which has no
+  randomness source without embedder configuration, a random-id store refuses
+  to open handles rather than mint guessable ids;
+- with `runtime`, **call context** in `HandleCx` (owner, deadline,
+  cancellation, and a provider-defined grant), **ageing** (`max_age`), and
+  **owner-supervised cleanup**: a handle opened by an owner-bound caller (or in a
+  store configured `with_owner`) registers `close` + `join` with that owner, so
+  cleanup is joined even when release futures or the store are dropped, and an
+  owner close releases the handle. `HandleCx::admit(bytes)` lets a protocol take
+  its budget slot and owner registration at its own commit point.
+
+`Gate` and `CancelToken` support parked reads: park until a predicate holds, with
+the enable-before-check ordering that makes a racing wakeup impossible to lose.
+Use `DuplexStream` for bounded consuming binary streams. The `conformance` module
+validates custom handle implementations (`check_handle_conventions_at` takes a
+mint path for stores, like a state view, that open handles elsewhere than the
+root).
+
+## Services and routing
 
 Mount a `Service` with an explicit provider base and admission policy, build a
 `Router`, and obtain a `Client`. Client scopes and read/write permissions only
@@ -38,10 +93,6 @@ setters.
 binds calls to a request lifetime without revoking the shared service. Owner
 constraints survive client cloning, scoping, and metadata changes.
 
-`OwnedTail` bounds items and bytes,
-rejects full writes, pages terminal state atomically, and reclaims acknowledged
-entries. Owner close releases retained storage and wakes readers.
-
 Use `OwnerHandle::open` for asynchronous handle creation: it reserves cleanup
 before dispatch and joins and releases an opened handle even if its caller
 abandons delivery. The opener supplies a host-owned release callback.
@@ -49,15 +100,21 @@ abandons delivery. The opener supplies a host-owned release callback.
 Keep the supervisor and Tokio runtime alive through shutdown. Cleanup errors and
 panics remain reported and charged until the host reconciles them explicitly.
 
-`SupervisedProtocol` connects `structfs_handles::HandleStore` to an existing owner.
-Supply the inner protocol, owner handle, wait timeout, and a callback that joins
-producer work and publishes terminal state. Null-write release waits for cleanup;
-abandoned release futures and final store Drop leave cleanup supervised. Timeouts
-and failures remain visible in the owner report. Inspect and reconcile failures
-before acknowledging them.
+## Owned tails
 
-`OwnedTail::push_batch` accepts a whole batch atomically or rejects it.
-`read_bounded` limits response payload bytes as well as item count. Encoding and
-consumer-copy budgets remain separate. Run `cargo run -p structfs-service
---example typed_tail` for typed events, two-reader acknowledgement, backpressure,
-terminal status and a bounded encoded response.
+`OwnedTail` bounds items and bytes, rejects full writes, pages terminal state
+atomically (as a `Page<Vec<u8>>`), and reclaims acknowledged entries. Owner close
+releases retained storage and wakes readers. `OwnedTail::push_batch` accepts a
+whole batch atomically or rejects it. `read_bounded` limits response payload
+bytes as well as item count. Encoding and consumer-copy budgets remain separate.
+Run `cargo run -p structfs-service --example typed_tail` for typed events,
+two-reader acknowledgement, backpressure, terminal status and a bounded encoded
+response.
+
+## Version and support
+
+0.4.0 is the published release; this checkout is the 0.5 development line.
+Both support Rust 1.96+. Read the
+[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
+before upgrading, and see the [platform matrix](../../docs/platforms.md) for
+tested combinations.

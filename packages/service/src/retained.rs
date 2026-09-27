@@ -1,11 +1,12 @@
 //! Bounded, owned event tails. Copies returned to consumers are
 //! consumer-owned; reserve their transport/response budget separately.
-use crate::{CancelToken, Error, OwnerHandle, Registration, ResourceKind};
+use crate::handles::{CancelToken, Gate};
+use crate::{OwnerHandle, Page, Registration, ResourceKind};
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
 };
-use structfs_handles::Gate;
+use structfs_core_store::Error;
 
 struct TailState {
     items: VecDeque<Vec<u8>>,
@@ -19,22 +20,12 @@ struct TailInner {
     state: Mutex<TailState>,
     gate: Gate,
 }
-/// One page of a tail read: the items from the requested cursor, the cursor to
-/// pass next, and whether the tail is finished.
-///
-/// This is the one page envelope across `structfs-service` and
-/// `structfs-state`: `SnapshotPage` and `ChangePage` carry the same
-/// `items`/`next`/`done` shape with a typed cursor.
-#[derive(Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct TailRead {
-    pub items: Vec<Vec<u8>>,
-    pub next: u64,
-    pub done: bool,
-}
 /// Bounded event tail with explicit acknowledgement. Full tails reject writes;
 /// there is no silent eviction. Stale/future cursors fail. Finish preserves the
 /// readable tail; release/owner close clears it and wakes parked readers.
+///
+/// Reads return a [`Page`] of item bytes: the items from the requested
+/// cursor, the cursor to pass next, and whether the tail is finished.
 pub struct OwnedTail {
     inner: Arc<TailInner>,
     registration: Registration,
@@ -161,7 +152,7 @@ impl OwnedTail {
         cursor: u64,
         max_items: usize,
         cancel: &CancelToken,
-    ) -> Result<TailRead, Error> {
+    ) -> Result<Page<Vec<u8>>, Error> {
         self.read_bounded(cursor, max_items, usize::MAX, cancel)
             .await
     }
@@ -174,7 +165,7 @@ impl OwnedTail {
         max_items: usize,
         max_bytes: usize,
         cancel: &CancelToken,
-    ) -> Result<TailRead, Error> {
+    ) -> Result<Page<Vec<u8>>, Error> {
         if max_items == 0 {
             return Err(Error::invalid_argument(
                 "tail page must contain at least one item",
@@ -214,11 +205,7 @@ impl OwnedTail {
                 items.push(item.clone());
             }
             let next = cursor + items.len() as u64;
-            Some(Ok(TailRead {
-                items,
-                next,
-                done: s.done && next == s.next,
-            }))
+            Some(Ok(Page::new(items, next, s.done && next == s.next)))
         });
         tokio::select! { biased;
             _ = revoked.cancelled() => Err(Error::cancelled("tail released")),

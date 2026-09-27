@@ -36,8 +36,9 @@ fn main() -> Result<(), structfs::Error> {
 
 Default features expose only the core contract. On this 0.5 line the facade's
 features are `async`, `typed`, `persist`, `net` (portable HTTP schema),
-`net-blocking`, `net-streaming`, `os`, `handles`, `service`, `state` and
-`profiles`; `full` enables them all. Each feature adds a module of the same
+`net-blocking`, `net-streaming`, `os`, `service` (portable handles and
+`Page`), `service-runtime` and `state` (which includes capability profiles);
+`full` enables them all. Each feature adds a module of the same
 name (`structfs::typed`, `structfs::persist`, …), and the 0.4 feature/module
 names `serde`, `json`, `http` and `sys` are gone so that `use structfs::*`
 no longer shadows those crates. See the
@@ -81,10 +82,8 @@ cargo run -p structfs-repl
 | Package | Description |
 |---------|-------------|
 | `structfs` | Feature-selectable library facade: core at the root, one module per feature |
-| `structfs-service` | Shared async routing and owned provider lifetimes |
-| `structfs-state` | Revisioned state, snapshots and bounded observation |
-| `structfs-profiles` | Optional discovery, interactive and operation contracts |
-| `structfs-handles` | Owned handles and bounded streaming primitives |
+| `structfs-service` | Handle stores, cancellation and bounded streams (portable); shared async routing and owned provider lifetimes (`runtime`) |
+| `structfs-state` | Revisioned state, snapshots and bounded observation; capability-profile contracts (`profiles`) |
 | `structfs-path-validation` / `structfs-path-macro` | Validated runtime and literal paths |
 | `structfs-ll-store` | Low-level byte stream traits |
 | `structfs-core-store` | Core traits (`Reader`, `Writer`, `Path`, `Value`) and mount system |
@@ -231,7 +230,7 @@ cargo build --release
 ```
 
 The standalone consumer fixtures under `tests/` are exercised by
-`scripts/check-release.sh` and `scripts/check-featherweight-release.py`; see
+`scripts/check-release.sh` and `scripts/check-featherweight-release.sh`; see
 [docs/releasing.md](docs/releasing.md).
 
 ## License

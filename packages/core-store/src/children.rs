@@ -19,10 +19,15 @@ impl ChildPage {
     }
 }
 
-/// Child names of a parsed value: map keys, or indices for arrays.
+/// Child names of a parsed value: the address of each map key (its
+/// [`PathComponent::encode`](crate::PathComponent::encode) spelling), or
+/// indices for arrays.
 pub(crate) fn names_of_value(value: &Value) -> Vec<String> {
     match value {
-        Value::Map(map) => map.keys().cloned().collect(),
+        Value::Map(map) => map
+            .keys()
+            .map(|key| crate::PathComponent::encode(key).into_string())
+            .collect(),
         Value::Array(arr) => (0..arr.len()).map(|i| i.to_string()).collect(),
         _ => Vec::new(),
     }

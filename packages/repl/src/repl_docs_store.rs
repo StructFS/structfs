@@ -233,14 +233,16 @@ impl Reader for ReplDocsStore {
             return Ok(None); // Not a docs path
         }
 
-        // Strip "docs" prefix
-        let doc_path = if from.len() > 1 {
-            from.slice(1, from.len()).to_string()
-        } else {
-            String::new()
+        // `docs/{section}/...` navigates inside that section's document;
+        // any other `docs/...` path navigates inside the root manifest, so
+        // every key a document lists reads back (`docs/title`,
+        // `docs/commands/aliases/regs`).
+        let section = from.iter().nth(1).and_then(|name| self.docs.get(name));
+        let (doc, within) = match section {
+            Some(section) => (section, from.slice(2, from.len())),
+            None => (&self.docs[""], from.slice(1, from.len())),
         };
-
-        Ok(self.docs.get(&doc_path).cloned().map(Record::parsed))
+        Ok(doc.get(&within).cloned().map(Record::parsed))
     }
 }
 
@@ -373,6 +375,51 @@ mod tests {
         let mut store = ReplDocsStore::new();
         let result = store.read(&path!("docs/unknown")).unwrap();
         assert!(result.is_none());
+    }
+
+    #[test]
+    fn every_listed_key_reads_back() {
+        use structfs_core_store::conformance::check_read_consistency;
+
+        let mut store = ReplDocsStore::new();
+        check_read_consistency(&mut store, &path!("docs"), 6);
+        let Some(Value::Map(root)) = store.docs.get("").cloned() else {
+            panic!("root manifest")
+        };
+        let Some(Value::Array(children)) = root.get("children") else {
+            panic!("children")
+        };
+        for child in children {
+            let Value::String(section) = child else {
+                panic!("section names are strings")
+            };
+            assert!(
+                !root.contains_key(section),
+                "section {section} would shadow a manifest key"
+            );
+            let at = path!("docs").join(&Path::parse(section).unwrap());
+            check_read_consistency(&mut store, &at, 6);
+        }
+
+        let read = |store: &mut ReplDocsStore, at: Path| {
+            store
+                .read(&at)
+                .unwrap()
+                .and_then(|r| r.into_value(&NoCodec).ok())
+        };
+        assert_eq!(
+            read(&mut store, path!("docs/title")),
+            Some(Value::String("REPL Documentation".into()))
+        );
+        assert_eq!(
+            read(&mut store, path!("docs/commands/title")),
+            Some(Value::String("Commands".into()))
+        );
+        assert_eq!(
+            read(&mut store, path!("docs/commands/aliases/regs")),
+            Some(Value::from("registers"))
+        );
+        assert_eq!(read(&mut store, path!("docs/commands/nope")), None);
     }
 
     #[test]

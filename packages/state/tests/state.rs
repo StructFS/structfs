@@ -113,8 +113,8 @@ async fn observe_pins_snapshot_without_a_subscription_gap() {
     let mut offset = 0;
     let mut nodes = vec![];
     loop {
-        let page = h.snapshot(offset).await.unwrap();
-        assert_eq!(page.token, start);
+        let SnapshotPage { token, page, .. } = h.snapshot(offset).await.unwrap();
+        assert_eq!(token, start);
         offset = page.next;
         nodes.extend(page.items);
         if page.done {
@@ -217,6 +217,7 @@ async fn grants_confine_payload_paths_and_snapshot_keys_are_lossless() {
         .unwrap();
     let p = h.snapshot(0).await.unwrap();
     assert!(p
+        .page
         .items
         .iter()
         .any(|n| n.path == vec!["not/a/path"] && n.value == Value::Bytes(vec![0, 255])));
@@ -399,16 +400,13 @@ async fn submit(raw: &Client, command: Command) -> structfs_core_store::Path {
     .await
     .unwrap()
 }
-async fn reply(raw: &Client, handle: &structfs_core_store::Path) -> Reply<Descriptor> {
-    structfs_serde_store::from_value(
-        raw.read(handle)
-            .await
+/// The reply a handle path reads as; `None` when the handle is absent
+/// (released, aged out, unknown, or another principal's).
+async fn reply(raw: &Client, handle: &structfs_core_store::Path) -> Option<Reply<Descriptor>> {
+    raw.read(handle).await.unwrap().map(|record| {
+        structfs_serde_store::from_value(record.into_value(&structfs_core_store::NoCodec).unwrap())
             .unwrap()
-            .unwrap()
-            .into_value(&structfs_core_store::NoCodec)
-            .unwrap(),
-    )
-    .unwrap()
+    })
 }
 
 #[tokio::test]
@@ -433,43 +431,112 @@ async fn views_cannot_read_or_release_each_others_handles_or_faults() {
     // Same subtree, different grant: a different principal.
     let neighbour = route(state.view(path!(""), true));
     let read_only = route(state.view(path!(""), false));
+    let unknown = structfs_core_store::Path::parse("outstanding/12345").unwrap();
     for intruder in [&neighbour, &read_only] {
         for id in [&handle, &fault] {
-            assert!(matches!(
-                reply(intruder, id).await,
-                Reply::Error(Fault::Closed)
-            ));
+            // Another view's handle reads exactly like an unknown one.
+            assert!(reply(intruder, id).await.is_none());
+            assert!(reply(intruder, &unknown).await.is_none());
             // A foreign release succeeds as a no-op, exactly like releasing
             // an unknown id, so it reveals nothing — and changes nothing.
+            // (Both the release write and its 0.4 `release` spelling.)
+            intruder
+                .write(id, Record::parsed(Value::Null))
+                .await
+                .unwrap();
             intruder
                 .write(&id.join(&path!("release")), Record::parsed(Value::Null))
                 .await
                 .unwrap();
         }
     }
-    let unknown = structfs_core_store::Path::parse("outstanding/12345").unwrap();
     neighbour
-        .write(
-            &unknown.join(&path!("release")),
-            Record::parsed(Value::Null),
-        )
+        .write(&unknown, Record::parsed(Value::Null))
         .await
         .unwrap();
     // Both survive, and the fault stays readable (repeatably) by its owner.
-    assert!(matches!(reply(&raw, &handle).await, Reply::Ok(_)));
+    assert!(matches!(reply(&raw, &handle).await, Some(Reply::Ok(_))));
     for _ in 0..2 {
         assert!(matches!(
             reply(&raw, &fault).await,
-            Reply::Error(Fault::ResourceLimit { .. })
+            Some(Reply::Error(Fault::ResourceLimit { .. }))
         ));
     }
-    raw.write(&fault.join(&path!("release")), Record::parsed(Value::Null))
+    raw.write(&fault, Record::parsed(Value::Null))
         .await
         .unwrap();
-    assert!(matches!(
-        reply(&raw, &fault).await,
-        Reply::Error(Fault::Closed)
-    ));
+    assert!(reply(&raw, &fault).await.is_none());
+}
+
+#[tokio::test]
+async fn state_views_pass_the_handle_store_conformance_suite() {
+    let (_s, _o, _state, _c, raw) = setup(StateLimits::default());
+    let request = structfs_serde_store::to_value(&Request::new(Command::Snapshot {
+        prefix: "".into(),
+        limits: reads(),
+    }))
+    .unwrap();
+    let mut store = Arc::new(raw);
+    structfs_service::handles::conformance::check_handle_conventions_at(
+        &mut store,
+        &path!("operations"),
+        request,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn handle_ids_are_random_decimal_u64s_and_listed_per_view() {
+    let (_s, _o, state, c, raw) = setup(StateLimits::default());
+    let a = submit(
+        &raw,
+        Command::Snapshot {
+            prefix: "".into(),
+            limits: reads(),
+        },
+    )
+    .await;
+    let b = submit(
+        &raw,
+        Command::Snapshot {
+            prefix: "".into(),
+            limits: reads(),
+        },
+    )
+    .await;
+    let (x, y): (u64, u64) = (a[1].parse().unwrap(), b[1].parse().unwrap());
+    assert_ne!(x.wrapping_add(1), y);
+    let listed = raw
+        .read(&path!("outstanding"))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_value(&structfs_core_store::NoCodec)
+        .unwrap();
+    let Value::Map(listed) = listed else {
+        panic!("listing is a map")
+    };
+    let Some(Value::Array(items)) = listed.get("items") else {
+        panic!("listing has items")
+    };
+    assert_eq!(items.len(), 2);
+    for path in [&a, &b] {
+        assert!(items.contains(&Value::from(path.to_string())));
+    }
+    // Another view sees none of them.
+    let other = route(state.view(path!(""), true));
+    let empty = other
+        .read(&path!("outstanding"))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_value(&structfs_core_store::NoCodec)
+        .unwrap();
+    assert_eq!(
+        empty,
+        Value::Map(BTreeMap::from([("items".into(), Value::Array(vec![]))]))
+    );
+    drop(c);
 }
 
 #[tokio::test]
@@ -510,7 +577,7 @@ async fn a_noisy_view_cannot_evict_another_views_conflict() {
     }
     assert!(matches!(
         reply(&raw, &mine).await,
-        Reply::Error(Fault::EpochMismatch { .. })
+        Some(Reply::Error(Fault::EpochMismatch { .. }))
     ));
 }
 

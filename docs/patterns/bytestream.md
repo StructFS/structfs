@@ -53,7 +53,7 @@ retry re-reads the same range idempotently.
 This page specifies a path convention, not a type. Through 0.4,
 `structfs_handles::ByteStream` was a reference buffer for it; it had no
 callers and was removed in 0.5. Build the buffer from
-`structfs_handles::Gate` (park a ranged read until bytes past its offset
+`structfs_service::handles::Gate` (park a ranged read until bytes past its offset
 exist or the stream closes, with `wait_until_cancellable` for the
 release rule) and serve it under a `HandleStore`; the paths above are
 then a thin match statement. For a *consuming* connection buffer rather

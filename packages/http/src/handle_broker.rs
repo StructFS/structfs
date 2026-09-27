@@ -1,10 +1,11 @@
-//! The background HTTP broker's handle protocol, on `structfs-handles`.
+//! The background HTTP broker's handle protocol, on
+//! `structfs_service::handles`.
 //!
 //! [`crate::BackgroundHttpBrokerStore`] is a thin sync facade (in
 //! `background_broker.rs`) over a [`HandleStore`] running this protocol. The
 //! scaffolding — id minting, `outstanding/{id}` routing, the no-overwrite
 //! rule, Null-write release with cancellation, listing — comes from the
-//! handles crate; this module only defines what an HTTP request handle *is*:
+//! handle store; this module only defines what an HTTP request handle *is*:
 //! queued request, status, response, and a parked `response/wait` read that
 //! cancels on release instead of sleep-polling.
 //!
@@ -14,8 +15,8 @@
 use std::sync::{Arc, Mutex};
 
 use structfs_core_store::{DetachedFuture, Error, Path, Record, Value};
-use structfs_handles::{CancelToken, Gate, HandleCx, HandleProtocol};
 use structfs_serde_store::{from_value, to_value};
+use structfs_service::handles::{CancelToken, Gate, HandleCx, HandleProtocol, Opened};
 
 use crate::broker_common::{navigate, CachedFailure};
 use crate::executor::BlockingHttpExecutor;
@@ -82,112 +83,18 @@ pub(crate) struct HttpBrokerProtocol<E: BlockingHttpExecutor + 'static> {
 impl<E: BlockingHttpExecutor + 'static> HandleProtocol for HttpBrokerProtocol<E> {
     type Handle = HttpHandle;
 
-    fn open(&self, cx: HandleCx, request_value: Value) -> Result<Self::Handle, Error> {
-        let request: HttpRequest = from_value(request_value)
-            .map_err(|e| Error::invalid_argument(format!("Data must be an HttpRequest: {e}")))?;
-
-        let shared = Arc::new(Shared {
-            state: Mutex::new(HandleState {
-                status: RequestStatus::pending(cx.id.to_string()),
-                response: None,
-                failure: None,
-            }),
-            gate: Gate::new(),
-        });
-
-        match &self.execution {
-            Execution::Threaded(executor) => {
-                let worker_shared = shared.clone();
-                let worker_request = request.clone();
-                let executor = executor.clone();
-                let id = cx.id;
-                std::thread::spawn(move || {
-                    let result = executor.execute(&worker_request);
-                    {
-                        let mut state = worker_shared.lock();
-                        match result {
-                            Ok(response) => {
-                                state.status = RequestStatus::complete(id.to_string());
-                                state.response = Some(response);
-                            }
-                            Err(error) => {
-                                let failure = CachedFailure::new(error);
-                                state.status =
-                                    RequestStatus::failed(id.to_string(), failure.message().into());
-                                state.failure = Some(failure);
-                            }
-                        }
-                    }
-                    worker_shared.gate.notify();
-                });
-            }
+    fn open(&self, cx: HandleCx, request_value: Value) -> DetachedFuture<Opened<Self::Handle>> {
+        let executor = match &self.execution {
+            Execution::Threaded(executor) => Some(executor.clone()),
             #[cfg(test)]
-            Execution::Never => {}
-        }
-
-        Ok(HttpHandle {
-            request,
-            shared,
-            cancel: cx.cancel,
-        })
+            Execution::Never => None,
+        };
+        // Parsing and starting the request happen when the store polls the open.
+        Box::pin(async move { Self::start(executor, cx, request_value).map(Opened::Handle) })
     }
 
     fn read(&self, handle: Arc<Self::Handle>, sub: Path) -> DetachedFuture<Option<Record>> {
-        Box::pin(async move {
-            // outstanding/{id} — status snapshot
-            if sub.is_empty() {
-                let value = to_value(&handle.status())
-                    .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
-                return Ok(Some(Record::parsed(value)));
-            }
-
-            // outstanding/{id}/request[/...]
-            if &sub[0] == "request" {
-                let value = to_value(handle.request())
-                    .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
-                return Ok(navigate(value, &sub.slice(1, sub.len())).map(Record::parsed));
-            }
-
-            if &sub[0] == "response" {
-                // outstanding/{id}/response/wait[/...] — parked read: no
-                // sleep-polling, and release cancels it (the read fails,
-                // the caller unwinds).
-                let nav_start = if sub.len() > 1 && &sub[1] == "wait" {
-                    handle
-                        .shared
-                        .gate
-                        .wait_until_cancellable(&handle.cancel, || {
-                            handle.is_settled().then_some(())
-                        })
-                        .await
-                        .map_err(|c| c.into_error("handle released while waiting"))?;
-                    2
-                } else {
-                    1
-                };
-
-                let state = handle.shared.lock();
-                if let Some(ref response) = state.response {
-                    let value = to_value(response).map_err(|e| {
-                        Error::encode(structfs_core_store::Format::JSON, e.to_string())
-                    })?;
-                    drop(state);
-                    return Ok(
-                        navigate(value, &sub.slice(nav_start, sub.len())).map(Record::parsed)
-                    );
-                }
-                if let Some(ref failure) = state.failure {
-                    return Err(failure.to_error());
-                }
-                // Non-blocking read of a pending response.
-                return Ok(None);
-            }
-
-            Err(Error::invalid_argument(format!(
-                "Unknown sub-path '{}'. Use 'request', 'response', or 'response/wait'.",
-                &sub[0]
-            )))
-        })
+        read_handle(handle, sub)
     }
 
     fn write(&self, _handle: Arc<Self::Handle>, sub: Path, _data: Record) -> DetachedFuture<Path> {
@@ -201,13 +108,120 @@ impl<E: BlockingHttpExecutor + 'static> HandleProtocol for HttpBrokerProtocol<E>
     }
 }
 
+impl<E: BlockingHttpExecutor + 'static> HttpBrokerProtocol<E> {
+    /// Queue `request_value` and start executing it on `executor` (never, if
+    /// there is none).
+    fn start(
+        executor: Option<Arc<E>>,
+        cx: HandleCx,
+        request_value: Value,
+    ) -> Result<HttpHandle, Error> {
+        let request: HttpRequest = from_value(request_value)
+            .map_err(|e| Error::invalid_argument(format!("Data must be an HttpRequest: {e}")))?;
+
+        let shared = Arc::new(Shared {
+            state: Mutex::new(HandleState {
+                status: RequestStatus::pending(cx.id.to_string()),
+                response: None,
+                failure: None,
+            }),
+            gate: Gate::new(),
+        });
+
+        if let Some(executor) = executor {
+            let worker_shared = shared.clone();
+            let worker_request = request.clone();
+            let id = cx.id;
+            std::thread::spawn(move || {
+                let result = executor.execute(&worker_request);
+                {
+                    let mut state = worker_shared.lock();
+                    match result {
+                        Ok(response) => {
+                            state.status = RequestStatus::complete(id.to_string());
+                            state.response = Some(response);
+                        }
+                        Err(error) => {
+                            let failure = CachedFailure::new(error);
+                            state.status =
+                                RequestStatus::failed(id.to_string(), failure.message().into());
+                            state.failure = Some(failure);
+                        }
+                    }
+                }
+                worker_shared.gate.notify();
+            });
+        }
+
+        Ok(HttpHandle {
+            request,
+            shared,
+            cancel: cx.cancel,
+        })
+    }
+}
+
+/// Serve a read below a request handle.
+fn read_handle(handle: Arc<HttpHandle>, sub: Path) -> DetachedFuture<Option<Record>> {
+    Box::pin(async move {
+        // outstanding/{id} — status snapshot
+        if sub.is_empty() {
+            let value = to_value(&handle.status())
+                .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
+            return Ok(Some(Record::parsed(value)));
+        }
+
+        // outstanding/{id}/request[/...]
+        if &sub[0] == "request" {
+            let value = to_value(handle.request())
+                .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
+            return Ok(navigate(value, &sub.slice(1, sub.len())).map(Record::parsed));
+        }
+
+        if &sub[0] == "response" {
+            // outstanding/{id}/response/wait[/...] — parked read: no
+            // sleep-polling, and release cancels it (the read fails,
+            // the caller unwinds).
+            let nav_start = if sub.len() > 1 && &sub[1] == "wait" {
+                handle
+                    .shared
+                    .gate
+                    .wait_until_cancellable(&handle.cancel, || handle.is_settled().then_some(()))
+                    .await
+                    .map_err(|c| c.into_error("handle released while waiting"))?;
+                2
+            } else {
+                1
+            };
+
+            let state = handle.shared.lock();
+            if let Some(ref response) = state.response {
+                let value = to_value(response)
+                    .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
+                drop(state);
+                return Ok(navigate(value, &sub.slice(nav_start, sub.len())).map(Record::parsed));
+            }
+            if let Some(ref failure) = state.failure {
+                return Err(failure.to_error());
+            }
+            // Non-blocking read of a pending response.
+            return Ok(None);
+        }
+
+        Err(Error::invalid_argument(format!(
+            "Unknown sub-path '{}'. Use 'request', 'response', or 'response/wait'.",
+            &sub[0]
+        )))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::executor::mock::MockExecutor;
     use std::time::Duration;
     use structfs_core_store::{path, DetachedReader, DetachedWriter};
-    use structfs_handles::HandleStore;
+    use structfs_service::handles::HandleStore;
 
     fn pending_store() -> HandleStore<HttpBrokerProtocol<MockExecutor>> {
         HandleStore::new(HttpBrokerProtocol {
@@ -228,7 +242,11 @@ mod tests {
     #[tokio::test]
     async fn broker_protocol_passes_handle_conformance() {
         let mut store = pending_store();
-        structfs_handles::conformance::check_handle_conventions(&mut store, request_value()).await;
+        structfs_service::handles::conformance::check_handle_conventions(
+            &mut store,
+            request_value(),
+        )
+        .await;
     }
 
     #[tokio::test]

@@ -74,15 +74,14 @@ Default features expose only the core contract.
 | `net-blocking` | `net` | Native HTTP stores and `BlockingReqwestExecutor` | `net` |
 | `net-streaming` | `net::streaming` | Native async streaming executor | `net`, `async` |
 | `os` | `os` | `SysStore` — env, time, random, proc, fs, docs | |
-| `handles` | `handles` | Handle stores, gates, cancellation, duplex streams | `async` |
-| `service` | `service` | Shared async routing and owned providers | `handles`, `async` |
-| `state` | `state` | Revisioned state and bounded observation | `service` |
-| `profiles` | `profiles` | Capability profiles and headless interactive sessions | `service` |
+| `service` | `service` | Portable: `service::handles` (handle stores, gates, cancellation, duplex streams) and `service::Page` | `async` |
+| `service-runtime` | `service` | Native: routing, call contexts, owners and supervisors, adapters, owned tails | `service` |
+| `state` | `state` | Revisioned state, bounded observation and `state::profiles` (capability profiles, headless sessions), with the reference provider | `service-runtime` |
 | `full` | all | Every feature above | |
 
-The core, `async`, `typed`, `net` and `handles` build for
-`wasm32-unknown-unknown`; `net-blocking` and `net-streaming` pull in a native
-HTTP client. Rust 1.96+ is supported. Higher-level consistency, persistence,
+The core, `async`, `typed`, `net` and `service` build for
+`wasm32-unknown-unknown`; `net-blocking`, `net-streaming` and `service-runtime`
+need a native HTTP client or Tokio scheduling. Rust 1.96+ is supported. Higher-level consistency, persistence,
 observation and process guarantees belong to each store's documented contract.
 
 See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md),

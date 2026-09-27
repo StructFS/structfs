@@ -1094,7 +1094,7 @@ impl Drop for Rollback {
             Err(error) => {
                 tracing::warn!(%error, "cleanup supervisor full; joining unsupervised");
                 self.ctx.handle.spawn(async move {
-                    let _ = join(structfs_handles::CancelToken::new()).await;
+                    let _ = join(structfs_service::handles::CancelToken::new()).await;
                 });
             }
         }

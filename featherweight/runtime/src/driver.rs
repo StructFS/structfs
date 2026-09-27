@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use structfs_core_store::Format;
-use structfs_handles::CancelToken;
+use structfs_service::handles::CancelToken;
 
 /// A measurement with a stable, explicit unit. Driver counters must not be
 /// interpreted as host-enforced limits (e.g. x86 instructions are not Wasm fuel).

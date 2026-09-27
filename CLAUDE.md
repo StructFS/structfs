@@ -16,13 +16,13 @@ packages/
 ├── core-store/       # Core StructFS store traits - Record, Value, Path, Format
 ├── serde-store/      # Serde integration for typed StructFS access
 ├── json_store/       # JSON-based store implementations for StructFS
-├── handles/          # Handle-store and streaming primitives: outstanding/{id}
-│                     # scaffolding, bounded duplex byte streams, cancellable
-│                     # parked reads
-├── service/          # Scoped async service routing, provider adapters, and
-│                     # shared call admission
-├── state/            # Revisioned tree state, atomic batches, and bounded observation
-├── profiles/         # Versioned capability profiles and headless interactive sessions
+├── service/          # Async substrate: `handles` (outstanding/{id} handle
+│                     # stores, gates, cancellation, duplex streams; portable)
+│                     # and `Page`; with `runtime`, scoped service routing,
+│                     # owners/supervisors, adapters and call admission
+├── state/            # Revisioned tree state, atomic batches, bounded
+│                     # observation, and `profiles` (capability profiles,
+│                     # headless interactive sessions)
 ├── http/             # HTTP client stores for StructFS
 ├── sys/              # OS primitives exposed through StructFS paths
 ├── repl/             # Interactive REPL for StructFS (the `structfs` binary)
@@ -58,6 +58,27 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `Null` deletes the subtree; writing a map replaces the subtree; deep writes
   create intermediates. Certified by `core-store`'s `conformance` module;
   `MemoryStore` is the reference implementation
+- **Key addressing**: map key `k` has exactly one address, the component
+  `PathComponent::encode(k)` (`k` itself when it is a plain component);
+  `PathComponent::key_of` inverts it and every `Value` path method uses it,
+  so reads, writes, deletes and `read_children` names agree
+- **Read consistency** (every store, lenses included): if `read(p)` is a map
+  (or array), each key `k` (index `i`) reads back: `read(p/k)` is `Some(v)`
+  with `v == read(p)[k]`, or `read(p)[k]` is a link (a map of only `path`
+  and optional `type`, i.e. a `Reference`) `{path: q}` abbreviating the
+  child with `read(q) == v`. A Reference's `path` is relative to the root
+  of the store that minted it (so it stays valid wherever that store is
+  mounted). References never dangle; `read_children(p)` names are single
+  readable components. Lens stores build the node, then `Value::get` the
+  rest of the path. Listings keyed by name are maps (name → value or
+  `Reference`), never arrays of names (`ctx/mounts`, `ctx/registers`,
+  `ctx/help`). A name that would collide with a lens path is refused
+  (help `meta`/`search`, registers `docs`). Write-only action paths read as
+  their schema (fs `read open` == `read meta/open`). Certify with
+  `conformance::check_read_consistency(store, root, depth)`; it reads
+  reference targets, only inside `root` by default (`ReadConsistency`:
+  `max_reads`, `resolve_outside_root`, and `link_base` — the minting
+  store's mount point when checking through a mount tree)
 - **`Reader::read_children`**: Enumerate child names at a prefix (defaulted
   from the map convention; stores can override); `read_children_page` /
   `ChildNames` / `ChildPage` are the paged names-only projections
@@ -84,12 +105,18 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   on write and executes on read; the background broker
   (`BackgroundHttpBrokerStore`) starts them on write and parks on
   `response/wait`
-- **Handle protocol** (`structfs-handles`): generic `outstanding/{id}`
-  scaffolding (`HandleStore`), bounded consuming byte streams
-  (`DuplexStream`), lost-wakeup-proof parking (`Gate`), and
-  cancellation that fails reads but not writes (`CancelToken`); certified by
-  its own conformance module. `service::SupervisedProtocol` joins handle
-  cleanup under an owner
+- **Handle protocol** (`structfs_service::handles`, portable): generic
+  `outstanding/{id}` scaffolding (`HandleStore` over a `HandleProtocol` whose
+  async `open` gets a `HandleCx` and may return `Opened::Fault`), with
+  per-`Principal` confinement, per-principal and global handle/fault budgets,
+  and random ids via `HandleConfig`; with `runtime`, the call context, ageing
+  and owner-supervised cleanup (`close` + `join` registered with the owner).
+  Also bounded consuming byte streams (`DuplexStream`), lost-wakeup-proof
+  parking (`Gate`), and cancellation that fails reads but not writes
+  (`CancelToken`); certified by `handles::conformance`. State's outstanding
+  handles are a `HandleStore`
+- **Page envelope**: `structfs_service::Page<T, C>` (`items`/`next`/`done`)
+  for every paged read — `OwnedTail`, state snapshots and changes
 - **Isotope runtime** (`featherweight/`): blocks serve stores via the
   server protocol (requests read from `iso/server/requests`), assemblies
   wire per-block capability namespaces, `fw shell` runs the demo. The
@@ -137,10 +164,10 @@ cargo run -p structfs-repl
 `tests/embedding`, `tests/portable` and `tests/applications/*` are standalone
 Cargo projects (not workspace members) that consume the crates as an
 independent user would. `scripts/check-release.sh` and
-`scripts/check-featherweight-release.py` build them against the workspace via
+`scripts/check-featherweight-release.sh` build them against the workspace via
 path dependencies and against extracted package archives; they are not run by
 `cargo test --workspace`. The wasm-only `featherweight-guest` is natively
-tested by `scripts/check-featherweight-release.py`. See `docs/releasing.md`.
+tested by `scripts/check-featherweight-release.sh`. See `docs/releasing.md`.
 
 ## Code Style
 

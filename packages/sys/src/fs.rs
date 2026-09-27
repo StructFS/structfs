@@ -3,8 +3,9 @@
 //! Actions are writes of a request map to an action path (`open`, `stat`,
 //! `readdir`, `mkdir`, `rmdir`, `unlink`, `rename`). `open` returns a
 //! `handles/{id}` path for handle-based I/O; `stat` and `readdir` return a
-//! `results/{id}` path to read the answer from. See the crate README for the
-//! full contract.
+//! `results/{id}` path to read the answer from. Reading an action path
+//! returns its schema (the same node as `meta/{action}`), so every entry the
+//! root lists reads back. See the crate README for the full contract.
 //!
 //! # Confinement
 //!
@@ -142,26 +143,60 @@ impl Reader for FsStore {
         if from.is_empty() {
             return Ok(Some(Record::parsed(Self::root_listing())));
         }
+        // Beneath `handles` and `results`, a numeric component is an id;
+        // anything else navigates the listing itself (`handles/items/0`).
+        let id = from.iter().nth(1).and_then(|c| c.parse::<u64>().ok());
+        let rest = from.slice(1, from.len());
         let value = match &from[0] {
-            "meta" => self.read_meta(&from.slice(1, from.len()))?,
-            "handles" if from.len() == 1 => Some(self.handles_listing()),
-            "handles" => {
-                let (id, op) = parse_handle_operation(from).ok_or_else(|| {
-                    Error::invalid_argument(format!("invalid handle path: {from}"))
-                })?;
-                Some(self.read_handle(id, op)?)
-            }
-            "results" if from.len() == 1 => Some(self.results_listing()),
-            "results" => from[1]
-                .parse::<u64>()
-                .ok()
-                .and_then(|id| self.results.get(&id))
-                .and_then(|value| value.get(&from.slice(2, from.len())))
-                .cloned(),
+            "meta" => self.read_meta(&rest)?,
+            // An action path reads as its schema, the same node as `meta/{action}`.
+            action if meta::is_action(action) => self.read_meta(from)?,
+            "handles" => match id {
+                None => listing_read(self.handles_listing(), &rest, "handle")?,
+                Some(id) if !self.handles.contains_key(&id) => None,
+                Some(_) => {
+                    let (id, op) = parse_handle_operation(from).ok_or_else(|| {
+                        Error::invalid_argument(format!("invalid handle path: {from}"))
+                    })?;
+                    Some(self.read_handle(id, op)?)
+                }
+            },
+            "results" => match id {
+                None => listing_read(self.results_listing(), &rest, "result")?,
+                Some(id) => self
+                    .results
+                    .get(&id)
+                    .and_then(|value| value.get(&from.slice(2, from.len())))
+                    .cloned(),
+            },
             _ => None,
         };
         Ok(value.map(Record::parsed))
     }
+}
+
+/// Read `rest` beneath an id-keyed collection's `listing`, for a first
+/// component that is not an id. Every collection reads the same way: a
+/// listing key (`items`, `type`) navigates the listing; any other name is a
+/// malformed id, `InvalidArgument`. (A well-formed id that names nothing
+/// reads as absent; the callers answer those.)
+pub(super) fn listing_read(
+    listing: Value,
+    rest: &Path,
+    what: &str,
+) -> Result<Option<Value>, Error> {
+    let known = match (rest.iter().next(), &listing) {
+        (None, _) => true,
+        (Some(first), Value::Map(map)) => map.contains_key(first),
+        _ => false,
+    };
+    if !known {
+        return Err(Error::invalid_argument(format!(
+            "invalid {what} id '{}'",
+            &rest[0]
+        )));
+    }
+    Ok(listing.get(rest).cloned())
 }
 
 impl Writer for FsStore {

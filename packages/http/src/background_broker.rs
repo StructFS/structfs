@@ -3,10 +3,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use structfs_core_store::{
-    DetachedReader, DetachedWriter, Error, Path, Reader, Record, Value, Writer,
-};
-use structfs_handles::HandleStore;
+use structfs_core_store::{DetachedReader, DetachedWriter, Error, Path, Reader, Record, Writer};
+use structfs_service::handles::HandleStore;
 
 use crate::broker_common::{
     broker_docs, outstanding_listing, read_meta, root_references, BrokerKind, HandleMeta,
@@ -20,7 +18,7 @@ use crate::handle_broker::{Execution, HttpBrokerProtocol};
 /// A **synchronous** facade over a [`HandleStore`] running
 /// `HttpBrokerProtocol`: the `outstanding/{id}` scaffolding — id minting,
 /// the no-overwrite rule, Null-write release with cancellation, listing —
-/// comes from `structfs-handles`. Requests execute on background threads;
+/// comes from `structfs_service::handles`. Requests execute on background threads;
 /// `response/wait` is a parked read (no sleep-polling) that deleting the
 /// handle cancels.
 ///
@@ -188,22 +186,9 @@ impl<E: BlockingHttpExecutor + 'static> Reader for BackgroundHttpBrokerStore<E> 
 
 impl<E: BlockingHttpExecutor + 'static> Writer for BackgroundHttpBrokerStore<E> {
     fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
-        // A handle that does not exist cannot conflict: any non-Null write
-        // at `outstanding/{id}` for an unknown id is NotFound, matching the
-        // sync broker. `HandleStore` itself answers Conflict for every
-        // non-Null direct handle write without looking the id up, so the
-        // facade checks first. (Writes *below* an unknown handle are already
-        // NotFound in `HandleStore`; Null stays an idempotent release.)
-        if to.len() == 2 && Self::is_handle_path(to) {
-            let is_null = matches!(data.as_value(), Some(Value::Null));
-            let id: RequestId = to[1].parse().unwrap_or(RequestId::MAX);
-            if !is_null && self.store.get_handle(id).is_none() {
-                return Err(Error::not_found(to.clone()));
-            }
-        }
-
-        // Queue (root write), delete (Null to outstanding/{id}), and the
-        // no-overwrite conflict rule are all handle-store scaffolding.
+        // Queue (root write), delete (Null to outstanding/{id}), the
+        // no-overwrite conflict rule and NotFound for unknown handles are all
+        // handle-store scaffolding, matching the sync broker.
         if to.is_empty() || Self::is_handle_path(to) {
             let mut store = self.store.clone();
             return self.block_on(store.write_detached(to, data));

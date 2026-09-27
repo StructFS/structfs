@@ -108,7 +108,10 @@ read proc/self/exe          # Path to the executable
 read proc/self/env          # The real process environment
 ```
 
-Reading `proc` or `proc/self` returns every entry's value.
+Reading `proc` or `proc/self` returns every entry's value, and every part of
+an entry reads back beneath it: `proc/self/args/0`, `proc/self/env/HOME` (a
+variable whose name is not a path component is reached by its
+`PathComponent::encode` spelling).
 
 ### Filesystem (`fs/`)
 
@@ -145,6 +148,15 @@ write fs/rename {"from": "/old", "to": "/new"}          # Rename
 
 read fs/meta                           # Machine-readable schemas for every action
 ```
+
+Every key a read returns reads back beneath it. The root lists each action
+as a Reference to its schema, and reading a write-only action path returns
+that schema (`read fs/open` is `read fs/meta/open`). `handles` and `results`
+read as `{"items": [...]}` listings of References (`fs/handles/items/0`).
+Under `meta/handles/{id}`, `state` is the live state inline and every other
+entry (`position`, `encoding`, `meta`, `at`, `close`) links to its description
+at `meta/handles/{id}/{entry}`; `content` links to the data path
+`handles/{id}`.
 
 A `stat` answer is `{"size", "kind", "modified", "readonly"}`: `size` is an
 unsigned byte count, `kind` is `file`, `dir`, `symlink` or `other` (symlinks
@@ -187,7 +199,10 @@ encodings are `InvalidArgument`; nothing falls back silently.
 - On a rooted store, `rmdir`, `unlink` and `rename` (either side) of the root
   itself are `PermissionDenied`.
 - Negative seek positions are `InvalidArgument`.
-- Unknown handles and results are `NotFound`; malformed requests are
+- Under `handles`, `results` and `meta/handles`, a malformed id (neither a
+  number nor a listing key like `items`) is `InvalidArgument` and an unknown
+  id reads as absent; writing to an unknown handle or result is `NotFound`.
+  Malformed requests are
   `InvalidArgument`; writes to read-only paths are `PermissionDenied`; OS
   failures are `Io`.
 
@@ -205,6 +220,10 @@ read docs/random    # Random values
 read docs/proc      # Process information
 read docs/fs        # Filesystem operations
 ```
+
+The overview lists those topics under `children` (the docs protocol), and
+every key of a document reads back beneath it (`docs/title`,
+`docs/fs/paths/{op}` with `op` spelled by `PathComponent::encode`).
 
 The REPL's help store links mounted stores' docs, so `read /ctx/help/ctx/sys`
 returns the same documentation.

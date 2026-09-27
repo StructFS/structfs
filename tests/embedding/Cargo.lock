@@ -413,8 +413,6 @@ dependencies = [
  "serde",
  "serde_json",
  "structfs-core-store",
- "structfs-handles",
- "structfs-profiles",
  "structfs-serde-store",
  "structfs-service",
  "structfs-state",
@@ -432,7 +430,6 @@ dependencies = [
  "serde_json",
  "serde_norway",
  "structfs-core-store",
- "structfs-handles",
  "structfs-serde-store",
  "structfs-service",
  "thiserror",
@@ -1062,14 +1059,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "structfs-handles"
-version = "0.4.0"
-dependencies = [
- "structfs-core-store",
- "tokio",
-]
-
-[[package]]
 name = "structfs-ll-store"
 version = "0.4.0"
 dependencies = [
@@ -1094,20 +1083,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "structfs-profiles"
-version = "0.4.0"
-dependencies = [
- "serde",
- "structfs-core-store",
- "structfs-handles",
- "structfs-serde-store",
- "structfs-service",
- "structfs-state",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "structfs-serde-store"
 version = "0.4.0"
 dependencies = [
@@ -1123,9 +1098,9 @@ dependencies = [
 name = "structfs-service"
 version = "0.4.0"
 dependencies = [
+ "getrandom",
  "serde",
  "structfs-core-store",
- "structfs-handles",
  "tokio",
  "tracing",
 ]
@@ -1136,7 +1111,6 @@ version = "0.4.0"
 dependencies = [
  "serde",
  "structfs-core-store",
- "structfs-handles",
  "structfs-serde-store",
  "structfs-service",
  "tokio",
