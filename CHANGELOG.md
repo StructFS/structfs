@@ -20,6 +20,16 @@
   readable components. `conformance::check_non_component_keys` (part of
   `check_conventions`) certifies key addressing. `PathComponent::key_of`
   inverts `PathComponent::encode`.
+- core-store: `Value::read_listing(rest, invalid)`, the shared rule for
+  reading beneath an id-keyed collection's listing: listing keys (resolved
+  with `key_of`) navigate it, any other first component is the caller's
+  `invalid(id)` error. The sys fs store and the HTTP brokers use it (sys
+  previously matched listing keys by raw name, not by `key_of`).
+- core-store: `PathComponent::id_of`, the one canonical id parser (id `n`
+  is addressed only by `n.to_string()`; `05`/`+5` address nothing).
+  `HandleStore` routing, the HTTP brokers and the sys fs store use it, so
+  `outstanding/05` no longer answers as handle 5; handles conformance gains
+  `check_ids_have_one_spelling` (part of `check_handle_conventions`).
 - core-store: `ChildPage::new`, `TypeInfo::with_schema`, `CodecOperation::as_str`,
   `FromStr` for `CodecErrorKind`/`CodecOperation`, `MountStore::factory()`.
 - namecode: `encode_forced`, `is_encoded`, `DecodeError::NonCanonical`.
@@ -204,13 +214,30 @@
   handle is `NotFound`, a Null write is a silent no-op. A broker root write
   that is not an `HttpRequest` is `InvalidArgument` (was a JSON `Codec`
   decode error).
+  The brokers and `HttpClientStore` are read-consistent (certified with
+  `check_read_consistency`): `docs/...` navigates the docs (was the whole
+  docs map at any depth); `queue` reads as the queue action schema (was
+  `Invalid path`); `outstanding/items/...` and `meta/outstanding/items/...`
+  navigate the listings, and any other name that is not an id in canonical
+  decimal spelling (`abc`, and `05`, which used to address handle 5) is
+  `InvalidArgument` (`Invalid handle ID`); the sync broker's
+  `outstanding/{id}/{field}` navigates the response (was `Unknown
+  sub-path`), executing once like the handle, and refuses other sub-paths
+  before sending anything; `meta/outstanding/{id}` links
+  `response` and `wait` to description entries at
+  `meta/outstanding/{id}/{response,wait}` (was data links that read absent
+  while pending or executed the sync request), keeps `request` as a data
+  link, and serves `state`, `request` and `delete` below it; the background
+  broker's `outstanding/{id}/state` and `/error` read the status fields.
   `StreamingResponse` no longer exposes reqwest/http types. SSE ids and
   `retry` persist per the WHATWG spec.
 - **sys.** `random/u64` and `time/monotonic` return `Value::Unsigned`; env
   writes go to an in-process overlay (the process environment is never
   mutated); unknown open modes/encodings are `InvalidArgument`; `create_new`
   accepted (`createnew` alias); handle ids are per store, capped at
-  `DEFAULT_MAX_HANDLES` open handles (`ResourceLimit` beyond); writing Null to
+  `DEFAULT_MAX_HANDLES` open handles (`ResourceLimit` beyond); handle and
+  result ids have one spelling (`handles/05` is `InvalidArgument`, not
+  handle 5); writing Null to
   `fs/handles/{id}` closes it; `write fs/stat` returns a `results/{id}` path
   holding the metadata (0.4 returned the request path), as does the new
   `fs/readdir`, with at most `DEFAULT_MAX_RESULTS` answers retained;

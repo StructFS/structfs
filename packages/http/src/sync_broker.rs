@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use structfs_core_store::{Error, NoCodec, Path, Reader, Record, Value, Writer};
+use structfs_core_store::{Error, NoCodec, Path, PathComponent, Reader, Record, Value, Writer};
 use structfs_serde_store::{from_value, to_value};
 
 use crate::broker_common::{
-    broker_docs, navigate, outstanding_listing, outstanding_path, read_meta, root_references,
-    BrokerKind, CachedFailure, HandleMeta, RequestId, DOCS_PATH, META_PATH, OUTSTANDING_PREFIX,
+    outstanding_path, read_surface, BrokerKind, CachedFailure, HandleMeta, RequestId,
+    OUTSTANDING_PREFIX,
 };
 use crate::executor::{BlockingHttpExecutor, BlockingReqwestExecutor};
 use crate::types::{HttpRequest, HttpResponse};
@@ -58,6 +58,7 @@ impl SyncRequestHandle {
 /// | `read /outstanding` | List handles | Returns `{items: [references]}` |
 /// | `read /outstanding/{id}` | Execute (blocks) & return response | Returns cached response |
 /// | `read /outstanding/{id}/response` | Same as above | Returns cached response |
+/// | `read /outstanding/{id}/{field}` | Navigate the response (`status`, `body/...`) | Executes once, like the handle |
 /// | `read /outstanding/{id}/request` | View queued request | Returns original request |
 /// | `write /outstanding/{id} null` | Delete handle | Removes handle |
 ///
@@ -153,7 +154,7 @@ impl<E: BlockingHttpExecutor> HttpBrokerStore<E> {
         if path.len() < 2 || &path[0] != OUTSTANDING_PREFIX {
             return None;
         }
-        let id: RequestId = path[1].parse().ok()?;
+        let id = PathComponent::id_of(&path[1])?;
         Some((id, path.slice(2, path.len())))
     }
 
@@ -177,33 +178,19 @@ impl<E: BlockingHttpExecutor> HttpBrokerStore<E> {
 
 impl<E: BlockingHttpExecutor> Reader for HttpBrokerStore<E> {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        if from.is_empty() {
-            return Ok(Some(Record::parsed(root_references())));
+        // Everything but a handle's own paths: root, docs, queue, meta and
+        // the outstanding listing.
+        let ids = self.handle_ids();
+        if let Some(result) = read_surface(BrokerKind::Blocking, from, &ids, |id| {
+            self.handles.get(&id).map(SyncRequestHandle::meta)
+        }) {
+            return result;
         }
 
-        if &from[0] == DOCS_PATH {
-            return Ok(Some(Record::parsed(broker_docs(BrokerKind::Blocking))));
-        }
-
-        if &from[0] == META_PATH {
-            let ids = self.handle_ids();
-            return read_meta(BrokerKind::Blocking, from, &ids, |id| {
-                self.handles.get(&id).map(SyncRequestHandle::meta)
-            });
-        }
-
-        if from.len() == 1 && &from[0] == OUTSTANDING_PREFIX {
-            return Ok(Some(Record::parsed(outstanding_listing(
-                &self.handle_ids(),
-            ))));
-        }
-
-        let (request_id, sub) = Self::parse_handle_path(from).ok_or_else(|| {
-            Error::invalid_argument(format!(
-                "Invalid path '{}'. Expected: outstanding, outstanding/{{id}}, or outstanding/{{id}}/request",
-                from
-            ))
-        })?;
+        // `read_surface` leaves exactly the `outstanding/{id}/...` paths.
+        let Some((request_id, sub)) = Self::parse_handle_path(from) else {
+            return Ok(None);
+        };
 
         if !self.handles.contains_key(&request_id) {
             return Ok(None);
@@ -214,37 +201,41 @@ impl<E: BlockingHttpExecutor> Reader for HttpBrokerStore<E> {
             let handle = &self.handles[&request_id];
             let value = to_value(&handle.request)
                 .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
-            return Ok(navigate(value, &sub.slice(1, sub.len())).map(Record::parsed));
+            return Ok(value
+                .get(&sub.slice(1, sub.len()))
+                .cloned()
+                .map(Record::parsed));
         }
 
-        // outstanding/{id}[/response[/...]] — execute and return the response.
-        // Both spellings block, for symmetry with the background broker.
-        if sub.is_empty() || &sub[0] == "response" {
-            self.ensure_executed(request_id);
-            let nav = if sub.is_empty() {
-                sub.clone()
-            } else {
-                sub.slice(1, sub.len())
-            };
-            return match &self.handles[&request_id].outcome {
-                Some(Ok(response)) => {
-                    let value = to_value(response).map_err(|e| {
-                        Error::encode(structfs_core_store::Format::JSON, e.to_string())
-                    })?;
-                    Ok(navigate(value, &nav).map(Record::parsed))
-                }
-                Some(Err(failure)) => Err(failure.to_error()),
-                // `ensure_executed` always leaves an outcome behind for a
-                // handle that exists, and the handle cannot vanish under a
-                // `&mut self` read.
-                None => Ok(None),
-            };
-        }
+        // outstanding/{id} is the response, so its fields navigate beneath
+        // it (`outstanding/{id}/status`), as do those of the explicit
+        // `outstanding/{id}/response[/...]` spelling. Anything else is refused
+        // before executing, so a typo never sends the request.
+        let nav = match sub.iter().next() {
+            None => sub.clone(),
+            Some("response") => sub.slice(1, sub.len()),
+            Some(field) if HttpResponse::FIELDS.contains(&field) => sub.clone(),
+            Some(other) => {
+                return Err(Error::invalid_argument(format!(
+                    "Unknown sub-path '{other}'. Use 'request', 'response', or a response field."
+                )))
+            }
+        };
 
-        Err(Error::invalid_argument(format!(
-            "Unknown sub-path '{}'. Use 'request' or 'response'.",
-            &sub[0]
-        )))
+        // Execute once; every later read serves the cached outcome.
+        self.ensure_executed(request_id);
+        match &self.handles[&request_id].outcome {
+            Some(Ok(response)) => {
+                let value = to_value(response)
+                    .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
+                Ok(value.get(&nav).cloned().map(Record::parsed))
+            }
+            Some(Err(failure)) => Err(failure.to_error()),
+            // `ensure_executed` always leaves an outcome behind for a
+            // handle that exists, and the handle cannot vanish under a
+            // `&mut self` read.
+            None => Ok(None),
+        }
     }
 }
 

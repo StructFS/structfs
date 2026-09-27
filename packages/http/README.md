@@ -47,6 +47,35 @@ let response = broker.read(&handle.join(&path!("response")))?;
 let response = broker.read(&handle.join(&path!("response/wait")))?;
 ```
 
+### The broker surface
+
+Both brokers serve the same read-consistent tree: every key a node lists
+reads back at its own path, and every link resolves.
+
+| Path | Reads as |
+|------|----------|
+| (root, empty path) | Links to `outstanding`, `queue`, `meta`, `docs` |
+| `docs[/...]` | The broker's documentation, navigable (`docs/title`) |
+| `queue[/...]` | The queue action's schema, the same node as `meta/queue` |
+| `outstanding[/items/...]` | `{items: [links]}`; listing keys navigate (`outstanding/items/0`) |
+| `meta` | Links to `meta/queue` and `meta/outstanding` |
+| `meta/outstanding/{id}` | `state` inline, a data link for `request`, and links to the `response`, `wait` (background only) and `delete` entries below it |
+| `meta/outstanding/{id}/{entry}` | `state`, the `request` link, a description of how to read `response`/`wait`, and the `delete` action schema |
+
+Handles are part of the same tree. On the sync broker `outstanding/{id}` is
+the response, and its fields navigate beneath it (`outstanding/{id}/status`,
+`outstanding/{id}/body/...`, like `outstanding/{id}/response/...`); the
+first such read executes the request and every later one serves the cached
+outcome, while an unknown sub-path is `InvalidArgument` before anything is
+sent. On the background broker `outstanding/{id}` is the status snapshot,
+whose `state` and `error` fields read back and whose links resolve.
+
+A name under `outstanding` or `meta/outstanding` that is neither a listing
+key nor an id in canonical decimal spelling (`abc`, `05`) is
+`InvalidArgument`; an unknown id reads as absent. `meta` never links to
+`response` data directly: it reads absent while a background request is
+pending, and reading it on the sync broker executes the request.
+
 ### HttpClientStore
 
 HTTP client with a fixed base URL:

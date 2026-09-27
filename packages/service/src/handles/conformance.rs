@@ -11,7 +11,7 @@
 //! `operations`). Handle paths are `outstanding/{id}` relative to the store,
 //! with a decimal `u64` id, whatever the mint path.
 
-use structfs_core_store::{DetachedStore, Error, Path, Record, Value};
+use structfs_core_store::{DetachedStore, Error, Path, PathComponent, Record, Value};
 
 /// Run every handle-protocol check against a store that opens handles on a
 /// root write.
@@ -31,7 +31,8 @@ pub async fn check_handle_conventions_at<S: DetachedStore>(
     check_mint_returns_handle_path(store, mint, request.clone()).await;
     check_overwrite_conflicts(store, mint, request.clone()).await;
     check_release_and_absence(store, mint, request.clone()).await;
-    check_release_idempotent(store, mint, request).await;
+    check_release_idempotent(store, mint, request.clone()).await;
+    check_ids_have_one_spelling(store, mint, request).await;
 }
 
 /// A write to `mint` opens a handle at `outstanding/{id}`, readable while live.
@@ -45,8 +46,8 @@ pub async fn check_mint_returns_handle_path<S: DetachedStore>(
         .await
         .expect("mint write failed");
     assert!(
-        path.len() == 2 && &path[0] == "outstanding" && path[1].parse::<u64>().is_ok(),
-        "mint must return outstanding/{{id}}, got: {}",
+        path.len() == 2 && &path[0] == "outstanding" && PathComponent::id_of(&path[1]).is_some(),
+        "mint must return outstanding/{{id}} with a canonical decimal id, got: {}",
         path
     );
     let record = store
@@ -123,4 +124,42 @@ pub async fn check_release_idempotent<S: DetachedStore>(
         )
         .await
         .expect("releasing an unknown handle must be a no-op");
+}
+
+/// A handle has one address: a non-canonical spelling of its id (`05`,
+/// `+5`) names no handle. Reading it is absent or `InvalidArgument`, and a
+/// Null write to it does not release the handle.
+pub async fn check_ids_have_one_spelling<S: DetachedStore>(
+    store: &mut S,
+    mint: &Path,
+    request: Value,
+) {
+    let path = store
+        .write_detached(mint, Record::parsed(request))
+        .await
+        .expect("mint write failed");
+    for spelling in [format!("0{}", &path[1]), format!("+{}", &path[1])] {
+        let Ok(alias) = Path::parse(&format!("outstanding/{spelling}")) else {
+            continue;
+        };
+        match store.read_detached(&alias).await {
+            Ok(None) | Err(Error::InvalidArgument { .. }) => {}
+            Ok(Some(_)) => panic!("{alias} must not address handle {path}"),
+            Err(other) => panic!("reading {alias} must be absent or InvalidArgument, got {other}"),
+        }
+        // Whether the store refuses it or ignores it, the write must not
+        // reach the live handle.
+        let _ = store
+            .write_detached(&alias, Record::parsed(Value::Null))
+            .await;
+        let live = store
+            .read_detached(&path)
+            .await
+            .expect("handle read failed");
+        assert!(live.is_some(), "a Null write to {alias} released {path}");
+    }
+    store
+        .write_detached(&path, Record::parsed(Value::Null))
+        .await
+        .expect("release failed");
 }

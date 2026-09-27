@@ -147,6 +147,45 @@ impl Value {
         Some(current)
     }
 
+    /// Read `rest` beneath an id-keyed collection's listing, for a first
+    /// component that is not an id.
+    ///
+    /// One rule for every collection a lens store serves (`handles`,
+    /// `outstanding`, ...): the empty path reads the listing itself; a first
+    /// component that names a listing key (`items`, `type`, resolved with
+    /// [`PathComponent::key_of`] like [`get`](Self::get)) navigates the
+    /// listing; any other first component is a malformed id, and the error
+    /// `invalid` builds from it is returned. (A well-formed id that names
+    /// nothing reads as absent; callers answer those before calling this.)
+    ///
+    /// ```
+    /// use structfs_core_store::{path, Error, Value};
+    ///
+    /// let listing = Value::Map([("items".to_string(), Value::Array(vec![Value::from(1i64)]))].into());
+    /// let invalid = |id: &str| Error::invalid_argument(format!("invalid id '{id}'"));
+    /// assert_eq!(listing.clone().read_listing(&path!("items/0"), invalid).unwrap(), Some(Value::from(1i64)));
+    /// assert_eq!(listing.clone().read_listing(&path!("items/9"), invalid).unwrap(), None);
+    /// assert!(listing.read_listing(&path!("abc"), invalid).is_err());
+    /// ```
+    pub fn read_listing(
+        self,
+        rest: &Path,
+        invalid: impl FnOnce(&str) -> Error,
+    ) -> Result<Option<Value>, Error> {
+        if let Some(first) = rest.iter().next() {
+            let known = match &self {
+                Value::Map(map) => {
+                    PathComponent::key_of(first).is_some_and(|key| map.contains_key(key.as_ref()))
+                }
+                _ => false,
+            };
+            if !known {
+                return Err(invalid(first));
+            }
+        }
+        Ok(self.get(rest).cloned())
+    }
+
     /// Get a mutable reference to a nested value by path.
     pub fn get_mut(&mut self, path: &Path) -> Option<&mut Value> {
         let mut current = self;
@@ -363,6 +402,58 @@ impl<T: Into<Value>> From<Vec<T>> for Value {
 mod tests {
     use super::*;
     use crate::path;
+
+    fn invalid(id: &str) -> Error {
+        Error::invalid_argument(format!("invalid id '{id}'"))
+    }
+
+    #[test]
+    fn read_listing_navigates_listing_keys_and_refuses_other_names() {
+        let listing = Value::Map(
+            [
+                (
+                    "items".to_string(),
+                    Value::Array(vec![Value::from("a"), Value::from("b")]),
+                ),
+                ("my-key".to_string(), Value::from(7i64)),
+            ]
+            .into(),
+        );
+        assert_eq!(
+            listing.clone().read_listing(&path!(""), invalid).unwrap(),
+            Some(listing.clone())
+        );
+        assert_eq!(
+            listing
+                .clone()
+                .read_listing(&path!("items/1"), invalid)
+                .unwrap(),
+            Some(Value::from("b"))
+        );
+        // A known key whose navigation misses reads as absent.
+        assert_eq!(
+            listing
+                .clone()
+                .read_listing(&path!("items/5"), invalid)
+                .unwrap(),
+            None
+        );
+        // Keys resolve through key_of, like `get`: the encoded spelling is
+        // the key's one address.
+        let spelled = Path::parse(PathComponent::encode("my-key").as_str()).unwrap();
+        assert_eq!(
+            listing.clone().read_listing(&spelled, invalid).unwrap(),
+            Some(Value::from(7i64))
+        );
+        let error = listing
+            .clone()
+            .read_listing(&path!("abc"), invalid)
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidArgument { .. }));
+        assert!(error.to_string().contains("invalid id 'abc'"), "{error}");
+        // A non-map listing has no keys.
+        assert!(Value::Null.read_listing(&path!("items"), invalid).is_err());
+    }
 
     #[test]
     fn get_nested_value() {

@@ -269,6 +269,40 @@ fn docs_describe_the_store() {
 }
 
 #[test]
+fn docs_navigate_below_the_docs_path() {
+    let mut store = client(MockExecutor::new());
+    let title = store.read(&path!("docs/title")).unwrap().unwrap();
+    assert_eq!(
+        title.into_value(&NoCodec).unwrap(),
+        Value::String("HTTP Client Store".into())
+    );
+    assert!(store.read(&path!("docs/nope")).unwrap().is_none());
+}
+
+#[test]
+fn the_store_is_read_consistent() {
+    use structfs_core_store::conformance::check_read_consistency;
+
+    // A remote that is itself a consistent tree: each resource's children
+    // are served at their own URLs.
+    let json = MockExecutor::success_response;
+    let mock = MockExecutor::new()
+        .with_response(
+            "https://api.test/",
+            json(serde_json::json!({"users": {"alice": 1}})),
+        )
+        .with_response(
+            "https://api.test/users",
+            json(serde_json::json!({"alice": 1})),
+        )
+        .with_response("https://api.test/users/alice", json(serde_json::json!(1)));
+    let mut store = client(mock);
+
+    check_read_consistency(&mut store, &path!(""), 4);
+    check_read_consistency(&mut store, &path!("docs"), 4);
+}
+
+#[test]
 fn construction_validates_the_base_url() {
     assert!(HttpClientStore::new("https://api.test").is_ok());
     assert!(HttpClientStore::new("not a url").is_err());

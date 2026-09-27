@@ -23,7 +23,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use collection_literals::btree;
-use structfs_core_store::{Error, NoCodec, Path, Reader, Record, Reference, Value, Writer};
+use structfs_core_store::{
+    Error, NoCodec, Path, PathComponent, Reader, Record, Reference, Value, Writer,
+};
 
 pub use encoding::{ContentEncoding, OpenMode};
 use handles::{parse_handle_operation, FileHandle};
@@ -143,9 +145,10 @@ impl Reader for FsStore {
         if from.is_empty() {
             return Ok(Some(Record::parsed(Self::root_listing())));
         }
-        // Beneath `handles` and `results`, a numeric component is an id;
-        // anything else navigates the listing itself (`handles/items/0`).
-        let id = from.iter().nth(1).and_then(|c| c.parse::<u64>().ok());
+        // Beneath `handles` and `results`, a canonical decimal component is
+        // an id (`05` is not a second address of 5); anything else navigates
+        // the listing itself (`handles/items/0`).
+        let id = from.iter().nth(1).and_then(PathComponent::id_of);
         let rest = from.slice(1, from.len());
         let value = match &from[0] {
             "meta" => self.read_meta(&rest)?,
@@ -176,27 +179,16 @@ impl Reader for FsStore {
 }
 
 /// Read `rest` beneath an id-keyed collection's `listing`, for a first
-/// component that is not an id. Every collection reads the same way: a
-/// listing key (`items`, `type`) navigates the listing; any other name is a
-/// malformed id, `InvalidArgument`. (A well-formed id that names nothing
-/// reads as absent; the callers answer those.)
+/// component that is not an id: [`Value::read_listing`], the shared rule
+/// (a listing key navigates; any other name is a malformed id).
 pub(super) fn listing_read(
     listing: Value,
     rest: &Path,
     what: &str,
 ) -> Result<Option<Value>, Error> {
-    let known = match (rest.iter().next(), &listing) {
-        (None, _) => true,
-        (Some(first), Value::Map(map)) => map.contains_key(first),
-        _ => false,
-    };
-    if !known {
-        return Err(Error::invalid_argument(format!(
-            "invalid {what} id '{}'",
-            &rest[0]
-        )));
-    }
-    Ok(listing.get(rest).cloned())
+    listing.read_listing(rest, |id| {
+        Error::invalid_argument(format!("invalid {what} id '{id}'"))
+    })
 }
 
 impl Writer for FsStore {

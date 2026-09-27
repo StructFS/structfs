@@ -8,11 +8,12 @@
 
 use collection_literals::btree;
 
-use structfs_core_store::{Error, Path, Record, Reference, Value};
+use structfs_core_store::{Error, Path, PathComponent, Record, Reference, Value};
 
 pub(crate) const OUTSTANDING_PREFIX: &str = "outstanding";
 pub(crate) const DOCS_PATH: &str = "docs";
-pub(crate) const META_PATH: &str = "meta";
+const META_PATH: &str = "meta";
+const QUEUE_PATH: &str = "queue";
 
 pub(crate) type RequestId = u64;
 
@@ -108,18 +109,6 @@ impl CachedFailure {
     }
 }
 
-/// Navigate into a value with the remaining path components.
-///
-/// One implementation for every lens in the crate, over
-/// [`Value::get`]. A component that does not resolve reads as absent, per
-/// the [`structfs_core_store::Reader::read`] contract.
-pub(crate) fn navigate(value: Value, sub: &Path) -> Option<Value> {
-    if sub.is_empty() {
-        return Some(value);
-    }
-    value.get(sub).cloned()
-}
-
 /// Documentation for a broker store.
 pub(crate) fn broker_docs(kind: BrokerKind) -> Value {
     let mut paths = btree! {
@@ -186,7 +175,7 @@ pub(crate) fn broker_docs(kind: BrokerKind) -> Value {
 }
 
 /// The reference map served at a broker's root.
-pub(crate) fn root_references() -> Value {
+fn root_references() -> Value {
     Value::Map(btree! {
         "outstanding".into() => Reference::with_type(OUTSTANDING_PREFIX, "collection").to_value(),
         "queue".into() => Reference::with_type("meta/queue", "action").to_value(),
@@ -205,12 +194,68 @@ fn listing(ids: &[RequestId], path: impl Fn(RequestId) -> String, type_name: &st
 }
 
 /// The listing served at `outstanding`.
-pub(crate) fn outstanding_listing(ids: &[RequestId]) -> Value {
+fn outstanding_listing(ids: &[RequestId]) -> Value {
     listing(
         ids,
         |id| format!("{}/{}", OUTSTANDING_PREFIX, id),
         "request-handle",
     )
+}
+
+/// The first component of `path` as a handle id, if it spells one
+/// canonically ([`PathComponent::id_of`]: `05` is a malformed id, not a
+/// second address of handle 5).
+fn handle_id(path: &Path) -> Option<RequestId> {
+    path.iter().next().and_then(PathComponent::id_of)
+}
+
+/// Read `rest` beneath an id-keyed collection's `listing`, for a first
+/// component that is not an id: [`Value::read_listing`], the rule the sys
+/// fs store shares (a listing key such as `items` navigates the listing;
+/// any other name is a malformed id, `InvalidArgument`).
+fn listing_read(listing: Value, rest: &Path) -> Result<Option<Value>, Error> {
+    listing.read_listing(rest, |id| {
+        Error::invalid_argument(format!("Invalid handle ID: {id}"))
+    })
+}
+
+/// Serve every broker path except a live handle's own `outstanding/{id}/...`.
+///
+/// Each node is built whole and the rest of the path navigated inside it
+/// with [`Value::get`], so every key a node lists reads back: the root's
+/// links, `docs/...`, `queue` (the queue action reads as its schema, the
+/// same node as `meta/queue`), `meta/...` and the `outstanding` listing
+/// (`outstanding/items/0`).
+///
+/// Returns `None` for `outstanding/{numeric id}/...`, which the broker
+/// serves itself. `ids` are the live handle ids; `meta_of` answers for one
+/// of them.
+pub(crate) fn read_surface(
+    kind: BrokerKind,
+    from: &Path,
+    ids: &[RequestId],
+    meta_of: impl Fn(RequestId) -> Option<HandleMeta>,
+) -> Option<Result<Option<Record>, Error>> {
+    let Some(first) = from.iter().next() else {
+        return Some(Ok(Some(Record::parsed(root_references()))));
+    };
+    let rest = from.slice(1, from.len());
+    let value = match first {
+        DOCS_PATH => Ok(broker_docs(kind).get(&rest).cloned()),
+        QUEUE_PATH => Ok(queue_action_descriptor().get(&rest).cloned()),
+        META_PATH => read_meta(kind, &rest, ids, meta_of),
+        OUTSTANDING_PREFIX => {
+            if handle_id(&rest).is_some() {
+                return None;
+            }
+            listing_read(outstanding_listing(ids), &rest)
+        }
+        _ => Err(Error::invalid_argument(format!(
+            "Invalid path '{}'. Expected: docs, queue, meta, outstanding, or outstanding/{{id}}/...",
+            from
+        ))),
+    };
+    Some(value.map(|value| value.map(Record::parsed)))
 }
 
 /// Action descriptor for queuing a request.
@@ -276,80 +321,116 @@ pub(crate) struct HandleMeta {
     pub url: String,
 }
 
-/// Serve the `meta/...` lens for either broker.
+/// The `meta` root: a link to every described node.
+fn meta_root() -> Value {
+    Value::Map(btree! {
+        QUEUE_PATH.into() => Reference::with_type("meta/queue", "action").to_value(),
+        OUTSTANDING_PREFIX.into() => Reference::with_type("meta/outstanding", "collection").to_value(),
+    })
+}
+
+/// A readable-only affordance description, as a handle's full meta node
+/// holds it for an entry whose data is not always present.
+fn describe(description: String) -> Value {
+    Value::Map(btree! {
+        "readable".into() => Value::Bool(true),
+        "description".into() => Value::String(description),
+    })
+}
+
+/// A handle's meta node: `(summary, full)`.
 ///
-/// `ids` are the live handle ids; `meta_of` answers for one of them. An
-/// unknown id, and any other well-formed path that names nothing
+/// The summary is what `meta/outstanding/{id}` reads as: the live state
+/// inline plus a link per entry. `full` holds each entry as served beneath
+/// it. `request` stays a data link in both (the queued request is always
+/// readable); `response` and `wait` link to their descriptions here rather
+/// than to data that reads absent while pending (background) or executes
+/// the request (blocking).
+fn handle_meta_node(kind: BrokerKind, id: RequestId, meta: HandleMeta) -> (Value, Value) {
+    let meta_prefix = format!("meta/outstanding/{id}");
+    let data_prefix = format!("{OUTSTANDING_PREFIX}/{id}");
+    let state = Value::Map(btree! {
+        "status".into() => Value::String(meta.status.to_string()),
+        "method".into() => Value::String(meta.method),
+        "url".into() => Value::String(meta.url),
+    });
+    let request = Reference::with_type(format!("{data_prefix}/request"), "http-request").to_value();
+    let link = |entry: &str, ty: &str| {
+        Reference::with_type(format!("{meta_prefix}/{entry}"), ty).to_value()
+    };
+
+    let mut summary = btree! {
+        "state".into() => state.clone(),
+        "request".into() => request.clone(),
+        "response".into() => link("response", "accessor"),
+        "delete".into() => link("delete", "action"),
+    };
+    let response = if kind.is_background() {
+        format!(
+            "Read {data_prefix}/response: the response once the request completes \
+             (absent while pending; the request's error if it failed)"
+        )
+    } else {
+        format!(
+            "Read {data_prefix} or {data_prefix}/response: executes the request on the \
+             first read (blocking) and returns the cached response or error"
+        )
+    };
+    let mut full = btree! {
+        "state".into() => state,
+        "request".into() => request,
+        "response".into() => describe(response),
+        "delete".into() => delete_action_descriptor(id),
+    };
+    if kind.is_background() {
+        summary.insert("wait".into(), link("wait", "accessor"));
+        full.insert(
+            "wait".into(),
+            describe(format!(
+                "Read {data_prefix}/response/wait: blocks until the request settles, then \
+                 returns the response or its error; releasing the handle cancels the wait"
+            )),
+        );
+    }
+    (Value::Map(summary), Value::Map(full))
+}
+
+/// Serve `meta/{path}` for either broker.
+///
+/// Every node is built whole and the rest of the path navigated inside it.
+/// An unknown id, and any other well-formed path that names nothing
 /// (`meta/unknown`, `meta/queue/x`, `meta/outstanding/0/bogus`), reads as
-/// absent. Only a non-numeric handle id is `InvalidArgument`.
-pub(crate) fn read_meta(
+/// absent. Only a malformed handle id (`meta/outstanding/abc`, where `abc`
+/// is not a listing key) is `InvalidArgument`.
+fn read_meta(
     kind: BrokerKind,
     path: &Path,
     ids: &[RequestId],
     meta_of: impl Fn(RequestId) -> Option<HandleMeta>,
-) -> Result<Option<Record>, Error> {
-    // meta — the available meta operations.
-    if path.len() == 1 {
-        return Ok(Some(Record::parsed(Value::Map(btree! {
-            "queue".into() => Reference::with_type("meta/queue", "action").to_value(),
-            "outstanding".into() => Reference::with_type("meta/outstanding", "collection").to_value(),
-        }))));
-    }
-
-    if path.len() == 2 && &path[1] == "queue" {
-        return Ok(Some(Record::parsed(queue_action_descriptor())));
-    }
-
-    if &path[1] == OUTSTANDING_PREFIX {
-        // meta/outstanding — handles with meta references.
-        if path.len() == 2 {
-            return Ok(Some(Record::parsed(listing(
-                ids,
-                |id| format!("meta/outstanding/{}", id),
-                "request-handle-meta",
-            ))));
-        }
-
-        let id: RequestId = path[2]
-            .parse()
-            .map_err(|_| Error::invalid_argument(format!("Invalid handle ID: {}", &path[2])))?;
-
-        let Some(meta) = meta_of(id) else {
-            return Ok(None);
-        };
-
-        // meta/outstanding/{id}/delete — the delete action descriptor.
-        if path.len() == 4 && &path[3] == "delete" {
-            return Ok(Some(Record::parsed(delete_action_descriptor(id))));
-        }
-
-        // meta/outstanding/{id} — handle state plus navigation.
-        if path.len() == 3 {
-            let mut map = btree! {
-                "state".into() => Value::Map(btree! {
-                    "status".into() => Value::String(meta.status.to_string()),
-                    "method".into() => Value::String(meta.method),
-                    "url".into() => Value::String(meta.url),
-                }),
-                "request".into() => Reference::with_type(format!("outstanding/{}/request", id), "http-request").to_value(),
-                "response".into() => Reference::with_type(format!("outstanding/{}/response", id), "http-response").to_value(),
-                "delete".into() => Reference::with_type(format!("meta/outstanding/{}/delete", id), "action").to_value(),
-            };
-            if kind.is_background() {
-                map.insert(
-                    "wait".into(),
-                    Reference::with_type(format!("outstanding/{}/response/wait", id), "accessor")
-                        .to_value(),
+) -> Result<Option<Value>, Error> {
+    let rest = path.slice(1.min(path.len()), path.len());
+    match path.iter().next() {
+        Some(QUEUE_PATH) => Ok(queue_action_descriptor().get(&rest).cloned()),
+        Some(OUTSTANDING_PREFIX) => {
+            let Some(id) = handle_id(&rest) else {
+                let listing = listing(
+                    ids,
+                    |id| format!("meta/outstanding/{id}"),
+                    "request-handle-meta",
                 );
+                return listing_read(listing, &rest);
+            };
+            let Some(meta) = meta_of(id) else {
+                return Ok(None);
+            };
+            let (summary, full) = handle_meta_node(kind, id, meta);
+            if rest.len() == 1 {
+                return Ok(Some(summary));
             }
-            return Ok(Some(Record::parsed(Value::Map(map))));
+            Ok(full.get(&rest.slice(1, rest.len())).cloned())
         }
+        _ => Ok(meta_root().get(path).cloned()),
     }
-
-    // Any other well-formed path under `meta` simply names nothing: absent,
-    // per the `Reader::read` contract. Only a non-numeric handle id (above)
-    // is a malformed request.
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -365,43 +446,64 @@ mod tests {
         }
     }
 
+    /// Read `at` through the shared surface with handle 0 live.
+    fn surface(kind: BrokerKind, at: &str) -> Result<Option<Value>, Error> {
+        read_surface(kind, &Path::parse(at).unwrap(), &[0], |id| {
+            (id == 0).then(|| meta("pending"))
+        })
+        .expect("not a handle path")
+        .map(|record| record.map(|r| r.as_value().unwrap().clone()))
+    }
+
     #[test]
-    fn navigate_uses_value_get_semantics() {
-        let value = Value::Map(btree! {
-            "a".into() => Value::Array(vec![Value::Integer(1), Value::Integer(2)]),
-        });
-        assert_eq!(
-            navigate(value.clone(), &path!("a/1")),
-            Some(Value::Integer(2))
+    fn handle_paths_are_left_to_the_broker() {
+        assert!(
+            read_surface(BrokerKind::Blocking, &path!("outstanding/0"), &[0], |_| {
+                None
+            })
+            .is_none()
         );
-        assert_eq!(navigate(value.clone(), &path!("")), Some(value.clone()));
-        assert_eq!(navigate(value.clone(), &path!("a/9")), None);
-        assert_eq!(navigate(value, &path!("missing")), None);
+        assert!(read_surface(
+            BrokerKind::Blocking,
+            &path!("outstanding/7/request"),
+            &[0],
+            |_| None
+        )
+        .is_none());
     }
 
     #[test]
     fn unknown_handle_reads_as_absent_in_the_meta_lens() {
-        let result = read_meta(
-            BrokerKind::Blocking,
-            &path!("meta/outstanding/9"),
-            &[],
-            |_| None,
-        )
-        .unwrap();
-        assert!(result.is_none());
+        assert!(surface(BrokerKind::Blocking, "meta/outstanding/9")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
-    fn invalid_handle_id_is_an_argument_error() {
-        let error = read_meta(
-            BrokerKind::Blocking,
-            &path!("meta/outstanding/abc"),
-            &[],
-            |_| None,
-        )
-        .unwrap_err();
-        assert!(matches!(error, Error::InvalidArgument { .. }));
-        assert!(error.to_string().contains("Invalid handle ID"));
+    fn malformed_handle_ids_are_argument_errors() {
+        for at in ["meta/outstanding/abc", "outstanding/abc", "outstanding/x1"] {
+            let error = surface(BrokerKind::Blocking, at).unwrap_err();
+            assert!(matches!(error, Error::InvalidArgument { .. }), "{at}");
+            assert!(error.to_string().contains("Invalid handle ID"), "{at}");
+        }
+    }
+
+    #[test]
+    fn listing_keys_navigate_the_listing() {
+        for (at, expected) in [
+            ("outstanding/items/0/path", "outstanding/0"),
+            ("meta/outstanding/items/0/path", "meta/outstanding/0"),
+        ] {
+            assert_eq!(
+                surface(BrokerKind::Blocking, at).unwrap(),
+                Some(Value::String(expected.into())),
+                "{at}"
+            );
+        }
+        assert_eq!(
+            surface(BrokerKind::Blocking, "outstanding/items/5").unwrap(),
+            None
+        );
     }
 
     #[test]
@@ -410,29 +512,43 @@ mod tests {
             (BrokerKind::Blocking, false),
             (BrokerKind::Background, true),
         ] {
-            let record = read_meta(kind, &path!("meta/outstanding/0"), &[0], |_| {
-                Some(meta("pending"))
-            })
-            .unwrap()
-            .unwrap();
-            let Value::Map(map) = record.as_value().unwrap() else {
+            let Some(Value::Map(map)) = surface(kind, "meta/outstanding/0").unwrap() else {
                 panic!("expected map");
             };
             assert_eq!(map.contains_key("wait"), expected);
+            assert_eq!(
+                surface(kind, "meta/outstanding/0/wait").unwrap().is_some(),
+                expected
+            );
         }
     }
 
     #[test]
     fn unknown_well_formed_meta_paths_read_as_absent() {
         for missing in ["meta/unknown", "meta/queue/x", "meta/outstanding/0/bogus"] {
-            let result = read_meta(
-                BrokerKind::Blocking,
-                &Path::parse(missing).unwrap(),
-                &[0],
-                |_| Some(meta("pending")),
-            )
-            .unwrap();
-            assert!(result.is_none(), "{missing}");
+            assert!(
+                surface(BrokerKind::Blocking, missing).unwrap().is_none(),
+                "{missing}"
+            );
+        }
+    }
+
+    #[test]
+    fn docs_and_the_queue_action_navigate() {
+        for kind in [BrokerKind::Blocking, BrokerKind::Background] {
+            assert_eq!(
+                surface(kind, "docs/title").unwrap(),
+                broker_docs(kind).get(&path!("title")).cloned()
+            );
+            assert!(surface(kind, "docs/nope").unwrap().is_none());
+            assert_eq!(
+                surface(kind, "queue").unwrap(),
+                Some(queue_action_descriptor())
+            );
+            assert_eq!(
+                surface(kind, "queue/method").unwrap(),
+                Some(Value::String("write".into()))
+            );
         }
     }
 

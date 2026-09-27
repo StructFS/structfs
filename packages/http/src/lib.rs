@@ -62,6 +62,8 @@ pub mod types;
 mod background_broker;
 #[cfg(feature = "blocking")]
 mod broker_common;
+#[cfg(all(test, feature = "blocking"))]
+mod broker_tests;
 #[cfg(feature = "blocking")]
 mod client_store;
 #[cfg(feature = "blocking")]

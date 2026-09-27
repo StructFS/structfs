@@ -6,6 +6,30 @@ use tempfile::TempDir;
 use super::handles::{parse_handle_operation, HandleOperation};
 use super::*;
 
+#[test]
+fn ids_have_one_spelling() {
+    // `PathComponent::id_of` (tested in core-store) is the one parser.
+    assert!(parse_handle_operation(&path!("handles/05")).is_none());
+    assert!(parse_handle_operation(&path!("handles/5")).is_some());
+
+    // A non-canonical id is malformed everywhere, never a second address.
+    let mut store = FsStore::new();
+    for at in [
+        path!("handles/05"),
+        path!("results/05"),
+        path!("meta/handles/05"),
+    ] {
+        assert!(
+            matches!(store.read(&at), Err(Error::InvalidArgument { .. })),
+            "{at}"
+        );
+    }
+    assert!(matches!(
+        store.write(&path!("results/05"), Record::parsed(Value::Null)),
+        Err(Error::InvalidArgument { .. })
+    ));
+}
+
 /// A request map from `(field, value)` pairs.
 fn req(fields: &[(&str, Value)]) -> Value {
     Value::Map(
@@ -1105,6 +1129,7 @@ fn meta_lens_describes_handles() {
     // A malformed id is rejected like the read side does, not as unwritable.
     for (at, value) in [
         (path!("meta/handles/abc/position"), Value::Integer(0)),
+        (path!("meta/handles/00/position"), Value::Integer(0)),
         (path!("meta/handles/0/position"), s("5")),
     ] {
         assert!(

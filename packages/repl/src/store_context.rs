@@ -1313,10 +1313,15 @@ mod tests {
         let walks = [
             // Each topic's spelled address is a redirect to its docs, for
             // plain (`ctx/sys`... spelled) and multi-component topics alike.
-            // Depth 1 reads every topic's docs through its link without
-            // walking into them (the http brokers' docs are not certified
-            // here).
-            ("ctx/help", "ctx/help", 1),
+            // Depth 4 walks into every topic's docs, the http brokers'
+            // included.
+            ("ctx/help", "ctx/help", 4),
+            // The brokers hold no handles here, so no walk reaches a sync
+            // `outstanding/{id}` (whose read would execute the request).
+            ("ctx/http", "ctx/http", 6),
+            ("ctx/http/docs", "ctx/http", 6),
+            ("ctx/http_sync", "ctx/http_sync", 6),
+            ("ctx/http_sync/docs", "ctx/http_sync", 6),
             ("ctx/help/meta", "ctx/help", 4),
             ("ctx/registers", "ctx/registers", 4),
             ("ctx/repl/docs", "ctx/repl", 6),

@@ -220,6 +220,15 @@ pub struct HttpResponse {
 }
 
 impl HttpResponse {
+    /// The field names of the serialized form, in declaration order.
+    ///
+    /// The sync broker serves a handle's response at `outstanding/{id}` and
+    /// navigates these names beneath it; a test pins the list to the serde
+    /// output so a new field cannot be missed.
+    #[cfg(feature = "blocking")]
+    pub(crate) const FIELDS: &'static [&'static str] =
+        &["status", "status_text", "headers", "body", "body_text"];
+
     /// A response with the given status and the canonical reason phrase.
     ///
     /// The constructor to use from outside this crate: [`HttpResponse`] is
@@ -298,6 +307,28 @@ impl HttpResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `HttpResponse::FIELDS` is exactly the serialized field set of a
+    /// fully populated response, and no field shadows a handle sub-path.
+    #[cfg(feature = "blocking")]
+    #[test]
+    fn response_fields_match_the_serde_output() {
+        let full = HttpResponse::new(200)
+            .with_header("x", "y")
+            .with_json_body(serde_json::json!({"a": 1}))
+            .with_body_text("text");
+        let serde_json::Value::Object(serialized) = serde_json::to_value(&full).unwrap() else {
+            panic!("a response serializes as an object");
+        };
+        let mut serialized: Vec<&str> = serialized.keys().map(String::as_str).collect();
+        let mut fields = HttpResponse::FIELDS.to_vec();
+        serialized.sort_unstable();
+        fields.sort_unstable();
+        assert_eq!(serialized, fields);
+        for handle_sub_path in ["request", "response", "wait"] {
+            assert!(!HttpResponse::FIELDS.contains(&handle_sub_path));
+        }
+    }
 
     #[test]
     fn method_default_is_get() {

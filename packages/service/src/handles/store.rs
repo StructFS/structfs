@@ -63,7 +63,8 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, Weak};
 use std::time::Duration;
 
 use structfs_core_store::{
-    DetachedFuture, DetachedReader, DetachedWriter, Error, NoCodec, Path, Record, Value,
+    DetachedFuture, DetachedReader, DetachedWriter, Error, NoCodec, Path, PathComponent, Record,
+    Value,
 };
 
 use super::faults::Faults;
@@ -1427,12 +1428,13 @@ impl<P: HandleProtocol> HandleStore<P> {
         Value::Map(map)
     }
 
-    /// Parse `outstanding/{id}[/sub...]`; `None` if the path has another shape.
+    /// Parse `outstanding/{id}[/sub...]`; `None` if the path has another
+    /// shape, including a non-canonical id spelling such as `05`.
     fn parse_handle(path: &Path) -> Option<(u64, Path)> {
         if path.len() < 2 || &path[0] != OUTSTANDING {
             return None;
         }
-        let id: u64 = path[1].parse().ok()?;
+        let id = PathComponent::id_of(&path[1])?;
         Some((id, path.slice(2, path.len())))
     }
 }

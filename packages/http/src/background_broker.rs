@@ -3,13 +3,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use structfs_core_store::{DetachedReader, DetachedWriter, Error, Path, Reader, Record, Writer};
+use structfs_core_store::{
+    DetachedReader, DetachedWriter, Error, Path, PathComponent, Reader, Record, Writer,
+};
 use structfs_service::handles::HandleStore;
 
-use crate::broker_common::{
-    broker_docs, outstanding_listing, read_meta, root_references, BrokerKind, HandleMeta,
-    RequestId, DOCS_PATH, META_PATH, OUTSTANDING_PREFIX,
-};
+use crate::broker_common::{read_surface, BrokerKind, HandleMeta, RequestId, OUTSTANDING_PREFIX};
 use crate::executor::{BlockingHttpExecutor, BlockingReqwestExecutor};
 use crate::handle_broker::{Execution, HttpBrokerProtocol};
 
@@ -142,45 +141,28 @@ impl<E: BlockingHttpExecutor + 'static> BackgroundHttpBrokerStore<E> {
 
     /// Whether a path addresses a handle: `outstanding/{numeric id}/...`.
     fn is_handle_path(path: &Path) -> bool {
-        path.len() >= 2 && &path[0] == OUTSTANDING_PREFIX && path[1].parse::<RequestId>().is_ok()
+        path.len() >= 2
+            && &path[0] == OUTSTANDING_PREFIX
+            && PathComponent::id_of(&path[1]).is_some()
     }
 }
 
 impl<E: BlockingHttpExecutor + 'static> Reader for BackgroundHttpBrokerStore<E> {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        if from.is_empty() {
-            return Ok(Some(Record::parsed(root_references())));
-        }
-
-        if &from[0] == DOCS_PATH {
-            return Ok(Some(Record::parsed(broker_docs(BrokerKind::Background))));
-        }
-
-        if &from[0] == META_PATH {
-            let ids = self.store.handle_ids();
-            return read_meta(BrokerKind::Background, from, &ids, |id| {
-                self.handle_meta(id)
-            });
-        }
-
-        if from.len() == 1 && &from[0] == OUTSTANDING_PREFIX {
-            return Ok(Some(Record::parsed(outstanding_listing(
-                &self.store.handle_ids(),
-            ))));
+        // Everything but a handle's own paths: root, docs, queue, meta and
+        // the outstanding listing.
+        let ids = self.store.handle_ids();
+        if let Some(result) = read_surface(BrokerKind::Background, from, &ids, |id| {
+            self.handle_meta(id)
+        }) {
+            return result;
         }
 
         // Handle paths delegate to the handle store. Released or unknown
         // handles read as absent (the handle-protocol rule), and
         // response/wait parks on a gate instead of sleep-polling.
-        if Self::is_handle_path(from) {
-            let mut store = self.store.clone();
-            return self.block_on(store.read_detached(from));
-        }
-
-        Err(Error::invalid_argument(format!(
-            "Invalid path '{}'. Expected: outstanding, outstanding/{{id}}, or outstanding/{{id}}/...",
-            from
-        )))
+        let mut store = self.store.clone();
+        self.block_on(store.read_detached(from))
     }
 }
 

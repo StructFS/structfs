@@ -8,7 +8,7 @@ use std::io::ErrorKind;
 use std::path::{Component, PathBuf};
 
 use collection_literals::btree;
-use structfs_core_store::{path, Error, Path, Reference, Value};
+use structfs_core_store::{path, Error, Path, PathComponent, Reference, Value};
 
 use super::encoding::{optional_str, request_map, required_str, ContentEncoding, OpenMode};
 use super::handles::{handle_path, FileHandle};
@@ -218,7 +218,7 @@ impl FsStore {
     /// `write results/{id} null` discards an answer.
     pub(super) fn write_result(&mut self, to: &Path, value: &Value) -> Result<Path, Error> {
         let id = match to.len() {
-            2 => to[1].parse::<u64>().ok(),
+            2 => PathComponent::id_of(&to[1]),
             _ => None,
         }
         .ok_or_else(|| Error::invalid_argument(format!("invalid result path: {to}")))?;

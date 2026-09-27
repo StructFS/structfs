@@ -116,6 +116,10 @@ fn paths_outside_the_store_surface_are_argument_errors() {
     let error = store.read(&path!("invalid")).unwrap_err();
     assert!(matches!(error, Error::InvalidArgument { .. }));
     assert!(error.to_string().contains("Invalid path"));
+
+    let error = store.read(&path!("outstanding/abc")).unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument { .. }));
+    assert!(error.to_string().contains("Invalid handle ID"));
 }
 
 #[test]
@@ -201,13 +205,47 @@ fn the_queued_request_is_readable() {
 }
 
 #[test]
-fn unknown_sub_paths_are_argument_errors() {
-    let mut store = broker(MockExecutor::new());
+fn unknown_sub_paths_are_argument_errors_and_never_execute() {
+    let mock = MockExecutor::new();
+    let mut store = broker(mock.clone());
     queue(&mut store, HttpRequest::get("/test"));
 
     let error = store.read(&path!("outstanding/0/unknown")).unwrap_err();
     assert!(matches!(error, Error::InvalidArgument { .. }));
     assert!(error.to_string().contains("Unknown sub-path"));
+    // The typo was refused before the request was sent.
+    assert!(mock.recorded_requests().is_empty());
+}
+
+#[test]
+fn response_fields_navigate_beneath_the_handle() {
+    let mock = MockExecutor::new().with_response(
+        "https://api.test/data",
+        MockExecutor::success_response(serde_json::json!({"nested": {"value": 42}})),
+    );
+    let mut store = broker(mock.clone());
+    let handle = queue(&mut store, HttpRequest::get("https://api.test/data"));
+
+    let status = value_of(store.read(&handle.join(&path!("status"))).unwrap().unwrap());
+    assert_eq!(status, Value::Integer(200));
+    let nested = value_of(
+        store
+            .read(&handle.join(&path!("body/nested/value")))
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(nested, Value::Integer(42));
+    // Same as the explicit `response/...` spelling, and executed once.
+    assert_eq!(
+        value_of(
+            store
+                .read(&handle.join(&path!("response/status")))
+                .unwrap()
+                .unwrap()
+        ),
+        status
+    );
+    assert_eq!(mock.recorded_requests().len(), 1);
 }
 
 #[test]
@@ -306,6 +344,14 @@ fn responses_and_requests_can_be_navigated() {
             .unwrap(),
     );
     assert_eq!(method, Value::String("GET".to_string()));
+
+    let url = value_of(
+        store
+            .read(&handle.join(&path!("request/path")))
+            .unwrap()
+            .unwrap(),
+    );
+    assert_eq!(url, Value::String("https://api.test/data".to_string()));
 }
 
 #[test]
@@ -327,151 +373,24 @@ fn navigating_to_a_missing_field_reads_as_absent() {
         .is_none());
 }
 
-// ==================== docs and meta ====================
-
+// The docs, queue and meta surface is tested against both brokers in
+// `broker_tests.rs`. Before the handle executes, its meta status is pending.
 #[test]
-fn docs_describe_the_store() {
+fn handle_meta_is_pending_until_the_handle_is_read() {
     let mut store = broker(MockExecutor::new());
-    let Value::Map(docs) = value_of(store.read(&path!("docs")).unwrap().unwrap()) else {
-        panic!("expected a map");
-    };
-    for key in ["title", "description", "paths", "example"] {
-        assert!(docs.contains_key(key), "missing {key}");
-    }
-}
+    let handle = queue(&mut store, HttpRequest::get("https://api.test/thing"));
+    let status = path!("meta/outstanding/0/state/status");
 
-#[test]
-fn the_root_is_a_map_of_references() {
-    let mut store = broker(MockExecutor::new());
-    let Value::Map(root) = value_of(store.read(&path!("")).unwrap().unwrap()) else {
-        panic!("expected a map");
-    };
-    for key in ["outstanding", "queue", "meta", "docs"] {
-        assert!(
-            Reference::from_value(root.get(key).unwrap()).is_some(),
-            "{key}"
-        );
-    }
-}
-
-#[test]
-fn the_meta_root_lists_meta_operations() {
-    let mut store = broker(MockExecutor::new());
-    let Value::Map(meta) = value_of(store.read(&path!("meta")).unwrap().unwrap()) else {
-        panic!("expected a map");
-    };
-    assert!(Reference::from_value(meta.get("queue").unwrap()).is_some());
-    assert!(Reference::from_value(meta.get("outstanding").unwrap()).is_some());
-}
-
-#[test]
-fn the_queue_action_descriptor_is_served() {
-    let mut store = broker(MockExecutor::new());
-    let Value::Map(action) = value_of(store.read(&path!("meta/queue")).unwrap().unwrap()) else {
-        panic!("expected a map");
-    };
-    let Some(Value::Map(type_info)) = action.get("type") else {
-        panic!("expected type info");
-    };
     assert_eq!(
-        type_info.get("name"),
-        Some(&Value::String("action".to_string()))
+        value_of(store.read(&status).unwrap().unwrap()),
+        Value::String("pending".into())
     );
+    store.read(&handle).unwrap();
+    // The mock answers 404 for an unknown URL: still a completed exchange.
     assert_eq!(
-        action.get("method"),
-        Some(&Value::String("write".to_string()))
+        value_of(store.read(&status).unwrap().unwrap()),
+        Value::String("complete".into())
     );
-    assert!(Reference::from_value(action.get("target").unwrap()).is_some());
-    let Some(Value::Map(accepts)) = action.get("accepts") else {
-        panic!("expected accepts map");
-    };
-    assert!(accepts.contains_key("method"));
-    assert!(accepts.contains_key("path"));
-}
-
-#[test]
-fn the_meta_listing_references_handle_meta() {
-    let mut store = broker(MockExecutor::new());
-    queue(&mut store, HttpRequest::get("/test"));
-
-    let listed = items(&mut store, &path!("meta/outstanding"));
-    assert_eq!(listed.len(), 1);
-    assert_eq!(
-        Reference::from_value(&listed[0]).unwrap().path,
-        "meta/outstanding/0"
-    );
-}
-
-#[test]
-fn handle_meta_reports_state_and_navigation() {
-    let mut store = broker(MockExecutor::new());
-    queue(&mut store, HttpRequest::get("https://api.test/thing"));
-
-    let Value::Map(meta) = value_of(store.read(&path!("meta/outstanding/0")).unwrap().unwrap())
-    else {
-        panic!("expected a map");
-    };
-    let Some(Value::Map(state)) = meta.get("state") else {
-        panic!("expected a state map");
-    };
-    assert_eq!(
-        state.get("status"),
-        Some(&Value::String("pending".to_string()))
-    );
-    for key in ["request", "response", "delete"] {
-        assert!(
-            Reference::from_value(meta.get(key).unwrap()).is_some(),
-            "{key}"
-        );
-    }
-    // The blocking broker has no parked wait to advertise.
-    assert!(!meta.contains_key("wait"));
-}
-
-#[test]
-fn the_delete_action_descriptor_targets_the_handle() {
-    let mut store = broker(MockExecutor::new());
-    queue(&mut store, HttpRequest::get("/test"));
-
-    let Value::Map(action) = value_of(
-        store
-            .read(&path!("meta/outstanding/0/delete"))
-            .unwrap()
-            .unwrap(),
-    ) else {
-        panic!("expected a map");
-    };
-    let target = Reference::from_value(action.get("target").unwrap()).unwrap();
-    assert_eq!(target.path, "outstanding/0");
-    assert_eq!(
-        action.get("accepts"),
-        Some(&Value::String("null".to_string()))
-    );
-}
-
-#[test]
-fn meta_rejects_bad_ids_and_reads_unknown_paths_as_absent() {
-    let mut store = broker(MockExecutor::new());
-    queue(&mut store, HttpRequest::get("/test"));
-
-    for missing in ["meta/unknown", "meta/queue/x", "meta/outstanding/0/bogus"] {
-        assert!(
-            store
-                .read(&Path::parse(missing).unwrap())
-                .unwrap()
-                .is_none(),
-            "{missing}"
-        );
-    }
-
-    let bad_id = store.read(&path!("meta/outstanding/abc")).unwrap_err();
-    assert!(bad_id.to_string().contains("Invalid handle ID"));
-
-    // An id that is simply not there reads as absent.
-    assert!(store
-        .read(&path!("meta/outstanding/999"))
-        .unwrap()
-        .is_none());
 }
 
 #[test]

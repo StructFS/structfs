@@ -3,7 +3,7 @@
 use std::io::Seek;
 
 use collection_literals::btree;
-use structfs_core_store::{Error, Path, Reference, Value};
+use structfs_core_store::{Error, Path, PathComponent, Reference, Value};
 
 use super::encoding::{non_negative, ContentEncoding, OpenMode};
 use super::handles::FileHandle;
@@ -141,7 +141,7 @@ impl FsStore {
     }
 
     fn read_meta_handles(&self, path: &Path) -> Result<Option<Value>, Error> {
-        let Some(id) = path.iter().next().and_then(|c| c.parse::<u64>().ok()) else {
+        let Some(id) = path.iter().next().and_then(PathComponent::id_of) else {
             let items = self
                 .handles
                 .keys()
@@ -224,9 +224,8 @@ impl FsStore {
                 "meta/{path} is not writable"
             )));
         }
-        let id: u64 = path[1]
-            .parse()
-            .map_err(|_| Error::invalid_argument(format!("invalid handle id '{}'", &path[1])))?;
+        let id = PathComponent::id_of(&path[1])
+            .ok_or_else(|| Error::invalid_argument(format!("invalid handle id '{}'", &path[1])))?;
         self.seek(id, non_negative(value, "position")?)
     }
 }

@@ -187,9 +187,12 @@ fn status_error(path: &Path, response: HttpResponse) -> Error {
 
 impl<E: BlockingHttpExecutor> Reader for HttpClientStore<E> {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        // Handle docs: read /docs or /docs/... -> documentation
+        // docs[/...] navigates the documentation node.
         if !from.is_empty() && &from[0] == DOCS_PATH {
-            return Ok(Some(Record::parsed(http_client_docs())));
+            return Ok(http_client_docs()
+                .get(&from.slice(1, from.len()))
+                .cloned()
+                .map(Record::parsed));
         }
 
         let response = self.get(from)?;

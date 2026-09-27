@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use collection_literals::btree;
-use structfs_core_store::{path, Error, Path, Reference, Value};
+use structfs_core_store::{path, Error, Path, PathComponent, Reference, Value};
 
 use super::encoding::{non_negative, ContentEncoding, OpenMode};
 use super::FsStore;
@@ -41,7 +41,7 @@ pub(super) fn parse_handle_operation(path: &Path) -> Option<(u64, HandleOperatio
     if path.len() < 2 || &path[0] != "handles" {
         return None;
     }
-    let id: u64 = path[1].parse().ok()?;
+    let id = PathComponent::id_of(&path[1])?;
     let op = match path.len() {
         2 => HandleOperation::Cursor,
         3 => match &path[2] {

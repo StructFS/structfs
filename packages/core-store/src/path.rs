@@ -416,6 +416,27 @@ impl PathComponent {
         (Self::encode(&key).as_str() == component).then_some(std::borrow::Cow::Owned(key))
     }
 
+    /// The numeric id `component` spells, if it spells one canonically.
+    ///
+    /// The id counterpart of [`key_of`](Self::key_of): id `n` has exactly
+    /// one address, its decimal form `n.to_string()`. `05`, `+5` and `-0`
+    /// address nothing, so a handle collection (`outstanding/{id}`,
+    /// `handles/{id}`) never answers the same handle at two paths.
+    ///
+    /// ```
+    /// use structfs_core_store::PathComponent;
+    ///
+    /// assert_eq!(PathComponent::id_of("5"), Some(5));
+    /// assert_eq!(PathComponent::id_of("0"), Some(0));
+    /// assert_eq!(PathComponent::id_of("05"), None);
+    /// assert_eq!(PathComponent::id_of("+5"), None);
+    /// assert_eq!(PathComponent::id_of("items"), None);
+    /// ```
+    pub fn id_of(component: &str) -> Option<u64> {
+        let id: u64 = component.parse().ok()?;
+        (id.to_string() == component).then_some(id)
+    }
+
     /// Get the validated string.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -482,6 +503,27 @@ impl FromIterator<PathComponent> for Path {
 mod tests {
     use super::*;
     use crate::path;
+
+    #[test]
+    fn ids_have_one_address() {
+        for (component, id) in [("0", 0), ("7", 7), ("18446744073709551615", u64::MAX)] {
+            assert_eq!(PathComponent::id_of(component), Some(id), "{component}");
+        }
+        for other in [
+            "",
+            "00",
+            "05",
+            "+5",
+            "-0",
+            "-1",
+            " 5",
+            "5a",
+            "items",
+            "18446744073709551616",
+        ] {
+            assert_eq!(PathComponent::id_of(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn parse_basic_paths() {

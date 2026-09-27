@@ -283,6 +283,26 @@ or `path` key is a request and anything else is POSTed; to POST a body that
 has its own `method` or `path` key, wrap it:
 `{"method":"POST","body":{...}}`.
 
+Both brokers are read-consistent, which changes some reads:
+
+| Read | 0.4 | 0.5 |
+| --- | --- | --- |
+| `docs/title` (any path below `docs`) | the whole docs map | that field; absent if unknown |
+| `queue` | `InvalidArgument` | the queue action schema (= `meta/queue`) |
+| `outstanding/items`, `meta/outstanding/items` | `InvalidArgument` | the listing's `items` |
+| `outstanding/abc` | `Invalid path` | `Invalid handle ID` (`InvalidArgument`) |
+| `outstanding/05` (a non-canonical id) | handle 5 | `Invalid handle ID` (`InvalidArgument`) |
+| sync `outstanding/{id}/status` (any response field) | `InvalidArgument` | the field (executes once, like the handle) |
+| `meta/outstanding/{id}` `response` link | `outstanding/{id}/response` | `meta/outstanding/{id}/response` (a description) |
+| `meta/outstanding/{id}` `wait` link | `outstanding/{id}/response/wait` | `meta/outstanding/{id}/wait` (a description) |
+| `meta/outstanding/{id}/state`, `/request` | absent | the state; the request link |
+| background `outstanding/{id}/state` | `InvalidArgument` | the status field |
+| background `outstanding/{id}/error` | `InvalidArgument` | the error message; absent unless failed |
+
+Code that followed the `response`/`wait` links out of `meta` should read
+`outstanding/{id}/response` or `outstanding/{id}/response/wait` directly (the
+description entries name them). `HttpClientStore` `docs/...` navigates too.
+
 ## Featherweight
 
 - Build a runtime from configuration: `RuntimeConfig::new(handle)`, then

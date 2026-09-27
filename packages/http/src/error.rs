@@ -276,6 +276,13 @@ mod tests {
                 "{core:?}"
             );
         }
+
+        // The message survives the conversion.
+        let core: CoreError = Error::InvalidUrl {
+            message: "bad url".into(),
+        }
+        .into();
+        assert!(core.to_string().contains("bad url"), "{core}");
     }
 
     #[test]

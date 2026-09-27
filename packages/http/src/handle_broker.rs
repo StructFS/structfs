@@ -18,7 +18,7 @@ use structfs_core_store::{DetachedFuture, Error, Path, Record, Value};
 use structfs_serde_store::{from_value, to_value};
 use structfs_service::handles::{CancelToken, Gate, HandleCx, HandleProtocol, Opened};
 
-use crate::broker_common::{navigate, CachedFailure};
+use crate::broker_common::CachedFailure;
 use crate::executor::BlockingHttpExecutor;
 use crate::handle::RequestStatus;
 use crate::types::{HttpRequest, HttpResponse};
@@ -164,54 +164,62 @@ impl<E: BlockingHttpExecutor + 'static> HttpBrokerProtocol<E> {
 /// Serve a read below a request handle.
 fn read_handle(handle: Arc<HttpHandle>, sub: Path) -> DetachedFuture<Option<Record>> {
     Box::pin(async move {
-        // outstanding/{id} — status snapshot
-        if sub.is_empty() {
-            let value = to_value(&handle.status())
-                .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
-            return Ok(Some(Record::parsed(value)));
-        }
-
         // outstanding/{id}/request[/...]
-        if &sub[0] == "request" {
+        if !sub.is_empty() && &sub[0] == "request" {
             let value = to_value(handle.request())
                 .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
-            return Ok(navigate(value, &sub.slice(1, sub.len())).map(Record::parsed));
+            return Ok(value
+                .get(&sub.slice(1, sub.len()))
+                .cloned()
+                .map(Record::parsed));
         }
 
-        if &sub[0] == "response" {
-            // outstanding/{id}/response/wait[/...] — parked read: no
-            // sleep-polling, and release cancels it (the read fails,
-            // the caller unwinds).
-            let nav_start = if sub.len() > 1 && &sub[1] == "wait" {
-                handle
-                    .shared
-                    .gate
-                    .wait_until_cancellable(&handle.cancel, || handle.is_settled().then_some(()))
-                    .await
-                    .map_err(|c| c.into_error("handle released while waiting"))?;
-                2
-            } else {
-                1
-            };
-
-            let state = handle.shared.lock();
-            if let Some(ref response) = state.response {
-                let value = to_value(response)
-                    .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
-                drop(state);
-                return Ok(navigate(value, &sub.slice(nav_start, sub.len())).map(Record::parsed));
+        // outstanding/{id}[/state|/error] — the status snapshot, navigable
+        // so every key it lists reads back (its `request`/`response` links
+        // resolve through the branches around this one).
+        if sub.is_empty() || &sub[0] != "response" {
+            let value = to_value(&handle.status())
+                .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
+            // `error` is a status field even while absent (not failed).
+            if sub.is_empty() || matches!(&sub[0], "state" | "error") {
+                return Ok(value.get(&sub).cloned().map(Record::parsed));
             }
-            if let Some(ref failure) = state.failure {
-                return Err(failure.to_error());
-            }
-            // Non-blocking read of a pending response.
-            return Ok(None);
+            return Err(Error::invalid_argument(format!(
+                "Unknown sub-path '{}'. Use 'request', 'response', 'response/wait', or a status field.",
+                &sub[0]
+            )));
         }
 
-        Err(Error::invalid_argument(format!(
-            "Unknown sub-path '{}'. Use 'request', 'response', or 'response/wait'.",
-            &sub[0]
-        )))
+        // outstanding/{id}/response/wait[/...] — parked read: no
+        // sleep-polling, and release cancels it (the read fails, the
+        // caller unwinds).
+        let nav_start = if sub.len() > 1 && &sub[1] == "wait" {
+            handle
+                .shared
+                .gate
+                .wait_until_cancellable(&handle.cancel, || handle.is_settled().then_some(()))
+                .await
+                .map_err(|c| c.into_error("handle released while waiting"))?;
+            2
+        } else {
+            1
+        };
+
+        let state = handle.shared.lock();
+        if let Some(ref response) = state.response {
+            let value = to_value(response)
+                .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
+            drop(state);
+            return Ok(value
+                .get(&sub.slice(nav_start, sub.len()))
+                .cloned()
+                .map(Record::parsed));
+        }
+        if let Some(ref failure) = state.failure {
+            return Err(failure.to_error());
+        }
+        // Non-blocking read of a pending response.
+        Ok(None)
     })
 }
 
