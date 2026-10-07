@@ -407,7 +407,7 @@ dependencies = [
 
 [[package]]
 name = "featherweight-runtime"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "namecode"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "unicode-ident",
 ]
@@ -1021,7 +1021,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "structfs-core-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "structfs-ll-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1043,7 +1043,7 @@ dependencies = [
 
 [[package]]
 name = "structfs-path-macro"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "quote",
  "structfs-path-validation",
@@ -1052,14 +1052,14 @@ dependencies = [
 
 [[package]]
 name = "structfs-path-validation"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "structfs-serde-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "bytes",
@@ -1071,7 +1071,7 @@ dependencies = [
 
 [[package]]
 name = "structfs-service"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "getrandom 0.3.4",
  "serde",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "structfs-state"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "structfs-core-store",

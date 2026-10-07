@@ -4,23 +4,29 @@ A strawman [Isotope](../isotope/spec/00-overview.md) runtime: blocks are
 pico-processes whose entire world is StructFS reads and writes, composed
 into assemblies with capability wiring.
 
-## Install the 0.4 release line
+## Install
 
-0.4.0 is published; this checkout is the 0.5 development line (see the
-[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)).
+This checkout is 0.5.0, which is not yet published (see the
+[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md));
+0.4.0 is the published release.
 The [registry status record](https://github.com/StructFS/structfs/blob/main/docs/release-status.md)
 records exact-version availability; the
 [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md) lists what changed.
+Until 0.5.0 is published, install from this checkout:
 
 ```sh
-cargo install featherweight --version 0.4.0 --locked
+cargo install --path featherweight --locked   # 0.5.0, from a checkout
+# once published: cargo install featherweight --version 0.5.0 --locked
 fw shell
 ```
+
+The published release installs with
+`cargo install featherweight --version 0.4.0 --locked`.
 
 Rust 1.96+ is supported. Embedders depend on `featherweight-runtime`; core-Wasm
 guests depend on `featherweight-guest`. The component-model adapter and WASI shim
 are separate crates. See the
-[migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md)
+[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
 and [specification matrix](https://github.com/StructFS/structfs/blob/main/isotope/RELEASE.md)
 for the release line’s compatibility and support boundaries.
 

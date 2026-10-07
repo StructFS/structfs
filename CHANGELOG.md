@@ -6,6 +6,12 @@
 [2026-09-17 code audit](docs/code-audit-2026-09-17.md). See
 [migration](docs/migration-0.5.md) for rename tables.
 
+In this checkout every workspace crate is versioned 0.5.0 and `namecode` is
+versioned 0.2.0 (its strict decode, non-idempotent encode and MSRV 1.96 are
+breaking); none is published yet. `structfs-handles` and `structfs-profiles`
+end at 0.4.0: they are merged into `structfs-service` (`handles`) and
+`structfs-state` (`profiles`) and are no longer released.
+
 ### Added
 
 - core-store: `Error::InvalidArgument` for caller mistakes, distinct from

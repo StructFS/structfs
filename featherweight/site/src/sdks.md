@@ -66,9 +66,9 @@ byte-stream pattern.
 
 The Rust crates — `featherweight` (the `fw` CLI),
 `featherweight-runtime`, `featherweight-component`,
-`featherweight-wasi`, and `featherweight-guest` — are being prepared
-for a 0.2.0 release to crates.io alongside the `structfs-*` stack.
-Until then, build from the
-[repository](https://github.com/StructFS/structfs).
+`featherweight-wasi`, and `featherweight-guest` — are published on
+crates.io alongside the `structfs-*` stack; 0.4.0 is the current
+release. The [repository](https://github.com/StructFS/structfs) carries
+0.5.0, which is not yet published.
 
 </div>

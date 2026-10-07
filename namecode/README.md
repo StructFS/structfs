@@ -6,6 +6,12 @@ Think "Punycode for variable names."
 Output is a valid [UAX 31](https://unicode.org/reports/tr31/) identifier,
 compatible with Rust, Go, JavaScript, and Python.
 
+## Version
+
+0.1.1 is the published release; this checkout is 0.2.0, not yet published.
+0.2.0 is breaking: `decode` is strict (it rejects non-canonical spellings),
+`encode` is no longer idempotent (see below), and the MSRV is Rust 1.96.
+
 ## Usage
 
 ```rust

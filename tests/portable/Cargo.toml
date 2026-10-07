@@ -12,6 +12,6 @@ native = ["structfs/net-blocking", "structfs/service-runtime"]
 [dependencies]
 # The facade's portable profile: core, async, typed, net (schema only), and
 # service (handles and Page; `service-runtime` is native).
-structfs = { version = "0.4.0", path = "../../packages/structfs", default-features = false, features = ["typed", "async", "net", "service"] }
-store_core = { package = "structfs-core-store", version = "0.4.0", path = "../../packages/core-store", features = ["async"] }
+structfs = { version = "0.5.0", path = "../../packages/structfs", default-features = false, features = ["typed", "async", "net", "service"] }
+store_core = { package = "structfs-core-store", version = "0.5.0", path = "../../packages/core-store", features = ["async"] }
 serde = { version = "1", features = ["derive"] }

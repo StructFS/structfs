@@ -8,8 +8,9 @@ read/write interface.
 
 ## Library quickstart
 
-This README describes the **0.5 development line**; 0.4.0 is the published
-release. See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md)
+This README describes **0.5.0**, which is not yet published (0.4.0 is the
+published release); until it is, depend on this repository by `path` or `git`.
+See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md)
 and [platform matrix](https://github.com/StructFS/structfs/blob/main/docs/platforms.md).
 
 ```toml

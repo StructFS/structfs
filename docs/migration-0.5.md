@@ -1,6 +1,8 @@
 # Migrating to 0.5
 
-0.5 is a breaking cleanup of the 0.4 surface, driven by the
+This guide covers upgrading from 0.4.0 to **0.5.0** (not yet published), and
+`namecode` from 0.1.1 to **0.2.0**. 0.5 is a breaking cleanup of the 0.4
+surface, driven by the
 [2026-09-17 code audit](code-audit-2026-09-17.md). The
 [CHANGELOG](../CHANGELOG.md) lists every change; this guide covers what callers
 must edit. Most changes are mechanical renames that the compiler points at.
@@ -89,10 +91,10 @@ use `structfs::typed`. `persist` still implies `typed`.
   roll back a data directory to 0.4. Raise limits for large legacy files with
   `JsonFileBacking::new(path).with_limits(limits)`.
 - `LogStore` rejects appending Null with `InvalidArgument`.
-- namecode (MSRV 1.96): `encode` is not idempotent, so never re-encode an
+- namecode 0.2.0 (MSRV 1.96): `encode` is not idempotent, so never re-encode an
   encoded name; use `encode_forced` when a guaranteed `_N_` form is needed.
   `decode` is strict: it rejects uppercase digits and any non-canonical input
-  (`DecodeError::NonCanonical`) that 0.4 accepted.
+  (`DecodeError::NonCanonical`) that namecode 0.1.1 (used by 0.4) accepted.
 
 ## Handles, service, state, profiles
 

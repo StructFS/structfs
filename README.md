@@ -9,19 +9,24 @@ read/write interface.
 ## Library quickstart
 
 **0.4.0** is published for every workspace crate (see
-[registry status](docs/release-status.md)). This checkout targets **0.5.0**
-development, a breaking release guided by the
+[registry status](docs/release-status.md)). This checkout is **0.5.0**
+(not yet published), a breaking release guided by the
 [2026-09-17 code audit](docs/code-audit-2026-09-17.md); its renames are in the
 [0.5 migration guide](docs/migration-0.5.md). See also the
 [0.4 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md)
 and [platform matrix](https://github.com/StructFS/structfs/blob/main/docs/platforms.md).
 
-The published quickstart uses:
+The quickstart targets this checkout's 0.5.0 line, which is not yet published
+to crates.io; until it is, point the dependency at this repository (a `path`
+or `git` dependency):
 
 ```toml
 [dependencies]
-structfs = { version = "0.4.0", features = ["json"] }
+structfs = "0.5.0"
 ```
+
+The published 0.4.0 release used the older feature names:
+`structfs = { version = "0.4.0", features = ["json"] }`.
 
 ```rust
 use structfs::{path, MemoryStore, Reader, Record, Value, Writer};
@@ -97,7 +102,7 @@ cargo run -p structfs-repl
 | `featherweight-guest` | Guest SDK and reference block for the core-wasm Block ABI binding |
 | `featherweight-wasi` | WASI-over-Isotope shim core: the syscall surface implemented over the Block ABI |
 | `featherweight` | Isotope runtime CLI (`fw`): run assemblies and the demo shell |
-| `namecode` | Encode Unicode strings as valid programming-language identifiers (independently versioned; 0.1.1 published, the 0.5 cleanup's breaking namecode changes need a 0.2.0 release) |
+| `namecode` | Encode Unicode strings as valid programming-language identifiers (independently versioned; 0.1.1 published, this checkout is the breaking 0.2.0, not yet published) |
 
 ## Store Types
 

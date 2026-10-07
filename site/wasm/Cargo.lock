@@ -93,7 +93,7 @@ checksum = "f8ca58f447f06ed17d5fc4043ce1b10dd205e060fb3ce5b979b8ed8e59ff3f79"
 
 [[package]]
 name = "namecode"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "unicode-ident",
 ]
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "structfs-core-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
  "collection_literals",
@@ -213,19 +213,18 @@ dependencies = [
  "structfs-ll-store",
  "structfs-path-macro",
  "structfs-path-validation",
- "unicode-ident",
 ]
 
 [[package]]
 name = "structfs-ll-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "structfs-path-macro"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "quote",
  "structfs-path-validation",
@@ -234,14 +233,14 @@ dependencies = [
 
 [[package]]
 name = "structfs-path-validation"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "structfs-serde-store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64",
  "bytes",

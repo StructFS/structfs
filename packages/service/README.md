@@ -113,7 +113,7 @@ response.
 
 ## Version and support
 
-0.4.0 is the published release; this checkout is the 0.5 development line.
+0.4.0 is the published release; this checkout is 0.5.0, not yet published.
 Both support Rust 1.96+. Read the
 [0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
 before upgrading, and see the [platform matrix](../../docs/platforms.md) for

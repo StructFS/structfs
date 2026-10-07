@@ -12,7 +12,7 @@ categories = ["wasm", "virtualization"]
 
 [dependencies]
 tokio = { workspace = true, features = ["rt"] }
-featherweight-runtime = { version = "0.4.0", path = "../runtime" }
+featherweight-runtime = { version = "0.5.0", path = "../runtime" }
 structfs-core-store = { workspace = true }
 structfs-ll-store = { workspace = true }
 structfs-serde-store = { workspace = true }

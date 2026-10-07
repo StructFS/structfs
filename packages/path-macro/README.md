@@ -11,7 +11,7 @@ through `structfs-path-validation`. There are no optional features.
 
 ## Version and support
 
-0.4.0 is the published release; this checkout is the 0.5 development line.
+0.4.0 is the published release; this checkout is 0.5.0, not yet published.
 Both support Rust 1.96+. See the [API documentation](https://docs.rs/structfs-path-macro)
 for compiled examples and full contracts.
 Read the [0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
