@@ -140,6 +140,51 @@ impl HttpRequest {
         }
     }
 
+    /// Validate the request and lower it to transport-neutral parts.
+    ///
+    /// The one request builder every executor shares, so the blocking and
+    /// streaming paths validate the same things at the same time (when the
+    /// executor is called, before any I/O) and fail with the same errors:
+    /// URL errors as [`HttpRequest::url`], [`crate::Error::InvalidHeaderName`]
+    /// / [`crate::Error::InvalidHeaderValue`] for headers. Query parameters
+    /// are appended to the URL; a JSON body is serialized and, unless the
+    /// request names its own, `Content-Type: application/json` is set.
+    #[cfg(any(feature = "blocking", feature = "streaming"))]
+    pub(crate) fn prepare(&self) -> Result<PreparedRequest, crate::Error> {
+        use http::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+
+        let mut url = self.url()?;
+        if !self.query.is_empty() {
+            url.query_pairs_mut().extend_pairs(&self.query);
+        }
+
+        let mut headers = HeaderMap::with_capacity(self.headers.len() + 1);
+        for (name, value) in &self.headers {
+            headers.insert(
+                HeaderName::try_from(name.as_str())?,
+                HeaderValue::try_from(value.as_str())?,
+            );
+        }
+
+        let body = match &self.body {
+            Some(body) => {
+                let bytes = serde_json::to_vec(body)?;
+                if !headers.contains_key(CONTENT_TYPE) {
+                    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
+
+        Ok(PreparedRequest {
+            method: self.method.clone().into(),
+            url,
+            headers,
+            body,
+        })
+    }
+
     pub fn get(path: impl Into<String>) -> Self {
         Self {
             method: Method::GET,
@@ -193,7 +238,23 @@ impl HttpRequest {
     }
 }
 
+/// A validated request lowered to transport-neutral parts; see
+/// [`HttpRequest::prepare`].
+#[cfg(any(feature = "blocking", feature = "streaming"))]
+pub(crate) struct PreparedRequest {
+    pub(crate) method: http::Method,
+    /// The absolute http(s) URL, query parameters included.
+    pub(crate) url: url::Url,
+    pub(crate) headers: http::HeaderMap,
+    /// The serialized JSON body, if any.
+    pub(crate) body: Option<Vec<u8>>,
+}
+
 /// HTTP response from a request
+///
+/// The body is held once: as parsed JSON in [`HttpResponse::body`] when it
+/// is JSON, otherwise as text in [`HttpResponse::body_text`].
+/// [`HttpResponse::text`] gives the text either way.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[non_exhaustive]
 pub struct HttpResponse {
@@ -210,11 +271,15 @@ pub struct HttpResponse {
     /// and values that are not valid UTF-8 are dropped.
     pub headers: HashMap<String, String>,
 
-    /// Response body as JSON value
-    /// Will be null if body was empty or not valid JSON
+    /// Response body as JSON value.
+    ///
+    /// Null when the body was empty or not valid JSON; the text is then in
+    /// [`HttpResponse::body_text`].
     pub body: serde_json::Value,
 
-    /// Raw body as string (useful when body isn't JSON)
+    /// The raw body as text, present only when it is **not** JSON
+    /// (including an empty body, which reads as `""`). A JSON body is not
+    /// duplicated here; [`HttpResponse::text`] renders it on demand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_text: Option<String>,
 }
@@ -268,10 +333,11 @@ impl HttpResponse {
         self
     }
 
-    /// Set the parsed JSON body, and the raw text to its JSON rendering.
+    /// Set the parsed JSON body. The text is not stored a second time;
+    /// [`HttpResponse::text`] renders it.
     #[must_use]
     pub fn with_json_body(mut self, body: serde_json::Value) -> Self {
-        self.body_text = Some(body.to_string());
+        self.body_text = None;
         self.body = body;
         self
     }
@@ -281,6 +347,37 @@ impl HttpResponse {
     pub fn with_body_text(mut self, body_text: impl Into<String>) -> Self {
         self.body_text = Some(body_text.into());
         self
+    }
+
+    /// Set the body from the bytes received: parsed into
+    /// [`HttpResponse::body`] when they are JSON, otherwise kept as
+    /// (lossily UTF-8 decoded) text in [`HttpResponse::body_text`] with
+    /// `body` Null. Either way the body is held once.
+    #[must_use]
+    pub fn with_raw_body(mut self, raw: Vec<u8>) -> Self {
+        match serde_json::from_slice(&raw) {
+            Ok(body) => {
+                self.body = body;
+                self.body_text = None;
+            }
+            Err(_) => {
+                self.body = serde_json::Value::Null;
+                self.body_text = Some(match String::from_utf8(raw) {
+                    Ok(text) => text,
+                    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+                });
+            }
+        }
+        self
+    }
+
+    /// The body as text: [`HttpResponse::body_text`] when present, else the
+    /// JSON rendering of [`HttpResponse::body`].
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        match &self.body_text {
+            Some(text) => std::borrow::Cow::Borrowed(text),
+            None => std::borrow::Cow::Owned(self.body.to_string()),
+        }
     }
 
     /// Check if the response status indicates success (2xx)
@@ -304,9 +401,334 @@ impl HttpResponse {
     }
 }
 
+/// Percent-decode `segment` once, as bytes (malformed escapes stay literal).
+fn percent_decode(segment: &[u8]) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(segment.len());
+    let hex = |b: u8| (b as char).to_digit(16);
+    let mut i = 0;
+    while i < segment.len() {
+        if segment[i] == b'%' && i + 2 < segment.len() {
+            if let (Some(hi), Some(lo)) = (hex(segment[i + 1]), hex(segment[i + 2])) {
+                // Two hex digits: at most 0xff.
+                decoded.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(segment[i]);
+        i += 1;
+    }
+    decoded
+}
+
+/// How many times a segment is percent-decoded when looking for escapes, so
+/// double-encoded spellings (`%252e%252e`) are caught for servers that
+/// decode more than once.
+const DECODE_ROUNDS: usize = 3;
+
+/// Whether a relative path has a segment that could leave the directory it
+/// is resolved in, at any of a few rounds of percent-decoding: `.`/`..`
+/// (also with servlet-style `;params`, `..;x`), an
+/// encoded `/` or `\`, a control byte, or bytes that are not UTF-8
+/// (overlong encodings such as `%c0%ae`). Only the path part (before any
+/// `?` or `#`) is inspected.
+pub(crate) fn has_escaping_segment(path: &str) -> bool {
+    let end = path.find(['?', '#']).unwrap_or(path.len());
+    path[..end].split(['/', '\\']).any(|segment| {
+        let mut current = segment.as_bytes().to_vec();
+        for _ in 0..DECODE_ROUNDS {
+            let decoded = percent_decode(&current);
+            // Servlet containers (Tomcat, Spring) drop `;params` from a
+            // segment before resolving it, so `..;x` is `..` to them.
+            let name = decoded.split(|&b| b == b';').next().unwrap_or_default();
+            if name == b"."
+                || name == b".."
+                || decoded
+                    .iter()
+                    .any(|&b| matches!(b, b'/' | b'\\') || b.is_ascii_control())
+                || std::str::from_utf8(&decoded).is_err()
+            {
+                return true;
+            }
+            if decoded == current {
+                break;
+            }
+            current = decoded;
+        }
+        false
+    })
+}
+
+/// Whether two URLs share scheme, credentials, host and port.
+fn same_origin(a: &url::Url, b: &url::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.username() == b.username()
+        && a.password() == b.password()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Whether `url` lies below `base` (whose path ends in `/`): the same
+/// origin, a path under the base path, and no segment there that a server
+/// could decode into an escape.
+pub(crate) fn is_below(base: &url::Url, url: &url::Url) -> bool {
+    same_origin(base, url)
+        && url
+            .path()
+            .strip_prefix(base.path())
+            .is_some_and(|rest| !has_escaping_segment(rest))
+}
+
+/// Which HTTP redirects a reqwest executor follows.
+///
+/// A redirect replays the request — headers included — at the new
+/// location, so following one is a decision about where the request's
+/// headers may go. Every executor in this crate makes it explicitly:
+///
+/// - [`RedirectPolicy::same_origin`] (the default for
+///   `BlockingReqwestExecutor` and the streaming `AsyncReqwestExecutor`):
+///   follow a redirect only while it stays on the original request's
+///   scheme, host, port and credentials.
+/// - [`RedirectPolicy::below`] (what `HttpClientStore::new` installs): follow
+///   only redirects that land below a base URL, so a confined client never
+///   sends its default headers outside it. A request that did not start
+///   below the base (possible only with `with_any_origin`) may still follow
+///   redirects on its own origin.
+/// - [`RedirectPolicy::none`]: never follow.
+///
+/// A refused redirect is not an error: the 3xx response is returned as is.
+/// At most [`RedirectPolicy::DEFAULT_MAX_HOPS`] redirects are followed
+/// unless changed with [`RedirectPolicy::with_max_hops`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RedirectPolicy {
+    scope: RedirectScope,
+    max_hops: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RedirectScope {
+    None,
+    SameOrigin,
+    Below(url::Url),
+}
+
+impl RedirectPolicy {
+    /// The default redirect chain length, matching reqwest's.
+    pub const DEFAULT_MAX_HOPS: usize = 10;
+
+    /// Never follow redirects; 3xx responses are returned as they are.
+    pub fn none() -> Self {
+        Self {
+            scope: RedirectScope::None,
+            max_hops: 0,
+        }
+    }
+
+    /// Follow redirects that stay on the original request's origin.
+    pub fn same_origin() -> Self {
+        Self {
+            scope: RedirectScope::SameOrigin,
+            max_hops: Self::DEFAULT_MAX_HOPS,
+        }
+    }
+
+    /// Follow redirects that land below `base` (treated as a directory: a
+    /// missing trailing `/` is added), or that stay on the origin of a
+    /// request which did not start below it.
+    pub fn below(mut base: url::Url) -> Self {
+        if !base.path().ends_with('/') {
+            let directory = format!("{}/", base.path());
+            base.set_path(&directory);
+        }
+        Self {
+            scope: RedirectScope::Below(base),
+            max_hops: Self::DEFAULT_MAX_HOPS,
+        }
+    }
+
+    /// Follow at most `max_hops` redirects in one chain.
+    #[must_use]
+    pub fn with_max_hops(mut self, max_hops: usize) -> Self {
+        self.max_hops = max_hops;
+        self
+    }
+
+    /// Whether to follow a redirect to `next`, given the URLs already
+    /// requested in this chain (`chain[0]` is the original request).
+    ///
+    /// Pure, so the decision is testable without a server.
+    pub fn allows(&self, chain: &[url::Url], next: &url::Url) -> bool {
+        let Some(original) = chain.first() else {
+            return false;
+        };
+        if chain.len() > self.max_hops {
+            return false;
+        }
+        match &self.scope {
+            RedirectScope::None => false,
+            RedirectScope::SameOrigin => same_origin(original, next),
+            RedirectScope::Below(base) => {
+                is_below(base, next) || (!is_below(base, original) && same_origin(original, next))
+            }
+        }
+    }
+
+    /// The equivalent reqwest policy.
+    #[cfg(any(feature = "blocking", feature = "streaming"))]
+    pub(crate) fn to_reqwest(&self) -> reqwest::redirect::Policy {
+        if self.scope == RedirectScope::None {
+            return reqwest::redirect::Policy::none();
+        }
+        let policy = self.clone();
+        reqwest::redirect::Policy::custom(move |attempt| {
+            if policy.allows(attempt.previous(), attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        })
+    }
+}
+
+impl Default for RedirectPolicy {
+    fn default() -> Self {
+        Self::same_origin()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn url(s: &str) -> url::Url {
+        url::Url::parse(s).unwrap()
+    }
+
+    #[test]
+    fn same_origin_redirects_stay_on_the_original_origin() {
+        let policy = RedirectPolicy::same_origin();
+        let chain = [url("https://api.test/a")];
+        assert!(policy.allows(&chain, &url("https://api.test/b")));
+        assert!(policy.allows(&chain, &url("https://api.test:443/b")));
+        for off in [
+            "https://evil.test/b",
+            "http://api.test/b",
+            "https://api.test:8443/b",
+            "https://user@api.test/b",
+        ] {
+            assert!(!policy.allows(&chain, &url(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn below_redirects_stay_below_the_base() {
+        let policy = RedirectPolicy::below(url("https://api.test/v1"));
+        let chain = [url("https://api.test/v1/users")];
+        assert!(policy.allows(&chain, &url("https://api.test/v1/users/")));
+        assert!(policy.allows(&chain, &url("https://api.test/v1/other")));
+        for off in [
+            "https://api.test/admin",
+            "https://api.test/v1x",
+            "https://api.test/v1/%2e%2e/admin",
+            "https://api.test/v1/a%2f..%2fadmin",
+            "https://api.test/v1/..;/admin",
+            "https://api.test/v1/%2e%2e;/admin",
+            "https://evil.test/v1/users",
+            "http://api.test/v1/users",
+        ] {
+            assert!(!policy.allows(&chain, &url(off)), "{off}");
+        }
+
+        // A request that started outside the base (with_any_origin) may
+        // follow redirects on its own origin, but not to a third one.
+        let foreign = [url("https://other.test/x")];
+        assert!(policy.allows(&foreign, &url("https://other.test/y")));
+        assert!(!policy.allows(&foreign, &url("https://third.test/y")));
+        assert!(policy.allows(&foreign, &url("https://api.test/v1/x")));
+    }
+
+    #[test]
+    fn relative_locations_resolve_then_stay_below_the_base() {
+        let policy = RedirectPolicy::below(url("https://api.test/v1"));
+        let chain = [url("https://api.test/v1/users/7")];
+        for (location, allowed) in [
+            ("8", true),
+            ("../other", true),
+            ("../../admin", false),
+            ("../../v1/x", true),
+            ("%2e%2e/%2e%2e/admin", false),
+            (".%2e/.%2E/admin", false),
+            ("/v1/%2e%2e/admin", false),
+            ("/v1/a/..%2fadmin", false),
+            ("/v1/%252e%252e/admin", false),
+            ("/v1/..;/admin", false),
+            ("/v1/%2e%2e;/admin", false),
+            ("//evil.test/v1/x", false),
+            ("\\\\evil.test/v1/x", false),
+            ("/v1/x?next=../../admin", true),
+            ("/v1/x#../../admin", true),
+            ("http://api.test/v1/x", false),
+            ("https://api.test:8443/v1/x", false),
+            ("https://api.test:443/v1/x", true),
+            ("https://user:pw@api.test/v1/x", false),
+            ("https://API.TEST/v1/x", true),
+            ("https://api.test./v1/x", false),
+            ("/V1/x", false),
+            ("/v1", false),
+            ("/v1/", true),
+        ] {
+            let next = chain[0].join(location).unwrap();
+            assert_eq!(
+                policy.allows(&chain, &next),
+                allowed,
+                "{location} -> {next}"
+            );
+        }
+    }
+
+    #[test]
+    fn redirect_chains_are_bounded_and_none_follows_nothing() {
+        let policy = RedirectPolicy::same_origin().with_max_hops(2);
+        let next = url("https://api.test/n");
+        let hop = url("https://api.test/h");
+        assert!(policy.allows(std::slice::from_ref(&hop), &next));
+        assert!(policy.allows(&[hop.clone(), hop.clone()], &next));
+        assert!(!policy.allows(&[hop.clone(), hop.clone(), hop.clone()], &next));
+        assert!(!policy.allows(&[], &next));
+        assert_eq!(RedirectPolicy::default(), RedirectPolicy::same_origin());
+
+        assert!(!RedirectPolicy::none().allows(&[hop], &next));
+    }
+
+    #[test]
+    fn escaping_segments_are_found_in_every_spelling() {
+        for escaping in [
+            "..",
+            "a/../b",
+            ".%2e",
+            "%2E%2e",
+            "%252e%252e",
+            "a%2fb",
+            "a%5Cb",
+            "a%252fb",
+            "%c0%ae%c0%ae",
+            "x/.%00.",
+            "a\tb",
+            "..;",
+            "..;/admin",
+            "%2e%2e;/admin",
+            "a/.;x/b",
+            "..%3b/admin",
+        ] {
+            assert!(has_escaping_segment(escaping), "{escaping}");
+        }
+        for fine in ["a;b", "..x;y", ";..", "v;1/x"] {
+            assert!(!has_escaping_segment(fine), "{fine}");
+        }
+        for fine in ["a/b", "a%20b", "%E2%82%AC", "x?../..", "x#/../.."] {
+            assert!(!has_escaping_segment(fine), "{fine}");
+        }
+    }
 
     /// `HttpResponse::FIELDS` is exactly the serialized field set of a
     /// fully populated response, and no field shadows a handle sub-path.
@@ -613,10 +1035,79 @@ mod tests {
             Some(&"/users/1".to_string())
         );
         assert_eq!(response.body, serde_json::json!({"id": 1}));
-        assert_eq!(response.body_text.as_deref(), Some(r#"{"id":1}"#));
+        // A JSON body is held once; the text is rendered on demand.
+        assert!(response.body_text.is_none());
+        assert_eq!(response.text(), r#"{"id":1}"#);
 
         let text_only = HttpResponse::new(200).with_body_text("plain");
         assert!(text_only.body.is_null());
         assert_eq!(text_only.body_text.as_deref(), Some("plain"));
+        assert_eq!(text_only.text(), "plain");
+    }
+
+    #[test]
+    fn a_raw_body_is_held_once() {
+        let json = HttpResponse::new(200).with_raw_body(br#"{"a": 1}"#.to_vec());
+        assert_eq!(json.body, serde_json::json!({"a": 1}));
+        assert!(json.body_text.is_none());
+
+        let text = HttpResponse::new(200).with_raw_body(b"plain text".to_vec());
+        assert!(text.body.is_null());
+        assert_eq!(text.body_text.as_deref(), Some("plain text"));
+
+        let empty = HttpResponse::new(204).with_raw_body(Vec::new());
+        assert!(empty.body.is_null());
+        assert_eq!(empty.body_text.as_deref(), Some(""));
+
+        let binary = HttpResponse::new(200).with_raw_body(vec![b'a', 0xff]);
+        assert_eq!(binary.body_text.as_deref(), Some("a\u{fffd}"));
+    }
+
+    #[cfg(any(feature = "blocking", feature = "streaming"))]
+    #[test]
+    fn prepare_lowers_query_headers_and_body() {
+        let prepared = HttpRequest::post("https://api.test/x")
+            .with_query("q", "a b")
+            .with_header("X-Custom", "1")
+            .with_json_body(serde_json::json!({"k": 1}))
+            .prepare()
+            .unwrap();
+        assert_eq!(prepared.method, http::Method::POST);
+        assert_eq!(prepared.url.as_str(), "https://api.test/x?q=a+b");
+        assert_eq!(prepared.headers["x-custom"], "1");
+        assert_eq!(prepared.headers["content-type"], "application/json");
+        assert_eq!(prepared.body.as_deref(), Some(&br#"{"k":1}"#[..]));
+
+        // An explicit content type is kept; no query adds no `?`.
+        let prepared = HttpRequest::put("https://api.test/x")
+            .with_header("Content-Type", "application/merge-patch+json")
+            .with_json_body(serde_json::json!({}))
+            .prepare()
+            .unwrap();
+        assert_eq!(prepared.url.as_str(), "https://api.test/x");
+        assert_eq!(
+            prepared.headers["content-type"],
+            "application/merge-patch+json"
+        );
+
+        let error = HttpRequest::get("https://api.test/x")
+            .with_header("bad name", "v")
+            .prepare()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, crate::Error::InvalidHeaderName(_)),
+            "{error}"
+        );
+        let error = HttpRequest::get("https://api.test/x")
+            .with_header("X", "bad\nvalue")
+            .prepare()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, crate::Error::InvalidHeaderValue(_)),
+            "{error}"
+        );
+        assert!(HttpRequest::get("/relative").prepare().is_err());
     }
 }

@@ -4,7 +4,7 @@ use collection_literals::btree;
 use rand::Rng;
 use uuid::Uuid;
 
-use structfs_core_store::{Error, Path, Reader, Record, Value, Writer};
+use structfs_core_store::{Error, Path, PathComponent, Reader, Record, Value, Writer};
 
 /// The most bytes one `random/bytes/{n}` read may return (1 MiB).
 pub const MAX_RANDOM_BYTES: u64 = 1024 * 1024;
@@ -24,7 +24,8 @@ impl RandomStore {
     }
 
     fn bytes(count: &str) -> Result<Option<Value>, Error> {
-        let Ok(count) = count.parse::<u64>() else {
+        // One spelling per count: `05`, `+5` and `-0` address nothing.
+        let Some(count) = PathComponent::id_of(count) else {
             return Ok(None);
         };
         if count > MAX_RANDOM_BYTES {
@@ -123,6 +124,29 @@ mod tests {
         assert!(matches!(read(&over), Err(Error::ResourceLimit { .. })));
         assert_eq!(read(&path!("bytes")).unwrap(), None);
         assert_eq!(read(&path!("bytes/many")).unwrap(), None);
+    }
+
+    #[test]
+    fn byte_counts_have_one_spelling() {
+        // Spellings the path grammar admits at all must address nothing.
+        for spelling in ["05", "+5", "-0", "00"] {
+            if let Ok(at) = Path::parse(&format!("bytes/{spelling}")) {
+                assert_eq!(read(&at).unwrap(), None, "{spelling}");
+            }
+        }
+        assert!(read(&path!("bytes/5")).unwrap().is_some());
+    }
+
+    #[test]
+    fn root_reads_back_structurally() {
+        // Values are fresh on every read, so check shape: every listed
+        // child is present.
+        let mut store = RandomStore::new();
+        let names = store.read_children(&path!("")).unwrap().unwrap();
+        assert_eq!(names, ["u64", "uuid"]);
+        for name in names {
+            assert!(read(&Path::parse(&name).unwrap()).unwrap().is_some());
+        }
     }
 
     #[test]

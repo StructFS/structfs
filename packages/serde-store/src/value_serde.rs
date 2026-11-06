@@ -4,6 +4,26 @@ use serde::{de, ser, Deserialize, Serialize};
 use std::collections::BTreeMap;
 use structfs_core_store::{CodecErrorKind as K, CodecOperation, Error, Format, Value};
 
+/// Serialize `value` into a [`Value`] through the structural Serde mapping
+/// (`structfs-serde/1`), refusing a result past `limits`.
+///
+/// Failures are [`Error::Codec`] errors with operation `Encode` and format
+/// [`Format::VALUE`]: `ResourceLimit` past a bound, `UnsupportedValue` for
+/// what the mapping cannot represent (a non-string map key, say). See the
+/// [crate docs](crate) for the null-valued option caveat
+/// ([`ExplicitOption`]).
+///
+/// ```
+/// use structfs_serde_store::{to_value_with_limits, Limits, Value};
+///
+/// let limits = Limits::default().with_max_collection_entries(2);
+/// assert_eq!(
+///     to_value_with_limits(&[1, 2], &limits)?,
+///     Value::Array(vec![Value::from(1i64), Value::from(2i64)]),
+/// );
+/// assert!(to_value_with_limits(&[1, 2, 3], &limits).is_err());
+/// # Ok::<(), structfs_serde_store::Error>(())
+/// ```
 pub fn to_value_with_limits<T: Serialize + ?Sized>(
     value: &T,
     limits: &Limits,
@@ -16,6 +36,22 @@ pub fn to_value_with_limits<T: Serialize + ?Sized>(
         })
         .map_err(|e| e.core(&Format::VALUE, CodecOperation::Encode, limits))
 }
+/// Deserialize a `T` from a [`Value`] through the structural Serde mapping,
+/// first refusing a `value` past `limits`.
+///
+/// Failures are [`Error::Codec`] errors with operation `Decode` and format
+/// [`Format::VALUE`]: `ResourceLimit` past a bound, `TypeMismatch` when the
+/// value does not have `T`'s shape (the message names where).
+///
+/// ```
+/// use structfs_serde_store::{from_value_with_limits, Limits, Value};
+///
+/// let deep = Value::Array(vec![Value::Array(vec![Value::from(1i64)])]);
+/// let shallow = Limits::default().with_max_depth(1);
+/// assert!(from_value_with_limits::<Vec<Vec<i64>>>(deep.clone(), &shallow).is_err());
+/// assert_eq!(from_value_with_limits::<Vec<Vec<i64>>>(deep, &Limits::default())?, vec![vec![1]]);
+/// # Ok::<(), structfs_serde_store::Error>(())
+/// ```
 pub fn from_value_with_limits<T: de::DeserializeOwned>(
     value: Value,
     limits: &Limits,
@@ -25,9 +61,28 @@ pub fn from_value_with_limits<T: de::DeserializeOwned>(
         .and_then(|()| T::deserialize(Deserializer(&value)))
         .map_err(|e| e.core(&Format::VALUE, CodecOperation::Decode, limits))
 }
+
+/// [`to_value_with_limits`] under [`Limits::default`].
+///
+/// ```
+/// use structfs_serde_store::{to_value, Value};
+///
+/// assert_eq!(to_value(&"hi")?, Value::from("hi"));
+/// # Ok::<(), structfs_serde_store::Error>(())
+/// ```
 pub fn to_value<T: Serialize + ?Sized>(value: &T) -> std::result::Result<Value, Error> {
     to_value_with_limits(value, &Limits::default())
 }
+
+/// [`from_value_with_limits`] under [`Limits::default`].
+///
+/// ```
+/// use structfs_serde_store::{from_value, Value};
+///
+/// assert_eq!(from_value::<u8>(Value::from(7i64))?, 7);
+/// assert!(from_value::<u8>(Value::from("seven")).is_err());
+/// # Ok::<(), structfs_serde_store::Error>(())
+/// ```
 pub fn from_value<T: de::DeserializeOwned>(value: Value) -> std::result::Result<T, Error> {
     from_value_with_limits(value, &Limits::default())
 }

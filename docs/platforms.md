@@ -17,7 +17,7 @@ browser support for OS I/O or native Wasmtime execution.
 | Cancellation, gates, streams, handle stores, `Page` | Yes | Yes | `structfs-service`, defaults disabled (`structfs_service::handles`), or facade `service` | `structfs-handles` with `default-features = false` (its default `sync-bridge` feature is native); no facade feature |
 | Service routing, owners, adapters, owned tails | Yes | No | `structfs-service` `runtime` (enabled by default), or facade `service-runtime` | `structfs-service`, or facade `service` |
 | Revisioned-state protocol and capability-profile schemas | Yes | Yes | `structfs-state`, defaults disabled (profiles at `structfs_state::profiles`) | `structfs-state` and `structfs-profiles`, defaults disabled |
-| State provider and profile host (`Profiled`, sessions, operations) | Yes | No | `structfs-state` `service` (enabled by default), or facade `state` | `structfs-state` `service` and `structfs-profiles` `host`, or facade `state`/`profiles` |
+| State provider and profile host (`Profiled`, sessions, operations) | Yes | No | `structfs-state` `runtime` (enabled by default), or facade `state` | `structfs-state` `service` and `structfs-profiles` `host`, or facade `state`/`profiles` |
 | HTTP request/response/status schemas | Yes | Yes | `structfs-http`, defaults disabled, or facade `net` | `structfs-http`, defaults disabled; the facade `http` feature enables `blocking` |
 | HTTP stores and BlockingReqwestExecutor | Yes | No | HTTP `blocking` (enabled by default), or facade `net-blocking`; includes native executor | HTTP `blocking`, or facade `http`; the executor is `ReqwestExecutor` |
 | HTTP streaming executor | Yes | No | HTTP `streaming`, or facade `net-streaming` | HTTP `streaming`, or facade `http-streaming` |

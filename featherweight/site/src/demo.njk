@@ -8,8 +8,8 @@ permalink: /demo/
   <p>This page runs <code>kv.wasm</code> — the same core-binding guest
   the native runtime executes with wasmtime — inside a Web Worker,
   parked on its mailbox between requests. The host is
-  <a href="https://github.com/structfs/structfs/tree/main/featherweight/host/browser">~120 lines
-  of dependency-free JavaScript</a>; every button below becomes a
+  <a href="https://github.com/structfs/structfs/tree/main/featherweight/host/browser">dependency-free
+  TypeScript, compiled to ES modules</a>; every button below becomes a
   server-protocol request
   (<a href="{{ sites.isotope }}/spec/server-protocol/">spec 07</a>)
   on the block's namespace.</p>

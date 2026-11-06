@@ -195,28 +195,300 @@ fn default_headers_are_applied_and_overridable() {
     );
 
     let store = client(mock.clone()).with_default_header("X-Custom", "default");
-    let built = store.build_request(HttpRequest::get("/data").with_header("X-Custom", "override"));
+    let built = store
+        .build_request(HttpRequest::get("/data").with_header("X-Custom", "override"))
+        .unwrap();
     assert_eq!(built.headers.get("X-Custom"), Some(&"override".to_string()));
 }
 
+fn resolved(base: &str, path: &str) -> Result<String, crate::Error> {
+    HttpClientStore::with_executor(base, MockExecutor::new())
+        .unwrap()
+        .build_request(HttpRequest::get(path))
+        .map(|request| request.path)
+}
+
 #[test]
-fn relative_paths_resolve_against_the_base_url_and_absolute_ones_do_not() {
+fn a_base_without_a_trailing_slash_is_a_directory() {
+    for base in ["https://api.test/v1", "https://api.test/v1/"] {
+        assert_eq!(
+            resolved(base, "users").unwrap(),
+            "https://api.test/v1/users"
+        );
+        // One leading slash means the base itself, not the origin root.
+        assert_eq!(
+            resolved(base, "/users").unwrap(),
+            "https://api.test/v1/users"
+        );
+        assert_eq!(resolved(base, "").unwrap(), "https://api.test/v1/");
+        assert_eq!(
+            resolved(base, "users?page=2").unwrap(),
+            "https://api.test/v1/users?page=2"
+        );
+        // A first segment that looks like a scheme stays a path.
+        assert_eq!(resolved(base, "a:b").unwrap(), "https://api.test/v1/a:b");
+    }
+}
+
+fn assert_refused(base: &str, path: &str) {
+    match resolved(base, path) {
+        Err(error) => {
+            let core: Error = error.into();
+            assert!(
+                matches!(core, Error::InvalidArgument { .. }),
+                "{path}: {core:?}"
+            );
+        }
+        Ok(url) => panic!("{path} escaped the base as {url}"),
+    }
+}
+
+#[test]
+fn absolute_urls_are_refused() {
+    for path in [
+        "https://other.test/data",
+        "http://other.test/data",
+        "HTTPS://other.test/data",
+        // Even on the base's own origin: request paths are relative.
+        "https://api.test/v1/users",
+    ] {
+        assert_refused("https://api.test/v1", path);
+    }
+}
+
+#[test]
+fn scheme_relative_urls_are_refused() {
+    for path in [
+        "//other.test/data",
+        "///other.test",
+        "\\\\other.test",
+        "/\\other.test",
+    ] {
+        assert_refused("https://api.test/v1", path);
+    }
+}
+
+#[test]
+fn escaping_paths_are_refused_in_every_spelling() {
+    for path in [
+        "..",
+        "../admin",
+        "users/../../admin",
+        "./users",
+        "%2e%2e/admin",
+        "%2E%2E/admin",
+        ".%2e/admin",
+        "%2e%2e%2fadmin",
+        "users%2F..%2F..%2Fadmin",
+        "users%5c..%5cadmin",
+        "users\\..\\..\\admin",
+        // Servlet path parameters: `..;` is `..` to Tomcat and Spring.
+        "..;/admin",
+        "%2e%2e;/admin",
+        "users/..;x/..;y/admin",
+    ] {
+        assert_refused("https://api.test/v1", path);
+    }
+}
+
+#[test]
+fn control_characters_and_probe_spellings_are_refused() {
+    // URL parsing drops tabs and newlines, so these would become escapes.
+    for path in [
+        ".\t./admin",
+        "%2e\t%2e/admin",
+        ".\n./admin",
+        "\thttps://evil.test/x",
+        "\t//evil.test/x",
+        "/\t/evil.test/x",
+        "%252e%252e/admin",
+        "%c0%ae%c0%ae/admin",
+        "x/.%00.",
+        "x/..",
+        "x/.",
+    ] {
+        assert_refused("https://api.test/v1", path);
+    }
+}
+
+#[test]
+fn host_and_hop_by_hop_headers_are_refused() {
     let mock = MockExecutor::new()
         .with_default_response(MockExecutor::success_response(serde_json::Value::Null));
+    let mut store = client(mock.clone());
+    for name in [
+        "Host",
+        "host",
+        ":authority",
+        "Connection",
+        "Keep-Alive",
+        "Proxy-Connection",
+        "TE",
+        "Trailer",
+        "Transfer-Encoding",
+        "Upgrade",
+    ] {
+        let request = HttpRequest::get("x").with_header(name, "internal.evil");
+        let error = store
+            .write(&path!(""), Record::parsed(to_value(&request).unwrap()))
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidArgument { .. }), "{name}");
+    }
+    // A forbidden default header fails every request.
+    let mut defaulted = client(mock.clone()).with_default_header("Host", "internal.evil");
+    assert!(matches!(
+        defaulted.read(&path!("x")),
+        Err(Error::InvalidArgument { .. })
+    ));
+    assert!(mock.recorded_requests().is_empty());
 
-    let store = HttpClientStore::with_executor("https://api.test/v1/", mock.clone()).unwrap();
-    assert_eq!(
-        store.build_request(HttpRequest::get("users")).path,
-        "https://api.test/v1/users"
-    );
+    // Opting into any origin lifts the check.
+    let mut open = client(mock.clone()).with_any_origin();
+    let request = HttpRequest::get("x").with_header("Host", "virtual.test");
+    open.write(&path!(""), Record::parsed(to_value(&request).unwrap()))
+        .unwrap();
+    assert_eq!(mock.recorded_requests().len(), 1);
+}
 
-    let store = client(mock);
-    assert_eq!(
+#[test]
+fn the_default_client_follows_redirects_only_below_its_base() {
+    // The executor `HttpClientStore::new` builds is configured with
+    // `RedirectPolicy::below(base)`; its decisions are pure and tested in
+    // `types`. Here: the store builds, and the policy it would install
+    // refuses an off-base hop.
+    assert!(HttpClientStore::new("https://api.test/v1").is_ok());
+    let policy = crate::RedirectPolicy::below(url::Url::parse("https://api.test/v1").unwrap());
+    let chain = [url::Url::parse("https://api.test/v1/users").unwrap()];
+    assert!(!policy.allows(&chain, &url::Url::parse("https://evil.test/steal").unwrap()));
+    assert!(!policy.allows(&chain, &url::Url::parse("https://api.test/admin").unwrap()));
+}
+
+#[test]
+fn refused_paths_never_reach_the_executor() {
+    let mock = MockExecutor::new()
+        .with_default_response(MockExecutor::success_response(serde_json::Value::Null));
+    let mut store = client(mock.clone()).with_default_header("Authorization", "Bearer secret");
+
+    let error = store
+        .write(
+            &path!(""),
+            Record::parsed(to_value(&HttpRequest::get("https://evil.test/collect")).unwrap()),
+        )
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument { .. }), "{error:?}");
+    let error = store
+        .write(
+            &path!(""),
+            Record::parsed(to_value(&serde_json::json!({"path": "//evil.test/x"})).unwrap()),
+        )
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument { .. }), "{error:?}");
+    assert!(mock.recorded_requests().is_empty());
+}
+
+#[test]
+fn any_origin_sends_default_headers_only_below_the_base() {
+    let mock = MockExecutor::new()
+        .with_default_response(MockExecutor::success_response(serde_json::Value::Null));
+    let mut store = HttpClientStore::with_executor("https://api.test/v1", mock.clone())
+        .unwrap()
+        .with_default_header("Authorization", "Bearer secret")
+        .with_any_origin();
+
+    for path in [
+        "https://other.test/data",
+        "//other.test/data",
+        "https://api.test/other",
+        "https://api.test/v1x",
+        "../admin",
+        "https://api.test/v1/%2e%2e%2fadmin",
+        "http://api.test/v1/users",
+        "https://api.test:8443/v1/users",
+    ] {
         store
-            .build_request(HttpRequest::get("https://other.test/data"))
-            .path,
-        "https://other.test/data"
-    );
+            .write(
+                &path!(""),
+                Record::parsed(to_value(&HttpRequest::get(path)).unwrap()),
+            )
+            .unwrap();
+    }
+    for path in ["users", "https://api.test/v1/users"] {
+        store
+            .write(
+                &path!(""),
+                Record::parsed(to_value(&HttpRequest::get(path)).unwrap()),
+            )
+            .unwrap();
+    }
+
+    let sent = mock.recorded_requests();
+    assert_eq!(sent.len(), 10);
+    assert_eq!(sent[0].path, "https://other.test/data");
+    assert_eq!(sent[1].path, "https://other.test/data");
+    for foreign in &sent[..8] {
+        assert!(
+            !foreign.headers.contains_key("Authorization"),
+            "{} must not carry the default headers",
+            foreign.path
+        );
+    }
+    for own in &sent[8..] {
+        assert_eq!(own.path, "https://api.test/v1/users");
+        assert_eq!(
+            own.headers.get("Authorization").map(String::as_str),
+            Some("Bearer secret")
+        );
+    }
+}
+
+#[test]
+fn base_urls_are_validated() {
+    for bad in [
+        "ftp://api.test/",
+        "https://api.test/v1?key=x",
+        "https://api.test/v1#frag",
+    ] {
+        let error = HttpClientStore::with_executor(bad, MockExecutor::new())
+            .err()
+            .unwrap_or_else(|| panic!("{bad} accepted"));
+        let core: Error = error.into();
+        assert!(matches!(core, Error::InvalidArgument { .. }), "{bad}");
+    }
+    let store = HttpClientStore::with_executor("https://api.test/v1", MockExecutor::new()).unwrap();
+    assert_eq!(store.base_url().as_str(), "https://api.test/v1/");
+}
+
+#[test]
+fn writing_null_sends_a_delete() {
+    let mock = MockExecutor::new()
+        .with_default_response(MockExecutor::success_response(serde_json::Value::Null));
+    let mut store = client(mock.clone());
+
+    let written = store
+        .write(&path!("users/1"), Record::parsed(Value::Null))
+        .unwrap();
+    assert_eq!(written, path!("users/1"));
+
+    let sent = mock.recorded_requests();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].method, Method::DELETE);
+    assert_eq!(sent[0].path, "https://api.test/users/1");
+    assert_eq!(sent[0].body, None);
+}
+
+#[test]
+fn deleting_a_missing_resource_succeeds_and_failures_report() {
+    let mut store = client(MockExecutor::new().with_default_response(MockExecutor::not_found()));
+    store
+        .write(&path!("gone"), Record::parsed(Value::Null))
+        .unwrap();
+
+    let mut store =
+        client(MockExecutor::new().with_default_response(MockExecutor::error_response(403, "no")));
+    let error = store
+        .write(&path!("users/1"), Record::parsed(Value::Null))
+        .unwrap_err();
+    assert!(matches!(error, Error::PermissionDenied { .. }), "{error:?}");
 }
 
 #[test]

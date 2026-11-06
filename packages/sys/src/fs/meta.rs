@@ -169,7 +169,7 @@ impl FsStore {
     fn meta_handle(id: u64, handle: &FileHandle) -> Result<(Value, Value), Error> {
         let meta_prefix = format!("meta/handles/{id}");
         let data_prefix = format!("handles/{id}");
-        let position = Value::Integer(position(handle)? as i64);
+        let position = Value::Unsigned(position(handle)?);
         let state = Value::Map(btree! {
             "position".into() => position.clone(),
             "encoding".into() => Value::String(handle.encoding.name().into()),

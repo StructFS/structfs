@@ -3,11 +3,19 @@
 //
 // Serves what a resident server block needs: the mailbox
 // (iso/server/requests), response paths (iso/server/responses/{n}),
-// identity (self/args, env), stdio, logs, time, randomness, and
-// shutdown/complete. Everything else is denied, exactly as an unwired
-// namespace path would be.
+// identity (self, self/id, self/args, env), stdio, logs, time,
+// randomness, and shutdown/complete — answering as the native runtime's
+// /iso surface answers (featherweight/runtime/src/iso.rs), messages
+// included, so a recording made here is byte-identical to one made
+// there. The shared parity fixture (test/fixtures/iso-parity.jsonl)
+// holds both hosts to it.
+//
+// Unknown readable paths within iso/ are absent (the store
+// convention); writes to an iso/ path this surface does not accept are
+// refused as not writable; any path outside iso/ is denied as an
+// unwired namespace path would be.
 
-import { SeededSources } from "./determinism.ts";
+import { AFTER_TOO_LONG, MAX_AFTER_MS, SeededSources } from "./determinism.ts";
 import {
   RawJson,
   status,
@@ -24,6 +32,10 @@ export interface ServerEnvelope {
 }
 
 export interface IsoStoreOptions {
+  /// The block's stable key (its assembly-scoped transcript key); the
+  /// surface answers `block:{key}` at iso/self/id, as the native
+  /// runtime does. Defaults to "block".
+  block?: string;
   /// The block's identity surface.
   args?: string[];
   env?: Record<string, string>;
@@ -42,7 +54,123 @@ export interface IsoStoreOptions {
   sources?: SeededSources;
 }
 
+/// Park the calling thread for `ms` milliseconds. The /iso surface runs
+/// synchronously inside the guest's import call, so a live
+/// `time/after` really blocks: Atomics.wait in a worker or under Node;
+/// where waiting is forbidden (a browser main thread) a busy wait.
+export function sleepSync(ms: number): void {
+  if (ms <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const until = performance.now() + ms;
+    while (performance.now() < until) {
+      // Spin: nothing else may run while the guest is inside an import.
+    }
+  }
+}
+
+const LOG_LEVELS = new Set(["debug", "info", "warn", "error"]);
+
+/// The most bytes one `random/bytes/{n}` read may ask for.
+const MAX_RANDOM_BYTES = 1 << 20;
+
+// The native runtime's section listings (featherweight/runtime/src/iso.rs),
+// word for word, for the sections this host serves.
+const SECTIONS = {
+  server: "Server protocol: the event mailbox, responses",
+  execution: "Instance budget and measured usage",
+  capabilities: "Granted mount prefixes; listing grants no authority",
+  meta: "Path descriptors: readable/writable/blocking",
+  self: "Block identity: id, state, args, interface",
+  shutdown: "Lifecycle control: requested, mode, complete",
+  time: "Time services: now, now_unix_ns, monotonic, zone, after/{ms}",
+  random: "Randomness: uuid, int, bytes/{n}",
+  log: "Logging: debug, info, warn, error",
+  env: "Environment variables",
+  stdio: "Standard streams: stdin, stdout, stderr",
+  timers: "Mailbox timers: write {ms, tag}",
+};
+const EXECUTION = { budget: "read: instance budget and measured usage" };
+
+/// `{readable, writable, blocking}` for one path.
+const descriptor = (readable: boolean, writable: boolean, blocking: boolean) => ({
+  readable,
+  writable,
+  blocking,
+});
+
+/// This host's `iso/meta`: the paths it serves, described as the native
+/// runtime describes its own. A subset of the native lens — this host has
+/// no mailbox timers, no request cancellation (`server/cancelled/{token}`),
+/// no recorded `self/last_error`, and no `proc` — so the two differ by
+/// exactly those entries.
+const META = {
+  "server/requests": descriptor(true, false, true),
+  "stdio/stdin": descriptor(true, false, true),
+  "time/after/{ms}": descriptor(true, false, true),
+  "server/responses/{token}": descriptor(false, true, false),
+  "self/id": descriptor(true, false, false),
+  "shutdown/mode": descriptor(true, false, false),
+  "time/monotonic": descriptor(true, false, false),
+  "time/zone": descriptor(true, false, false),
+  "random/int": descriptor(true, false, false),
+  "random/bytes/{n}": descriptor(true, false, false),
+  "execution/budget": descriptor(true, false, false),
+  capabilities: descriptor(true, false, false),
+  "self/state": descriptor(true, false, false),
+  "self/args": descriptor(true, false, false),
+  "self/interface": descriptor(true, true, false),
+  "shutdown/requested": descriptor(true, false, false),
+  "shutdown/complete": descriptor(false, true, false),
+  "time/now": descriptor(true, false, false),
+  "time/now_unix_ns": descriptor(true, false, false),
+  "random/uuid": descriptor(true, false, false),
+  env: descriptor(true, false, false),
+  "stdio/stdout": descriptor(false, true, false),
+  "stdio/stderr": descriptor(false, true, false),
+  "log/{level}": descriptor(false, true, false),
+};
+
+const SERVER = {
+  requests: "read: next mailbox event (blocking)",
+  responses: "write responses/{token}",
+};
+const TIME = {
+  now: "read: ISO 8601 UTC, millisecond precision",
+  now_unix_ns: "read: nanoseconds since the unix epoch",
+  monotonic: "read: nanoseconds since block start",
+  zone: "read: the time zone (UTC)",
+  after: "read after/{ms}: wait ms milliseconds (blocking)",
+};
+const RANDOM = {
+  uuid: "read: a random v4 uuid",
+  int: "read: a random signed 64-bit integer",
+  bytes: "read bytes/{n}: n random bytes (n <= 1MiB)",
+};
+const LOG = {
+  debug: "write: a debug log line",
+  info: "write: an info log line",
+  warn: "write: a warning log line",
+  error: "write: an error log line",
+};
+const STDIO = {
+  stdin: "read: the next input line (blocking)",
+  stdout: "write: text to standard output",
+  stderr: "write: text to standard error",
+};
+
+const unwired = (path: string): StoreError =>
+  new StoreError(
+    status.PERMISSION_DENIED,
+    `path is not wired into this namespace: ${path}`,
+  );
+
+const withinIso = (path: string): boolean =>
+  path === "iso" || path.startsWith("iso/");
+
 export class IsoStore implements HostStore {
+  readonly block: string;
   readonly args: string[];
   readonly env: Record<string, string>;
   readonly responses = new Map<number, unknown>();
@@ -58,6 +186,7 @@ export class IsoStore implements HostStore {
   private nextResponse = 0;
 
   constructor(options: IsoStoreOptions = {}) {
+    this.block = options.block ?? "block";
     this.args = options.args ?? [];
     this.env = options.env ?? {};
     this.mailbox = options.mailbox;
@@ -65,6 +194,11 @@ export class IsoStore implements HostStore {
     this.onStdio = options.onStdio;
     this.onLog = options.onLog;
     this.sources = options.sources;
+  }
+
+  /// The block's identity, as iso/self/id answers it.
+  get id(): string {
+    return `block:${this.block}`;
   }
 
   /// Queue a server-protocol request (batch mode): mints the
@@ -82,6 +216,7 @@ export class IsoStore implements HostStore {
   }
 
   read(path: string): StoreValue | undefined {
+    if (!withinIso(path)) throw unwired(path);
     // Numeric arguments are arguments: a non-numeric one is malformed
     // regardless of state (the native surface's invalid_argument).
     const argument = path.match(/^iso\/(random\/bytes|time\/after)\/([^/]+)$/);
@@ -95,36 +230,110 @@ export class IsoStore implements HostStore {
     }
     const randomBytes = path.match(/^iso\/random\/bytes\/(\d+)$/);
     if (randomBytes !== null) {
-      const n = Number(randomBytes[1]);
-      if (n > 1 << 20) {
+      // Exact whatever its length: a count past the limit, however many
+      // digits, is the limit (as natively).
+      const n = BigInt(randomBytes[1] ?? "0");
+      if (n > BigInt(MAX_RANDOM_BYTES)) {
         throw new StoreError(
           status.RESOURCE_LIMIT,
           "random/bytes limited to 1MiB",
         );
       }
-      if (this.sources !== undefined) return this.sources.entropyBytes(n);
-      const bytes = new Uint8Array(n);
+      // A byte string, as natively: its transcript form is an array of
+      // numbers, and plain JSON cannot carry it to a guest.
+      if (this.sources !== undefined) {
+        return Uint8Array.from(this.sources.entropyBytes(Number(n)));
+      }
+      const bytes = new Uint8Array(Number(n));
       crypto.getRandomValues(bytes);
-      return Array.from(bytes);
+      return bytes;
     }
     const after = path.match(/^iso\/time\/after\/(\d+)$/);
-    if (after !== null && this.sources !== undefined) {
-      // Simulation semantics under the virtual clock: the wait
-      // completes at once, having advanced virtual time.
-      const ms = Number(after[1]);
-      this.sources.advanceAfter(ms);
-      return ms;
+    if (after !== null) {
+      const ms = BigInt(after[1] ?? "0");
+      if (ms > MAX_AFTER_MS) {
+        throw new StoreError(status.INVALID_ARGUMENT, AFTER_TOO_LONG);
+      }
+      if (this.sources !== undefined) {
+        // Simulation semantics under the virtual clock: the wait
+        // completes at once, having advanced virtual time.
+        this.sources.advanceAfter(ms);
+      } else {
+        // Live: really wait, as the native surface does.
+        sleepSync(Number(ms));
+      }
+      // Below MAX_AFTER_MS, so exact as a number.
+      return Number(ms);
+    }
+    const env = path.match(/^iso\/env\/([^/]+)$/);
+    if (env !== null) {
+      const name = env[1] ?? "";
+      return Object.hasOwn(this.env, name) ? this.env[name] : undefined;
     }
     switch (path) {
+      // Every section the directory lists reads as a map (spec 04): the
+      // values where reading a child has no effect, the native runtime's
+      // child descriptions where it would consume an input or park.
+      case "iso":
+        return { ...SECTIONS };
+      case "iso/server":
+        return { ...SERVER };
+      case "iso/execution":
+        return { ...EXECUTION };
+      case "iso/execution/budget":
+        // Per-host data: this host keeps no call, event or reply budgets
+        // and meters no fuel, so its view holds only the scope. (The
+        // native view adds calls, events, replies, execution, units.)
+        return { scope: "instance" };
+      case "iso/capabilities":
+        // This host wires no mounts into the namespace.
+        return [];
+      case "iso/meta":
+        return structuredClone(META);
+      case "iso/time":
+        return { ...TIME };
+      case "iso/random":
+        return { ...RANDOM };
+      case "iso/log":
+        return { ...LOG };
+      case "iso/stdio":
+        return { ...STDIO };
+      case "iso/timers":
+        // This host arms no mailbox timers.
+        return {};
+      case "iso/shutdown":
+        // This host's shutdown is the mailbox's null; it is never
+        // requested through the surface, so there is no mode either.
+        return { requested: false };
+      case "iso/shutdown/requested":
+        return false;
       case "iso/server/requests":
         // The built-in queue serves batch mode: drain, then null — the
         // shutdown signal — so the guest exits cleanly when done.
         return this.mailbox ? this.mailbox() : (this.queue.shift() ?? null);
+      case "iso/self": {
+        // As natively: id, state, args, and the declared interface once
+        // there is one (this host records no last_error).
+        const self: Record<string, unknown> = {
+          id: this.id,
+          args: this.args,
+          state: "running",
+        };
+        if (this.interface !== undefined) self["interface"] = this.interface;
+        return self;
+      }
+      case "iso/self/id":
+        return this.id;
+      case "iso/self/state":
+        return "running";
       case "iso/self/args":
         return this.args;
+      case "iso/self/interface":
+        return this.interface;
       case "iso/env":
         return this.env;
       case "iso/time/now":
+        // Millisecond ISO 8601 UTC with a Z — the format both hosts pin.
         return this.sources?.nowIso() ?? new Date().toISOString();
       case "iso/time/now_unix_ns":
         // Nanoseconds exceed 2^53; RawJson keeps the integer exact.
@@ -142,22 +351,27 @@ export class IsoStore implements HostStore {
         return this.sources?.uuid() ?? crypto.randomUUID();
       case "iso/random/int": {
         if (this.sources !== undefined) return this.sources.int();
-        const words = new Uint32Array(2);
-        crypto.getRandomValues(words);
-        // A safe integer, so the JSON rendering is exact.
-        return ((words[0] ?? 0) % 0x200000) * 0x100000000 + (words[1] ?? 0);
+        // The full signed 64-bit range, as native: eight random bytes,
+        // little-endian, as an i64 — RawJson keeps it exact.
+        const bytes = new Uint8Array(8);
+        crypto.getRandomValues(bytes);
+        let word = 0n;
+        for (let i = 7; i >= 0; i -= 1) {
+          word = (word << 8n) | BigInt(bytes[i] ?? 0);
+        }
+        return new RawJson(BigInt.asIntN(64, word).toString());
       }
       default:
         // Unknown paths under the mounted iso surface are absent — the
-        // store convention, and the native runtime's answer; only
-        // non-iso paths are unwired-namespace denials. The two hosts
-        // must agree, or a recording made on one diverges on the other.
-        if (path.startsWith("iso/")) return undefined;
-        throw new StoreError(status.PERMISSION_DENIED, `not wired: ${path}`);
+        // store convention, and the native runtime's answer. The two
+        // hosts must agree, or a recording made on one diverges on the
+        // other.
+        return undefined;
     }
   }
 
   write(path: string, value: StoreValue): string {
+    if (!withinIso(path)) throw unwired(path);
     const response = path.match(/^iso\/server\/responses\/(\d+)$/);
     if (response !== null) {
       const id = Number(response[1]);
@@ -170,8 +384,8 @@ export class IsoStore implements HostStore {
       this.onStdio?.(stdio[1], String(value));
       return path;
     }
-    const log = path.match(/^iso\/log\/(\w+)$/);
-    if (log !== null && log[1] !== undefined) {
+    const log = path.match(/^iso\/log\/([^/]+)$/);
+    if (log !== null && log[1] !== undefined && LOG_LEVELS.has(log[1])) {
       this.onLog?.(log[1], value);
       return path;
     }
@@ -183,7 +397,10 @@ export class IsoStore implements HostStore {
         this.shutdownComplete = value;
         return path;
       default:
-        throw new StoreError(status.PERMISSION_DENIED, `not wired: ${path}`);
+        throw new StoreError(
+          status.PERMISSION_DENIED,
+          `iso path is not writable: ${path}`,
+        );
     }
   }
 }

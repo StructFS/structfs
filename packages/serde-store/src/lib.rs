@@ -7,7 +7,8 @@
 //!   profile and [`Limits`] selection
 //! - [`Value`] ⇄ serde conversions ([`to_value`], [`from_value`]) and
 //!   [`Value`] ⇄ `serde_json::Value` conversions ([`value_to_json`],
-//!   [`json_to_value`])
+//!   [`json_to_value`]), each bounded by [`Limits::default`] or, through its
+//!   `_with_limits` form, by the caller's [`Limits`]
 //!
 //! # Lossless values
 //!
@@ -37,6 +38,13 @@
 //! | Read, parsed records only | `read_typed` | `read_typed_async` | `read_typed_detached` |
 //! | Write | `write_typed` | `write_typed_async` | `write_typed_detached` |
 //! | Read children, typed | `read_children_typed` | — | — |
+//!
+//! Every operation also has a `_with_limits` form (`read_as_with_limits`,
+//! `read_typed_async_with_limits`, `write_typed_detached_with_limits`, …)
+//! that takes the [`Limits`] for the Value ⇄ Rust conversion. The plain forms
+//! use [`Limits::default`]. A codec's own limits
+//! ([`ValueCodec::with_limits`]) bound only the parse of a raw record, so a
+//! caller raising bounds for large documents raises both.
 //!
 //! Only the sync flavour enumerates children, because only
 //! [`Reader`] has `read_children`; the async and detached core traits have no
@@ -74,6 +82,8 @@
 //! Use `AsyncTypedReader`/`AsyncTypedWriter` for borrowing futures, or
 //! `DetachedTypedReader`/`DetachedTypedWriter` for independent operations.
 
+#![warn(missing_docs)]
+
 pub use bytes::Bytes;
 
 mod cbor_profile;
@@ -89,10 +99,14 @@ pub use codec::{
     transcode, CborCodec, CodecProfile, FlexbuffersCodec, JsonCodec, MultiCodec, ValueCodec,
     ValueJsonCodec,
 };
-pub use convert::{from_value, json_to_value, to_value, value_to_json};
+pub use convert::{
+    json_to_value, json_to_value_with_limits, value_to_json, value_to_json_with_limits,
+};
 pub use limits::Limits;
 pub use typed::{TypedReader, TypedWriter};
-pub use value_serde::{from_value_with_limits, to_value_with_limits, ExplicitOption};
+pub use value_serde::{
+    from_value, from_value_with_limits, to_value, to_value_with_limits, ExplicitOption,
+};
 
 // Core types re-exported for convenience, so a caller that only needs typed
 // access does not also have to name `structfs-core-store`. Deliberately

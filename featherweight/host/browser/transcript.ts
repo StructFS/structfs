@@ -13,13 +13,16 @@
 // rides beside the answer as the divergence check, and replay fails
 // loudly — with the entry index — at the first divergence.
 //
+// Every line is canonical JSON — keys sorted recursively in UTF-8 byte
+// order, as the native runtime's BTreeMap-backed serde renders them —
+// so the same answers make the same bytes on either host.
+//
 // Numeric fidelity: found values that are integers beyond 2^53 (the
 // nanosecond clock) are preserved through JSON.parse source access and
-// served to the guest as RawJson, byte-for-byte. Digests are computed
-// only for payloads whose rendering is unambiguous across hosts
-// (strings, booleans, null, safe integers, RawJson); for anything else
-// the digest is omitted, and replay compares digests only when both
-// sides have one — degraded gracefully rather than falsely divergent.
+// served to the guest as RawJson, byte-for-byte; floats stay floats
+// (JsonFloat) and render as serde_json renders them (spec 12). Every
+// write carries a payload digest both hosts compute identically; replay
+// still compares digests only when both sides have one.
 
 import {
   knownLabel,
@@ -27,11 +30,13 @@ import {
   statusOfLabel as statusOf,
 } from "./errors.ts";
 import { fnv1a64Hex } from "./hash.ts";
+import { MAX_AFTER_MS } from "./determinism.ts";
 import {
+  canonicalText,
+  JsonFloat,
   RawJson,
   status,
   StoreError,
-  valueText,
   type ErrorDetail,
   type HostStore,
   type StoreValue,
@@ -107,67 +112,44 @@ const toStoreError = (failed: TranscriptError): StoreError => {
   return new StoreError(code, message, detail);
 };
 
-/// Whether a payload's JSON rendering is unambiguous across hosts —
-/// the precondition for a cross-host-comparable digest.
-const unambiguous = (value: StoreValue): boolean =>
-  value instanceof RawJson ||
-  value === null ||
-  typeof value === "string" ||
-  typeof value === "boolean" ||
-  (typeof value === "number" && Number.isSafeInteger(value));
-
-/// The write-payload digest, over the Record envelope the native
-/// runtime hashes; undefined when the rendering could differ by host.
+/// The write-payload digest, over the Record envelope the native runtime
+/// hashes (`{"parsed":<value>}` in canonical form). Every payload now has
+/// one rendering on both hosts — floats keep their float-ness
+/// (`JsonFloat`) and render as serde_json renders them, integers past 2^53
+/// stay exact (`RawJson`), maps sort their keys — so every write carries a
+/// digest the other host computes identically. (Still typed `| undefined`:
+/// a reader must accept entries without one.)
 export function digestOf(value: StoreValue): string | undefined {
-  if (!unambiguous(value)) return undefined;
-  return fnv1a64Hex(`{"parsed":${valueText(value)}}`);
+  return fnv1a64Hex(`{"parsed":${canonicalText(value)}}`);
 }
 
-/// The found-answer envelope for a recorded value, as JSON text —
-/// RawJson spliced verbatim so exact renderings survive.
-const foundText = (value: StoreValue): string =>
-  `{"found":{"parsed":${valueText(value)}}}`;
-
-/// Serialize entries to the JSONL the native runtime reads and writes.
+/// Serialize entries to the JSONL the native runtime reads and writes,
+/// in canonical form (structfs-host.ts `canonicalText`): every object's
+/// keys sorted as the native BTreeMap sorts them — the entry's own
+/// (`answer`, `op`, `path`, `wrote`), the failed error's, and those of
+/// any map inside a found value — with RawJson spliced verbatim. A
+/// recording made here is byte-identical to one the native host makes
+/// of the same answers.
 export function toJsonl(entries: readonly TranscriptEntry[]): string {
-  return entries
-    .map((entry) => {
-      const pieces: string[] = [
-        `"op":${JSON.stringify(entry.op)}`,
-        `"path":${JSON.stringify(entry.path)}`,
-      ];
-      const found =
-        typeof entry.answer === "object" && "found" in entry.answer
-          ? entry.answer.found
-          : undefined;
-      if (found !== undefined && "parsed" in found) {
-        pieces.push(`"answer":${foundText(found.parsed)}`);
-      } else {
-        pieces.push(`"answer":${JSON.stringify(entry.answer)}`);
-      }
-      if (entry.wrote !== undefined) {
-        pieces.push(`"wrote":${JSON.stringify(entry.wrote)}`);
-      }
-      return `{${pieces.join(",")}}`;
-    })
-    .join("\n");
+  return entries.map((entry) => canonicalText(entry)).join("\n");
 }
 
-/// Parse JSONL entries, preserving exact renderings of found values
-/// that JSON.parse would mangle (integers beyond 2^53) as RawJson.
+/// Parse JSONL entries, preserving what JSON.parse would lose: a float
+/// stays a float (`1.0` → `JsonFloat`, which renders back as `1.0`), and an
+/// integer JSON.parse would round (beyond 2^53) stays exact as RawJson —
+/// anywhere in a line.
 export function fromJsonl(text: string): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   for (const [index, line] of text.split("\n").entries()) {
     if (line.trim() === "") continue;
     let entry: TranscriptEntry;
     try {
-      entry = JSON.parse(line, function (key, value: unknown, context?: { source?: string }) {
-        if (
-          key === "parsed" &&
-          typeof value === "number" &&
-          context?.source !== undefined &&
-          context.source !== String(value)
-        ) {
+      entry = JSON.parse(line, function (_key, value: unknown, context?: { source?: string }) {
+        if (typeof value !== "number" || context?.source === undefined) {
+          return value;
+        }
+        if (/[.eE]/.test(context.source)) return new JsonFloat(value);
+        if (!Number.isSafeInteger(value) || context.source !== String(value)) {
           return new RawJson(context.source);
         }
         return value;
@@ -247,6 +229,80 @@ export class RecordingStore implements HostStore {
       throw error;
     }
   }
+
+  /// Record a refusal that happened before the store saw the operation
+  /// (a payload the boundary decoder rejected): the refusal is the
+  /// answer, and there is no payload to digest.
+  recordRefusal(op: "read" | "write", path: string, error: unknown): void {
+    this.entries.push({ op, path, answer: { failed: toTranscriptError(error) } });
+  }
+}
+
+/// What a seek's replayed prefix consumed from the seeded sources —
+/// what the live sources must be fast-forwarded past before handoff so
+/// the continuation draws exactly what a straight run would have.
+export interface PreambleProfile {
+  /// splitmix64 words the prefix drew from `iso/random`.
+  entropyWords: number;
+  /// Virtual-clock ticks (1ms each) the prefix consumed from `iso/time` —
+  /// exact past 2^53 (a long virtual wait), saturating like the native
+  /// u64 count.
+  clockTicks: bigint;
+}
+
+const U64_MAX = 2n ** 64n - 1n;
+const MAX_ENTROPY_BYTES = 1 << 20;
+
+/// The native runtime's preamble rules, over the (truncated) prefix:
+/// each read answered `found` of `iso/random/uuid` draws 2 words,
+/// `iso/random/int` 1, `iso/random/bytes/{n}` ceil(n/8);
+/// `iso/time/now`, `now_unix_ns` and `monotonic` consume 1 tick, and
+/// `iso/time/after/{ms}` consumes `ms` ticks. Refusals and absences
+/// consumed nothing.
+export function preambleProfile(
+  entries: readonly TranscriptEntry[],
+): PreambleProfile {
+  const profile: PreambleProfile = { entropyWords: 0, clockTicks: 0n };
+  // Each answer counts at most what a found answer can have consumed
+  // (1 MiB of entropy, a MAX_AFTER_MS wait) — the native bounds — so a
+  // hostile transcript can neither overflow the count nor make the
+  // fast-forward spin. A number that does not parse counts nothing.
+  const tick = (by: bigint): void => {
+    const sum = profile.clockTicks + by;
+    profile.clockTicks = sum > U64_MAX ? U64_MAX : sum;
+  };
+  for (const entry of entries) {
+    if (entry.op !== "read") continue;
+    if (typeof entry.answer !== "object" || !("found" in entry.answer)) {
+      continue;
+    }
+    const [root, section, leaf, argument, ...rest] = entry.path.split("/");
+    if (root !== "iso" || rest.length > 0) continue;
+    const count =
+      argument !== undefined && /^\d+$/.test(argument) && BigInt(argument) <= U64_MAX
+        ? BigInt(argument)
+        : argument === undefined
+          ? undefined
+          : 0n;
+    if (section === "random") {
+      if (argument === undefined && leaf === "uuid") profile.entropyWords += 2;
+      else if (argument === undefined && leaf === "int") profile.entropyWords += 1;
+      else if (leaf === "bytes" && count !== undefined) {
+        const n = count > BigInt(MAX_ENTROPY_BYTES) ? MAX_ENTROPY_BYTES : Number(count);
+        profile.entropyWords += Math.ceil(n / 8);
+      }
+    } else if (section === "time") {
+      if (
+        argument === undefined &&
+        (leaf === "now" || leaf === "now_unix_ns" || leaf === "monotonic")
+      ) {
+        tick(1n);
+      } else if (leaf === "after" && count !== undefined) {
+        tick(count > MAX_AFTER_MS ? MAX_AFTER_MS : count);
+      }
+    }
+  }
+  return profile;
 }
 
 /// Options for [`ReplayingStore`]: a seek replays only `until` entries

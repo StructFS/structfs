@@ -83,32 +83,52 @@ impl Drop for Rollback {
         if started.is_empty() {
             return;
         }
-        let join = |_cancel| async move {
-            for task in started {
-                task.await
-                    .map_err(|e| Error::store("runtime", "rollback", e.to_string()))?;
-            }
-            Ok(())
-        };
-        match self
-            .ctx
-            .cleanup
-            .owner(structfs_service::OwnerLimits::default().with_resources(1))
-        {
-            Ok(owner) => {
-                if let Err(error) = owner.handle().spawn(join) {
-                    tracing::warn!(%error, "could not supervise a failed instantiation's tasks");
+        self.ctx
+            .supervise("a failed instantiation's tasks", |_cancel| async move {
+                for task in started {
+                    task.await
+                        .map_err(|e| Error::store("runtime", "rollback", e.to_string()))?;
                 }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "cleanup supervisor full; joining unsupervised");
-                self.ctx.handle.spawn(async move {
-                    let _ = join(structfs_service::handles::CancelToken::new()).await;
-                });
-            }
-        }
+                Ok(())
+            });
     }
 }
+
+/// An asynchronous instantiation still running on the blocking pool. If
+/// its future is dropped first, the instance it produces is shut down
+/// under the cleanup supervisor instead of being leaked running.
+struct PendingInstantiation {
+    ctx: Arc<RtCtx>,
+    task: Option<tokio::task::JoinHandle<Result<Arc<AssemblyInstance>>>>,
+}
+
+impl Drop for PendingInstantiation {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        self.ctx
+            .supervise("an abandoned instantiation", |_cancel| async move {
+                let Ok(Ok(instance)) = task.await else {
+                    // A failed instantiation already rolled itself back.
+                    return Ok(());
+                };
+                let report = instance.shutdown(ABANDONED_SHUTDOWN_TIMEOUT).await;
+                if report.complete() {
+                    Ok(())
+                } else {
+                    Err(Error::deadline_exceeded(format!(
+                        "abandoned assembly '{}' left {} blocks unjoined",
+                        instance.name,
+                        report.remaining.len()
+                    )))
+                }
+            });
+    }
+}
+
+/// How long an abandoned instantiation's assembly gets to stop.
+const ABANDONED_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl RuntimeInner {
     /// Load a wasm artifact through the registered binding loaders.
@@ -150,6 +170,34 @@ impl RuntimeInner {
             turnstile.launch();
         }
         instance
+    }
+
+    /// [`RuntimeInner::instantiate`] without blocking the calling task:
+    /// definition files are read and parsed, artifacts loaded and compiled,
+    /// on the blocking pool. Cancel-safe: if this future is dropped before
+    /// the instantiation finishes, whatever it produced is shut down under
+    /// the cleanup supervisor rather than left running unowned.
+    pub(crate) async fn instantiate_async(
+        self: &Arc<Self>,
+        def: &AssemblyDef,
+        imports: HashMap<String, HostStore>,
+        base_dir: &std::path::Path,
+    ) -> Result<Arc<AssemblyInstance>> {
+        let inner = self.clone();
+        let def = def.clone();
+        let base_dir = base_dir.to_path_buf();
+        let task = self
+            .ctx
+            .handle
+            .spawn_blocking(move || inner.instantiate(&def, imports, &base_dir));
+        let mut pending = PendingInstantiation {
+            ctx: self.ctx.clone(),
+            task: Some(task),
+        };
+        let joined = pending.task.as_mut().expect("just set").await;
+        // Finished either way: nothing is left for the drop guard to reap.
+        pending.task = None;
+        joined.map_err(|e| RuntimeError::task_failed("instantiation", e))?
     }
 
     fn instantiate_scoped(
@@ -280,6 +328,10 @@ impl RuntimeInner {
             .expect("validated by AssemblyDef")
             .clone();
         let siblings: Vec<Arc<BlockCell>> = cells.values().cloned().collect();
+        let spawned: super::SpawnedChildren = Arc::default();
+        // A definition built or edited in code skips the parser's checks;
+        // overlapping mounts are refused here before anything registers.
+        def.validate_wiring()?;
 
         // Build each startable block's wiring and register its runtime.
         for (name, driver) in drivers {
@@ -314,6 +366,7 @@ impl RuntimeInner {
                     stdio_kind: block_def.stdio.clone(),
                     spawn: block_def.spawn,
                     base_dir: base_dir.to_path_buf(),
+                    spawned: spawned.clone(),
                     transcript_key: keys[&name].clone(),
                     task: Mutex::new(None),
                 }),
@@ -347,6 +400,7 @@ impl RuntimeInner {
             public,
             children,
             claims,
+            spawned,
         }))
     }
 }

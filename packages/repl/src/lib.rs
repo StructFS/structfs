@@ -19,8 +19,8 @@
 //! - Read and write JSON data at any path, and list children with `ls`
 //! - Tab completion for commands
 //! - Syntax highlighting for JSON input
-//! - Vi mode support (`--vi`/`--emacs`, else STRUCTFS_EDIT_MODE, EDITOR, or
-//!   the inputrc's `set editing-mode`)
+//! - Vi mode support (`--vi`/`--emacs`, else STRUCTFS_EDIT_MODE, the
+//!   inputrc's `set editing-mode`, or a vi-family EDITOR)
 //! - Command history
 //!
 //! ## Usage
@@ -53,7 +53,7 @@ pub mod store_context;
 // Re-exports
 pub use host::{EditMode, TerminalHost};
 pub use io::{ExitReason, IoError, IoHost, Output, PromptConfig, Signal};
-pub use mounts::{CoreReplStoreFactory, MountConfig};
+pub use mounts::{ConfinedReplStoreFactory, CoreReplStoreFactory, MountConfig};
 pub use repl::ReplCore;
 pub use store_context::StoreContext;
 

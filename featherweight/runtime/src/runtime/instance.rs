@@ -24,6 +24,22 @@ pub struct AssemblyInstance {
     /// Transcript-key claims made for this subtree, so a failed parent
     /// instantiation can release them.
     pub(super) claims: Vec<KeyClaim>,
+    /// Assemblies this assembly's blocks spawned through `iso/proc`, so
+    /// one shutdown deadline covers them too.
+    pub(super) spawned: SpawnedChildren,
+}
+
+/// The assemblies an assembly's blocks spawned, held weakly: a released
+/// handle's child is shut down by its release, not kept alive here.
+pub(crate) type SpawnedChildren = Arc<std::sync::Mutex<Vec<std::sync::Weak<AssemblyInstance>>>>;
+
+/// Record a spawned child, first dropping the entries of children already
+/// gone, so a block that spawns and releases in a loop keeps the list at
+/// its live children rather than growing it without bound.
+pub(crate) fn register_spawned(registry: &SpawnedChildren, child: &Arc<AssemblyInstance>) {
+    let mut spawned = registry.lock().unwrap_or_else(|e| e.into_inner());
+    spawned.retain(|child| child.strong_count() > 0);
+    spawned.push(Arc::downgrade(child));
 }
 
 impl std::fmt::Debug for AssemblyInstance {
@@ -103,12 +119,45 @@ impl AssemblyInstance {
             .ok_or_else(|| Error::invalid_argument(format!("no block '{name}' in this assembly")))
     }
 
+    /// Every cell of this assembly and its nested children, once each. A
+    /// nested child's public cell doubles as this assembly's cell for the
+    /// nesting block, so it is listed by identity, not by position.
     pub(super) fn all_cells(&self) -> Vec<Arc<BlockCell>> {
-        let mut cells: Vec<_> = self.cells.values().cloned().collect();
-        for child in &self.children {
-            cells.extend(child.all_cells());
-        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cells = Vec::new();
+        self.collect_cells(&mut seen, &mut cells);
         cells
+    }
+
+    fn collect_cells(
+        &self,
+        seen: &mut std::collections::BTreeSet<crate::block::BlockId>,
+        cells: &mut Vec<Arc<BlockCell>>,
+    ) {
+        for cell in self.cells.values() {
+            if seen.insert(cell.id.clone()) {
+                cells.push(cell.clone());
+            }
+        }
+        for child in &self.children {
+            child.collect_cells(seen, cells);
+        }
+    }
+
+    /// The live assemblies this subtree's blocks spawned through `iso/proc`.
+    pub(super) fn spawned_children(&self) -> Vec<Arc<AssemblyInstance>> {
+        let mut live: Vec<Arc<AssemblyInstance>> = {
+            let mut spawned = self.spawned.lock().unwrap_or_else(|e| e.into_inner());
+            spawned.retain(|child| child.strong_count() > 0);
+            spawned
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect()
+        };
+        for child in &self.children {
+            live.extend(child.spawned_children());
+        }
+        live
     }
 
     pub(super) fn provider_owners(&self) -> Vec<structfs_service::OwnerHandle> {

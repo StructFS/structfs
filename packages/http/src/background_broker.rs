@@ -1,16 +1,17 @@
 //! The background HTTP broker: write queues a request that starts at once.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use structfs_core_store::{
     DetachedReader, DetachedWriter, Error, Path, PathComponent, Reader, Record, Writer,
 };
-use structfs_service::handles::HandleStore;
+use structfs_service::handles::{HandleConfig, HandleStore};
 
-use crate::broker_common::{read_surface, BrokerKind, HandleMeta, RequestId, OUTSTANDING_PREFIX};
+use crate::broker_common::{
+    read_surface, BrokerKind, BrokerLimits, HandleMeta, RequestId, OUTSTANDING_PREFIX,
+};
 use crate::executor::{BlockingHttpExecutor, BlockingReqwestExecutor};
-use crate::handle_broker::{Execution, HttpBrokerProtocol};
+use crate::handle_broker::{Execution, HttpBrokerProtocol, Pool};
 
 /// HTTP broker whose requests execute on background threads.
 ///
@@ -23,7 +24,8 @@ use crate::handle_broker::{Execution, HttpBrokerProtocol};
 ///
 /// The name says *background*, not *async*, because the store itself is
 /// synchronous: it implements [`Reader`]/[`Writer`], not the async traits.
-/// The async counterpart is [`crate::streaming::AsyncHttpExecutor`].
+/// The async counterpart is `streaming::AsyncHttpExecutor` (the
+/// `streaming` feature).
 ///
 /// ## Path Structure
 ///
@@ -44,6 +46,19 @@ use crate::handle_broker::{Execution, HttpBrokerProtocol};
 /// another Tokio runtime — call it from ordinary or blocking threads, which
 /// is where sync stores run. The default executor additionally builds a
 /// blocking reqwest client, which panics if *constructed* inside a runtime.
+///
+/// # Limits
+///
+/// [`BrokerLimits`] bounds the broker explicitly (see
+/// [`BackgroundHttpBrokerStore::with_limits`]): at most `max_handles` live
+/// handles (256 by default; queuing another is `Overloaded`), and at most
+/// `max_in_flight` requests executing at once (16 by default) on the owned
+/// runtime's blocking pool — further requests wait for a slot without a
+/// thread. Releasing a handle abandons its request: one still waiting never
+/// runs, and one already executing finishes in the background (bounded by
+/// the executor's timeout) with its result discarded; the release itself
+/// returns at once. Dropping the broker likewise does not wait for
+/// executing requests.
 ///
 /// # Examples
 ///
@@ -66,9 +81,12 @@ use crate::handle_broker::{Execution, HttpBrokerProtocol};
 /// # }
 /// ```
 pub struct BackgroundHttpBrokerStore<E: BlockingHttpExecutor + 'static = BlockingReqwestExecutor> {
-    runtime: tokio::runtime::Runtime,
+    /// Always `Some` until `drop`, which shuts it down without waiting for
+    /// abandoned blocking calls.
+    runtime: Option<tokio::runtime::Runtime>,
     store: HandleStore<HttpBrokerProtocol<E>>,
     timeout: Duration,
+    limits: BrokerLimits,
 }
 
 impl BackgroundHttpBrokerStore<BlockingReqwestExecutor> {
@@ -97,19 +115,40 @@ impl<E: BlockingHttpExecutor + 'static> BackgroundHttpBrokerStore<E> {
     /// `timeout` is recorded for [`BackgroundHttpBrokerStore::timeout`];
     /// enforcing it is the executor's job.
     pub fn with_executor(executor: E, timeout: Duration) -> Result<Self, crate::Error> {
+        Self::with_limits(executor, timeout, BrokerLimits::default())
+    }
+
+    /// Create a background broker over a custom executor with explicit
+    /// limits; see the type docs.
+    pub fn with_limits(
+        executor: E,
+        timeout: Duration,
+        limits: BrokerLimits,
+    ) -> Result<Self, crate::Error> {
+        let max_in_flight = limits.max_in_flight.max(1);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
+            .max_blocking_threads(max_in_flight)
             .enable_all()
             .build()
             .map_err(|e| crate::Error::Runtime {
                 message: e.to_string(),
             })?;
+        let protocol = HttpBrokerProtocol {
+            execution: Execution::Pooled(Pool::new(
+                executor,
+                runtime.handle().clone(),
+                max_in_flight,
+            )),
+        };
+        let config = HandleConfig::default()
+            .with_handles(limits.max_handles)
+            .with_max_handles(limits.max_handles);
         Ok(Self {
-            runtime,
-            store: HandleStore::new(HttpBrokerProtocol {
-                execution: Execution::Threaded(Arc::new(executor)),
-            }),
+            runtime: Some(runtime),
+            store: HandleStore::with_config(protocol, config),
             timeout,
+            limits,
         })
     }
 
@@ -118,9 +157,17 @@ impl<E: BlockingHttpExecutor + 'static> BackgroundHttpBrokerStore<E> {
         self.timeout
     }
 
+    /// The limits this broker enforces.
+    pub fn limits(&self) -> BrokerLimits {
+        self.limits
+    }
+
     /// Drive a detached-store operation to completion on the owned runtime.
     fn block_on<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
-        self.runtime.block_on(fut)
+        self.runtime
+            .as_ref()
+            .expect("the runtime lives until drop")
+            .block_on(fut)
     }
 
     fn handle_meta(&self, id: RequestId) -> Option<HandleMeta> {
@@ -180,6 +227,17 @@ impl<E: BlockingHttpExecutor + 'static> Writer for BackgroundHttpBrokerStore<E> 
             "Invalid write path '{}'. Write to root to queue a request, or write null to outstanding/{{id}} to delete.",
             to
         )))
+    }
+}
+
+impl<E: BlockingHttpExecutor + 'static> Drop for BackgroundHttpBrokerStore<E> {
+    fn drop(&mut self) {
+        // Dropping a runtime waits for its running blocking calls; an
+        // abandoned request may take up to the executor's timeout, and the
+        // broker must not hold its owner hostage to it.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
     }
 }
 

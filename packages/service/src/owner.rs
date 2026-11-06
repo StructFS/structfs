@@ -1,5 +1,5 @@
 //! Explicit ownership and a retained, bounded cleanup supervisor.
-use crate::handles::{CancelToken, Gate};
+use crate::handles::{CancelToken, Gate, OwnerKey};
 use crate::next_id;
 use std::{
     collections::BTreeMap,
@@ -13,15 +13,23 @@ use structfs_core_store::Error;
 type Cleanup = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = Result<(), Error>> + Send>> + Send>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ResourceId(u64);
+/// What an owner resource is, as its [`CloseReport`] names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ResourceKind {
+    /// Work started with [`OwnerHandle::spawn`].
     Task,
+    /// A provider call in flight through an owned service.
     Provider,
+    /// A registration whose cleanup undoes an installation (an owned mount).
     Registration,
+    /// Retained bytes or state the cleanup releases.
     Retained,
+    /// A nested owner ([`OwnerHandle::child`]).
     Child,
     /// A [`crate::handles::HandleStore`] handle whose cleanup the owner joins.
+    /// Asynchronous handle opens go through a handle store, which registers
+    /// this kind at the protocol's admission point.
     Handle,
 }
 #[derive(Clone, Copy, Debug)]
@@ -86,7 +94,10 @@ struct State {
     failures: u64,
 }
 struct Inner {
+    /// Diagnostic only; may repeat once the shared id counter saturates.
     id: u64,
+    /// Authority: unique for the life of the process (see [`OwnerKey`]).
+    key: OwnerKey,
     limits: OwnerLimits,
     state: Mutex<State>,
     cancel: CancelToken,
@@ -232,6 +243,7 @@ impl CleanupSupervisor {
         }
         let inner = Arc::new(Inner {
             id: next_id(),
+            key: OwnerKey::mint()?,
             limits,
             runtime: self.runtime.clone(),
             gate: Gate::new(),
@@ -357,8 +369,17 @@ impl Drop for Owner {
 #[derive(Clone)]
 pub struct OwnerHandle(Arc<Inner>);
 impl OwnerHandle {
+    /// A diagnostic id for logs and reports. Not authority: it comes from a
+    /// counter shared with call ids that saturates rather than fail, so it
+    /// may repeat. Compare owners by [`OwnerHandle::key`].
     pub fn id(&self) -> u64 {
         self.0.id
+    }
+    /// This owner's identity: unique among every owner the process creates,
+    /// and the owner half of a handle store's
+    /// [`Principal`](crate::handles::Principal).
+    pub fn key(&self) -> OwnerKey {
+        self.0.key
     }
     /// Close admissions and request cleanup of every resource. Non-blocking.
     pub fn close(&self) {
@@ -427,76 +448,6 @@ impl OwnerHandle {
         Ok(Reservation {
             inner: self.0.clone(),
             id: self.insert(kind, bytes, None, CancelToken::new())?.0,
-        })
-    }
-    /// Reserve cleanup before starting an asynchronous handle open. Once started,
-    /// the open is observed to completion even if delivery is abandoned. The
-    /// opener returns the public value and its host-owned release callback.
-    /// An opener returning Err must already have released any partial resources.
-    pub async fn open<T, F, Fut, C, CFut>(
-        &self,
-        bytes: usize,
-        open: F,
-    ) -> Result<OwnedResource<T>, Error>
-    where
-        T: Send + 'static,
-        F: FnOnce(CancelToken) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(T, C), Error>> + Send + 'static,
-        C: FnOnce() -> CFut + Send + 'static,
-        CFut: Future<Output = Result<(), Error>> + Send + 'static,
-    {
-        let (task_send, task_recv) = tokio::sync::oneshot::channel::<
-            tokio::task::JoinHandle<Option<(Arc<Mutex<Option<T>>>, C)>>,
-        >();
-        let registration =
-            self.register(ResourceKind::Registration, bytes, move || async move {
-                // A dropped sender before dispatch means no handle was opened.
-                let Ok(task) = task_recv.await else {
-                    return Ok(());
-                };
-                let cleanup = task.await.map_err(|_| {
-                    Error::store(
-                        "service",
-                        "open",
-                        "handle opener failed before reporting its outcome",
-                    )
-                })?;
-                if let Some((value, cleanup)) = cleanup {
-                    cleanup().await?;
-                    *value.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                }
-                Ok(())
-            })?;
-        let (send, recv) = tokio::sync::oneshot::channel();
-        let cancel = self.cancellation();
-        let task = self.0.runtime.spawn(async move {
-            if cancel.is_cancelled() {
-                let _ = send.send(Err(Error::cancelled("owner closed")));
-                return None;
-            }
-            match open(cancel).await {
-                Ok((value, cleanup)) => {
-                    let value = Arc::new(Mutex::new(Some(value)));
-                    let _ = send.send(Ok(value.clone()));
-                    Some((value, cleanup))
-                }
-                Err(error) => {
-                    let _ = send.send(Err(error));
-                    None
-                }
-            }
-        });
-        // The registered receiver remains owned until this task has been joined.
-        let _ = task_send.send(task);
-        let cancellation = self.cancellation();
-        let value = tokio::select! { biased;
-            _ = cancellation.cancelled() => return Err(Error::cancelled("owner closed")),
-            result = recv => result.map_err(|_| Error::store("service", "open", "handle opener failed"))??,
-        };
-        self.ensure_open()?;
-        Ok(OwnedResource {
-            value,
-            registration,
         })
     }
     /// Register host cleanup BEFORE exposing a handle. Cleanup runs independently
@@ -609,36 +560,6 @@ pub struct Registration {
     inner: Arc<Inner>,
     id: ResourceId,
     cancel: CancelToken,
-}
-/// A delivered handle whose cleanup remains registered with its owner.
-/// Access after release fails; copies of an underlying handle still require the
-/// provider's ordinary capability checks.
-pub struct OwnedResource<T> {
-    value: Arc<Mutex<Option<T>>>,
-    registration: Registration,
-}
-impl<T> OwnedResource<T> {
-    /// Inspect the handle synchronously. The callback must return promptly;
-    /// borrowed handles cannot escape into an asynchronous operation.
-    pub fn with<R>(&self, inspect: impl FnOnce(&T) -> R) -> Result<R, Error> {
-        if self.registration.cancellation().is_cancelled() {
-            Err(Error::cancelled("resource released"))
-        } else {
-            let value = self.value.lock().unwrap_or_else(|e| e.into_inner());
-            value
-                .as_ref()
-                .map(inspect)
-                .ok_or_else(|| Error::cancelled("resource released"))
-        }
-    }
-    /// Request release of the resource. Non-blocking; access fails immediately.
-    pub fn close(&self) {
-        self.registration.close();
-    }
-    /// [`OwnedResource::close`], then wait at most `timeout` for cleanup.
-    pub async fn join(&self, timeout: Duration) -> CloseReport {
-        self.registration.join(timeout).await
-    }
 }
 impl Registration {
     /// Cleanup has completed (or a recorded failure was explicitly acknowledged).

@@ -1,63 +1,27 @@
 //! Append-only logs: ledgers, usage records, event journals.
 //!
-//! Whole-file persistence ([`crate::persist::JsonFileBacking`]) rewrites
-//! everything on every save — wrong for a ledger. An [`AppendBacking`]
-//! appends one entry at a time (one line for the file form), and
-//! [`LogStore`] serves the log as a store:
-//!
-//! | Path | Operation | Result |
-//! |------|-----------|--------|
-//! | `write append <value>` | Append an entry | Returns `entries/{n}` |
-//! | `write append null` | — | `InvalidArgument` (see below) |
-//! | `write <anything else>` | — | `PermissionDenied`: the log is append-only |
-//! | `read ` (root) | All entries | `Value::Array` |
-//! | `read len` | Entry count | `Value::Integer` |
-//! | `read entries/{n}` | One entry | The entry, or `None` past the end |
-//! | `read entries/{x}` | Non-numeric `{x}` | `InvalidArgument` |
-//! | `read entries/from/{n}` | Tail from a cursor | `{items, next, status}` |
-//! | `read entries/from/{x}` | Non-numeric `{x}` | `InvalidArgument` |
-//! | `read <anything else>` | — | `None` |
-//!
-//! A malformed index is an argument error rather than a missing child: `1e3`
-//! and `-1` are not names this store could ever have produced, so reporting
-//! them as absent would hide a caller bug behind an empty read.
-//!
-//! **`Null` is rejected on append**, which makes the log the one place in this
-//! crate where writing `Null` is not a deletion — deletion is meaningless for
-//! an append-only log, and a stored `Null` entry would read back exactly like
-//! an absent one, so it has no representation here.
-//!
-//! The tail read returns an `{items, next, status}` envelope, so consumers
-//! page with a cursor instead of re-reading (and re-sorting) the whole
-//! ledger. Logs have no
-//! terminal state, so `status` is always `"open"`.
-//!
-//! # On-disk format
-//!
-//! [`JsonlFileBacking`] writes one **StructFS Value JSON v1** document per
-//! line — the `["structfs-value",1,…]` envelope. Plain `serde_json` was used
-//! before 0.5 and is lossy for `Value::Bytes` and non-finite floats; lines
-//! written in that form are still read (each line is tried as the tagged form
-//! first, then as plain JSON), but every new line is tagged, so a file that
-//! has been appended to by 0.5 cannot be read by 0.4.
-//!
-//! The fallback is ordered, not sniffed: a legacy plain-JSON line that is
-//! literally the array `["structfs-value", 1, <valid tagged body>]` is read
-//! as the tagged form, i.e. as the value that body encodes.
-//!
-//! Both replay **and appends** are bounded by the backing's `Limits`
-//! (`Limits::default()` unless replaced with
-//! [`JsonlFileBacking::with_limits`]); each line is one document. An entry
-//! the bounds reject fails before the file is touched, so the log stays
-//! writable.
+//! Whole-file persistence ([`crate::JsonFileBacking`]) rewrites everything
+//! on every save — wrong for a ledger. An [`AppendBacking`] appends one entry
+//! at a time (one line for the file form), and [`LogStore`] serves the log
+//! as a store. The public documentation lives on those types.
 
 use std::io::Write as _;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
-use structfs_core_store::{Error, Path, Reader, Record, Value, Writer};
+use structfs_core_store::{Error, Path, PathComponent, Reader, Record, Reference, Value, Writer};
 use structfs_serde_store::Limits;
 
-use crate::persist::{decode_document, encode_document, WriteStage};
+use crate::persist::{
+    create_parents, decode_document, encode_document, with_context, Durability, WriteStage,
+};
+
+/// How many entries one [`LogStore`] page carries unless
+/// [`LogStore::with_page_size`] says otherwise.
+pub const DEFAULT_LOG_PAGE_SIZE: NonZeroUsize = match NonZeroUsize::new(256) {
+    Some(size) => size,
+    None => unreachable!(),
+};
 
 /// Append-only persistence for a sequence of entries.
 pub trait AppendBacking: Send + Sync {
@@ -80,36 +44,64 @@ pub trait AppendBacking: Send + Sync {
 
 /// JSON-lines file persistence: one entry per newline-terminated record.
 /// Buffered mode acknowledges OS writes; Synced mode synchronizes the file and
-/// parent directory (including file creation). Synced mode requires an existing
-/// parent. Partial trailing records are rejected on load and before append;
+/// parent directory (including file creation). Both modes create missing
+/// parent directories. Partial trailing records are rejected on load and before append;
 /// repair requires an explicit operator decision, never silent truncation.
 /// Use a single serialized writer. An error can leave an unacknowledged entry.
 ///
-/// See the [module docs](self#on-disk-format) for the line format and for what
-/// happens to files written by earlier versions.
+/// # On-disk format
+///
+/// Each line is one **StructFS Value JSON v1** document — the
+/// `["structfs-value",1,…]` envelope. Plain `serde_json` was used before 0.5
+/// and is lossy for `Value::Bytes` and non-finite floats; lines written in
+/// that form are still read, but every new line is tagged, so a file that
+/// has been appended to by 0.5 cannot be read by 0.4.
+///
+/// Each line is decoded in exactly one form, decided by the line itself: a
+/// JSON array whose first element is a string decoding to `structfs-value`
+/// (any escaped spelling) is a tagged line and is decoded only as such, so an
+/// unsupported version, a damaged envelope or a line past the limits fails
+/// replay with that error (its `CodecErrorKind` intact, the file and line
+/// number in the message). Any other line is legacy plain JSON. A leading
+/// UTF-8 byte-order mark is ignored.
+///
+/// Both replay **and appends** are bounded by the backing's `Limits`
+/// (`Limits::default()` unless replaced with
+/// [`with_limits`](Self::with_limits)); each line is one document. An entry
+/// the bounds reject fails before the file is touched, so the log stays
+/// writable.
 pub struct JsonlFileBacking {
     path: PathBuf,
-    durability: crate::persist::Durability,
+    durability: Durability,
     limits: Limits,
     /// Set once an append reaches the write into the log file; a failure
     /// before that point left the file untouched.
     writing: bool,
+    /// The outermost directory this backing created whose entry is not yet
+    /// known to be durable (Synced only).
+    unsynced_parent: Option<PathBuf>,
+    /// Whether this instance has synchronized the file's whole ancestor
+    /// chain once (Synced only).
+    parents_verified: bool,
 }
 
 impl JsonlFileBacking {
-    /// Persist to the given file path. The file need not exist yet;
-    /// parent directories are created on first append.
+    /// Persist to the given file path. The file need not exist yet; missing
+    /// parent directories are created on first append, in either durability
+    /// mode.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            durability: crate::persist::Durability::Buffered,
+            durability: Durability::Buffered,
             limits: Limits::default(),
             writing: false,
+            unsynced_parent: None,
+            parents_verified: false,
         }
     }
 
-    /// Set the acknowledgement level. Defaults to `Durability::Buffered`.
-    pub fn with_durability(mut self, durability: crate::persist::Durability) -> Self {
+    /// Set the acknowledgement level. Defaults to [`Durability::Buffered`].
+    pub fn with_durability(mut self, durability: Durability) -> Self {
         self.durability = durability;
         self
     }
@@ -139,10 +131,10 @@ impl AppendBacking for JsonlFileBacking {
             if line.trim().is_empty() {
                 continue;
             }
-            let entry = decode_document(line.as_bytes(), &self.limits).map_err(|e| {
-                Error::decode(
-                    structfs_core_store::Format::VALUE_JSON,
-                    format!("bad log entry on line {}: {}", i + 1, e),
+            let entry = decode_document(line.as_bytes(), &self.limits).map_err(|error| {
+                with_context(
+                    error,
+                    format!("bad log entry on line {} of {}", i + 1, self.path.display()),
                 )
             })?;
             entries.push(entry);
@@ -168,6 +160,8 @@ pub struct MemoryAppendBacking {
 }
 
 impl MemoryAppendBacking {
+    /// An empty in-memory log. Appends always succeed and are lost with the
+    /// backing; `load` returns everything appended so far.
     pub fn new() -> Self {
         Self::default()
     }
@@ -188,21 +182,118 @@ impl AppendBacking for MemoryAppendBacking {
 ///
 /// Entries are held in memory and appended through the backing before
 /// the write returns. Everything except `append` is read-only.
+///
+/// | Path | Operation | Result |
+/// |------|-----------|--------|
+/// | `write append <value>` | Append an entry | Returns `entries/{n}` |
+/// | `write append null` | — | `InvalidArgument` (see below) |
+/// | `write <anything else>` | — | `PermissionDenied`: the log is append-only |
+/// | `read ` (root) | What the log holds | `{"len": n, "entries": {"path": "entries"}}` |
+/// | `read len` | Entry count | `Value::Integer` |
+/// | `read entries` | The first page | Same as `entries/from/0` |
+/// | `read entries/{n}` | One entry | The entry, or `None` past the end |
+/// | `read entries/{n}/{rest}` | Inside one entry | The entry's value at `rest`, or `None` |
+/// | `read entries/from/{n}` | One page from a cursor | `{items, next, done}` |
+/// | `read entries/from/{n}/{rest}` | Inside a page | The page's value at `rest` (`items/0`, `next`, …) |
+/// | `read entries/{items,next,done}/…` | Inside the first page | As for `entries/from/0/…` |
+/// | `read entries/{x}`, `entries/from/{x}` | Not a canonical index | `InvalidArgument` |
+/// | `read entries/{n}`, `entries/from/{n}` | `{n}` past `u64::MAX` | `InvalidArgument` ("out of range") |
+/// | `read entries/from/{n}/{x}` | `{x}` not `items`, `next` or `done` | `InvalidArgument` |
+/// | `read <anything else>` | — | `None` |
+///
+/// Indices and cursors are canonical decimal
+/// ([`PathComponent::id_of`]): entry `n` has exactly one address, so
+/// `entries/05`, `entries/+5` and `entries/1e3` are argument errors rather
+/// than aliases of entry 5 or missing children — they are not names this
+/// store could ever have produced, and reporting them as absent would hide a
+/// caller bug behind an empty read. The same rule holds below a page: its
+/// only names are `items`, `next` and `done`, whether the page is read as
+/// `entries` or as `entries/from/{n}`.
+///
+/// Every read is consistent with the reads of its children (the root's
+/// `entries` is a [`Reference`] to the `entries` page; every key of a page or
+/// an entry reads back at its path), as
+/// `structfs_core_store::conformance::check_read_consistency` certifies.
+///
+/// **`Null` is rejected on append**, which makes the log the one place in
+/// this crate where writing `Null` is not a deletion — deletion is
+/// meaningless for an append-only log, and a stored `Null` entry would read
+/// back exactly like an absent one, so it has no representation here.
+///
+/// # Paging
+///
+/// A page is the shared StructFS page wire form `{items, next, done}`, the
+/// same shape `structfs_service::Page` serializes to: at most
+/// [`page_size`](Self::page_size) entries ([`DEFAULT_LOG_PAGE_SIZE`] unless
+/// set with [`with_page_size`](Self::with_page_size)) starting at the
+/// cursor, `next` the cursor just after the last returned entry, and `done`.
+///
+/// A log is live: an append can always follow, so **`done` is always
+/// `false`**. A page shorter than the page size (in particular an empty one,
+/// with `next` equal to `len`) means the reader has caught up *for now*. A
+/// cursor past the end is clamped: its page is empty and its `next` is
+/// `len`. Entries never move, so following `next` visits each entry exactly
+/// once however appends interleave with the reads.
+///
+/// - **Follow** a log by reading `entries/from/{next}` again and again from
+///   the last `next`.
+/// - **Drain** a log that has no concurrent writer by reading
+///   `entries/from/{next}` until `items` is empty.
+/// - **Drain a live log in bounded time** by reading `len` first, then
+///   paging from 0 and stopping once `next >= len`. Waiting for an empty page
+///   instead may never finish if a writer keeps appending; the bound takes a
+///   snapshot of what existed when the drain began (entries appended later
+///   may appear on the last page, and nothing is skipped or repeated).
+///
+/// ```rust
+/// use std::num::NonZeroUsize;
+/// use structfs_json_store::{LogStore, MemoryAppendBacking};
+/// use structfs_core_store::{path, Reader, Record, Value, Writer};
+///
+/// let two = NonZeroUsize::new(2).unwrap();
+/// let mut log = LogStore::open(MemoryAppendBacking::new())?.with_page_size(two);
+/// for n in 0..3i64 {
+///     log.write(&path!("append"), Record::parsed(Value::from(n)))?;
+/// }
+/// let page = log.read(&path!("entries/from/0"))?.unwrap();
+/// let page = page.as_value().unwrap();
+/// assert_eq!(page.get(&path!("items")).unwrap(), &Value::Array(vec![0i64.into(), 1i64.into()]));
+/// assert_eq!(page.get(&path!("next")), Some(&Value::from(2i64)));
+/// assert_eq!(page.get(&path!("done")), Some(&Value::Bool(false)));
+/// # Ok::<(), structfs_core_store::Error>(())
+/// ```
 pub struct LogStore<B: AppendBacking> {
     entries: Vec<Value>,
     backing: B,
     needs_recovery: bool,
+    page_size: NonZeroUsize,
 }
 
 impl<B: AppendBacking> LogStore<B> {
-    /// Open a log, loading existing entries from the backing.
+    /// Open a log, loading existing entries from the backing. Pages carry
+    /// [`DEFAULT_LOG_PAGE_SIZE`] entries.
     pub fn open(mut backing: B) -> Result<Self, Error> {
         let entries = backing.load()?;
         Ok(Self {
             entries,
             backing,
             needs_recovery: false,
+            page_size: DEFAULT_LOG_PAGE_SIZE,
         })
+    }
+
+    /// Set the most entries one page (`entries`, `entries/from/{n}`)
+    /// carries. Non-zero by type: a page that could hold nothing would never
+    /// advance its cursor.
+    #[must_use]
+    pub fn with_page_size(mut self, page_size: NonZeroUsize) -> Self {
+        self.page_size = page_size;
+        self
+    }
+
+    /// The most entries one page carries.
+    pub fn page_size(&self) -> NonZeroUsize {
+        self.page_size
     }
 
     /// Adopt readable backing state after an ambiguous append. This may include
@@ -213,6 +304,11 @@ impl<B: AppendBacking> LogStore<B> {
         self.needs_recovery = false;
         Ok(())
     }
+
+    /// Whether an append failed ambiguously
+    /// ([`AppendBacking::last_failure_ambiguous`]), so that further appends
+    /// are refused with `Conflict` until [`LogStore::recover`] succeeds.
+    /// Reads keep serving the acknowledged entries meanwhile.
     pub fn needs_recovery(&self) -> bool {
         self.needs_recovery
     }
@@ -227,43 +323,101 @@ impl<B: AppendBacking> LogStore<B> {
         self.entries.is_empty()
     }
 
-    fn tail_page(&self, from: usize) -> Value {
-        let start = from.min(self.entries.len());
-        let mut map = std::collections::BTreeMap::new();
-        map.insert(
-            "items".to_string(),
-            Value::Array(self.entries[start..].to_vec()),
-        );
-        map.insert(
-            "next".to_string(),
-            Value::Integer(self.entries.len() as i64),
-        );
-        map.insert("status".to_string(), Value::from("open"));
-        Value::Map(map)
+    /// The root: the entry count and a link to the first page.
+    fn root(&self) -> Value {
+        Value::Map(
+            [
+                ("len".to_string(), self.len_value()),
+                ("entries".to_string(), Reference::new("entries").to_value()),
+            ]
+            .into(),
+        )
     }
+
+    fn len_value(&self) -> Value {
+        Value::from(self.entries.len() as u64)
+    }
+
+    /// One page in the shared `{items, next, done}` wire form: at most
+    /// `page_size` entries from `cursor` (clamped to the end), `next` just
+    /// after them, and `done` false because a live log can always grow.
+    fn page(&self, cursor: u64) -> Value {
+        let len = self.entries.len();
+        let start = usize::try_from(cursor).map_or(len, |cursor| cursor.min(len));
+        let end = start.saturating_add(self.page_size.get()).min(len);
+        Value::Map(
+            [
+                (
+                    "items".to_string(),
+                    Value::Array(self.entries[start..end].to_vec()),
+                ),
+                ("next".to_string(), Value::from(end as u64)),
+                ("done".to_string(), Value::Bool(false)),
+            ]
+            .into(),
+        )
+    }
+
+    /// Everything below `entries`: an entry by canonical index, a page by
+    /// cursor, or (any other first component) the first page's own keys.
+    fn read_entries(&self, rest: &Path) -> Result<Option<Value>, Error> {
+        let below = |n: usize| rest.slice(n, rest.len());
+        let mut components = rest.iter();
+        match (components.next(), components.next()) {
+            (Some("from"), None) => Err(Error::invalid_argument(
+                "a log tail read needs a cursor: entries/from/{n}",
+            )),
+            (Some("from"), Some(cursor)) => {
+                let cursor = parse_index(cursor, "log tail cursor")?;
+                self.page(cursor).read_listing(&below(2), not_a_page_key)
+            }
+            (Some(first), _) if first.bytes().all(|b| b.is_ascii_digit()) => {
+                let index = parse_index(first, "log entry index")?;
+                let entry = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| self.entries.get(index));
+                Ok(entry.and_then(|entry| entry.get(&below(1)).cloned()))
+            }
+            _ => self.page(0).read_listing(rest, |name| {
+                Error::invalid_argument(format!(
+                    "log entry index must be a canonical decimal index, or one of \
+                     items/next/done: '{name}'"
+                ))
+            }),
+        }
+    }
+}
+
+/// The error for a name below a page that is not one of its keys.
+fn not_a_page_key(name: &str) -> Error {
+    Error::invalid_argument(format!(
+        "a log page has only items, next and done: '{name}'"
+    ))
+}
+
+/// A canonical decimal index (`PathComponent::id_of`), or an argument error
+/// saying whether `component` is out of `u64` range or not canonical.
+fn parse_index(component: &str, what: &str) -> Result<u64, Error> {
+    if let Some(index) = PathComponent::id_of(component) {
+        return Ok(index);
+    }
+    let canonical_digits = !component.is_empty()
+        && component.bytes().all(|b| b.is_ascii_digit())
+        && !(component.len() > 1 && component.starts_with('0'));
+    Err(Error::invalid_argument(if canonical_digits {
+        format!("{what} out of range: '{component}'")
+    } else {
+        format!("{what} must be a canonical decimal index: '{component}'")
+    }))
 }
 
 impl<B: AppendBacking> Reader for LogStore<B> {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        if from.is_empty() {
-            return Ok(Some(Record::parsed(Value::Array(self.entries.clone()))));
-        }
-        let components: Vec<&str> = from.iter().collect();
-        let value = match components.as_slice() {
-            ["len"] => Some(Value::Integer(self.entries.len() as i64)),
-            ["entries", "from", cursor] => {
-                let cursor: usize = cursor.parse().map_err(|_| {
-                    Error::invalid_argument(format!("log tail cursor must be a number: '{cursor}'"))
-                })?;
-                Some(self.tail_page(cursor))
-            }
-            ["entries", index] => {
-                let index: usize = index.parse().map_err(|_| {
-                    Error::invalid_argument(format!("log entry index must be a number: '{index}'"))
-                })?;
-                self.entries.get(index).cloned()
-            }
-            _ => None,
+        let value = match from.iter().next() {
+            None => Some(self.root()),
+            Some("len") => self.len_value().get(&from.slice(1, from.len())).cloned(),
+            Some("entries") => self.read_entries(&from.slice(1, from.len()))?,
+            Some(_) => None,
         };
         Ok(value.map(Record::parsed))
     }
@@ -330,8 +484,17 @@ mod tests {
             path!("entries/1")
         );
 
-        let all = log.read(&path!("")).unwrap().unwrap();
-        assert!(matches!(all.as_value(), Some(Value::Array(a)) if a.len() == 2));
+        let root = log.read(&path!("")).unwrap().unwrap();
+        assert_eq!(
+            root.as_value(),
+            Some(&Value::Map(
+                [
+                    ("len".to_string(), Value::Integer(2)),
+                    ("entries".to_string(), Reference::new("entries").to_value()),
+                ]
+                .into()
+            ))
+        );
         assert_eq!(
             log.read(&path!("len")).unwrap().unwrap().as_value(),
             Some(&Value::Integer(2))
@@ -343,29 +506,218 @@ mod tests {
         assert!(log.read(&path!("entries/9")).unwrap().is_none());
     }
 
+    fn page(items: std::ops::Range<i64>, next: i64) -> Value {
+        Value::Map(
+            [
+                (
+                    "items".to_string(),
+                    Value::Array(items.map(Value::Integer).collect()),
+                ),
+                ("next".to_string(), Value::Integer(next)),
+                ("done".to_string(), Value::Bool(false)),
+            ]
+            .into(),
+        )
+    }
+
+    fn read(log: &mut LogStore<MemoryAppendBacking>, at: &str) -> Option<Value> {
+        log.read(&Path::parse(at).unwrap())
+            .unwrap()
+            .map(|record| record.as_value().unwrap().clone())
+    }
+
+    fn size(n: usize) -> NonZeroUsize {
+        NonZeroUsize::new(n).unwrap()
+    }
+
+    /// One page read: its items and its `next`.
+    fn page_at(log: &mut LogStore<MemoryAppendBacking>, cursor: i64) -> (Vec<Value>, i64) {
+        let Some(Value::Map(map)) = read(log, &format!("entries/from/{cursor}")) else {
+            panic!("expected a page");
+        };
+        let (Some(Value::Array(items)), Some(Value::Integer(next))) =
+            (map.get("items"), map.get("next"))
+        else {
+            panic!("expected items and next in {map:?}");
+        };
+        (items.clone(), *next)
+    }
+
+    /// Following `next` while a writer appends between page reads sees every
+    /// entry exactly once, in order.
     #[test]
-    fn cursor_tail_pages_instead_of_rereading() {
-        let mut log = LogStore::open(MemoryAppendBacking::new()).unwrap();
+    fn appends_between_page_reads_are_neither_skipped_nor_repeated() {
+        let mut log = LogStore::open(MemoryAppendBacking::new())
+            .unwrap()
+            .with_page_size(size(2));
+        for n in 0..3 {
+            log.write(&path!("append"), entry(n)).unwrap();
+        }
+        let (mut cursor, mut seen, mut written) = (0i64, Vec::new(), 3i64);
+        loop {
+            let (items, next) = page_at(&mut log, cursor);
+            if items.is_empty() && written >= 9 {
+                break;
+            }
+            seen.extend(items);
+            cursor = next;
+            // The writer races the reader: append after every page read.
+            if written < 9 {
+                log.write(&path!("append"), entry(written)).unwrap();
+                written += 1;
+            }
+        }
+        assert_eq!(seen, (0..9).map(Value::Integer).collect::<Vec<_>>());
+    }
+
+    /// The bounded drain (read `len`, page until `next >= len`) finishes even
+    /// though a writer appends after every page, and covers everything that
+    /// existed when it began.
+    #[test]
+    fn bounded_drain_finishes_under_a_live_writer() {
+        let mut log = LogStore::open(MemoryAppendBacking::new())
+            .unwrap()
+            .with_page_size(size(2));
+        for n in 0..5 {
+            log.write(&path!("append"), entry(n)).unwrap();
+        }
+        let Some(Value::Integer(end)) = read(&mut log, "len") else {
+            panic!("expected len");
+        };
+        let (mut cursor, mut seen, mut reads) = (0i64, Vec::new(), 0);
+        while cursor < end {
+            let (items, next) = page_at(&mut log, cursor);
+            seen.extend(items);
+            cursor = next;
+            reads += 1;
+            log.write(&path!("append"), entry(100 + reads)).unwrap();
+        }
+        assert_eq!(reads, 3, "ceil(5 / 2) pages, however many appends follow");
+        // Everything that existed at the start, in order; appends that landed
+        // on the last page may follow, nothing is repeated.
+        assert_eq!(seen[..5], (0..5).map(Value::Integer).collect::<Vec<_>>());
+        assert!(seen.len() <= 6, "{seen:?}");
+    }
+
+    #[test]
+    fn cursor_tail_pages_are_bounded_and_advance() {
+        let mut log = LogStore::open(MemoryAppendBacking::new())
+            .unwrap()
+            .with_page_size(size(2));
+        assert_eq!(log.page_size(), size(2));
         for n in 0..5 {
             log.write(&path!("append"), entry(n)).unwrap();
         }
 
-        let page = log.read(&path!("entries/from/3")).unwrap().unwrap();
-        match page.as_value().unwrap() {
-            Value::Map(map) => {
-                assert!(matches!(map.get("items"), Some(Value::Array(a)) if a.len() == 2));
-                assert_eq!(map.get("next"), Some(&Value::Integer(5)));
-                assert_eq!(map.get("status"), Some(&Value::from("open")));
-            }
-            other => panic!("expected tail envelope, got {other:?}"),
-        }
+        // Each page holds at most page_size entries; next is the cursor just
+        // after them; a live log is never done.
+        assert_eq!(read(&mut log, "entries/from/0"), Some(page(0..2, 2)));
+        assert_eq!(read(&mut log, "entries/from/2"), Some(page(2..4, 4)));
+        assert_eq!(read(&mut log, "entries/from/4"), Some(page(4..5, 5)));
+        // Caught up: an empty page whose next is len. Stale cursors clamp.
+        assert_eq!(read(&mut log, "entries/from/5"), Some(page(5..5, 5)));
+        assert_eq!(read(&mut log, "entries/from/99"), Some(page(5..5, 5)));
+        // `entries` is the first page.
+        assert_eq!(read(&mut log, "entries"), Some(page(0..2, 2)));
 
-        // Stale cursors clamp.
-        let page = log.read(&path!("entries/from/99")).unwrap().unwrap();
-        assert!(matches!(
-            page.as_value(),
-            Some(Value::Map(map)) if matches!(map.get("items"), Some(Value::Array(a)) if a.is_empty())
-        ));
+        // Draining by following next visits every entry exactly once.
+        let (mut cursor, mut seen) = (0i64, Vec::new());
+        loop {
+            let Some(Value::Map(map)) = read(&mut log, &format!("entries/from/{cursor}")) else {
+                panic!("expected a page");
+            };
+            let Some(Value::Array(items)) = map.get("items") else {
+                panic!("expected items");
+            };
+            if items.is_empty() {
+                break;
+            }
+            seen.extend(items.iter().cloned());
+            let Some(Value::Integer(next)) = map.get("next") else {
+                panic!("expected next");
+            };
+            cursor = *next;
+        }
+        assert_eq!(seen, (0..5).map(Value::Integer).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn default_page_size_bounds_a_large_log() {
+        let mut log = LogStore::open(MemoryAppendBacking::new()).unwrap();
+        let default = DEFAULT_LOG_PAGE_SIZE.get() as i64;
+        assert_eq!(default, 256);
+        assert_eq!(log.page_size(), DEFAULT_LOG_PAGE_SIZE);
+        for n in 0..(default + 10) {
+            log.write(&path!("append"), entry(n)).unwrap();
+        }
+        assert_eq!(
+            read(&mut log, "entries/from/0"),
+            Some(page(0..default, default))
+        );
+    }
+
+    /// Every path below a page or an entry reads the value at that path, so
+    /// a listing's keys always read back.
+    #[test]
+    fn pages_and_entries_are_navigable() {
+        let mut log = LogStore::open(MemoryAppendBacking::new())
+            .unwrap()
+            .with_page_size(size(2));
+        log.write(&path!("append"), entry(0)).unwrap();
+        let record = Value::Map([("who".to_string(), Value::from("ada"))].into());
+        log.write(&path!("append"), Record::parsed(record.clone()))
+            .unwrap();
+
+        assert_eq!(read(&mut log, "entries/1"), Some(record));
+        assert_eq!(read(&mut log, "entries/1/who"), Some(Value::from("ada")));
+        assert_eq!(read(&mut log, "entries/1/nobody"), None);
+        assert_eq!(read(&mut log, "entries/0/deeper"), None);
+        assert_eq!(
+            read(&mut log, "entries/from/0/next"),
+            Some(Value::Integer(2))
+        );
+        assert_eq!(
+            read(&mut log, "entries/from/0/done"),
+            Some(Value::Bool(false))
+        );
+        assert_eq!(
+            read(&mut log, "entries/from/1/items/0/who"),
+            Some(Value::from("ada"))
+        );
+        assert_eq!(read(&mut log, "entries/items/0"), Some(Value::Integer(0)));
+        assert_eq!(read(&mut log, "entries/next"), Some(Value::Integer(2)));
+        assert_eq!(read(&mut log, "len/deeper"), None);
+    }
+
+    #[test]
+    fn log_reads_are_consistent() {
+        for page_size in [size(1), size(2), DEFAULT_LOG_PAGE_SIZE] {
+            let mut log = LogStore::open(MemoryAppendBacking::new())
+                .unwrap()
+                .with_page_size(page_size);
+            structfs_core_store::conformance::check_read_consistency(&mut log, &path!(""), 6);
+            for n in 0..3 {
+                log.write(&path!("append"), entry(n)).unwrap();
+            }
+            log.write(
+                &path!("append"),
+                Record::parsed(Value::Map(
+                    [("a-b".to_string(), Value::Array(vec![Value::Null]))].into(),
+                )),
+            )
+            .unwrap();
+            structfs_core_store::conformance::check_read_consistency(&mut log, &path!(""), 6);
+            structfs_core_store::conformance::check_read_consistency(
+                &mut log,
+                &path!("entries/from/1"),
+                4,
+            );
+            structfs_core_store::conformance::check_read_consistency(
+                &mut log,
+                &path!("entries/3"),
+                4,
+            );
+        }
     }
 
     #[test]
@@ -433,13 +785,47 @@ mod tests {
         let mut log = LogStore::open(MemoryAppendBacking::new()).unwrap();
         log.write(&path!("append"), entry(1)).unwrap();
 
-        for bad in [path!("entries/nope"), path!("entries/from/nope")] {
+        for bad in [
+            path!("entries/nope"),
+            path!("entries/from/nope"),
+            path!("entries/from"),
+            // Not canonical: entry 0 and 1 have one address each.
+            path!("entries/00"),
+            path!("entries/01"),
+            path!("entries/from/01"),
+            path!("entries/nope/deeper"),
+            // Below a page, whichever way it is read, only its keys exist.
+            path!("entries/bogus"),
+            path!("entries/from/0/bogus"),
+            path!("entries/from/0/bogus/deeper"),
+        ] {
             let err = log.read(&bad).unwrap_err();
             assert!(
                 matches!(err, Error::InvalidArgument { .. }),
                 "expected InvalidArgument for {bad}, got {err:?}"
             );
         }
+
+        // Canonical digits past u64 are out of range, and say so.
+        for huge in [
+            "entries/99999999999999999999",
+            "entries/from/99999999999999999999",
+        ] {
+            let err = log.read(&Path::parse(huge).unwrap()).unwrap_err();
+            assert!(
+                matches!(&err, Error::InvalidArgument { message } if message.contains("out of range")),
+                "{huge}: {err:?}"
+            );
+        }
+        // u64::MAX itself is a valid index and cursor: absent, and clamped.
+        assert!(log
+            .read(&path!("entries/18446744073709551615"))
+            .unwrap()
+            .is_none());
+        assert!(log
+            .read(&path!("entries/from/18446744073709551615"))
+            .unwrap()
+            .is_some());
 
         // An index past the end is genuinely absent, not an error.
         assert!(log.read(&path!("entries/9")).unwrap().is_none());
@@ -549,6 +935,48 @@ mod tests {
         );
     }
 
+    /// A tagged line is decoded only as tagged: a future version, a damaged
+    /// envelope or a line past the limits fails replay with its own codec
+    /// kind (and the line number), never loading the envelope as plain data.
+    #[test]
+    fn replay_errors_keep_their_codec_kind() {
+        use structfs_core_store::CodecErrorKind;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("log.jsonl");
+        let ok = "[\"structfs-value\",1,[\"int\",\"1\"]]";
+        for (line, limits, expected) in [
+            (
+                "[\"structfs-value\",2,[\"int\",\"1\"]]",
+                Limits::default(),
+                CodecErrorKind::UnsupportedVersion,
+            ),
+            (
+                "[\"structfs-value\",1,[\"bogus\",\"1\"]]",
+                Limits::default(),
+                CodecErrorKind::InvalidNode,
+            ),
+            (
+                "[\"structfs-value\",1,[\"array\",[[\"null\"],[\"null\"],[\"null\"]]]]",
+                Limits::default().with_max_collection_entries(2),
+                CodecErrorKind::ResourceLimit,
+            ),
+            ("{\"k\": tru}", Limits::default(), CodecErrorKind::Syntax),
+        ] {
+            std::fs::write(&file, format!("{ok}\n{line}\n")).unwrap();
+            let Err(error) = LogStore::open(JsonlFileBacking::new(&file).with_limits(limits))
+            else {
+                panic!("{line} must not replay");
+            };
+            match &error {
+                Error::Codec { kind, message, .. } => {
+                    assert_eq!(*kind, expected, "{line}: {error:?}");
+                    assert!(message.contains("line 2"), "{message}");
+                }
+                other => panic!("{line}: expected a codec error, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn missing_jsonl_opens_empty() {
         let dir = tempfile::tempdir().unwrap();
@@ -615,9 +1043,13 @@ impl JsonlFileBacking {
         // Encode first: an entry the limits reject fails before anything on
         // disk is created or opened.
         let line = encode_document(entry, &self.limits)?;
-        if self.durability == crate::persist::Durability::Buffered {
-            std::fs::create_dir_all(crate::persist::parent(&self.path))?;
-        }
+        create_parents(
+            &self.path,
+            self.durability,
+            &mut self.unsynced_parent,
+            &mut self.parents_verified,
+            &mut before,
+        )?;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -638,7 +1070,7 @@ impl JsonlFileBacking {
         self.writing = true;
         file.write_all(&line)?;
         writeln!(file)?;
-        if self.durability == crate::persist::Durability::Synced {
+        if self.durability == Durability::Synced {
             before(WriteStage::Sync)?;
             file.sync_all()?;
             before(WriteStage::DirectorySync)?;
@@ -651,6 +1083,97 @@ impl JsonlFileBacking {
 #[cfg(test)]
 mod append_failures {
     use super::*;
+
+    /// As for snapshots: a failed sync of a created directory is retried in
+    /// full by the next append.
+    #[test]
+    fn failed_parent_sync_is_retried_by_the_next_append() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut backing =
+            JsonlFileBacking::new(dir.path().join("x/y/log")).with_durability(Durability::Synced);
+        // Isolate the newly created directories from the one-time chain sync.
+        backing.parents_verified = true;
+        assert!(backing
+            .append_with(&Value::Integer(1), |stage| {
+                if stage == WriteStage::ParentSync {
+                    Err(std::io::Error::other("injected"))
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err());
+        assert!(!backing.last_failure_ambiguous());
+        assert_eq!(backing.unsynced_parent, Some(dir.path().join("x")));
+        let mut retry = Vec::new();
+        backing
+            .append_with(&Value::Integer(1), |stage| {
+                retry.push(stage);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            retry
+                .iter()
+                .filter(|s| **s == WriteStage::ParentSync)
+                .count(),
+            2,
+            "{retry:?}"
+        );
+        assert_eq!(backing.unsynced_parent, None);
+        assert_eq!(backing.load().unwrap(), vec![Value::Integer(1)]);
+    }
+
+    /// An unreadable (0311) pre-existing ancestor is skipped by the
+    /// best-effort chain sync; appends still succeed and replay.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_existing_ancestor_does_not_block_synced_appends() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir_all(locked.join("inner")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let enforced = std::fs::File::open(&locked).is_err();
+        let file = locked.join("inner/new/log.jsonl");
+        let result = (|| {
+            let mut backing = JsonlFileBacking::new(&file).with_durability(Durability::Synced);
+            backing.append(&Value::Integer(1))?;
+            backing.append(&Value::Integer(2))?;
+            backing.load()
+        })();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !enforced {
+            return; // running as root: permissions are not enforced
+        }
+        assert_eq!(result.unwrap(), vec![Value::Integer(1), Value::Integer(2)]);
+    }
+
+    /// A fresh Synced log syncs the file's whole (pre-existing) ancestor
+    /// chain on its first append, and not on later ones.
+    #[test]
+    fn a_fresh_log_syncs_the_existing_ancestor_chain_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("log");
+        let expected = crate::persist::parent(&file)
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty() && a.parent().is_some())
+            .count();
+        let mut backing = JsonlFileBacking::new(&file).with_durability(Durability::Synced);
+        for (n, syncs) in [(1, expected), (2, 0)] {
+            let mut stages = Vec::new();
+            backing
+                .append_with(&Value::Integer(n), |stage| {
+                    stages.push(stage);
+                    Ok(())
+                })
+                .unwrap();
+            let count = stages
+                .iter()
+                .filter(|s| **s == WriteStage::ParentSync)
+                .count();
+            assert_eq!(count, syncs, "append {n}: {stages:?}");
+        }
+    }
     #[test]
     fn write_and_sync_errors_expose_the_actual_reopen_boundary() {
         for stage in [
@@ -659,8 +1182,8 @@ mod append_failures {
             WriteStage::DirectorySync,
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let mut backing = JsonlFileBacking::new(dir.path().join("log"))
-                .with_durability(crate::Durability::Synced);
+            let mut backing =
+                JsonlFileBacking::new(dir.path().join("log")).with_durability(Durability::Synced);
             let mut order = Vec::new();
             assert!(backing
                 .append_with(&Value::Integer(1), |point| {

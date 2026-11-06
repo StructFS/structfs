@@ -4,25 +4,53 @@ use std::collections::BTreeMap;
 
 use structfs_core_store::{Error, NoCodec, Path, Reader, Record, Value, Writer};
 
+use crate::EnvStore;
+
 /// The readable `self/*` entries, in listing order.
 const SELF_ENTRIES: [&str; 5] = ["pid", "cwd", "args", "exe", "env"];
 
 /// Store for information about the current process.
 ///
-/// `proc/self/env` is the real process environment; writes through
-/// [`EnvStore`](crate::EnvStore) live in that store's overlay and do not
-/// appear here. Writing `proc/self/cwd` changes the process-wide working
-/// directory.
-pub struct ProcStore;
+/// [`new`](Self::new) serves the real process: `proc/self/env` is the real
+/// process environment (writes through an [`EnvStore`] live in that store's
+/// overlay and do not appear here), and writing `proc/self/cwd` changes the
+/// process-wide working directory.
+///
+/// [`rooted`](Self::rooted) serves a confined view: `proc/self/env` is the
+/// given [`EnvStore`]'s view, and `proc/self/cwd` always reads `/` (the
+/// confinement root, which is what a rooted [`FsStore`](crate::FsStore)
+/// resolves relative paths against) and is read-only.
+pub struct ProcStore {
+    /// The environment served at `self/env`; `None` for the real one.
+    env: Option<EnvStore>,
+    /// Whether `self/cwd` is confined (reads `/`, rejects writes).
+    rooted: bool,
+}
 
 impl ProcStore {
+    /// A store over the real process (see the type docs).
     pub fn new() -> Self {
-        Self
+        Self {
+            env: None,
+            rooted: false,
+        }
     }
 
-    fn entry(name: &str) -> Result<Option<Value>, Error> {
+    /// A confined store: `self/env` serves `env`'s view (pass
+    /// [`EnvStore::share`] to serve the same view as an `env` mount), and
+    /// `self/cwd` reads `/` and is read-only. `pid`, `args` and `exe` still
+    /// describe the real process.
+    pub fn rooted(env: EnvStore) -> Self {
+        Self {
+            env: Some(env),
+            rooted: true,
+        }
+    }
+
+    fn entry(&self, name: &str) -> Result<Option<Value>, Error> {
         Ok(Some(match name {
             "pid" => Value::Integer(i64::from(std::process::id())),
+            "cwd" if self.rooted => Value::String("/".into()),
             "cwd" => Value::String(std::env::current_dir()?.to_string_lossy().into_owned()),
             "args" => Value::Array(
                 std::env::args_os()
@@ -30,8 +58,13 @@ impl ProcStore {
                     .collect(),
             ),
             "exe" => Value::String(std::env::current_exe()?.to_string_lossy().into_owned()),
-            "env" => Value::Map(
-                std::env::vars_os()
+            "env" => Value::Map(match &self.env {
+                Some(env) => env
+                    .vars()
+                    .into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect(),
+                None => std::env::vars_os()
                     .map(|(k, v)| {
                         (
                             k.to_string_lossy().into_owned(),
@@ -39,15 +72,15 @@ impl ProcStore {
                         )
                     })
                     .collect(),
-            ),
+            }),
             _ => return Ok(None),
         }))
     }
 
-    fn self_map() -> Result<Value, Error> {
+    fn self_map(&self) -> Result<Value, Error> {
         let mut map = BTreeMap::new();
         for name in SELF_ENTRIES {
-            if let Some(value) = Self::entry(name)? {
+            if let Some(value) = self.entry(name)? {
                 map.insert(name.to_string(), value);
             }
         }
@@ -59,14 +92,15 @@ impl ProcStore {
     /// environment variable whose name is not a path component is reached
     /// by its [`PathComponent::encode`](structfs_core_store::PathComponent::encode)
     /// spelling).
-    fn read_value(path: &Path) -> Result<Option<Value>, Error> {
+    fn read_value(&self, path: &Path) -> Result<Option<Value>, Error> {
         match path.len() {
             0 => Ok(Some(Value::Map(BTreeMap::from([(
                 "self".to_string(),
-                Self::self_map()?,
+                self.self_map()?,
             )])))),
-            1 if &path[0] == "self" => Ok(Some(Self::self_map()?)),
-            _ if &path[0] == "self" => Ok(Self::entry(&path[1])?
+            1 if &path[0] == "self" => Ok(Some(self.self_map()?)),
+            _ if &path[0] == "self" => Ok(self
+                .entry(&path[1])?
                 .and_then(|entry| entry.get(&path.slice(2, path.len())).cloned())),
             _ => Ok(None),
         }
@@ -81,16 +115,22 @@ impl Default for ProcStore {
 
 impl Reader for ProcStore {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        Ok(Self::read_value(from)?.map(Record::parsed))
+        Ok(self.read_value(from)?.map(Record::parsed))
     }
 }
 
 impl Writer for ProcStore {
     fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
-        if to.len() != 2 || &to[0] != "self" || &to[1] != "cwd" {
+        let is_cwd = to.len() == 2 && &to[0] == "self" && &to[1] == "cwd";
+        if !is_cwd {
             return Err(Error::permission_denied(format!(
                 "proc/{to} is not writable; only proc/self/cwd accepts writes"
             )));
+        }
+        if self.rooted {
+            return Err(Error::permission_denied(
+                "proc/self/cwd is read-only in a rooted store",
+            ));
         }
         match data.into_value(&NoCodec)? {
             Value::String(dir) => std::env::set_current_dir(dir)?,
@@ -103,13 +143,17 @@ impl Writer for ProcStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use structfs_core_store::path;
+    use structfs_core_store::{path, PathComponent};
 
-    fn read(at: &Path) -> Option<Value> {
-        ProcStore::new()
+    fn read_from(store: &mut ProcStore, at: &Path) -> Option<Value> {
+        store
             .read(at)
             .unwrap()
             .map(|r| r.into_value(&NoCodec).unwrap())
+    }
+
+    fn read(at: &Path) -> Option<Value> {
+        read_from(&mut ProcStore::new(), at)
     }
 
     #[test]
@@ -144,6 +188,49 @@ mod tests {
     }
 
     #[test]
+    fn rooted_env_is_the_given_view_and_reads_back() {
+        let env = EnvStore::from_vars([("_", "a"), ("my-var", "b"), ("1X", "c"), ("EMPTY", "")]);
+        let mut store = ProcStore::rooted(env.share());
+        structfs_core_store::conformance::check_read_consistency(&mut store, &path!(""), 4);
+        let Some(Value::Map(vars)) = read_from(&mut store, &path!("self/env")) else {
+            panic!("expected env map")
+        };
+        assert_eq!(vars.len(), 4);
+        assert!(!vars.contains_key("CARGO_PKG_NAME"));
+        let dashed = path!("self/env").child(PathComponent::encode("my-var"));
+        assert_eq!(
+            read_from(&mut store, &dashed),
+            Some(Value::String("b".into()))
+        );
+        // Writes through the shared env handle show up here.
+        env.share()
+            .write(&path!("ADDED"), Record::parsed(Value::String("x".into())))
+            .unwrap();
+        assert_eq!(
+            read_from(&mut store, &path!("self/env/ADDED")),
+            Some(Value::String("x".into()))
+        );
+    }
+
+    #[test]
+    fn rooted_cwd_reads_root_and_is_read_only() {
+        let mut store = ProcStore::rooted(EnvStore::isolated());
+        assert_eq!(
+            read_from(&mut store, &path!("self/cwd")),
+            Some(Value::String("/".into()))
+        );
+        let before = std::env::current_dir().unwrap();
+        assert!(matches!(
+            store.write(
+                &path!("self/cwd"),
+                Record::parsed(Value::String("/".into()))
+            ),
+            Err(Error::PermissionDenied { .. })
+        ));
+        assert_eq!(std::env::current_dir().unwrap(), before);
+    }
+
+    #[test]
     fn root_and_self_are_maps_of_values() {
         let Some(Value::Map(own)) = read(&path!("self")) else {
             panic!("expected map")
@@ -161,7 +248,7 @@ mod tests {
 
     #[test]
     fn invalid_writes() {
-        let mut store = ProcStore;
+        let mut store = ProcStore::default();
         for at in [path!("invalid"), path!("self/pid")] {
             assert!(matches!(
                 store.write(&at, Record::parsed(Value::Integer(1))),

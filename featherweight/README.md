@@ -38,7 +38,7 @@ featherweight isotope shell — 'help' for commands
 iso> id
 "block:fw-demo/shell"
 iso> time
-"2026-09-03T16:07:41.747291+00:00"
+"2026-09-03T16:07:41.747Z"
 iso> ls iso
 capabilities
 env
@@ -123,7 +123,8 @@ subcommand: `--record DIR`, `--replay DIR`, `--seek DIR [--at SEQ]`
   registers it; the core has zero idea what WIT is).
   `featherweight/guest` is the Rust core-binding SDK, with the reference
   kv block behind its `reference-guest` feature;
-  `featherweight/sdk/assemblyscript` is the ~60-line AssemblyScript SDK.
+  `featherweight/sdk/assemblyscript` is the single-file (~75-line)
+  AssemblyScript SDK.
   The `manifest()` export selects the codec before the store bridge exists
   in every binding
 - **Metering**: a per-run fuel cap (`Metering`) honoured by both wasm
@@ -136,9 +137,12 @@ subcommand: `--record DIR`, `--replay DIR`, `--seek DIR [--at SEQ]`
   node serve.ts` in `featherweight/host/browser` for the live demo)
 - **The WASI tower** (spec 10): the runtime has no WASI dependency —
   WASI is a shim over the Block ABI. `featherweight-wasi` implements the
-  syscall core (args/environ/clocks/random/stdio/exit/errno) generically
-  over any store; `tests/wasi_tower.rs` runs a POSIX-style program end
-  to end on the `/iso/` surface
+  syscall core (args/environ/clocks/random/stdio/exit/errno, and file
+  fds over preopened byte-stream mounts with a per-file size cap)
+  generically over any store, as a Rust library; `tests/wasi_tower.rs`
+  runs a POSIX-style native block end to end on the `/iso/` surface. The
+  wasm packaging that would run stock WASI binaries (preview1 imports
+  composed on at load time) is not shipped
 
 ## Strawman limits
 

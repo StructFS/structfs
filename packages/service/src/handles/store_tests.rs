@@ -1,6 +1,11 @@
 use super::*;
-use crate::handles::gate::Gate;
-use structfs_core_store::path;
+use crate::handles::gate::{CancelToken, Gate};
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::Mutex;
+use structfs_core_store::{
+    path, DetachedFuture, DetachedReader, DetachedWriter, Error, NoCodec, Record, Reference, Value,
+};
 
 /// A minimal append-only log with an atomic "items plus terminal status"
 /// read, enough to exercise parked reads through the store.
@@ -72,7 +77,7 @@ impl HandleProtocol for StreamProtocol {
     fn open(&self, cx: HandleCx, request: Value) -> DetachedFuture<Opened<Self::Handle>> {
         Box::pin(async move {
             if request == Value::from("bad") {
-                return Ok(Opened::Fault(Value::from("refused")));
+                return Ok(Opened::Fault(refusal()));
             }
             if request == Value::from("admit") || request == Value::from("fail") {
                 cx.admit(0)?;
@@ -123,6 +128,11 @@ impl HandleProtocol for StreamProtocol {
     fn close(&self, handle: Arc<Self::Handle>) {
         handle.log.finish();
     }
+}
+
+/// The fault `StreamProtocol` answers `"bad"` with.
+fn refusal() -> Value {
+    Value::Map([("error".to_string(), Value::from("refused"))].into())
 }
 
 fn store() -> HandleStore<StreamProtocol> {
@@ -420,10 +430,12 @@ async fn handles_answer_only_to_their_principal() {
     assert_eq!(listing(other.clone()).await, Value::Array(vec![]));
     assert_eq!(
         listing(me.clone()).await,
-        Value::Array(vec![Value::from(mine.to_string())])
+        Value::Array(vec![
+            Reference::with_type(mine.to_string(), "handle").to_value()
+        ])
     );
     // Owner-bound callers in the same scope are distinct principals.
-    let bound = Caller::new(Principal::new(1).with_owner(9));
+    let bound = Caller::new(Principal::new(1).with_owner(OwnerKey::mint().unwrap()));
     assert!(s.read_as(&bound, &mine).await.unwrap().is_none());
     s.write_as(&me, &mine, parsed(Value::Null)).await.unwrap();
     assert!(s.read_as(&me, &mine).await.unwrap().is_none());
@@ -460,15 +472,28 @@ async fn faults_are_readable_values_that_take_no_handle_slot() {
     let s = configured(HandleConfig::default().with_handles(1).with_faults(2));
     let (me, other) = (as_(1), as_(2));
     let fault = open_as(&s, &me, "bad").await;
-    for sub in [path!(""), path!("status"), path!("events/from/0")] {
-        // Readable repeatably, at any sub-path, by its principal only.
-        let record = s.read_as(&me, &fault.join(&sub)).await.unwrap().unwrap();
-        assert_eq!(record.as_value(), Some(&Value::from("refused")));
-        assert!(s
-            .read_as(&other, &fault.join(&sub))
-            .await
-            .unwrap()
-            .is_none());
+    for _ in 0..2 {
+        // Readable repeatably, and navigable like any value, by its
+        // principal only.
+        let read = |caller: &Caller, sub: Path| {
+            let (s, path) = (s.clone(), fault.join(&sub));
+            let caller = caller.clone();
+            async move {
+                s.read_as(&caller, &path)
+                    .await
+                    .unwrap()
+                    .map(|r| r.as_value().unwrap().clone())
+            }
+        };
+        assert_eq!(read(&me, path!("")).await, Some(refusal()));
+        assert_eq!(
+            read(&me, path!("error")).await,
+            Some(Value::from("refused"))
+        );
+        assert_eq!(read(&me, path!("events/from/0")).await, None);
+        for sub in [path!(""), path!("error")] {
+            assert_eq!(read(&other, sub).await, None);
+        }
     }
     // Faults cannot be overwritten or written below.
     assert!(matches!(
@@ -826,4 +851,502 @@ async fn reading_an_aged_out_handle_closes_it() {
         .is_none());
     assert_eq!(counts.closes(), 1, "the read reaped it");
     assert!(s.inner.lock().slots.is_empty());
+}
+
+/// A sync `Reader` over a detached store, for the read-consistency check.
+/// Use it on a blocking thread of a multi-thread runtime.
+struct Blocking<S>(S, tokio::runtime::Handle);
+
+impl<S: DetachedReader + Send + Sync> structfs_core_store::Reader for Blocking<S> {
+    fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        self.1.clone().block_on(self.0.read_detached(from))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn listings_handles_and_faults_are_read_consistent() {
+    let mut s = store();
+    for _ in 0..2 {
+        s.write_detached(&path!(""), parsed("r")).await.unwrap();
+    }
+    let fault = s.write_detached(&path!(""), parsed("bad")).await.unwrap();
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let mut reader = Blocking(s, runtime);
+        for root in [path!(""), path!("outstanding"), fault] {
+            structfs_core_store::conformance::check_read_consistency(&mut reader, &root, 6);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn listing_keys_navigate_and_other_names_are_refused_or_absent() {
+    let mut s = store();
+    s.write_detached(&path!(""), parsed("r")).await.unwrap();
+    let read = |at: &str| {
+        let mut s = s.clone();
+        let at = Path::parse(at).unwrap();
+        async move { s.read_detached(&at).await }
+    };
+    for at in ["items/0/path", "outstanding/items/0/path"] {
+        let path = read(at).await.unwrap().unwrap();
+        assert_eq!(path.as_value(), Some(&Value::from("outstanding/0")), "{at}");
+    }
+    assert_eq!(
+        read("outstanding/items/0/type/name")
+            .await
+            .unwrap()
+            .unwrap()
+            .as_value(),
+        Some(&Value::from("handle"))
+    );
+    assert!(read("outstanding/items/7").await.unwrap().is_none());
+    assert!(read("nope").await.unwrap().is_none());
+    for malformed in ["outstanding/abc", "outstanding/05"] {
+        assert!(matches!(
+            read(malformed).await,
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_scope_shares_one_budget_across_its_owners() {
+    let s = configured(HandleConfig::default().with_handles(2).with_max_handles(4));
+    let owned =
+        |scope: u64| Caller::new(Principal::new(scope).with_owner(OwnerKey::mint().unwrap()));
+    // One view (scope 1) spreading opens over many owners gets two handles.
+    open_as(&s, &owned(1), "r").await;
+    open_as(&s, &owned(1), "r").await;
+    for _ in 0..4 {
+        assert!(matches!(
+            s.write_as(&owned(1), &path!(""), parsed("r")).await,
+            Err(Error::Overloaded { .. })
+        ));
+    }
+    // ...which leaves another view its full share of the global ceiling.
+    open_as(&s, &owned(2), "r").await;
+    open_as(&s, &owned(2), "r").await;
+    assert_eq!(s.live_handles(), 4);
+}
+
+#[tokio::test]
+async fn a_noisy_multi_owner_scope_cannot_evict_another_scopes_fault() {
+    let s = configured(HandleConfig::default().with_faults(8).with_max_faults(8));
+    let quiet = as_(1);
+    let kept = open_as(&s, &quiet, "bad").await;
+    for _ in 0..64 {
+        let noisy = Caller::new(Principal::new(2).with_owner(OwnerKey::mint().unwrap()));
+        open_as(&s, &noisy, "bad").await;
+    }
+    assert_eq!(s.inner.lock().faults.len(), 8);
+    assert!(s.read_as(&quiet, &kept).await.unwrap().is_some());
+}
+
+/// Counts joins, which finish only once `release` is notified.
+#[cfg(feature = "runtime")]
+struct SlowJoin {
+    joined: Arc<std::sync::atomic::AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
+    fail: bool,
+}
+
+#[cfg(feature = "runtime")]
+impl HandleProtocol for SlowJoin {
+    type Handle = ();
+    fn open(&self, _: HandleCx, _: Value) -> DetachedFuture<Opened<()>> {
+        Box::pin(async { Ok(Opened::Handle(())) })
+    }
+    fn read(&self, _: Arc<()>, _: Path) -> DetachedFuture<Option<Record>> {
+        Box::pin(async { Ok(Some(Record::parsed(Value::Null))) })
+    }
+    fn write(&self, _: Arc<()>, sub: Path, _: Record) -> DetachedFuture<Path> {
+        Box::pin(async move { Ok(sub) })
+    }
+    fn join(&self, _: Arc<()>) -> DetachedFuture<()> {
+        let (joined, release, fail) = (self.joined.clone(), self.release.clone(), self.fail);
+        Box::pin(async move {
+            release.notified().await;
+            joined.fetch_add(1, Ordering::SeqCst);
+            if fail {
+                return Err(Error::store("test", "join", "injected"));
+            }
+            Ok(())
+        })
+    }
+}
+
+#[cfg(feature = "runtime")]
+#[tokio::test]
+async fn join_awaits_the_unsupervised_joins_nobody_else_awaited() {
+    use std::time::Duration;
+    for fail in [false, true] {
+        let joined = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let mut s = HandleStore::new(SlowJoin {
+            joined: joined.clone(),
+            release: release.clone(),
+            fail,
+        });
+        let dropped = s.write_detached(&path!(""), parsed("r")).await.unwrap();
+        s.write_detached(&path!(""), parsed("r")).await.unwrap();
+        // A release whose future is dropped hands its join to the store.
+        drop(s.write_detached(&dropped, parsed(Value::Null)));
+        assert_eq!(s.live_handles(), 1);
+        // `join` closes the other; neither join can finish yet.
+        let report = s.join(Duration::from_millis(1)).await;
+        assert_eq!((report.remaining, report.failures), (2, 0));
+        assert!(!report.is_quiescent());
+        release.notify_waiters();
+        tokio::task::yield_now().await;
+        let report = s.join(Duration::from_secs(1)).await;
+        assert_eq!(joined.load(Ordering::SeqCst), 2);
+        assert_eq!(report.remaining, 0);
+        assert_eq!(report.failures, if fail { 2 } else { 0 });
+        assert_eq!(report.is_quiescent(), !fail);
+        // Failures are reported once.
+        assert!(s.join(Duration::ZERO).await.is_quiescent());
+    }
+}
+
+#[cfg(feature = "runtime")]
+#[tokio::test]
+async fn joins_that_already_finished_are_not_kept() {
+    let s = store();
+    for _ in 0..16 {
+        s.write_as(&Caller::default(), &path!(""), parsed("r"))
+            .await
+            .unwrap();
+    }
+    s.close();
+    // `StreamProtocol::join` is immediate, so nothing is left to wait for.
+    assert_eq!(s.inner.unjoined_len(), 0);
+}
+
+/// "gate" admits and then waits for `open_gate`; anything else opens at
+/// once. Joins wait for `join_gate`.
+#[cfg(feature = "runtime")]
+struct Gated {
+    open_gate: Arc<tokio::sync::Notify>,
+    join_gate: Arc<tokio::sync::Notify>,
+    admitted: Arc<std::sync::atomic::AtomicUsize>,
+    joined: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "runtime")]
+impl Gated {
+    fn new() -> Self {
+        Self {
+            open_gate: Arc::default(),
+            join_gate: Arc::default(),
+            admitted: Arc::default(),
+            joined: Arc::default(),
+        }
+    }
+}
+
+#[cfg(feature = "runtime")]
+impl HandleProtocol for Gated {
+    type Handle = ();
+    fn open(&self, cx: HandleCx, request: Value) -> DetachedFuture<Opened<()>> {
+        let (gate, admitted) = (self.open_gate.clone(), self.admitted.clone());
+        Box::pin(async move {
+            if request == Value::from("gate") {
+                cx.admit(0)?;
+                admitted.fetch_add(1, Ordering::SeqCst);
+                gate.notified().await;
+            }
+            Ok(Opened::Handle(()))
+        })
+    }
+    fn read(&self, _: Arc<()>, _: Path) -> DetachedFuture<Option<Record>> {
+        Box::pin(async { Ok(Some(Record::parsed(Value::Null))) })
+    }
+    fn write(&self, _: Arc<()>, sub: Path, _: Record) -> DetachedFuture<Path> {
+        Box::pin(async move { Ok(sub) })
+    }
+    fn join(&self, _: Arc<()>) -> DetachedFuture<()> {
+        let (gate, joined) = (self.join_gate.clone(), self.joined.clone());
+        Box::pin(async move {
+            gate.notified().await;
+            joined.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+
+/// An admitted open in flight when `join` closes the store installs into
+/// the closed store afterwards; `join` must wait for the join that produces
+/// rather than report quiescent early.
+#[cfg(feature = "runtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn join_waits_for_an_open_in_flight() {
+    use std::time::Duration;
+    let protocol = Gated::new();
+    let (open_gate, join_gate, admitted, joined) = (
+        protocol.open_gate.clone(),
+        protocol.join_gate.clone(),
+        protocol.admitted.clone(),
+        protocol.joined.clone(),
+    );
+    let s = HandleStore::new(protocol);
+    let opener = s.clone();
+    let open = tokio::spawn(async move {
+        opener
+            .write_as(&Caller::default(), &path!(""), parsed("gate"))
+            .await
+    });
+    while admitted.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    // The open is still in progress: not quiescent.
+    let report = s.join(Duration::from_millis(20)).await;
+    assert_eq!(report.remaining, 1);
+    assert!(!report.is_quiescent());
+    // A join already waiting when the open lands sees its deferred join.
+    let joiner = s.clone();
+    let waiting = tokio::spawn(async move { joiner.join(Duration::from_secs(5)).await });
+    tokio::task::yield_now().await;
+    open_gate.notify_one();
+    assert!(open.await.unwrap().unwrap_err().is_cancelled());
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !waiting.is_finished(),
+        "join returned before the open's join ran"
+    );
+    join_gate.notify_one();
+    let report = waiting.await.unwrap();
+    assert!(report.is_quiescent(), "{report:?}");
+    assert_eq!(joined.load(Ordering::SeqCst), 1);
+}
+
+/// Dropping a `join` future mid-wait leaves its unfinished joins (and the
+/// failures it saw) with the store.
+#[cfg(feature = "runtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_join_future_keeps_unfinished_joins() {
+    use std::time::Duration;
+    let protocol = Gated::new();
+    let (join_gate, joined) = (protocol.join_gate.clone(), protocol.joined.clone());
+    let s = HandleStore::new(protocol);
+    s.write_as(&Caller::default(), &path!(""), parsed("r"))
+        .await
+        .unwrap();
+    // The outer timeout drops the join future while it waits.
+    let dropped =
+        tokio::time::timeout(Duration::from_millis(20), s.join(Duration::from_secs(10))).await;
+    assert!(dropped.is_err());
+    let report = s.join(Duration::from_millis(20)).await;
+    assert_eq!(
+        report.remaining, 1,
+        "the dropped join discarded the store's join"
+    );
+    join_gate.notify_one();
+    assert!(s.join(Duration::from_secs(5)).await.is_quiescent());
+    assert_eq!(joined.load(Ordering::SeqCst), 1);
+}
+
+/// A `join` that times out while another `join` holds unfinished work
+/// reports that work as remaining, not quiescence.
+#[cfg(feature = "runtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_concurrent_join_does_not_report_quiescent_while_another_holds_work() {
+    use std::time::Duration;
+    let protocol = Gated::new();
+    let (join_gate, joined) = (protocol.join_gate.clone(), protocol.joined.clone());
+    let s = HandleStore::new(protocol);
+    s.write_as(&Caller::default(), &path!(""), parsed("r"))
+        .await
+        .unwrap();
+    let a = s.clone();
+    let a = tokio::spawn(async move { a.join(Duration::from_secs(5)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let b = s.join(Duration::from_millis(20)).await;
+    assert_eq!(b.remaining, 1, "{b:?}");
+    assert!(!b.is_quiescent());
+    join_gate.notify_waiters();
+    let a = a.await.unwrap();
+    assert!(a.is_quiescent(), "{a:?}");
+    assert_eq!(joined.load(Ordering::SeqCst), 1);
+}
+
+/// Many concurrent joins finishing together: none hangs to its timeout.
+#[cfg(feature = "runtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_concurrent_joins_all_finish_promptly() {
+    use std::time::Duration;
+    for _ in 0..50 {
+        let protocol = Gated::new();
+        let join_gate = protocol.join_gate.clone();
+        let s = HandleStore::new(protocol);
+        for _ in 0..20 {
+            s.write_as(&Caller::default(), &path!(""), parsed("r"))
+                .await
+                .unwrap();
+        }
+        let joiners: Vec<_> = (0..8)
+            .map(|_| {
+                let s = s.clone();
+                tokio::spawn(async move {
+                    let start = std::time::Instant::now();
+                    let report = s.join(Duration::from_secs(5)).await;
+                    (report, start.elapsed())
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        // Release joins racing with the joiners, then keep releasing.
+        for _ in 0..40 {
+            join_gate.notify_waiters();
+            tokio::task::yield_now().await;
+        }
+        let gate = join_gate.clone();
+        let pump = tokio::spawn(async move {
+            loop {
+                gate.notify_waiters();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        for joiner in joiners {
+            let (report, took) = joiner.await.unwrap();
+            assert!(report.is_quiescent(), "{report:?}");
+            assert!(took < Duration::from_secs(4), "join hung: {took:?}");
+        }
+        pump.abort();
+    }
+}
+
+/// Concurrent `close` calls racing many joiners: every join finishes
+/// promptly and reports quiescent (a close that counts itself after a join
+/// finished does not leak into that join's report).
+#[cfg(feature = "runtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_closes_and_joins_finish_quiescent() {
+    use std::time::Duration;
+    for _ in 0..50 {
+        let protocol = Gated::new();
+        let join_gate = protocol.join_gate.clone();
+        let s = HandleStore::new(protocol);
+        for _ in 0..8 {
+            s.write_as(&Caller::default(), &path!(""), parsed("r"))
+                .await
+                .unwrap();
+        }
+        let tasks: Vec<_> = (0..8)
+            .map(|i| {
+                let s = s.clone();
+                tokio::spawn(async move {
+                    if i % 2 == 0 {
+                        s.close();
+                        None
+                    } else {
+                        let start = std::time::Instant::now();
+                        Some((s.join(Duration::from_secs(5)).await, start.elapsed()))
+                    }
+                })
+            })
+            .collect();
+        let gate = join_gate.clone();
+        let pump = tokio::spawn(async move {
+            loop {
+                gate.notify_waiters();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        });
+        for task in tasks {
+            if let Some((report, took)) = task.await.unwrap() {
+                assert!(report.is_quiescent(), "{report:?}");
+                assert!(took < Duration::from_secs(4), "join hung: {took:?}");
+            }
+        }
+        pump.abort();
+    }
+}
+
+/// A protocol whose `join` panics while building its future.
+#[cfg(feature = "runtime")]
+struct PanickingJoin;
+
+#[cfg(feature = "runtime")]
+impl HandleProtocol for PanickingJoin {
+    type Handle = ();
+    fn open(&self, _: HandleCx, _: Value) -> DetachedFuture<Opened<()>> {
+        Box::pin(async { Ok(Opened::Handle(())) })
+    }
+    fn read(&self, _: Arc<()>, _: Path) -> DetachedFuture<Option<Record>> {
+        Box::pin(async { Ok(Some(Record::parsed(Value::Null))) })
+    }
+    fn write(&self, _: Arc<()>, sub: Path, _: Record) -> DetachedFuture<Path> {
+        Box::pin(async move { Ok(sub) })
+    }
+    fn join(&self, _: Arc<()>) -> DetachedFuture<()> {
+        panic!("injected join-builder panic")
+    }
+}
+
+/// A panic while building a join future is a failed join on every path,
+/// and never leaves a close counted forever (which would make every later
+/// `join` time out).
+#[cfg(feature = "runtime")]
+#[tokio::test]
+async fn a_panicking_join_builder_is_a_failure_not_a_stuck_close() {
+    use std::time::Duration;
+    let s = HandleStore::new(PanickingJoin);
+    let released = s
+        .write_as(&Caller::default(), &path!(""), parsed("r"))
+        .await
+        .unwrap();
+    // Release: the Null write fails instead of unwinding.
+    assert!(s
+        .write_as(&Caller::default(), &released, parsed(Value::Null))
+        .await
+        .is_err());
+    s.write_as(&Caller::default(), &path!(""), parsed("r"))
+        .await
+        .unwrap();
+    // Close (inside `join`): reported as a failure, promptly.
+    let report = s.join(Duration::from_secs(5)).await;
+    assert_eq!((report.remaining, report.failures), (0, 1), "{report:?}");
+    let start = std::time::Instant::now();
+    assert!(s.join(Duration::from_secs(5)).await.is_quiescent());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "a close stayed counted"
+    );
+}
+
+/// Failures a dropped `join` had already seen are reported by the next one.
+#[cfg(feature = "runtime")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_join_future_keeps_its_failures() {
+    use std::time::Duration;
+    let release = Arc::new(tokio::sync::Notify::new());
+    let s = HandleStore::new(SlowJoin {
+        joined: Arc::default(),
+        release: release.clone(),
+        fail: true,
+    });
+    for _ in 0..2 {
+        s.write_as(&Caller::default(), &path!(""), parsed("r"))
+            .await
+            .unwrap();
+    }
+    // Let one join fail inside a `join` that is then dropped while the other
+    // is still pending.
+    let mut waiting = Box::pin(s.join(Duration::from_secs(10)));
+    std::future::poll_fn(|cx| {
+        assert!(std::future::Future::poll(waiting.as_mut(), cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    release.notify_one();
+    tokio::task::yield_now().await;
+    let _ = tokio::time::timeout(Duration::from_millis(20), &mut waiting).await;
+    drop(waiting);
+    release.notify_one();
+    let report = s.join(Duration::from_secs(5)).await;
+    assert_eq!(report.remaining, 0);
+    assert_eq!(report.failures, 2, "{report:?}");
 }

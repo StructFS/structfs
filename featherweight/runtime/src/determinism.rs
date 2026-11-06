@@ -105,11 +105,31 @@ impl IsoSources {
         Some(bytes)
     }
 
+    /// `n` bytes of entropy: the seeded stream under determinism, the
+    /// operating system's CSPRNG (via `rand`'s thread-local generator,
+    /// reseeded from the OS) when live. Every live byte is uniformly
+    /// random — no fixed version or variant bits.
+    pub(crate) fn bytes(&self, n: usize) -> Vec<u8> {
+        self.entropy_bytes(n).unwrap_or_else(|| {
+            use rand::RngCore as _;
+            let mut bytes = vec![0u8; n];
+            rand::rng().fill_bytes(&mut bytes);
+            bytes
+        })
+    }
+
     /// The virtual now in unix nanoseconds, or `None` when time is live.
     /// Every read advances the clock one tick, so time observably moves.
+    /// The clock saturates at `i64::MAX` nanoseconds rather than wrapping
+    /// (2262-04-11T23:47:16.854775807Z), as the browser host's does.
     pub(crate) fn now_unix_ns(&self) -> Option<i64> {
         let clock = self.clock.as_ref()?;
-        Some(clock.epoch_ns + clock.tick_ns * clock.ticks.fetch_add(1, Ordering::SeqCst))
+        let ticks = clock.advance(1);
+        Some(
+            clock
+                .epoch_ns
+                .saturating_add(clock.tick_ns.saturating_mul(ticks)),
+        )
     }
 
     /// Virtual nanoseconds since block start, or `None` when live.
@@ -128,8 +148,8 @@ impl IsoSources {
         let Some(clock) = &self.clock else {
             return false;
         };
-        let ticks = (ms as i64 * 1_000_000) / clock.tick_ns;
-        clock.ticks.fetch_add(ticks, Ordering::SeqCst);
+        let ticks = (i128::from(ms) * 1_000_000) / i128::from(clock.tick_ns);
+        clock.advance(i64::try_from(ticks).unwrap_or(i64::MAX));
         true
     }
 
@@ -145,9 +165,23 @@ impl IsoSources {
             }
         }
         if let Some(clock) = &self.clock {
-            clock.ticks.fetch_add(ticks as i64, Ordering::SeqCst);
+            clock.advance(i64::try_from(ticks).unwrap_or(i64::MAX));
         }
     }
+}
+
+/// The longest `time/after/{ms}` wait either host accepts: the span whose
+/// nanoseconds still fit an i64 (about 292 years). Longer waits — and
+/// digit strings too long to parse — are refused as an invalid argument
+/// with the message `time/after: duration exceeds 9223372036854 ms`,
+/// identically on both hosts.
+pub const MAX_AFTER_MS: u64 = (i64::MAX / 1_000_000) as u64;
+
+/// The refusal for a `time/after/{ms}` past [`MAX_AFTER_MS`].
+pub(crate) fn after_too_long() -> structfs_core_store::Error {
+    structfs_core_store::Error::invalid_argument(format!(
+        "time/after: duration exceeds {MAX_AFTER_MS} ms"
+    ))
 }
 
 /// A clock whose only obligation is to be a function of how often it is
@@ -156,6 +190,18 @@ struct VirtualClock {
     epoch_ns: i64,
     tick_ns: i64,
     ticks: AtomicI64,
+}
+
+impl VirtualClock {
+    /// Advance by `by` ticks, saturating at `i64::MAX`; returns the tick
+    /// count before the advance.
+    fn advance(&self, by: i64) -> i64 {
+        self.ticks
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |ticks| {
+                Some(ticks.saturating_add(by))
+            })
+            .expect("the update always succeeds")
+    }
 }
 
 impl Default for VirtualClock {
@@ -191,6 +237,24 @@ mod tests {
         let second = sources.now_unix_ns().unwrap();
         assert_eq!(second - first, 1_000_000);
         assert_eq!(first, 946_684_800_000_000_000);
+    }
+
+    /// Huge waits and fast-forwards saturate the virtual clock at i64::MAX
+    /// nanoseconds instead of overflowing.
+    #[test]
+    fn the_virtual_clock_saturates() {
+        let sources = Determinism::Seeded { seed: 7 }.sources_for("api");
+        assert!(sources.advance_after(MAX_AFTER_MS));
+        assert!(sources.advance_after(MAX_AFTER_MS));
+        assert_eq!(sources.now_unix_ns(), Some(i64::MAX));
+        assert_eq!(sources.now_unix_ns(), Some(i64::MAX));
+        assert!(sources.advance_after(u64::MAX));
+        sources.fast_forward(0, u64::MAX);
+        assert_eq!(
+            sources.monotonic_ns(),
+            Some(i64::MAX - 946_684_800_000_000_000)
+        );
+        assert_eq!(MAX_AFTER_MS, 9_223_372_036_854);
     }
 
     #[test]

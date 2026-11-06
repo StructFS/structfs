@@ -11,10 +11,9 @@ use std::fmt;
 /// This uses MIME-type-like strings for familiarity, but you can use
 /// any string that your codecs understand. Construct with the constants,
 /// [`Format::new`], [`Format::from_static`], or `From<&'static str>` /
-/// `From<String>`.
+/// `From<String>`; read it back with [`Format::as_str`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub struct Format(pub Cow<'static, str>);
+pub struct Format(Cow<'static, str>);
 
 impl Format {
     // Common formats as constants for efficiency

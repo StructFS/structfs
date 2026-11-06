@@ -112,7 +112,7 @@ impl IoHost for TestHost {
     }
 
     fn read_input(&mut self) -> Result<Option<InputLine>, IoError> {
-        Ok(self.input_queue.pop_front().map(|line| InputLine { line }))
+        Ok(self.input_queue.pop_front().map(InputLine::new))
     }
 
     fn read_signal(&mut self) -> Result<Option<Signal>, IoError> {
@@ -262,11 +262,7 @@ mod tests {
         let mut host = TestHost::new();
         assert!(host.last_prompt().is_none());
 
-        host.write_prompt(PromptConfig {
-            mount_count: 5,
-            current_path: "/ctx".to_string(),
-        })
-        .unwrap();
+        host.write_prompt(PromptConfig::new(5, "/ctx")).unwrap();
 
         let prompt = host.last_prompt().unwrap();
         assert_eq!(prompt.mount_count, 5);

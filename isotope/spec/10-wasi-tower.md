@@ -93,6 +93,14 @@ Loaders MAY perform the adapt/compose step at instantiation, driven by
 a Block-definition field (`wasi: {version, preopens}`), so users ship
 stock binaries.
 
+> **Status (Featherweight 0.5).** The tower above is the target design.
+> What ships today is only its middle: the shim core
+> (`featherweight-wasi`, see *Reference Shim*), a Rust library called
+> directly by native blocks. No loader performs the adapt/compose step,
+> no assembly accepts a `wasi` Block-definition field, and no
+> `wasi_snapshot_preview1` or preview2 import surface is offered to wasm
+> guests — a stock WASI binary cannot run on Featherweight yet.
+
 ## The Syscall Mapping
 
 | WASI | Isotope surface |
@@ -116,6 +124,14 @@ The protocol error taxonomy maps per spec 09: `not_found`/`no_route`→`ENOENT`,
 `invalid_path`/`invalid_argument`→`EINVAL`, resource limits and unmapped
 store errors→`EIO`.
 
+Two file-descriptor errnos come from the shim itself rather than the
+table: every file is bounded by a size cap (64 MiB by default,
+configurable per shim), and a write that would end past it — or whose
+offset arithmetic overflows — fails with `EFBIG` without touching the
+store (a backing store's own `resource_limit` on a file write also
+surfaces as `EFBIG`); a seek whose result overflows the offset range is
+`EOVERFLOW`, and one whose result is negative is `EINVAL`.
+
 ### Blocking
 
 Preview1's synchronous calls map directly onto parked reads on the
@@ -136,9 +152,19 @@ capability story always wanted to mean.
 `featherweight-wasi` implements the syscall core **natively and
 generically** over any StructFS store (the fd table, errno mapping, and
 the surface above), so the mapping is unit-testable against a real
-Block namespace without a wasm toolchain. The wasm packaging — the same
-core behind `wasi_snapshot_preview1` exports, composed onto stock
-binaries — is the load-time layer, merged from the shim lineage
+Block namespace without a wasm toolchain
+(`featherweight/runtime/tests/wasi_tower.rs` runs a POSIX-style native
+block through it on a live runtime).
+
+Implemented: args, environ, realtime/monotonic clocks, `random_get`,
+stdio, `proc_exit`, clock-only `poll_oneoff`, and file fds
+(`path_open`, `fd_read`/`fd_write`/`fd_seek`/`fd_filestat`/`fd_close`)
+over preopened byte-stream mounts. Not implemented: sockets, general
+`poll_oneoff`, rights/fdstat from the meta lens.
+
+Future work, not shipped: the wasm packaging — the same core behind
+`wasi_snapshot_preview1` exports, composed onto stock binaries at load
+time — and the loader's compose step, to be merged from the shim lineage
 (appiware's `wasi_shim`/`preview1`, whose fd table ran CPython over
 StructFS).
 

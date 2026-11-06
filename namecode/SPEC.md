@@ -70,7 +70,7 @@ canonical spelling of each value.
 
 ### Grammar
 
-```
+```ebnf
 namecode    = passthrough | encoded
 passthrough = xid_identifier   ; if no collisions
 encoded     = "_N_" basic "__" insertions
@@ -83,7 +83,7 @@ insertions  = { position_delta codepoint }
 
 ### Decision Tree
 
-```
+```text
 Is input a valid XID identifier AND doesn't start with "_N_"?
   (the empty string is not a valid identifier, so it takes the No branch)
   └─ Yes → return input unchanged (passthrough)
@@ -124,7 +124,7 @@ The encoded portion uses a variant of the Bootstring algorithm (RFC 3492), adapt
 ### Alphabet
 
 32 characters, all valid in identifiers:
-```
+```text
 a-z (0-25) + 0-5 (26-31) = 32 characters
 ```
 
@@ -145,7 +145,7 @@ Characters `6-9` are NOT used (reserved for future extensions).
 
 Each value is encoded as a sequence of digits. The threshold function determines when the sequence terminates:
 
-```
+```python
 threshold(k, bias) =
     T_MIN           if k <= bias + T_MIN
     T_MAX           if k >= bias + T_MAX
@@ -153,7 +153,7 @@ threshold(k, bias) =
 ```
 
 **Encoding a value:**
-```
+```python
 k = BASE
 while true:
     t = threshold(k, bias)
@@ -167,7 +167,7 @@ while true:
 ```
 
 **Decoding a value:**
-```
+```python
 result = 0, w = 1, k = BASE
 while true:
     digit = decode_digit(next_char())
@@ -183,7 +183,7 @@ while true:
 
 After encoding/decoding each value, the bias is adapted:
 
-```
+```python
 adapt_bias(delta, num_points, first_time):
     delta = delta / DAMP   if first_time else delta / 2
     delta += delta / num_points
@@ -212,7 +212,7 @@ Both are encoded as variable-length integers with bias adaptation between each v
 
 Strings starting with `_N_` are always encoded, even if otherwise valid XID. This prevents ambiguity between literal `_N_test` and an encoded string.
 
-```
+```text
 encode("_N_test") → "_N__N_test" (not "_N_test")
 decode("_N__N_test") → "_N_test"
 ```
@@ -221,7 +221,7 @@ This holds even when the input *is* a valid Namecode encoding of some other
 string. `_N_helloworld__fa0b` encodes `hello world`, but as an input to
 `encode` it is just a string, and it is encoded like any other:
 
-```
+```text
 encode("_N_helloworld__fa0b") → "_N__N_helloworld_fa0b__oa3l"
 decode("_N__N_helloworld_fa0b__oa3l") → "_N_helloworld__fa0b"
 ```
@@ -234,7 +234,7 @@ prevent.
 
 Strings containing `__` but NOT starting with `_N_` pass through unchanged:
 
-```
+```text
 encode("foo__bar") → "foo__bar" (valid XID, passes through)
 encode("__") → "__" (valid XID: underscore followed by XID_Continue)
 ```
@@ -249,7 +249,7 @@ When constructing the basic portion during encoding:
 
 2. **No consecutive underscores:** Underscores that would become consecutive in the basic portion (after removing non-basic characters) are moved to non-basic.
 
-```
+```text
 encode("test_ ") → "_N_test__..." (trailing _ encoded with space)
 encode("__ _x") → "_N__x__..." (middle _ encoded to avoid __ in basic)
 ```
@@ -308,7 +308,25 @@ namecode decode "_N_helloworld__fa0b"
 # Pipe mode
 echo "foo-bar" | namecode encode
 cat encoded.txt | namecode decode
+
+# `encode | decode` is the identity: a passthrough decodes to itself
+echo "foo" | namecode encode | namecode decode
+# Output: foo
+
+# --strict accepts only `_N_` encodings, like the library's `decode`
+namecode decode --strict foo
+# Error decoding 'foo': input is not a namecode-encoded string (exit 1)
 ```
+
+The CLI's `decode` answers a string that `encode` passes through with that
+string, so it inverts `encode` for every input. Anything else that is not a
+canonical encoding (a non-identifier such as `hello world`, or a malformed
+`_N_` string) is an error, and the CLI exits 1.
+
+`--strict` may appear anywhere among `decode`'s arguments. Any other argument
+starting with `--` (including `--strict` given to `encode`) is a usage error,
+and the CLI exits 2. `--` ends options: every argument after it is an input,
+so `namecode encode -- --flag` encodes the string `--flag`.
 
 ## Compatibility
 
@@ -326,7 +344,13 @@ Namecode output is valid in:
 
 ### Version Compatibility
 
-The encoding format is stable. Any string encoded with Namecode 1.0 will decode correctly with future versions.
+This specification is a pre-1.0 draft, and the format is not yet frozen.
+0.2 already differs from 0.1: the empty string and inputs that look encoded
+now encode differently, and `decode` rejects non-canonical spellings 0.1
+accepted (see the note at the top). A string that 0.1 encoded with neither of
+those properties decodes the same under 0.2. Until 1.0, a minor version may
+change the format again and says so in its change note; a format stability
+guarantee is made at 1.0.
 
 Future versions may add:
 - Alternative prefixes for different use cases

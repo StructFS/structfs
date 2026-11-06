@@ -108,6 +108,7 @@ impl ReplDocsStore {
                 "read".into() => Value::String("read @name - Read register value".into()),
                 "dereference".into() => Value::String("*@name - Use register value as path".into()),
                 "write".into() => Value::String("write @name <value> - Set register directly".into()),
+                "delete".into() => Value::String("write @name null - Delete a register (@name/sub null deletes inside it)".into()),
             }),
             "examples".into() => Value::Array(
                 examples.iter().map(|s| Value::String(s.to_string())).collect()

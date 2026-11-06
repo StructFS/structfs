@@ -17,6 +17,52 @@ const QUEUE_PATH: &str = "queue";
 
 pub(crate) type RequestId = u64;
 
+/// Bounds on a broker's resource use.
+///
+/// `#[non_exhaustive]`: start from [`BrokerLimits::default`] and narrow it
+/// with the `with_*` setters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BrokerLimits {
+    /// Live handles at once. A queue write past this fails with
+    /// `Overloaded` until a handle is released. Default: 256.
+    pub max_handles: usize,
+    /// Requests executing at once (the background broker; the blocking
+    /// broker executes on the reading thread). Further requests queue
+    /// without a thread until a slot frees. Default: 16.
+    pub max_in_flight: usize,
+}
+
+impl BrokerLimits {
+    /// The default live-handle cap.
+    pub const DEFAULT_MAX_HANDLES: usize = 256;
+    /// The default concurrent-execution cap.
+    pub const DEFAULT_MAX_IN_FLIGHT: usize = 16;
+
+    /// Cap live handles at `max_handles`.
+    #[must_use]
+    pub fn with_max_handles(mut self, max_handles: usize) -> Self {
+        self.max_handles = max_handles;
+        self
+    }
+
+    /// Cap concurrently executing requests at `max_in_flight` (at least 1).
+    #[must_use]
+    pub fn with_max_in_flight(mut self, max_in_flight: usize) -> Self {
+        self.max_in_flight = max_in_flight.max(1);
+        self
+    }
+}
+
+impl Default for BrokerLimits {
+    fn default() -> Self {
+        Self {
+            max_handles: Self::DEFAULT_MAX_HANDLES,
+            max_in_flight: Self::DEFAULT_MAX_IN_FLIGHT,
+        }
+    }
+}
+
 /// Handle path for an outstanding request: `outstanding/{id}`.
 pub(crate) fn outstanding_path(request_id: RequestId) -> Path {
     Path::from_components(vec![OUTSTANDING_PREFIX.to_string(), request_id.to_string()])
@@ -193,13 +239,13 @@ fn listing(ids: &[RequestId], path: impl Fn(RequestId) -> String, type_name: &st
     Value::Map(btree! { "items".into() => Value::Array(items) })
 }
 
-/// The listing served at `outstanding`.
+/// The `type` each live handle is listed as at `outstanding`.
+pub(crate) const REQUEST_HANDLE: &str = "request-handle";
+
+/// The listing served at `outstanding`: the handle store's own listing
+/// shape, so both brokers serve exactly what a `HandleStore` does.
 fn outstanding_listing(ids: &[RequestId]) -> Value {
-    listing(
-        ids,
-        |id| format!("{}/{}", OUTSTANDING_PREFIX, id),
-        "request-handle",
-    )
+    structfs_service::handles::outstanding_listing(ids.iter().copied(), REQUEST_HANDLE)
 }
 
 /// The first component of `path` as a handle id, if it spells one

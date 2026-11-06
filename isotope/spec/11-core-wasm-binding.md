@@ -130,8 +130,8 @@ an SDK author starts from scratch — which is the case this binding
 exists for.
 
 Reference hosts: `featherweight/runtime/src/core_wasm.rs` (wasmtime)
-and `featherweight/host/browser` (dependency-free JavaScript, browser
-and Node) — the same guest binaries run under both, which is the
+and `featherweight/host/browser` (dependency-free TypeScript compiled to
+ES modules, browser and Node) — the same guest binaries run under both, which is the
 host-neutrality this binding claims, demonstrated.
 
 ## Reference SDK sketch (AssemblyScript)
@@ -144,33 +144,46 @@ declare function structfs_write(p: usize, pl: i32, d: usize, dl: i32, ret: usize
 
 export function block_alloc(len: i32): usize { return heap.alloc(len); }
 
+// Copy out and free the host-filled buffer. An empty payload has no
+// buffer (the host never called block_alloc), so there is nothing to free.
 function takeRet(ret: usize): Uint8Array {
   const ptr = load<u32>(ret), len = load<u32>(ret + 4);
   const out = new Uint8Array(len as i32);
-  memory.copy(out.dataStart, ptr, len);
-  heap.free(ptr);
+  if (len > 0) {
+    memory.copy(out.dataStart, ptr, len);
+    heap.free(ptr);
+  }
   return out;
 }
 
 export function read(path: string): Uint8Array | null {
-  const p = String.UTF8.encode(path), ret = heap.alloc(8);
+  const p = String.UTF8.encode(path);
+  const ret = heap.alloc(8);
+  store<u64>(ret, 0); // {ptr, len} = {0, 0} until the host fills it
   const status = structfs_read(changetype<usize>(p), p.byteLength, ret);
-  const out = status == 0 ? takeRet(ret)
-            : status == 1 ? null
-            : (() => { throw new Error(String.UTF8.decode(takeRet(ret).buffer)); })();
+  const bytes = status == 1 ? null : takeRet(ret); // absent: ret stays zeroed
   heap.free(ret);
-  return out;
+  if (status < 0) {
+    const b = bytes!;
+    throw new Error(String.UTF8.decodeUnsafe(b.dataStart, b.length));
+  }
+  return bytes;
 }
 // write() is the same shape; everything else is ordinary library code.
 ```
+
+This mirrors `featherweight/sdk/assemblyscript/structfs.ts`, the full
+reference SDK.
 
 
 ## Value and capability profile SDK
 
 The `featherweight-guest` optional `value-codecs` feature supplies typed Value
-read/write wrappers. `state` adds portable state commands and faults; `profiles`
-adds pure profile discovery and shared application schemas. All use the same
-`structfs.read` and `structfs.write` imports.
+read/write wrappers over the SDK's byte-level `sdk::read_typed` and
+`sdk::write_typed`. `state` adds portable state commands and faults, plus pure
+profile discovery and the shared application schemas (0.4's separate
+`profiles` feature merged into it). All use the same `structfs.read` and
+`structfs.write` imports.
 
 The reference runtime accepts plain JSON, the explicitly versioned tagged Value
 JSON media type, CBOR and FlexBuffers according to the

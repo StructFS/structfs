@@ -52,14 +52,12 @@ impl CodecProfile {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ValueCodec {
-    /// The selected wire contract.
-    pub profile: CodecProfile,
-    /// Finite bounds applied to every encode and decode.
-    pub limits: Limits,
-    // Not public: it can only be set through `canonical`, which refuses the
-    // profiles that have no canonical form. A settable flag would let a
-    // caller build a codec whose decode always fails and whose encode
-    // silently ignores the request.
+    // All private: `require_canonical` may only be set through `canonical`,
+    // which refuses profiles with no canonical form, and that check would be
+    // void if the profile could be swapped afterwards. Read the fields with
+    // `profile()`, `limits()` and `requires_canonical()`.
+    profile: CodecProfile,
+    limits: Limits,
     require_canonical: bool,
 }
 impl ValueCodec {
@@ -104,6 +102,14 @@ impl ValueCodec {
     /// Whether this codec requires the canonical spelling on decode.
     pub fn requires_canonical(&self) -> bool {
         self.require_canonical
+    }
+    /// The selected wire contract, fixed at construction.
+    pub fn profile(&self) -> CodecProfile {
+        self.profile
+    }
+    /// The bounds applied to every encode and decode.
+    pub fn limits(&self) -> &Limits {
+        &self.limits
     }
 }
 
@@ -180,7 +186,10 @@ default_codec!(
 default_codec!(
     ValueJsonCodec,
     ValueJson,
-    "Lossless canonical StructFS Value JSON v1 with default limits."
+    "Lossless StructFS Value JSON v1 with default limits. Encoding produces \
+     the canonical spelling; decoding accepts any valid spelling (whitespace \
+     included). Use `ValueCodec::new(CodecProfile::ValueJson).canonical()` to \
+     require the canonical spelling on decode."
 );
 default_codec!(CborCodec, Cbor, "StructFS CBOR v1 with default limits.");
 default_codec!(
@@ -401,6 +410,14 @@ mod tests {
             );
         }
         assert!(!ValueCodec::new(CodecProfile::Json).requires_canonical());
+    }
+
+    #[test]
+    fn accessors_report_construction() {
+        let codec =
+            ValueCodec::new(CodecProfile::Cbor).with_limits(Limits::default().with_max_depth(7));
+        assert_eq!(codec.profile(), CodecProfile::Cbor);
+        assert_eq!(codec.limits().max_depth, 7);
     }
 
     #[test]

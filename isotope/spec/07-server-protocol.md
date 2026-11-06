@@ -502,8 +502,9 @@ Error envelopes may include optional `error.codec` detail (`kind`, `operation`,
 
 The error `type` is one of `not_found`, `no_route`, `forbidden`, `conflict`,
 `invalid_argument`, `unavailable`, `timeout`, `resource_limit`, `cancelled`,
-`invalid_path`, or `store_error` (`not_readable` and `not_writable` are
-accepted as `forbidden`). Optional structured fields let a reader rebuild the
+`invalid_path`, or `store_error`. (The pre-0.5 aliases `not_readable` and
+`not_writable` are no longer accepted; like any unknown type they read as
+`store_error`.) Optional structured fields let a reader rebuild the
 typed error exactly: `path` (the missing path, for `not_found` and
 `no_route`) and `component`/`position` (the offending component, for
 `invalid_path`). An `unavailable` or `cancelled` error carries a fixed

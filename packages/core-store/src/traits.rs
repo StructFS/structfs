@@ -28,20 +28,20 @@ use crate::{Error, Format, Path, Record, Value};
 ///
 /// # Concurrent Access
 ///
-/// For concurrent access to a store, wrap it explicitly:
+/// For concurrent access to a store, wrap it explicitly — [`Shared`](crate::Shared)
+/// is that wrapper, packaged:
 ///
-/// ```rust,ignore
-/// use std::sync::{Arc, Mutex};
+/// ```rust
+/// use structfs_core_store::{path, MemoryStore, Reader, Record, Shared, Value, Writer};
 ///
-/// let store = Arc::new(Mutex::new(MyStore::new()));
-///
-/// // In thread 1:
-/// let mut guard = store.lock().unwrap();
-/// guard.read(&path)?;
-///
-/// // In thread 2:
-/// let mut guard = store.lock().unwrap();
-/// guard.read(&other_path)?;
+/// let store = Shared::new(MemoryStore::new());
+/// let mut writer = store.clone();
+/// std::thread::spawn(move || {
+///     writer.write(&path!("from_thread"), Record::parsed(Value::from(1i64))).unwrap();
+/// })
+/// .join()
+/// .unwrap();
+/// assert!(store.lock().read(&path!("from_thread")).unwrap().is_some());
 /// ```
 ///
 /// This makes synchronization explicit at the usage site rather than hidden
@@ -69,8 +69,9 @@ pub trait Reader: Send + Sync {
 
     /// Enumerate one names-only page. Override for bounded large-directory
     /// discovery; the default materializes `read_children` before slicing.
-    /// A zero limit or an offset past the end is an `InvalidArgument`
-    /// error. Preserve missing versus present-but-empty. `next` must
+    /// A zero limit is an `InvalidArgument` error (checked before anything
+    /// is read); an offset past the end of the current listing is a
+    /// `Conflict`. Preserve missing versus present-but-empty. `next` must
     /// advance when more names remain.
     fn read_children_page(
         &mut self,
@@ -78,9 +79,7 @@ pub trait Reader: Send + Sync {
         offset: usize,
         limit: usize,
     ) -> Result<Option<crate::ChildPage>, Error> {
-        if limit == 0 {
-            return Err(Error::invalid_argument("child page limit must be positive"));
-        }
+        crate::children::check_page_limit(limit)?;
         let Some(names) = self.read_children(from)? else {
             return Ok(None);
         };
@@ -478,7 +477,7 @@ mod tests {
         ));
         assert!(matches!(
             store.read_children_page(&path!("items"), 4, 1),
-            Err(Error::InvalidArgument { .. })
+            Err(Error::Conflict { .. })
         ));
     }
 

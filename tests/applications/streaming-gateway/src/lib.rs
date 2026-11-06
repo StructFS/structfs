@@ -9,12 +9,14 @@ mod tests {
         collections::HashMap,
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
-            Arc,
+            Arc, Mutex,
         },
         time::{Duration, Instant},
     };
-    use structfs_core_store::{DetachedFuture, Error, Record, Value};
-    use structfs_service::handles::{CancelToken, DuplexStream};
+    use structfs_core_store::{DetachedFuture, DetachedWriter, Error, Path, Record, Value};
+    use structfs_service::handles::{
+        CancelToken, DuplexStream, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
+    };
     use structfs_service::*;
     struct Upstream {
         payload: Vec<u8>,
@@ -205,30 +207,78 @@ mod tests {
             assert_eq!(budget.usage().calls, 0);
         }
     }
+    /// A noncooperative upstream open, through the one owner-supervised open
+    /// path (a `HandleStore` under the request's owner): it admits (charging
+    /// 4 bytes to the owner) before starting, holds `lease` until the remote
+    /// side answers, and counts cleanups in `join`.
+    #[derive(Default)]
+    struct UpstreamOpen {
+        lease: Mutex<Option<Lease>>,
+        start: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        answer: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+        started: Arc<AtomicUsize>,
+        cleaned: Arc<AtomicUsize>,
+    }
+    impl HandleProtocol for UpstreamOpen {
+        type Handle = ();
+        fn open(&self, cx: HandleCx, _: Value) -> DetachedFuture<Opened<()>> {
+            let lease = self.lease.lock().unwrap().take();
+            let start = self.start.lock().unwrap().take();
+            let answer = self.answer.lock().unwrap().take();
+            let started = self.started.clone();
+            Box::pin(async move {
+                cx.admit(4)?;
+                started.fetch_add(1, Ordering::SeqCst);
+                let _lease = lease;
+                if let Some(start) = start {
+                    start.send(()).unwrap();
+                }
+                if let Some(answer) = answer {
+                    answer.await.unwrap();
+                }
+                Ok(Opened::Handle(()))
+            })
+        }
+        fn read(&self, _: Arc<()>, _: Path) -> DetachedFuture<Option<Record>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn write(&self, _: Arc<()>, sub: Path, _: Record) -> DetachedFuture<Path> {
+            Box::pin(async move { Ok(sub) })
+        }
+        fn join(&self, _: Arc<()>) -> DetachedFuture<()> {
+            let cleaned = self.cleaned.clone();
+            Box::pin(async move {
+                cleaned.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+    fn upstream_open(owner: &OwnerHandle, protocol: UpstreamOpen) -> HandleStore<UpstreamOpen> {
+        HandleStore::with_config(protocol, HandleConfig::default().with_owner(owner.clone()))
+    }
     #[tokio::test]
     async fn disconnect_during_open_keeps_noncooperative_work_charged_until_joined() {
         let supervisor = CleanupSupervisor::new(1).unwrap();
         let owner = supervisor.owner(Default::default()).unwrap();
-        let h = owner.handle();
         let budget = CallBudget::<String>::shared(CallLimits::default().with_calls(1));
         let lease = budget.acquire_bytes(&"upstream".into(), 4).unwrap();
         assert!(budget.acquire_bytes(&"peer".into(), 4).is_err());
         let (start, started) = tokio::sync::oneshot::channel();
         let (release, waiting) = tokio::sync::oneshot::channel();
         let cleaned = Arc::new(AtomicUsize::new(0));
-        let cleanup = cleaned.clone();
-        let call = tokio::spawn(async move {
-            h.open(4, move |_| async move {
-                let _lease = lease;
-                start.send(()).unwrap();
-                waiting.await.unwrap();
-                Ok(((), move || async move {
-                    cleanup.fetch_add(1, Ordering::SeqCst);
-                    Ok(())
-                }))
-            })
-            .await
-        });
+        let mut store = upstream_open(
+            &owner.handle(),
+            UpstreamOpen {
+                lease: Mutex::new(Some(lease)),
+                start: Mutex::new(Some(start)),
+                answer: Mutex::new(Some(waiting)),
+                cleaned: cleaned.clone(),
+                ..UpstreamOpen::default()
+            },
+        );
+        let call = tokio::spawn(
+            store.write_detached(&structfs_core_store::path!(""), Record::parsed(Value::Null)),
+        );
         started.await.unwrap();
         call.abort();
         let _ = call.await;
@@ -284,13 +334,15 @@ mod tests {
         assert_eq!(budget.usage().calls, 0);
         owner.close();
         let started = Arc::new(AtomicUsize::new(0));
-        let count = started.clone();
-        assert!(owner
-            .handle()
-            .open(1, move |_| async move {
-                count.fetch_add(1, Ordering::SeqCst);
-                Ok(((), || async { Ok(()) }))
-            })
+        let mut store = upstream_open(
+            &owner.handle(),
+            UpstreamOpen {
+                started: started.clone(),
+                ..UpstreamOpen::default()
+            },
+        );
+        assert!(store
+            .write_detached(&structfs_core_store::path!(""), Record::parsed(Value::Null))
             .await
             .is_err());
         assert_eq!(started.load(Ordering::SeqCst), 0);

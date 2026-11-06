@@ -1,20 +1,28 @@
 // Main-thread side of the resident-server host: spawn the worker,
 // stream requests in over the SAB channel, correlate responses by
 // their respond_to ids.
+//
+// A request is answered by the block's response, or — once the guest
+// has exited, crashed, or its worker failed — refused as the native
+// runtime refuses a call to a block that is gone: `overloaded` (status
+// -4, wire `unavailable`), "store temporarily unavailable". No request
+// promise is ever left pending.
 
 import { ChannelSender, createChannel } from "./channel.ts";
 import type { SessionLog } from "./session.ts";
+import { status, StoreError } from "./structfs-host.ts";
 import type { WorkerInit, WorkerMessage } from "./worker.ts";
 
 /// The subset of Worker both a browser Worker and a Node worker_thread
-/// satisfy, as this host uses it.
+/// satisfy, as this host uses it: messages, plus the worker-level
+/// failure events (Node `error`/`exit`, browser `error`).
 export interface WorkerLike {
   postMessage(message: unknown): void;
   terminate?(): unknown;
-  on?(event: "message", handler: (message: WorkerMessage) => void): void;
+  on?(event: string, handler: (value: unknown) => void): unknown;
   addEventListener?(
-    event: "message",
-    handler: (event: { data: WorkerMessage }) => void,
+    event: string,
+    handler: (event: { data?: unknown; message?: unknown }) => void,
   ): void;
 }
 
@@ -44,7 +52,9 @@ export interface WorkerHostOptions {
   /// across several hosts and the main thread's arrival order is the
   /// cross-worker timeline.
   session?: SessionLog;
-  /// The block name session entries are witnessed under.
+  /// The block's stable key: the name session entries are witnessed
+  /// under, and the identity iso/self/id answers (`block:{key}`).
+  /// Defaults to `determinism.block`.
   block?: string;
   /// Deterministic time and entropy (spec 12), derived from the seed
   /// and the block name — mix freely with everything else.
@@ -55,12 +65,39 @@ export type ResponseEnvelope =
   | { result: "ok"; value?: unknown; path?: string; present?: boolean }
   | { result: "error"; error: unknown };
 
-const listen = (
-  worker: WorkerLike,
-  handler: (message: WorkerMessage) => void,
-): void => {
-  if (typeof worker.on === "function") worker.on("message", handler);
-  else worker.addEventListener?.("message", (event) => handler(event.data));
+/// The refusal for a request to a block that is gone — the native
+/// runtime's `unavailable` answer.
+const unavailable = (): StoreError =>
+  new StoreError(status.OVERLOADED, "store temporarily unavailable");
+
+interface Listeners {
+  message: (message: WorkerMessage) => void;
+  failed: (reason: string) => void;
+  exited: (code: number) => void;
+}
+
+const reasonOf = (value: unknown): string =>
+  value instanceof Error ? value.message : String(value);
+
+const listen = (worker: WorkerLike, listeners: Listeners): void => {
+  if (typeof worker.on === "function") {
+    worker.on("message", (message) =>
+      listeners.message(message as WorkerMessage),
+    );
+    worker.on("error", (error) => listeners.failed(reasonOf(error)));
+    worker.on("exit", (code) =>
+      listeners.exited(typeof code === "number" ? code : -1),
+    );
+  } else {
+    worker.addEventListener?.("message", (event) =>
+      listeners.message(event.data as WorkerMessage),
+    );
+    worker.addEventListener?.("error", (event) =>
+      listeners.failed(
+        event.message === undefined ? "worker error" : reasonOf(event.message),
+      ),
+    );
+  }
 };
 
 interface Exit {
@@ -69,16 +106,24 @@ interface Exit {
   transcriptRemaining?: number;
 }
 
+interface Waiter {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+}
+
 export class WorkerHost {
   manifest: unknown;
 
   private sender!: ChannelSender;
-  private waiters!: Map<number, (value: unknown) => void>;
+  private waiters!: Map<number, Waiter>;
   private nextId!: number;
   private worker!: WorkerLike;
   private exited!: Promise<Exit>;
   private resolveExit!: (exit: Exit) => void;
   private exit: Exit | undefined;
+  /// Set once the guest can answer nothing more: exited, crashed, or
+  /// its worker failed.
+  private closed = false;
 
   /// Start a guest as a resident server. Resolves once the guest's
   /// manifest crossed: the block is parked on its mailbox, serving.
@@ -101,47 +146,62 @@ export class WorkerHost {
       host.resolveExit = resolve;
     });
 
-    listen(host.worker, (message) => {
-      switch (message.type) {
-        case "ready":
-          host.manifest = message.manifest;
-          started.resolve(host);
-          break;
-        case "taken":
-          host.sender.pump();
-          break;
-        case "response": {
-          const waiter = host.waiters.get(message.id);
-          host.waiters.delete(message.id);
-          waiter?.(message.value);
-          break;
-        }
-        case "stdio":
-          options.onStdio?.(message.stream, message.text);
-          break;
-        case "session":
-          options.session?.witness(message.event);
-          break;
-        case "log":
-          options.onLog?.(message.level, message.value);
-          break;
-        case "exit": {
-          const exit: Exit = { code: message.code };
-          if (message.transcript !== undefined) {
-            exit.transcript = message.transcript;
+    listen(host.worker, {
+      message: (message) => {
+        switch (message.type) {
+          case "ready":
+            host.manifest = message.manifest;
+            started.resolve(host);
+            break;
+          case "taken":
+            host.sender.pump();
+            break;
+          case "response": {
+            const waiter = host.waiters.get(message.id);
+            host.waiters.delete(message.id);
+            waiter?.resolve(message.value);
+            break;
           }
-          if (message.transcriptRemaining !== undefined) {
-            exit.transcriptRemaining = message.transcriptRemaining;
+          case "stdio":
+            options.onStdio?.(message.stream, message.text);
+            break;
+          case "session":
+            options.session?.witness(message.event);
+            break;
+          case "log":
+            options.onLog?.(message.level, message.value);
+            break;
+          case "exit": {
+            const exit: Exit = { code: message.code };
+            if (message.transcript !== undefined) {
+              exit.transcript = message.transcript;
+            }
+            if (message.transcriptRemaining !== undefined) {
+              exit.transcriptRemaining = message.transcriptRemaining;
+            }
+            host.exit = exit;
+            host.close();
+            started.reject(new Error(`guest exited with code ${exit.code}`));
+            host.resolveExit(exit);
+            break;
           }
-          host.exit = exit;
-          host.resolveExit(exit);
-          break;
+          case "error":
+            host.close();
+            started.reject(new Error(message.message));
+            host.resolveExit({ code: -1 });
+            break;
         }
-        case "error":
-          started.reject(new Error(message.message));
-          host.resolveExit({ code: -1 });
-          break;
-      }
+      },
+      failed: (reason) => {
+        host.close();
+        started.reject(new Error(`worker failed: ${reason}`));
+        host.resolveExit({ code: -1 });
+      },
+      exited: (code) => {
+        host.close();
+        started.reject(new Error(`worker exited with code ${code}`));
+        host.resolveExit({ code: -1 });
+      },
     });
 
     const init: WorkerInit = {
@@ -150,6 +210,8 @@ export class WorkerHost {
       args: options.args ?? [],
       env: options.env ?? {},
     };
+    const block = options.block ?? options.determinism?.block;
+    if (block !== undefined) init.block = block;
     if (options.record !== undefined) init.record = options.record;
     if (options.replay !== undefined) init.replay = options.replay;
     if (options.seek !== undefined) init.seek = options.seek;
@@ -159,9 +221,22 @@ export class WorkerHost {
     return ready;
   }
 
+  /// Refuse every pending request and all later ones: the guest is
+  /// gone. Responses already posted arrived before the exit message
+  /// (one ordered port), so nothing answerable is refused.
+  private close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const waiter of this.waiters.values()) waiter.reject(unavailable());
+    this.waiters.clear();
+  }
+
   /// Send one server-protocol request; resolves with the block's
-  /// response envelope.
+  /// response envelope, or rejects with an `overloaded` StoreError
+  /// ("store temporarily unavailable") once the guest has exited or
+  /// failed.
   request(op: string, path: string, data: unknown = null): Promise<unknown> {
+    if (this.closed) return Promise.reject(unavailable());
     const id = this.nextId++;
     const envelope: Record<string, unknown> = {
       op,
@@ -169,8 +244,8 @@ export class WorkerHost {
       respond_to: `iso/server/responses/${id}`,
     };
     if (data !== null) envelope["data"] = data;
-    return new Promise((resolve) => {
-      this.waiters.set(id, resolve);
+    return new Promise((resolve, reject) => {
+      this.waiters.set(id, { resolve, reject });
       this.sender.send(envelope);
     });
   }
@@ -178,7 +253,7 @@ export class WorkerHost {
   /// Request shutdown (the null mailbox event); resolves with the
   /// guest's exit code.
   async shutdown(): Promise<number> {
-    this.sender.send(null);
+    if (!this.closed) this.sender.send(null);
     const exit = await this.exited;
     this.worker.terminate?.();
     return exit.code;

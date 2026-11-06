@@ -160,6 +160,33 @@ fn flags_are_position_free_and_documented() {
     );
 }
 
+/// `fw run` exits with the public block's exit code.
+#[test]
+fn the_public_blocks_exit_code_is_the_process_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("exit.wasm"),
+        r#"(module
+      (memory (export "memory") 1)
+      (data (i32.const 0) "{\"serialization\":\"application/json\"}")
+      (func (export "block_alloc") (param i32) (result i32) i32.const 4096)
+      (func (export "manifest") (param $p i32) (result i32)
+        local.get $p i32.const 0 i32.store
+        local.get $p i32.const 4 i32.add i32.const 36 i32.store i32.const 0)
+      (func (export "run") (result i32) i32.const 3))"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("exit.json"),
+        r#"{"assembly":"exits","blocks":{"main":"exit.wasm"},"public":"main"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        run(dir.path(), &["run", "exit.json"]).status.code(),
+        Some(3)
+    );
+}
+
 #[test]
 fn demo_shell_exits_cleanly() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fw"))

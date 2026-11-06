@@ -6,7 +6,7 @@
 use nu_ansi_term::Color;
 use serde_json::Value as JsonValue;
 
-use structfs_core_store::{path, Path, PathComponent, Value};
+use structfs_core_store::{mount_store::StoreFactory, path, Path, PathComponent, Value};
 use structfs_serde_store::{json_to_value, value_to_json};
 
 use crate::command_table;
@@ -55,7 +55,7 @@ impl CommandResult {
 }
 
 /// Parse and execute a command
-pub fn execute(input: &str, ctx: &mut StoreContext) -> CommandResult {
+pub fn execute<F: StoreFactory>(input: &str, ctx: &mut StoreContext<F>) -> CommandResult {
     let input = input.trim();
 
     if input.is_empty() {
@@ -71,30 +71,20 @@ pub fn execute(input: &str, ctx: &mut StoreContext) -> CommandResult {
 }
 
 fn parse_register_capture(input: &str) -> Option<(String, &str)> {
-    if !input.starts_with('@') {
+    let (Some(prefix), remaining) = command_table::split_capture_prefix(input) else {
         return None;
-    }
-
-    let rest = &input[1..];
-    let space_pos = rest.find(char::is_whitespace)?;
-
-    let register_name = &rest[..space_pos];
-    if register_name.is_empty() || register_name.contains('/') {
-        return None;
-    }
-
-    let remaining = rest[space_pos..].trim_start();
-    if remaining.is_empty() {
-        return None;
-    }
-
+    };
     let first_word = remaining.split_whitespace().next()?;
     command_table::lookup(first_word)
         .filter(|command| command.capturable)
-        .map(|_| (register_name.to_string(), remaining))
+        .map(|_| (prefix.trim_end()[1..].to_string(), remaining))
 }
 
-fn execute_with_capture(register_name: &str, input: &str, ctx: &mut StoreContext) -> CommandResult {
+fn execute_with_capture<F: StoreFactory>(
+    register_name: &str,
+    input: &str,
+    ctx: &mut StoreContext<F>,
+) -> CommandResult {
     let result = execute_command(input, ctx);
 
     match result {
@@ -103,21 +93,36 @@ fn execute_with_capture(register_name: &str, input: &str, ctx: &mut StoreContext
                 (cap, false)
             } else if let Some(ref output) = display {
                 let plain_output = strip_ansi_codes(output);
-                match serde_json::from_str::<JsonValue>(&plain_output) {
-                    Ok(v) => (json_to_value(v), false),
-                    Err(_) => (Value::String(plain_output), true),
+                match serde_json::from_str::<JsonValue>(&plain_output)
+                    .ok()
+                    .and_then(|v| json_to_value(v).ok())
+                {
+                    Some(v) => (v, false),
+                    None => (Value::String(plain_output), true),
                 }
             } else {
                 (Value::Null, false)
             };
 
+            // Null is the absence of a result, and storing it would delete
+            // the register (Null deletes): capture nothing, keep what is
+            // there.
+            if value.is_null() {
+                return CommandResult::ok_display(format!(
+                    "{} {} {}",
+                    Color::Magenta.paint("→"),
+                    Color::Magenta.paint(format!("@{}", register_name)),
+                    Color::White
+                        .dimmed()
+                        .paint("unchanged (nothing to capture)")
+                ));
+            }
+
             if let Err(e) = ctx.set_register(register_name, value.clone()) {
                 return CommandResult::Error(format!("Failed to store @{}: {}", register_name, e));
             }
 
-            let type_hint = if matches!(value, Value::Null) {
-                Some("(null)")
-            } else if is_string {
+            let type_hint = if is_string {
                 Some("(stored as string)")
             } else {
                 None
@@ -168,7 +173,10 @@ fn contains_dereference(path_str: &str) -> bool {
     path_str.contains("*@")
 }
 
-fn resolve_dereference(path_str: &str, ctx: &mut StoreContext) -> Result<String, String> {
+fn resolve_dereference<F: StoreFactory>(
+    path_str: &str,
+    ctx: &mut StoreContext<F>,
+) -> Result<String, String> {
     if !contains_dereference(path_str) {
         return Ok(path_str.to_string());
     }
@@ -210,7 +218,7 @@ fn resolve_dereference(path_str: &str, ctx: &mut StoreContext) -> Result<String,
     Ok(result)
 }
 
-fn execute_command(input: &str, ctx: &mut StoreContext) -> CommandResult {
+fn execute_command<F: StoreFactory>(input: &str, ctx: &mut StoreContext<F>) -> CommandResult {
     let mut parts = input.splitn(2, char::is_whitespace);
     let command = parts.next().unwrap_or("");
     let args = parts.next().unwrap_or("").trim();
@@ -235,20 +243,37 @@ fn execute_command(input: &str, ctx: &mut StoreContext) -> CommandResult {
     }
 }
 
-/// Resolve a command's path argument: dereference `*@reg`, map `@reg` to
-/// its register path, and resolve relative paths against the current path.
-fn resolve_arg_path(arg: &str, ctx: &mut StoreContext) -> Result<Path, String> {
-    let path_str = resolve_dereference(arg, ctx)?;
-    if is_register_path(&path_str) {
-        return register_store_path(&path_str).map_err(|e| format!("Invalid path: {}", e));
-    }
-    ctx.resolve_path(&path_str)
-        .map_err(|e| format!("Invalid path: {}", e))
+/// A command's path argument, resolved.
+struct ArgPath {
+    path: Path,
+    /// The register reference (`@name/sub`) the argument named, after
+    /// dereferencing, if it named one.
+    register: Option<String>,
 }
 
-fn cmd_ls(args: &str, ctx: &mut StoreContext) -> CommandResult {
+/// The one path resolution every path-taking command (`read`, `write`,
+/// `ls`, `cd`) uses: dereference `*@reg`, map `@reg` to its register path,
+/// and resolve anything else against the current path.
+fn resolve_arg_path<F: StoreFactory>(
+    arg: &str,
+    ctx: &mut StoreContext<F>,
+) -> Result<ArgPath, String> {
+    let path_str = resolve_dereference(arg, ctx)?;
+    let path = if is_register_path(&path_str) {
+        register_store_path(&path_str)
+    } else {
+        ctx.resolve_path(&path_str)
+    }
+    .map_err(|e| format!("Invalid path: {}", e))?;
+    Ok(ArgPath {
+        path,
+        register: is_register_path(&path_str).then_some(path_str),
+    })
+}
+
+fn cmd_ls<F: StoreFactory>(args: &str, ctx: &mut StoreContext<F>) -> CommandResult {
     let path = match resolve_arg_path(if args.is_empty() { "." } else { args }, ctx) {
-        Ok(path) => path,
+        Ok(arg) => arg.path,
         Err(e) => return CommandResult::Error(e),
     };
     match ctx.read_children(&path) {
@@ -285,7 +310,7 @@ fn cmd_ls(args: &str, ctx: &mut StoreContext) -> CommandResult {
     }
 }
 
-fn cmd_mounts(ctx: &mut StoreContext) -> CommandResult {
+fn cmd_mounts<F: StoreFactory>(ctx: &mut StoreContext<F>) -> CommandResult {
     let listing = match ctx.read(&path!("ctx/mounts")) {
         Ok(Some(listing)) => listing,
         Ok(None) => Value::map(),
@@ -317,61 +342,40 @@ fn cmd_mounts(ctx: &mut StoreContext) -> CommandResult {
     CommandResult::ok_with_capture(display, listing)
 }
 
-fn cmd_read(args: &str, ctx: &mut StoreContext) -> CommandResult {
-    let path_str = if args.is_empty() { "." } else { args };
-
-    let path_str = match resolve_dereference(path_str, ctx) {
-        Ok(p) => p,
+fn cmd_read<F: StoreFactory>(args: &str, ctx: &mut StoreContext<F>) -> CommandResult {
+    let arg = match resolve_arg_path(if args.is_empty() { "." } else { args }, ctx) {
+        Ok(arg) => arg,
         Err(e) => return CommandResult::Error(e),
     };
 
-    if is_register_path(&path_str) {
-        match ctx.read_register(&path_str) {
-            Ok(Some(value)) => {
-                let mut output = format_ir_value(&value);
-
-                if let Value::String(s) = &value {
-                    if s.contains('/') {
-                        output.push_str(&format!(
-                            "\n{}",
-                            Color::Cyan
-                                .dimmed()
-                                .paint(format!("(use *{} to dereference)", path_str))
-                        ));
-                    }
+    match ctx.read(&arg.path) {
+        Ok(Some(value)) => {
+            let mut output = format_ir_value(&value);
+            if let (Some(register), Value::String(s)) = (&arg.register, &value) {
+                if s.contains('/') {
+                    output.push_str(&format!(
+                        "\n{}",
+                        Color::Cyan
+                            .dimmed()
+                            .paint(format!("(use *{register} to dereference)"))
+                    ));
                 }
-
-                return CommandResult::ok_with_capture(output, value);
             }
-            Ok(None) => {
-                return CommandResult::ok_with_capture(
-                    format!("{}", Color::Yellow.paint("null (register does not exist)")),
-                    Value::Null,
-                )
-            }
-            Err(e) => return CommandResult::Error(format!("Read error: {}", e)),
+            CommandResult::ok_with_capture(output, value)
         }
-    }
-
-    let path = match ctx.resolve_path(&path_str) {
-        Ok(p) => p,
-        Err(e) => return CommandResult::Error(format!("Invalid path: {}", e)),
-    };
-
-    match ctx.read(&path) {
-        Ok(Some(value)) => CommandResult::ok_with_capture(format_ir_value(&value), value),
-        Ok(None) => CommandResult::ok_with_capture(
-            format!(
-                "{}",
-                Color::Yellow.paint("null (path does not exist or no store mounted)")
-            ),
-            Value::Null,
-        ),
+        Ok(None) => {
+            let what = if arg.register.is_some() {
+                "null (register does not exist)"
+            } else {
+                "null (path does not exist or no store mounted)"
+            };
+            CommandResult::ok_with_capture(format!("{}", Color::Yellow.paint(what)), Value::Null)
+        }
         Err(e) => CommandResult::Error(format!("Read error: {}", e)),
     }
 }
 
-fn cmd_write(args: &str, ctx: &mut StoreContext) -> CommandResult {
+fn cmd_write<F: StoreFactory>(args: &str, ctx: &mut StoreContext<F>) -> CommandResult {
     let (path_str, value_str) =
         match parse_write_args(args) {
             Some(parts) => parts,
@@ -381,8 +385,8 @@ fn cmd_write(args: &str, ctx: &mut StoreContext) -> CommandResult {
             ),
         };
 
-    let path_str = match resolve_dereference(&path_str, ctx) {
-        Ok(p) => p,
+    let arg = match resolve_arg_path(&path_str, ctx) {
+        Ok(arg) => arg,
         Err(e) => return CommandResult::Error(e),
     };
 
@@ -397,40 +401,26 @@ fn cmd_write(args: &str, ctx: &mut StoreContext) -> CommandResult {
         }
     } else {
         match serde_json::from_str::<JsonValue>(&value_str) {
-            Ok(v) => json_to_value(v),
+            Ok(v) => match json_to_value(v) {
+                Ok(value) => value,
+                Err(e) => return CommandResult::Error(format!("Invalid value: {}", e)),
+            },
             Err(e) => return CommandResult::Error(format!("Invalid JSON: {}", e)),
         }
     };
 
-    // Check if destination is a register
-    if is_register_path(&path_str) {
-        match ctx.write_register(&path_str, value) {
-            Ok(result_path) => {
-                let path_string = format_path(&result_path);
-                return CommandResult::ok_with_capture(
-                    format!(
-                        "{} {}",
-                        Color::Green.paint("ok"),
-                        Color::Magenta.paint(&path_str)
-                    ),
-                    Value::String(path_string),
-                );
-            }
-            Err(e) => return CommandResult::Error(format!("Write error: {}", e)),
-        }
-    }
-
-    let path = match ctx.resolve_path(&path_str) {
-        Ok(p) => p,
-        Err(e) => return CommandResult::Error(format!("Invalid path: {}", e)),
-    };
-
-    match ctx.write(&path, value) {
+    match ctx.write(&arg.path, value) {
         Ok(result_path) => {
             // OverlayStore already returns the full path with mount prefix
             let path_string = format_path(&result_path);
 
-            let output = if result_path != path && !result_path.is_empty() {
+            let output = if let Some(register) = &arg.register {
+                format!(
+                    "{} {}",
+                    Color::Green.paint("ok"),
+                    Color::Magenta.paint(register)
+                )
+            } else if result_path != arg.path && !result_path.is_empty() {
                 format!(
                     "{}\n{} {}",
                     Color::Green.paint("ok"),
@@ -446,29 +436,22 @@ fn cmd_write(args: &str, ctx: &mut StoreContext) -> CommandResult {
     }
 }
 
-fn cmd_cd(args: &str, ctx: &mut StoreContext) -> CommandResult {
-    let path_str = if args.is_empty() { "/" } else { args };
-
-    let path_str = match resolve_dereference(path_str, ctx) {
-        Ok(p) => p,
-        Err(e) => return CommandResult::Error(e),
-    };
-
-    let path = match ctx.resolve_path(&path_str) {
-        Ok(p) => p,
-        Err(e) => return CommandResult::Error(format!("Invalid path: {}", e)),
-    };
-
-    ctx.set_current_path(path);
-    CommandResult::ok_none()
+fn cmd_cd<F: StoreFactory>(args: &str, ctx: &mut StoreContext<F>) -> CommandResult {
+    match resolve_arg_path(if args.is_empty() { "/" } else { args }, ctx) {
+        Ok(arg) => {
+            ctx.set_current_path(arg.path);
+            CommandResult::ok_none()
+        }
+        Err(e) => CommandResult::Error(e),
+    }
 }
 
-fn cmd_pwd(ctx: &mut StoreContext) -> CommandResult {
+fn cmd_pwd<F: StoreFactory>(ctx: &mut StoreContext<F>) -> CommandResult {
     let path_str = format_path(ctx.current_path());
     CommandResult::ok_with_capture(&path_str, Value::String(path_str.clone()))
 }
 
-fn cmd_registers(ctx: &mut StoreContext) -> CommandResult {
+fn cmd_registers<F: StoreFactory>(ctx: &mut StoreContext<F>) -> CommandResult {
     let names = ctx.list_registers();
     if names.is_empty() {
         CommandResult::ok_display(format!(
@@ -489,7 +472,7 @@ fn cmd_registers(ctx: &mut StoreContext) -> CommandResult {
     }
 }
 
-fn cmd_help(args: &str, ctx: &mut StoreContext) -> CommandResult {
+fn cmd_help<F: StoreFactory>(args: &str, ctx: &mut StoreContext<F>) -> CommandResult {
     // Build the help path: /ctx/help or /ctx/help/<topic>
     let help_path = if args.is_empty() {
         "ctx/help".to_string()
@@ -532,45 +515,44 @@ fn cmd_help(args: &str, ctx: &mut StoreContext) -> CommandResult {
     }
 }
 
+/// Where the value starts in `write`'s arguments (a byte offset into
+/// `args`, which starts with the path): the first `{`, `[` or `"`, else the
+/// first word after whitespace that starts with `@`, a digit, `-`, `true`,
+/// `false` or `null`. `write` parses with it and the highlighter colours
+/// with it, so the two always agree.
+pub(crate) fn write_value_start(args: &str) -> Option<usize> {
+    if let Some(i) = args.find(['{', '[', '"']) {
+        return Some(i);
+    }
+    let mut chars = args.char_indices().peekable();
+    while let Some((_, c)) = chars.next() {
+        let Some(&(next_at, next)) = chars.peek() else {
+            break;
+        };
+        if !c.is_whitespace() {
+            continue;
+        }
+        let rest = &args[next_at..];
+        if next == '@'
+            || next.is_ascii_digit()
+            || next == '-'
+            || ["true", "false", "null"]
+                .iter()
+                .any(|word| rest.starts_with(word))
+        {
+            return Some(next_at);
+        }
+    }
+    None
+}
+
 fn parse_write_args(args: &str) -> Option<(String, String)> {
     let args = args.trim();
     if args.is_empty() {
         return None;
     }
 
-    let mut value_start = None;
-
-    for (i, c) in args.char_indices() {
-        if c == '{' || c == '[' || c == '"' {
-            value_start = Some(i);
-            break;
-        }
-    }
-
-    if value_start.is_none() {
-        let chars: Vec<char> = args.chars().collect();
-        for i in 0..chars.len().saturating_sub(1) {
-            if chars[i].is_whitespace() {
-                let next = chars[i + 1];
-                if next == '@' {
-                    value_start = Some(i + 1);
-                    break;
-                }
-                if next.is_ascii_digit() || next == '-' {
-                    value_start = Some(i + 1);
-                    break;
-                }
-                let rest = &args[i + 1..];
-                if rest.starts_with("true") || rest.starts_with("false") || rest.starts_with("null")
-                {
-                    value_start = Some(i + 1);
-                    break;
-                }
-            }
-        }
-    }
-
-    let value_start = value_start?;
+    let value_start = write_value_start(args)?;
     let path = args[..value_start].trim().to_string();
     let value = args[value_start..].trim().to_string();
 
@@ -581,7 +563,8 @@ fn parse_write_args(args: &str) -> Option<(String, String)> {
     Some((path, value))
 }
 
-fn format_path(path: &Path) -> String {
+/// A path as the REPL shows it: absolute, `/` for the root.
+pub(crate) fn format_path(path: &Path) -> String {
     if path.is_empty() {
         "/".to_string()
     } else {
@@ -845,6 +828,52 @@ mod tests {
     }
 
     #[test]
+    fn every_path_command_resolves_registers_alike() {
+        let mut ctx = StoreContext::new();
+        execute("write @box {\"inner\": {\"x\": 1}}", &mut ctx);
+        // `cd @reg` goes to the register's store path...
+        assert!(matches!(
+            execute("cd @box/inner", &mut ctx),
+            CommandResult::Ok { .. }
+        ));
+        assert_eq!(ctx.current_path(), &path!("ctx/registers/box/inner"));
+        // ...where relative reads, writes and listings land in it.
+        assert_eq!(capture_of(execute("read x", &mut ctx)), Value::Integer(1));
+        execute("write y 2", &mut ctx);
+        assert_eq!(
+            capture_of(execute("ls", &mut ctx)),
+            Value::Array(vec![Value::from("x"), Value::from("y")])
+        );
+        // A dereferenced register path resolves the same way.
+        execute("cd /", &mut ctx);
+        ctx.set_register("where", Value::from("@box")).unwrap();
+        execute("cd *@where", &mut ctx);
+        assert_eq!(ctx.current_path(), &path!("ctx/registers/box"));
+        assert!(matches!(
+            execute("cd *@missing", &mut ctx),
+            CommandResult::Error(_)
+        ));
+        // Writing the register root through any spelling is refused.
+        assert!(matches!(
+            execute("write @ 1", &mut ctx),
+            CommandResult::Error(_)
+        ));
+    }
+
+    #[test]
+    fn write_value_start_handles_non_ascii_paths() {
+        assert_eq!(write_value_start("/naïve 1"), Some(8));
+        assert_eq!(write_value_start("/x null"), Some(3));
+        assert_eq!(write_value_start("/x -1"), Some(3));
+        assert_eq!(write_value_start("/x @r"), Some(3));
+        assert_eq!(write_value_start("/x"), None);
+        assert_eq!(
+            parse_write_args("/é \"v\""),
+            Some(("/é".to_string(), "\"v\"".to_string()))
+        );
+    }
+
+    #[test]
     fn execute_registers() {
         let mut ctx = StoreContext::new();
         assert!(display_of(execute("registers", &mut ctx)).contains("No registers"));
@@ -909,6 +938,21 @@ mod tests {
         assert!(ctx.get_register("result").unwrap().is_some());
         execute("@time read /ctx/sys/time/now_unix", &mut ctx);
         assert!(ctx.get_register("time").unwrap().is_some());
+    }
+
+    #[test]
+    fn capturing_an_absent_result_keeps_the_register() {
+        let mut ctx = StoreContext::new();
+        execute("write @keep 42", &mut ctx);
+        let shown = display_of(execute("@keep read /ctx/registers/absent", &mut ctx));
+        assert!(shown.contains("nothing to capture"), "{shown}");
+        assert_eq!(ctx.get_register("keep").unwrap(), Some(Value::Integer(42)));
+        // Nor does it create one.
+        execute("@fresh read /ctx/registers/absent", &mut ctx);
+        assert_eq!(ctx.get_register("fresh").unwrap(), None);
+        // A present result still replaces it.
+        execute("@keep pwd", &mut ctx);
+        assert_eq!(ctx.get_register("keep").unwrap(), Some(Value::from("/")));
     }
 
     #[test]
@@ -1189,7 +1233,8 @@ mod tests {
         assert!(parse_register_capture("@r r /foo").is_some());
         assert!(parse_register_capture("@r set /foo 1").is_some());
         assert!(parse_register_capture("@r w /foo 1").is_some());
-        assert!(parse_register_capture("@r cd /foo").is_some());
+        // `cd` produces nothing to capture.
+        assert!(parse_register_capture("@r cd /foo").is_none());
         assert!(parse_register_capture("@r pwd").is_some());
         assert!(parse_register_capture("@r mounts").is_some());
         assert!(parse_register_capture("@r ls /").is_some());

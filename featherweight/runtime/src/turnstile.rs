@@ -71,8 +71,34 @@ pub(crate) async fn scope_block<F: std::future::Future>(
     ASYNC_BLOCK.scope(key, future).await
 }
 
-/// Explicit identity transfer at the synchronous adapter boundary.
-pub(crate) async fn blocking<F, T>(work: F) -> Result<T, tokio::task::JoinError>
+/// Run synchronous work on Tokio's blocking pool **as the calling block**.
+///
+/// This is how a binding adapter (or any host code running on a block's
+/// behalf) must block: a driver whose guest makes synchronous namespace
+/// calls — a component-model run, a native interpreter — hands that work
+/// to `blocking` instead of calling [`tokio::task::spawn_blocking`]
+/// directly. The block's identity travels with the work to the worker
+/// thread, so under [`crate::Determinism::Simulation`] every namespace
+/// call the work makes parks through the deterministic scheduler — a
+/// call to a peer releases the turn until the peer answers. Plain
+/// `spawn_blocking` loses that identity: the worker's calls look like
+/// host traffic, keep the turn while they wait for a peer that can never
+/// run, and time out.
+///
+/// Outside simulation it is exactly `spawn_blocking` (the identity is
+/// carried but nothing consults it). Join the returned future even after
+/// cancellation if the work owns the block's namespace — the namespace
+/// stays borrowed until the work returns.
+///
+/// ```no_run
+/// # async fn run(mut ns: featherweight_runtime::Namespace) {
+/// use structfs_core_store::{path, Reader as _};
+/// let answer = featherweight_runtime::blocking(move || ns.read(&path!("peer/value")))
+///     .await
+///     .expect("the blocking task did not panic");
+/// # }
+/// ```
+pub async fn blocking<F, T>(work: F) -> Result<T, tokio::task::JoinError>
 where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,

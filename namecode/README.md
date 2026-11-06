@@ -63,7 +63,21 @@ namecode decode "_N_helloworld__fa0b"
 
 echo "foo-bar" | namecode encode
 # _N_foobar__da1d
+
+# encode | decode is the identity, passthroughs included
+echo "foo" | namecode encode | namecode decode
+# foo
+
+# --strict accepts only _N_ encodings, like the library's decode
+namecode decode --strict foo   # error, exit 1
 ```
+
+The CLI's `decode` answers a string that `encode` passes through with that
+string itself; anything else that is not a canonical encoding is an error.
+
+`--strict` may appear anywhere among `decode`'s arguments. Any other argument
+starting with `--` is a usage error (exit 2) rather than an input; put `--`
+before inputs that start with `--` (`namecode encode -- --flag`).
 
 ## Specification
 

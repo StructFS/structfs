@@ -645,7 +645,8 @@ impl NativeBlock for SpawnerBlock {
             "assembly": "spawned-kv",
             "blocks": {"kv": "builtin:kv"},
             "public": "kv"
-        }));
+        }))
+        .unwrap();
         let handle = ns.write(&path!("iso/proc"), Record::parsed(def))?;
         assert_eq!(handle.to_string(), "iso/proc/outstanding/0");
 
@@ -688,6 +689,59 @@ async fn blocks_spawn_and_kill_assemblies_through_iso_proc() {
     assembly.shutdown(Duration::from_secs(2)).await;
 }
 
+/// A spawner that keeps its child running until it is told to stop.
+struct KeepingSpawner;
+
+impl NativeBlock for KeepingSpawner {
+    fn run(&mut self, ns: &mut featherweight_runtime::Namespace) -> Result<(), Error> {
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "kept",
+            "blocks": {"kv": "builtin:kv", "echo": "builtin:echo"},
+            "public": "kv"
+        }))
+        .unwrap();
+        let handle = ns.write(&path!("iso/proc"), Record::parsed(def))?;
+        ns.write(
+            &handle.join(&path!("store/x")),
+            Record::parsed(Value::from(1i64)),
+        )?;
+        native::serve_only_requests(ns, |_ns, _request| protocol::ok_value(Value::Bool(true)))
+    }
+}
+
+/// One shutdown deadline covers what the assembly's blocks spawned: when
+/// the parent's shutdown returns, the child is down and joined too.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_covers_assemblies_spawned_through_iso_proc() {
+    let runtime = runtime_with("keeper", || {
+        Box::new(KeepingSpawner) as Box<dyn NativeBlock>
+    });
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "keeps",
+            "blocks": {"keeper": {"artifact": "builtin:keeper", "spawn": true}},
+            "public": "keeper"}"#,
+    )
+    .unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), &base_dir())
+        .unwrap();
+    // The spawn has happened once the keeper serves.
+    assert_eq!(
+        assembly.read(path!("ready")).await.unwrap(),
+        Some(Value::Bool(true))
+    );
+    // keeper, plus the child's kv (echo stays lazy and never registers a
+    // task, but is registered).
+    assert_eq!(runtime.registered_blocks(), 3);
+    let report = assembly.shutdown(Duration::from_secs(5)).await;
+    assert!(report.complete(), "{report:?}");
+    assert_eq!(
+        runtime.registered_blocks(),
+        0,
+        "the spawned assembly outlived its parent's shutdown"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn spawn_capability_is_denied_by_default() {
     let runtime = runtime();
@@ -718,7 +772,8 @@ async fn management_store_runs_assemblies() {
         "assembly": "managed",
         "blocks": {"kv": "builtin:kv"},
         "public": "kv"
-    }));
+    }))
+    .unwrap();
     let handle = mgmt
         .write_detached(&path!(""), Record::parsed(def))
         .await
@@ -834,7 +889,8 @@ impl NativeBlock for GrantSpawner {
                 "wiring": ["p:/services/kv -> $store"]
             },
             "grants": {"store": "services/kv"}
-        }));
+        }))
+        .unwrap();
         let handle = ns.write(&path!("iso/proc"), Record::parsed(request))?;
 
         // Parent -> child -> grant -> parent's kv: read the seeded value
@@ -869,7 +925,8 @@ impl NativeBlock for GrantSpawner {
                 "wiring": ["p:/services/kv -> $store"]
             },
             "grants": {"store": "unwired/secret"}
-        }));
+        }))
+        .unwrap();
         let denied = ns.write(&path!("iso/proc"), Record::parsed(bad)).is_err();
 
         let mut results = std::collections::BTreeMap::new();
@@ -931,7 +988,8 @@ async fn management_handles_route_to_the_child_store() {
     // `{definition}` without grants is the same as a bare definition.
     let request = structfs_serde_store::json_to_value(serde_json::json!({
         "definition": {"assembly": "routed", "blocks": {"kv": "builtin:kv"}, "public": "kv"}
-    }));
+    }))
+    .unwrap();
     let handle = mgmt
         .write_detached(&path!(""), Record::parsed(request))
         .await
@@ -1257,7 +1315,8 @@ async fn management_surface_rejects_bad_definitions() {
     // Well-formed, but naming a builtin nobody registered.
     let unknown = structfs_serde_store::json_to_value(serde_json::json!({
         "assembly": "missing", "blocks": {"x": "builtin:nope"}, "public": "x"
-    }));
+    }))
+    .unwrap();
     let err = mgmt
         .write_detached(&path!(""), Record::parsed(unknown))
         .await
@@ -1279,7 +1338,8 @@ async fn management_surface_rejects_grants() {
         "definition": {"assembly": "x", "blocks": {"kv": "builtin:kv"}, "public": "kv",
                         "imports": {"s": "d"}},
         "grants": {"s": "anything"}
-    }));
+    }))
+    .unwrap();
     let err = mgmt
         .write_detached(&path!(""), Record::parsed(request))
         .await
@@ -1296,7 +1356,7 @@ impl NativeBlock for ExitingBlock {
             &path!("iso/shutdown/complete"),
             Record::parsed(structfs_serde_store::json_to_value(
                 serde_json::json!({"code": 42}),
-            )),
+            )?),
         )?;
         Ok(())
     }

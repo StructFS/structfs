@@ -48,64 +48,69 @@ pub(crate) enum HostInner {
 impl HostStore {
     /// Read through the provider without blocking the calling task.
     pub async fn read(&self, from: &Path) -> Result<Option<Record>, Error> {
-        let from = from.clone();
-        match &self.0 {
-            HostInner::Service(service) => match service
-                .call(
-                    structfs_service::CallContext::default(),
-                    structfs_service::Operation::Read(from),
-                )
-                .await?
-            {
-                structfs_service::Response::Read(r) => Ok(r),
-                _ => Err(Error::store("service", "read", "response kind mismatch")),
-            },
-            HostInner::Sync(store) => {
-                let mut store = store.clone();
-                crate::turnstile::blocking(move || store.read(&from))
-                    .await
-                    .map_err(|e| Error::store("host", "read", e.to_string()))?
-            }
-            HostInner::Async(store) => {
-                let future = store
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .read_detached(&from);
-                future.await
-            }
-            HostInner::Grant(grant) => grant.client().read(&from).await,
+        let operation = structfs_service::Operation::Read(from.clone());
+        match dispatch(self.0.clone(), Default::default(), operation).await? {
+            structfs_service::Response::Read(found) => Ok(found),
+            _ => Err(Error::store("host", "read", "response kind mismatch")),
         }
     }
 
     /// Write through the provider without blocking the calling task.
     pub async fn write(&self, to: &Path, data: Record) -> Result<Path, Error> {
-        let to = to.clone();
-        match &self.0 {
-            HostInner::Service(service) => match service
-                .call(
-                    structfs_service::CallContext::default(),
-                    structfs_service::Operation::Write(to, data),
-                )
-                .await?
-            {
-                structfs_service::Response::Written(p) => Ok(p),
-                _ => Err(Error::store("service", "write", "response kind mismatch")),
-            },
-            HostInner::Sync(store) => {
-                let mut store = store.clone();
-                crate::turnstile::blocking(move || store.write(&to, data))
-                    .await
-                    .map_err(|e| Error::store("host", "write", e.to_string()))?
+        let operation = structfs_service::Operation::Write(to.clone(), data);
+        match dispatch(self.0.clone(), Default::default(), operation).await? {
+            structfs_service::Response::Written(path) => Ok(path),
+            _ => Err(Error::store("host", "write", "response kind mismatch")),
+        }
+    }
+}
+
+/// One operation against a host provider — the single dispatch both
+/// [`HostStore`]'s own methods and routed wiring use. Services are called
+/// directly; synchronous providers run on the blocking pool as the calling
+/// block (`crate::blocking`); detached providers release their lock
+/// before awaiting; grants route through their delegated slice.
+async fn dispatch(
+    store: HostInner,
+    context: structfs_service::CallContext,
+    operation: structfs_service::Operation,
+) -> Result<structfs_service::Response, Error> {
+    use structfs_service::{Operation, Response};
+    match store {
+        HostInner::Service(service) => service.call(context, operation).await,
+        HostInner::Sync(mut store) => crate::turnstile::blocking(move || {
+            context.ensure_active()?;
+            let _context = context;
+            match operation {
+                Operation::Read(p) => store.read(&p).map(Response::Read),
+                Operation::Write(p, d) => store.write(&p, d).map(Response::Written),
+                _ => Err(unsupported_operation()),
             }
-            HostInner::Async(store) => {
+        })
+        .await
+        .map_err(|e| Error::store("host", "blocking", e.to_string()))?,
+        HostInner::Async(store) => match operation {
+            Operation::Read(p) => {
                 let future = store
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .write_detached(&to, data);
-                future.await
+                    .read_detached(&p);
+                future.await.map(Response::Read)
             }
-            HostInner::Grant(grant) => grant.client().write(&to, data).await,
-        }
+            Operation::Write(p, d) => {
+                let future = store
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write_detached(&p, d);
+                future.await.map(Response::Written)
+            }
+            _ => Err(unsupported_operation()),
+        },
+        HostInner::Grant(grant) => match operation {
+            Operation::Read(p) => grant.client().read(&p).await.map(Response::Read),
+            Operation::Write(p, d) => grant.client().write(&p, d).await.map(Response::Written),
+            _ => Err(unsupported_operation()),
+        },
     }
 }
 
@@ -176,42 +181,9 @@ impl structfs_service::Service for RoutedTarget {
                     .map(Response::Written),
                     _ => Err(unsupported_operation()),
                 },
-                Target::Store(HostStore(HostInner::Sync(mut store))) => {
-                    crate::turnstile::blocking(move || {
-                        context.ensure_active()?;
-                        let _context = context;
-                        match operation {
-                            Operation::Read(p) => store.read(&p).map(Response::Read),
-                            Operation::Write(p, d) => store.write(&p, d).map(Response::Written),
-                            _ => Err(unsupported_operation()),
-                        }
-                    })
-                    .await
-                    .map_err(|e| Error::store("service", "blocking", e.to_string()))?
-                }
-                Target::Store(HostStore(HostInner::Async(store))) => match operation {
-                    Operation::Read(p) => {
-                        let f = store
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .read_detached(&p);
-                        f.await.map(Response::Read)
-                    }
-                    Operation::Write(p, d) => {
-                        let f = store
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .write_detached(&p, d);
-                        f.await.map(Response::Written)
-                    }
-                    _ => Err(unsupported_operation()),
-                },
-                Target::Store(HostStore(HostInner::Service(service))) => {
-                    service.call(context, operation).await
-                }
-                Target::Store(HostStore(HostInner::Grant(_))) => {
-                    Err(Error::store("service", "dispatch", "unflattened grant"))
-                }
+                // Grants were flattened by `routed_mount`; every host
+                // provider shares the one dispatch.
+                Target::Store(HostStore(store)) => dispatch(store, context, operation).await,
             }
         })
     }

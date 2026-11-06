@@ -3,39 +3,9 @@
 //! A [`Backing`] abstracts where a store's root `Value` lives at rest
 //! (a file, a database row, browser storage, a remote blob), and
 //! [`BackedStore`] pairs a [`MemoryStore`] with a backing: state is
-//! loaded once at open and saved after every successful write.
-//!
-//! # On-disk format
-//!
-//! [`JsonFileBacking`] writes **StructFS Value JSON v1** — the
-//! `["structfs-value",1,…]` envelope produced by
-//! [`structfs_serde_store::ValueJsonCodec`]. Plain `serde_json` was used
-//! before 0.5 and is lossy: it turns `Value::Bytes` into an array of
-//! numbers, and NaN/±inf into `null`. The tagged form round-trips both.
-//!
-//! Files written by 0.4 and earlier are still readable: `load` tries the
-//! tagged form first and falls back to plain JSON. Once such a file is
-//! saved again it is in the new form, and older versions of this crate can
-//! no longer read it — the format change is one-way.
-//!
-//! The fallback is ordered, not sniffed: a legacy plain-JSON document that
-//! happens to be literally the array `["structfs-value", 1, <valid tagged
-//! body>]` is read as the tagged form, i.e. as the value that body encodes
-//! rather than as a three-element array.
-//!
-//! Both loads **and saves** are bounded by the backing's
-//! [`Limits`] — [`Limits::default()`] (16 MiB, depth 64, 262144 nodes,
-//! 65536 entries per collection) unless replaced with `with_limits`. A file
-//! past the bounds fails to load, and a tree that has outgrown them fails to
-//! save; raise the limits for stores expected to be larger. A save rejected
-//! by the bounds fails before the file is touched, so the store stays
-//! writable and unchanged.
-//!
-//! Depth has one bound the limits cannot raise: the tagged form carries at
-//! most 84 levels of nesting (it spends up to three JSON levels per value
-//! level, and the decoder's recursion ceiling is fixed). A legacy plain-JSON
-//! file nested deeper than that still loads, with raised limits, but cannot
-//! be saved again in the tagged form; the save fails cleanly.
+//! loaded once at open and saved after every successful write. The public
+//! documentation lives on those types; [`JsonFileBacking`] documents the
+//! on-disk format.
 
 use std::path::PathBuf;
 
@@ -74,7 +44,16 @@ pub enum Durability {
     #[default]
     Buffered,
     /// Synchronize file contents and the parent directory before acknowledging.
-    /// Requires an existing parent directory and directory-sync support.
+    /// Missing parent directories are created and each new directory entry is
+    /// synchronized too. Because directories found already existing may have
+    /// been created by a process that crashed before syncing them, the first
+    /// write through each backing instance also synchronizes the file's
+    /// pre-existing ancestor chain (up to the filesystem root, relative paths
+    /// made absolute) once, best effort: an ancestor this process may not
+    /// open or sync (a traversable but unreadable directory, a read-only or
+    /// sync-less filesystem) is skipped. Directories the backing creates are
+    /// synchronized strictly, and a failed sync of one is retried in full by
+    /// the next write.
     Synced,
 }
 
@@ -91,6 +70,8 @@ pub(crate) enum WriteStage {
     Rename,
     /// Before the parent directory is synchronized.
     DirectorySync,
+    /// Before a newly created ancestor directory's entry is synchronized.
+    ParentSync,
 }
 
 pub(crate) fn parent(path: &std::path::Path) -> &std::path::Path {
@@ -102,6 +83,93 @@ pub(crate) fn sync_parent(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::File::open(parent(path))?.sync_all()
 }
 
+/// Create the missing directories above `path`, in either durability mode.
+///
+/// Under [`Durability::Synced`] each directory on the way to the file is
+/// synchronized into its own parent, so the route to the file survives a
+/// crash with it. Two kinds of directory are synchronized:
+///
+/// - **Strictly**, every directory this backing created: `unsynced` is the
+///   outermost one not yet known to be durable. It is set before any sync is
+///   attempted and cleared only once every sync from it down to the file's
+///   parent has succeeded, so a failed sync fails the write and is retried in
+///   full by the next one even though the directories now exist.
+/// - **Best effort**, once per backing instance (until `verified` is set),
+///   the pre-existing ancestors up to the filesystem root: an earlier process
+///   may have created them and died before syncing them. An ancestor this
+///   process may not open or sync (no read permission on a traversable
+///   directory, a read-only or sync-less filesystem) is skipped; other errors
+///   fail the write and the chain is tried again next time.
+///
+/// The parent is made absolute first (lexically, without resolving
+/// symlinks), so a relative path gets the same chain as an absolute one.
+pub(crate) fn create_parents(
+    path: &std::path::Path,
+    durability: Durability,
+    unsynced: &mut Option<PathBuf>,
+    verified: &mut bool,
+    before: &mut dyn FnMut(WriteStage) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    if durability != Durability::Synced {
+        return std::fs::create_dir_all(parent(path));
+    }
+    let dir = std::path::absolute(parent(path))?;
+    let mut outermost_missing = None;
+    let mut cursor = dir.as_path();
+    while !cursor.exists() {
+        outermost_missing = Some(cursor.to_path_buf());
+        match cursor.parent() {
+            Some(up) => cursor = up,
+            None => break,
+        }
+    }
+    if let Some(created) = outermost_missing {
+        // Keep whichever of the old and new pending roots is outermost.
+        let keep_old = unsynced
+            .as_ref()
+            .is_some_and(|old| created.starts_with(old));
+        if !keep_old {
+            *unsynced = Some(created);
+        }
+    }
+    std::fs::create_dir_all(&dir)?;
+    // Outermost first: a directory's entry is durable once its parent is.
+    // The root has no parent to sync into.
+    let mut chain: Vec<&std::path::Path> =
+        dir.ancestors().filter(|a| a.parent().is_some()).collect();
+    chain.reverse();
+    for ancestor in chain {
+        let created = unsynced
+            .as_ref()
+            .is_some_and(|outermost| ancestor.starts_with(outermost));
+        if !created && *verified {
+            continue;
+        }
+        before(WriteStage::ParentSync)?;
+        match sync_parent(ancestor) {
+            Ok(()) => {}
+            Err(error) if !created && best_effort_skip(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    *unsynced = None;
+    *verified = true;
+    Ok(())
+}
+
+/// Errors that mean this process cannot sync a pre-existing ancestor at all,
+/// rather than that the sync failed: retrying would never succeed.
+fn best_effort_skip(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        error.kind(),
+        ErrorKind::PermissionDenied
+            | ErrorKind::ReadOnlyFilesystem
+            | ErrorKind::Unsupported
+            | ErrorKind::InvalidInput
+    )
+}
+
 /// Serialize one document in the on-disk form (StructFS Value JSON v1).
 pub(crate) fn encode_document(value: &Value, limits: &Limits) -> Result<Vec<u8>, Error> {
     ValueCodec::new(CodecProfile::ValueJson)
@@ -110,18 +178,97 @@ pub(crate) fn encode_document(value: &Value, limits: &Limits) -> Result<Vec<u8>,
         .map(|bytes| bytes.to_vec())
 }
 
-/// Parse one on-disk document, accepting the current tagged form and the
-/// plain JSON written before 0.5. Both errors are real failures; the tagged
-/// one is reported because it names the format this crate writes.
+/// The tag that opens a StructFS Value JSON envelope.
+const ENVELOPE_TAG: &str = "structfs-value";
+
+/// `bytes` without a leading UTF-8 byte-order mark. Both document forms
+/// ignore one, so an editor that adds a BOM changes nothing.
+fn without_bom(bytes: &[u8]) -> &[u8] {
+    bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes)
+}
+
+/// Whether `bytes` (BOM already removed) is a tagged document: a JSON array
+/// whose first element is a string that *decodes* to `"structfs-value"`
+/// (any escaped spelling counts), with JSON whitespace allowed around both.
+/// Decided before decoding, so a document is decoded in exactly one form.
+pub(crate) fn is_tagged_document(bytes: &[u8]) -> bool {
+    let skip_ws = |b: &[u8]| -> usize {
+        b.iter()
+            .position(|c| !matches!(c, b' ' | b'\t' | b'\n' | b'\r'))
+            .unwrap_or(b.len())
+    };
+    let rest = &bytes[skip_ws(bytes)..];
+    let Some(rest) = rest.strip_prefix(b"[") else {
+        return false;
+    };
+    let first = &rest[skip_ws(rest)..];
+    if !first.starts_with(b"\"") {
+        return false;
+    }
+    // Reads exactly one string token; whatever follows is the decoder's.
+    let mut tokens = serde_json::Deserializer::from_slice(first);
+    <String as serde::Deserialize>::deserialize(&mut tokens).is_ok_and(|tag| tag == ENVELOPE_TAG)
+}
+
+/// Prefix a codec error's message with `context`, keeping its kind,
+/// operation and format so callers can still match on them.
+pub(crate) fn with_context(error: Error, context: impl std::fmt::Display) -> Error {
+    match error {
+        Error::Codec {
+            kind,
+            operation,
+            format,
+            message,
+        } => Error::Codec {
+            kind,
+            operation,
+            format,
+            message: format!("{context}: {message}"),
+        },
+        other => other,
+    }
+}
+
+/// Parse one on-disk document: the tagged form when
+/// [`is_tagged_document`] says so, otherwise the plain JSON written before
+/// 0.5. Each form's own error is returned; there is no fallback between them.
+/// A leading UTF-8 BOM is ignored in both forms.
 pub(crate) fn decode_document(bytes: &[u8], limits: &Limits) -> Result<Value, Error> {
-    let bytes = Bytes::copy_from_slice(bytes);
-    let tagged = ValueCodec::new(CodecProfile::ValueJson).with_limits(limits.clone());
-    match tagged.decode(&bytes, &Format::VALUE_JSON) {
-        Ok(value) => Ok(value),
-        Err(error) => ValueCodec::new(CodecProfile::Json)
-            .with_limits(limits.clone())
-            .decode(&bytes, &Format::JSON)
-            .map_err(|_| error),
+    use structfs_core_store::CodecErrorKind;
+    let bytes = without_bom(bytes);
+    let tagged = is_tagged_document(bytes);
+    let (profile, format) = if tagged {
+        (CodecProfile::ValueJson, Format::VALUE_JSON)
+    } else {
+        (CodecProfile::Json, Format::JSON)
+    };
+    let decoded = ValueCodec::new(profile)
+        .with_limits(limits.clone())
+        .decode(&Bytes::copy_from_slice(bytes), &format);
+    match decoded {
+        // A well-formed JSON array that is not a valid envelope may be a
+        // pre-0.5 plain document that merely starts with the tag string; say
+        // so, since the codec error alone does not explain why plain JSON was
+        // not tried. Not for syntax errors (a truncated tagged file is the
+        // likelier cause) nor for version and limit errors, which explain
+        // themselves.
+        Err(error @ Error::Codec { kind, .. })
+            if tagged
+                && !matches!(
+                    kind,
+                    CodecErrorKind::UnsupportedVersion
+                        | CodecErrorKind::ResourceLimit
+                        | CodecErrorKind::Syntax
+                ) =>
+        {
+            Err(with_context(
+                error,
+                "the document starts with the \"structfs-value\" envelope tag but is not \
+                 valid StructFS Value JSON v1 (a pre-0.5 plain JSON array starting with \
+                 that string cannot be loaded; rewrite it in the tagged form)",
+            ))
+        }
+        other => other,
     }
 }
 
@@ -135,8 +282,49 @@ pub(crate) fn decode_document(bytes: &[u8], limits: &Limits) -> Result<Value, Er
 /// Separate writers require external serialization; this is not a transaction
 /// coordinator. Filesystems must support atomic rename and the requested syncs.
 ///
-/// See the [module docs](self#on-disk-format) for the format and for what
-/// happens to files written by earlier versions.
+/// # On-disk format
+///
+/// The file holds **StructFS Value JSON v1** — the `["structfs-value",1,…]`
+/// envelope produced by [`structfs_serde_store::ValueJsonCodec`]. Plain
+/// `serde_json` was used before 0.5 and is lossy: it turns `Value::Bytes`
+/// into an array of numbers, and NaN/±inf into `null`. The tagged form
+/// round-trips both.
+///
+/// Files written by 0.4 and earlier are still readable. `load` decides the
+/// form from the document itself, then decodes it in that form only:
+///
+/// - A document that is a JSON array whose first element is a string
+///   decoding to `structfs-value` (any escaped spelling, whitespace allowed
+///   around both) is the tagged form.
+///   It is decoded as tagged JSON and nothing else, so a damaged envelope, an
+///   unsupported version (a file from a newer release: `UnsupportedVersion`)
+///   or a document past the limits (`ResourceLimit`) is reported as that
+///   error. It never falls back to plain JSON, which would load the envelope
+///   itself as data and then save that over the file.
+/// - Anything else is legacy plain JSON, decoded as plain JSON only, with its
+///   own error on failure.
+///
+/// Once a legacy file is saved again it is in the new form, and older
+/// versions of this crate can no longer read it — the format change is
+/// one-way. A legacy plain-JSON document that is itself an array starting
+/// with the string `"structfs-value"` is read as an envelope; unless it is a
+/// valid one, it fails to load rather than loading as an array, and the
+/// error says so (rewrite such a file in the tagged form). Load errors name
+/// the file. A leading UTF-8 byte-order mark is ignored in both forms.
+///
+/// Both loads **and saves** are bounded by the backing's [`Limits`] —
+/// [`Limits::default()`] (16 MiB, depth 64, 262144 nodes, 65536 entries per
+/// collection) unless replaced with [`with_limits`](Self::with_limits). A
+/// file past the bounds fails to load, and a tree that has outgrown them
+/// fails to save; raise the limits for stores expected to be larger. A save
+/// rejected by the bounds fails before the file is touched, so the store
+/// stays writable and unchanged.
+///
+/// Depth has one bound the limits cannot raise: the tagged form carries at
+/// most 84 levels of nesting (it spends up to three JSON levels per value
+/// level, and the decoder's recursion ceiling is fixed). A legacy plain-JSON
+/// file nested deeper than that still loads, with raised limits, but cannot
+/// be saved again in the tagged form; the save fails cleanly.
 pub struct JsonFileBacking {
     path: PathBuf,
     durability: Durability,
@@ -144,17 +332,26 @@ pub struct JsonFileBacking {
     /// Set once a save reaches the rename that replaces the target file; a
     /// failure before that point left the persisted state untouched.
     replacing: bool,
+    /// The outermost directory this backing created whose entry is not yet
+    /// known to be durable (Synced only); see `create_parents`.
+    unsynced_parent: Option<PathBuf>,
+    /// Whether this instance has synchronized the file's whole ancestor
+    /// chain once (Synced only); see `create_parents`.
+    parents_verified: bool,
 }
 
 impl JsonFileBacking {
-    /// Persist to the given file path. The file need not exist yet; parent
-    /// directories are created on first save.
+    /// Persist to the given file path. The file need not exist yet; missing
+    /// parent directories are created on first save, in either durability
+    /// mode.
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
             durability: Durability::Buffered,
             limits: Limits::default(),
             replacing: false,
+            unsynced_parent: None,
+            parents_verified: false,
         }
     }
 
@@ -165,7 +362,7 @@ impl JsonFileBacking {
     }
 
     /// Set the bounds applied to every load and save. Defaults to
-    /// [`Limits::default()`]; see the [module docs](self#on-disk-format).
+    /// [`Limits::default()`]; see [the on-disk format](Self#on-disk-format).
     pub fn with_limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
         self
@@ -181,9 +378,13 @@ impl JsonFileBacking {
         // Encode first: a value the limits reject fails before anything on
         // disk (even the parent directory) is created.
         let bytes = encode_document(root, &self.limits)?;
-        if self.durability == Durability::Buffered {
-            std::fs::create_dir_all(parent(&self.path))?;
-        }
+        create_parents(
+            &self.path,
+            self.durability,
+            &mut self.unsynced_parent,
+            &mut self.parents_verified,
+            &mut before,
+        )?;
         let mut tmp = tempfile::NamedTempFile::new_in(parent(&self.path))?;
         before(WriteStage::Write)?;
         tmp.write_all(&bytes)?;
@@ -209,7 +410,9 @@ impl Backing for JsonFileBacking {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(Error::Io(e)),
         };
-        decode_document(&bytes, &self.limits).map(Some)
+        decode_document(&bytes, &self.limits)
+            .map(Some)
+            .map_err(|error| with_context(error, format!("in {}", self.path.display())))
     }
 
     fn save(&mut self, root: &Value) -> Result<(), Error> {
@@ -250,7 +453,7 @@ fn store_from(root: Option<Value>) -> MemoryStore {
 /// # Example
 ///
 /// ```rust,no_run
-/// use structfs_json_store::persist::{BackedStore, JsonFileBacking};
+/// use structfs_json_store::{BackedStore, JsonFileBacking};
 /// use structfs_core_store::{path, Reader, Writer, Record, Value};
 ///
 /// let mut store = BackedStore::open(JsonFileBacking::new("config.json")).unwrap();
@@ -713,15 +916,368 @@ mod failure_tests {
         assert!(!store.needs_recovery());
     }
 
+    /// A failed sync of a newly created directory is retried in full by the
+    /// next save, although the directories exist by then; once every sync
+    /// has succeeded, later saves sync no ancestors.
     #[test]
-    fn synchronized_creation_reopens_and_requires_an_existing_parent() {
+    fn failed_parent_sync_is_retried_from_the_outermost_created_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut backing =
+            JsonFileBacking::new(dir.path().join("a/b/state")).with_durability(Durability::Synced);
+        // As if the pre-existing chain had already been synchronized by this
+        // instance, to isolate the newly created directories.
+        backing.parents_verified = true;
+        let mut first = Vec::new();
+        assert!(backing
+            .save_with(&Value::Integer(1), |stage| {
+                first.push(stage);
+                if stage == WriteStage::ParentSync {
+                    Err(std::io::Error::other("injected"))
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err());
+        assert_eq!(first, vec![WriteStage::ParentSync]);
+        assert!(dir.path().join("a/b").is_dir());
+        assert_eq!(backing.unsynced_parent, Some(dir.path().join("a")));
+        assert!(!backing.last_failure_ambiguous());
+
+        let mut retry = Vec::new();
+        backing
+            .save_with(&Value::Integer(2), |stage| {
+                retry.push(stage);
+                Ok(())
+            })
+            .unwrap();
+        let parent_syncs = retry
+            .iter()
+            .filter(|s| **s == WriteStage::ParentSync)
+            .count();
+        assert_eq!(parent_syncs, 2, "a and a/b are both re-synced: {retry:?}");
+        assert_eq!(backing.unsynced_parent, None);
+
+        let mut after = Vec::new();
+        backing
+            .save_with(&Value::Integer(3), |stage| {
+                after.push(stage);
+                Ok(())
+            })
+            .unwrap();
+        assert!(!after.contains(&WriteStage::ParentSync), "{after:?}");
+        assert_eq!(backing.load().unwrap(), Some(Value::Integer(3)));
+    }
+
+    /// A pre-existing ancestor that is traversable but not readable (0311,
+    /// as for shared service directories) cannot be opened to sync; that is
+    /// skipped, while the directories the backing creates are still synced
+    /// strictly. Root bypasses permissions, so the test checks the mode bites
+    /// before relying on it.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_existing_ancestor_does_not_block_synced_saves() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir_all(locked.join("inner")).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o311)).unwrap();
+        let enforced = std::fs::File::open(&locked).is_err();
+        let file = locked.join("inner/new/state");
+        let result = (|| {
+            let mut backing = JsonFileBacking::new(&file).with_durability(Durability::Synced);
+            backing.save(&Value::Integer(1))?;
+            let verified = backing.parents_verified;
+            backing.save(&Value::Integer(2))?;
+            Ok::<_, Error>((verified, backing.load()?))
+        })();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !enforced {
+            return; // running as root: permissions are not enforced
+        }
+        let (verified, loaded) = result.unwrap();
+        assert!(verified);
+        assert_eq!(loaded, Some(Value::Integer(2)));
+    }
+
+    fn parent_syncs(stages: &[WriteStage]) -> usize {
+        stages
+            .iter()
+            .filter(|s| **s == WriteStage::ParentSync)
+            .count()
+    }
+
+    /// The directories syncing the whole chain of `file` touches: every
+    /// ancestor of its parent that has a parent of its own.
+    fn chain_len(file: &std::path::Path) -> usize {
+        parent(file)
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty() && a.parent().is_some())
+            .count()
+    }
+
+    /// Directories that already exist may have been created by a process
+    /// that died before syncing them, so a fresh Synced backing syncs the
+    /// file's whole ancestor chain on its first save, and never again; a
+    /// failure there is retried in full.
+    #[test]
+    fn a_fresh_backing_syncs_the_existing_ancestor_chain_once() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("p/q")).unwrap();
+        let file = dir.path().join("p/q/state");
+        let expected = chain_len(&file);
+        assert!(expected >= 3, "{}", file.display());
+
+        let mut backing = JsonFileBacking::new(&file).with_durability(Durability::Synced);
+        let mut failed = Vec::new();
+        assert!(backing
+            .save_with(&Value::Integer(1), |stage| {
+                failed.push(stage);
+                if stage == WriteStage::ParentSync && parent_syncs(&failed) == 2 {
+                    Err(std::io::Error::other("injected"))
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err());
+        assert!(!backing.parents_verified);
+
+        let mut first = Vec::new();
+        backing
+            .save_with(&Value::Integer(1), |stage| {
+                first.push(stage);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(parent_syncs(&first), expected, "{first:?}");
+        assert!(backing.parents_verified);
+
+        let mut second = Vec::new();
+        backing
+            .save_with(&Value::Integer(2), |stage| {
+                second.push(stage);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(parent_syncs(&second), 0, "{second:?}");
+
+        // Buffered backings never sync ancestors.
+        let mut buffered = JsonFileBacking::new(&file);
+        let mut stages = Vec::new();
+        buffered
+            .save_with(&Value::Integer(3), |stage| {
+                stages.push(stage);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(parent_syncs(&stages), 0);
+    }
+
+    /// Both durability modes create missing parents, so the documented
+    /// behaviour does not depend on the mode.
+    #[test]
+    fn synchronized_creation_reopens_and_creates_missing_parents() {
         let dir = tempfile::tempdir().unwrap();
         let mut backing =
             JsonFileBacking::new(dir.path().join("new")).with_durability(Durability::Synced);
         backing.save(&Value::Null).unwrap();
         assert_eq!(backing.load().unwrap(), Some(Value::Null));
-        let mut missing = JsonFileBacking::new(dir.path().join("missing/new"))
-            .with_durability(Durability::Synced);
-        assert!(missing.save(&Value::Null).is_err());
+        for durability in [Durability::Synced, Durability::Buffered] {
+            let file = dir.path().join(format!("{durability:?}/deeper/new"));
+            let mut nested = JsonFileBacking::new(&file).with_durability(durability);
+            nested.save(&Value::Integer(1)).unwrap();
+            assert_eq!(nested.load().unwrap(), Some(Value::Integer(1)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+    use structfs_core_store::{path, CodecErrorKind};
+
+    fn codec_kind(error: &Error) -> Option<CodecErrorKind> {
+        match error {
+            Error::Codec { kind, .. } => Some(*kind),
+            _ => None,
+        }
+    }
+
+    fn open_error(file: &std::path::Path, backing: JsonFileBacking) -> Error {
+        let before = std::fs::read(file).unwrap();
+        let Err(error) = BackedStore::open(backing) else {
+            panic!("{} must not open", file.display());
+        };
+        assert_eq!(std::fs::read(file).unwrap(), before, "a failed load wrote");
+        error
+    }
+
+    /// A file from a newer release is refused with its real reason, and
+    /// never loaded as a plain-JSON array (which a later save would write
+    /// back over it).
+    #[test]
+    fn future_version_is_unsupported_not_plain_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("future.json");
+        std::fs::write(&file, b"[\"structfs-value\",2,[\"int\",\"1\"]]").unwrap();
+        let error = open_error(&file, JsonFileBacking::new(&file));
+        assert_eq!(
+            codec_kind(&error),
+            Some(CodecErrorKind::UnsupportedVersion),
+            "{error:?}"
+        );
+    }
+
+    /// A tagged file past tightened limits fails on the limit, not by
+    /// falling back to plain JSON.
+    #[test]
+    fn tagged_file_past_the_limits_is_a_resource_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.json");
+        let mut store = BackedStore::open(JsonFileBacking::new(&file)).unwrap();
+        for key in ["a", "b", "c"] {
+            store
+                .write(
+                    &Path::parse(key).unwrap(),
+                    Record::parsed(Value::from(1i64)),
+                )
+                .unwrap();
+        }
+        let tight = Limits::default().with_max_collection_entries(2);
+        let error = open_error(&file, JsonFileBacking::new(&file).with_limits(tight));
+        assert_eq!(
+            codec_kind(&error),
+            Some(CodecErrorKind::ResourceLimit),
+            "{error:?}"
+        );
+    }
+
+    /// A damaged envelope is an error, never the envelope loaded as data.
+    #[test]
+    fn damaged_envelopes_fail_in_the_tagged_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("damaged.json");
+        for damaged in [
+            "[\"structfs-value\",1,[\"bogus\",\"x\"]]",
+            "[\"structfs-value\",1]",
+            "[\"structfs-value\",\"1\",[\"null\"]]",
+            "[ \"structfs-value\" , 1, [\"int\"",
+        ] {
+            std::fs::write(&file, damaged).unwrap();
+            let error = open_error(&file, JsonFileBacking::new(&file));
+            assert!(
+                matches!(error, Error::Codec { ref format, .. } if *format == Format::VALUE_JSON),
+                "{damaged}: {error:?}"
+            );
+        }
+    }
+
+    /// Classification decodes the first string, so an escaped spelling of
+    /// the tag is still an envelope: it loads as the value it encodes, and a
+    /// save writes it back as a single envelope (no double wrapping).
+    #[test]
+    fn escaped_tag_spelling_is_still_an_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("escaped.json");
+        std::fs::write(&file, b"[\"structfs\\u002dvalue\",1,[\"int\",\"1\"]]").unwrap();
+        let mut store = BackedStore::open(JsonFileBacking::new(&file)).unwrap();
+        assert_eq!(store.root(), Some(&Value::from(1i64)));
+        store
+            .write(&path!(""), Record::parsed(Value::from(2i64)))
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "[\"structfs-value\",1,[\"int\",\"2\"]]"
+        );
+    }
+
+    /// A leading UTF-8 BOM is ignored for both forms.
+    #[test]
+    fn a_leading_bom_is_ignored_in_both_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("bom.json");
+        std::fs::write(&file, b"\xEF\xBB\xBF[\"structfs-value\",1,[\"int\",\"1\"]]").unwrap();
+        let store = BackedStore::open(JsonFileBacking::new(&file)).unwrap();
+        assert_eq!(store.root(), Some(&Value::from(1i64)));
+        std::fs::write(&file, b"\xEF\xBB\xBF{\"a\":1}").unwrap();
+        let store = BackedStore::open(JsonFileBacking::new(&file)).unwrap();
+        assert_eq!(
+            store.root(),
+            Some(&Value::Map([("a".to_string(), Value::from(1i64))].into()))
+        );
+    }
+
+    /// A pre-0.5 plain array that happens to start with the tag string fails
+    /// with an error that says why and names the file.
+    #[test]
+    fn envelope_like_legacy_document_gets_an_actionable_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("legacy-array.json");
+        for legacy in [
+            "[\"structfs-value\",\"hello\"]",
+            "[\"structfs-value\", 1, 2, 3]",
+        ] {
+            std::fs::write(&file, legacy).unwrap();
+            let error = open_error(&file, JsonFileBacking::new(&file));
+            let Error::Codec { message, .. } = &error else {
+                panic!("expected a codec error, got {error:?}");
+            };
+            assert!(message.contains("pre-0.5 plain JSON array"), "{message}");
+            assert!(message.contains(&file.display().to_string()), "{message}");
+        }
+        // UnsupportedVersion and ResourceLimit are explanation enough.
+        std::fs::write(&file, b"[\"structfs-value\",2,[\"null\"]]").unwrap();
+        let error = open_error(&file, JsonFileBacking::new(&file));
+        assert!(!error.to_string().contains("pre-0.5"), "{error}");
+        assert!(error.to_string().contains(&file.display().to_string()));
+    }
+
+    /// Whitespace does not hide an envelope: a pretty-printed tagged file is
+    /// read as tagged.
+    #[test]
+    fn whitespace_around_the_envelope_is_still_tagged() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pretty.json");
+        std::fs::write(
+            &file,
+            b"\n [\n  \"structfs-value\",\n  1,\n  [\"map\", [[\"k\", [\"int\", \"7\"]]]]\n]\n",
+        )
+        .unwrap();
+        let mut store = BackedStore::open(JsonFileBacking::new(&file)).unwrap();
+        assert_eq!(
+            store.read(&path!("k")).unwrap().unwrap().as_value(),
+            Some(&Value::from(7i64))
+        );
+    }
+
+    /// A document that is not an envelope is decoded only as plain JSON and
+    /// fails with the plain decoder's error.
+    #[test]
+    fn plain_json_errors_are_reported_as_plain_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain.json");
+        std::fs::write(&file, b"{\"k\": [1, 2,]}").unwrap();
+        let error = open_error(&file, JsonFileBacking::new(&file));
+        assert!(
+            matches!(error, Error::Codec { ref format, .. } if *format == Format::JSON),
+            "{error:?}"
+        );
+        // A plain array whose first element is some other string is plain.
+        std::fs::write(&file, b"[\"structfs\", 1]").unwrap();
+        let store = BackedStore::open(JsonFileBacking::new(&file)).unwrap();
+        assert_eq!(
+            store.root(),
+            Some(&Value::Array(vec![
+                Value::from("structfs"),
+                Value::from(1i64)
+            ]))
+        );
+    }
+
+    #[test]
+    fn backed_store_meets_the_store_conventions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = BackedStore::open(JsonFileBacking::new(dir.path().join("c.json"))).unwrap();
+        structfs_core_store::conformance::check_conventions(&mut store);
+        structfs_core_store::conformance::check_read_consistency(&mut store, &path!(""), 8);
     }
 }

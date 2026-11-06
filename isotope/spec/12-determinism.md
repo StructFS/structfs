@@ -103,14 +103,33 @@ implementation uses, per Block:
   the epoch.
 - **Waits**: `time/after/{ms}` completes immediately, advancing the
   virtual clock by the requested span — a seeded run waits in virtual
-  time, not wall time, so timers are a function of the run.
+  time, not wall time, so timers are a function of the run. A span past
+  `9223372036854` ms (the longest whose nanoseconds fit an i64) is
+  refused, live or seeded, as `invalid_argument` with the message
+  `time/after: duration exceeds 9223372036854 ms`.
+- **Saturation**: the virtual clock never wraps. Its tick count and
+  `time/now_unix_ns` saturate at `i64::MAX` (2262-04-11T23:47:16.854Z),
+  and a seek's fast-forward saturates with them.
 - **Identity**: a Block's id derives from its stable key, because
   `iso/self/id` is an input like any other.
 
 Two independent implementations of these rules — recording the same
-guest under the same seed — must produce byte-identical transcripts;
-a committed cross-runtime fixture is the recommended way to hold them
-to it.
+guest under the same seed — must produce the same transcript entries:
+the same operations, paths, answers, error kinds and digests. Written
+in the canonical interchange form (see *The Interop Format*), those
+entries are byte-identical wherever the implementations also word their
+refusals alike; error messages are diagnostics, not contract, so the
+byte-level claim is exactly as strong as the two hosts' agreement on
+messages. The reference runtime and the browser host pin identical
+messages for the system paths, unwired namespace paths, and codec
+refusals (whose messages name the failure class — `Syntax`,
+`DuplicateKey`, `InvalidUnicode`, `OutOfRange` — never a parser's position
+text), and hold each other to byte identity with committed cross-runtime
+fixtures — the recommended way to hold any pair of implementations to it.
+Answers that describe the host rather than the run are outside the claim:
+`iso/execution/budget` (what a host meters), `iso/meta` (which paths a
+host serves), and `iso/capabilities` (what a host wired) legitimately
+differ between hosts.
 
 A runtime may extend seeded determinism with a **deterministic
 scheduler**: one turn of execution at a time, every scheduling decision
@@ -133,7 +152,7 @@ State flows from the world into the Block. The answers to operations on an
 `input` mount are inputs to the run: they are recorded, and on replay they
 are served from the recording instead of from the world.
 
-Examples: `/iso/time`, `/iso/random`, `/iso/config`,
+Examples: `/iso/time`, `/iso/random`, the Assembly's `/config` grant,
 `/iso/shutdown/requested`, an inbound data stream, the Block's mailbox.
 
 ### `effect`
@@ -150,8 +169,8 @@ must not go to a real socket a second time, the same message must not be
 logged into a live system twice. The transcript answers the write;
 nothing leaves.
 
-Examples: `/iso/console`, `/iso/log`, `/iso/shutdown/complete`, an
-outbound data stream.
+Examples: `/iso/stdio/stdout`, `/iso/log`, `/iso/shutdown/complete`, a
+Response written to `/iso/server/responses`, an outbound data stream.
 
 ### `observation`
 
@@ -159,12 +178,14 @@ The world looking at the Block, without touching it. Operations in this
 class are **outside the recording entirely** and are served live even
 under replay.
 
-The Server Protocol is the canonical member: serving a Request reads the
-Block's state and writes a Response, and must change nothing the Block's
-own computation can observe. That property is what earns the class — a
-debugger can interrogate a replayed run at any instant, ask questions the
-original run was never asked, and the replay cannot diverge, because the
-answers to observations were never inputs.
+The canonical member is a *debugger's* Request (see *The Server Protocol
+Split*): serving it reads the Block's state and writes a Response, and must
+change nothing the Block's own computation can observe. That property is
+what earns the class — a debugger can interrogate a replayed run at any
+instant, ask questions the original run was never asked, and the replay
+cannot diverge, because the answers to observations were never inputs.
+No system path is `observation` by default: ordinary Requests are work
+(`input`), and the Responses that answer them are `effect`.
 
 `observation` is a proof obligation, not a label of convenience. A mount
 may be declared `observation` only if serving it is invisible to the
@@ -175,28 +196,38 @@ divergence.
 
 ### Class Defaults
 
-The system paths carry these classes unless an Assembly overrides them:
+The system paths carry these classes:
 
 | Mount | Class |
 |---|---|
-| `/iso/time` | `input` |
-| `/iso/random` | `input` |
-| `/iso/config` | `input` |
-| `/iso/shutdown/requested` | `input` |
-| `/iso/server/requests`, `…/requests/pending` | `input` * |
-| `/iso/console`, `/iso/stdio` | `effect` |
+| `/iso/time`, `/iso/random` | `input` |
+| `/iso/self`, `/iso/env`, `/iso/capabilities` | `input` |
+| `/iso/shutdown/requested`, `/iso/shutdown/mode` | `input` |
+| `/iso/server/requests`, `…/requests/pending`, `/iso/server/cancelled` | `input` * |
+| `/iso/stdio/stdin` | `input` |
+| `/iso/stdio/stdout`, `/iso/stdio/stderr` | `effect` |
 | `/iso/log` | `effect` |
 | `/iso/shutdown/complete` | `effect` |
-| `/iso/self/interface` | `effect` |
-| `/iso/server/responses` | `observation` |
+| `/iso/self/interface` (writes) | `effect` |
+| `/iso/server/responses` | `effect` |
 
 \* A served Request is an input — the Block's computation consumes it and
 acts on it — but see *The Server Protocol Split* below for the
 debugger-driven exception.
 
-Wired services (`02-assemblies.md`) default to `input` for the reads a
-Block issues against them and `effect` for the writes, per the rules
-above. An Assembly may narrow this (see *Declaration*).
+A Response is an `effect`: its payload leaves the Block for the caller,
+and its acknowledgement is recorded like any write's. On replay the
+transcript answers the write and no Response is delivered — the recorded
+caller is not there to receive it.
+
+Wired services (`02-assemblies.md`) — the Assembly's `/config` grant
+included — are `input` for the reads a Block issues against them and
+`effect` for the writes, per the rules above.
+
+The reference runtime records every boundary operation of a transcribed
+Block on its transcript, the Server Protocol included: it implements no
+`observation`-class path today. Every class above is therefore transcribed
+exactly as the Recording rules say.
 
 ### The Server Protocol Split
 
@@ -217,7 +248,9 @@ A runtime that serves both kinds through one queue must either classify
 per-request (a Request marked observational by the runtime that enqueued
 it) or dedicate an observation-class request path distinct from the
 working mailbox. Which mechanism is chosen is a runtime concern; that
-the two kinds have different classes is not.
+the two kinds have different classes is not. A runtime offering neither
+— the reference runtime today — has no debugger Requests: every Request
+it delivers is work, and recorded.
 
 ## Recording
 
@@ -239,7 +272,7 @@ Three rules make a transcript correct:
 
 1. **A refusal is an answer.** A read of a path nothing is mounted at
    fails, and that failure is something the Block branches on — an
-   unmounted `/iso/config/trace` is how a Block learns it is not being
+   unmounted `/config/trace` is how a Block learns it is not being
    traced. A transcript that keeps only successful answers shifts every later
    entry by one, and the replay then hands the Block its entropy where it
    asked for a flag. Record everything, including `not_found`, including
@@ -298,7 +331,38 @@ portable codec diagnostic (spec 11) for `codec`; a reader that does not
 know a kind replays it as `other` with its message.
 
 The line form above is the interchange form: the cross-host fixtures, and
-any host that exchanges transcripts, use one plain JSON object per line. A
+any host that exchanges transcripts, use one plain JSON object per line.
+Written canonically — object keys sorted by their UTF-8 bytes at every
+level (so an entry reads `{"answer":…,"op":…,"path":…,"wrote":…}`), no
+insignificant whitespace, and numbers as below — the same entries are
+the same bytes on every host; readers accept any key order and any
+number spelling, but must keep a float a float and an integer exact.
+
+Numbers render by kind, as the StructFS Value distinguishes them:
+
+- **Integers** (signed and unsigned 64-bit) in plain decimal, exact at
+  any magnitude, `-0` as `0`.
+- **Finite floats** in the shortest digits that round-trip to the same
+  IEEE-754 double (ties to the closer, as ryu and ECMAScript
+  `Number.prototype.toString` choose), laid out exactly as serde_json's
+  ryu formatter does. With `d` the digits and `kk` the position of the
+  decimal point relative to their start (the value is `0.d × 10^kk`):
+  the digits, zero-padded up to the point, then `.0` when the point
+  falls at or after the last digit and `kk ≤ 16` (`1.0`, `2500.0`,
+  `1000000000000000.0`); the digits with the point inside them when
+  `0 < kk ≤ 16` (`123456.789`); `0.` then `−kk` zeros then the digits
+  when `−5 < kk ≤ 0` (`0.1`, `0.00001`); otherwise scientific —
+  `de(kk−1)` for one digit, `d.ddde(kk−1)` for more — with a bare (no
+  `+`) exponent (`1e16`, `1e21`, `1.2345678901234568e20`, `1e-7`,
+  `5e-324`). Negative zero is `-0.0`.
+- **Non-finite floats** (NaN, ±infinity) have no JSON form. They are
+  written as `null` where a host serializes them at all; the plain-JSON
+  boundary codec refuses them (decoding `1e999` is a `codec` error of kind
+  `out_of_range`, encoding one is `unsupported_value`).
+- **Byte strings** are an array of their byte values.
+
+A float and an integer of equal value (`1.0`, `1`) are different
+answers and different payloads. A
 host's own store may encode each entry losslessly instead — the reference
 `fw` writes each line as a tagged StructFS Value v1 envelope
 (`["structfs-value",1,…]`), which keeps bytes and full-width integers
@@ -309,12 +373,12 @@ timestamps exceed 2^53).
 
 The `wrote` digest is fnv1a-64, lowercase hex, over the UTF-8 of the
 answer envelope's value form (`{"parsed":<value>}` with the value's
-canonical rendering). It is optional per entry: a host records it only
-when it can render the payload unambiguously (strings, booleans, null,
-exact integers — canonical JSON of composites is a host's own affair
-until a canonicalization is pinned), and replay compares digests only
-when both sides have one. A missing digest weakens divergence
-detection for that entry; it never causes one.
+canonical rendering, as pinned above). With the rendering pinned, every
+payload has one digest on every host, and the reference hosts record one
+for every write whose payload reached the store. It remains optional per
+entry — a write refused before its payload decoded has none — and replay
+compares digests only when both sides have one. A missing digest weakens
+divergence detection for that entry; it never causes one.
 
 ## Replay
 
@@ -359,7 +423,10 @@ live execution**: the Block wakes at an arbitrary recorded state — its
 memory reconstructed by the replayed answers — and keeps running
 against the real world. On an Assembly, a point on the session log's
 timeline names a coherent state: each Block's horizon is the count of
-its own operations witnessed up to that `seq`.
+its own operations witnessed up to that `seq`. The count is sound only
+over an unbroken timeline: a runtime must refuse a seek whose `seq` lies
+past a gap (a witnessed operation whose entry the log failed to keep) or
+past the end of the log, rather than hand a Block a miscounted horizon.
 
 The handoff is sound only when the world's half of the state needs no
 reconstruction. Replay suppresses effects, so a prefix that wrote into
@@ -369,7 +436,9 @@ happened. A runtime must refuse that seek up front, naming the entry,
 rather than deliver a confused Block. A prefix whose effects stay
 inside `/iso` is safe; virtual providers (seeded entropy, the virtual
 clock) must be fast-forwarded past the prefix so a seeded continuation
-is the same run a straight execution would have been; and inputs that
+is the same run a straight execution would have been — every entropy
+draw, every clock read, and every virtual `time/after/{ms}` span the
+prefix consumed; and inputs that
 legitimately move on (the wall clock, a peer's answers to *later*
 reads) simply move on, exactly as a clock is allowed to jump.
 
@@ -456,8 +525,14 @@ replay.
 
 ### Declaration
 
-Classes are declared where namespaces are declared: in the Assembly. The
-system-path defaults above apply unless overridden.
+The classes above are fixed defaults; this version of the spec defines
+no Assembly section to override them, and whether a run is recorded,
+replayed, or sought is chosen per run by the host — never by the
+definition (the reference runtime: `RuntimeConfig::with_transcripts`,
+`fw --record`/`--replay`/`--seek`). Assembly definitions are strictly
+validated (`02-assemblies.md`), so a `determinism:` or `record:` section
+is rejected; a definition may carry such declarations for its own tooling
+only as `x-` extension fields, which runtimes ignore:
 
 ```yaml
 assembly: user-service
@@ -469,22 +544,26 @@ blocks:
 public: api
 
 wiring:
-  api:/services/cache -> cache
+  - "api:/services/cache -> cache"
+  - "api:/services/telemetry -> $telemetry"
 
-determinism:
+imports:
+  telemetry: emission only
+
+# Tooling metadata only: no runtime acts on these.
+x-determinism:
   api:
-    /services/cache: input     # the default; shown for illustration
-    /iso/metrics: effect       # emission only; replay must not re-emit
-
-record:
-  api: ./api.transcript              # record this Block's boundary
+    /services/cache: input       # the default; shown for illustration
+    /services/telemetry: effect  # emission only; replay must not re-emit
+x-record:
+  api: ./api.transcript
 ```
 
-`record` and its counterpart `replay` name which Blocks' boundaries are
-transcribed and where. Their presence changes no Block's behavior — a Block
+Whatever the mechanism, recording changes no Block's behavior — a Block
 cannot tell whether it is being recorded, and must not be able to tell it
 is being replayed except by the absence of capabilities it never checks
-for by another channel.
+for by another channel. Standardizing a declaration section is an open
+question (see below).
 
 ## The Session Log
 
@@ -499,7 +578,7 @@ One entry per operation, in the order the runtime's witness observed
 them:
 
 ```
-{"seq": <dense from 0>,
+{"seq": <from 0, one per witnessed operation>,
  "block": "<the Block's transcript key>",
  "op": "read" | "write",
  "path": "...",
@@ -523,6 +602,10 @@ Properties that make it sound:
   reproduce. Per-block transcripts remain the only replay authority.
   In a distributed Assembly each runtime keeps its own session log;
   no global clock is implied or required.
+- **Gaps are visible.** Every witnessed operation consumes its `seq`,
+  whether or not its entry was kept: an append the log failed to keep
+  leaves a gap in the sequence instead of silently renumbering the rest,
+  so a reader — a seek above all — can tell the timeline is incomplete.
 - **The summary is legible alone.** `outcome` is enough to read a
   timeline without joining; the `entry` link recovers full answers
   when depth is needed.
@@ -566,3 +649,10 @@ Properties that make it sound:
    Providers above.* What remains open is whether alternative clock
    policies (scaled real time, event-driven logical time) deserve
    named variants beside the standard one.
+
+7. **Declaring classes in the Assembly.** Should a standard section let
+   an Assembly narrow a mount's class (a wired service as `effect`
+   only), or name the Blocks a host should transcribe? Until one is
+   specified, the classes are the defaults above and transcription is a
+   per-run host choice; `x-` extension fields carry any declarations a
+   tool wants to keep beside the definition.

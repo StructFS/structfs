@@ -5,11 +5,11 @@ and bounded observation, plus the versioned capability-profile schemas. It
 absorbs the former `structfs-profiles` crate (last published as 0.4.0) as the
 `profiles` module.
 
-The default `service` feature provides `State`, `StateClient`, owner-bound
-server handles, and the profile host pieces (`profiles::Profiled`,
-`profiles::HeadlessHost`/`Session`, `profiles::OperationHandle`). Disable
-default features for the portable request/reply types and profile schemas used
-by Wasm guests.
+The default `runtime` feature (named after, and enabling, `structfs-service`'s
+`runtime`) provides `State`, `StateClient`, owner-bound server handles, and the
+profile host pieces (`profiles::Profiled`, `profiles::HeadlessHost`/`Session`,
+`profiles::OperationHandle`). Disable default features for the portable
+request/reply types and profile schemas used by Wasm guests.
 
 ## Revisioned state
 
@@ -19,26 +19,39 @@ Create `State::shared` under a `structfs-service` owner, then mount
 Command paths are relative to the view. Use a request-owned client so abandoned
 handles are cleaned up.
 
+A view is read-consistent: every key a read lists reads back beneath it. The
+root reads as the view's `Capabilities` (`read version` is its `version`),
+`operations` reads as the schema of the write it accepts, `outstanding` lists
+the caller's live handles as `{"items": [Reference, ...]}`, and a handle's
+reply navigates (`outstanding/{id}/status`, `outstanding/{id}/value/token`).
+Any other path reads as absent. Snapshot offsets and change revisions are
+canonical decimals (`snapshot/05` is `InvalidArgument`).
+
 The outstanding handles are a `structfs_service::handles::HandleStore`, and a
 view passes that store's conformance suite (minting at `operations`): handle ids
 are random decimal `u64`s, a non-Null write to a handle is `Conflict`, and a
-Null write to `outstanding/{id}` releases it (`outstanding/{id}/release` is
-still accepted). Released, aged-out, unknown and foreign handles read as absent;
-`StateClient` reports them as `Fault::Closed`.
+Null write to `outstanding/{id}` releases it (a Null write to
+`outstanding/{id}/release` is still accepted; any other value there is
+`InvalidArgument`). Released, aged-out, unknown and foreign handles read as
+absent; `StateClient` reports them as `Fault::Closed`.
 
 Handles belong to the view they were opened through (plus the owner, for a
 client bound with `owned_by`). Clients sharing one view without an owner share
 its handles by design: the view is the grant. For isolation between blocks or
 tenants, call `state.view()` once per block or tenant. Another view's handle
 reads as absent and releasing it is a silent no-op, exactly like an unknown id.
-Releasing one's own committed-batch receipt requires a writable view.
 
 Rejected commands return a readable typed fault without using a handle slot or
-owner registration. Each view (and owner) holds at most `limits.handles` live
-handles and `limits.handles` faults; the whole state holds at most
-`limits.max_handles` live handles and `limits.max_faults` faults. Past a fault
-bound the oldest fault is dropped and then reads as absent, as does one that has
-aged out (`handle_age`) or been released.
+owner registration. Budgets are per view, shared by every owner bound to it:
+each view holds at most `limits.handles` live handles and `limits.handles`
+faults, however many owners its clients are bound to, so a view cannot
+multiply its share by spreading calls over owners. The whole state holds at
+most `limits.max_handles` live handles and `limits.max_faults` faults. A view
+over its fault bound drops its own oldest fault; a full fault table drops the
+oldest fault of the view holding the most — never from a view holding fewer
+than the inserting view, and from the inserter itself on a tie. A dropped
+fault reads as absent, as does one
+that has aged out (`handle_age`) or been released.
 
 `observe` creates a pinned snapshot and watch cursor atomically. Changes carry
 commit tokens and conservative subtree invalidations. Pages advance across

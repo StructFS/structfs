@@ -54,8 +54,15 @@ impl std::error::Error for PathError {}
 /// Components are stored as byte components, so `Path -> LLPath` never copies
 /// and structural ops (`join`/`slice`/`strip_prefix`) clone `Bytes`
 /// (reference-count bumps) rather than deep-copying `String`s.
-#[derive(Clone, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Path(LLPath);
+
+/// `Path("ctx/sys")`: the path's string form, not its byte components.
+impl fmt::Debug for Path {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Path({:?})", self.to_string())
+    }
+}
 
 /// View a validated byte component as `&str`.
 ///
@@ -120,7 +127,9 @@ impl Path {
     /// Create a path from components known to be valid.
     ///
     /// Validates in every build profile; this is what the `path!` macro
-    /// expands to once literals have been checked at compile time.
+    /// expands to once literals have been checked at compile time. Prefer
+    /// `path!` (with [`PathComponent`] runtime parts) or
+    /// [`try_from_components`](Self::try_from_components) in new code.
     ///
     /// # Panics
     ///
@@ -149,8 +158,9 @@ impl Path {
     /// characters) or a pure numeric string.
     ///
     /// `position` is only used to build the error; pass `0` when validating
-    /// a component in isolation.
-    pub fn validate_component(component: &str, position: usize) -> Result<(), PathError> {
+    /// a component in isolation. Callers outside the crate validate with
+    /// [`PathComponent::try_new`].
+    pub(crate) fn validate_component(component: &str, position: usize) -> Result<(), PathError> {
         structfs_path_validation::validate_component(component).map_err(|message| {
             PathError::InvalidComponent {
                 component: component.to_string(),
@@ -312,7 +322,7 @@ impl PathComponent {
     /// Encode an arbitrary string as a valid path component.
     ///
     /// Total and deterministic: *every* `&str`, the empty one included, maps
-    /// to a component that passes [`Path::validate_component`]. A string that
+    /// to a component that [`PathComponent::try_new`] accepts. A string that
     /// is already a valid component and does not start with `_N_` passes
     /// through unchanged — that includes numeric components such as `42`.
     /// Everything else (punctuation, spaces, leading digits, a bare `_`,
@@ -435,6 +445,12 @@ impl PathComponent {
     pub fn id_of(component: &str) -> Option<u64> {
         let id: u64 = component.parse().ok()?;
         (id.to_string() == component).then_some(id)
+    }
+
+    /// The array index or count `component` spells, under the same canonical
+    /// rule as [`id_of`](Self::id_of): `1` is index 1, `01` is nothing.
+    pub(crate) fn index_of(component: &str) -> Option<usize> {
+        Self::id_of(component).and_then(|n| usize::try_from(n).ok())
     }
 
     /// Get the validated string.
@@ -975,11 +991,18 @@ mod tests {
     }
 
     #[test]
-    fn path_debug() {
-        let p = path!("foo/bar");
-        let debug = format!("{:?}", p);
-        assert!(debug.contains("foo"));
-        assert!(debug.contains("bar"));
+    fn path_debug_is_the_string_form() {
+        assert_eq!(format!("{:?}", path!("foo/bar")), r#"Path("foo/bar")"#);
+        assert_eq!(format!("{:?}", path!("")), r#"Path("")"#);
+    }
+
+    #[test]
+    fn indices_have_one_spelling() {
+        assert_eq!(PathComponent::index_of("0"), Some(0));
+        assert_eq!(PathComponent::index_of("12"), Some(12));
+        for other in ["00", "01", "+1", "x", ""] {
+            assert_eq!(PathComponent::index_of(other), None, "{other:?}");
+        }
     }
 
     #[test]

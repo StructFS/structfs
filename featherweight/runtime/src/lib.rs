@@ -81,6 +81,7 @@ pub mod spawn;
 pub mod stdio;
 pub mod transcript;
 pub(crate) mod turnstile;
+pub use turnstile::blocking;
 
 pub use assembly::{AssemblyDef, BlockDef, WireDef, WireTarget};
 pub use block::{BlockId, BlockState, BlockView, FailurePolicy, ShutdownMode};

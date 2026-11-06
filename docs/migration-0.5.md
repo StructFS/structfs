@@ -35,9 +35,74 @@ use `structfs::typed`. `persist` still implies `typed`.
 
 ## Core store
 
-- Match `Error::InvalidArgument` for caller mistakes (bad page limits, cursors,
-  structural writes into scalars, malformed configs). These were `Conflict` or
+- Match `Error::InvalidArgument` for requests malformed whatever the store
+  holds (a zero page limit, a malformed config, a `_N_` component that spells
+  no key, a reserved mount name), and `Error::Conflict` for requests that do
+  not fit the current state (a page cursor past the end of the listing, a
+  child set on a scalar, an array index out of bounds, a name already taken,
+  a redirect cycle). Some of these were `Conflict`, `Error::Store` or
   `PathError::InvalidPath` in 0.4; `PathError::InvalidPath` is gone.
+- Array elements have one address and keep it. `items/01` addresses nothing
+  (0.4 read element 1 there, and a write to `items/00` overwrote element 0).
+  Writing `Null` to an array element deletes it only if it is the last
+  element; otherwise it is `Conflict` (0.4 removed it and shifted every later
+  element down one index). To drop an inner element, read the array, remove
+  it, and write the whole array back.
+- `OverlayStore::{mount, mount_boxed}` return `Result<Option<StoreBox>, Error>`
+  and `add_redirect` returns `Result<(), Error>`: add `?` (or `.unwrap()` on a
+  fresh overlay). A store and a redirect at the same path, or two redirects,
+  are `Conflict` instead of silently replacing each other, and `unmount` no
+  longer removes a redirect. Reads of a path with mounts beneath it now list
+  each mount point as `{"path": "<mount point>"}` (a `Reference`, relative to
+  the overlay) in place of whatever the parent store had under that name; a
+  mount point reads as `{}` rather than `None` when its store is empty, and a
+  path with only mounts beneath it reads as a map of references rather than
+  `NoRoute`. Redirects beneath a path are settled the same way: listed as a
+  `Reference` when the redirect reads as present, removed from the parent
+  store's listing when it does not. These route links are always
+  overlay-relative (a store's own Reference under that name keeps only its
+  type), so check them with `link_base` `""`; in the REPL, `ctx/help` topic
+  links read `{"path": "ctx/help/{topic}"}`. A raw record at a path with routes
+  beneath is `UnsupportedFormat`. A store cannot be mounted beneath a
+  `WriteOnly` redirect (nor such a redirect added above a store), a redirect
+  into its own subtree (`a` → `a/b`) is `InvalidArgument`, and resolution
+  stops with `Conflict` after `MAX_REDIRECT_HOPS`. References returned by a
+  mounted store are not rebased: check nested minting stores with their own
+  `link_base`. `StoreBox` is `Box<dyn Store>`.
+- `MountStore` refuses names in `ctx/mounts` or beneath `ctx/help`
+  (`InvalidArgument`); mount such stores elsewhere. Reading the root or `ctx`
+  of a `MountStore` lists `ctx`/`mounts`. `ctx/mounts/ctx/sys/type` now reads
+  the config's `type` (0.5 pre-release: `None`). A `ctx/mounts/a/b/c` write
+  is refused whenever a shorter prefix (`a/b` as well as `a`) is mounted.
+- `ChildNames` reads `{offset}/{limit}/{target}` with the target as **one**
+  component: `ChildNames::address(offset, limit, &target)`, i.e.
+  `PathComponent::encode(&target.to_string())` (a single-component target is
+  unchanged: `0/10/users`). Read the page's fields beneath it
+  (`0/10/users/names`). `{offset}/{limit}` alone (the root) is
+  `InvalidArgument`; use `address(.., &Path::parse("")?)`. Offsets and limits
+  must be canonical decimals.
+- `Masked` now redacts ancestors' reads too (the masked node appears as the
+  mask), and paths beneath a masked node read the mask's own subtree (`None`
+  for the default string mask) instead of the mask. It is a read-side
+  redaction boundary for the paths it matches, and only those: a node the
+  inner store also serves under another path (an overlay redirect alias,
+  `MountStore`'s `ctx/help/<name>` → `<name>/docs`) is unmasked there, so add
+  a pattern per path or wrap the owning store in `Masked` before mounting it.
+  A store that returns raw records above a masked path must parse them
+  first (`UnsupportedFormat`).
+- `Cascade`: after any write at `p` the fallback is hidden at and beneath
+  `p`, so `Null` deletes. Code that relied on a `Null` write "resetting to
+  the default" must now write the default value instead. A `Null` write to
+  an element of the shown array other than the last is `Conflict`. The
+  sync `Writer` now needs the fallback to be a `Reader` and the primary a
+  `Store`.
+- `Reference::from_value` returns `None` for maps with entries beside `path`
+  and `type` (they are data); `Reference::is_reference` is removed (use
+  `from_value(v).is_some()`).
+- `structfs_core_store::path_trie::{PathTrie, PathTrieIter}` are
+  `structfs_core_store::{PathTrie, PathTrieIter}`; `overlay_store::Store` is
+  gone (use `structfs_core_store::Store`); `Path::validate_component` is
+  private (use `PathComponent::try_new`).
 - `SharedReader::read` is `read_shared`; `SharedWriter::write` is
   `write_shared`.
 - `OnlyReadable::new(s)` becomes `ReadOnly::new(s)` (writes now fail with
@@ -52,16 +117,18 @@ use `structfs::typed`. `persist` still implies `typed`.
   `remove_layer` → `unmount`; `layer_count` → `store_count`.
   `add_write_only_layer` (see `OnlyWritable` above), `unmount_subtree`,
   `has_route`, `route_count` and `mounts` are removed, and `RouteTarget` is
-  crate-private. `overlay_store::Store` is now a re-export of `structfs::Store`.
+  crate-private. `overlay_store::Store` is gone; use `structfs::Store`.
 - A custom `StoreFactory` declares `type Config` and implements
   `config_from_value`/`config_to_value`; `create` takes `&Self::Config`.
 - `MountStore::mount` rejects an existing name (after path normalization) with
   `Conflict` instead of replacing it; unmount first. `unmount` of a missing name
   is `NotFound`. `MountStore::list_mounts` returns
   `Vec<(String, Option<F::Config>)>`; `MountInfo` is gone.
-- `LazyRecord::into_record` returns `Result`.
-- `Format` is `#[non_exhaustive]`: replace `Format(cow)` literals with the
-  constants, `Format::new(s)`, `Format::from_static(s)` or `From`.
+- `LazyRecord::into_record` still returns `Record`; the state it could not
+  convert (neither bytes nor a value) no longer exists.
+- `Format`'s field is private: replace `Format(cow)` literals with the
+  constants, `Format::new(s)`, `Format::from_static(s)` or `From`, and
+  `format.0` with `format.as_str()`.
   `PathPattern`, `RedirectMode` and `CodecOperation` are `#[non_exhaustive]` too;
   add a wildcard arm to exhaustive matches.
 - `PathComponent::encode` passes numeric strings through. Names written by 0.4
@@ -91,10 +158,60 @@ use `structfs::typed`. `persist` still implies `typed`.
   roll back a data directory to 0.4. Raise limits for large legacy files with
   `JsonFileBacking::new(path).with_limits(limits)`.
 - `LogStore` rejects appending Null with `InvalidArgument`.
+- A tagged file (or log line) that fails to decode is now an error carrying
+  its real `CodecErrorKind` (`UnsupportedVersion`, `ResourceLimit`, …); 0.4
+  semantics silently reloaded it as plain JSON. Fix or move such files rather
+  than relying on the old fallback. Errors name the file (and, for a log,
+  the line).
+- **Legacy corner case:** a 0.4 plain-JSON file (or log line) whose whole
+  document is an array beginning with the string `"structfs-value"` — e.g.
+  `["structfs-value", "hello"]` — is now read as an envelope and fails to
+  load, with an error saying it is not valid Value JSON v1. 0.5 cannot load
+  it as plain data; rewrite it in the tagged form (for the example,
+  `["structfs-value",1,["array",[["string","structfs-value"],["string","hello"]]]]`)
+  before upgrading. Escaped spellings of the tag (`"structfs-value"`)
+  count as the tag, and a leading UTF-8 BOM is ignored.
+- `LogStore` reads changed shape:
+
+  | 0.4 read | 0.5 read |
+  | --- | --- |
+  | `read ""` → every entry as an array | `{"len": n, "entries": {"path": "entries"}}`; page `entries/from/{n}` instead |
+  | `entries/from/{n}` → `{items: <whole tail>, next: len, status: "open"}` | `{items: <at most page_size>, next: <after them>, done: false}` |
+  | `entries/05` → entry 5 | `InvalidArgument`; use `entries/5` |
+  | `entries/from/0/bogus` → `None` | `InvalidArgument` (a page has only `items`, `next`, `done`) |
+
+  A consumer that read the whole log at once loops: start at cursor 0, read
+  `entries/from/{cursor}`, take `items`, set `cursor = next`, and stop when
+  `items` is empty. If a writer may be appending meanwhile, that loop may
+  never end; for a bounded drain read `len` first and stop once
+  `next >= len` instead (later appends may appear on the last page; nothing
+  is skipped or repeated). `done` is always `false` (a log can always grow);
+  do not wait for it. `LogStore::with_page_size(NonZeroUsize)` changes the
+  page bound (default `DEFAULT_LOG_PAGE_SIZE`, 256, a `NonZeroUsize`).
+- `structfs_json_store::{append_log, persist}::X` paths are gone; use
+  `structfs_json_store::X`.
+- `JsonFileBacking`/`JsonlFileBacking` with `Durability::Synced` now create
+  missing parent directories instead of failing.
+- `json_to_value(json)` returns `Result`; add `?`. Both it and
+  `value_to_json` take `Limits::default()`; use `json_to_value_with_limits` /
+  `value_to_json_with_limits` for other bounds.
+- `ValueCodec`'s `profile` and `limits` fields are private: `codec.profile`
+  is `codec.profile()`, `codec.limits` is `codec.limits()`.
+- Typed reads and writes convert under `Limits::default()` even when the
+  codec has raised limits; call the `_with_limits` variant
+  (`read_as_with_limits(path, codec, &limits)`, `read_typed_with_limits`,
+  `write_typed_with_limits`, and the `_async_`/`_detached_` forms) to raise
+  them.
 - namecode 0.2.0 (MSRV 1.96): `encode` is not idempotent, so never re-encode an
   encoded name; use `encode_forced` when a guaranteed `_N_` form is needed.
   `decode` is strict: it rejects uppercase digits and any non-canonical input
   (`DecodeError::NonCanonical`) that namecode 0.1.1 (used by 0.4) accepted.
+  The `namecode decode` CLI answers a passthrough identifier with itself;
+  scripts that relied on it failing for non-encoded input pass `--strict`
+  (accepted in any position). The CLI now parses options: any other argument
+  starting with `--` is a usage error (exit 2), where 0.1.1 encoded or decoded
+  it as an input. To pass an input that starts with `--`, put `--` before it
+  (`namecode encode -- --flag`); everything after `--` is an input.
 
 ## Handles, service, state, profiles
 
@@ -112,7 +229,7 @@ structfs-profiles = { version = "0.4.0", default-features = false }
 structfs-service = { version = "0.5.0", default-features = false }   # portable (was handles)
 structfs-service = "0.5.0"              # native: default `runtime` feature
 structfs-state = { version = "0.5.0", default-features = false }     # schemas (was profiles)
-structfs-state = "0.5.0"                # provider and profile host: default `service`
+structfs-state = "0.5.0"                # provider and profile host: default `runtime`
 ```
 
 | 0.4 path | 0.5 path |
@@ -128,14 +245,16 @@ structfs-state = "0.5.0"                # provider and profile host: default `se
 | `structfs_handles::HandleCx` | `structfs_service::handles::HandleCx` |
 | `structfs_handles::conformance::X` | `structfs_service::handles::conformance::X` (the individual checks take a mint path) |
 | `structfs_handles::{Error, Path, Record, Value, Detached*}` re-exports | `structfs_core_store::X` |
-| (none) | `structfs_service::handles::{HandleConfig, Opened, Principal, Caller}` |
+| (none) | `structfs_service::handles::{HandleConfig, Opened, Principal, OwnerKey, Caller, JoinReport, outstanding_listing}` |
 | `structfs_service::{SupervisedProtocol, SupervisedHandle}` | removed: `HandleStore::with_config(p, HandleConfig::default().with_owner(owner).with_cleanup_timeout(t))` |
+| `OwnerHandle::open(bytes, opener)`, `OwnedResource` | removed: a `HandleProtocol` whose `open` calls `cx.admit(bytes)` before its effect, served by `HandleStore::with_config(p, HandleConfig::default().with_owner(owner))`; the opener's release callback becomes the protocol's `close` + `join` (below) |
+| `Principal::with_owner(u64)`, `Principal::owner() -> Option<u64>` | `with_owner(OwnerKey)` (from `OwnerHandle::key()`), `owner() -> Option<OwnerKey>` |
 | `structfs_service::TailRead` | `structfs_service::Page<Vec<u8>>` |
 | `structfs_profiles::{Profile, Implementation, Declaration}` | `structfs_state::profiles::{Profile, Implementation, Declaration}` |
 | `structfs_profiles::{Input, InputEnvelope, SessionStatus}` | `structfs_state::profiles::{Input, InputEnvelope, SessionStatus}` |
 | `structfs_profiles::{Phase, OperationStatus}` | `structfs_state::profiles::{Phase, OperationStatus}` |
 | `structfs_profiles::{Durability, CommitAck, Approval, ProcessRequest}` | `structfs_state::profiles::{Durability, CommitAck, Approval, ProcessRequest}` |
-| `structfs_profiles::{Profiled, HeadlessHost, Session, OperationHandle}` (`host` feature) | `structfs_state::profiles::{Profiled, HeadlessHost, Session, OperationHandle}` (`service` feature) |
+| `structfs_profiles::{Profiled, HeadlessHost, Session, OperationHandle}` (`host` feature) | `structfs_state::profiles::{Profiled, HeadlessHost, Session, OperationHandle}` (`runtime` feature, default) |
 | `structfs_state::ChangePage { items, next, done }` | `structfs_state::ChangePage` = `Page<Change, Token>` (same fields) |
 | `structfs_state::SnapshotPage { token, items, next, done }` | `SnapshotPage { token, page: Page<Node> }`: read `page.page.items`, `page.page.next`, `page.page.done` |
 | featherweight-guest `profiles` feature, `featherweight_guest::profiles` | `state` feature; `featherweight_guest::profiles` (= `structfs_state::profiles`) |
@@ -182,6 +301,63 @@ then closes and joins the handle; before admission, or without an owner, an
 abandoned open future is simply dropped — so do the work that needs cleanup
 inside the future, after `admit`.
 
+This is the one owner-supervised asynchronous open; `OwnerHandle::open` and
+`OwnedResource` are gone. Port an opener like this:
+
+```rust
+// 0.4 / early 0.5
+let resource = owner.open(64, |_cancel| async move {
+    let value = start_remote().await?;
+    Ok((value, move || async move { stop_remote().await }))
+}).await?;
+// 0.5
+impl HandleProtocol for Remote {
+    type Handle = Started;
+    fn open(&self, cx: HandleCx, _: Value) -> DetachedFuture<Opened<Started>> {
+        Box::pin(async move {
+            cx.admit(64)?;                              // registers cleanup first
+            Ok(Opened::Handle(start_remote().await?))
+        })
+    }
+    fn close(&self, h: Arc<Started>) { h.request_stop() }      // must not block
+    fn join(&self, h: Arc<Started>) -> DetachedFuture<()> { Box::pin(h.stopped()) }
+    // read / write serve the handle's sub-paths
+}
+let store = HandleStore::with_config(Remote, HandleConfig::default().with_owner(owner));
+let handle = store.clone().write_detached(&path!(""), Record::parsed(Value::Null)).await?;
+```
+
+Budgets count per **scope** (a `Principal`'s scope, such as a state view),
+shared by every owner in it; visibility and release stay per principal. A
+scope over `faults` drops its own oldest fault, and a store over `max_faults`
+drops the oldest fault of the scope holding the most (never from a scope
+holding fewer than the inserting scope; the inserter's own on a tie).
+`HandleConfig::default()`
+is bounded (`DEFAULT_HANDLES` 64 and `DEFAULT_FAULTS` 64 per scope,
+`DEFAULT_MAX_HANDLES` 1024 and `DEFAULT_MAX_FAULTS` 256 per store); a store that
+relied on unbounded handles must set `with_handles`/`with_max_handles`
+explicitly (`usize::MAX` lifts a bound).
+
+Reading the root or `outstanding` returns `{"items": [Reference, …]}` (each a
+`{"path": "outstanding/{id}", "type": …}` link typed by
+`HandleProtocol::handle_type`, default `"handle"`), not bare path strings, and
+`items/…` beneath either reads back. Under `outstanding`, a name that is not a
+canonical id (`abc`, `05`) is `InvalidArgument`. A fault's sub-paths navigate
+its value instead of returning the whole fault. A protocol's read of the handle
+itself (`sub` empty) must answer `Some` for a live handle: the listing links
+to it.
+
+`HandleStore::join(timeout)` closes the store and then waits for the joins of
+unsupervised handles nobody else awaited (handles the store closed itself,
+releases whose future was dropped, and opens still in progress, including
+joins deferred while it waits), returning a `JoinReport { remaining,
+failures }`; `remaining` counts unfinished joins and opens. Call it on
+shutdown of a store without an owner; supervised cleanup is joined through the
+owner as before. A deferred join may first be polled once, with a no-op
+waker, on the thread that closed its handle — never outside a Tokio runtime —
+so a protocol's `join` future must tolerate being polled on whatever runtime
+thread closed the handle.
+
 ### State wire changes
 
 A state view's outstanding handles are a `HandleStore`:
@@ -189,9 +365,13 @@ A state view's outstanding handles are a `HandleStore`:
 | 0.4 | 0.5 |
 | --- | --- |
 | released/unknown/foreign `outstanding/{id}` reads `Reply::Error(Closed)` | reads absent (`None`); `StateClient` and the guest SDK still return `Fault::Closed` |
-| release: write Null to `outstanding/{id}/release` | write Null to `outstanding/{id}` (the old path is still accepted) |
+| release: write Null to `outstanding/{id}/release` | write Null to `outstanding/{id}` (the old path still accepts Null; any other value is `InvalidArgument`) |
 | non-Null write to `outstanding/{id}` | `Conflict` |
-| read `outstanding` | lists the view's live handles as `{"items": ["outstanding/{id}", …]}` |
+| read `outstanding` | lists the view's live handles as `{"items": [{"path": "outstanding/{id}", "type": …}, …]}` (`Reference`s typed `state-handle`) |
+| read a root `Capabilities` field (`version`), or `operations` | the field; `operations` reads as its write schema (both were `PermissionDenied`) |
+| read `outstanding/{id}/status` (any reply field) | the field (was `NotFound`) |
+| read any other unknown view path | absent (was `PermissionDenied`) |
+| `snapshot/05`, `changes/007` | `InvalidArgument` (were cursor 5 and 7) |
 
 Page wire forms are unchanged. Every page is `structfs_service::Page`:
 
@@ -212,7 +392,7 @@ snapshot's token: `{"token": {"epoch": "…", "revision": 3}, "items": [ … ],
 | `Owner::close(t).await` | `Owner::join(t).await` |
 | `Owner::join().await` | `Owner::join_indefinitely().await` |
 | `OwnerHandle::{cancel, close(t)}` | `OwnerHandle::{close, join(t)}` |
-| `Registration`/`OwnedResource` `release`, `close(t)` | `close`, `join(t)` |
+| `Registration` `release`, `close(t)` | `close`, `join(t)` (`OwnedResource` is removed; see Handle protocols) |
 | `OwnedTail::release` | `OwnedTail::close` |
 | `CleanupSupervisor::close(t)` | `CleanupSupervisor::join(t)` |
 | `BlockingStore::close().await` | `join(t).await` (closes, then waits; returns `bool`) |
@@ -231,8 +411,8 @@ snapshot's token: `{"token": {"epoch": "…", "revision": 3}, "items": [ … ],
 two exceptions: `StateHandle::close` is `async` and returns
 `Result<(), ClientError>` (it writes the release to the provider) and there is
 no `StateHandle::join`; `BlockingStore::join(t)` returns `bool` (whether
-in-flight work finished) rather than a `CloseReport`. `DuplexStream::close`
-has nothing to join.
+in-flight work finished) rather than a `CloseReport`; `HandleStore::join(t)`
+returns a `JoinReport`. `DuplexStream::close` has nothing to join.
 
 Constructors return `Self` (inside the same `Result`, where they are fallible)
 instead of `Arc<Self>`: `Router::new`, `CallBudget::new`, `Profiled::new`,
@@ -248,16 +428,19 @@ Removed from service: `RetainedBytes` and `Lease::strong_count`. On the wire,
 a released supervised handle reads `Ok(None)`, a `HandleStore` write to a path
 that is not a handle path, below an unknown handle, or (non-Null) to an
 unknown handle is `NotFound`, and `StreamReadiness` serializes `closed` instead
-of `released`.
+of `released`. A `StreamStore` root reads the readiness snapshot, unknown paths
+read as absent (were `NotFound`), and `rx/{max}` takes a canonical decimal.
 
 State handle ids are random decimal `u64`s and are visible only to the view and
 owner that opened them. Give each block or tenant its own `state.view()` (or
 bind clients with `owned_by`) for isolation.
 
-`StateLimits::handles` is now a per-principal budget (each view, or each
-owner-bound client); the new `max_handles` (default 256) is the global
-ceiling. A deployment that used `with_handles(n)` as a total cap should also
-set `with_max_handles(n)`. `ClientError`, `Request` and `Projection` are
+`StateLimits::handles` is now a per-view budget, shared by every owner-bound
+client of that view (and the view's fault bound); the new `max_handles`
+(default 256) is the global ceiling. A deployment that used `with_handles(n)`
+as a total cap should also set `with_max_handles(n)`. The crate's `service`
+feature is renamed `runtime` (`features = ["runtime"]`, matching
+`structfs-service`). `ClientError`, `Request` and `Projection` are
 `#[non_exhaustive]`: add a wildcard arm when matching `ClientError`, and build
 `Request` with `Request::new`.
 
@@ -300,6 +483,44 @@ Both brokers are read-consistent, which changes some reads:
 | `meta/outstanding/{id}/state`, `/request` | absent | the state; the request link |
 | background `outstanding/{id}/state` | `InvalidArgument` | the status field |
 | background `outstanding/{id}/error` | `InvalidArgument` | the error message; absent unless failed |
+
+`HttpClientStore` requests stay below the base URL. The base is a directory
+(`https://api.test/v1` + `users` is `/v1/users`, not `/users`); a base that
+is not http(s) or carries a query or fragment is refused. Absolute URLs,
+scheme-relative `//host` (and `\\host`), `.`/`..` segments in any spelling,
+and encoded `/` or `\` in a segment are `InvalidArgument` and nothing is
+sent. To reach other URLs opt in with `with_any_origin()`; default headers
+(`with_default_header`, e.g. `Authorization`) are then sent only to URLs
+below the base. Writing Null to a client path sends `DELETE` (a 404 counts
+as deleted) instead of POSTing `null`.
+
+`HttpResponse` stores the body once: `body` is the parsed JSON and
+`body_text` is absent, or `body` is Null and `body_text` holds the text
+(lossy UTF-8; 0.4 decoded by charset and always filled `body_text`). Use
+`HttpResponse::text()` for the text either way. The blocking executor caps
+bodies at `DEFAULT_MAX_BODY_BYTES` (16 MiB; `with_max_body_bytes`),
+enforced while reading: an oversized body is `Error::BodyTooLarge`
+(`ResourceLimit`). The streaming executor takes the same opt-in cap.
+
+The brokers are bounded by `BrokerLimits` (`max_handles` 256,
+`max_in_flight` 16): a write past `max_handles` live handles is
+`Overloaded`; build with `HttpBrokerStore::with_limits(executor, limits)` or
+`BackgroundHttpBrokerStore::with_limits(executor, timeout, limits)`. The
+background broker runs requests on a bounded blocking pool (0.4: one OS
+thread per write), and releasing a handle abandons its request: a queued
+one never runs, an executing one's result is discarded. Both executors
+validate requests (headers included) when `execute` is called, with the
+same errors; headers use insert semantics. SSE skips a leading UTF-8 BOM.
+
+Redirects: `BlockingReqwestExecutor::new` and `AsyncReqwestExecutor::new`
+follow only same-origin redirects (0.4: reqwest's default, up to ten hops
+to any host, replaying custom headers); pass a `RedirectPolicy` to
+`with_redirect_policy` for `none` or `below(base)`. `HttpClientStore::new`
+follows only redirects below its base, so a server redirecting elsewhere
+now yields a status error (the 3xx) where 0.4 returned the target's
+response. The client store also refuses control characters in paths and
+`Host`/`:authority`/hop-by-hop headers unless `with_any_origin`. A
+background request whose executor panics is `failed`, not pending forever.
 
 Code that followed the `response`/`wait` links out of `meta` should read
 `outstanding/{id}/response` or `outstanding/{id}/response/wait` directly (the
@@ -360,7 +581,60 @@ description entries name them). `HttpClientStore` `docs/...` navigates too.
   CodecDiagnostic}` and `state::Error` are `#[non_exhaustive]` (add wildcard
   arms; `HostError` comes from `HostError::from_diagnostic`).
 - `shutdown(timeout)` is one deadline for the whole tree; pass a non-zero
-  timeout if you expect children to finish gracefully.
+  timeout if you expect children to finish gracefully. The tree now includes
+  assemblies the instance's blocks spawned through `iso/proc`: their unjoined
+  blocks appear in `ShutdownReport::remaining`, so budget the deadline for
+  them. Assemblies spawned through `Runtime::management_store` remain the
+  host's to release.
+- From async code, call `runtime.instantiate_async(&def, imports, base_dir).await`
+  instead of `runtime.instantiate(..)`: the synchronous form blocks the calling
+  thread while it reads definition files and compiles wasm.
+- Definitions that wire one prefix twice in the same block, or wire at or
+  beneath `config` in a block that has `config`, are rejected (the parser and
+  `instantiate` both run `AssemblyDef::validate_wiring`). Rename the mount.
+- Adapters that block on namespace calls: replace
+  `tokio::task::spawn_blocking(work)` with `featherweight_runtime::blocking(work)`
+  (same `Result<T, JoinError>`), or simulated calls to peers time out.
+- Component adapters and other Wasmtime-based adapters: drop your own
+  `wasmtime` dependency and use `featherweight_runtime::adapter::wasmtime`;
+  enable `featherweight-runtime`'s `component-model` feature for the
+  component model (`bindgen!({.., wasmtime_crate: featherweight_runtime::adapter::wasmtime})`).
+  Install `adapter::store_limits(..)` as your store limiter.
+- `SessionEntry::cursors_at(&entries, seq)` returns
+  `Result<HashMap<String, u64>, Error>`; it refuses a `seq` past a gap or the
+  end of the log. Read whole logs with `transcript::read_log(&store).await`
+  (the root of a `LogStore` is now `{len, entries}`, not an array).
+- `protocol::err_response` is private: build error responses with
+  `protocol::error_to_response(&error)`. Malformed responses now fail as codec
+  errors (`ErrorKind::Codec`), not `Conflict`. `ErrorKind::from_wire` no longer
+  maps `not_readable`/`not_writable` to `PermissionDenied`.
+- Readers of `iso/time/now` get exactly `YYYY-MM-DDTHH:MM:SS.mmmZ` (no `+00:00`
+  offset, no sub-millisecond digits) on every host; read `iso/time/now_unix_ns`
+  for finer resolution.
+- `fw run` exits with the public block's exit code (a code outside 0..=255
+  exits 1) and never exits 0 after a non-quiescent shutdown. Scripts that
+  relied on `fw` exiting 0 for a block that returned non-zero must check the
+  code.
+- featherweight-guest: replace `sdk::structfs_read(p)` with
+  `sdk::read_typed(p).map_err(|e| e.message)` and `sdk::structfs_write(p, d)`
+  with `sdk::write_typed(p, d).map_err(|e| e.message)` — or keep the typed
+  `HostError` and match on its status.
+- featherweight-wasi: each file is capped at 64 MiB by default; raise it with
+  `WasiIso::with_max_file_size(n)` (and `MemFiles::with_max_file_size(n)`).
+  Expect `EFBIG` (22) from `fd_write` past the cap, and `EOVERFLOW` (61)
+  instead of `EINVAL` from an `fd_seek` that overflows.
+- `iso/time/after/{ms}` refuses spans past 9223372036854 ms
+  (`invalid_argument`); `iso/random/bytes/{n}` with an unparsably long `n`
+  is `resource_limit`. `transcript::read_log_sync` reads a synchronous
+  append-log store.
+- Browser host: `iso/random/bytes/{n}` answers a `Uint8Array`; write payloads
+  decode floats as `JsonFloat` (use `.value`) and large integers as `RawJson`;
+  `PreambleProfile.clockTicks` is a `bigint`; `SeededSources.advanceAfter`
+  and `fastForward` accept `bigint`.
+- Browser host: `WorkerHost.request` rejects (with a `StoreError` whose code is
+  `status.OVERLOADED`) once the guest is gone — handle the rejection. Live
+  `iso/random/int` is a `RawJson` full-range i64, not a safe-integer number.
+  Transcript and session JSONL lines are canonical (sorted keys).
 
 ## sys and REPL
 
@@ -378,8 +652,73 @@ description entries name them). `HttpClientStore` `docs/...` navigates too.
   returned the request path. At most `DEFAULT_MAX_RESULTS` (256) answers are
   retained, oldest evicted first. `random/bytes/{n}` is capped at
   `MAX_RANDOM_BYTES` (1 MiB).
+- env addresses variable `NAME` only at `PathComponent::encode(NAME)`
+  (`read env` lists real names; `_`, `my-var` and `1X` read back at their
+  spellings). A `_N_` component that spells no name reads as absent; writing
+  one, an empty name, a name with `=` or NUL, or a value with NUL is
+  `InvalidArgument`.
+- **Rooted sys no longer exposes the host.** `SysStore::rooted(dir)` now
+  serves an empty `env` (and `proc/self/env`, the same view), and
+  `proc/self/cwd` reads `"/"` and refuses writes (`PermissionDenied`; 0.4
+  changed the process cwd). Give a rooted store chosen variables with
+  `SysStore::confined(FsStore::rooted(dir)?, EnvStore::allowlisted([..]))`
+  or `EnvStore::from_vars(..)`. `pid`, `args`, `exe`, `time` and `random`
+  are not confined. `SysStore::new()` is unchanged.
+- `EnvStore::overrides()` returns an owned map; `ProcStore` is no longer a
+  unit struct (`ProcStore::new()`).
+- A rooted fs reports paths relative to its root (`handles/{id}/meta.path`
+  is `/sub/f.txt`, not the host path).
+- Confining a REPL: rooting `sys` alone leaves `local`/`log`/`recording`
+  (host paths) and `http` mounts open. Use
+  `StoreContext::confined(ConfinedReplStoreFactory::new(root)?)`, which
+  roots `sys`, keeps file-backed mounts inside `root` (by
+  `structfs_sys::confine_path`, the rooted fs's own rule: a path through a
+  dangling symlink is refused), and refuses the network unless
+  `with_network(true)`.
+- Capturing an absent result (`@x read /missing`) no longer stores Null
+  (which would now delete `@x`); the register is left unchanged.
+- `recording` mounts refuse `a.jsonl` beside `a.transcript.jsonl`, skip
+  symlinks, and report an unlistable directory as `InvalidArgument`.
+- fs handle `position`, handle `meta` `size`, and the meta lens's
+  `position` values are `Value::Unsigned` (0.4: `Integer`).
+- Numeric path components are canonical (`PathComponent::id_of`): fs
+  `at/05`, `len/03` are `InvalidArgument`; `random/bytes/05` reads absent.
+- `FsStore::with_max_results(n)` sets how many `stat`/`readdir` answers are
+  retained (default `DEFAULT_MAX_RESULTS`).
 - `structfs_repl::run()` became `run(edit_mode: Option<EditMode>) ->
   Result<ExitReason, IoError>` (0.4: `run() -> std::io::Result<()>`).
+- REPL registers follow Null-as-deletion: `write @x null` (or Null to
+  `/ctx/registers/x`) deletes the register, and Null to `@x/sub` removes
+  that node as `Value::remove` does (0.4 stored a Null). `@name` addresses
+  the register by `PathComponent::encode(name)`, so `@my-reg` works.
+- `ReplCore` is generic over the context's factory (default
+  `CoreReplStoreFactory`); `ReplCore::with_context(ctx)` runs an existing
+  `StoreContext`, e.g. one whose factory roots every `sys` mount.
+  `StoreContext::mount_store(path, store)` mounts a pre-built store.
+  `commands::execute` is generic the same way.
+- Hosts outside the crate build input with `InputLine::new(line)` and
+  prompts with `PromptConfig::new(mounts, path)`.
+- Removed: the `help` mount type (`{"type": "help"}` is `InvalidArgument`;
+  `/ctx/help` is built in), `MountConfig::Help`, `HelpStore::handle`
+  (use `HelpStore::with_shared_state`), `DocsIndex::list_topics` /
+  `list_topics_full`, `RegisterStore::get`/`set`/`list` (use the store's
+  `read`/`write`, or `StoreContext::get_register`/`set_register`/
+  `list_registers`), and the public `store_context::parse_register_path`.
+- Mount factory errors are the stores' own typed errors (0.4 wrapped the
+  broker constructors in `Error::Store`); a `recording` path that is not a
+  directory, holds no logs, has a top-level `docs`, or a name that is both
+  a log and a directory is `InvalidArgument`.
+- `recording` mounts address directory and log names by their
+  `PathComponent::encode` spelling (so `fw-demo` recordings mount; 0.4
+  refused them). `read /rec` maps each name to a Reference (type `log` or
+  `recording-directory`) instead of a description string, and a log's
+  root links (`entries`) are rebased onto its path in the recording.
+- `cd` is no longer capturable (`@r cd /x` is not a capture); `cd @reg`
+  now enters the register (every path command resolves `@reg`, `*@reg`
+  and relative paths with one function).
+- Edit mode: an inputrc `set editing-mode` now beats a vi-family `EDITOR`;
+  an unrecognised `STRUCTFS_EDIT_MODE` is reported on stderr. Emacs-mode
+  Ctrl-D exits on an empty line (0.4 cleared the line).
 - `{"type":"structfs"}` mounts are removed; `local` takes a JSON file path.
 - repl's public data types (`DefaultMount`, `DocsManifest`, `RedirectInfo`,
   `HelpStoreState`, `CommandSpec`, `InputLine`, `Output`, `PromptConfig`) and
@@ -409,8 +748,8 @@ description entries name them). `HttpClientStore` `docs/...` navigates too.
     address with a `{title, description?, path}` summary). A mount whose
     help address would be `meta` or `search` gets no redirect and is no
     topic; `HelpStoreState::index_docs`/`register_redirect` return
-    `Result` and refuse those names. `RegisterStore::set` returns `Result`
-    and, like writes, refuses a register named `docs`.
+    `Result` and refuse those names. Writes to the register store refuse a
+    register named `docs`.
   - `read /ctx/mounts` is a map from mount name to config instead of an
     array of `{path, config}`: iterate the map's entries. A name like
     `ctx/sys` is keyed and listed by name but read at its spelling

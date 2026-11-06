@@ -36,6 +36,7 @@ mod start;
 
 pub use config::{RuntimeConfig, StdioProvider};
 pub use instance::AssemblyInstance;
+pub(crate) use instance::{register_spawned, SpawnedChildren};
 pub use loader::{ArtifactLoader, WasmBlockDriver};
 pub use request::AssemblyRequest;
 pub use shutdown::ShutdownReport;
@@ -74,10 +75,6 @@ pub(crate) struct RtCtx {
 const PROVIDER_RESOURCES: usize = 65536;
 
 impl RtCtx {
-    pub(crate) fn cleanup(&self) -> &Arc<structfs_service::CleanupSupervisor> {
-        &self.cleanup
-    }
-
     /// Run a future to completion from a blocking thread (native blocks).
     pub(crate) fn block_on<T>(&self, fut: impl std::future::Future<Output = T>) -> T {
         self.handle.block_on(fut)
@@ -93,6 +90,38 @@ impl RtCtx {
 
     pub(crate) fn turnstile(&self) -> Option<&Arc<Turnstile>> {
         self.turnstile.as_ref()
+    }
+
+    /// Run cleanup work that must outlive its caller — joining a failed
+    /// instantiation's tasks, escalating a released spawn handle's
+    /// shutdown — under the runtime's cleanup supervisor, so it is joined
+    /// and a failure is counted in `Runtime::cleanup_supervisor().reports()`.
+    /// When the supervisor is full the work still runs, unsupervised.
+    pub(crate) fn supervise<F, Fut>(&self, what: &'static str, work: F)
+    where
+        F: FnOnce(structfs_service::handles::CancelToken) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = std::result::Result<(), structfs_core_store::Error>>
+            + Send
+            + 'static,
+    {
+        match self
+            .cleanup
+            .owner(structfs_service::OwnerLimits::default().with_resources(1))
+        {
+            // Dropping the owner closes its admissions; the supervisor keeps
+            // the work and its outcome until it finishes.
+            Ok(owner) => {
+                if let Err(error) = owner.handle().spawn(work) {
+                    tracing::warn!(%error, what, "could not supervise cleanup work");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, what, "cleanup supervisor full; running unsupervised");
+                self.handle.spawn(async move {
+                    let _ = work(structfs_service::handles::CancelToken::new()).await;
+                });
+            }
+        }
     }
 }
 
@@ -215,6 +244,11 @@ impl Runtime {
     /// `base_dir` resolves relative artifact paths (wasm files, nested
     /// definitions). On error nothing stays registered: blocks already
     /// created (nested assemblies included) are shut down and deregistered.
+    ///
+    /// This call blocks: it reads nested definition files, parses them,
+    /// and loads and compiles wasm artifacts on the calling thread. From
+    /// async code use [`Runtime::instantiate_async`], which does that work
+    /// on the blocking pool instead of stalling an async worker.
     pub fn instantiate(
         &self,
         def: &AssemblyDef,
@@ -222,6 +256,21 @@ impl Runtime {
         base_dir: &std::path::Path,
     ) -> Result<Arc<AssemblyInstance>> {
         self.inner.instantiate(def, imports, base_dir)
+    }
+
+    /// [`Runtime::instantiate`] for async callers: file reads, parsing and
+    /// artifact compilation run on the runtime's blocking pool, so other
+    /// tasks — on a current-thread runtime, every other task — keep
+    /// running meanwhile. Cancel-safe: dropping the future before it
+    /// resolves shuts down whatever the instantiation produced, under the
+    /// runtime's cleanup supervisor.
+    pub async fn instantiate_async(
+        &self,
+        def: &AssemblyDef,
+        imports: HashMap<String, HostStore>,
+        base_dir: &std::path::Path,
+    ) -> Result<Arc<AssemblyInstance>> {
+        self.inner.instantiate_async(def, imports, base_dir).await
     }
 
     /// The runtime's management surface, as a store (spec 08: the
@@ -239,6 +288,9 @@ impl Runtime {
             self.inner.ctx.handle.clone(),
             // The host has no block namespace; grants are a spawner
             // concept.
+            None,
+            // The host owns these handles: no assembly's shutdown covers
+            // them — release (or shut down) each one.
             None,
         )
     }

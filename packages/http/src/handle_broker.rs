@@ -10,13 +10,21 @@
 //! cancels on release instead of sleep-polling.
 //!
 //! Requests run through the same [`BlockingHttpExecutor`] seam the other
-//! stores use, one blocking call per background thread.
+//! stores use, on a runtime's blocking pool, at most `max_in_flight` at
+//! once: a queued request waits for a permit as a parked task, not a
+//! thread. Releasing a handle closes it: a request still waiting for a
+//! permit never runs, and one already executing is abandoned (its blocking
+//! call cannot be interrupted, so it finishes — bounded by the executor's
+//! timeout — and its result is discarded). Release never waits for it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use structfs_core_store::{DetachedFuture, Error, Path, Record, Value};
 use structfs_serde_store::{from_value, to_value};
 use structfs_service::handles::{CancelToken, Gate, HandleCx, HandleProtocol, Opened};
+use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 
 use crate::broker_common::CachedFailure;
 use crate::executor::BlockingHttpExecutor;
@@ -32,11 +40,40 @@ struct HandleState {
 struct Shared {
     state: Mutex<HandleState>,
     gate: Gate,
+    /// Set by `close`: the request must not start, and a result arriving
+    /// later is discarded.
+    abandoned: AtomicBool,
 }
 
 impl Shared {
     fn lock(&self) -> std::sync::MutexGuard<'_, HandleState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst)
+    }
+
+    /// Record the executor's outcome and wake parked waits.
+    fn settle(&self, id: u64, result: Result<HttpResponse, crate::Error>) {
+        if self.is_abandoned() {
+            return;
+        }
+        {
+            let mut state = self.lock();
+            match result {
+                Ok(response) => {
+                    state.status = RequestStatus::complete(id.to_string());
+                    state.response = Some(response);
+                }
+                Err(error) => {
+                    let failure = CachedFailure::new(error);
+                    state.status = RequestStatus::failed(id.to_string(), failure.message().into());
+                    state.failure = Some(failure);
+                }
+            }
+        }
+        self.gate.notify();
     }
 }
 
@@ -45,6 +82,9 @@ pub(crate) struct HttpHandle {
     request: HttpRequest,
     shared: Arc<Shared>,
     cancel: CancelToken,
+    /// The task that waits for a permit and hands the request to the
+    /// blocking pool; aborted on close.
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl HttpHandle {
@@ -65,10 +105,41 @@ impl HttpHandle {
     }
 }
 
+/// A bounded pool for blocking executor calls: a runtime's blocking pool,
+/// entered only with one of `permits`.
+pub(crate) struct Pool<E> {
+    executor: Arc<E>,
+    runtime: tokio::runtime::Handle,
+    permits: Arc<Semaphore>,
+}
+
+// Not derived: that would demand `E: Clone`.
+impl<E> Clone for Pool<E> {
+    fn clone(&self) -> Self {
+        Self {
+            executor: self.executor.clone(),
+            runtime: self.runtime.clone(),
+            permits: self.permits.clone(),
+        }
+    }
+}
+
+impl<E> Pool<E> {
+    /// Run at most `max_in_flight` (at least 1) requests at once on
+    /// `runtime`'s blocking pool.
+    pub(crate) fn new(executor: E, runtime: tokio::runtime::Handle, max_in_flight: usize) -> Self {
+        Self {
+            executor: Arc::new(executor),
+            runtime,
+            permits: Arc::new(Semaphore::new(max_in_flight.max(1))),
+        }
+    }
+}
+
 /// How the protocol executes requests.
 pub(crate) enum Execution<E> {
-    /// Spawn a thread per request running the blocking executor.
-    Threaded(Arc<E>),
+    /// Run requests on a bounded pool.
+    Pooled(Pool<E>),
     /// Never execute — handles stay pending forever. Test-only: makes
     /// parked-read cancellation deterministic.
     #[cfg(test)]
@@ -84,17 +155,31 @@ impl<E: BlockingHttpExecutor + 'static> HandleProtocol for HttpBrokerProtocol<E>
     type Handle = HttpHandle;
 
     fn open(&self, cx: HandleCx, request_value: Value) -> DetachedFuture<Opened<Self::Handle>> {
-        let executor = match &self.execution {
-            Execution::Threaded(executor) => Some(executor.clone()),
+        let pool = match &self.execution {
+            Execution::Pooled(pool) => Some(pool.clone()),
             #[cfg(test)]
             Execution::Never => None,
         };
         // Parsing and starting the request happen when the store polls the open.
-        Box::pin(async move { Self::start(executor, cx, request_value).map(Opened::Handle) })
+        Box::pin(async move { Self::start(pool, cx, request_value).map(Opened::Handle) })
+    }
+
+    /// Abandon the request: one still waiting for a permit never runs, and
+    /// the result of one already executing is discarded. Does not block.
+    fn close(&self, handle: Arc<Self::Handle>) {
+        handle.shared.abandoned.store(true, Ordering::SeqCst);
+        let task = handle.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(task) = task {
+            task.abort();
+        }
     }
 
     fn read(&self, handle: Arc<Self::Handle>, sub: Path) -> DetachedFuture<Option<Record>> {
         read_handle(handle, sub)
+    }
+
+    fn handle_type(&self) -> &str {
+        crate::broker_common::REQUEST_HANDLE
     }
 
     fn write(&self, _handle: Arc<Self::Handle>, sub: Path, _data: Record) -> DetachedFuture<Path> {
@@ -109,10 +194,10 @@ impl<E: BlockingHttpExecutor + 'static> HandleProtocol for HttpBrokerProtocol<E>
 }
 
 impl<E: BlockingHttpExecutor + 'static> HttpBrokerProtocol<E> {
-    /// Queue `request_value` and start executing it on `executor` (never, if
+    /// Queue `request_value` and start executing it on `pool` (never, if
     /// there is none).
     fn start(
-        executor: Option<Arc<E>>,
+        pool: Option<Pool<E>>,
         cx: HandleCx,
         request_value: Value,
     ) -> Result<HttpHandle, Error> {
@@ -126,37 +211,60 @@ impl<E: BlockingHttpExecutor + 'static> HttpBrokerProtocol<E> {
                 failure: None,
             }),
             gate: Gate::new(),
+            abandoned: AtomicBool::new(false),
         });
 
-        if let Some(executor) = executor {
-            let worker_shared = shared.clone();
-            let worker_request = request.clone();
+        // Take the budget slot before sending anything: a handle the store
+        // refuses (over its handle limit) must not start a request.
+        cx.admit(0)?;
+
+        let task = pool.map(|pool| {
+            let worker = shared.clone();
+            let request = request.clone();
             let id = cx.id;
-            std::thread::spawn(move || {
-                let result = executor.execute(&worker_request);
-                {
-                    let mut state = worker_shared.lock();
-                    match result {
-                        Ok(response) => {
-                            state.status = RequestStatus::complete(id.to_string());
-                            state.response = Some(response);
-                        }
-                        Err(error) => {
-                            let failure = CachedFailure::new(error);
-                            state.status =
-                                RequestStatus::failed(id.to_string(), failure.message().into());
-                            state.failure = Some(failure);
-                        }
+            let Pool {
+                executor,
+                runtime,
+                permits,
+            } = pool;
+            runtime.spawn(async move {
+                // Waiting here costs a parked task, not a thread; `close`
+                // aborts it.
+                let Ok(permit) = permits.acquire_owned().await else {
+                    return;
+                };
+                // The permit travels with the blocking call, so the bound
+                // holds even for a call whose handle was released mid-flight.
+                drop(tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
+                    if worker.is_abandoned() {
+                        return;
                     }
-                }
-                worker_shared.gate.notify();
-            });
-        }
+                    // A panicking executor must still settle the handle,
+                    // or `response/wait` would park forever.
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        executor.execute(&request)
+                    }))
+                    .unwrap_or_else(|panic| {
+                        let what = panic
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| panic.downcast_ref::<&str>().copied())
+                            .unwrap_or("no message");
+                        Err(crate::Error::Other {
+                            message: format!("HTTP executor panicked: {what}"),
+                        })
+                    });
+                    worker.settle(id, result);
+                }));
+            })
+        });
 
         Ok(HttpHandle {
             request,
             shared,
             cancel: cx.cancel,
+            task: Mutex::new(task),
         })
     }
 }
@@ -239,7 +347,7 @@ mod tests {
 
     fn executing_store(executor: MockExecutor) -> HandleStore<HttpBrokerProtocol<MockExecutor>> {
         HandleStore::new(HttpBrokerProtocol {
-            execution: Execution::Threaded(Arc::new(executor)),
+            execution: Execution::Pooled(Pool::new(executor, tokio::runtime::Handle::current(), 2)),
         })
     }
 

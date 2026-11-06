@@ -20,10 +20,11 @@
 //!
 //! ## Exposure
 //!
-//! [`SysStore::new`] mounts an unrooted [`FsStore`]: whoever can write to
-//! the store can open, create, and delete any file the process can reach.
-//! Use [`SysStore::rooted`] (or [`SysStore::with_fs`] with
-//! [`FsStore::rooted`]) to confine `fs` to one directory tree.
+//! [`SysStore::new`] serves the real process: an unrooted [`FsStore`]
+//! (whoever can write to the store can open, create, and delete any file
+//! the process can reach), the real environment, and a writable
+//! `proc/self/cwd`. Use [`SysStore::rooted`] (or [`SysStore::confined`])
+//! for anyone less trusted; see its docs for exactly what it confines.
 
 mod docs;
 mod env;
@@ -35,7 +36,7 @@ mod time;
 pub use docs::DocsStore;
 pub use env::EnvStore;
 pub use fs::{
-    ContentEncoding, FsStore, OpenMode, DEFAULT_MAX_HANDLES, DEFAULT_MAX_READ_LEN,
+    confine_path, ContentEncoding, FsStore, OpenMode, DEFAULT_MAX_HANDLES, DEFAULT_MAX_READ_LEN,
     DEFAULT_MAX_RESULTS,
 };
 pub use proc::ProcStore;
@@ -45,7 +46,8 @@ pub use time::{TimeStore, MAX_SLEEP};
 use std::collections::BTreeMap;
 
 use structfs_core_store::{
-    overlay_store::OverlayStore, path, Error, NoCodec, Path, Reader, Record, Value, Writer,
+    overlay_store::{OverlayStore, StoreBox},
+    path, Error, NoCodec, Path, Reader, Record, Value, Writer,
 };
 
 /// The sub-stores of [`SysStore`], in listing order.
@@ -60,28 +62,79 @@ pub struct SysStore {
 }
 
 impl SysStore {
-    /// A system store whose `fs` has whole-filesystem access (see
-    /// [`FsStore::new`]). Prefer [`rooted`](Self::rooted) when the store is
+    /// A system store over the real process: `fs` has whole-filesystem
+    /// access (see [`FsStore::new`]), `env` and `proc/self/env` read the
+    /// real environment, and `proc/self/cwd` writes change the process
+    /// working directory. Prefer [`rooted`](Self::rooted) when the store is
     /// reachable by anyone who should not have that.
     pub fn new() -> Self {
         Self::with_fs(FsStore::new())
     }
 
-    /// A system store whose `fs` is confined to the directory `root` (see
-    /// [`FsStore::rooted`]).
+    /// A confined system store for less-trusted callers: `fs` is confined
+    /// to the directory `root` and the environment is empty.
+    ///
+    /// Equivalent to `confined(FsStore::rooted(root)?, EnvStore::isolated())`;
+    /// use [`confined`](Self::confined) to expose an allowlist of variables
+    /// ([`EnvStore::allowlisted`]) or to configure the fs store's limits.
+    ///
+    /// What a rooted store confines:
+    ///
+    /// - `fs`: every request path is resolved inside `root`, after symlink
+    ///   resolution (see [`FsStore::rooted`]), and paths are reported
+    ///   relative to `root` (`/sub/f.txt`), never as host paths.
+    /// - `env`: only the given [`EnvStore`]'s variables are visible — here,
+    ///   none — plus what is written through it. Writes land in that
+    ///   store's overlay; the process environment is never written.
+    /// - `proc/self/env`: the same view as `env` (shared, so writes to
+    ///   `env` show up there).
+    /// - `proc/self/cwd`: always reads `/` — the confinement root, which is
+    ///   what relative fs paths resolve against — and writes are
+    ///   `PermissionDenied`.
+    ///
+    /// What it does not confine: `proc/self/pid`, `proc/self/args` and
+    /// `proc/self/exe` describe the real process (`exe` is a host path);
+    /// `time` reads the real clocks and `time/sleep` blocks the calling
+    /// thread for up to [`MAX_SLEEP`]; `random` draws from the OS-seeded
+    /// CSPRNG; `docs` is static.
     pub fn rooted(root: impl Into<std::path::PathBuf>) -> Result<Self, Error> {
-        Ok(Self::with_fs(FsStore::rooted(root)?))
+        Ok(Self::confined(FsStore::rooted(root)?, EnvStore::isolated()))
     }
 
-    /// A system store using `fs` for its `fs` sub-store.
+    /// A confined system store over the given `fs` and `env`: `env` is
+    /// mounted at `env` and also served at `proc/self/env`, and
+    /// `proc/self/cwd` reads `/` and is read-only (see
+    /// [`rooted`](Self::rooted)).
+    ///
+    /// `fs` is used as given; pass an [`FsStore::rooted`] store for
+    /// filesystem confinement.
+    pub fn confined(fs: FsStore, env: EnvStore) -> Self {
+        let proc = ProcStore::rooted(env.share());
+        Self::from_parts(env, proc, fs)
+    }
+
+    /// A system store using `fs` for its `fs` sub-store, and the real
+    /// process for `env` and `proc` (see [`new`](Self::new)).
     pub fn with_fs(fs: FsStore) -> Self {
+        Self::from_parts(EnvStore::new(), ProcStore::new(), fs)
+    }
+
+    fn from_parts(env: EnvStore, proc: ProcStore, fs: FsStore) -> Self {
         let mut overlay = OverlayStore::new();
-        overlay.mount(path!("env"), Box::new(EnvStore::new()));
-        overlay.mount(path!("time"), Box::new(TimeStore::new()));
-        overlay.mount(path!("random"), Box::new(RandomStore::new()));
-        overlay.mount(path!("proc"), Box::new(ProcStore::new()));
-        overlay.mount(path!("fs"), Box::new(fs));
-        overlay.mount(path!("docs"), Box::new(DocsStore::new()));
+        let mounts: [(Path, StoreBox); 6] = [
+            (path!("env"), Box::new(env)),
+            (path!("time"), Box::new(TimeStore::new())),
+            (path!("random"), Box::new(RandomStore::new())),
+            (path!("proc"), Box::new(proc)),
+            (path!("fs"), Box::new(fs)),
+            (path!("docs"), Box::new(DocsStore::new())),
+        ];
+        for (at, store) in mounts {
+            // Distinct paths on a fresh overlay: no redirect to conflict with.
+            overlay
+                .mount_boxed(at, store)
+                .expect("sys sub-stores mount at distinct paths");
+        }
         Self { inner: overlay }
     }
 }
@@ -209,6 +262,62 @@ mod tests {
         assert!(std::env::var("STRUCTFS_SYS_OVERLAY_TEST").is_err());
         store.write(&at, Record::parsed(Value::Null)).unwrap();
         assert_eq!(read(&mut store, &at), None);
+    }
+
+    #[test]
+    fn rooted_sys_hides_the_environment_and_confines_cwd() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut store = SysStore::rooted(dir.path()).unwrap();
+        assert_eq!(
+            read(&mut store, &path!("env")),
+            Some(Value::Map(BTreeMap::new()))
+        );
+        assert_eq!(read(&mut store, &path!("env/CARGO_PKG_NAME")), None);
+        assert_eq!(
+            read(&mut store, &path!("proc/self/env")),
+            Some(Value::Map(BTreeMap::new()))
+        );
+        // env and proc/self/env are one view.
+        store
+            .write(
+                &path!("env/ADDED"),
+                Record::parsed(Value::String("x".into())),
+            )
+            .unwrap();
+        assert_eq!(
+            read(&mut store, &path!("proc/self/env/ADDED")),
+            Some(Value::String("x".into()))
+        );
+        assert!(std::env::var("ADDED").is_err());
+
+        assert_eq!(
+            read(&mut store, &path!("proc/self/cwd")),
+            Some(Value::String("/".into()))
+        );
+        assert!(matches!(
+            store.write(
+                &path!("proc/self/cwd"),
+                Record::parsed(Value::String(dir.path().to_string_lossy().into_owned()))
+            ),
+            Err(Error::PermissionDenied { .. })
+        ));
+    }
+
+    #[test]
+    fn confined_sys_serves_an_allowlist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fs = FsStore::rooted(dir.path()).unwrap().with_max_results(4);
+        let mut store = SysStore::confined(fs, EnvStore::allowlisted(["CARGO_PKG_NAME"]));
+        let expected = Some(Value::Map(BTreeMap::from([(
+            "CARGO_PKG_NAME".to_string(),
+            Value::String("structfs-sys".into()),
+        )])));
+        assert_eq!(read(&mut store, &path!("env")), expected);
+        assert_eq!(read(&mut store, &path!("proc/self/env")), expected);
+        assert_eq!(read(&mut store, &path!("env/PATH")), None);
+        for root in [path!("env"), path!("proc")] {
+            structfs_core_store::conformance::check_read_consistency(&mut store, &root, 4);
+        }
     }
 
     #[test]

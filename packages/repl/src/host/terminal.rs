@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use nu_ansi_term::{Color, Style};
 use reedline::{
     default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
-    ColumnarMenu, DefaultHinter, EditCommand, Emacs, KeyCode, KeyModifiers, MenuBuilder, Prompt,
-    PromptEditMode, PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent,
-    ReedlineMenu, Signal as ReedlineSignal, Vi,
+    ColumnarMenu, DefaultHinter, Emacs, KeyCode, KeyModifiers, MenuBuilder, Prompt, PromptEditMode,
+    PromptHistorySearch, PromptHistorySearchStatus, Reedline, ReedlineEvent, ReedlineMenu,
+    Signal as ReedlineSignal, Vi,
 };
 
 use crate::completer::ReplCompleter;
@@ -59,9 +59,10 @@ impl TerminalHost {
     /// Create a new terminal host.
     ///
     /// `explicit` (from `--vi`/`--emacs`) wins; otherwise
-    /// `STRUCTFS_EDIT_MODE`, then `EDITOR`/`VISUAL`, then readline's
-    /// `set editing-mode` directive in the inputrc decide. The default is
-    /// emacs.
+    /// `STRUCTFS_EDIT_MODE`, then readline's `set editing-mode` directive in
+    /// the inputrc (an explicit setting), then a vi-family `EDITOR`/`VISUAL`
+    /// (a heuristic) decide. The default is emacs. An unrecognised
+    /// `STRUCTFS_EDIT_MODE` is reported on stderr and ignored.
     pub fn with_edit_mode(explicit: Option<EditMode>) -> io::Result<Self> {
         // Set up reedline with completion, hints, and highlighting
         let completer = Box::new(ReplCompleter::new());
@@ -104,10 +105,12 @@ impl TerminalHost {
                     ReedlineEvent::MenuNext,
                 ]),
             );
+            // Readline's Ctrl-D: end of input on an empty line (the REPL
+            // exits), delete the character under the cursor otherwise.
             keybindings.add_binding(
                 KeyModifiers::CONTROL,
                 KeyCode::Char('d'),
-                ReedlineEvent::Edit(vec![EditCommand::Clear]),
+                ReedlineEvent::CtrlD,
             );
 
             Box::new(Emacs::new(keybindings))
@@ -147,7 +150,7 @@ impl IoHost for TerminalHost {
 
         match self.line_editor.read_line(&prompt) {
             Ok(ReedlineSignal::Success(line)) => {
-                self.pending_input = Some(InputLine { line });
+                self.pending_input = Some(InputLine::new(line));
             }
             Ok(ReedlineSignal::CtrlC) => {
                 self.pending_signal = Some(Signal::Interrupt);
@@ -270,26 +273,53 @@ fn get_history_path() -> Option<PathBuf> {
 /// Pick the edit mode from the process environment.
 fn detect_edit_mode(explicit: Option<EditMode>) -> EditMode {
     let env = |name| std::env::var(name).ok();
-    choose_edit_mode(
+    let (mode, warning) = choose_edit_mode(
         explicit,
         env("STRUCTFS_EDIT_MODE").as_deref(),
         env("EDITOR").as_deref(),
         env("VISUAL").as_deref(),
         read_inputrc().as_deref(),
-    )
+    );
+    if let Some(warning) = warning {
+        eprintln!("{} {warning}", Color::Yellow.bold().paint("Warning:"));
+    }
+    mode
 }
 
 /// The edit-mode precedence, as a pure function: an explicit choice, then
-/// `STRUCTFS_EDIT_MODE`, then a vi-family `EDITOR` or `VISUAL`, then the
-/// inputrc's `set editing-mode` directive, then emacs.
+/// `STRUCTFS_EDIT_MODE`, then the inputrc's `set editing-mode` directive
+/// (the user said so), then a vi-family `EDITOR` or `VISUAL` (a guess),
+/// then emacs. The second value warns about an unrecognised
+/// `STRUCTFS_EDIT_MODE`, which is otherwise ignored.
 fn choose_edit_mode(
     explicit: Option<EditMode>,
     structfs_edit_mode: Option<&str>,
     editor: Option<&str>,
     visual: Option<&str>,
     inputrc: Option<&str>,
+) -> (EditMode, Option<String>) {
+    let warning = structfs_edit_mode
+        .filter(|value| EditMode::parse(value).is_none())
+        .map(|value| {
+            format!("STRUCTFS_EDIT_MODE={value:?} is not one of vi, vim, emacs; ignoring it")
+        });
+    (
+        choose_mode(explicit, structfs_edit_mode, editor, visual, inputrc),
+        warning,
+    )
+}
+
+fn choose_mode(
+    explicit: Option<EditMode>,
+    structfs_edit_mode: Option<&str>,
+    editor: Option<&str>,
+    visual: Option<&str>,
+    inputrc: Option<&str>,
 ) -> EditMode {
-    if let Some(mode) = explicit.or_else(|| structfs_edit_mode.and_then(EditMode::parse)) {
+    if let Some(mode) = explicit
+        .or_else(|| structfs_edit_mode.and_then(EditMode::parse))
+        .or_else(|| inputrc.and_then(inputrc_edit_mode))
+    {
         return mode;
     }
     let is_vi_editor = |program: &str| {
@@ -304,11 +334,10 @@ fn choose_edit_mode(
         matches!(name.as_str(), "vi" | "vim" | "nvim" | "gvim" | "mvim")
     };
     if editor.is_some_and(is_vi_editor) || visual.is_some_and(is_vi_editor) {
-        return EditMode::Vi;
+        EditMode::Vi
+    } else {
+        EditMode::Emacs
     }
-    inputrc
-        .and_then(inputrc_edit_mode)
-        .unwrap_or(EditMode::Emacs)
 }
 
 /// The mode set by the last `set editing-mode <mode>` directive in an
@@ -346,11 +375,21 @@ fn read_inputrc() -> Option<String> {
 mod tests {
     use super::*;
 
+    fn mode(
+        explicit: Option<EditMode>,
+        structfs: Option<&str>,
+        editor: Option<&str>,
+        visual: Option<&str>,
+        inputrc: Option<&str>,
+    ) -> EditMode {
+        choose_edit_mode(explicit, structfs, editor, visual, inputrc).0
+    }
+
     #[test]
     fn explicit_choice_beats_the_environment() {
         let vi_rc = "set editing-mode vi\n";
         assert_eq!(
-            choose_edit_mode(
+            mode(
                 Some(EditMode::Emacs),
                 Some("vi"),
                 Some("vim"),
@@ -360,33 +399,54 @@ mod tests {
             EditMode::Emacs
         );
         assert_eq!(
-            choose_edit_mode(None, Some("emacs"), Some("vim"), None, Some(vi_rc)),
+            mode(None, Some("emacs"), Some("vim"), None, Some(vi_rc)),
             EditMode::Emacs
         );
         assert_eq!(
-            choose_edit_mode(Some(EditMode::Vi), None, None, None, None),
+            mode(Some(EditMode::Vi), None, None, None, None),
             EditMode::Vi
         );
     }
 
     #[test]
-    fn editor_then_inputrc_then_emacs() {
+    fn inputrc_then_editor_then_emacs() {
         assert_eq!(
-            choose_edit_mode(None, None, Some("/usr/bin/nvim -u NONE"), None, None),
+            mode(None, None, Some("/usr/bin/nvim -u NONE"), None, None),
             EditMode::Vi
         );
         assert_eq!(
-            choose_edit_mode(None, Some("bogus"), None, Some("vi"), None),
+            mode(None, Some("bogus"), None, Some("vi"), None),
             EditMode::Vi
         );
         assert_eq!(
-            choose_edit_mode(None, None, Some("nano"), None, Some("set editing-mode vi")),
+            mode(None, None, Some("nano"), None, Some("set editing-mode vi")),
             EditMode::Vi
         );
         assert_eq!(
-            choose_edit_mode(None, None, Some("code --wait"), None, None),
+            mode(None, None, Some("code --wait"), None, None),
             EditMode::Emacs
         );
+        // An explicit inputrc setting beats the EDITOR heuristic.
+        assert_eq!(
+            mode(
+                None,
+                None,
+                Some("vim"),
+                Some("nvim"),
+                Some("set editing-mode emacs")
+            ),
+            EditMode::Emacs
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_structfs_edit_mode_warns() {
+        let (chosen, warning) = choose_edit_mode(None, Some("bogus"), None, None, None);
+        assert_eq!(chosen, EditMode::Emacs);
+        assert!(warning.unwrap().contains("bogus"));
+        for fine in [None, Some("vi"), Some("EMACS")] {
+            assert!(choose_edit_mode(None, fine, None, None, None).1.is_none());
+        }
     }
 
     #[test]

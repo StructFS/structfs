@@ -22,14 +22,24 @@ points. CPU used by a shared interpreter is not automatically attributable to an
 individual request.
 
 Instance shutdown stops admissions, requests graceful exit, escalates, and joins
-execution tasks, all within one deadline for the whole instance tree (the
-reference runtime escalates at half the deadline); work not joined by the
+execution tasks, all within one deadline for the whole instance tree — nested
+assemblies and the assemblies its Blocks spawned through `iso/proc` included
+(the reference runtime escalates at half the deadline); work not joined by the
 deadline is reported, not waited for. `ShutdownReport.remaining` identifies
-execution work not joined; `ShutdownReport.providers` reports provider owners
-and resources still pending cleanup. Use `complete()` for aggregate completion,
-and retain the cleanup supervisor and reservations until reconciliation. Blocking native code can
-ignore cancellation and cannot be forcibly reclaimed. Dropping an ordinary
-assembly reference is not shutdown.
+execution work not joined, spawned assemblies' included; `ShutdownReport.providers`
+reports provider owners and resources still pending cleanup. Use `complete()` for
+aggregate completion, and retain the cleanup supervisor and reservations until
+reconciliation. Abandoning a shutdown midway loses nothing: a later shutdown still
+joins and reports every task. Blocking native code can ignore cancellation and
+cannot be forcibly reclaimed. Dropping an ordinary assembly reference is not
+shutdown. Assemblies the host spawned through the management store are the
+host's to release.
+
+Instantiation reads definition files and loads and compiles artifacts. A host
+must not run that work on an executor thread other tasks depend on; the
+reference runtime offers `Runtime::instantiate_async`, which runs it on the
+blocking pool (and is what `iso/proc` spawns and the management store use), and
+shuts down whatever an abandoned instantiation produced.
 
 ## Artifact adapters
 
@@ -45,6 +55,31 @@ reject unsupported requested limits. Rust adapters are trusted host code.
 
 Artifact adapters implement the full execution context directly. There is no
 implicit legacy bridge that discards execution policy or accounting context.
+
+### Blocking in adapters
+
+An adapter whose guest calls its namespace synchronously (a component-model
+run, a native interpreter) must run that work off the executor **as the Block**:
+in the reference runtime, through `featherweight_runtime::blocking(work)`, never a
+bare `tokio::task::spawn_blocking`. The helper carries the Block's identity to
+the blocking worker. Under deterministic simulation (`12-determinism.md`) the
+scheduler grants one turn at a time, and a namespace call to a peer must release
+the turn until the peer answers; a call made without the Block's identity looks
+like host traffic, keeps the turn while it waits for a peer that can never run,
+and fails at its deadline. Outside simulation the helper is plain blocking-pool
+execution. Join the returned task even after cancellation: the namespace stays
+owned by the work until it returns.
+
+A Block's run may end any way — returning, failing, panicking, or its task being
+dropped — and in every case the runtime removes it from the deterministic
+schedule and records its outcome, so a panicking adapter cannot wedge the other
+Blocks of a simulated Assembly.
+
+Adapters install the same per-store resource limiter as the core binding: each
+linear memory capped (64 MiB by default), table elements bounded, and growth past
+the cap trapping. The reference component adapter builds on the runtime's
+re-exported Wasmtime (`featherweight_runtime::adapter::wasmtime`, with the
+runtime's `component-model` feature) rather than linking its own engine release.
 
 ## Reserved runtime paths
 

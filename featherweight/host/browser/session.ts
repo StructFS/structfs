@@ -12,7 +12,11 @@
 // thread is the witness, and cross-worker order is the order it saw,
 // exactly the honest claim a shared capture handle can make.
 
-import { type HostStore, type StoreValue } from "./structfs-host.ts";
+import {
+  canonicalText,
+  type HostStore,
+  type StoreValue,
+} from "./structfs-host.ts";
 import { kindOf } from "./transcript.ts";
 
 /// One boundary operation, as the session witnessed it.
@@ -45,11 +49,12 @@ export class SessionLog {
     this.entries.push({ seq: this.entries.length, ...event });
   }
 
-  /// The log as JSONL, one entry per line — the native format.
+  /// The log as JSONL, one entry per line — the native format, in
+  /// canonical form (keys sorted as the native BTreeMap sorts them).
   jsonl(): string {
     return this.entries.length === 0
       ? ""
-      : `${this.entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`;
+      : `${this.entries.map((entry) => canonicalText(entry)).join("\n")}\n`;
   }
 
   /// Wrap a store so every operation through it is witnessed under

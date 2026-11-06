@@ -19,9 +19,10 @@ use async_trait::async_trait;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use structfs_core_store::{AsyncReader, AsyncWriter, Codec, Error, Path, Record};
+use structfs_core_store::{AsyncReader, AsyncWriter, Codec, Error, NoCodec, Path};
 
-use crate::convert::{from_value, to_value};
+use crate::typed::{decode_record, encode_record};
+use crate::Limits;
 
 /// Async extension trait for typed reads.
 ///
@@ -70,13 +71,18 @@ pub trait AsyncTypedReader: AsyncReader {
         from: &Path,
         codec: Arc<dyn Codec>,
     ) -> Result<Option<T>, Error> {
-        let Some(record) = self.read_async(from).await? else {
-            return Ok(None);
-        };
+        let limits = Limits::default();
+        self.read_as_async_with_limits(from, codec, &limits).await
+    }
 
-        let value = record.into_value(codec.as_ref())?;
-        let typed = from_value(value)?;
-        Ok(Some(typed))
+    /// [`read_as_async`](Self::read_as_async), deserializing under `limits`.
+    async fn read_as_async_with_limits<T: DeserializeOwned + Send>(
+        &mut self,
+        from: &Path,
+        codec: Arc<dyn Codec>,
+        limits: &Limits,
+    ) -> Result<Option<T>, Error> {
+        decode_record(self.read_async(from).await?, codec.as_ref(), limits)
     }
 
     /// Parsed-only typed read, identical to synchronous and detached helpers.
@@ -84,12 +90,17 @@ pub trait AsyncTypedReader: AsyncReader {
         &mut self,
         from: &Path,
     ) -> Result<Option<T>, Error> {
-        let Some(record) = self.read_async(from).await? else {
-            return Ok(None);
-        };
-        Ok(Some(from_value(
-            record.into_value(&structfs_core_store::NoCodec)?,
-        )?))
+        let limits = Limits::default();
+        self.read_typed_async_with_limits(from, &limits).await
+    }
+
+    /// [`read_typed_async`](Self::read_typed_async), deserializing under `limits`.
+    async fn read_typed_async_with_limits<T: DeserializeOwned + Send>(
+        &mut self,
+        from: &Path,
+        limits: &Limits,
+    ) -> Result<Option<T>, Error> {
+        decode_record(self.read_async(from).await?, &NoCodec, limits)
     }
 }
 
@@ -115,8 +126,19 @@ pub trait AsyncTypedWriter: AsyncWriter {
         to: &Path,
         data: &T,
     ) -> Result<Path, Error> {
-        let value = to_value(data)?;
-        self.write_async(to, Record::parsed(value)).await
+        let limits = Limits::default();
+        self.write_typed_async_with_limits(to, data, &limits).await
+    }
+
+    /// [`write_typed_async`](Self::write_typed_async), serializing under `limits`.
+    async fn write_typed_async_with_limits<T: Serialize + Sync + ?Sized>(
+        &mut self,
+        to: &Path,
+        data: &T,
+        limits: &Limits,
+    ) -> Result<Path, Error> {
+        let record = encode_record(data, limits)?;
+        self.write_async(to, record).await
     }
 }
 
@@ -152,6 +174,41 @@ mod tests {
 
         let missing: Option<TestUser> = store.read_typed_async(&path!("nope")).await.unwrap();
         assert!(missing.is_none());
+    }
+
+    #[tokio::test]
+    async fn async_with_limits_variants_honor_raised_limits() {
+        use crate::typed::tests::deep;
+        use structfs_core_store::Value;
+        let raised = Limits::default().with_max_depth(100);
+        let mut store = store();
+        assert!(store
+            .write_typed_async(&path!("deep"), &deep(70))
+            .await
+            .is_err());
+        store
+            .write_typed_async_with_limits(&path!("deep"), &deep(70), &raised)
+            .await
+            .unwrap();
+        assert!(store
+            .read_typed_async::<Value>(&path!("deep"))
+            .await
+            .is_err());
+        assert_eq!(
+            store
+                .read_typed_async_with_limits::<Value>(&path!("deep"), &raised)
+                .await
+                .unwrap(),
+            Some(deep(70))
+        );
+        let codec: Arc<dyn Codec> = Arc::new(JsonCodec);
+        assert_eq!(
+            store
+                .read_as_async_with_limits::<Value>(&path!("deep"), codec, &raised)
+                .await
+                .unwrap(),
+            Some(deep(70))
+        );
     }
 
     #[tokio::test]

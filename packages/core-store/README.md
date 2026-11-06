@@ -44,13 +44,23 @@ owned arguments and Send + 'static futures. DetachedShared holds its mutex only
 while constructing an operation. Acceptance and future-drop semantics remain
 provider-specific. matches_prefix_suffix and PathPattern::matches allocate nothing.
 
+Array element `i` has the one address `i` (`01` addresses nothing), and
+elements keep their addresses: writing `Null` deletes only an array's last
+element (`Conflict` otherwise; rewrite the array).
+
 `ChildNames` projects names-only discovery onto reads at
-`offset/limit/target...`, returning `{names, next}`. Mount it at the provider
+`{offset}/{limit}/{target}`, the target spelled as one component
+(`ChildNames::address`), returning `{names, next}`; the page's fields read
+beneath that address. Mount it at the provider
 boundary before async/service adapters. Page count and name-byte limits bound
 responses; large providers should override `Reader::read_children_page` to avoid
 materializing all names. MemoryStore pages directly. Cursors do not pin snapshots.
 
-`Masked` redacts directly requested paths only. It does not remove matching
-children inside an ancestor read and is not a subtree-security boundary.
+`Masked` redacts every read that reaches a masked path: the path itself, its
+descendants (the mask's own subtree) and ancestors (the mask in place of the
+content); names and existence stay visible. `Cascade` hides the fallback at and
+beneath every path written through it, so a `Null` write deletes.
+`OverlayStore` lists mount points in the reads of their parents (as
+`Reference`s) and refuses to put a store and a redirect at the same path.
 `LazyRecord` serializes initialization; decode failures are retryable and the
 first successful codec determines the cached value.

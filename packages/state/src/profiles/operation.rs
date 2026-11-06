@@ -56,7 +56,9 @@ impl OperationHandle {
         if id.is_empty() || id.len() > 128 || max_result_bytes == 0 {
             return Err(Error::invalid_argument("operation bounds"));
         }
-        let charge = Lease::new(owner.track(ResourceKind::Registration, max_result_bytes)?);
+        // The result capacity is retained bytes, reserved before the callback
+        // runs; the registration below is what releases it.
+        let charge = Lease::new(owner.track(ResourceKind::Retained, max_result_bytes)?);
         let inner = Arc::new(Inner {
             state: Mutex::new(State {
                 phase: Phase::Pending,

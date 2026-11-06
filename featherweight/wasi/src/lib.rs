@@ -8,15 +8,19 @@
 //! the syscall surface **generically over any StructFS store** — the
 //! block's namespace on a real runtime, a fake in tests — so the
 //! mapping is developed and verified natively, without a wasm
-//! toolchain. The wasm packaging (the same core behind
-//! `wasi_snapshot_preview1` exports, composed onto stock binaries at
-//! load time) is the thin outer layer, merged from the shim lineage.
+//! toolchain.
 //!
 //! Scope today: the preview1 subset the `/iso/` surface serves — args,
 //! environ, clocks, random, stdio, `proc_exit`, clock-only
-//! `poll_oneoff` — plus the errno mapping for the whole typed error
-//! taxonomy. Filesystem and socket fds arrive with wired byte-stream
-//! mounts.
+//! `poll_oneoff`, and file fds over preopened byte-stream mounts
+//! (bounded by a per-file size cap, [`WasiIso::with_max_file_size`]) —
+//! plus the errno mapping for the whole typed error taxonomy. Socket
+//! fds are not implemented.
+//!
+//! This is a Rust library called directly (e.g. by a native block). No
+//! `wasi_snapshot_preview1` import surface, load-time compose step, or
+//! `wasi` block-definition field ships yet; spec 10 describes those as
+//! future layers over this core.
 
 use std::collections::BTreeMap;
 
@@ -26,7 +30,7 @@ pub mod errno;
 pub mod files;
 
 pub use errno::Errno;
-pub use files::MemFiles;
+pub use files::{MemFiles, DEFAULT_MAX_FILE_SIZE};
 
 /// Map a typed store error onto a WASI errno (spec 10's table).
 ///
@@ -143,6 +147,8 @@ pub struct WasiIso<S> {
     /// standard streams).
     fds: BTreeMap<u32, FdEntry>,
     next_fd: u32,
+    /// No `fd_write` may grow a file past this many bytes (`EFBIG`).
+    max_file_size: u64,
 }
 
 impl<S: Reader + Writer> WasiIso<S> {
@@ -170,7 +176,25 @@ impl<S: Reader + Writer> WasiIso<S> {
             stdin_eof: false,
             fds,
             next_fd,
+            max_file_size: DEFAULT_MAX_FILE_SIZE,
         }
+    }
+
+    /// Set the per-file size cap in bytes (default
+    /// [`DEFAULT_MAX_FILE_SIZE`], 64 MiB). An `fd_write` whose end — the
+    /// fd's offset plus the bytes written, or the file's length plus the
+    /// bytes for an append fd — would exceed the cap, or overflow, fails
+    /// with `EFBIG` and writes nothing; the store is never asked to
+    /// materialize the file. Seeking past the cap is allowed, as in
+    /// POSIX; only the write fails.
+    pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        self.max_file_size = max_file_size;
+        self
+    }
+
+    /// The per-file size cap in bytes.
+    pub fn max_file_size(&self) -> u64 {
+        self.max_file_size
     }
 
     /// Unwrap, returning the namespace.
@@ -384,8 +408,12 @@ impl<S: Reader + Writer> WasiIso<S> {
             Some(_) => return Err(errno::IO),
             None => return Err(errno::BADF), // file vanished under the fd
         };
+        let new_offset = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|n| offset.checked_add(n))
+            .ok_or(errno::OVERFLOW)?;
         if let Some(FdEntry::File { offset, .. }) = self.fds.get_mut(&fd) {
-            *offset += bytes.len() as u64;
+            *offset = new_offset;
         }
         Ok(bytes)
     }
@@ -402,6 +430,18 @@ impl<S: Reader + Writer> WasiIso<S> {
             Some(FdEntry::File { .. }) => return Err(errno::ACCES),
             _ => return Err(errno::BADF),
         };
+        // Where the write would end, checked against the cap before any
+        // store traffic: a huge offset is EFBIG, never a giant zero-fill.
+        let start = if append {
+            self.file_len(&path)?.unwrap_or(0)
+        } else {
+            offset
+        };
+        let end = u64::try_from(bytes.len())
+            .ok()
+            .and_then(|n| start.checked_add(n))
+            .filter(|end| *end <= self.max_file_size)
+            .ok_or(errno::FBIG)?;
         let target = if append {
             path.join(&path!("append"))
         } else {
@@ -409,11 +449,16 @@ impl<S: Reader + Writer> WasiIso<S> {
         };
         self.store
             .write(&target, Record::parsed(Value::Bytes(bytes.to_vec())))
-            .map_err(|e| errno_from_error(&e))?;
+            .map_err(|e| match e {
+                // The backing store's own size cap (e.g. `MemFiles`) is
+                // a file-size failure here, not a generic EIO.
+                Error::ResourceLimit { .. } => errno::FBIG,
+                e => errno_from_error(&e),
+            })?;
         let new_offset = if append {
-            self.file_len(&path)?.unwrap_or(offset + bytes.len() as u64)
+            self.file_len(&path)?.unwrap_or(end)
         } else {
-            offset + bytes.len() as u64
+            end
         };
         if let Some(FdEntry::File { offset, .. }) = self.fds.get_mut(&fd) {
             *offset = new_offset;
@@ -422,6 +467,10 @@ impl<S: Reader + Writer> WasiIso<S> {
     }
 
     /// `fd_seek`: returns the new offset.
+    ///
+    /// A negative result is `EINVAL`; a result that overflows the offset
+    /// range is `EOVERFLOW` (never wrapped). Seeking past the size cap
+    /// is allowed — a subsequent `fd_write` there fails with `EFBIG`.
     pub fn fd_seek(&mut self, fd: u32, delta: i64, whence: u8) -> Result<u64, Errno> {
         let (path, current) = match self.fds.get(&fd) {
             Some(FdEntry::File { path, offset, .. }) => (path.clone(), *offset),
@@ -429,18 +478,20 @@ impl<S: Reader + Writer> WasiIso<S> {
         };
         let base = match whence {
             SEEK_SET => 0,
-            SEEK_CUR => current as i64,
-            SEEK_END => self.file_len(&path)?.ok_or(errno::BADF)? as i64,
+            SEEK_CUR => current,
+            SEEK_END => self.file_len(&path)?.ok_or(errno::BADF)?,
             _ => return Err(errno::INVAL),
         };
-        let target = base.checked_add(delta).ok_or(errno::INVAL)?;
-        if target < 0 {
-            return Err(errno::INVAL);
-        }
+        let target = if delta >= 0 {
+            base.checked_add(delta.unsigned_abs())
+                .ok_or(errno::OVERFLOW)?
+        } else {
+            base.checked_sub(delta.unsigned_abs()).ok_or(errno::INVAL)?
+        };
         if let Some(FdEntry::File { offset, .. }) = self.fds.get_mut(&fd) {
-            *offset = target as u64;
+            *offset = target;
         }
-        Ok(target as u64)
+        Ok(target)
     }
 
     /// `fd_filestat`: the file's size in bytes.
@@ -768,6 +819,105 @@ mod tests {
         assert_eq!(wasi.fd_seek(fd, -2, SEEK_END).unwrap(), 8);
         assert_eq!(wasi.fd_read(fd, 10).unwrap(), b"89");
         assert_eq!(wasi.fd_seek(fd, -99, SEEK_SET).unwrap_err(), errno::INVAL);
+    }
+
+    fn open_rw(wasi: &mut WasiIso<TestNs>, name: &str, append: bool) -> u32 {
+        wasi.path_open(
+            3,
+            name,
+            OpenFlags::default()
+                .with_read(true)
+                .with_write(true)
+                .with_create(true)
+                .with_append(append),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn write_after_huge_seek_is_efbig_without_allocating() {
+        let mut wasi = fs_shim();
+        let fd = open_rw(&mut wasi, "sparse", false);
+        // Walk the offset up to u64::MAX - 1.
+        assert_eq!(
+            wasi.fd_seek(fd, i64::MAX, SEEK_SET).unwrap(),
+            i64::MAX as u64
+        );
+        assert_eq!(wasi.fd_seek(fd, i64::MAX, SEEK_CUR).unwrap(), u64::MAX - 1);
+        assert_eq!(wasi.fd_write(fd, b"boom").unwrap_err(), errno::FBIG);
+        // Nothing was written or zero-filled; the offset is unchanged.
+        assert_eq!(wasi.fd_filestat_size(fd).unwrap(), 0);
+        assert_eq!(wasi.fd_seek(fd, 0, SEEK_CUR).unwrap(), u64::MAX - 1);
+        // Reading there is an empty read, not a panic.
+        assert_eq!(wasi.fd_read(fd, 8).unwrap(), b"");
+    }
+
+    #[test]
+    fn seek_overflow_is_an_error_not_a_wrap() {
+        let mut wasi = fs_shim();
+        let fd = open_rw(&mut wasi, "f", false);
+        wasi.fd_seek(fd, i64::MAX, SEEK_SET).unwrap();
+        wasi.fd_seek(fd, i64::MAX, SEEK_CUR).unwrap();
+        assert_eq!(wasi.fd_seek(fd, 2, SEEK_CUR).unwrap_err(), errno::OVERFLOW);
+        assert_eq!(
+            wasi.fd_seek(fd, i64::MIN, SEEK_SET).unwrap_err(),
+            errno::INVAL
+        );
+        // A failed seek leaves the offset where it was.
+        assert_eq!(wasi.fd_seek(fd, 0, SEEK_CUR).unwrap(), u64::MAX - 1);
+        // From the end, too.
+        wasi.fd_seek(fd, 0, SEEK_SET).unwrap();
+        wasi.fd_write(fd, b"abc").unwrap();
+        assert_eq!(
+            wasi.fd_seek(fd, i64::MAX, SEEK_END).unwrap(),
+            i64::MAX as u64 + 3
+        );
+        assert_eq!(wasi.fd_seek(fd, -4, SEEK_END).unwrap_err(), errno::INVAL);
+    }
+
+    #[test]
+    fn size_cap_is_exact() {
+        let mut wasi = fs_shim().with_max_file_size(8);
+        assert_eq!(wasi.max_file_size(), 8);
+
+        let fd = open_rw(&mut wasi, "capped", false);
+        // Up to exactly the cap succeeds.
+        assert_eq!(wasi.fd_write(fd, b"12345678").unwrap(), 8);
+        // One more byte does not, and the file is untouched.
+        assert_eq!(wasi.fd_write(fd, b"9").unwrap_err(), errno::FBIG);
+        wasi.fd_seek(fd, 6, SEEK_SET).unwrap();
+        assert_eq!(wasi.fd_write(fd, b"abc").unwrap_err(), errno::FBIG);
+        assert_eq!(wasi.fd_write(fd, b"ab").unwrap(), 2);
+        assert_eq!(wasi.store.files.get(&path!("capped")).unwrap(), b"123456ab");
+
+        // Append fds are capped on the file's length.
+        let fd = open_rw(&mut wasi, "log", true);
+        wasi.fd_write(fd, b"1234").unwrap();
+        wasi.fd_write(fd, b"5678").unwrap();
+        assert_eq!(wasi.fd_write(fd, b"!").unwrap_err(), errno::FBIG);
+        assert_eq!(wasi.fd_filestat_size(fd).unwrap(), 8);
+    }
+
+    #[test]
+    fn default_cap_and_backing_store_cap() {
+        let mut wasi = fs_shim();
+        assert_eq!(wasi.max_file_size(), DEFAULT_MAX_FILE_SIZE);
+        let fd = open_rw(&mut wasi, "big", false);
+        wasi.fd_seek(fd, DEFAULT_MAX_FILE_SIZE as i64, SEEK_SET)
+            .unwrap();
+        assert_eq!(wasi.fd_write(fd, b"x").unwrap_err(), errno::FBIG);
+
+        // A tighter cap in the backing store also surfaces as EFBIG.
+        let mut wasi = WasiIso::with_preopens(
+            TestNs {
+                iso: FakeIso::default(),
+                files: MemFiles::new().with_max_file_size(2),
+            },
+            vec![("/data".to_string(), path!("files"))],
+        );
+        let fd = open_rw(&mut wasi, "small", false);
+        assert_eq!(wasi.fd_write(fd, b"abc").unwrap_err(), errno::FBIG);
+        assert_eq!(wasi.fd_write(fd, b"ab").unwrap(), 2);
     }
 
     #[test]

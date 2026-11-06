@@ -7,16 +7,20 @@
 //! errors, and one thing to substitute in tests (the crate-internal
 //! `MockExecutor`, or any implementation of your own).
 //!
-//! The async counterpart is [`crate::streaming::AsyncHttpExecutor`], behind
-//! the `streaming` feature.
+//! The async counterpart is `streaming::AsyncHttpExecutor`, behind the
+//! `streaming` feature.
 
+use std::io::Read;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::types::{HttpRequest, HttpResponse};
+use crate::types::{HttpRequest, HttpResponse, RedirectPolicy};
 use crate::Error;
+
+/// The default cap on a buffered response body: 16 MiB, the same default
+/// as a single `structfs-sys` file read.
+pub const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Trait for executing HTTP requests, blocking the calling thread.
 ///
@@ -47,26 +51,74 @@ pub trait BlockingHttpExecutor: Send + Sync {
 /// `spawn_blocking` thread — never inside an `async fn` driven by a
 /// runtime. The same applies transitively to every store that defaults to
 /// this executor.
+///
+/// # Body limit
+///
+/// A response body is buffered up to [`BlockingReqwestExecutor::max_body_bytes`]
+/// ([`DEFAULT_MAX_BODY_BYTES`] unless changed with
+/// [`BlockingReqwestExecutor::with_max_body_bytes`]). The limit is enforced
+/// while reading — a `Content-Length` over it fails before any body byte is
+/// read, and a body without one stops at the first byte past it — with
+/// [`Error::BodyTooLarge`], which reaches store callers as `ResourceLimit`.
+///
+/// # Redirects
+///
+/// Redirects follow an explicit [`RedirectPolicy`]:
+/// [`RedirectPolicy::same_origin`] unless built with
+/// [`BlockingReqwestExecutor::with_redirect_policy`]. reqwest's own default
+/// would follow up to ten redirects anywhere, stripping only a few
+/// well-known credential headers, so a custom header (`X-Api-Key`) would
+/// travel to whatever host a server names. A redirect the policy refuses is
+/// not followed and its 3xx response is returned.
 pub struct BlockingReqwestExecutor {
     client: Client,
+    max_body_bytes: usize,
 }
 
+/// The timeout the `with_default_timeout` constructors use: 30 seconds.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl BlockingReqwestExecutor {
-    /// Create a new executor with the given timeout.
+    /// Create a new executor with the given timeout, following only
+    /// same-origin redirects.
     ///
     /// # Panics
     ///
     /// Panics if called from within a Tokio runtime; see the type docs.
     pub fn new(timeout: Duration) -> Result<Self, Error> {
-        let client =
-            Client::builder()
-                .timeout(timeout)
-                .build()
-                .map_err(|e| Error::ClientBuild {
-                    message: e.to_string(),
-                })?;
+        Self::with_redirect_policy(timeout, RedirectPolicy::same_origin())
+    }
 
-        Ok(Self { client })
+    /// Create a new executor with the given timeout and redirect policy.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called from within a Tokio runtime; see the type docs.
+    pub fn with_redirect_policy(timeout: Duration, policy: RedirectPolicy) -> Result<Self, Error> {
+        let client = Client::builder()
+            .timeout(timeout)
+            .redirect(policy.to_reqwest())
+            .build()
+            .map_err(|e| Error::ClientBuild {
+                message: e.to_string(),
+            })?;
+
+        Ok(Self {
+            client,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+        })
+    }
+
+    /// Cap buffered response bodies at `max_body_bytes`.
+    #[must_use]
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    /// The largest response body this executor buffers.
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
     }
 
     /// Create with default timeout of 30 seconds.
@@ -75,36 +127,26 @@ impl BlockingReqwestExecutor {
     ///
     /// Panics if called from within a Tokio runtime; see the type docs.
     pub fn with_default_timeout() -> Result<Self, Error> {
-        Self::new(Duration::from_secs(30))
+        Self::new(DEFAULT_TIMEOUT)
     }
 }
 
 impl BlockingHttpExecutor for BlockingReqwestExecutor {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, Error> {
-        let method: http::Method = request.method.clone().into();
-        // Validate before reqwest sees it: a malformed or non-http(s) URL is
-        // the caller's mistake (InvalidArgument), not a transport failure.
-        let url = request.url()?;
+        // Validate before reqwest sees it: a malformed or non-http(s) URL or
+        // a bad header is the caller's mistake (InvalidArgument), not a
+        // transport failure. The same builder serves the streaming executor.
+        let prepared = request.prepare()?;
 
-        let mut headers = HeaderMap::new();
-        for (name, value) in &request.headers {
-            let header_name = HeaderName::try_from(name.as_str())?;
-            let header_value = HeaderValue::try_from(value.as_str())?;
-            headers.insert(header_name, header_value);
+        let mut builder = self
+            .client
+            .request(prepared.method, prepared.url)
+            .headers(prepared.headers);
+        if let Some(body) = prepared.body {
+            builder = builder.body(body);
         }
 
-        let mut req_builder = self.client.request(method, url);
-        req_builder = req_builder.headers(headers);
-
-        if !request.query.is_empty() {
-            req_builder = req_builder.query(&request.query);
-        }
-
-        if let Some(body) = &request.body {
-            req_builder = req_builder.json(body);
-        }
-
-        let response = req_builder.send()?;
+        let response = builder.send()?;
 
         let status = response.status().as_u16();
         let status_text = response
@@ -120,14 +162,65 @@ impl BlockingHttpExecutor for BlockingReqwestExecutor {
             }
         }
 
-        let body_text = response.text()?;
-        let body = serde_json::from_str(&body_text).unwrap_or(serde_json::Value::Null);
+        let content_length = response.content_length();
+        let raw = read_body_limited(response, content_length, self.max_body_bytes)?;
 
         Ok(HttpResponse::new(status)
             .with_status_text(status_text)
-            .with_json_body(body)
-            .with_body_text(body_text)
-            .with_headers(resp_headers))
+            .with_headers(resp_headers)
+            .with_raw_body(raw))
+    }
+}
+
+/// Read a body of at most `limit` bytes, failing as soon as it is known to
+/// be larger: up front from a declared `content_length`, otherwise at the
+/// first byte past the limit. Never reads more than `limit + 1` bytes.
+pub(crate) fn read_body_limited(
+    body: impl Read,
+    content_length: Option<u64>,
+    limit: usize,
+) -> Result<Vec<u8>, Error> {
+    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    if content_length.is_some_and(|declared| declared > limit_u64) {
+        return Err(Error::BodyTooLarge { limit });
+    }
+    // The declared length is within the limit here, so trusting it for the
+    // initial allocation is bounded.
+    let capacity = content_length.map_or(0, |n| usize::try_from(n).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(capacity);
+    body.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(body_read_error)?;
+    if bytes.len() > limit {
+        return Err(Error::BodyTooLarge { limit });
+    }
+    Ok(bytes)
+}
+
+/// Map a failure reading the body: reqwest's own errors (a body timeout,
+/// say) keep their typed mapping; a bare I/O timeout is `DeadlineExceeded`.
+fn body_read_error(error: std::io::Error) -> Error {
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<reqwest::Error>())
+    {
+        if let Some(Ok(inner)) = error
+            .into_inner()
+            .map(|inner| inner.downcast::<reqwest::Error>())
+        {
+            return Error::Http(*inner);
+        }
+        return Error::Other {
+            message: "HTTP body read failed".into(),
+        };
+    }
+    if error.kind() == std::io::ErrorKind::TimedOut {
+        return Error::Store(structfs_core_store::Error::deadline_exceeded(format!(
+            "HTTP body read timed out: {error}"
+        )));
+    }
+    Error::Other {
+        message: format!("HTTP body read failed: {error}"),
     }
 }
 
@@ -200,7 +293,6 @@ pub mod mock {
             HttpResponse::new(status)
                 .with_status_text(message)
                 .with_json_body(serde_json::json!({"error": message}))
-                .with_body_text(format!(r#"{{"error":"{}"}}"#, message))
         }
 
         /// Create a 404 Not Found response.
@@ -420,5 +512,73 @@ mod tests {
     fn reqwest_executor_custom_timeout() {
         let executor = BlockingReqwestExecutor::new(Duration::from_secs(10));
         assert!(executor.is_ok());
+    }
+
+    #[test]
+    fn the_body_limit_defaults_to_16_mib_and_is_configurable() {
+        let executor = BlockingReqwestExecutor::with_default_timeout().unwrap();
+        assert_eq!(executor.max_body_bytes(), 16 * 1024 * 1024);
+        assert_eq!(executor.with_max_body_bytes(10).max_body_bytes(), 10);
+    }
+
+    fn is_too_large(result: Result<Vec<u8>, Error>) -> bool {
+        matches!(result, Err(Error::BodyTooLarge { limit: 4 }))
+    }
+
+    #[test]
+    fn a_body_within_the_limit_is_read_whole() {
+        let body = read_body_limited(&b"abcd"[..], None, 4).unwrap();
+        assert_eq!(body, b"abcd");
+        let body = read_body_limited(&b"abcd"[..], Some(4), 4).unwrap();
+        assert_eq!(body, b"abcd");
+    }
+
+    #[test]
+    fn an_oversized_body_fails_while_reading() {
+        assert!(is_too_large(read_body_limited(&b"abcde"[..], None, 4)));
+        // An endless body still fails promptly: reading stops one byte past
+        // the limit instead of buffering everything first.
+        assert!(is_too_large(read_body_limited(
+            std::io::repeat(b'x'),
+            None,
+            4
+        )));
+    }
+
+    #[test]
+    fn a_declared_oversized_body_fails_before_reading() {
+        struct Untouchable;
+        impl Read for Untouchable {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("the body must not be read");
+            }
+        }
+        assert!(is_too_large(read_body_limited(Untouchable, Some(5), 4)));
+    }
+
+    #[test]
+    fn body_read_failures_keep_a_typed_shape() {
+        let timeout = body_read_error(std::io::Error::new(std::io::ErrorKind::TimedOut, "slow"));
+        let core: structfs_core_store::Error = timeout.into();
+        assert!(
+            matches!(core, structfs_core_store::Error::DeadlineExceeded { .. }),
+            "{core:?}"
+        );
+        let other = body_read_error(std::io::Error::other("reset"));
+        assert!(other.to_string().contains("reset"), "{other}");
+    }
+
+    #[test]
+    fn malformed_headers_fail_before_any_io() {
+        let executor = BlockingReqwestExecutor::with_default_timeout().unwrap();
+        let error = executor
+            .execute(&HttpRequest::get("https://unreachable.invalid/").with_header("bad name", "v"))
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidHeaderName(_)), "{error}");
+        let core: structfs_core_store::Error = error.into();
+        assert!(matches!(
+            core,
+            structfs_core_store::Error::InvalidArgument { .. }
+        ));
     }
 }

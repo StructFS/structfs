@@ -11,7 +11,7 @@
 //! |---|---|---|
 //! | [`HttpBrokerStore`] | on read, on the calling thread | executes, then caches |
 //! | [`BackgroundHttpBrokerStore`] | on a background thread, starting at write | polls status; `response/wait` parks |
-//! | [`HttpClientStore`] | on read/write, on the calling thread | GET / POST against a base URL |
+//! | [`HttpClientStore`] | on read/write, on the calling thread | GET / POST / DELETE (Null write), confined below a base URL |
 //!
 //! Each store's own documentation carries a worked example.
 //!
@@ -48,6 +48,39 @@
 //!
 //! With `default-features = false` only the portable request/response/status
 //! types, [`sse`] and [`error`] remain — no native HTTP dependency.
+//!
+//! (Links to items behind a disabled feature point at the docs.rs build,
+//! which documents every feature.)
+//!
+// Feature-safe link targets: an item that is not compiled in is linked to
+// its docs.rs page instead, so `cargo doc -D warnings` passes for every
+// feature set.
+#![cfg_attr(
+    feature = "blocking",
+    doc = "[`HttpBrokerStore`]: crate::HttpBrokerStore",
+    doc = "[`BackgroundHttpBrokerStore`]: crate::BackgroundHttpBrokerStore",
+    doc = "[`HttpClientStore`]: crate::HttpClientStore",
+    doc = "[`BlockingHttpExecutor`]: crate::BlockingHttpExecutor",
+    doc = "[`BlockingReqwestExecutor`]: crate::BlockingReqwestExecutor"
+)]
+#![cfg_attr(
+    not(feature = "blocking"),
+    doc = "[`HttpBrokerStore`]: https://docs.rs/structfs-http/latest/structfs_http/struct.HttpBrokerStore.html",
+    doc = "[`BackgroundHttpBrokerStore`]: https://docs.rs/structfs-http/latest/structfs_http/struct.BackgroundHttpBrokerStore.html",
+    doc = "[`HttpClientStore`]: https://docs.rs/structfs-http/latest/structfs_http/struct.HttpClientStore.html",
+    doc = "[`BlockingHttpExecutor`]: https://docs.rs/structfs-http/latest/structfs_http/executor/trait.BlockingHttpExecutor.html",
+    doc = "[`BlockingReqwestExecutor`]: https://docs.rs/structfs-http/latest/structfs_http/executor/struct.BlockingReqwestExecutor.html"
+)]
+#![cfg_attr(
+    feature = "streaming",
+    doc = "[`streaming::AsyncHttpExecutor`]: crate::streaming::AsyncHttpExecutor",
+    doc = "[`streaming::AsyncReqwestExecutor`]: crate::streaming::AsyncReqwestExecutor"
+)]
+#![cfg_attr(
+    not(feature = "streaming"),
+    doc = "[`streaming::AsyncHttpExecutor`]: https://docs.rs/structfs-http/latest/structfs_http/streaming/trait.AsyncHttpExecutor.html",
+    doc = "[`streaming::AsyncReqwestExecutor`]: https://docs.rs/structfs-http/latest/structfs_http/streaming/struct.AsyncReqwestExecutor.html"
+)]
 
 pub mod error;
 #[cfg(feature = "blocking")]
@@ -76,11 +109,13 @@ pub use error::Error;
 #[cfg(feature = "blocking")]
 pub use executor::{BlockingHttpExecutor, BlockingReqwestExecutor};
 pub use handle::{RequestState, RequestStatus};
-pub use types::{HttpRequest, HttpResponse, Method};
+pub use types::{HttpRequest, HttpResponse, Method, RedirectPolicy};
 
 // Re-export stores
 #[cfg(feature = "blocking")]
 pub use background_broker::BackgroundHttpBrokerStore;
+#[cfg(feature = "blocking")]
+pub use broker_common::BrokerLimits;
 #[cfg(feature = "blocking")]
 pub use client_store::HttpClientStore;
 #[cfg(feature = "blocking")]

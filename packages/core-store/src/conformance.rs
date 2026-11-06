@@ -23,7 +23,9 @@
 
 use crate::{path, Error, Format, Path, PathComponent, Reader, Record, Reference, Store, Value};
 
-/// Run every convention check against a fresh store.
+/// Run every convention check against a fresh store, then
+/// [`check_read_consistency`] over everything they wrote (from the root,
+/// eight levels deep).
 pub fn check_conventions<S: Store>(store: &mut S) {
     check_leaf_roundtrip(store);
     check_missing_reads_none(store);
@@ -35,6 +37,8 @@ pub fn check_conventions<S: Store>(store: &mut S) {
     check_null_write_deletes_subtree(store);
     check_map_write_replaces_subtree(store);
     check_non_component_keys(store);
+    check_array_elements(store);
+    check_read_consistency(store, &path!(""), 8);
 }
 
 fn read_value<S: Reader + ?Sized>(store: &mut S, path: &Path) -> Option<Value> {
@@ -159,8 +163,9 @@ pub fn check_read_children<S: Store>(store: &mut S) {
 }
 
 /// `read_children_page` pages the same names `read_children` enumerates,
-/// advances its cursor, reports `None` for missing paths, and rejects a zero
-/// limit or an offset past the end with `Error::InvalidArgument`.
+/// advances its cursor, reports `None` for missing paths, rejects a zero
+/// limit with `Error::InvalidArgument`, and an offset past the end of the
+/// listing with `Error::Conflict`.
 pub fn check_read_children_page<S: Store>(store: &mut S) {
     let parent = path!("conformance_page");
     for name in ["a", "b", "c"] {
@@ -228,9 +233,9 @@ pub fn check_read_children_page<S: Store>(store: &mut S) {
     assert!(
         matches!(
             store.read_children_page(&parent, expected.len() + 1, 1),
-            Err(Error::InvalidArgument { .. })
+            Err(Error::Conflict { .. })
         ),
-        "a cursor past the end must be an InvalidArgument error"
+        "a cursor past the end must be a Conflict error"
     );
 }
 
@@ -425,12 +430,70 @@ pub fn check_non_component_keys<S: Store>(store: &mut S) {
     );
 }
 
-/// Whether `value` is a hypermedia link: a map whose only entries are a
-/// string `path` and optionally a `type` — exactly the canonical
-/// [`Reference`] shape. Data maps that carry a `path` field alongside other
-/// entries are not links.
+/// Array elements keep their addresses: element `i` is read, written and
+/// listed at its canonical decimal `i` only (`01` addresses nothing and a
+/// write there must not touch element 1), and writing `Null` deletes only the
+/// last element — deleting any other is `Error::Conflict` and leaves the
+/// array unchanged, since it would shift later elements onto new indices.
+pub fn check_array_elements<S: Store>(store: &mut S) {
+    let items = path!("conformance_array/items");
+    let abc = || Value::from(vec!["a", "b", "c"]);
+    store
+        .write(&items, Record::parsed(abc()))
+        .expect("array write failed");
+    assert_eq!(
+        read_value(store, &items.join(&path!("1"))),
+        Some(Value::from("b")),
+        "element 1 must read at `1`"
+    );
+    assert_eq!(
+        read_value(store, &items.join(&path!("01"))),
+        None,
+        "`01` must not address element 1"
+    );
+    assert_eq!(
+        store
+            .read_children(&items)
+            .expect("read_children failed")
+            .expect("read_children must return Some for an array"),
+        vec!["0".to_string(), "1".into(), "2".into()],
+        "an array's children are its indices"
+    );
+    let _ = store.write(
+        &items.join(&path!("00")),
+        Record::parsed(Value::from("overwritten")),
+    );
+    assert_eq!(
+        read_value(store, &items),
+        Some(abc()),
+        "a write at `00` must not reach element 0"
+    );
+    let inner = store.write(&items.join(&path!("0")), Record::parsed(Value::Null));
+    assert!(
+        matches!(inner, Err(Error::Conflict { .. })),
+        "deleting an inner array element must be a Conflict, got {inner:?}"
+    );
+    assert_eq!(
+        read_value(store, &items),
+        Some(abc()),
+        "a refused delete must leave the array unchanged"
+    );
+    store
+        .write(&items.join(&path!("2")), Record::parsed(Value::Null))
+        .expect("deleting the last element must succeed");
+    assert_eq!(
+        read_value(store, &items),
+        Some(Value::from(vec!["a", "b"])),
+        "deleting the last element must leave the others at their indices"
+    );
+    assert_eq!(read_value(store, &items.join(&path!("2"))), None);
+}
+
+/// Whether `value` is a hypermedia link: [`Reference::from_value`], the one
+/// definition (a map whose only entries are a string `path` and optionally a
+/// `type`).
 fn as_link(value: &Value) -> Option<Reference> {
-    Reference::from_value(value).filter(|link| link.to_value() == *value)
+    Reference::from_value(value)
 }
 
 /// Default for [`ReadConsistency::max_reads`].
@@ -456,6 +519,13 @@ pub struct ReadConsistency {
     /// the store is checked directly; the mount point when it is checked
     /// through a mount tree (`ctx/registers` for a register store mounted
     /// there).
+    ///
+    /// One walk has one base. A tree whose References come from more than
+    /// one minting root — an `OverlayStore` (whose mount-point References are
+    /// relative to the overlay) with a store that mints its own References
+    /// mounted beneath it, or an overlay nested in another — cannot be
+    /// certified by a single walk from the outer root: walk each minting
+    /// store's subtree with its own base.
     pub link_base: Path,
 }
 
@@ -536,7 +606,8 @@ pub fn check_read_consistency<S: Reader + ?Sized>(store: &mut S, root: &Path, ma
 /// data), so choose the root, and set up the store, accordingly.
 ///
 /// Conversely, every name `read_children(p)` returns must be a single path
-/// component that reads back as present at `p/name`.
+/// component that reads back as present at `p/name`, and a path that reads
+/// as neither a map nor an array must have no children.
 ///
 /// The walk descends into what `read(p/k)` returns, not into the parent's
 /// copy, so abbreviated children are checked as served; it does not walk
@@ -582,7 +653,15 @@ pub fn check_read_consistency_with<S: Reader + ?Sized>(
                 .enumerate()
                 .map(|(i, v)| (at.child(i), i.to_string(), v))
                 .collect(),
-            _ => continue,
+            _ => {
+                let names = walk.children(&at);
+                assert!(
+                    names.is_empty(),
+                    "read({at}) is {node:?}, not a map or array, but read_children({at}) \
+                     names {names:?}"
+                );
+                continue;
+            }
         };
         for (child, key, listed) in entries {
             let Some(served) = walk.read(&child) else {
@@ -907,6 +986,41 @@ mod tests {
         let mut lens = Lens::new(tree());
         lens.extra_children.push("ghost".into());
         check_read_consistency(&mut lens, &path!(""), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "not a map or array, but read_children() names")]
+    fn a_scalar_with_children_fails() {
+        let mut lens = Lens::new(Value::from("scalar"));
+        lens.extra_children.push("ghost".into());
+        check_read_consistency(&mut lens, &path!(""), 4);
+    }
+
+    #[test]
+    #[should_panic(expected = "deleting an inner array element must be a Conflict")]
+    fn shifting_array_deletes_fail_the_array_check() {
+        /// Deletes array elements by shifting, the way `Vec::remove` does.
+        struct Shifting(MemoryStore);
+        impl Reader for Shifting {
+            fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+                self.0.read(from)
+            }
+        }
+        impl crate::Writer for Shifting {
+            fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
+                let n = to.len().saturating_sub(1);
+                let index = to.iter().last().and_then(PathComponent::index_of);
+                if let (Some(Value::Null), Some(i)) = (data.as_value(), index) {
+                    let parent = to.slice(0, n);
+                    if let Some(Value::Array(mut items)) = read_value(&mut self.0, &parent) {
+                        items.remove(i);
+                        return self.0.write(&parent, Record::parsed(Value::Array(items)));
+                    }
+                }
+                self.0.write(to, data)
+            }
+        }
+        check_array_elements(&mut Shifting(MemoryStore::new()));
     }
 
     #[test]

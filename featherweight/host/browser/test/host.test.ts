@@ -14,6 +14,7 @@ import { Worker } from "node:worker_threads";
 import { IsoStore } from "../iso-store.ts";
 import {
   instantiate,
+  RawJson,
   status,
   StoreError,
   type GuestManifest,
@@ -76,9 +77,11 @@ test("the iso surface serves time and randomness", () => {
   const uuid = iso.read("iso/random/uuid");
   assert.match(String(uuid), /^[0-9a-f-]{36}$/);
   const bytes = iso.read("iso/random/bytes/8");
-  assert.ok(Array.isArray(bytes) && bytes.length === 8);
+  // A byte string, as natively.
+  assert.ok(bytes instanceof Uint8Array && bytes.length === 8);
+  // A full-range i64, exact: RawJson of its decimal rendering.
   const int = iso.read("iso/random/int");
-  assert.ok(Number.isSafeInteger(int));
+  assert.ok(int instanceof RawJson && /^-?\d+$/.test(int.text));
   const now = iso.read("iso/time/now");
   assert.ok(!Number.isNaN(Date.parse(String(now))));
 });
@@ -105,4 +108,54 @@ test("worker mode: a resident, stateful server", async (t) => {
   assert.deepEqual(second, { result: "ok", present: true, value: "hello" });
 
   assert.equal(await host.shutdown(), 0);
+});
+
+/// The native `unavailable` refusal a request to a gone block gets.
+const isUnavailable = (error: unknown): boolean =>
+  error instanceof StoreError &&
+  error.code === status.OVERLOADED &&
+  error.message === "store temporarily unavailable";
+
+const spawnKv = (t: { after(fn: () => Promise<void>): void }) =>
+  WorkerHost.start({
+    createWorker: () => {
+      const worker = new Worker(new URL("../worker.ts", import.meta.url));
+      t.after(async () => { await worker.terminate(); });
+      return worker;
+    },
+    wasm,
+  });
+
+test("a request after the guest exited is refused, not left pending", async (t) => {
+  const host = await spawnKv(t);
+  assert.equal(await host.shutdown(), 0);
+  await assert.rejects(host.request("read", "greeting"), isUnavailable);
+});
+
+test("a request pending when the guest exits is refused", async (t) => {
+  const host = await spawnKv(t);
+  // The shutdown signal is queued first: the guest exits without ever
+  // taking the request behind it.
+  const down = host.shutdown();
+  const pending = host.request("read", "greeting");
+  await assert.rejects(pending, isUnavailable);
+  assert.equal(await down, 0);
+});
+
+test("a worker that dies refuses pending and later requests", async (t) => {
+  let worker: Worker | undefined;
+  const host = await WorkerHost.start({
+    createWorker: () => {
+      worker = new Worker(new URL("../worker.ts", import.meta.url));
+      const spawned = worker;
+      t.after(async () => { await spawned.terminate(); });
+      return spawned;
+    },
+    wasm,
+  });
+  const exited = new Promise((resolve) => worker?.once("exit", resolve));
+  await worker?.terminate();
+  await exited;
+  await assert.rejects(host.request("read", "greeting"), isUnavailable);
+  assert.equal(await host.shutdown(), -1);
 });

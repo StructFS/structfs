@@ -19,20 +19,42 @@ use crate::{Codec, Error, Format, Value};
 /// // Data comes in as raw bytes
 /// let record = Record::raw(Bytes::from_static(b"{\"name\":\"Alice\"}"), Format::JSON);
 ///
-/// // Forward without parsing - just pass the Record through
-/// // No JSON parsing happens!
+/// // Forwarding is a move: no codec is involved, so nothing is parsed.
+/// let forwarded = record;
+/// assert_eq!(forwarded.try_into_bytes(&Format::JSON).unwrap().as_ref(), b"{\"name\":\"Alice\"}");
 /// ```
 ///
 /// # Lazy Parsing
 ///
+/// Parsing happens only when a [`Codec`] is applied:
+///
 /// ```rust
-/// use structfs_core_store::{Record, Format, Value};
+/// use structfs_core_store::{Codec, Error, Format, Record, Value};
 /// use bytes::Bytes;
 ///
-/// let record = Record::raw(Bytes::from_static(b"..."), Format::JSON);
+/// /// Decodes UTF-8 text as a string Value.
+/// struct Text;
+/// impl Codec for Text {
+///     fn decode(&self, bytes: &Bytes, format: &Format) -> Result<Value, Error> {
+///         String::from_utf8(bytes.to_vec())
+///             .map(Value::String)
+///             .map_err(|e| Error::decode(format.clone(), e.to_string()))
+///     }
+///     fn encode(&self, value: &Value, format: &Format) -> Result<Bytes, Error> {
+///         match value {
+///             Value::String(s) => Ok(Bytes::from(s.clone())),
+///             _ => Err(Error::encode(format.clone(), "text holds strings only")),
+///         }
+///     }
+///     fn supports(&self, format: &Format) -> bool {
+///         format.as_str() == "text/plain"
+///     }
+/// }
 ///
-/// // Only parse when you need to inspect
-/// // let value = record.into_value(&codec)?;
+/// let record = Record::raw(Bytes::from_static(b"hello"), Format::from_static("text/plain"));
+/// assert!(record.is_raw());
+/// // Only parse when you need to inspect.
+/// assert_eq!(record.into_value(&Text).unwrap(), Value::from("hello"));
 /// ```
 #[derive(Clone)]
 #[non_exhaustive]

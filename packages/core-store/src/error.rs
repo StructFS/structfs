@@ -7,19 +7,34 @@ use crate::path::{Path, PathError};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CodecErrorKind {
+    /// The codec profile named by the input is not one this codec speaks.
     UnsupportedProfile,
+    /// The input's envelope version is not one this codec reads.
     UnsupportedVersion,
+    /// The bytes are not well-formed in the wire format.
     Syntax,
+    /// A string is not valid Unicode (or not valid UTF-8 on the wire).
     InvalidUnicode,
+    /// A well-formed node does not describe a valid Value (bad tag, shape).
     InvalidNode,
+    /// A base64 payload does not decode.
     InvalidBase64,
+    /// A map repeats a key.
     DuplicateKey,
+    /// A number does not fit the target type.
     OutOfRange,
+    /// The value has no representation in the format (encode side).
     UnsupportedValue,
+    /// The value's shape does not match the requested type.
     TypeMismatch,
+    /// An `Option` whose `Some` would encode the same as `None`
+    /// (`Some(())`), so the two could not be told apart.
     AmbiguousOption,
+    /// The input is valid but not in the canonical form the codec requires.
     Noncanonical,
+    /// The input exceeds a configured size, depth or count limit.
     ResourceLimit,
+    /// Reading or writing the underlying bytes failed.
     Io,
 }
 
@@ -78,7 +93,9 @@ impl std::str::FromStr for CodecErrorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CodecOperation {
+    /// Value to bytes.
     Encode,
+    /// Bytes to Value.
     Decode,
 }
 
@@ -125,16 +142,20 @@ impl std::str::FromStr for CodecOperation {
 ///
 /// # `InvalidArgument` versus `Conflict`
 ///
+/// The test is whether the store's state matters.
+///
 /// `InvalidArgument` means the *request itself* is malformed and would be
 /// rejected no matter what the store currently holds: a zero page limit, a
-/// cursor past the end, a config map missing its `type`, an array index that
-/// is not numeric, a child set on a scalar. Retrying without changing the
-/// request cannot succeed.
+/// config map missing its `type`, a `_N_` component that spells no key, a
+/// mount name under a reserved prefix. Retrying without changing the request
+/// cannot succeed.
 ///
-/// `Conflict` means the request was well-formed but clashes with *existing
-/// or concurrent state*: a stale version, a handle that already exists, a
-/// mount name already taken. The same request may succeed once the state
-/// changes.
+/// `Conflict` means the request is well-formed but does not fit *existing or
+/// concurrent state*: a stale version, a handle that already exists, a mount
+/// name already taken, a page cursor past the end of the current listing, a
+/// child set on what is currently a scalar, an array index beyond the
+/// current end, deleting an array element other than the last. The same
+/// request may succeed once the state changes.
 ///
 /// Structural failures in path *syntax* are `Path`; a well-formed path that
 /// no store is mounted for is `NoRoute`.
@@ -181,12 +202,13 @@ pub enum Error {
     /// The caller is not allowed to perform this operation.
     PermissionDenied { message: String },
 
-    /// The operation conflicts with concurrent or existing state
-    /// (stale version, handle already exists, etc.).
+    /// The request does not fit concurrent or existing state (stale
+    /// version, handle already exists, cursor past the end, child set on a
+    /// scalar, redirect cycle).
     Conflict { message: String },
 
-    /// The request is malformed independent of store state (bad page
-    /// limit, cursor past the end, invalid config, child set on a scalar).
+    /// The request is malformed independent of store state (zero page
+    /// limit, invalid config, unparseable cursor, reserved name).
     InvalidArgument { message: String },
 
     /// The store is temporarily unable to accept the operation.
@@ -367,11 +389,16 @@ impl From<std::io::Error> for Error {
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct CodecDiagnostic {
+    /// Human-readable detail, when the source error carried one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// [`CodecErrorKind::as_str`], or `unsupported_format` for
+    /// [`Error::UnsupportedFormat`]; unknown kinds are kept as text.
     pub kind: String,
+    /// [`CodecOperation::as_str`] (`encode`/`decode`), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation: Option<String>,
+    /// The format the codec was handling.
     pub format: Format,
 }
 

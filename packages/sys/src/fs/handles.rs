@@ -50,12 +50,14 @@ pub(super) fn parse_handle_operation(path: &Path) -> Option<(u64, HandleOperatio
             "close" => HandleOperation::Close,
             _ => return None,
         },
+        // Offsets and lengths have one spelling each, like ids: `05`, `+5`
+        // and `-0` address nothing.
         4 if &path[2] == "at" => HandleOperation::AtOffset {
-            offset: path[3].parse().ok()?,
+            offset: PathComponent::id_of(&path[3])?,
         },
         6 if &path[2] == "at" && &path[4] == "len" => HandleOperation::ReadAtLen {
-            offset: path[3].parse().ok()?,
-            length: path[5].parse().ok()?,
+            offset: PathComponent::id_of(&path[3])?,
+            length: PathComponent::id_of(&path[5])?,
         },
         _ => return None,
     };
@@ -126,13 +128,13 @@ impl FsStore {
             HandleOperation::Position => {
                 let position = handle.file.stream_position()?;
                 Ok(Value::Map(btree! {
-                    "position".into() => Value::Integer(position as i64),
+                    "position".into() => Value::Unsigned(position),
                 }))
             }
             HandleOperation::Meta => {
                 let metadata = handle.file.metadata()?;
                 Ok(Value::Map(btree! {
-                    "size".into() => Value::Integer(metadata.len() as i64),
+                    "size".into() => Value::Unsigned(metadata.len()),
                     "is_file".into() => Value::Bool(metadata.is_file()),
                     "is_dir".into() => Value::Bool(metadata.is_dir()),
                     "path".into() => Value::String(handle.path.clone()),

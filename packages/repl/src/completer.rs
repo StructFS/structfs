@@ -1,6 +1,6 @@
 use reedline::{Completer, Span, Suggestion};
 
-use crate::command_table::{CommandSpec, COMMANDS};
+use crate::command_table::{self, CommandSpec, COMMANDS};
 
 /// Command completer for the REPL, driven by the command table.
 ///
@@ -35,17 +35,20 @@ impl Completer for ReplCompleter {
     fn complete(&mut self, line: &str, pos: usize) -> Vec<Suggestion> {
         let mut suggestions = Vec::new();
 
-        // Get the word being typed
-        let line_to_pos = &line[..pos];
+        // After a capture prefix (`@reg `) the command word follows, and
+        // only a capturable command may.
+        let (capture, rest) = command_table::split_capture_prefix(&line[..pos]);
+        let offset = pos - rest.len();
+        let line_to_pos = rest;
         let words: Vec<&str> = line_to_pos.split_whitespace().collect();
 
-        if words.is_empty() || (words.len() == 1 && !line_to_pos.ends_with(' ')) {
+        if words.is_empty() || (words.len() == 1 && !line_to_pos.ends_with(char::is_whitespace)) {
             // Completing the command itself
             let prefix = words.first().copied().unwrap_or("");
-            let start = line_to_pos.rfind(prefix).unwrap_or(0);
+            let start = offset + line_to_pos.rfind(prefix).unwrap_or(0);
 
             for (spelling, spec) in &self.commands {
-                if spelling.starts_with(prefix) {
+                if spelling.starts_with(prefix) && (capture.is_none() || spec.capturable) {
                     suggestions.push(Suggestion {
                         value: spelling.to_string(),
                         description: Some(spec.summary.to_string()),
@@ -142,6 +145,26 @@ mod tests {
                 "{prefix} -> {expected}"
             );
         }
+    }
+
+    #[test]
+    fn the_command_after_a_capture_prefix_completes() {
+        let mut completer = ReplCompleter::new();
+        let line = "@out re";
+        let suggestions = completer.complete(line, line.len());
+        assert_eq!(values(&suggestions), vec!["read"]);
+        assert_eq!(suggestions[0].span.start, 5);
+        assert_eq!(suggestions[0].span.end, 7);
+        // Only capturable commands are offered.
+        let all = completer.complete("@out ", 5);
+        let all = values(&all);
+        assert!(all.contains(&"read") && all.contains(&"ls"), "{all:?}");
+        for not_capturable in ["cd", "help", "exit", "registers"] {
+            assert!(!all.contains(&not_capturable), "{not_capturable}");
+        }
+        // The prefix itself, and arguments after the command, do not.
+        assert!(completer.complete("@out", 4).is_empty());
+        assert!(completer.complete("@out read ", 10).is_empty());
     }
 
     #[test]

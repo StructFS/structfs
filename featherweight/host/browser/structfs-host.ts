@@ -79,10 +79,68 @@ export class RawJson {
   }
 }
 
+/// A float that must stay a float: JSON text like `1.0` or `1e21` decodes
+/// to one, so it renders back as a float (`1.0`), never as the integer a
+/// bare JS number with the same value would render as (`1`). The native
+/// runtime's Value keeps the same distinction (Float vs Integer).
+export class JsonFloat {
+  readonly value: number;
+
+  constructor(value: number) {
+    this.value = value;
+  }
+
+  toJSON(): number {
+    return this.value;
+  }
+}
+
 /// A JSON-shaped value as stores speak it. `RawJson` may stand in for
-/// a value whose exact rendering matters; `undefined` from a read
-/// means the path is absent.
+/// a value whose exact rendering matters, `JsonFloat` for a float whose
+/// float-ness matters, and a `Uint8Array` for a byte string; `undefined`
+/// from a read means the path is absent.
 export type StoreValue = unknown;
+
+/// The canonical rendering of a finite float — exactly what serde_json
+/// (ryu) writes for an f64, as spec 12 pins it: the shortest digits that
+/// round-trip; positional with a `.0` when the decimal point falls within
+/// the first 16 digits (`1.0`, `1000000000000000.0`, `0.1`), `0.0…` down
+/// to 1e-5 (`0.00001`), otherwise scientific with a bare exponent (`1e21`,
+/// `1.2345678901234568e20`, `1e-7`, `5e-324`); `-0.0` keeps its sign.
+/// Non-finite floats have no JSON form and render as `null`, as serde_json
+/// renders them.
+export function floatText(x: number): string {
+  if (!Number.isFinite(x)) return "null";
+  if (x === 0) return Object.is(x, -0) ? "-0.0" : "0.0";
+  const sign = x < 0 ? "-" : "";
+  // String(x) gives the shortest round-tripping digits (closest on ties),
+  // the same digits ryu chooses; only the layout differs.
+  const [mantissa = "", exponent] = String(Math.abs(x)).split("e");
+  const dot = mantissa.indexOf(".");
+  const fraction = dot < 0 ? "" : mantissa.slice(dot + 1);
+  let digits = (dot < 0 ? mantissa : mantissa.slice(0, dot)) + fraction;
+  let k = Number(exponent ?? 0) - fraction.length;
+  digits = digits.replace(/^0+/, "");
+  const trailing = digits.length - digits.replace(/0+$/, "").length;
+  digits = digits.slice(0, digits.length - trailing);
+  k += trailing;
+  const length = digits.length;
+  const kk = length + k;
+  if (k >= 0 && kk <= 16) return `${sign}${digits}${"0".repeat(k)}.0`;
+  if (kk > 0 && kk <= 16) {
+    return `${sign}${digits.slice(0, kk)}.${digits.slice(kk)}`;
+  }
+  if (kk > -5 && kk <= 0) return `${sign}0.${"0".repeat(-kk)}${digits}`;
+  if (length === 1) return `${sign}${digits}e${kk - 1}`;
+  return `${sign}${digits[0]}.${digits.slice(1)}e${kk - 1}`;
+}
+
+/// A JS number as the native Value it stands for: a safe integer is an
+/// integer (`-0` is `0`); anything else finite is a float.
+function numberText(x: number): string {
+  if (Number.isSafeInteger(x)) return String(x === 0 ? 0 : x);
+  return floatText(x);
+}
 
 /// The store the binding host drives: paths as strings, JSON-shaped
 /// values. Either operation may throw [`StoreError`] to cross a typed
@@ -92,10 +150,198 @@ export interface HostStore {
   write(path: string, value: StoreValue): string;
 }
 
-/// Renders a store value as the JSON text the guest receives —
-/// `RawJson` verbatim, everything else through JSON.stringify.
+/// Order two strings by their UTF-8 bytes — the order Rust's
+/// `BTreeMap<String, _>` keeps. UTF-8 byte order is code point order,
+/// which UTF-16 `<` is not once astral characters meet U+E000..U+FFFF.
+export function compareUtf8(a: string, b: string): number {
+  const left = a[Symbol.iterator]();
+  const right = b[Symbol.iterator]();
+  for (;;) {
+    const x = left.next();
+    const y = right.next();
+    if (x.done === true) return y.done === true ? 0 : -1;
+    if (y.done === true) return 1;
+    const cx = x.value.codePointAt(0) ?? 0;
+    const cy = y.value.codePointAt(0) ?? 0;
+    if (cx !== cy) return cx < cy ? -1 : 1;
+  }
+}
+
+/// Canonical JSON text for a store value — the rendering the native
+/// runtime's serde_json gives the same value: object keys sorted
+/// recursively in UTF-8 byte order (BTreeMap order), arrays in order,
+/// no whitespace, `RawJson` spliced verbatim wherever it appears.
+/// Object members whose value is `undefined` (or a function) are
+/// skipped, as JSON.stringify skips them.
+export function canonicalText(value: StoreValue): string {
+  if (value instanceof RawJson) return value.text;
+  if (value instanceof JsonFloat) return floatText(value.value);
+  if (typeof value === "number") return numberText(value);
+  // Bytes render as serde renders a byte string: an array of numbers.
+  if (value instanceof Uint8Array) return `[${Array.from(value).join(",")}]`;
+  if (value === null || typeof value !== "object") {
+    // Scalars render as JSON.stringify renders them (non-finite numbers
+    // as null); undefined at the top level renders as null.
+    return JSON.stringify(value) ?? "null";
+  }
+  const withJson = value as { toJSON?: () => unknown };
+  if (typeof withJson.toJSON === "function") {
+    return canonicalText(withJson.toJSON());
+  }
+  if (Array.isArray(value)) {
+    return `[${value
+      .map((item: unknown) =>
+        item === undefined || typeof item === "function"
+          ? "null"
+          : canonicalText(item),
+      )
+      .join(",")}]`;
+  }
+  const members = Object.entries(value as Record<string, unknown>)
+    .filter(([, member]) => member !== undefined && typeof member !== "function")
+    .sort(([a], [b]) => compareUtf8(a, b))
+    .map(([key, member]) => `${JSON.stringify(key)}:${canonicalText(member)}`);
+  return `{${members.join(",")}}`;
+}
+
+/// Renders a store value as the JSON text the guest receives — the
+/// canonical rendering, so maps cross in the native host's key order.
 export function valueText(value: StoreValue): string {
-  return value instanceof RawJson ? value.text : JSON.stringify(value);
+  return canonicalText(value);
+}
+
+/// A codec failure typed as the native binding types it: kind `codec`,
+/// status -9 (-8 for a resource limit), the native display text, and the
+/// portable codec diagnostic beside it.
+export function codecError(
+  operation: "decode" | "encode",
+  kind: string,
+  reason: string,
+): StoreError {
+  return new StoreError(
+    kind === "resource_limit" ? status.RESOURCE_LIMIT : status.OTHER,
+    `${operation} failed for format application/json: ${reason}`,
+    {
+      kind: "codec",
+      codec: { kind, operation, format: "application/json", message: reason },
+    },
+  );
+}
+
+/// The JSON text a guest receives for a value (its manifest-declared
+/// `application/json`): the canonical rendering — except that plain JSON
+/// has no byte strings and no non-finite floats, so those fail to encode
+/// as they do natively (codec `unsupported_value`).
+export function wireText(value: StoreValue): string {
+  const check = (item: unknown): void => {
+    if (item instanceof Uint8Array) {
+      throw codecError("encode", "unsupported_value", "a byte string has no plain JSON form");
+    }
+    const n = item instanceof JsonFloat ? item.value : item;
+    if (typeof n === "number" && !Number.isFinite(n)) {
+      throw codecError("encode", "unsupported_value", "a non-finite float has no JSON form");
+    }
+    if (Array.isArray(item)) item.forEach(check);
+    else if (item !== null && typeof item === "object" && !(item instanceof RawJson)) {
+      Object.values(item).forEach(check);
+    }
+  };
+  check(value);
+  return canonicalText(value);
+}
+
+/// Decode a guest write payload (UTF-8 JSON) as the native JSON codec
+/// does: a number with `.`, `e` or `E` is a float (kept as [`JsonFloat`],
+/// so `1.0` stays a float) and must be finite; any other number is an
+/// integer in the i64/u64 range (kept exact as [`RawJson`] past 2^53).
+/// Anything else is a codec failure with the native message: `syntax` for
+/// malformed text, `out_of_range` for a number no Value can hold.
+export function decodePayload(data: Uint8Array): StoreValue {
+  const text = decoder.decode(data);
+  let outOfRange = false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(
+      text,
+      (_key, value: unknown, context?: { source?: string }) => {
+        if (typeof value !== "number") return value;
+        const source = context?.source ?? String(value);
+        if (/[.eE]/.test(source)) {
+          if (!Number.isFinite(value)) outOfRange = true;
+          return new JsonFloat(value);
+        }
+        const exact = BigInt(source);
+        if (exact < -(2n ** 63n) || exact >= 2n ** 64n) outOfRange = true;
+        return Number.isSafeInteger(value) && String(value) === source
+          ? value
+          : new RawJson(exact.toString());
+      },
+    ) as unknown;
+  } catch {
+    // The native codec's diagnostic names the failure class, not the
+    // parser's position text: one message per class, on both hosts.
+    throw codecError("decode", "syntax", "Syntax");
+  }
+  // Rules JSON.parse does not enforce but the native codec does: no
+  // object repeats a key, and no string (or key) holds a lone surrogate.
+  const problem = strictnessProblem(text);
+  if (problem !== undefined) throw codecError("decode", problem.kind, problem.message);
+  if (outOfRange) throw codecError("decode", "out_of_range", OUT_OF_RANGE);
+  return parsed;
+}
+
+/// A high surrogate not followed by a low one, or a low one not preceded
+/// by a high one.
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+/// Scan already-valid JSON text for what the native codec refuses beyond
+/// JSON syntax, in document order: a repeated key in one object
+/// (`duplicate_key`) or a lone surrogate in a string (`invalid_unicode`).
+function strictnessProblem(text: string): { kind: string; message: string } | undefined {
+  // One frame per open container: an object's keys so far and whether
+  // its next string is a key; an array has no keys.
+  const frames: { keys?: Set<string>; expectingKey: boolean }[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i];
+    const top = frames[frames.length - 1];
+    if (c === "{") frames.push({ keys: new Set(), expectingKey: true });
+    else if (c === "[") frames.push({ expectingKey: false });
+    else if (c === "}" || c === "]") frames.pop();
+    else if (c === "," && top?.keys !== undefined) top.expectingKey = true;
+    else if (c === '"') {
+      let end = i + 1;
+      while (text[end] !== '"') end += text[end] === "\\" ? 2 : 1;
+      const value = JSON.parse(text.slice(i, end + 1)) as string;
+      if (LONE_SURROGATE.test(value)) {
+        return { kind: "invalid_unicode", message: "InvalidUnicode" };
+      }
+      if (top?.keys !== undefined && top.expectingKey) {
+        if (top.keys.has(value)) return { kind: "duplicate_key", message: "DuplicateKey" };
+        top.keys.add(value);
+        top.expectingKey = false;
+      }
+      i = end;
+    }
+  }
+  return undefined;
+}
+
+/// The native JSON codec's out-of-range diagnostic text, verbatim (the
+/// parity fixture holds the two hosts to it).
+const OUT_OF_RANGE = "OutOfRange";
+
+/// The payload a failed operation delivers to the guest: the error's
+/// message as plain UTF-8 text, or — for codec failures — the native
+/// diagnostic envelope `{"codec":…,"message":…,"structfs_error":1}`
+/// (canonical key order, as the native host renders it).
+export function failurePayload(error: unknown): Uint8Array {
+  const message = error instanceof Error ? error.message : String(error);
+  if (error instanceof StoreError && error.detail.codec !== undefined) {
+    return encoder.encode(
+      canonicalText({ structfs_error: 1, message, codec: error.detail.codec }),
+    );
+  }
+  return encoder.encode(message);
 }
 
 interface GuestExports {
@@ -150,9 +396,7 @@ export async function instantiate(
   };
 
   const fail = (retPtr: number, error: unknown): number => {
-    const message =
-      error instanceof Error ? error.message : String(error);
-    deliver(retPtr, encoder.encode(message));
+    deliver(retPtr, failurePayload(error));
     return error instanceof StoreError ? error.code : status.OTHER;
   };
 
@@ -166,7 +410,7 @@ export async function instantiate(
             deliver(retPtr, new Uint8Array(0));
             return status.ABSENT;
           }
-          deliver(retPtr, encoder.encode(valueText(value)));
+          deliver(retPtr, encoder.encode(wireText(value)));
           return status.OK;
         } catch (error) {
           return fail(retPtr, error);
@@ -183,7 +427,7 @@ export async function instantiate(
         const data = guestBytes(dataPtr, dataLen);
         try {
           const path = parsePath(raw);
-          const value: unknown = JSON.parse(decoder.decode(data));
+          const value = decodePayload(data);
           const resultPath = store.write(path, value);
           deliver(retPtr, encoder.encode(resultPath));
           return status.OK;

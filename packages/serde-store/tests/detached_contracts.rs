@@ -150,7 +150,13 @@ async fn wrappers_preserve_effect_and_result_boundaries() {
     ] {
         let expected = result.as_ref().map(|r| r.is_some()).map_err(|_| ());
         let mut masked = Masked::new(probe(result), vec![PathPattern::prefix(path!("secret"))]);
-        let result = masked.read_detached(&path!("secret/key")).await;
+        // Beneath the masked node is the (scalar) mask's own subtree: empty.
+        assert!(masked
+            .read_detached(&path!("secret/key"))
+            .await
+            .unwrap()
+            .is_none());
+        let result = masked.read_detached(&path!("secret")).await;
         assert_eq!(
             result.as_ref().map(|r| r.is_some()).map_err(|_| ()),
             expected

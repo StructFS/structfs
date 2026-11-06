@@ -9,11 +9,15 @@ pub const ACCES: Errno = 2;
 pub const AGAIN: Errno = 6;
 pub const BADF: Errno = 8;
 pub const EXIST: Errno = 20;
+/// File too large: a write would grow a file past the shim's size cap.
+pub const FBIG: Errno = 22;
 pub const INTR: Errno = 27;
 pub const INVAL: Errno = 28;
 pub const IO: Errno = 29;
 pub const NOENT: Errno = 44;
 pub const NOSYS: Errno = 52;
 pub const NOTSUP: Errno = 58;
+/// Value too large: a file offset is not representable (seek arithmetic).
+pub const OVERFLOW: Errno = 61;
 pub const TIMEDOUT: Errno = 73;
 pub const NOTCAPABLE: Errno = 76;

@@ -168,9 +168,9 @@ fn serde_types_and_application_shapes() {
         from_value::<ExplicitOption<ExplicitOption<()>>>(to_value(&nested).unwrap()).unwrap(),
         nested
     );
-    assert!(from_value::<ExplicitOption<()>>(json_to_value(
-        serde_json::json!({"kind":"none","value":null})
-    ))
+    assert!(from_value::<ExplicitOption<()>>(
+        json_to_value(serde_json::json!({"kind":"none","value":null})).unwrap()
+    )
     .is_err());
     assert_eq!(
         to_value(&vec![0u8, 255]).unwrap(),

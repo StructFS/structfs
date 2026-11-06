@@ -1,48 +1,50 @@
 //! Checked conversion to/from a plain JSON DOM. Original token spellings and
 //! duplicate keys are already lost in a DOM; use JsonCodec on untrusted wire input.
-use crate::limits::DEPTH_CEILING;
-pub use crate::value_serde::{from_value, to_value};
+//!
+//! Both directions are bounded the same way, by a [`Limits`]: the plain
+//! functions use [`Limits::default`], the `_with_limits` ones the caller's.
+//! Both walks recurse on the native stack, so nesting is additionally capped
+//! by the codecs' hard depth ceiling whatever the limits say.
+use crate::limits::{Budget, Failure};
 use crate::Limits;
 use structfs_core_store::{CodecErrorKind, CodecOperation, Error, Format, Value};
 
-fn json_error(kind: CodecErrorKind, message: String) -> Error {
+fn unsupported(what: &str) -> Error {
     Error::Codec {
-        kind,
+        kind: CodecErrorKind::UnsupportedValue,
         operation: CodecOperation::Encode,
         format: Format::JSON,
-        message,
+        message: format!("plain JSON cannot represent {what}"),
     }
 }
 
-fn unsupported(what: &str) -> Error {
-    json_error(
-        CodecErrorKind::UnsupportedValue,
-        format!("plain JSON cannot represent {what}"),
-    )
+/// Convert to plain JSON under [`Limits::default`], rejecting bytes and
+/// non-finite floats. See [`value_to_json_with_limits`].
+pub fn value_to_json(value: Value) -> Result<serde_json::Value, Error> {
+    value_to_json_with_limits(value, &Limits::default())
 }
 
-/// Convert to plain JSON, rejecting bytes and non-finite floats.
+/// Convert to plain JSON, rejecting bytes and non-finite floats, and
+/// refusing (with a `ResourceLimit` codec error) a tree past `limits`:
+/// depth, node count, entries per collection and string payload.
 ///
 /// This walks the two DOMs directly rather than encoding to bytes and
 /// reparsing: the answer is the same and the cost is a fraction of it.
-/// Nesting is still bounded by [`Limits::default`]'s `max_depth`, since the
-/// walk recurses on the native stack.
-pub fn value_to_json(value: Value) -> Result<serde_json::Value, Error> {
-    let max_depth = Limits::default().max_depth.min(DEPTH_CEILING);
-    value_to_json_at(value, 0, max_depth)
+pub fn value_to_json_with_limits(
+    value: Value,
+    limits: &Limits,
+) -> Result<serde_json::Value, Error> {
+    let encode_error = |e: Failure| e.core(&Format::JSON, CodecOperation::Encode, limits);
+    to_json(value, &mut Budget::new(limits), 0, &encode_error)
 }
 
-fn value_to_json_at(
+fn to_json(
     value: Value,
+    budget: &mut Budget<'_>,
     depth: usize,
-    max_depth: usize,
+    bounded: &dyn Fn(Failure) -> Error,
 ) -> Result<serde_json::Value, Error> {
-    if depth > max_depth {
-        return Err(json_error(
-            CodecErrorKind::ResourceLimit,
-            format!("value nests deeper than {max_depth} levels"),
-        ));
-    }
+    budget.node(depth).map_err(bounded)?;
     Ok(match value {
         Value::Null => serde_json::Value::Null,
         Value::Bool(v) => serde_json::Value::Bool(v),
@@ -51,30 +53,63 @@ fn value_to_json_at(
         Value::Float(v) => serde_json::Number::from_f64(v)
             .map(serde_json::Value::Number)
             .ok_or_else(|| unsupported("a non-finite float"))?,
-        Value::String(v) => serde_json::Value::String(v),
+        Value::String(v) => {
+            budget.payload(v.len(), false).map_err(bounded)?;
+            serde_json::Value::String(v)
+        }
         Value::Bytes(_) => return Err(unsupported("a byte string")),
-        Value::Array(items) => serde_json::Value::Array(
-            items
-                .into_iter()
-                .map(|v| value_to_json_at(v, depth + 1, max_depth))
-                .collect::<Result<_, _>>()?,
-        ),
-        Value::Map(entries) => serde_json::Value::Object(
-            entries
-                .into_iter()
-                .map(|(k, v)| value_to_json_at(v, depth + 1, max_depth).map(|v| (k, v)))
-                .collect::<Result<_, _>>()?,
-        ),
+        Value::Array(items) => {
+            budget.entries(items.len()).map_err(bounded)?;
+            serde_json::Value::Array(
+                items
+                    .into_iter()
+                    .map(|v| to_json(v, budget, depth + 1, bounded))
+                    .collect::<Result<_, _>>()?,
+            )
+        }
+        Value::Map(entries) => {
+            budget.entries(entries.len()).map_err(bounded)?;
+            let mut object = serde_json::Map::new();
+            for (k, v) in entries {
+                budget.payload(k.len(), false).map_err(bounded)?;
+                object.insert(k, to_json(v, budget, depth + 1, bounded)?);
+            }
+            serde_json::Value::Object(object)
+        }
         other => return Err(unsupported(&format!("{other:?}"))),
     })
 }
 
-/// Import an already parsed JSON DOM, preserving its exact supported numbers.
-pub fn json_to_value(json: serde_json::Value) -> Value {
-    match json {
+/// Import an already parsed JSON DOM under [`Limits::default`], preserving
+/// its exact supported numbers. See [`json_to_value_with_limits`].
+pub fn json_to_value(json: serde_json::Value) -> Result<Value, Error> {
+    json_to_value_with_limits(json, &Limits::default())
+}
+
+/// Import an already parsed JSON DOM, preserving its exact supported
+/// numbers, and refusing (with a `ResourceLimit` codec error) a DOM past
+/// `limits`: depth, node count, entries per collection and string payload.
+/// Every value a DOM can hold has a [`Value`] form, so the bounds are the
+/// only way this fails.
+pub fn json_to_value_with_limits(json: serde_json::Value, limits: &Limits) -> Result<Value, Error> {
+    let decode_error = |e: Failure| e.core(&Format::JSON, CodecOperation::Decode, limits);
+    from_json(json, &mut Budget::new(limits), 0, &decode_error)
+}
+
+fn from_json(
+    json: serde_json::Value,
+    budget: &mut Budget<'_>,
+    depth: usize,
+    bounded: &dyn Fn(Failure) -> Error,
+) -> Result<Value, Error> {
+    budget.node(depth).map_err(bounded)?;
+    Ok(match json {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Bool(v) => Value::Bool(v),
-        serde_json::Value::String(v) => Value::String(v),
+        serde_json::Value::String(v) => {
+            budget.payload(v.len(), false).map_err(bounded)?;
+            Value::String(v)
+        }
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Value::Integer(i)
@@ -97,16 +132,32 @@ pub fn json_to_value(json: serde_json::Value) -> Value {
                 }
             }
         }
-        serde_json::Value::Array(a) => Value::Array(a.into_iter().map(json_to_value).collect()),
-        serde_json::Value::Object(m) => {
-            Value::Map(m.into_iter().map(|(k, v)| (k, json_to_value(v))).collect())
+        serde_json::Value::Array(items) => {
+            budget.entries(items.len()).map_err(bounded)?;
+            Value::Array(
+                items
+                    .into_iter()
+                    .map(|v| from_json(v, budget, depth + 1, bounded))
+                    .collect::<Result<_, _>>()?,
+            )
         }
-    }
+        serde_json::Value::Object(object) => {
+            budget.entries(object.len()).map_err(bounded)?;
+            let mut map = std::collections::BTreeMap::new();
+            for (k, v) in object {
+                budget.payload(k.len(), false).map_err(bounded)?;
+                let v = from_json(v, budget, depth + 1, bounded)?;
+                map.insert(k, v);
+            }
+            Value::Map(map)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{from_value, to_value};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -200,7 +251,11 @@ mod tests {
                 json,
                 "value_to_json({value:?})"
             );
-            assert_eq!(json_to_value(json.clone()), value, "json_to_value({json})");
+            assert_eq!(
+                json_to_value(json.clone()).unwrap(),
+                value,
+                "json_to_value({json})"
+            );
         }
     }
 
@@ -214,7 +269,10 @@ mod tests {
                 other => panic!("expected number, got {other}"),
             }
         }
-        assert_eq!(json_to_value(serde_json::json!(2.75)), Value::Float(2.75));
+        assert_eq!(
+            json_to_value(serde_json::json!(2.75)).unwrap(),
+            Value::Float(2.75)
+        );
     }
 
     #[test]
@@ -233,11 +291,54 @@ mod tests {
         assert!(value_to_json(deep).is_err());
     }
 
+    /// Both directions take the same bounds: the default refuses what raised
+    /// limits admit, and a tightened bound refuses in both directions alike.
+    #[test]
+    fn both_directions_are_bounded_by_the_same_limits() {
+        let mut value = Value::Null;
+        let mut json = serde_json::Value::Null;
+        for _ in 0..80 {
+            value = Value::Array(vec![value]);
+            json = serde_json::Value::Array(vec![json]);
+        }
+        assert!(value_to_json(value.clone()).is_err());
+        assert!(json_to_value_with_limits(json.clone(), &Limits::default()).is_err());
+
+        let raised = Limits::default().with_max_depth(100);
+        assert_eq!(
+            value_to_json_with_limits(value.clone(), &raised).unwrap(),
+            json
+        );
+        assert_eq!(json_to_value_with_limits(json, &raised).unwrap(), value);
+
+        let narrow = Limits::default().with_max_collection_entries(2);
+        let wide = Value::Array(vec![Value::Null; 3]);
+        let wide_json = serde_json::json!([null, null, null]);
+        for err in [
+            value_to_json_with_limits(wide, &narrow).unwrap_err(),
+            json_to_value_with_limits(wide_json, &narrow).unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    Error::Codec {
+                        kind: CodecErrorKind::ResourceLimit,
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+        }
+        let long = Limits::default().with_max_string_bytes(3);
+        assert!(value_to_json_with_limits(Value::from("long"), &long).is_err());
+        assert!(json_to_value_with_limits(serde_json::json!({"long": 1}), &long).is_err());
+    }
+
     #[test]
     fn unsigned_beyond_i64_survives() {
         let json = value_to_json(Value::Unsigned(u64::MAX)).unwrap();
         assert_eq!(json, serde_json::json!(u64::MAX));
-        assert_eq!(json_to_value(json), Value::Unsigned(u64::MAX));
+        assert_eq!(json_to_value(json).unwrap(), Value::Unsigned(u64::MAX));
     }
 
     #[test]

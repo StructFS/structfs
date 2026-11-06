@@ -135,10 +135,11 @@ fn execute_register_capture(input: &str, session: &mut Session) -> String {
     // If the command was a read that succeeded, capture the value
     if !output.starts_with("Error:") {
         // Try to parse the output as JSON and store the value
-        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&output) {
-            session
-                .registers
-                .insert(register_name.clone(), json_to_value(json_val));
+        let parsed = serde_json::from_str::<serde_json::Value>(&output)
+            .ok()
+            .and_then(|json_val| json_to_value(json_val).ok());
+        if let Some(value) = parsed {
+            session.registers.insert(register_name.clone(), value);
         } else {
             // Store as string value
             session
@@ -170,8 +171,7 @@ fn cmd_read(args: &str, session: &mut Session) -> String {
     }
 
     // Register read: read @name
-    if path_str.starts_with('@') {
-        let name = &path_str[1..];
+    if let Some(name) = path_str.strip_prefix('@') {
         return match session.registers.get(name) {
             Some(val) => format_value(val),
             None => format!("Error: register '{}' not set", name),
@@ -222,7 +222,10 @@ fn cmd_write(args: &str, session: &mut Session) -> String {
         Err(e) => return format!("Error: invalid JSON: {}", e),
     };
 
-    let value = json_to_value(json_val);
+    let value = match json_to_value(json_val) {
+        Ok(value) => value,
+        Err(e) => return format!("Error: {}", e),
+    };
 
     // No need to create missing ancestors first: the mounted MemoryStore
     // creates intermediate maps on a deep write.

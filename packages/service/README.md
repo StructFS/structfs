@@ -25,18 +25,29 @@ using only Tokio's `sync` primitives.
 `HandleStore` owns the `outstanding/{id}` lifecycle: a root write opens a handle
 (the protocol's asynchronous `open`), reads and writes below
 `outstanding/{id}` reach the protocol, a non-Null write to a live handle is
-`Conflict`, and a Null write releases it (cancel, `close`, then `join`). Every
-protocol also gets, through `HandleConfig`:
+`Conflict`, and a Null write releases it (cancel, `close`, then `join`). The
+root and `outstanding` read as the caller's listing, `{"items": [Reference,
+...]}` (`outstanding_listing`, shared with the HTTP brokers), and the listing
+is read-consistent: `outstanding/items/0` reads the first `Reference`, whose
+target is the handle. Every protocol also gets, through `HandleConfig`:
 
-- **confinement**: each handle and fault belongs to the `Principal` (scope, plus
-  owner) that opened it; other principals see absence and their releases are
-  silent no-ops. Name the caller with `read_as`/`write_as`; the detached store
-  traits act anonymously, and the `Service` impl uses the call's owner;
-- **budgets**: live handles per principal and globally, faults per principal and
-  globally (oldest evicted);
-- **typed faults**: `open` may return `Opened::Fault(value)`, readable at the
-  returned path by its principal until released or aged out, without taking a
-  handle slot or owner registration;
+- **confinement**: each handle and fault belongs to the `Principal` (a scope,
+  plus the owner's `OwnerKey`) that opened it; other principals see absence and
+  their releases are silent no-ops. Name the caller with `read_as`/`write_as`;
+  the detached store traits act anonymously, and the `Service` impl uses the
+  call's owner in scope 0. Owner keys are unique authority (a dedicated,
+  non-saturating counter), unlike the diagnostic `OwnerHandle::id`;
+- **budgets**, counted per **scope** across all of its owners (so one grant
+  shared by many owners holds one grant's share) and globally: live handles
+  (`handles`, `max_handles`) and faults (`faults`, `max_faults`). A scope over
+  its fault bound evicts its own oldest; a full fault table evicts the oldest
+  fault of the scope holding the most — never from a scope holding fewer than
+  the inserting scope, and from the inserter itself on a tie. Every store is
+  bounded by default (64 handles and 64 faults per
+  scope, 1024 handles and 256 faults per store; `DEFAULT_*`);
+- **typed faults**: `open` may return `Opened::Fault(value)`, readable (and
+  navigable, like any value) at the returned path by its principal until
+  released or aged out, without taking a handle slot or owner registration;
 - **random ids**: decimal `u64`s from the OS CSPRNG (`getrandom`) instead of a
   counter, collision-checked. On `wasm32-unknown-unknown`, which has no
   randomness source without embedder configuration, a random-id store refuses
@@ -47,11 +58,17 @@ protocol also gets, through `HandleConfig`:
   store configured `with_owner`) registers `close` + `join` with that owner, so
   cleanup is joined even when release futures or the store are dropped, and an
   owner close releases the handle. `HandleCx::admit(bytes)` lets a protocol take
-  its budget slot and owner registration at its own commit point.
+  its budget slot and owner registration at its own commit point;
+- with `runtime`, **joined shutdown**: `close()` releases everything without
+  blocking, and `join(timeout)` closes and then awaits the joins of
+  unsupervised handles nobody else awaited (those the store closed itself, and
+  releases whose future was dropped), returning a `JoinReport`.
 
 `Gate` and `CancelToken` support parked reads: park until a predicate holds, with
 the enable-before-check ordering that makes a racing wakeup impossible to lose.
-Use `DuplexStream` for bounded consuming binary streams. The `conformance` module
+Use `DuplexStream` for bounded consuming binary streams; its `StreamStore` reads
+the advisory readiness at its root and treats any unknown path as absent. The
+`conformance` module
 validates custom handle implementations (`check_handle_conventions_at` takes a
 mint path for stores, like a state view, that open handles elsewhere than the
 root).
@@ -93,9 +110,12 @@ setters.
 binds calls to a request lifetime without revoking the shared service. Owner
 constraints survive client cloning, scoping, and metadata changes.
 
-Use `OwnerHandle::open` for asynchronous handle creation: it reserves cleanup
-before dispatch and joins and releases an opened handle even if its caller
-abandons delivery. The opener supplies a host-owned release callback.
+Asynchronous handle creation has one implementation: a `HandleStore` supervised
+by an owner (`HandleConfig::with_owner`, or a caller bound with
+`Client::owned_by`). The protocol's `open` calls `HandleCx::admit(bytes)` before
+its effect, which registers cleanup with the owner; if the caller abandons the
+open after that, the owner finishes it and then runs the protocol's `close` and
+`join`, which are the host-owned release.
 
 Keep the supervisor and Tokio runtime alive through shutdown. Cleanup errors and
 panics remain reported and charged until the host reconciles them explicitly.

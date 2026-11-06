@@ -374,7 +374,7 @@ impl AssemblyDef {
             }
         }
 
-        Ok(Self {
+        let def = Self {
             name,
             version,
             blocks,
@@ -383,7 +383,34 @@ impl AssemblyDef {
             config,
             failure,
             imports,
-        })
+        };
+        def.validate_wiring()?;
+        Ok(def)
+    }
+
+    /// Refuse mounts that would overlap in one block's namespace: two
+    /// wiring entries at the same prefix (one would silently shadow the
+    /// other), and a wire at or beneath `config` in a block that has config
+    /// (the runtime mounts that block's config there, read-only). Run by
+    /// the parser and again at instantiation, for definitions built or
+    /// edited in code.
+    pub fn validate_wiring(&self) -> Result<()> {
+        let mut mounted = std::collections::BTreeSet::new();
+        for wire in &self.wiring {
+            if !mounted.insert((wire.block.as_str(), &wire.prefix)) {
+                return Err(RuntimeError::assembly(format!(
+                    "block '{}' wires '{}' twice",
+                    wire.block, wire.prefix
+                )));
+            }
+            if self.config.contains_key(&wire.block) && &wire.prefix[0] == "config" {
+                return Err(RuntimeError::assembly(format!(
+                    "block '{}' wires '{}', which collides with its config mounted at 'config'",
+                    wire.block, wire.prefix
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Parse a definition from JSON or YAML source text.
@@ -399,7 +426,9 @@ impl AssemblyDef {
             serde_norway::from_str(source)
                 .map_err(|e| RuntimeError::assembly(format!("bad YAML definition: {e}")))?
         };
-        Self::from_value(&structfs_serde_store::json_to_value(json))
+        let value = structfs_serde_store::json_to_value(json)
+            .map_err(|e| RuntimeError::assembly(format!("definition exceeds limits: {e}")))?;
+        Self::from_value(&value)
     }
 
     /// The failure policy for a block (default fail-fast).
@@ -602,6 +631,47 @@ config:
             AssemblyDef::from_str(yaml).unwrap(),
             AssemblyDef::from_str(&json.to_string()).unwrap()
         );
+    }
+
+    #[test]
+    fn overlapping_mounts_are_refused() {
+        let duplicate = json!({"assembly":"x","blocks":{"a":"builtin:echo","b":"builtin:kv"},
+            "public":"a","wiring":["a:/services/kv -> b","a:/services/kv -> a"]});
+        let error = AssemblyDef::from_str(&duplicate.to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("twice"), "{error}");
+        // The same prefix in two different blocks is two namespaces: fine.
+        AssemblyDef::from_str(
+            &json!({"assembly":"x","blocks":{"a":"builtin:echo","b":"builtin:kv"},
+                "public":"a","wiring":["a:/services/kv -> b","b:/services/kv -> a"]})
+            .to_string(),
+        )
+        .unwrap();
+        for prefix in ["config", "config/extra"] {
+            let collides = json!({"assembly":"x","blocks":{"a":"builtin:echo","b":"builtin:kv"},
+                "public":"a","wiring":[format!("a:/{prefix} -> b")],"config":{"a":{"k":1}}});
+            let error = AssemblyDef::from_str(&collides.to_string())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("collides with its config"), "{error}");
+        }
+        // Without config, `config` is an ordinary prefix.
+        AssemblyDef::from_str(
+            &json!({"assembly":"x","blocks":{"a":"builtin:echo","b":"builtin:kv"},
+                "public":"a","wiring":["a:/config -> b"]})
+            .to_string(),
+        )
+        .unwrap();
+        // A definition edited in code is checked again at instantiation.
+        let mut def = AssemblyDef::from_str(
+            &json!({"assembly":"x","blocks":{"a":"builtin:echo","b":"builtin:kv"},
+                "public":"a","wiring":["a:/services/kv -> b"]})
+            .to_string(),
+        )
+        .unwrap();
+        def.wiring.push(def.wiring[0].clone());
+        assert!(def.validate_wiring().is_err());
     }
 
     #[test]

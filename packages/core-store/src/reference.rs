@@ -199,35 +199,28 @@ impl Reference {
         Value::Map(map)
     }
 
-    /// Try to parse a Reference from a Value.
+    /// Parse a Reference from a Value: the one definition of what a link is.
     ///
-    /// A value is a reference if it's a map containing a `path` key whose
-    /// value is a string.
+    /// A value is a reference exactly when it has the canonical shape
+    /// [`to_value`](Self::to_value) builds: a map whose only entries are a
+    /// string `path` and, optionally, a well-formed `type`. A map with any
+    /// other entry (a data record that happens to carry a `path` field) is
+    /// data, not a link. [`conformance::check_read_consistency`](crate::conformance::check_read_consistency)
+    /// uses this same test.
     pub fn from_value(value: &Value) -> Option<Self> {
-        let map = match value {
-            Value::Map(m) => m,
-            _ => return None,
+        let Value::Map(map) = value else {
+            return None;
         };
-
-        let path = match map.get("path") {
-            Some(Value::String(s)) => s.clone(),
-            _ => return None,
+        let Some(Value::String(path)) = map.get("path") else {
+            return None;
         };
-
-        let type_info = map.get("type").and_then(TypeInfo::from_value);
-
-        Some(Self { path, type_info })
-    }
-
-    /// Check if a Value is a reference.
-    ///
-    /// A value is a reference if it's a map containing a `path` key whose
-    /// value is a string.
-    pub fn is_reference(value: &Value) -> bool {
-        match value {
-            Value::Map(m) => matches!(m.get("path"), Some(Value::String(_))),
-            _ => false,
-        }
+        let reference = Self {
+            path: path.clone(),
+            type_info: map.get("type").and_then(TypeInfo::from_value),
+        };
+        // Extra entries, a malformed `type` or a schema entry `TypeInfo`
+        // drops all make the value differ from the canonical link.
+        (reference.to_value() == *value).then_some(reference)
     }
 }
 
@@ -325,29 +318,37 @@ mod tests {
     }
 
     #[test]
-    fn is_reference_true() {
-        let mut map = BTreeMap::new();
-        map.insert("path".to_string(), Value::String("x".into()));
-        assert!(Reference::is_reference(&Value::Map(map)));
-    }
-
-    #[test]
-    fn is_reference_false_not_map() {
-        assert!(!Reference::is_reference(&Value::String("x".into())));
-    }
-
-    #[test]
-    fn is_reference_false_no_path() {
-        let mut map = BTreeMap::new();
-        map.insert("other".to_string(), Value::String("x".into()));
-        assert!(!Reference::is_reference(&Value::Map(map)));
-    }
-
-    #[test]
-    fn is_reference_false_path_not_string() {
-        let mut map = BTreeMap::new();
-        map.insert("path".to_string(), Value::Integer(42));
-        assert!(!Reference::is_reference(&Value::Map(map)));
+    fn only_the_canonical_shape_is_a_reference() {
+        let path = || ("path".to_string(), Value::String("x".into()));
+        // Data that carries a `path` field among others is not a link.
+        let data = Value::Map([path(), ("note".to_string(), Value::from("y"))].into());
+        assert!(Reference::from_value(&data).is_none());
+        // A `type` that is not a TypeInfo makes it data too.
+        let bad_type = Value::Map([path(), ("type".to_string(), Value::from("handle"))].into());
+        assert!(Reference::from_value(&bad_type).is_none());
+        // A schema entry TypeInfo would drop is not canonical either.
+        let lossy = Value::Map(
+            [
+                path(),
+                (
+                    "type".to_string(),
+                    Value::Map(
+                        [
+                            ("name".to_string(), Value::from("h")),
+                            (
+                                "schema".to_string(),
+                                Value::Map([("f".to_string(), Value::from(1i64))].into()),
+                            ),
+                        ]
+                        .into(),
+                    ),
+                ),
+            ]
+            .into(),
+        );
+        assert!(Reference::from_value(&lossy).is_none());
+        let typed = Reference::with_type("x", "handle");
+        assert_eq!(Reference::from_value(&typed.to_value()), Some(typed));
     }
 
     #[test]

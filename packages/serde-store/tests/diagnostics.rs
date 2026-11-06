@@ -12,8 +12,9 @@ struct Config {
 }
 #[test]
 fn unknown_variant_keeps_message_category_and_nested_location() {
-    let error = from_value::<Config>(json_to_value(serde_json::json!({"modes":["Misspelled"]})))
-        .unwrap_err();
+    let error =
+        from_value::<Config>(json_to_value(serde_json::json!({"modes":["Misspelled"]})).unwrap())
+            .unwrap_err();
     match error {
         Error::Codec { kind, message, .. } => {
             assert_eq!(kind, CodecErrorKind::TypeMismatch);

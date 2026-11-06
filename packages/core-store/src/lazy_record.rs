@@ -28,19 +28,34 @@ use crate::{Codec, Error, Format, Value};
 /// # Example
 ///
 /// ```rust
-/// use structfs_core_store::{LazyRecord, Format, Value};
+/// use structfs_core_store::{Codec, Error, Format, LazyRecord, Value};
 /// use bytes::Bytes;
 ///
-/// let record = LazyRecord::from_raw(
-///     Bytes::from_static(b"{\"name\":\"Alice\"}"),
-///     Format::JSON,
-/// );
+/// /// Decodes UTF-8 text as a string Value.
+/// struct Text;
+/// impl Codec for Text {
+///     fn decode(&self, bytes: &Bytes, format: &Format) -> Result<Value, Error> {
+///         String::from_utf8(bytes.to_vec())
+///             .map(Value::String)
+///             .map_err(|e| Error::decode(format.clone(), e.to_string()))
+///     }
+///     fn encode(&self, _: &Value, format: &Format) -> Result<Bytes, Error> {
+///         Err(Error::UnsupportedFormat(format.clone()))
+///     }
+///     fn supports(&self, _: &Format) -> bool {
+///         true
+///     }
+/// }
+///
+/// let record = LazyRecord::from_raw(Bytes::from_static(b"Alice"), Format::from_static("text/plain"));
 ///
 /// // No parsing yet
 /// assert!(record.bytes().is_some());
+/// assert!(!record.is_parsed());
 ///
-/// // Now parse (would require a codec in real use)
-/// // let value = record.value(&codec)?;
+/// // Parse on first access; later accesses reuse the cached value.
+/// assert_eq!(record.value(&Text).unwrap(), &Value::from("Alice"));
+/// assert!(record.is_parsed());
 /// ```
 ///
 /// # Thread Safety
@@ -48,12 +63,21 @@ use crate::{Codec, Error, Format, Value};
 /// `LazyRecord` is `Send + Sync` (every field is; nothing is asserted by
 /// hand). Multiple threads can safely call `value()` concurrently - only one
 /// will actually parse, others will wait and get the cached result.
-pub struct LazyRecord {
-    /// The raw bytes and format (if created from raw data).
-    raw: Option<(Bytes, Format)>,
-    /// The parsed value, populated on first access to `value()`.
-    parsed: OnceLock<Value>,
-    decoding: Mutex<()>,
+pub struct LazyRecord(Repr);
+
+/// A lazy record holds bytes (parsed on demand) or only a value; there is no
+/// state holding neither.
+enum Repr {
+    /// Bytes and their format, plus the value once a decode has succeeded.
+    Raw {
+        bytes: Bytes,
+        format: Format,
+        parsed: OnceLock<Value>,
+        /// Serializes fallible initialization (errors are not cached).
+        decoding: Mutex<()>,
+    },
+    /// A value with no byte form.
+    Parsed(Value),
 }
 
 impl LazyRecord {
@@ -61,38 +85,31 @@ impl LazyRecord {
     ///
     /// The bytes will be parsed on first call to `value()`.
     pub fn from_raw(bytes: Bytes, format: Format) -> Self {
-        Self {
-            raw: Some((bytes, format)),
+        Self(Repr::Raw {
+            bytes,
+            format,
             parsed: OnceLock::new(),
             decoding: Mutex::new(()),
-        }
+        })
     }
 
     /// Create a lazy record from a parsed value.
     ///
     /// The value is immediately available; `bytes()` will return `None`.
     pub fn from_parsed(value: Value) -> Self {
-        let lock = OnceLock::new();
-        // This cannot fail because the lock is new
-        let _ = lock.set(value);
-        Self {
-            raw: None,
-            parsed: lock,
-            decoding: Mutex::new(()),
-        }
+        Self(Repr::Parsed(value))
     }
 
     /// Create a lazy record with both raw bytes and parsed value.
     ///
     /// Useful when you've already parsed and want to cache both.
     pub fn from_both(bytes: Bytes, format: Format, value: Value) -> Self {
-        let lock = OnceLock::new();
-        let _ = lock.set(value);
-        Self {
-            raw: Some((bytes, format)),
-            parsed: lock,
+        Self(Repr::Raw {
+            bytes,
+            format,
+            parsed: OnceLock::from(value),
             decoding: Mutex::new(()),
-        }
+        })
     }
 
     /// Get the value, parsing if necessary.
@@ -106,90 +123,86 @@ impl LazyRecord {
     ///
     /// # Errors
     ///
-    /// Returns an error if the codec fails to parse the bytes, or (with a
-    /// record that somehow holds neither bytes nor a value) an `Error::Store`
-    /// from the `lazy_record` store. Every public constructor supplies one of
-    /// the two, so the latter is unreachable through this API. This method
+    /// Returns the codec's error if it fails to parse the bytes. This method
     /// does not panic.
     pub fn value(&self, codec: &dyn Codec) -> Result<&Value, Error> {
-        // Fast path: already parsed
-        if let Some(v) = self.parsed.get() {
-            return Ok(v);
-        }
-
-        // Serialize fallible initialization; errors are not cached. A later call
-        // can retry with another codec. A panicked decoder publishes no value.
-        let _guard = self.decoding.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(value) = self.parsed.get() {
+        let (bytes, format, parsed, decoding) = match &self.0 {
+            Repr::Parsed(value) => return Ok(value),
+            Repr::Raw {
+                bytes,
+                format,
+                parsed,
+                decoding,
+            } => (bytes, format, parsed, decoding),
+        };
+        if let Some(value) = parsed.get() {
             return Ok(value);
         }
-        // Slow path: need to parse
-        let (bytes, format) = self.raw.as_ref().ok_or_else(|| {
-            Error::store(
-                "lazy_record",
-                "value",
-                "LazyRecord has no raw data to parse",
-            )
-        })?;
-
+        // Serialize fallible initialization; errors are not cached. A later call
+        // can retry with another codec. A panicked decoder publishes no value.
+        let _guard = decoding.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(value) = parsed.get() {
+            return Ok(value);
+        }
         let value = codec.decode(bytes, format)?;
-
-        // Try to set the value. If another thread beat us, use their value.
-        // OnceLock::set returns Err(value) if already set, so we ignore the error.
-        let _ = self.parsed.set(value);
-
-        // Now it's definitely set
-        Ok(self.parsed.get().expect("just set"))
+        Ok(parsed.get_or_init(|| value))
     }
 
     /// Get the value if already parsed, without triggering parsing.
     ///
     /// Returns `None` if the value hasn't been parsed yet.
     pub fn value_if_parsed(&self) -> Option<&Value> {
-        self.parsed.get()
+        match &self.0 {
+            Repr::Raw { parsed, .. } => parsed.get(),
+            Repr::Parsed(value) => Some(value),
+        }
     }
 
     /// Get the raw bytes if available.
     ///
     /// Returns `None` if the record was created from a parsed value only.
     pub fn bytes(&self) -> Option<&Bytes> {
-        self.raw.as_ref().map(|(b, _)| b)
+        match &self.0 {
+            Repr::Raw { bytes, .. } => Some(bytes),
+            Repr::Parsed(_) => None,
+        }
     }
 
     /// Get the format hint if available.
     ///
     /// Returns `None` if the record was created from a parsed value only.
     pub fn format(&self) -> Option<&Format> {
-        self.raw.as_ref().map(|(_, f)| f)
+        match &self.0 {
+            Repr::Raw { format, .. } => Some(format),
+            Repr::Parsed(_) => None,
+        }
     }
 
     /// Check if the value has been parsed.
     pub fn is_parsed(&self) -> bool {
-        self.parsed.get().is_some()
+        self.value_if_parsed().is_some()
     }
 
     /// Check if raw bytes are available.
     pub fn has_bytes(&self) -> bool {
-        self.raw.is_some()
+        matches!(self.0, Repr::Raw { .. })
     }
 
     /// Convert to a `Record`, consuming this lazy record.
     ///
     /// If parsed, returns `Record::Parsed`. Otherwise returns `Record::Raw`.
-    /// A record holding neither (unreachable through the public
-    /// constructors) is an `Error::Store` rather than a fabricated
-    /// `Parsed(Null)`.
-    pub fn into_record(self) -> Result<crate::Record, Error> {
-        if let Some(value) = self.parsed.into_inner() {
-            Ok(crate::Record::Parsed(value))
-        } else if let Some((bytes, format)) = self.raw {
-            Ok(crate::Record::Raw { bytes, format })
-        } else {
-            Err(Error::store(
-                "lazy_record",
-                "into_record",
-                "LazyRecord holds neither bytes nor a value",
-            ))
+    pub fn into_record(self) -> crate::Record {
+        match self.0 {
+            Repr::Parsed(value) => crate::Record::Parsed(value),
+            Repr::Raw {
+                bytes,
+                format,
+                parsed,
+                ..
+            } => match parsed.into_inner() {
+                Some(value) => crate::Record::Parsed(value),
+                None => crate::Record::Raw { bytes, format },
+            },
         }
     }
 }
@@ -197,24 +210,27 @@ impl LazyRecord {
 impl std::fmt::Debug for LazyRecord {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LazyRecord")
-            .field("has_bytes", &self.raw.is_some())
-            .field("bytes_len", &self.raw.as_ref().map(|(b, _)| b.len()))
-            .field("format", &self.raw.as_ref().map(|(_, f)| f))
-            .field("is_parsed", &self.parsed.get().is_some())
+            .field("has_bytes", &self.has_bytes())
+            .field("bytes_len", &self.bytes().map(Bytes::len))
+            .field("format", &self.format())
+            .field("is_parsed", &self.is_parsed())
             .finish()
     }
 }
 
 impl Clone for LazyRecord {
     fn clone(&self) -> Self {
-        let parsed = OnceLock::new();
-        if let Some(value) = self.parsed.get() {
-            let _ = parsed.set(value.clone());
-        }
-        Self {
-            raw: self.raw.clone(),
-            parsed,
-            decoding: Mutex::new(()),
+        match &self.0 {
+            Repr::Parsed(value) => Self::from_parsed(value.clone()),
+            Repr::Raw {
+                bytes,
+                format,
+                parsed,
+                ..
+            } => match parsed.get() {
+                Some(value) => Self::from_both(bytes.clone(), format.clone(), value.clone()),
+                None => Self::from_raw(bytes.clone(), format.clone()),
+            },
         }
     }
 }
@@ -310,21 +326,13 @@ mod tests {
     fn into_record_works() {
         // Unparsed -> Raw
         let record = LazyRecord::from_raw(Bytes::from_static(b"data"), Format::OCTET_STREAM);
-        let converted = record.into_record().unwrap();
+        let converted = record.into_record();
         assert!(matches!(converted, crate::Record::Raw { .. }));
 
         // Parsed -> Parsed
         let record = LazyRecord::from_parsed(Value::from("test"));
-        let converted = record.into_record().unwrap();
+        let converted = record.into_record();
         assert!(matches!(converted, crate::Record::Parsed(_)));
-
-        // Neither (constructible only inside the crate) -> error, not Null
-        let empty = LazyRecord {
-            raw: None,
-            parsed: OnceLock::new(),
-            decoding: Mutex::new(()),
-        };
-        assert!(matches!(empty.into_record(), Err(Error::Store { .. })));
     }
 
     #[test]
@@ -419,7 +427,7 @@ mod tests {
         assert!(record.is_parsed());
 
         // into_record should return Parsed since it's been parsed
-        let converted = record.into_record().unwrap();
+        let converted = record.into_record();
         assert!(matches!(converted, crate::Record::Parsed(_)));
     }
 
@@ -454,12 +462,7 @@ mod tests {
         let codec = TestJsonCodec;
         assert!(record.value(&codec).is_err());
         assert!(!record.is_parsed());
-        // A record without bytes and without a value reports a store error.
-        let empty = LazyRecord {
-            raw: None,
-            parsed: OnceLock::new(),
-            decoding: Mutex::new(()),
-        };
-        assert!(matches!(empty.value(&codec), Err(Error::Store { .. })));
+        // A later call retries.
+        assert!(record.value(&codec).is_err());
     }
 }

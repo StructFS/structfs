@@ -253,12 +253,12 @@ impl ErrorKind {
         }
     }
 
-    /// Parse a spec 07 error `type`, including the legacy aliases.
+    /// Parse a spec 07 error `type`; unknown types are [`ErrorKind::Other`].
     pub fn from_wire(name: &str) -> Self {
         match name {
             "not_found" => ErrorKind::NotFound,
             "no_route" => ErrorKind::NoRoute,
-            "forbidden" | "not_readable" | "not_writable" => ErrorKind::PermissionDenied,
+            "forbidden" => ErrorKind::PermissionDenied,
             "conflict" => ErrorKind::Conflict,
             "invalid_argument" => ErrorKind::InvalidArgument,
             "unavailable" => ErrorKind::Overloaded,
@@ -441,12 +441,13 @@ impl ErrorParts {
     }
 }
 
-/// Build an error response with the spec's error taxonomy.
-pub fn err_response(error_type: &str, message: &str, retryable: bool) -> Value {
+/// An error response of `kind`: its wire type and retryability come from
+/// the taxonomy, so the two can never disagree.
+fn err_response(kind: ErrorKind, message: &str) -> Value {
     let mut error = BTreeMap::new();
-    error.insert("type".to_string(), Value::from(error_type));
+    error.insert("type".to_string(), Value::from(kind.wire()));
     error.insert("message".to_string(), Value::from(message));
-    error.insert("retryable".to_string(), Value::Bool(retryable));
+    error.insert("retryable".to_string(), Value::Bool(kind.retryable()));
     let mut map = BTreeMap::new();
     map.insert("result".to_string(), Value::from("error"));
     map.insert("error".to_string(), Value::Map(error));
@@ -468,7 +469,7 @@ pub fn error_to_response(error: &Error) -> Value {
         ErrorKind::NotFound | ErrorKind::NoRoute => error.to_string(),
         _ => parts.message.clone(),
     };
-    let mut response = err_response(parts.kind.wire(), &message, parts.kind.retryable());
+    let mut response = err_response(parts.kind, &message);
     if let Value::Map(root) = &mut response {
         if let Some(Value::Map(fields)) = root.get_mut("error") {
             if let Some(path) = &parts.path {
@@ -488,13 +489,22 @@ pub fn error_to_response(error: &Error) -> Value {
     response
 }
 
+/// A response that does not follow the server protocol's shape. The
+/// callee's answer failed to decode — a codec failure (status -9, wire
+/// `store_error`, label `codec`), not a state conflict and not the
+/// caller's mistake.
+fn malformed(message: &str) -> Error {
+    Error::Codec {
+        kind: CodecErrorKind::TypeMismatch,
+        operation: structfs_core_store::CodecOperation::Decode,
+        format: structfs_core_store::Format::VALUE,
+        message: format!("malformed server-protocol response: {message}"),
+    }
+}
+
 fn decode_error(map: &BTreeMap<String, Value>) -> Error {
     let Some(Value::Map(fields)) = map.get("error") else {
-        return Error::store(
-            "server_protocol",
-            "call",
-            "malformed error response".to_string(),
-        );
+        return malformed("an error response without an error map");
     };
     let kind = match fields.get("type") {
         Some(Value::String(t)) => ErrorKind::from_wire(t),
@@ -536,13 +546,7 @@ fn decode_error(map: &BTreeMap<String, Value>) -> Error {
 pub fn decode_read_response(response: Value) -> Result<Option<Value>, Error> {
     let map = match response {
         Value::Map(map) => map,
-        _ => {
-            return Err(Error::store(
-                "server_protocol",
-                "read",
-                "response is not a map",
-            ))
-        }
+        _ => return Err(malformed("not a map")),
     };
     match map.get("result") {
         Some(Value::String(result)) if result == "ok" => match map.get("present") {
@@ -550,10 +554,10 @@ pub fn decode_read_response(response: Value) -> Result<Option<Value>, Error> {
                 .get("value")
                 .cloned()
                 .map(Some)
-                .ok_or_else(|| Error::conflict("present response missing value")),
+                .ok_or_else(|| malformed("present without a value")),
             Some(Value::Bool(false)) if !map.contains_key("value") => Ok(None),
-            Some(_) => Err(Error::conflict("invalid response presence")),
-            None => Err(Error::conflict("response missing presence")),
+            Some(_) => Err(malformed("invalid presence")),
+            None => Err(malformed("a read answer without presence")),
         },
         _ => Err(decode_error(&map)),
     }
@@ -563,22 +567,12 @@ pub fn decode_read_response(response: Value) -> Result<Option<Value>, Error> {
 pub fn decode_write_response(response: Value) -> Result<Path, Error> {
     let map = match response {
         Value::Map(map) => map,
-        _ => {
-            return Err(Error::store(
-                "server_protocol",
-                "write",
-                "response is not a map",
-            ))
-        }
+        _ => return Err(malformed("not a map")),
     };
     match map.get("result") {
         Some(Value::String(result)) if result == "ok" => match map.get("path") {
             Some(Value::String(path)) => Ok(Path::parse(path)?),
-            _ => Err(Error::store(
-                "server_protocol",
-                "write",
-                "ok response missing path",
-            )),
+            _ => Err(malformed("a write acknowledgement without a path")),
         },
         _ => Err(decode_error(&map)),
     }
@@ -626,6 +620,42 @@ pub(crate) mod tests {
             ("present".into(), true.into()),
         ]));
         assert!(decode_read_response(invalid).is_err());
+    }
+
+    /// A response that breaks the protocol's shape is the callee's codec
+    /// failure — never a conflict a caller might retry around.
+    #[test]
+    fn malformed_responses_are_codec_errors() {
+        let ok = |extra: &[(&str, Value)]| {
+            let mut map = BTreeMap::from([("result".to_string(), Value::from("ok"))]);
+            for (k, v) in extra {
+                map.insert(k.to_string(), v.clone());
+            }
+            Value::Map(map)
+        };
+        let error_without_map = Value::Map(BTreeMap::from([(
+            "result".to_string(),
+            Value::from("error"),
+        )]));
+        for read in [
+            Value::from("not a map"),
+            ok(&[]),
+            ok(&[("present", Value::Bool(true))]),
+            ok(&[("present", Value::from("yes"))]),
+            error_without_map.clone(),
+        ] {
+            let error = decode_read_response(read.clone()).unwrap_err();
+            assert_eq!(ErrorKind::of(&error), ErrorKind::Codec, "{read:?}: {error}");
+            assert_eq!(ErrorKind::of(&error).label(), "codec");
+        }
+        for write in [Value::from(3i64), ok(&[]), error_without_map] {
+            let error = decode_write_response(write.clone()).unwrap_err();
+            assert_eq!(
+                ErrorKind::of(&error),
+                ErrorKind::Codec,
+                "{write:?}: {error}"
+            );
+        }
     }
 
     #[test]
@@ -727,10 +757,8 @@ pub(crate) mod tests {
             ErrorKind::InvalidArgument.status(),
             status::INVALID_ARGUMENT
         );
-        assert_eq!(
-            ErrorKind::from_wire("not_readable"),
-            ErrorKind::PermissionDenied
-        );
+        // The pre-0.5 aliases are gone: an unknown type is `store_error`.
+        assert_eq!(ErrorKind::from_wire("not_readable"), ErrorKind::Other);
         for code in -10..=-1 {
             let kind = ErrorKind::from_status(code).expect("every spec 11 error status");
             assert_eq!(kind.status(), code);

@@ -6,6 +6,46 @@ use tempfile::TempDir;
 use super::handles::{parse_handle_operation, HandleOperation};
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn confine_path_applies_the_rooted_rule() {
+    use std::os::unix::fs::symlink;
+    let root = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let canonical = std::fs::canonicalize(root.path()).unwrap();
+    std::fs::create_dir(root.path().join("real")).unwrap();
+    symlink(root.path().join("real"), root.path().join("alias")).unwrap();
+    symlink(out.path().join("absent"), root.path().join("dangling")).unwrap();
+    symlink(out.path(), root.path().join("out")).unwrap();
+    symlink(root.path().join("loop-b"), root.path().join("loop-a")).unwrap();
+    symlink(root.path().join("loop-a"), root.path().join("loop-b")).unwrap();
+
+    assert_eq!(
+        confine_path(root.path(), "alias/new.txt").unwrap(),
+        canonical.join("real/new.txt")
+    );
+    let absolute = canonical.join("new.txt");
+    assert_eq!(
+        confine_path(root.path(), absolute.to_str().unwrap()).unwrap(),
+        absolute
+    );
+    for outside in ["dangling", "dangling/x", "out/x", "/etc/hosts"] {
+        assert!(
+            matches!(
+                confine_path(root.path(), outside),
+                Err(Error::PermissionDenied { .. })
+            ),
+            "{outside}"
+        );
+    }
+    // A loop is propagated as an error, not treated as missing.
+    assert!(matches!(
+        confine_path(root.path(), "loop-a/x"),
+        Err(Error::Io(_))
+    ));
+    assert!(confine_path(root.path().join("absent"), "x").is_err());
+}
+
 #[test]
 fn ids_have_one_spelling() {
     // `PathComponent::id_of` (tested in core-store) is the one parser.
@@ -173,7 +213,7 @@ fn offsets_lengths_and_position() {
     let position = handle.join(&path!("position"));
     assert_eq!(
         read(&mut store, &position),
-        Some(req(&[("position", Value::Integer(0))])),
+        Some(req(&[("position", Value::Unsigned(0))])),
         "a fresh handle starts at offset 0"
     );
     assert_eq!(
@@ -186,7 +226,7 @@ fn offsets_lengths_and_position() {
     );
     assert_eq!(
         read(&mut store, &position),
-        Some(req(&[("position", Value::Integer(5))]))
+        Some(req(&[("position", Value::Unsigned(5))]))
     );
 
     write(&mut store, &handle.join(&path!("at/3")), s("XXX")).unwrap();
@@ -307,7 +347,7 @@ fn handle_meta_and_listing_are_ordered() {
     let Some(Value::Map(meta)) = read(&mut store, &path!("handles/3/meta")) else {
         panic!("expected meta")
     };
-    assert_eq!(meta.get("size"), Some(&Value::Integer(7)));
+    assert_eq!(meta.get("size"), Some(&Value::Unsigned(7)));
     assert_eq!(meta.get("is_file"), Some(&Value::Bool(true)));
 }
 
@@ -399,9 +439,57 @@ fn parse_handle_operation_forms() {
         path!("handles/5/at/abc"),
         path!("handles/5/at/10/len/abc"),
         path!("handles/5/at"),
+        // Offsets and lengths have one spelling each.
+        path!("handles/5/at/05"),
+        path!("handles/5/at/00/len/2"),
+        path!("handles/5/at/0/len/02"),
     ] {
         assert!(parse_handle_operation(&bad).is_none(), "{bad}");
     }
+    for spelling in ["+5", "-0"] {
+        if let Ok(bad) = Path::parse(&format!("handles/5/at/{spelling}")) {
+            assert!(parse_handle_operation(&bad).is_none(), "{bad}");
+        }
+    }
+}
+
+#[test]
+fn non_canonical_offsets_are_invalid_paths() {
+    let (_dir, file) = fixture("digits", "0123456789");
+    let mut store = FsStore::new();
+    let handle = open(&mut store, os(&file), "read", Some("utf8"));
+    for bad in [path!("at/05"), path!("at/0/len/03")] {
+        assert!(
+            matches!(
+                store.read(&handle.join(&bad)),
+                Err(Error::InvalidArgument { .. })
+            ),
+            "{bad}"
+        );
+    }
+    assert_eq!(
+        read(&mut store, &handle.join(&path!("at/0/len/3"))),
+        Some(s("012"))
+    );
+}
+
+#[test]
+fn with_max_results_configures_retention() {
+    let (_dir, file) = fixture("f", "x");
+    let mut store = FsStore::new().with_max_results(1);
+    for _ in 0..3 {
+        write(&mut store, &path!("stat"), req(&[("path", os(&file))])).unwrap();
+    }
+    assert!(matches!(
+        read(&mut store, &path!("results")),
+        Some(Value::Map(m)) if matches!(m.get("items"), Some(Value::Array(items)) if items.len() == 1)
+    ));
+    assert!(read(&mut store, &path!("results/2")).is_some());
+
+    // Zero is clamped to one, so the latest answer is always readable.
+    let mut store = FsStore::new().with_max_results(0);
+    let at = write(&mut store, &path!("stat"), req(&[("path", os(&file))])).unwrap();
+    assert!(read(&mut store, &at).is_some());
 }
 
 // ---- path actions -------------------------------------------------------
@@ -665,6 +753,85 @@ fn rooted_store_rejects_symlink_escape() {
     // Unlinking the escaping symlink removes the link, not its target.
     write(&mut store, &path!("unlink"), req(&[("path", s("link"))])).unwrap();
     assert!(outside.path().join("secret").exists());
+}
+
+#[test]
+fn rooted_store_never_reports_host_paths() {
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub/f.txt"), "hello").unwrap();
+    let mut store = FsStore::rooted(dir.path()).unwrap();
+    let canonical = std::fs::canonicalize(dir.path()).unwrap();
+    let hosts = [
+        dir.path().to_string_lossy().into_owned(),
+        canonical.to_string_lossy().into_owned(),
+    ];
+    let mut outputs = Vec::new();
+
+    // open + handle meta and the meta lens: root-relative paths.
+    let handle = open(&mut store, s("sub/f.txt"), "read", Some("utf8"));
+    outputs.push(handle.to_string());
+    let meta = read(&mut store, &handle.join(&path!("meta"))).unwrap();
+    assert_eq!(meta.get(&path!("path")), Some(&s("/sub/f.txt")));
+    outputs.push(format!("{meta:?}"));
+    let lens = read(&mut store, &path!("meta/handles/0/state/file"));
+    assert_eq!(lens, Some(s("/sub/f.txt")));
+    // The absolute spelling inside the root reports the same path.
+    let abs = open(&mut store, os(&canonical.join("sub/f.txt")), "read", None);
+    let abs_meta = read(&mut store, &abs.join(&path!("meta"))).unwrap();
+    assert_eq!(abs_meta.get(&path!("path")), Some(&s("/sub/f.txt")));
+
+    // stat and readdir answers, and their return paths.
+    for (action, target) in [("stat", "sub/f.txt"), ("readdir", "sub"), ("readdir", ".")] {
+        let at = write(
+            &mut store,
+            &Path::parse(action).unwrap(),
+            req(&[("path", s(target))]),
+        )
+        .unwrap();
+        outputs.push(at.to_string());
+        outputs.push(format!("{:?}", read(&mut store, &at)));
+    }
+    // Every value the store serves.
+    outputs.push(format!("{:?}", read(&mut store, &path!(""))));
+    outputs.push(format!("{:?}", read(&mut store, &path!("meta/handles/0"))));
+
+    // Errors: a missing file, a missing directory, an escape, a symlink
+    // escape, writes that fail on the OS.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/", dir.path().join("up")).unwrap();
+    for (action, fields) in [
+        ("open", vec![("path", s("missing.txt"))]),
+        (
+            "open",
+            vec![("path", s("nope/deeper.txt")), ("mode", s("write"))],
+        ),
+        ("stat", vec![("path", s("missing.txt"))]),
+        ("readdir", vec![("path", s("sub/f.txt"))]),
+        ("rmdir", vec![("path", s("sub"))]),
+        ("unlink", vec![("path", s("missing"))]),
+        ("open", vec![("path", s("../outside"))]),
+        ("open", vec![("path", s("up/etc"))]),
+        ("rmdir", vec![("path", s("."))]),
+    ] {
+        let err = write(&mut store, &Path::parse(action).unwrap(), req(&fields)).unwrap_err();
+        outputs.push(format!("{err} {err:?}"));
+    }
+
+    for output in &outputs {
+        for host in &hosts {
+            assert!(!output.contains(host.as_str()), "{output} leaks {host}");
+        }
+    }
+}
+
+#[test]
+fn unrooted_store_reports_os_paths() {
+    let (_dir, file) = fixture("f", "x");
+    let mut store = FsStore::new();
+    let handle = open(&mut store, os(&file), "read", None);
+    let meta = read(&mut store, &handle.join(&path!("meta"))).unwrap();
+    assert_eq!(meta.get(&path!("path")), Some(&os(&file)));
 }
 
 #[test]
@@ -1029,7 +1196,7 @@ fn meta_lens_describes_handles() {
     };
     assert_eq!(state.get("mode"), Some(&s("read")));
     assert_eq!(state.get("encoding"), Some(&s("utf8")));
-    assert_eq!(state.get("position"), Some(&Value::Integer(0)));
+    assert_eq!(state.get("position"), Some(&Value::Unsigned(0)));
     assert_eq!(state.get("file"), Some(&os(&file)));
     for key in ["position", "encoding", "close", "content", "at", "meta"] {
         assert!(handle.contains_key(key), "{key}");
@@ -1068,7 +1235,7 @@ fn meta_lens_describes_handles() {
     };
     assert_eq!(position.get("readable"), Some(&Value::Bool(true)));
     assert_eq!(position.get("writable"), Some(&Value::Bool(true)));
-    assert_eq!(position.get("value"), Some(&Value::Integer(0)));
+    assert_eq!(position.get("value"), Some(&Value::Unsigned(0)));
     assert!(position.contains_key("description"));
 
     write(
@@ -1079,7 +1246,7 @@ fn meta_lens_describes_handles() {
     .unwrap();
     assert_eq!(
         read(&mut store, &path!("meta/handles/0/position/value")),
-        Some(Value::Integer(5))
+        Some(Value::Unsigned(5))
     );
     // (sub-entry, readable, writable)
     for (sub, readable, writable) in [

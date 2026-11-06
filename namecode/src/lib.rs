@@ -368,6 +368,43 @@ mod tests {
     }
 }
 
+/// The website's specification page is SPEC.md wrapped in the page's front
+/// matter, never a hand-maintained copy.
+#[cfg(test)]
+mod site_spec {
+    const FRONT_MATTER: &str = "---\n\
+        # Generated from namecode/SPEC.md: edit that file, then run\n\
+        # `NAMECODE_BLESS_SITE=1 cargo test -p namecode site_spec`.\n\
+        layout: base.njk\n\
+        title: Specification\n\
+        templateClass: doc-page\n\
+        ---\n";
+
+    fn expected() -> String {
+        let spec = include_str!("../SPEC.md");
+        format!("{FRONT_MATTER}\n<div class=\"doc-page\">\n\n{spec}\n</div>\n")
+    }
+
+    /// The site sources are not part of the published crate, so the check
+    /// runs only in a checkout that has them.
+    #[test]
+    fn site_spec_is_generated_from_spec_md() {
+        let page = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("site/src/spec.md");
+        if std::env::var_os("NAMECODE_BLESS_SITE").is_some() {
+            std::fs::write(&page, expected()).unwrap();
+        }
+        let Ok(actual) = std::fs::read_to_string(&page) else {
+            return;
+        };
+        assert!(
+            actual == expected(),
+            "{} has drifted from SPEC.md; regenerate it with \
+             `NAMECODE_BLESS_SITE=1 cargo test -p namecode site_spec`",
+            page.display()
+        );
+    }
+}
+
 /// Test vectors from SPEC.md. If any of these break, the spec examples are stale.
 #[cfg(test)]
 mod spec_vectors {

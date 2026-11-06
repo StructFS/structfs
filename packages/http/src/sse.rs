@@ -4,7 +4,11 @@
 //! fields. CRLF, LF and CR delimit lines. A blank line dispatches data; EOF
 //! dispatches a final data event even without a trailing blank line. Empty
 //! data fields count. Errors are terminal. Frames completed before an error
-//! remain in output order.
+//! remain in output order. A UTF-8 byte order mark at the very start of the
+//! stream is skipped, per the WHATWG algorithm; anywhere else it is data.
+
+/// The UTF-8 byte order mark.
+const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
 /// One dispatched server-sent event.
 ///
@@ -98,6 +102,9 @@ pub struct SseFramer {
     reconnection_time: Option<u64>,
     skip_lf: bool,
     ended: bool,
+    /// How many leading bytes matched [`BOM`] so far, while the stream
+    /// start is still undecided; `None` once it is.
+    bom_matched: Option<usize>,
 }
 
 impl SseFramer {
@@ -114,6 +121,7 @@ impl SseFramer {
             reconnection_time: None,
             skip_lf: false,
             ended: false,
+            bom_matched: Some(0),
         }
     }
 
@@ -137,42 +145,74 @@ impl SseFramer {
             if self.ended {
                 break;
             }
-            if self.skip_lf {
-                self.skip_lf = false;
-                if byte == b'\n' {
+            if let Some(matched) = self.bom_matched {
+                if byte == BOM[matched] {
+                    // Possibly a BOM, possibly split across chunks.
+                    self.bom_matched = (matched + 1 < BOM.len()).then_some(matched + 1);
                     continue;
                 }
-            }
-            if self.size == self.limit {
-                self.ended = true;
-                self.line.clear();
-                self.data.clear();
-                output.push(Err(SseError::FrameTooLarge));
-                break;
-            }
-            self.size += 1;
-            if byte == b'\r' || byte == b'\n' {
-                self.skip_lf = byte == b'\r';
-                match self.end_line() {
-                    Ok(Some(frame)) => output.push(Ok(frame)),
-                    Ok(None) => (),
-                    Err(error) => {
-                        self.ended = true;
-                        output.push(Err(error));
-                    }
+                // Not a BOM after all: what matched so far is stream data.
+                self.bom_matched = None;
+                for &held in &BOM[..matched] {
+                    self.push_byte(held, &mut output);
                 }
-            } else {
-                self.line.push(byte);
             }
+            self.push_byte(byte, &mut output);
         }
         output
     }
 
+    /// Frame one byte of the stream (after any leading BOM).
+    fn push_byte(&mut self, byte: u8, output: &mut Vec<Result<SseFrame, SseError>>) {
+        if self.ended {
+            return;
+        }
+        if self.skip_lf {
+            self.skip_lf = false;
+            if byte == b'\n' {
+                return;
+            }
+        }
+        if self.size == self.limit {
+            self.ended = true;
+            self.line.clear();
+            self.data.clear();
+            output.push(Err(SseError::FrameTooLarge));
+            return;
+        }
+        self.size += 1;
+        if byte == b'\r' || byte == b'\n' {
+            self.skip_lf = byte == b'\r';
+            match self.end_line() {
+                Ok(Some(frame)) => output.push(Ok(frame)),
+                Ok(None) => (),
+                Err(error) => {
+                    self.ended = true;
+                    output.push(Err(error));
+                }
+            }
+        } else {
+            self.line.push(byte);
+        }
+    }
+
     /// Signal end of stream, dispatching any pending data.
     pub fn finish(&mut self) -> Vec<Result<SseFrame, SseError>> {
-        if self.ended {
-            return Vec::new();
+        // A stream that ended partway into a BOM held those bytes back.
+        let mut output = Vec::new();
+        if let Some(matched) = self.bom_matched.take() {
+            for &held in &BOM[..matched] {
+                self.push_byte(held, &mut output);
+            }
         }
+        if self.ended {
+            return output;
+        }
+        output.extend(self.finish_framing());
+        output
+    }
+
+    fn finish_framing(&mut self) -> Vec<Result<SseFrame, SseError>> {
         self.ended = true;
         if !self.line.is_empty() {
             if let Err(error) = self.end_line() {
@@ -289,6 +329,59 @@ mod tests {
             .collect();
         assert_eq!(ids, vec![Some("5"), Some(""), Some("")]);
         assert_eq!(framer.last_event_id(), Some(""));
+    }
+
+    fn data_of(frames: Vec<Result<SseFrame, SseError>>) -> Vec<String> {
+        frames.into_iter().map(|f| f.unwrap().data).collect()
+    }
+
+    #[test]
+    fn a_leading_bom_is_skipped() {
+        let mut framer = SseFramer::new(256);
+        let frames = framer.push(b"\xEF\xBB\xBFdata: a\n\n");
+        assert_eq!(data_of(frames), vec!["a"]);
+    }
+
+    #[test]
+    fn a_leading_bom_split_across_chunks_is_skipped() {
+        let mut framer = SseFramer::new(256);
+        assert!(framer.push(b"\xEF").is_empty());
+        assert!(framer.push(b"\xBB").is_empty());
+        let frames = framer.push(b"\xBFdata: a\n\n");
+        assert_eq!(data_of(frames), vec!["a"]);
+    }
+
+    #[test]
+    fn only_the_first_bom_is_skipped() {
+        // A second BOM is part of the first line's field name, so the line
+        // is not `data` and is ignored, per the specification.
+        let mut framer = SseFramer::new(256);
+        let frames = framer.push(b"\xEF\xBB\xBF\xEF\xBB\xBFdata: a\n\ndata: b\n\n");
+        assert_eq!(data_of(frames), vec!["b"]);
+
+        // Later in the stream it is ordinary data.
+        let mut framer = SseFramer::new(256);
+        let frames = framer.push("data: x\n\ndata: \u{feff}y\n\n".as_bytes());
+        assert_eq!(data_of(frames), vec!["x", "\u{feff}y"]);
+    }
+
+    #[test]
+    fn a_partial_bom_is_stream_data() {
+        // Two BOM bytes then something else: the held bytes are replayed,
+        // and they are not valid UTF-8.
+        let mut framer = SseFramer::new(256);
+        let frames = framer.push(b"\xEF\xBBdata: a\n\n");
+        assert_eq!(frames, vec![Err(SseError::InvalidUtf8)]);
+
+        // A stream that ends partway into a BOM replays it at finish.
+        let mut framer = SseFramer::new(256);
+        assert!(framer.push(b"\xEF").is_empty());
+        assert_eq!(framer.finish(), vec![Err(SseError::InvalidUtf8)]);
+
+        // A BOM-only stream is empty.
+        let mut framer = SseFramer::new(256);
+        assert!(framer.push(&BOM).is_empty());
+        assert!(framer.finish().is_empty());
     }
 
     #[test]

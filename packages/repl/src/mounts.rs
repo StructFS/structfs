@@ -19,7 +19,6 @@ use structfs_http::{BackgroundHttpBrokerStore, HttpBrokerStore, HttpClientStore}
 use structfs_json_store::{BackedStore, JsonFileBacking, JsonlFileBacking, LogStore};
 use structfs_sys::SysStore;
 
-use crate::help_store::HelpStore;
 use crate::recording_store::RecordingStore;
 use crate::repl_docs_store::ReplDocsStore;
 use crate::store_context::RegisterStore;
@@ -49,8 +48,6 @@ pub enum MountConfig {
     /// pre-0.5 name.
     #[serde(alias = "asynchttpbroker")]
     BackgroundHttpBroker,
-    /// Help/documentation store (read-only).
-    Help,
     /// System primitives (env, time, proc, fs, random) with unconfined
     /// filesystem access; see `structfs_sys::SysStore::new`.
     Sys,
@@ -83,7 +80,6 @@ impl MountConfig {
             "backgroundhttpbroker",
             "Background HTTP request broker (alias: asynchttpbroker)",
         ),
-        ("help", "The help/documentation store"),
         ("sys", "OS primitives (env, time, proc, fs, random)"),
         ("repl", "The REPL's own documentation"),
         ("registers", "Session-local named values"),
@@ -173,12 +169,11 @@ pub const DEFAULT_MOUNTS: &[DefaultMount] = &[
 
 /// Factory for creating stores from [`MountConfig`]s.
 ///
-/// This is the default factory used by `StoreContext`.
+/// This is the default factory used by `StoreContext`. Every failure is
+/// the store's own typed error (an unparseable `http` URL or a missing
+/// `recording` directory is `InvalidArgument`, ...), passed through
+/// unchanged.
 pub struct CoreReplStoreFactory;
-
-fn create_error(what: &str, e: impl std::fmt::Display) -> Error {
-    Error::store("factory", "create", format!("failed to create {what}: {e}"))
-}
 
 impl StoreFactory for CoreReplStoreFactory {
     type Config = MountConfig;
@@ -187,21 +182,146 @@ impl StoreFactory for CoreReplStoreFactory {
         Ok(match config {
             MountConfig::Memory => Box::new(MemoryStore::new()),
             MountConfig::Local { path } => Box::new(BackedStore::open(JsonFileBacking::new(path))?),
-            MountConfig::Http { url } => Box::new(HttpClientStore::new(url).map_err(Error::from)?),
-            MountConfig::HttpBroker => Box::new(
-                HttpBrokerStore::with_default_timeout()
-                    .map_err(|e| create_error("HTTP broker", e))?,
-            ),
-            MountConfig::BackgroundHttpBroker => Box::new(
-                BackgroundHttpBrokerStore::with_default_timeout()
-                    .map_err(|e| create_error("background HTTP broker", e))?,
-            ),
-            MountConfig::Help => Box::new(HelpStore::new()),
+            MountConfig::Http { url } => Box::new(HttpClientStore::new(url)?),
+            MountConfig::HttpBroker => Box::new(HttpBrokerStore::with_default_timeout()?),
+            MountConfig::BackgroundHttpBroker => {
+                Box::new(BackgroundHttpBrokerStore::with_default_timeout()?)
+            }
             MountConfig::Sys => Box::new(SysStore::new()),
             MountConfig::Repl => Box::new(ReplDocsStore::new()),
             MountConfig::Registers => Box::new(RegisterStore::new()),
             MountConfig::Log { path } => Box::new(LogStore::open(JsonlFileBacking::new(path))?),
             MountConfig::Recording { path } => Box::new(RecordingStore::open(path)?),
+        })
+    }
+
+    fn config_from_value(&self, value: Value) -> Result<MountConfig, Error> {
+        MountConfig::from_value(value)
+    }
+
+    fn config_to_value(&self, config: &MountConfig) -> Result<Value, Error> {
+        config.to_value()
+    }
+}
+
+/// A factory for a REPL that must not reach past one directory or onto
+/// the network: every mount type the REPL offers is confined to `root`.
+///
+/// | Mount type | Confined factory |
+/// |---|---|
+/// | `sys` (including the default `/ctx/sys`) | `SysStore::rooted(root)`: fs inside `root`, empty `env` and `proc/self/env`, read-only `proc/self/cwd` (see `structfs_sys::SysStore::rooted` for what it does not confine: pid, args, exe, clocks, randomness) |
+/// | `local`, `log`, `recording` | `path` is resolved by the rooted fs's own rule ([`structfs_sys::confine_path`]) — relative to `root`, or absolute only inside it — and must stay inside `root` after symlink resolution; anything else, including a path through a dangling symlink (creating through it would write wherever it points), is `PermissionDenied`. A path with a `..` component, or naming the root itself, is refused outright. Recordings never follow symlinks inside the directory. |
+/// | `http`, `httpbroker`, `backgroundhttpbroker` | `PermissionDenied`, unless [`with_network`](Self::with_network) allows them (then unconfined, as in [`CoreReplStoreFactory`]) |
+/// | `memory`, `repl`, `registers` | unchanged: they hold no host resources |
+///
+/// Checks happen when a mount is created; another process that swaps a
+/// directory for a symlink afterwards is outside this guarantee, as for
+/// `SysStore::rooted`. Build the REPL with
+/// [`StoreContext::confined`](crate::StoreContext::confined), which also
+/// skips the default broker mounts while the network is refused:
+///
+/// ```
+/// use structfs_repl::{ConfinedReplStoreFactory, ReplCore, StoreContext};
+///
+/// let root = tempfile::tempdir().unwrap();
+/// let factory = ConfinedReplStoreFactory::new(root.path()).unwrap();
+/// let core = ReplCore::with_context(StoreContext::confined(factory));
+/// # drop(core);
+/// ```
+pub struct ConfinedReplStoreFactory {
+    root: std::path::PathBuf,
+    network: bool,
+}
+
+impl ConfinedReplStoreFactory {
+    /// Confine every mount to the existing directory `root` (canonicalized),
+    /// with the network refused.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` when `root` is not an existing directory.
+    pub fn new(root: impl AsRef<std::path::Path>) -> Result<Self, Error> {
+        let root = root.as_ref();
+        let canonical = std::fs::canonicalize(root)
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or_else(|| {
+                Error::invalid_argument(format!("'{}' is not a directory", root.display()))
+            })?;
+        Ok(Self {
+            root: canonical,
+            network: false,
+        })
+    }
+
+    /// Allow (`true`) or refuse (`false`, the default) the `http` and broker
+    /// mount types. Allowed, they are as unconfined as in
+    /// [`CoreReplStoreFactory`].
+    pub fn with_network(mut self, network: bool) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// The confinement directory (canonical).
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
+    /// Whether this factory builds `config` at all (it refuses the network
+    /// types unless allowed). Paths are checked only by `create`.
+    pub fn permits(&self, config: &MountConfig) -> bool {
+        self.network
+            || !matches!(
+                config,
+                MountConfig::Http { .. }
+                    | MountConfig::HttpBroker
+                    | MountConfig::BackgroundHttpBroker
+            )
+    }
+
+    /// `raw` resolved inside the root: relative to it, or absolute inside
+    /// it, with every existing prefix's symlinks resolved.
+    fn confine(&self, raw: &str) -> Result<std::path::PathBuf, Error> {
+        use std::path::Component;
+        let requested = std::path::Path::new(raw);
+        let outside =
+            || Error::permission_denied(format!("'{raw}' is outside the confinement directory"));
+        if requested
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(outside());
+        }
+        // The rooted fs's own rule: symlinks resolved on every existing
+        // component, a dangling one refused (creating through it would
+        // write wherever it points), other failures propagated.
+        let resolved = structfs_sys::confine_path(&self.root, raw)?;
+        if resolved == self.root {
+            return Err(outside());
+        }
+        Ok(resolved)
+    }
+}
+
+impl StoreFactory for ConfinedReplStoreFactory {
+    type Config = MountConfig;
+
+    fn create(&self, config: &MountConfig) -> Result<StoreBox, Error> {
+        if !self.permits(config) {
+            return Err(Error::permission_denied(
+                "network mounts are not allowed in this REPL",
+            ));
+        }
+        Ok(match config {
+            MountConfig::Sys => Box::new(SysStore::rooted(&self.root)?),
+            MountConfig::Local { path } => Box::new(BackedStore::open(JsonFileBacking::new(
+                self.confine(path)?,
+            ))?),
+            MountConfig::Log { path } => {
+                Box::new(LogStore::open(JsonlFileBacking::new(self.confine(path)?))?)
+            }
+            MountConfig::Recording { path } => Box::new(RecordingStore::open(self.confine(path)?)?),
+            other => CoreReplStoreFactory.create(other)?,
         })
     }
 
@@ -247,7 +367,6 @@ mod tests {
                 },
             ),
             (tagged(&[("type", "httpbroker")]), MountConfig::HttpBroker),
-            (tagged(&[("type", "help")]), MountConfig::Help),
             (tagged(&[("type", "sys")]), MountConfig::Sys),
             (tagged(&[("type", "repl")]), MountConfig::Repl),
             (tagged(&[("type", "registers")]), MountConfig::Registers),
@@ -305,6 +424,9 @@ mod tests {
             Value::from("not a map"),
             Value::Map(Default::default()),
             tagged(&[("type", "unknown")]),
+            // The help store is built in: a second, unindexed one would
+            // list no topics, so it is not a mount type.
+            tagged(&[("type", "help")]),
             tagged(&[("type", "structfs"), ("url", "https://x")]),
             tagged(&[("type", "local")]),
             tagged(&[("type", "http")]),
@@ -359,7 +481,20 @@ mod tests {
             })
             .err()
             .expect("an unparseable base URL is refused");
-        assert!(!err.to_string().is_empty());
+        assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+    }
+
+    #[test]
+    fn factory_failures_keep_their_typed_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("absent");
+        let err = CoreReplStoreFactory
+            .create(&MountConfig::Recording {
+                path: missing.to_string_lossy().into_owned(),
+            })
+            .err()
+            .expect("a missing recording directory is refused");
+        assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
     }
 
     #[test]
@@ -368,7 +503,6 @@ mod tests {
             MountConfig::Memory,
             MountConfig::HttpBroker,
             MountConfig::BackgroundHttpBroker,
-            MountConfig::Help,
             MountConfig::Sys,
             MountConfig::Repl,
             MountConfig::Registers,
@@ -402,5 +536,105 @@ mod tests {
             readme.contains(&expected),
             "README default-mount table is stale; it should contain:\n{expected}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod confined_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use structfs_core_store::{path, Record, Writer};
+
+    fn log(p: &str) -> MountConfig {
+        MountConfig::Log { path: p.into() }
+    }
+    fn local(p: &str) -> MountConfig {
+        MountConfig::Local { path: p.into() }
+    }
+    fn rec(p: &str) -> MountConfig {
+        MountConfig::Recording { path: p.into() }
+    }
+
+    fn denied(result: Result<StoreBox, Error>) -> bool {
+        matches!(result, Err(Error::PermissionDenied { .. }))
+    }
+
+    #[test]
+    fn dangling_symlinks_out_of_the_root_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let factory = ConfinedReplStoreFactory::new(root.path()).unwrap();
+        for (name, config) in [
+            ("evil.jsonl", log("evil.jsonl")),
+            ("evil.json", local("evil.json")),
+            ("evil-dir", rec("evil-dir")),
+            ("evil-parent", log("evil-parent/new.jsonl")),
+        ] {
+            let target = out.path().join(format!("created-{name}"));
+            symlink(&target, root.path().join(name)).unwrap();
+            assert!(denied(factory.create(&config)), "{name}");
+            assert!(!target.exists(), "{name}");
+        }
+        // Mounting through the REPL is refused the same way, and nothing is
+        // written outside.
+        let mut ctx = crate::StoreContext::confined(factory);
+        let mounted = ctx.write(
+            &path!("ctx/mounts/x"),
+            log("evil.jsonl").to_value().unwrap(),
+        );
+        assert!(mounted.is_err());
+        assert_eq!(std::fs::read_dir(out.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn existing_symlinks_out_of_the_root_are_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        std::fs::write(out.path().join("f.jsonl"), "").unwrap();
+        std::fs::write(out.path().join("f.json"), "{}").unwrap();
+        symlink(out.path().join("f.jsonl"), root.path().join("l.jsonl")).unwrap();
+        symlink(out.path().join("f.json"), root.path().join("l.json")).unwrap();
+        symlink(out.path(), root.path().join("d")).unwrap();
+        let factory = ConfinedReplStoreFactory::new(root.path()).unwrap();
+        for config in [
+            log("l.jsonl"),
+            local("l.json"),
+            rec("d"),
+            log("d/f.jsonl"),
+            log("d/new.jsonl"),
+            log("d/a/b/new.jsonl"),
+            log(""),
+            log("."),
+            rec(&factory.root().display().to_string()),
+        ] {
+            assert!(denied(factory.create(&config)), "{config:?}");
+        }
+        // A sibling whose name extends the root's is outside it.
+        let sibling = format!("{}x/z.jsonl", factory.root().display());
+        assert!(denied(factory.create(&log(&sibling))));
+    }
+
+    #[test]
+    fn symlinks_and_absolute_paths_inside_the_root_work() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("real")).unwrap();
+        symlink(root.path().join("real"), root.path().join("alias")).unwrap();
+        let factory = ConfinedReplStoreFactory::new(root.path()).unwrap();
+        let mut store = factory.create(&log("alias/x.jsonl")).unwrap();
+        store
+            .write(&path!("append"), Record::parsed(Value::from("ok")))
+            .unwrap();
+        assert!(root.path().join("real/x.jsonl").exists());
+        let absolute = format!("{}/y.jsonl", factory.root().display());
+        assert!(factory.create(&log(&absolute)).is_ok());
+    }
+
+    #[test]
+    fn a_symlink_loop_is_an_error_not_a_mount() {
+        let root = tempfile::tempdir().unwrap();
+        symlink(root.path().join("b"), root.path().join("a")).unwrap();
+        symlink(root.path().join("a"), root.path().join("b")).unwrap();
+        let factory = ConfinedReplStoreFactory::new(root.path()).unwrap();
+        assert!(factory.create(&log("a/x.jsonl")).is_err());
     }
 }

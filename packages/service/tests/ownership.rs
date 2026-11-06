@@ -6,8 +6,12 @@ use std::{
     },
     time::Duration,
 };
-use structfs_core_store::{path, DetachedFuture, Error, MemoryStore, Record};
-use structfs_service::handles::CancelToken;
+use structfs_core_store::{
+    path, DetachedFuture, DetachedReader, DetachedWriter, Error, MemoryStore, Path, Record, Value,
+};
+use structfs_service::handles::{
+    CancelToken, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
+};
 use structfs_service::*;
 const WAIT: Duration = Duration::from_secs(2);
 fn mount(service: Arc<dyn Service>, budget: Arc<CallBudget>) -> Mount {
@@ -325,6 +329,54 @@ async fn abandoned_close_future_does_not_abandon_cleanup() {
     assert!(owner.join(WAIT).await.is_quiescent());
 }
 
+/// An asynchronous open of a remote resource, through the one owner-supervised
+/// open path (`HandleStore` under an owner): it admits — registering cleanup
+/// with the owner, charging `bytes` — before its effect, then waits for the
+/// remote side to commit. `join` counts cleanups.
+struct Allocating {
+    bytes: usize,
+    effects: Arc<AtomicUsize>,
+    cleaned: Arc<AtomicUsize>,
+    proceed: Arc<tokio::sync::Notify>,
+}
+impl HandleProtocol for Allocating {
+    type Handle = u64;
+    fn open(&self, cx: HandleCx, _: Value) -> DetachedFuture<Opened<u64>> {
+        let (bytes, effects, proceed) = (self.bytes, self.effects.clone(), self.proceed.clone());
+        Box::pin(async move {
+            cx.admit(bytes)?;
+            effects.fetch_add(1, Ordering::SeqCst);
+            // Opening the remote handle has committed and cannot be interrupted.
+            proceed.notified().await;
+            Ok(Opened::Handle(42))
+        })
+    }
+    fn read(&self, h: Arc<u64>, _: Path) -> DetachedFuture<Option<Record>> {
+        Box::pin(async move { Ok(Some(Record::parsed(Value::Unsigned(*h)))) })
+    }
+    fn write(&self, _: Arc<u64>, sub: Path, _: Record) -> DetachedFuture<Path> {
+        Box::pin(async move { Ok(sub) })
+    }
+    fn join(&self, _: Arc<u64>) -> DetachedFuture<()> {
+        let cleaned = self.cleaned.clone();
+        Box::pin(async move {
+            cleaned.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    }
+}
+fn allocating(owner: &OwnerHandle, bytes: usize) -> HandleStore<Allocating> {
+    HandleStore::with_config(
+        Allocating {
+            bytes,
+            effects: Arc::default(),
+            cleaned: Arc::default(),
+            proceed: Arc::default(),
+        },
+        HandleConfig::default().with_owner(owner.clone()),
+    )
+}
+
 #[tokio::test]
 async fn opening_a_handle_reserves_cleanup_before_dispatch_and_survives_lost_delivery() {
     let supervisor = CleanupSupervisor::new(1).unwrap();
@@ -335,33 +387,25 @@ async fn opening_a_handle_reserves_cleanup_before_dispatch_and_survives_lost_del
                 .with_retained_bytes(8),
         )
         .unwrap();
-    let h = owner.handle();
-    let released = Arc::new(AtomicUsize::new(0));
-    let cleanup_count = released.clone();
-    let (started, ready) = tokio::sync::oneshot::channel();
-    let (release, wait) = tokio::sync::oneshot::channel();
-    let caller = tokio::spawn(async move {
-        h.open(8, move |_| async move {
-            started.send(()).unwrap();
-            // Opening a remote handle has committed and cannot be interrupted.
-            wait.await.unwrap();
-            Ok((42u64, move || async move {
-                cleanup_count.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }))
-        })
-        .await
-    });
-    ready.await.unwrap();
+    let mut store = allocating(&owner.handle(), 8);
+    let probe = store.clone();
+    let probe = probe.protocol();
+    let caller = tokio::spawn(store.write_detached(&path!(""), Record::parsed(Value::Null)));
+    while probe.effects.load(Ordering::SeqCst) == 0 {
+        tokio::task::yield_now().await;
+    }
+    // The registration holds the owner's only resource slot.
     assert!(owner.handle().track(ResourceKind::Task, 0).is_err());
     caller.abort();
     let _ = caller.await;
     let report = owner.join(Duration::ZERO).await;
     assert_eq!(report.remaining.len(), 1);
     assert_eq!(report.remaining[0].bytes, 8);
-    release.send(()).unwrap();
+    assert_eq!(report.remaining[0].kind, ResourceKind::Handle);
+    // The late reply lands with the owner, which joins what it opened.
+    probe.proceed.notify_one();
     assert!(supervisor.join(WAIT).await[0].is_quiescent());
-    assert_eq!(released.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.cleaned.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -374,26 +418,24 @@ async fn owned_open_rejects_before_effect_and_delivered_handles_are_revocable() 
                 .with_retained_bytes(0),
         )
         .unwrap();
-    let effects = Arc::new(AtomicUsize::new(0));
-    let seen = effects.clone();
-    let result = denied
-        .handle()
-        .open(0, move |_| async move {
-            seen.fetch_add(1, Ordering::SeqCst);
-            Ok(((), || async { Ok(()) }))
-        })
-        .await;
-    assert!(result.is_err());
-    assert_eq!(effects.load(Ordering::SeqCst), 0);
+    let mut store = allocating(&denied.handle(), 0);
+    assert!(store
+        .write_detached(&path!(""), Record::parsed(Value::Null))
+        .await
+        .is_err());
+    assert_eq!(store.protocol().effects.load(Ordering::SeqCst), 0);
     let owner = supervisor.owner(OwnerLimits::default()).unwrap();
-    let resource = owner
-        .handle()
-        .open(0, |_| async { Ok((42, || async { Ok(()) })) })
+    let mut store = allocating(&owner.handle(), 0);
+    store.protocol().proceed.notify_one();
+    let handle = store
+        .write_detached(&path!(""), Record::parsed(Value::Null))
         .await
         .unwrap();
-    assert_eq!(resource.with(|v| *v).unwrap(), 42);
+    let read = store.read_detached(&handle).await.unwrap().unwrap();
+    assert_eq!(read.as_value(), Some(&Value::Unsigned(42)));
     assert!(owner.join(WAIT).await.is_quiescent());
-    assert!(resource.with(|v| *v).is_err());
+    assert_eq!(store.protocol().cleaned.load(Ordering::SeqCst), 1);
+    assert!(store.read_detached(&handle).await.unwrap().is_none());
 }
 
 #[tokio::test]

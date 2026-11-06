@@ -1,7 +1,7 @@
 //! Incremental native HTTP. No per-response producer task or whole-body buffer.
 //!
-//! The counterpart to the blocking [`crate::executor::BlockingHttpExecutor`]
-//! seam: [`AsyncHttpExecutor`] hands back status and headers as soon as they
+//! The counterpart to the blocking `BlockingHttpExecutor` seam (the
+//! `blocking` feature): [`AsyncHttpExecutor`] hands back status and headers as soon as they
 //! arrive, with the body still on the wire behind a pull-based
 //! [`ByteStream`].
 //!
@@ -17,7 +17,7 @@ use std::{future::Future, pin::Pin, time::Duration};
 
 use structfs_core_store::{DetachedFuture, Error};
 
-use crate::HttpRequest;
+use crate::{HttpRequest, RedirectPolicy};
 
 pub type ChunkFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Option<bytes::Bytes>, Error>> + Send + 'a>>;
@@ -67,18 +67,59 @@ pub trait AsyncHttpExecutor: Send + Sync {
 }
 
 /// Production async executor over one pooled `reqwest::Client`.
+///
+/// Requests are validated by the same builder the blocking executor uses,
+/// at the same time — when [`AsyncHttpExecutor::execute`] is called, before
+/// the returned future does any I/O — with the same errors.
+///
+/// A streamed body is unbounded by default, because streams (server-sent
+/// events, say) are long-lived; cap the total with
+/// [`AsyncReqwestExecutor::with_max_body_bytes`], or buffer a bounded body
+/// with [`StreamingResponse::read_limited`].
+///
+/// Redirects follow an explicit [`RedirectPolicy`], as for the blocking
+/// executor: same-origin only unless built with
+/// [`AsyncReqwestExecutor::with_redirect_policy`]; a refused redirect's 3xx
+/// is the response.
 #[derive(Clone)]
-pub struct AsyncReqwestExecutor(reqwest::Client);
+pub struct AsyncReqwestExecutor {
+    client: reqwest::Client,
+    max_body_bytes: Option<usize>,
+}
 
 impl AsyncReqwestExecutor {
-    /// Timeout covers response headers and body consumption.
+    /// Timeout covers response headers and body consumption. Follows only
+    /// same-origin redirects.
     pub fn new(timeout: Duration) -> Result<Self, Error> {
-        reqwest::Client::builder()
-            .timeout(timeout)
-            .build()
-            .map(Self)
-            .map_err(transport)
+        Self::with_redirect_policy(timeout, RedirectPolicy::same_origin())
     }
+
+    /// As [`new`](Self::new), with the given redirect policy.
+    pub fn with_redirect_policy(timeout: Duration, policy: RedirectPolicy) -> Result<Self, Error> {
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(policy.to_reqwest())
+            .build()
+            .map_err(transport)?;
+        Ok(Self {
+            client,
+            max_body_bytes: None,
+        })
+    }
+
+    /// Cap every response body at `max_body_bytes` in total. A declared
+    /// `Content-Length` over the cap fails the request when its head
+    /// arrives; otherwise the chunk that crosses it fails with
+    /// `ResourceLimit`, and no further chunk is pulled.
+    #[must_use]
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = Some(max_body_bytes);
+        self
+    }
+}
+
+fn body_too_large(limit: usize) -> Error {
+    crate::Error::BodyTooLarge { limit }.into()
 }
 
 /// Map a transport failure through the crate's typed error table.
@@ -97,31 +138,71 @@ impl ByteStream for ReqwestBody {
     }
 }
 
+/// A body that fails once more than `remaining` further bytes arrive.
+struct LimitedBody {
+    inner: Box<dyn ByteStream>,
+    limit: usize,
+    remaining: usize,
+}
+
+impl ByteStream for LimitedBody {
+    fn next_chunk(&mut self) -> ChunkFuture<'_> {
+        Box::pin(async move {
+            let chunk = self.inner.next_chunk().await?;
+            if let Some(chunk) = &chunk {
+                self.remaining = self
+                    .remaining
+                    .checked_sub(chunk.len())
+                    .ok_or_else(|| body_too_large(self.limit))?;
+            }
+            Ok(chunk)
+        })
+    }
+}
+
 impl AsyncHttpExecutor for AsyncReqwestExecutor {
     fn execute(&self, request: HttpRequest) -> DetachedFuture<StreamingResponse> {
-        let client = self.0.clone();
-        Box::pin(async move {
-            // Malformed or non-http(s) URLs are InvalidArgument, not transport.
-            let url = request.url().map_err(Error::from)?;
-            let mut builder = client
-                .request(request.method.into(), url)
-                .query(&request.query);
-            for (name, value) in request.headers {
-                builder = builder.header(name, value);
+        // Validate now, as the blocking executor does: malformed URLs and
+        // headers are InvalidArgument, not transport failures.
+        let prepared = match request.prepare() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                let error = Error::from(error);
+                return Box::pin(async move { Err(error) });
             }
-            if let Some(body) = request.body {
-                builder = builder.json(&body);
+        };
+        let client = self.client.clone();
+        let limit = self.max_body_bytes;
+        Box::pin(async move {
+            let mut builder = client
+                .request(prepared.method, prepared.url)
+                .headers(prepared.headers);
+            if let Some(body) = prepared.body {
+                builder = builder.body(body);
             }
             let response = builder.send().await.map_err(transport)?;
-            Ok(streaming_response(response))
+            streaming_response(response, limit)
         })
     }
 }
 
 /// Describe a response whose head has arrived, leaving its body on the
 /// transport. Header values that are not valid UTF-8 are dropped; a
-/// repeated header keeps its last value.
-fn streaming_response(response: reqwest::Response) -> StreamingResponse {
+/// repeated header keeps its last value. With a `limit`, a declared
+/// oversized body fails here and an undeclared one fails as it streams.
+fn streaming_response(
+    response: reqwest::Response,
+    limit: Option<usize>,
+) -> Result<StreamingResponse, Error> {
+    if let Some(limit) = limit {
+        let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+        if response
+            .content_length()
+            .is_some_and(|declared| declared > limit_u64)
+        {
+            return Err(body_too_large(limit));
+        }
+    }
     let status = response.status().as_u16();
     let headers = response
         .headers()
@@ -133,11 +214,19 @@ fn streaming_response(response: reqwest::Response) -> StreamingResponse {
                 .map(|v| (name.to_string(), v.to_string()))
         })
         .collect();
-    StreamingResponse {
+    let body: Box<dyn ByteStream> = Box::new(ReqwestBody(response));
+    Ok(StreamingResponse {
         status,
         headers,
-        body: Box::new(ReqwestBody(response)),
-    }
+        body: match limit {
+            Some(limit) => Box::new(LimitedBody {
+                inner: body,
+                limit,
+                remaining: limit,
+            }),
+            None => body,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -156,6 +245,11 @@ mod tests {
 
     fn reqwest_response(response: http::Response<&'static str>) -> reqwest::Response {
         reqwest::Response::from(response)
+    }
+
+    /// The head of an in-memory response, with no body limit.
+    fn unlimited(response: http::Response<&'static str>) -> StreamingResponse {
+        streaming_response(reqwest_response(response), None).unwrap()
     }
 
     /// A body delivered as fixed chunks, then an optional failure, that
@@ -219,7 +313,7 @@ mod tests {
             )
             .body("")
             .unwrap();
-        let streaming = streaming_response(reqwest_response(response));
+        let streaming = unlimited(response);
 
         assert_eq!(streaming.status, 404);
         // Names arrive lowercased from the transport.
@@ -233,7 +327,7 @@ mod tests {
     #[tokio::test]
     async fn the_transport_body_is_pulled_until_it_ends() {
         let response = http::Response::builder().body("hello body").unwrap();
-        let mut streaming = streaming_response(reqwest_response(response));
+        let mut streaming = unlimited(response);
 
         let mut collected = Vec::new();
         while let Some(chunk) = streaming.body.next_chunk().await.unwrap() {
@@ -247,17 +341,11 @@ mod tests {
     #[tokio::test]
     async fn read_limited_buffers_a_transport_body_within_the_limit() {
         let ok = http::Response::builder().body("abc").unwrap();
-        let bytes = streaming_response(reqwest_response(ok))
-            .read_limited(3)
-            .await
-            .unwrap();
+        let bytes = unlimited(ok).read_limited(3).await.unwrap();
         assert_eq!(bytes, b"abc");
 
         let over = http::Response::builder().body("abcdef").unwrap();
-        let error = streaming_response(reqwest_response(over))
-            .read_limited(3)
-            .await
-            .unwrap_err();
+        let error = unlimited(over).read_limited(3).await.unwrap_err();
         assert!(matches!(error, Error::ResourceLimit { .. }), "{error:?}");
     }
 
@@ -315,6 +403,67 @@ mod tests {
         assert!(matches!(failing(403), Error::PermissionDenied { .. }));
         assert!(matches!(failing(504), Error::DeadlineExceeded { .. }));
         assert!(matches!(failing(500), Error::Store { .. }));
+    }
+
+    #[tokio::test]
+    async fn a_body_limit_fails_the_chunk_that_crosses_it() {
+        let (body, pulled, _) = FakeBody::new(vec![Ok("abc"), Ok("de"), Ok("never pulled")]);
+        let mut limited = LimitedBody {
+            inner: Box::new(body),
+            limit: 4,
+            remaining: 4,
+        };
+        assert_eq!(limited.next_chunk().await.unwrap().unwrap(), "abc");
+        let error = limited.next_chunk().await.unwrap_err();
+        assert!(matches!(error, Error::ResourceLimit { .. }), "{error:?}");
+        assert_eq!(pulled.load(Ordering::SeqCst), 2);
+
+        // Exactly at the limit is fine, and the end passes through.
+        let (body, _, _) = FakeBody::new(vec![Ok("ab"), Ok("cd")]);
+        let mut limited = LimitedBody {
+            inner: Box::new(body),
+            limit: 4,
+            remaining: 4,
+        };
+        assert!(limited.next_chunk().await.unwrap().is_some());
+        assert!(limited.next_chunk().await.unwrap().is_some());
+        assert!(limited.next_chunk().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_body_limit_applies_to_transport_bodies() {
+        // Declared too large: refused when the head arrives.
+        let declared = http::Response::builder()
+            .header("content-length", "6")
+            .body("abcdef")
+            .unwrap();
+        let error = streaming_response(reqwest_response(declared), Some(3))
+            .err()
+            .expect("a declared oversized body is refused");
+        assert!(matches!(error, Error::ResourceLimit { .. }), "{error:?}");
+
+        // Within the limit: streamed as usual.
+        let ok = http::Response::builder().body("abc").unwrap();
+        let mut streaming = streaming_response(reqwest_response(ok), Some(3)).unwrap();
+        let mut collected = Vec::new();
+        while let Some(chunk) = streaming.body.next_chunk().await.unwrap() {
+            collected.extend_from_slice(&chunk);
+        }
+        assert_eq!(collected, b"abc");
+    }
+
+    #[tokio::test]
+    async fn malformed_headers_fail_with_the_blocking_executors_error() {
+        let executor = AsyncReqwestExecutor::new(Duration::from_secs(1))
+            .unwrap()
+            .with_max_body_bytes(1024);
+        let error = executor
+            .execute(HttpRequest::get("https://unreachable.invalid/").with_header("bad name", "v"))
+            .await
+            .err()
+            .expect("a malformed header is refused");
+        assert!(matches!(error, Error::InvalidArgument { .. }), "{error:?}");
+        assert!(error.to_string().contains("Invalid header name"), "{error}");
     }
 
     #[tokio::test]

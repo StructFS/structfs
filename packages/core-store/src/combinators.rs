@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::{Error, Path, PathPattern, Reader, Record, Value, Writer};
+use crate::{Error, Path, PathPattern, Reader, Record, Store, Value, Writer};
 
 /// A read-only view of a store: reads pass through, writes are rejected
 /// with a `PermissionDenied` error.
@@ -54,6 +54,47 @@ impl<S: Reader> Writer for ReadOnly<S> {
 /// A layered store: reads try the primary first, then fall back to the
 /// secondary; writes always go to the primary.
 ///
+/// A path the primary has wins whole: `read(p)` is the primary's value at
+/// `p` whenever the primary has one, and the fallback is consulted only on a
+/// primary miss.
+///
+/// # Writes hide the fallback beneath them
+///
+/// After a successful write at `p` (of any value, `Null` included), the
+/// fallback is never consulted at or beneath `p` again: `p`'s subtree is
+/// whatever the primary holds. So writing `Null` deletes — a key the
+/// fallback also has does not reappear — and writing a map replaces the
+/// subtree rather than letting fallback-only children show through. A fallback
+/// read of a parent leaves hidden descendants out of the listing. Because
+/// every write hides its path, `Cascade` is for stores that follow the store
+/// conventions, not action stores whose writes mean something else (an HTTP
+/// broker's request write).
+///
+/// The array rule holds for the array the cascade *shows*: a `Null` write to
+/// an element of it other than the last is `Conflict`; deleting the last
+/// hides that element and every later index of the fallback's array.
+/// Writing a *value* at an index of an array only the fallback has goes to
+/// the primary like any write: the primary then holds a map with that
+/// numeric key, and since a path the primary has wins whole, that map
+/// replaces the fallback's array in reads (rewrite the whole array to edit
+/// it in place).
+///
+/// The fallback is assumed **immutable** for the cascade's lifetime (the
+/// defaults it layers over). Tombstones are recorded only where the fallback
+/// has data at write time, so a path that gains data in a live fallback
+/// later may show through where an earlier write meant to hide it.
+///
+/// The hidden set ("tombstones") lives in memory for the `Cascade`'s lifetime
+/// (shared by its detached operations) and is not persisted. It is a trie, so
+/// every check costs the path's depth; a write records a tombstone only when
+/// the fallback has something at or beneath the path and no tombstone above
+/// already hides it, and a new tombstone absorbs the ones beneath it. Detached
+/// writes cannot probe the fallback first: they always record one for
+/// exactly the written path, without the array `Conflict` check (a detached
+/// `Null` at an inner fallback array element truncates the listed array
+/// there; later elements stay readable at their own paths but are not
+/// listed).
+///
 /// With the `async` feature, detached reads require a `DetachedShared` fallback:
 /// `Cascade::new(primary, DetachedShared::new(fallback))`. This retains access
 /// to the same fallback until a primary miss, without starting it speculatively.
@@ -65,15 +106,186 @@ impl<S: Reader> Writer for ReadOnly<S> {
 pub struct Cascade<A, B> {
     primary: A,
     fallback: B,
+    hidden: Tombstones,
+}
+
+/// What a [`Cascade`] hides of its fallback at one node.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Hidden {
+    /// The node and everything beneath it.
+    all: bool,
+    /// The node is an array whose elements from this index on are hidden
+    /// (its last elements were deleted).
+    from_index: Option<usize>,
+}
+
+/// One hidden part of a fallback subtree, relative to the read path.
+enum Hide {
+    /// A node (never the read path itself).
+    Node(Path),
+    /// The elements of the array at the path from this index on.
+    From(Path, usize),
+}
+
+/// The parts of a [`Cascade`]'s fallback it no longer reads, in a trie so
+/// every check costs the path's depth. A tombstone subsumes the ones beneath
+/// it, and is recorded only where the fallback has something to hide.
+#[derive(Clone, Default)]
+struct Tombstones(Arc<Mutex<crate::PathTrie<Hidden>>>);
+
+impl Tombstones {
+    fn lock(&self) -> std::sync::MutexGuard<'_, crate::PathTrie<Hidden>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Hide the fallback at and beneath `path`.
+    fn hide(&self, path: &Path) {
+        if self.covers(path) {
+            return;
+        }
+        let mut trie = self.lock();
+        trie.remove_subtree(path);
+        trie.insert(
+            path,
+            Hidden {
+                all: true,
+                from_index: None,
+            },
+        );
+    }
+
+    /// Hide the elements of the array at `array` from `index` on.
+    fn hide_from(&self, array: &Path, index: usize) {
+        if self.covers(&array.child(index)) {
+            return;
+        }
+        let mut trie = self.lock();
+        match trie.get_mut(array) {
+            Some(hidden) => {
+                hidden.from_index = Some(hidden.from_index.map_or(index, |n| n.min(index)));
+            }
+            None => {
+                trie.insert(
+                    array,
+                    Hidden {
+                        all: false,
+                        from_index: Some(index),
+                    },
+                );
+            }
+        }
+    }
+
+    /// Whether `path` is hidden: at or beneath a hidden node, or at or
+    /// beneath a hidden array element.
+    fn covers(&self, path: &Path) -> bool {
+        let trie = self.lock();
+        let mut node = &*trie;
+        for k in 0..=path.len() {
+            if let Some(hidden) = node.value() {
+                if hidden.all {
+                    return true;
+                }
+                let element = (k < path.len())
+                    .then(|| crate::PathComponent::index_of(&path[k]))
+                    .flatten();
+                if let (Some(from), Some(i)) = (hidden.from_index, element) {
+                    if i >= from {
+                        return true;
+                    }
+                }
+            }
+            if k == path.len() {
+                break;
+            }
+            match node.child(&path[k]) {
+                Some(child) => node = child,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    /// The hidden parts at and strictly beneath `path`, relative to it.
+    fn below(&self, path: &Path) -> Vec<Hide> {
+        let trie = self.lock();
+        let Some(node) = trie.get_subtrie(path) else {
+            return Vec::new();
+        };
+        let mut hides = Vec::new();
+        for (relative, hidden) in node.iter() {
+            if hidden.all && !relative.is_empty() {
+                hides.push(Hide::Node(relative.clone()));
+            }
+            if let Some(from) = hidden.from_index {
+                hides.push(Hide::From(relative, from));
+            }
+        }
+        hides
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// `record` (a fallback read at some path) with the `hidden` parts removed.
+/// A raw record with hidden parts cannot be edited, so it is
+/// `UnsupportedFormat`.
+fn without_hidden(record: Option<Record>, hidden: &[Hide]) -> Result<Option<Record>, Error> {
+    if hidden.is_empty() {
+        return Ok(record);
+    }
+    let Some(record) = record else {
+        return Ok(None);
+    };
+    let mut value = match record {
+        Record::Parsed(value) => value,
+        raw => return Err(Error::UnsupportedFormat(raw.format())),
+    };
+    for hide in hidden {
+        match hide {
+            Hide::Node(path) => {
+                let n = path.len() - 1;
+                match value.get_mut(&path.slice(0, n)) {
+                    Some(Value::Map(map)) => {
+                        if let Some(key) = crate::PathComponent::key_of(&path[n]) {
+                            map.remove(key.as_ref());
+                        }
+                    }
+                    Some(Value::Array(items)) => {
+                        if let Some(index) = crate::PathComponent::index_of(&path[n]) {
+                            items.truncate(index);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Hide::From(path, from) => {
+                if let Some(Value::Array(items)) = value.get_mut(path) {
+                    items.truncate(*from);
+                }
+            }
+        }
+    }
+    Ok(Some(Record::Parsed(value)))
 }
 
 impl<A, B> Cascade<A, B> {
     /// Layer `primary` over `fallback`.
     pub fn new(primary: A, fallback: B) -> Self {
-        Self { primary, fallback }
+        Self {
+            primary,
+            fallback,
+            hidden: Tombstones::default(),
+        }
     }
 
-    /// Unwrap, returning `(primary, fallback)`.
+    /// Unwrap, returning `(primary, fallback)`. The record of which fallback
+    /// paths writes have hidden is dropped.
     pub fn into_inner(self) -> (A, B) {
         (self.primary, self.fallback)
     }
@@ -81,34 +293,116 @@ impl<A, B> Cascade<A, B> {
 
 impl<A: Reader, B: Reader> Reader for Cascade<A, B> {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        match self.primary.read(from)? {
-            Some(record) => Ok(Some(record)),
-            None => self.fallback.read(from),
+        if let Some(record) = self.primary.read(from)? {
+            return Ok(Some(record));
         }
+        if self.hidden.covers(from) {
+            return Ok(None);
+        }
+        let hidden = self.hidden.below(from);
+        without_hidden(self.fallback.read(from)?, &hidden)
     }
 
     fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
-        match self.primary.read_children(from)? {
-            Some(children) => Ok(Some(children)),
-            None => self.fallback.read_children(from),
+        if let Some(children) = self.primary.read_children(from)? {
+            return Ok(Some(children));
+        }
+        if self.hidden.covers(from) {
+            return Ok(None);
+        }
+        if self.hidden.below(from).is_empty() {
+            return self.fallback.read_children(from);
+        }
+        // Project from the filtered read so the names match the listing.
+        match self.read(from)? {
+            None => Ok(None),
+            Some(record) => match record.as_value() {
+                Some(value) => Ok(Some(crate::children::names_of_value(value))),
+                None => Err(Error::UnsupportedFormat(record.format())),
+            },
         }
     }
+
     fn read_children_page(
         &mut self,
         from: &Path,
         offset: usize,
         limit: usize,
     ) -> Result<Option<crate::ChildPage>, Error> {
-        match self.primary.read_children_page(from, offset, limit)? {
-            Some(children) => Ok(Some(children)),
-            None => self.fallback.read_children_page(from, offset, limit),
+        if let Some(children) = self.primary.read_children_page(from, offset, limit)? {
+            return Ok(Some(children));
         }
+        if self.hidden.covers(from) {
+            return Ok(None);
+        }
+        if self.hidden.below(from).is_empty() {
+            return self.fallback.read_children_page(from, offset, limit);
+        }
+        crate::children::check_page_limit(limit)?;
+        self.read_children(from)?
+            .map(|names| crate::children::page_names(names, offset, limit))
+            .transpose()
     }
 }
 
-impl<A: Writer, B: Send + Sync> Writer for Cascade<A, B> {
+impl<A: Store, B: Reader> Cascade<A, B> {
+    /// What a write at `to` must hide of the fallback once it succeeds,
+    /// checking the array rule against the array the cascade shows: a `Null`
+    /// write to an element other than the last is `Conflict`.
+    fn hiding_for(&mut self, to: &Path, data: &Record) -> Result<Option<Hiding>, Error> {
+        let mut hiding = Hiding::Node;
+        if let (Some(Value::Null), Some((last, parent))) = (
+            data.as_value(),
+            to.len().checked_sub(1).map(|n| (&to[n], to.slice(0, n))),
+        ) {
+            if let Some(index) = crate::PathComponent::index_of(last) {
+                if let Some(Value::Array(items)) =
+                    self.read(&parent)?.and_then(|r| r.as_value().cloned())
+                {
+                    if index + 1 < items.len() {
+                        return Err(Error::conflict(format!(
+                            "cannot delete element {index} of an array of {}: later \
+                             elements would change address; write the whole array \
+                             without it instead",
+                            items.len()
+                        )));
+                    }
+                    if index < items.len() {
+                        hiding = Hiding::From(parent, index);
+                    }
+                }
+            }
+        }
+        if self.hidden.covers(to) {
+            return Ok(None);
+        }
+        // Only hide what the fallback has; a fallback that cannot say is
+        // assumed to have something.
+        if matches!(self.fallback.read_children(to), Ok(None)) {
+            return Ok(None);
+        }
+        Ok(Some(hiding))
+    }
+}
+
+/// How a successful write hides the fallback.
+enum Hiding {
+    /// The written path and everything beneath it.
+    Node,
+    /// The array's elements from the index on (the last was deleted).
+    From(Path, usize),
+}
+
+impl<A: Store, B: Reader> Writer for Cascade<A, B> {
     fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
-        self.primary.write(to, data)
+        let hiding = self.hiding_for(to, &data)?;
+        let written = self.primary.write(to, data)?;
+        match hiding {
+            Some(Hiding::Node) => self.hidden.hide(to),
+            Some(Hiding::From(array, index)) => self.hidden.hide_from(&array, index),
+            None => {}
+        }
+        Ok(written)
     }
 }
 
@@ -188,22 +482,41 @@ impl<S: Writer> Writer for Shared<S> {
     }
 }
 
-/// A store that redacts directly requested paths on read.
+/// A store that redacts matching paths on every read that can reach them.
 ///
-/// **Not a subtree security boundary:** matching applies to the requested path
-/// only. Reading an ancestor returns its original contents, including masked
-/// descendants. Child names remain visible. Use capability scoping to prevent
-/// unauthorized ancestor reads; do not use this wrapper to sanitize snapshots.
+/// A path matching any pattern is a *masked node*: it reads as the mask value
+/// instead of its contents, and existence is preserved (a masked node that
+/// exists reads `Some(mask)`, a missing one reads `None`). The redaction
+/// holds for every read verb and every path that reaches the node:
 ///
-/// Paths matching any pattern read back as the mask value instead of
-/// their contents; existence is preserved (a masked path that exists
-/// reads `Some(mask)`, a missing one reads `None`). Writes pass through
-/// unchanged — masking is a read-side lens, not write protection (wrap
-/// in [`ReadOnly`] for that).
+/// - **the node itself** reads as the mask;
+/// - **its descendants** read as the mask's own descendants (`None` for the
+///   default scalar mask), and `read_children`/`read_children_page` of the
+///   node list the mask's children (none for a scalar);
+/// - **its ancestors** read with the node replaced by the mask in the
+///   returned tree.
+///
+/// So the masked contents never leave the wrapper through reads *at the
+/// paths the patterns match*, and the wrapper is read-consistent. Matching
+/// is on the paths requested of this wrapper: a store that serves the same
+/// node at several paths — an [`OverlayStore`](crate::overlay_store::OverlayStore)
+/// redirect alias (`alias` to `data`), `MountStore`'s `ctx/help/<name>`
+/// redirects to `<name>/docs` — exposes it unmasked at the other paths. Add
+/// a pattern for every path that reaches the node, or wrap the store that
+/// owns the node in `Masked` *before* mounting it, so every route reaches
+/// it through the mask. What stays visible: the node's *name* (an
+/// ancestor's listing still has the key, now holding the mask) and its
+/// existence. A raw record that might contain a masked node cannot be
+/// inspected, so such a read is `Error::UnsupportedFormat`; masked stores
+/// must serve parsed records above masked nodes.
+///
+/// Writes pass through unchanged — masking is a read-side lens, not write
+/// protection (wrap in [`ReadOnly`] for that).
 ///
 /// Matching is **component-wise** via [`PathPattern`]: masking
 /// `gate/api_key` does not mask `gate/api_key_other`, which a string
-/// prefix check would.
+/// prefix check would. Map keys are matched by their address
+/// ([`PathComponent::encode`](crate::PathComponent::encode)).
 pub struct Masked<S> {
     inner: S,
     patterns: Vec<PathPattern>,
@@ -230,36 +543,127 @@ impl<S> Masked<S> {
         self.inner
     }
 
-    fn is_masked(&self, path: &Path) -> bool {
-        self.patterns.iter().any(|pattern| pattern.matches(path))
+    /// The masked node at or above `path`, as `(node, rest)`: the shortest
+    /// matching prefix and the part of `path` beneath it.
+    fn masked_node(&self, path: &Path) -> Option<(Path, Path)> {
+        (0..=path.len())
+            .map(|k| path.slice(0, k))
+            .find(|prefix| is_masked(&self.patterns, prefix))
+            .map(|node| {
+                let rest = path.slice(node.len(), path.len());
+                (node, rest)
+            })
+    }
+
+    /// What a read beneath the masked `node` shows at `rest`, provided the
+    /// inner store has `node`: the mask's own descendant.
+    fn shown(&self, rest: &Path) -> Option<Value> {
+        self.mask.get(rest).cloned()
+    }
+}
+
+fn is_masked(patterns: &[PathPattern], path: &Path) -> bool {
+    patterns.iter().any(|pattern| pattern.matches(path))
+}
+
+/// Whether some path strictly beneath `path` could match a pattern.
+fn may_mask_below(patterns: &[PathPattern], path: &Path) -> bool {
+    patterns.iter().any(|pattern| match pattern {
+        PathPattern::Exact(p) | PathPattern::Prefix(p) => {
+            p.len() > path.len() && p.has_prefix(path)
+        }
+        PathPattern::PrefixSuffix { prefix, .. } => {
+            path.has_prefix(prefix) || prefix.has_prefix(path)
+        }
+    })
+}
+
+/// Replace every masked node in `value` (read at `at`) with `mask`.
+fn redact(patterns: &[PathPattern], mask: &Value, at: &Path, value: &mut Value) {
+    let visit = |child: Path, node: &mut Value| {
+        if is_masked(patterns, &child) {
+            *node = mask.clone();
+        } else if may_mask_below(patterns, &child) {
+            redact(patterns, mask, &child, node);
+        }
+    };
+    match value {
+        Value::Map(map) => {
+            for (key, node) in map.iter_mut() {
+                visit(at.child(crate::PathComponent::encode(key)), node);
+            }
+        }
+        Value::Array(items) => {
+            for (i, node) in items.iter_mut().enumerate() {
+                visit(at.child(i), node);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `record` (read at the unmasked path `at`) with its masked descendants
+/// replaced by `mask`.
+fn redact_record(
+    patterns: &[PathPattern],
+    mask: &Value,
+    at: &Path,
+    record: Option<Record>,
+) -> Result<Option<Record>, Error> {
+    if !may_mask_below(patterns, at) {
+        return Ok(record);
+    }
+    match record {
+        None => Ok(None),
+        Some(Record::Parsed(mut value)) => {
+            redact(patterns, mask, at, &mut value);
+            Ok(Some(Record::Parsed(value)))
+        }
+        Some(raw) => Err(Error::UnsupportedFormat(raw.format())),
     }
 }
 
 impl<S: Reader> Reader for Masked<S> {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        if self.is_masked(from) {
-            // Preserve existence, redact content.
-            return Ok(self
-                .inner
-                .read(from)?
-                .map(|_| Record::parsed(self.mask.clone())));
+        if let Some((node, rest)) = self.masked_node(from) {
+            let Some(shown) = self.shown(&rest) else {
+                return Ok(None);
+            };
+            // Preserve the node's existence, redact its content.
+            return Ok(self.inner.read(&node)?.map(|_| Record::parsed(shown)));
         }
-        self.inner.read(from)
+        let record = self.inner.read(from)?;
+        redact_record(&self.patterns, &self.mask, from, record)
     }
 
     fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
-        // Child names are structure, not content; they stay visible even
-        // under a masked prefix.
+        if let Some((node, rest)) = self.masked_node(from) {
+            let Some(shown) = self.shown(&rest) else {
+                return Ok(None);
+            };
+            return Ok(self
+                .inner
+                .read(&node)?
+                .map(|_| crate::children::names_of_value(&shown)));
+        }
+        // An unmasked node keeps its names: masked children are listed,
+        // and read back as the mask.
         self.inner.read_children(from)
     }
+
     fn read_children_page(
         &mut self,
         from: &Path,
         offset: usize,
         limit: usize,
     ) -> Result<Option<crate::ChildPage>, Error> {
-        // Child names are structure, not content; they stay visible even
-        // under a masked prefix.
+        if self.masked_node(from).is_some() {
+            crate::children::check_page_limit(limit)?;
+            return self
+                .read_children(from)?
+                .map(|names| crate::children::page_names(names, offset, limit))
+                .transpose();
+        }
         self.inner.read_children_page(from, offset, limit)
     }
 }
@@ -571,6 +975,549 @@ mod tests {
         assert!(matches!(err, Error::PermissionDenied { .. }));
         assert!(err.to_string().contains("outside root"));
     }
+
+    fn value_of(store: &mut impl Reader, at: &Path) -> Option<Value> {
+        store
+            .read(at)
+            .unwrap()
+            .map(|r| r.as_value().unwrap().clone())
+    }
+
+    fn secrets() -> MapStore {
+        let mut inner = MapStore::new();
+        for (p, v) in [
+            ("g/k/sub", "deep secret"),
+            ("g/k/other", "also secret"),
+            ("g/open", "visible"),
+            ("accounts/alice/token", "secret token 1"),
+            ("accounts/bob/token", "secret token 2"),
+            ("accounts/bob/name", "Bob"),
+        ] {
+            inner
+                .write(&Path::parse(p).unwrap(), Record::parsed(Value::from(v)))
+                .unwrap();
+        }
+        inner
+    }
+
+    fn masked_secrets() -> Masked<MapStore> {
+        Masked::new(
+            secrets(),
+            vec![
+                PathPattern::exact(path!("g/k")),
+                PathPattern::prefix_suffix(path!("accounts"), path!("token")),
+            ],
+        )
+    }
+
+    #[test]
+    fn masked_redacts_every_read_that_reaches_a_masked_node() {
+        let mut masked = masked_secrets();
+        let mask = Value::from("[masked]");
+        // The node itself, and nothing beneath it.
+        assert_eq!(value_of(&mut masked, &path!("g/k")), Some(mask.clone()));
+        assert_eq!(value_of(&mut masked, &path!("g/k/sub")), None);
+        assert_eq!(masked.read_children(&path!("g/k")).unwrap(), Some(vec![]));
+        assert_eq!(masked.read_children(&path!("g/k/sub")).unwrap(), None);
+        assert_eq!(
+            masked
+                .read_children_page(&path!("g/k"), 0, 5)
+                .unwrap()
+                .unwrap()
+                .names,
+            Vec::<String>::new()
+        );
+        // Ancestors show the mask in place of the content; the name stays.
+        let g = value_of(&mut masked, &path!("g")).unwrap();
+        assert_eq!(g.get(&path!("k")), Some(&mask));
+        assert_eq!(g.get(&path!("open")), Some(&Value::from("visible")));
+        let root = value_of(&mut masked, &path!("")).unwrap();
+        assert_eq!(root.get(&path!("g/k")), Some(&mask));
+        assert_eq!(root.get(&path!("accounts/bob/token")), Some(&mask));
+        assert_eq!(
+            root.get(&path!("accounts/bob/name")),
+            Some(&Value::from("Bob"))
+        );
+        assert_eq!(
+            masked.read_children(&path!("g")).unwrap(),
+            Some(vec!["k".to_string(), "open".to_string()])
+        );
+        // No serialization of any read contains a secret.
+        for at in ["", "g", "g/k", "accounts", "accounts/alice", "accounts/bob"] {
+            let shown = format!("{:?}", value_of(&mut masked, &Path::parse(at).unwrap()));
+            assert!(!shown.contains("secret"), "{at}: {shown}");
+        }
+        crate::conformance::check_read_consistency(&mut masked, &path!(""), 8);
+    }
+
+    #[test]
+    fn masked_with_a_map_mask_serves_the_mask_tree_beneath_the_node() {
+        let mask = Value::Map([("redacted".to_string(), Value::Bool(true))].into());
+        let mut masked = Masked::with_mask(
+            secrets(),
+            vec![PathPattern::prefix(path!("g/k"))],
+            mask.clone(),
+        );
+        assert_eq!(value_of(&mut masked, &path!("g/k")), Some(mask));
+        assert_eq!(
+            value_of(&mut masked, &path!("g/k/redacted")),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(value_of(&mut masked, &path!("g/k/sub")), None);
+        assert_eq!(
+            masked.read_children(&path!("g/k")).unwrap(),
+            Some(vec!["redacted".to_string()])
+        );
+        // A missing masked node stays missing.
+        assert_eq!(value_of(&mut masked, &path!("nothing")), None);
+        crate::conformance::check_read_consistency(&mut masked, &path!(""), 8);
+    }
+
+    #[test]
+    fn masked_refuses_raw_records_that_may_hide_a_masked_node() {
+        use crate::test_support::RawMapStore;
+        let mut inner = RawMapStore::new();
+        inner
+            .write(
+                &path!("g"),
+                Record::raw(bytes::Bytes::from_static(b"{}"), crate::Format::JSON),
+            )
+            .unwrap();
+        let mut masked = Masked::new(inner, vec![PathPattern::exact(path!("g/k"))]);
+        assert!(matches!(
+            masked.read(&path!("g")),
+            Err(Error::UnsupportedFormat(_))
+        ));
+        // A raw record nowhere near a pattern passes through.
+        let mut masked = Masked::new(masked.into_inner(), vec![PathPattern::exact(path!("x"))]);
+        assert!(masked.read(&path!("g")).unwrap().unwrap().is_raw());
+    }
+
+    #[test]
+    fn masked_store_passes_the_conventions() {
+        crate::conformance::check_conventions(&mut Masked::new(
+            MapStore::new(),
+            vec![PathPattern::prefix(path!("elsewhere"))],
+        ));
+    }
+
+    fn layered() -> Cascade<MapStore, MapStore> {
+        let mut fallback = MapStore::new();
+        for (p, v) in [
+            ("k", "fallback k"),
+            ("cfg/theme", "dark"),
+            ("cfg/font", "mono"),
+            ("conformance_del/accounts/personal/from_fallback", "stale"),
+            ("conformance_replace/cfg/from_fallback", "stale"),
+        ] {
+            fallback
+                .write(&Path::parse(p).unwrap(), Record::parsed(Value::from(v)))
+                .unwrap();
+        }
+        Cascade::new(MapStore::new(), fallback)
+    }
+
+    #[test]
+    fn cascade_null_write_deletes_instead_of_revealing_the_fallback() {
+        let mut cascade = layered();
+        cascade
+            .write(&path!("k"), Record::parsed(Value::from("primary k")))
+            .unwrap();
+        cascade
+            .write(&path!("k"), Record::parsed(Value::Null))
+            .unwrap();
+        assert_eq!(value_of(&mut cascade, &path!("k")), None);
+        // Deleting a key only the fallback has hides it too.
+        cascade
+            .write(&path!("cfg/font"), Record::parsed(Value::Null))
+            .unwrap();
+        assert_eq!(value_of(&mut cascade, &path!("cfg/font")), None);
+        // ...and a fallback-served parent no longer lists it.
+        assert_eq!(
+            value_of(&mut cascade, &path!("cfg")),
+            Some(Value::Map(
+                [("theme".to_string(), Value::from("dark"))].into()
+            ))
+        );
+        assert_eq!(
+            cascade.read_children(&path!("cfg")).unwrap(),
+            Some(vec!["theme".to_string()])
+        );
+        assert_eq!(
+            cascade
+                .read_children_page(&path!("cfg"), 0, 1)
+                .unwrap()
+                .unwrap()
+                .names,
+            vec!["theme".to_string()]
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!("cfg"), 4);
+        // A later write shows again, from the primary.
+        cascade
+            .write(&path!("cfg/font"), Record::parsed(Value::from("serif")))
+            .unwrap();
+        assert_eq!(
+            value_of(&mut cascade, &path!("cfg/font")),
+            Some(Value::from("serif"))
+        );
+        // Writing a map replaces the subtree: no fallback child shows through.
+        cascade
+            .write(&path!("cfg"), Record::parsed(Value::map()))
+            .unwrap();
+        cascade
+            .write(&path!("cfg"), Record::parsed(Value::Null))
+            .unwrap();
+        assert_eq!(value_of(&mut cascade, &path!("cfg/theme")), None);
+        assert_eq!(cascade.read_children(&path!("cfg")).unwrap(), None);
+    }
+
+    #[test]
+    fn cascade_hidden_array_elements_truncate_the_fallback_listing() {
+        let mut fallback = MapStore::new();
+        fallback
+            .write(
+                &path!("items"),
+                Record::parsed(Value::from(vec!["a", "b", "c"])),
+            )
+            .unwrap();
+        let mut cascade = Cascade::new(MapStore::new(), fallback);
+        // Deleting the fallback's last elements (the primary has no `items`)
+        // hides them and every later index, so no index shifts.
+        for last in ["items/2", "items/1"] {
+            cascade
+                .write(&Path::parse(last).unwrap(), Record::parsed(Value::Null))
+                .unwrap();
+        }
+        assert_eq!(
+            value_of(&mut cascade, &path!("items")),
+            Some(Value::from(vec!["a"]))
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!("items"), 2);
+    }
+
+    #[test]
+    fn cascade_passes_the_conventions_over_a_populated_fallback() {
+        crate::conformance::check_conventions(&mut layered());
+    }
+
+    fn mem(entries: &[(&str, Value)]) -> MapStore {
+        let mut store = MapStore::new();
+        for (p, v) in entries {
+            store
+                .write(&Path::parse(p).unwrap(), Record::parsed(v.clone()))
+                .unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn cascade_inner_fallback_array_delete_follows_the_array_rule() {
+        let fallback = || mem(&[("items", Value::from(vec!["a", "b", "c"]))]);
+        let mut cascade = Cascade::new(MapStore::new(), fallback());
+        for inner in ["items/0", "items/1"] {
+            let result = cascade.write(&Path::parse(inner).unwrap(), Record::parsed(Value::Null));
+            assert!(
+                matches!(result, Err(Error::Conflict { .. })),
+                "{inner}: {result:?}"
+            );
+        }
+        assert_eq!(
+            value_of(&mut cascade, &path!("items")),
+            Some(Value::from(vec!["a", "b", "c"]))
+        );
+        // Deleting from the end works, and deleted elements stay deleted.
+        cascade
+            .write(&path!("items/2"), Record::parsed(Value::Null))
+            .unwrap();
+        cascade
+            .write(&path!("items/1"), Record::parsed(Value::Null))
+            .unwrap();
+        assert_eq!(
+            value_of(&mut cascade, &path!("items")),
+            Some(Value::from(vec!["a"]))
+        );
+        assert_eq!(value_of(&mut cascade, &path!("items/1")), None);
+        assert_eq!(value_of(&mut cascade, &path!("items/2")), None);
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 4);
+        // The conventions hold over a fallback with an array of its own.
+        crate::conformance::check_conventions(&mut Cascade::new(
+            MapStore::new(),
+            mem(&[(
+                "conformance_array/items",
+                Value::from(vec!["x", "y", "z", "w"]),
+            )]),
+        ));
+    }
+
+    #[test]
+    fn cascade_write_delete_rewrite_deep_and_map_replace() {
+        let fallback = mem(&[
+            ("cfg/theme", Value::from("dark")),
+            ("cfg/font", Value::from("mono")),
+            ("cfg/deep/x", Value::from(1i64)),
+        ]);
+        let mut cascade = Cascade::new(MapStore::new(), fallback);
+        let write = |c: &mut Cascade<MapStore, MapStore>, p: &str, v: Value| {
+            c.write(&Path::parse(p).unwrap(), Record::parsed(v))
+                .unwrap();
+        };
+        write(&mut cascade, "cfg/font", Value::from("serif"));
+        write(&mut cascade, "cfg/font", Value::Null);
+        assert_eq!(value_of(&mut cascade, &path!("cfg/font")), None);
+        write(&mut cascade, "cfg/font", Value::from("sans"));
+        assert_eq!(
+            value_of(&mut cascade, &path!("cfg/font")),
+            Some(Value::from("sans"))
+        );
+        write(&mut cascade, "cfg", Value::Null);
+        write(&mut cascade, "cfg/deep/y", Value::from(2i64));
+        assert_eq!(value_of(&mut cascade, &path!("cfg/deep/x")), None);
+        assert_eq!(value_of(&mut cascade, &path!("cfg/theme")), None);
+        write(&mut cascade, "cfg", Value::map());
+        assert_eq!(value_of(&mut cascade, &path!("cfg/deep")), None);
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+        // `cfg` absorbed the narrower tombstone at `cfg/font`.
+        assert_eq!(cascade.hidden.len(), 1);
+    }
+
+    #[test]
+    fn cascade_tombstones_are_recorded_only_where_the_fallback_has_data() {
+        // An empty fallback: nothing to hide, however many writes.
+        let mut cascade = Cascade::new(MapStore::new(), MapStore::new());
+        for i in 0..20_000usize {
+            cascade
+                .write(&path!("log").child(i), Record::parsed(Value::from(1i64)))
+                .unwrap();
+        }
+        assert_eq!(cascade.hidden.len(), 0);
+        // A populated fallback: one tombstone per hidden fallback node, and
+        // writes beneath a hidden node add none.
+        let mut cascade = Cascade::new(
+            MapStore::new(),
+            mem(&[("a/x", Value::from(1i64)), ("b", Value::from(2i64))]),
+        );
+        cascade
+            .write(&path!("a"), Record::parsed(Value::map()))
+            .unwrap();
+        for i in 0..1_000usize {
+            cascade
+                .write(&path!("a").child(i), Record::parsed(Value::from(1i64)))
+                .unwrap();
+            cascade
+                .write(&path!("c").child(i), Record::parsed(Value::from(1i64)))
+                .unwrap();
+        }
+        assert_eq!(cascade.hidden.len(), 1);
+        cascade
+            .write(&path!("b"), Record::parsed(Value::Null))
+            .unwrap();
+        assert_eq!(cascade.hidden.len(), 2);
+        assert_eq!(value_of(&mut cascade, &path!("b")), None);
+    }
+
+    #[test]
+    fn masked_matches_requested_paths_so_aliases_need_their_own_pattern() {
+        use crate::overlay_store::{OverlayStore, RedirectMode};
+        let overlay = || {
+            let mut overlay = OverlayStore::new();
+            overlay
+                .mount(path!("data"), mem(&[("key", Value::from("s3cret"))]))
+                .unwrap();
+            overlay
+                .add_redirect(path!("alias"), path!("data"), RedirectMode::ReadOnly, None)
+                .unwrap();
+            overlay
+        };
+        // The documented limitation: the alias is another path.
+        let mut masked = Masked::new(overlay(), vec![PathPattern::prefix(path!("data/key"))]);
+        assert!(format!("{:?}", value_of(&mut masked, &path!("alias"))).contains("s3cret"));
+        // A pattern per path closes it...
+        let mut masked = Masked::new(
+            overlay(),
+            vec![
+                PathPattern::prefix(path!("data/key")),
+                PathPattern::prefix(path!("alias/key")),
+            ],
+        );
+        for at in ["", "alias", "data", "alias/key"] {
+            let shown = format!("{:?}", value_of(&mut masked, &Path::parse(at).unwrap()));
+            assert!(!shown.contains("s3cret"), "{at}: {shown}");
+        }
+        // ...as does masking the owning store before mounting it.
+        let mut overlay = OverlayStore::new();
+        overlay
+            .mount(
+                path!("data"),
+                Masked::new(
+                    mem(&[("key", Value::from("s3cret"))]),
+                    vec![PathPattern::exact(path!("key"))],
+                ),
+            )
+            .unwrap();
+        overlay
+            .add_redirect(path!("alias"), path!("data"), RedirectMode::ReadOnly, None)
+            .unwrap();
+        for at in ["", "alias", "data", "alias/key"] {
+            let shown = format!("{:?}", value_of(&mut overlay, &Path::parse(at).unwrap()));
+            assert!(!shown.contains("s3cret"), "{at}: {shown}");
+        }
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn cascade_detached_null_on_a_numeric_map_key_hides_only_that_key() {
+        use crate::DetachedWriter;
+        let fallback = mem(&[
+            ("log/3", Value::from("three")),
+            ("log/4", Value::from("four")),
+            ("log/10", Value::from("ten")),
+        ]);
+        let mut cascade = Cascade::new(Shared::new(MapStore::new()), fallback);
+        cascade
+            .write_detached(&path!("log/3"), Record::parsed(Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(value_of(&mut cascade, &path!("log/3")), None);
+        assert_eq!(
+            value_of(&mut cascade, &path!("log/4")),
+            Some(Value::from("four"))
+        );
+        assert_eq!(
+            cascade.read_children(&path!("log")).unwrap(),
+            Some(vec!["10".to_string(), "4".to_string()])
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn cascade_detached_array_delete_lists_consistently() {
+        use crate::DetachedWriter;
+        let fallback = mem(&[("items", Value::from(vec!["a", "b", "c"]))]);
+        let mut cascade = Cascade::new(Shared::new(MapStore::new()), fallback);
+        cascade
+            .write_detached(&path!("items/0"), Record::parsed(Value::Null))
+            .await
+            .unwrap();
+        // The listed array is cut at the hidden element.
+        assert_eq!(
+            value_of(&mut cascade, &path!("items")),
+            Some(Value::Array(vec![]))
+        );
+        assert_eq!(
+            cascade.read_children(&path!("items")).unwrap(),
+            Some(vec![])
+        );
+        assert_eq!(
+            cascade
+                .read_children_page(&path!("items"), 0, 10)
+                .unwrap()
+                .map(|page| page.names),
+            Some(vec![])
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 4);
+    }
+
+    #[test]
+    fn cascade_null_on_a_numeric_map_key_is_a_map_delete() {
+        let fallback = mem(&[("m/1", Value::from(1i64)), ("m/2", Value::from(2i64))]);
+        let mut cascade = Cascade::new(MapStore::new(), fallback);
+        cascade
+            .write(&path!("m/1"), Record::parsed(Value::Null))
+            .unwrap();
+        assert_eq!(value_of(&mut cascade, &path!("m/1")), None);
+        assert_eq!(
+            value_of(&mut cascade, &path!("m/2")),
+            Some(Value::from(2i64))
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    #[test]
+    fn cascade_index_write_over_a_fallback_array_replaces_it_with_a_map() {
+        let fallback = mem(&[("items", Value::from(vec!["a", "b", "c"]))]);
+        let mut cascade = Cascade::new(MapStore::new(), fallback);
+        cascade
+            .write(&path!("items/2"), Record::parsed(Value::Null))
+            .unwrap();
+        cascade
+            .write(&path!("items/1"), Record::parsed(Value::Null))
+            .unwrap();
+        assert_eq!(
+            value_of(&mut cascade, &path!("items")),
+            Some(Value::from(vec!["a"]))
+        );
+        // The documented consequence of "the primary wins whole".
+        cascade
+            .write(&path!("items/1"), Record::parsed(Value::from("z")))
+            .unwrap();
+        assert_eq!(
+            value_of(&mut cascade, &path!("items")),
+            Some(Value::Map([("1".to_string(), Value::from("z"))].into()))
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn masked_detached_reads_redact_ancestors() {
+        use crate::{DetachedFuture, DetachedReader};
+        struct Detached(MapStore);
+        impl DetachedReader for Detached {
+            fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
+                let result = self.0.read(from);
+                Box::pin(async move { result })
+            }
+        }
+        let mut masked = Masked::new(
+            Detached(mem(&[("a/secret", Value::from("s3cret"))])),
+            vec![PathPattern::exact(path!("a/secret"))],
+        );
+        for p in ["", "a", "a/secret", "a/secret/x"] {
+            let read = masked
+                .read_detached(&Path::parse(p).unwrap())
+                .await
+                .unwrap();
+            assert!(!format!("{read:?}").contains("s3cret"), "{p}");
+        }
+    }
+
+    #[test]
+    fn masked_children_and_pages_of_ancestors_hide_nothing_secret() {
+        let mut masked = Masked::new(
+            mem(&[
+                ("a/secret/x", Value::from("s3cret")),
+                ("a/open", Value::from(1i64)),
+                (
+                    "list",
+                    Value::Array(vec![Value::from("s3cret"), Value::from("ok")]),
+                ),
+            ]),
+            vec![
+                PathPattern::exact(path!("a/secret")),
+                PathPattern::exact(path!("list/0")),
+            ],
+        );
+        for p in ["", "a", "a/secret", "a/secret/x", "list", "list/0"] {
+            let at = Path::parse(p).unwrap();
+            let shown = format!("{:?}", value_of(&mut masked, &at));
+            assert!(!shown.contains("s3cret"), "{p}: {shown}");
+            let names = format!("{:?}", masked.read_children(&at).unwrap());
+            assert!(!names.contains("s3cret"), "{p}: {names}");
+        }
+        let mut names = crate::ChildNames::new(masked, 10, 1000).unwrap();
+        let page = crate::ChildNames::<MapStore>::address(0, 10, &path!("a/secret"));
+        assert_eq!(
+            names
+                .read(&page.join(&path!("names")))
+                .unwrap()
+                .unwrap()
+                .as_value(),
+            Some(&Value::Array(vec![]))
+        );
+        let mut masked = names.into_inner();
+        crate::conformance::check_read_consistency(&mut masked, &path!(""), 6);
+    }
 }
 
 #[cfg(feature = "async")]
@@ -589,6 +1536,7 @@ mod detached {
     pub struct DetachedShared<S>(Arc<Mutex<S>>);
 
     impl<S> DetachedShared<S> {
+        /// Wrap a detached store for shared access; clones share it.
         pub fn new(inner: S) -> Self {
             Self(Arc::new(Mutex::new(inner)))
         }
@@ -655,15 +1603,23 @@ mod detached {
     }
     impl<S: DetachedReader> DetachedReader for Masked<S> {
         fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
-            let mask = self.is_masked(from).then(|| self.mask.clone());
+            if let Some((node, rest)) = self.masked_node(from) {
+                let Some(shown) = self.shown(&rest) else {
+                    return Box::pin(async { Ok(None) });
+                };
+                let operation = self.inner.read_detached(&node);
+                return Box::pin(
+                    async move { Ok(operation.await?.map(|_| Record::parsed(shown))) },
+                );
+            }
             let operation = self.inner.read_detached(from);
-            Box::pin(async move {
-                let record = operation.await?;
-                Ok(match mask {
-                    Some(mask) => record.map(|_| Record::parsed(mask)),
-                    None => record,
-                })
-            })
+            if !may_mask_below(&self.patterns, from) {
+                return operation;
+            }
+            let patterns = self.patterns.clone();
+            let mask = self.mask.clone();
+            let at = from.clone();
+            Box::pin(async move { redact_record(&patterns, &mask, &at, operation.await?) })
         }
     }
     impl<S: DetachedWriter> DetachedWriter for Masked<S> {
@@ -680,18 +1636,34 @@ mod detached {
         fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
             let primary = self.primary.read_detached(from);
             let mut fallback = self.fallback.clone();
+            let hidden = self.hidden.clone();
             let path = from.clone();
             Box::pin(async move {
-                match primary.await? {
-                    Some(record) => Ok(Some(record)),
-                    None => fallback.read_detached(&path).await,
+                if let Some(record) = primary.await? {
+                    return Ok(Some(record));
                 }
+                if hidden.covers(&path) {
+                    return Ok(None);
+                }
+                let below = hidden.below(&path);
+                without_hidden(fallback.read_detached(&path).await?, &below)
             })
         }
     }
     impl<A: DetachedWriter, B: Send> DetachedWriter for Cascade<A, B> {
         fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
-            self.primary.write_detached(to, data)
+            // A detached write cannot consult the fallback before it starts,
+            // so it hides exactly the written path, unconditionally. (Reads
+            // truncate a fallback array at a hidden element, so its listing
+            // never shows a shifted index.)
+            let operation = self.primary.write_detached(to, data);
+            let hidden = self.hidden.clone();
+            let to = to.clone();
+            Box::pin(async move {
+                let written = operation.await?;
+                hidden.hide(&to);
+                Ok(written)
+            })
         }
     }
 }

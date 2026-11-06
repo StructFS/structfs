@@ -29,12 +29,18 @@ wired to kv, echo, and logger service blocks. Inside it, every command
 is a store operation on the shell's namespace:
 
 ```text
-iso> write /services/kv/greeting "hello"
--> /services/kv/greeting
-iso> read /services/kv/greeting
+iso> write services/kv/greeting "hello"
+-> services/kv/greeting
+iso> read services/kv/greeting
 "hello"
-iso> read /iso/time/now
+iso> read iso/time/now
+"2026-10-06T12:34:56.789Z"
 ```
+
+Paths are relative to the block's namespace root; a leading `/` is
+accepted on input and ignored. A write echoes its result path in the
+same relative form — `services/kv/greeting` here, or a handle such as
+`iso/proc/outstanding/0` for `spawn`.
 
 The shell has no special powers — `/services/kv` works because the
 assembly wired it, and only that. Unwired paths are denied.
@@ -131,9 +137,10 @@ Inside a block, `/iso/` is the syscall surface
 | `iso/server/requests` | the mailbox — reading it *is* serving |
 | `iso/shutdown/complete` | declare your exit |
 
-POSIX-style programs get all of this through the WASI shim
-(`featherweight-wasi`), which is a guest-side compatibility layer over
-the same paths — the runtime itself has no WASI dependency
-([spec 10]({{ sites.isotope }}/spec/wasi-tower/)).
+The WASI shim core (`featherweight-wasi`) maps the preview1 syscalls
+onto these same paths — the runtime itself has no WASI dependency
+([spec 10]({{ sites.isotope }}/spec/wasi-tower/)). Today it is a Rust
+library for native blocks; running stock WASI binaries through it
+(load-time composition of preview1 imports) is not shipped yet.
 
 </div>

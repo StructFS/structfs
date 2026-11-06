@@ -16,7 +16,7 @@ use super::FsStore;
 
 /// Whether confinement resolves a final symlink component.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Final {
+pub(crate) enum Final {
     /// Operate on what the path points at (open, stat, readdir, mkdir).
     Follow,
     /// Operate on the directory entry itself (unlink, rmdir, rename).
@@ -66,74 +66,115 @@ impl FsStore {
     /// that lands outside the root with `PermissionDenied`. Components that
     /// do not exist yet may not contain `..`.
     pub(super) fn confine(&self, raw: &str, last: Final) -> Result<PathBuf, Error> {
+        match &self.root {
+            Some(root) => confine_under(root, raw, last),
+            None => Ok(PathBuf::from(raw)),
+        }
+    }
+}
+
+/// Resolve `raw` inside the canonical directory `root`: the rule
+/// [`FsStore::confine`] applies, shared with [`crate::confine_path`].
+///
+/// The walk uses `symlink_metadata`, so it drops to the parent only when an
+/// entry itself does not exist; a dangling symlink is `PermissionDenied`
+/// (its target is unknown), and any other failure (a symlink loop, a
+/// permission error) is propagated.
+pub(crate) fn confine_under(
+    root: &std::path::Path,
+    raw: &str,
+    last: Final,
+) -> Result<PathBuf, Error> {
+    let candidate = root.join(raw);
+
+    // Walk up to the deepest existing entry, remembering the missing tail.
+    let mut existing = candidate.clone();
+    let mut tail = Vec::new();
+    loop {
+        match fs::symlink_metadata(&existing) {
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                let name = match existing.components().next_back() {
+                    Some(Component::Normal(name)) => name.to_owned(),
+                    _ => {
+                        return Err(Error::invalid_argument(format!(
+                            "cannot resolve '{raw}' inside the fs root"
+                        )))
+                    }
+                };
+                tail.push(name);
+                existing = existing
+                    .parent()
+                    .ok_or_else(|| Error::invalid_argument(format!("invalid path '{raw}'")))?
+                    .to_path_buf();
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+
+    let mut resolved = if tail.is_empty() && last == Final::Entry {
+        // Resolve the parent only; keep the final entry itself.
+        match (existing.parent(), existing.components().next_back()) {
+            (Some(parent), Some(Component::Normal(name))) => fs::canonicalize(parent)?.join(name),
+            _ => fs::canonicalize(&existing)?,
+        }
+    } else {
+        fs::canonicalize(&existing).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                // A dangling symlink: its target is unknown, so it may
+                // point anywhere.
+                Error::permission_denied(format!(
+                    "'{raw}' is a dangling symlink; refusing to follow it"
+                ))
+            } else {
+                e.into()
+            }
+        })?
+    };
+    for name in tail.into_iter().rev() {
+        resolved.push(name);
+    }
+
+    if last == Final::Entry && resolved == root {
+        // rmdir/unlink/rename of the root itself would remove or move
+        // the confinement boundary.
+        Err(Error::permission_denied(format!(
+            "'{raw}' is the fs root itself"
+        )))
+    } else if resolved.starts_with(root) {
+        Ok(resolved)
+    } else {
+        Err(Error::permission_denied(format!(
+            "'{raw}' resolves outside the fs root"
+        )))
+    }
+}
+
+impl FsStore {
+    /// How a resolved OS path is reported back to the caller.
+    ///
+    /// Unrooted stores report the OS path. Rooted stores never reveal the
+    /// host location of the root: they report the path relative to it as
+    /// an absolute, `/`-separated path (`/` is the root itself, `/a/b.txt`
+    /// a file inside it), after symlink resolution.
+    pub(super) fn display_path(&self, resolved: &std::path::Path) -> String {
         let Some(root) = &self.root else {
-            return Ok(PathBuf::from(raw));
+            return resolved.to_string_lossy().into_owned();
         };
-        let candidate = root.join(raw);
-
-        // Walk up to the deepest existing entry, remembering the missing tail.
-        let mut existing = candidate.clone();
-        let mut tail = Vec::new();
-        loop {
-            match fs::symlink_metadata(&existing) {
-                Ok(_) => break,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    let name = match existing.components().next_back() {
-                        Some(Component::Normal(name)) => name.to_owned(),
-                        _ => {
-                            return Err(Error::invalid_argument(format!(
-                                "cannot resolve '{raw}' inside the fs root"
-                            )))
-                        }
-                    };
-                    tail.push(name);
-                    existing = existing
-                        .parent()
-                        .ok_or_else(|| Error::invalid_argument(format!("invalid path '{raw}'")))?
-                        .to_path_buf();
-                }
-                Err(e) => return Err(e.into()),
-            }
+        // `confine` only returns paths inside the root; were one ever not,
+        // report the root rather than a host path.
+        let relative = resolved
+            .strip_prefix(root)
+            .unwrap_or(std::path::Path::new(""));
+        let mut shown = String::new();
+        for component in relative.components() {
+            shown.push('/');
+            shown.push_str(&component.as_os_str().to_string_lossy());
         }
-
-        let mut resolved = if tail.is_empty() && last == Final::Entry {
-            // Resolve the parent only; keep the final entry itself.
-            match (existing.parent(), existing.components().next_back()) {
-                (Some(parent), Some(Component::Normal(name))) => {
-                    fs::canonicalize(parent)?.join(name)
-                }
-                _ => fs::canonicalize(&existing)?,
-            }
-        } else {
-            fs::canonicalize(&existing).map_err(|e| {
-                if e.kind() == ErrorKind::NotFound {
-                    // A dangling symlink: its target is unknown, so it may
-                    // point anywhere.
-                    Error::permission_denied(format!(
-                        "'{raw}' is a dangling symlink; refusing to follow it"
-                    ))
-                } else {
-                    e.into()
-                }
-            })?
-        };
-        for name in tail.into_iter().rev() {
-            resolved.push(name);
+        if shown.is_empty() {
+            shown.push('/');
         }
-
-        if last == Final::Entry && resolved == *root {
-            // rmdir/unlink/rename of the root itself would remove or move
-            // the confinement boundary.
-            Err(Error::permission_denied(format!(
-                "'{raw}' is the fs root itself"
-            )))
-        } else if resolved.starts_with(root) {
-            Ok(resolved)
-        } else {
-            Err(Error::permission_denied(format!(
-                "'{raw}' resolves outside the fs root"
-            )))
-        }
+        shown
     }
 
     fn os_path(
@@ -186,7 +227,7 @@ impl FsStore {
             id,
             FileHandle {
                 file,
-                path: os_path.to_string_lossy().into_owned(),
+                path: self.display_path(&os_path),
                 mode,
                 encoding,
             },

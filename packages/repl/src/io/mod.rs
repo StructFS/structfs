@@ -27,6 +27,64 @@ pub enum IoError {
 /// The REPL core calls these methods to interact with the user.
 /// Different hosts can implement this trait to provide terminal I/O,
 /// browser-based I/O, or mock I/O for testing.
+///
+/// Every type a host builds has a public constructor ([`InputLine::new`],
+/// [`Output::normal`] and friends, [`PromptConfig::new`]), so hosts can live
+/// outside this crate:
+///
+/// ```
+/// use std::collections::VecDeque;
+/// use structfs_repl::io::{InputLine, IoError, IoHost, Output, PromptConfig, Signal};
+/// use structfs_repl::{ExitReason, ReplCore};
+///
+/// /// Feeds scripted lines and records what the core prints.
+/// struct Scripted {
+///     lines: VecDeque<String>,
+///     ready: Option<InputLine>,
+///     printed: Vec<String>,
+///     prompt: PromptConfig,
+/// }
+///
+/// impl IoHost for Scripted {
+///     fn wait_for_input(&mut self) -> Result<(), IoError> {
+///         self.ready = self.lines.pop_front().map(InputLine::new);
+///         Ok(())
+///     }
+///     fn read_input(&mut self) -> Result<Option<InputLine>, IoError> {
+///         Ok(self.ready.take())
+///     }
+///     fn read_signal(&mut self) -> Result<Option<Signal>, IoError> {
+///         // Out of script: end of input.
+///         Ok(self.ready.is_none().then_some(Signal::Eof))
+///     }
+///     fn write_output(&mut self, output: Output) -> Result<(), IoError> {
+///         self.printed.push(output.text);
+///         Ok(())
+///     }
+///     fn write_prompt(&mut self, config: PromptConfig) -> Result<(), IoError> {
+///         self.prompt = config;
+///         Ok(())
+///     }
+/// }
+///
+/// let mut host = Scripted {
+///     lines: ["write @greeting \"hi\"", "read @greeting", "cd /ctx"]
+///         .map(String::from)
+///         .into(),
+///     ready: None,
+///     printed: Vec::new(),
+///     prompt: PromptConfig::new(0, "/"),
+/// };
+/// let mut core = ReplCore::new();
+/// let exit = core.run(&mut host).unwrap();
+/// assert_eq!(exit, ExitReason::Eof);
+/// assert!(host.printed.iter().any(|text| text.contains("Goodbye")));
+/// assert_eq!(host.prompt.current_path, "/ctx");
+/// assert_eq!(
+///     core.context_mut().get_register("greeting").unwrap(),
+///     Some("hi".into())
+/// );
+/// ```
 pub trait IoHost {
     /// Wait for input to become available.
     ///

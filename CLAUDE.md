@@ -56,12 +56,22 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   renamed dependencies and the facade
 - **Store conventions**: Reading a prefix returns a map of children; writing
   `Null` deletes the subtree; writing a map replaces the subtree; deep writes
-  create intermediates. Certified by `core-store`'s `conformance` module;
-  `MemoryStore` is the reference implementation
+  create intermediates. Array elements keep their addresses: `Null` deletes
+  only an array's last element (deleting another is `Conflict`; rewrite the
+  array instead). Certified by `core-store`'s `conformance` module
+  (`check_conventions` ends with a read-consistency walk); `MemoryStore` is
+  the reference implementation
 - **Key addressing**: map key `k` has exactly one address, the component
   `PathComponent::encode(k)` (`k` itself when it is a plain component);
   `PathComponent::key_of` inverts it and every `Value` path method uses it,
-  so reads, writes, deletes and `read_children` names agree
+  so reads, writes, deletes and `read_children` names agree. Array index `i`
+  (and every numeric id) is addressed only by its canonical decimal
+  (`PathComponent::id_of`: `1`, never `01`)
+- **`InvalidArgument` vs `Conflict`**: malformed whatever the store holds
+  (zero page limit, bad config, `_N_` spelling of no key, reserved name) is
+  `InvalidArgument`; does not fit current state (cursor past the end, child
+  set on a scalar, index out of bounds, name taken, redirect cycle) is
+  `Conflict`
 - **Read consistency** (every store, lenses included): if `read(p)` is a map
   (or array), each key `k` (index `i`) reads back: `read(p/k)` is `Some(v)`
   with `v == read(p)[k]`, or `read(p)[k]` is a link (a map of only `path`
@@ -72,19 +82,25 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   readable components. Lens stores build the node, then `Value::get` the
   rest of the path. Listings keyed by name are maps (name → value or
   `Reference`), never arrays of names (`ctx/mounts`, `ctx/registers`,
-  `ctx/help`). A name that would collide with a lens path is refused
-  (help `meta`/`search`, registers `docs`). Write-only action paths read as
+  `ctx/help`). A name that would collide with a lens path is refused where
+  the lens serves it: the help store refuses topics `meta`/`search` (a store
+  mounted at `/meta` is fine, it just gets no help redirect or topic), and
+  registers refuse `docs`. Write-only action paths read as
   their schema (fs `read open` == `read meta/open`). Certify with
   `conformance::check_read_consistency(store, root, depth)`; it reads
   reference targets, only inside `root` by default (`ReadConsistency`:
   `max_reads`, `resolve_outside_root`, and `link_base` — the minting
   store's mount point when checking through a mount tree)
 - **`Reader::read_children`**: Enumerate child names at a prefix (defaulted
-  from the map convention; stores can override); `read_children_page` /
-  `ChildNames` / `ChildPage` are the paged names-only projections
-- **Combinators**: `ReadOnly`, `Cascade` (layering), `Shared` (Arc<Mutex>
-  handle), `Rooted` (subtree confinement), `Masked` (component-wise read
-  redaction) in `core-store`
+  from the map convention; stores can override; a non-container has none);
+  `read_children_page` / `ChildNames` / `ChildPage` are the paged names-only
+  projections (`ChildNames` reads `{offset}/{limit}/{target}`, the target
+  spelled as one component, and the page's fields beneath it)
+- **Combinators**: `ReadOnly`, `Cascade` (layering; a write hides the
+  fallback at and beneath its path, so `Null` deletes), `Shared` (Arc<Mutex>
+  handle), `Rooted` (subtree confinement), `Masked` (component-wise
+  redaction of every read that reaches a masked path — the node, its
+  descendants, and ancestor listings) in `core-store`
 - **Append logs**: `LogStore` + `AppendBacking`/`JsonlFileBacking` in
   `json_store` — write to `append`, page with the `entries/from/{n}`
   cursor tail; `Durability::Synced` plus `recover` give explicit persistence
@@ -99,8 +115,14 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
 - **Typed errors**: Prefer `Error::NotFound`/`PermissionDenied`/`Conflict`/
   `InvalidArgument`/`Overloaded`/`DeadlineExceeded`/`ResourceLimit` over
   stringly `Error::Store`
-- **MountStore**: Routes operations to different stores based on path prefixes
-- **OverlayStore**: Mounts stores at paths, creating a unified tree
+- **MountStore**: Routes operations to different stores based on path
+  prefixes; owns `ctx/mounts` and everything beneath `ctx/help` (mounting
+  there is `InvalidArgument`)
+- **OverlayStore**: Mounts stores at paths, creating a unified tree. One
+  route per path (store vs redirect is `Conflict`); a parent's read lists
+  each readable mount or redirect beneath it as a `Reference`
+  (overlay-relative; mounted stores' own References are not rebased), and a
+  mount point always reads as present
 - **Broker pattern**: the sync HTTP broker (`HttpBrokerStore`) queues requests
   on write and executes on read; the background broker
   (`BackgroundHttpBrokerStore`) starts them on write and parks on
@@ -252,7 +274,13 @@ write /ctx/http {"method": "GET", "path": "https://example.com"}
 # Returns: /ctx/http/outstanding/0
 read /ctx/http/outstanding/0                 # RequestStatus
 read /ctx/http/outstanding/0/response/wait   # HttpResponse, once ready
+write /ctx/http/outstanding/0 null           # Release (abandons the request)
 ```
+
+Both brokers are bounded by `BrokerLimits` (256 live handles, then
+`Overloaded`; 16 requests in flight). An `http` mount (`HttpClientStore`)
+stays below its base URL: absolute, `//host` and `..` paths are
+`InvalidArgument`, and a Null write sends `DELETE`.
 
 ### The sys store
 
@@ -266,6 +294,11 @@ read /ctx/sys/proc/self/pid      # Process ID
 write /ctx/sys/fs/open {"path": "/tmp/file", "mode": "write"}  # File handles
 ```
 
+`SysStore::rooted(dir)` confines fs to `dir`, serves an empty `env`, and
+makes `proc/self/cwd` a read-only `"/"`; `SysStore::confined(fs, env)` picks
+the env (`EnvStore::allowlisted`). Embed it in the REPL with
+`ReplCore::with_context` and a factory whose `sys` mounts are rooted.
+
 ### REPL Registers
 
 Registers store command output for later use:
@@ -275,6 +308,8 @@ Registers store command output for later use:
 write *@handle "Hello"           # Dereference to use as path
 read @handle                     # Read register contents
 write *@handle/close null        # Close the handle
+write @handle null               # Delete the register (null deletes)
+cd @handle                       # read/write/ls/cd resolve @reg alike
 ```
 
 (fs handles default to base64; `"encoding": "utf8"` makes the plain string

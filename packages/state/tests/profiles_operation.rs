@@ -1,4 +1,4 @@
-#![cfg(feature = "service")]
+#![cfg(feature = "runtime")]
 use std::time::Duration;
 use structfs_service::{CleanupSupervisor, OwnerLimits};
 use structfs_state::profiles::{OperationHandle, Phase};

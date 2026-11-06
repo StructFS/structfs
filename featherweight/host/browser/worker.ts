@@ -7,7 +7,8 @@
 // loop. A null request is the shutdown signal (spec 07): the guest
 // drains, writes iso/shutdown/complete, and run() returns.
 //
-// Transcripts (spec 12) wrap the store here, at the boundary: `record`
+// Transcripts (spec 12) wrap the store at the boundary (composed by
+// block-store.ts): `record`
 // keeps every answer and ships the JSONL back with the exit message;
 // `replay` answers every operation from supplied JSONL — the channel,
 // the clock, and the entropy are then never consulted at all.
@@ -15,16 +16,16 @@
 // Works both as a browser module worker and a Node worker_thread; the
 // few lines below bridge the two message APIs.
 
+import { createBlockStore, type BlockStoreConfig } from "./block-store.ts";
 import { ChannelReceiver } from "./channel.ts";
-import { SeededSources } from "./determinism.ts";
-import { IsoStore } from "./iso-store.ts";
-import { tapStore, type SessionEvent } from "./session.ts";
-import { instantiate, type HostStore } from "./structfs-host.ts";
-import { fromJsonl, RecordingStore, ReplayingStore } from "./transcript.ts";
+import { type SessionEvent } from "./session.ts";
+import { instantiate } from "./structfs-host.ts";
 
 export interface WorkerInit {
   wasm: BufferSource;
   sab: SharedArrayBuffer;
+  /// The block's stable key: iso/self/id answers `block:{key}`.
+  block?: string;
   args: string[];
   env: Record<string, string>;
   /// Keep a transcript of the run; it arrives on the exit message.
@@ -77,20 +78,15 @@ const onMessage = (handler: (init: WorkerInit) => void): void => {
 };
 
 onMessage(async (init) => {
-  const { wasm, sab, args, env, record, replay, seek, session } = init;
+  const { wasm, sab } = init;
   try {
     const channel = new ChannelReceiver(sab);
-    const iso = new IsoStore({
-      args,
-      env,
-      ...(init.determinism === undefined
-        ? {}
-        : {
-            sources: new SeededSources(
-              init.determinism.seed,
-              init.determinism.block,
-            ),
-          }),
+    // Under replay nothing parks: every answer — the mailbox included —
+    // comes from the transcript, so the channel is never waited on. A
+    // seek's live sources are fast-forwarded past the replayed prefix.
+    const config: BlockStoreConfig = {
+      args: init.args,
+      env: init.env,
       mailbox: () => {
         const value = channel.receive();
         post({ type: "taken" });
@@ -99,36 +95,15 @@ onMessage(async (init) => {
       onResponse: (id, value) => post({ type: "response", id, value }),
       onStdio: (stream, text) => post({ type: "stdio", stream, text }),
       onLog: (level, value) => post({ type: "log", level, value }),
-    });
-
-    // Under replay nothing parks: every answer — the mailbox included —
-    // comes from the transcript, so the channel is never waited on.
-    let store: HostStore = iso;
-    let recording: RecordingStore | undefined;
-    let replaying: ReplayingStore | undefined;
-    if (replay !== undefined) {
-      const options =
-        seek === undefined
-          ? {}
-          : seek === true
-            ? { live: iso as HostStore }
-            : { until: seek, live: iso as HostStore };
-      replaying = new ReplayingStore(fromJsonl(replay), options);
-      store = replaying;
-    } else if (record === true) {
-      recording = new RecordingStore(iso);
-      store = recording;
-    }
-    if (session !== undefined) {
-      // The session tap observes the boundary as the guest sees it —
-      // outside the transcript wrapper, linked into it when one exists.
-      store = tapStore(
-        store,
-        session,
-        (event) => post({ type: "session", event }),
-        recording ?? replaying,
-      );
-    }
+      witness: (event) => post({ type: "session", event }),
+    };
+    if (init.block !== undefined) config.block = init.block;
+    if (init.record !== undefined) config.record = init.record;
+    if (init.replay !== undefined) config.replay = init.replay;
+    if (init.seek !== undefined) config.seek = init.seek;
+    if (init.session !== undefined) config.session = init.session;
+    if (init.determinism !== undefined) config.determinism = init.determinism;
+    const { iso, store, recording, replaying } = createBlockStore(config);
 
     const guest = await instantiate(wasm, store);
     const manifest = guest.manifest();

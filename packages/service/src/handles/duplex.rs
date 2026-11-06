@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use structfs_core_store::{
-    DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record, Value,
+    DetachedFuture, DetachedReader, DetachedWriter, Error, Path, PathComponent, Record, Value,
 };
 
 struct State {
@@ -199,10 +199,29 @@ impl Drop for DuplexStream {
     }
 }
 
+impl StreamReadiness {
+    /// The readiness as the stream store serves it: a map of its fields.
+    fn to_value(self) -> Value {
+        let count = |n: usize| Value::Integer(i64::try_from(n).unwrap_or(i64::MAX));
+        Value::Map(std::collections::BTreeMap::from([
+            ("readable_bytes".into(), count(self.readable_bytes)),
+            ("writable_bytes".into(), count(self.writable_bytes)),
+            ("eof".into(), Value::Bool(self.eof)),
+            ("write_closed".into(), Value::Bool(self.write_closed)),
+            ("closed".into(), Value::Bool(self.closed)),
+        ]))
+    }
+}
+
 /// Paths relative to an explicitly granted stream handle:
-/// read `rx/{max}` -> Bytes (empty means EOF), write `tx` -> Bytes;
-/// read `ready/{read|write|both}` parks; write Null to `shutdown` half-closes,
-/// write Null to the root closes. No transport creates ambient network authority.
+/// read `rx/{max}` -> Bytes (empty means EOF; `max` is a canonical decimal),
+/// write `tx` -> Bytes; read `ready/{read|write|both}` parks; write Null to
+/// `shutdown` half-closes, write Null to the root closes.
+///
+/// Reading the root returns the advisory [`StreamReadiness`] snapshot, without
+/// parking, and each of its fields reads back beneath it
+/// (`readable_bytes`, ...). Any other path reads as absent. No transport
+/// creates ambient network authority.
 #[derive(Clone)]
 pub struct StreamStore(Arc<DuplexStream>);
 impl DetachedReader for StreamStore {
@@ -213,34 +232,27 @@ impl DetachedReader for StreamStore {
             let parts: Vec<_> = path.iter().collect();
             let cancel = CancelToken::new();
             let value = match parts.as_slice() {
-                ["rx", max] => Value::Bytes(
-                    stream
-                        .read(
-                            max.parse()
-                                .map_err(|_| Error::invalid_argument("invalid read size"))?,
-                            &cancel,
-                        )
-                        .await?,
-                ),
-                ["ready", interest @ ("read" | "write" | "both")] => {
-                    let r = stream
-                        .ready(*interest != "write", *interest != "read", &cancel)
-                        .await?;
-                    Value::Map(std::collections::BTreeMap::from([
-                        (
-                            "readable_bytes".into(),
-                            Value::Integer(r.readable_bytes as i64),
-                        ),
-                        (
-                            "writable_bytes".into(),
-                            Value::Integer(r.writable_bytes as i64),
-                        ),
-                        ("eof".into(), Value::Bool(r.eof)),
-                        ("write_closed".into(), Value::Bool(r.write_closed)),
-                        ("closed".into(), Value::Bool(r.closed)),
-                    ]))
+                ["rx", max] => {
+                    let max = PathComponent::id_of(max)
+                        .and_then(|max| usize::try_from(max).ok())
+                        .ok_or_else(|| {
+                            Error::invalid_argument(format!("invalid read size '{max}'"))
+                        })?;
+                    Value::Bytes(stream.read(max, &cancel).await?)
                 }
-                _ => return Err(Error::not_found(path.clone())),
+                ["ready", interest @ ("read" | "write" | "both")] => stream
+                    .ready(*interest != "write", *interest != "read", &cancel)
+                    .await?
+                    .to_value(),
+                // The root and its fields: a non-parking readiness snapshot.
+                _ => {
+                    return Ok(stream
+                        .readiness()
+                        .to_value()
+                        .get(&path)
+                        .cloned()
+                        .map(Record::parsed))
+                }
             };
             Ok(Some(Record::parsed(value)))
         })
@@ -315,6 +327,44 @@ mod tests {
         drop(a);
         assert!(waiting.await.unwrap().closed);
         assert!(b.read(1, &CancelToken::new()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_store_root_is_readiness_and_unknown_paths_are_absent() {
+        use structfs_core_store::path;
+        let (a, b) = DuplexStream::pair(4).unwrap();
+        let (a, b) = (Arc::new(a), Arc::new(b));
+        b.write(b"ab", &CancelToken::new()).await.unwrap();
+        let mut store = a.store();
+        let read = |p: Path| {
+            let mut store = store.clone();
+            async move {
+                store
+                    .read_detached(&p)
+                    .await
+                    .map(|r| r.map(|r| r.as_value().unwrap().clone()))
+            }
+        };
+        let root = read(path!("")).await.unwrap().unwrap();
+        assert_eq!(root, a.readiness().to_value());
+        // Each listed field reads back beneath the root.
+        let Value::Map(fields) = &root else {
+            panic!("readiness is a map")
+        };
+        for (key, value) in fields {
+            let at = Path::parse(key).unwrap();
+            assert_eq!(read(at).await.unwrap().as_ref(), Some(value));
+        }
+        for absent in [path!("nope"), path!("rx"), path!("ready/sideways")] {
+            assert_eq!(read(absent).await.unwrap(), None);
+        }
+        // One spelling per read size.
+        for size in ["05", "007", "x"] {
+            let at = path!("rx").join(&Path::parse(size).unwrap());
+            assert!(matches!(read(at).await, Err(Error::InvalidArgument { .. })));
+        }
+        let bytes = store.read_detached(&path!("rx/2")).await.unwrap().unwrap();
+        assert_eq!(bytes.as_value(), Some(&Value::Bytes(b"ab".to_vec())));
     }
 
     #[tokio::test]

@@ -2,6 +2,7 @@ use nu_ansi_term::{Color, Style};
 use reedline::{Highlighter, StyledText};
 
 use crate::command_table::{self, ArgKind};
+use crate::commands::write_value_start;
 
 /// Syntax highlighter for the REPL, driven by the command table.
 pub struct ReplHighlighter;
@@ -26,14 +27,30 @@ impl Highlighter for ReplHighlighter {
             return styled;
         }
 
+        // A capture prefix (`@reg `) is styled as a register; the command
+        // follows it. A lone `@name` being typed is a prefix in progress.
+        let register_style = Style::new().fg(Color::Magenta);
+        let (prefix, line) = command_table::split_capture_prefix(line);
+        if let Some(prefix) = prefix {
+            styled.push((register_style, prefix.to_string()));
+            if line.is_empty() {
+                return styled;
+            }
+        } else if line.starts_with('@') && !line.contains(char::is_whitespace) {
+            styled.push((register_style, line.to_string()));
+            return styled;
+        }
+
         // Find the first whitespace to split command from args
         let (command, rest) = match line.find(char::is_whitespace) {
             Some(pos) => (&line[..pos], &line[pos..]),
             None => (line, ""),
         };
 
-        // Highlight the command
-        let spec = command_table::lookup(command);
+        // Highlight the command; after a capture prefix it must be
+        // capturable, as dispatch requires.
+        let spec =
+            command_table::lookup(command).filter(|spec| prefix.is_none() || spec.capturable);
         let cmd_style = if spec.is_some() {
             Style::new().bold().fg(Color::Cyan)
         } else {
@@ -47,16 +64,14 @@ impl Highlighter for ReplHighlighter {
 
         match spec.map_or(ArgKind::Text, |spec| spec.args) {
             ArgKind::PathAndValue => {
-                // Find first JSON-starting character
-                if let Some(json_pos) = rest.find(['{', '[', '"']) {
-                    // Everything before JSON start is path (with leading whitespace)
-                    let before_json = &rest[..json_pos];
-                    let json_part = &rest[json_pos..];
-
-                    styled.push((Style::new().fg(Color::Yellow), before_json.to_string()));
-                    styled.push((Style::new().fg(Color::Green), json_part.to_string()));
+                // Split where `write` itself finds the value.
+                let args = rest.trim_start();
+                let lead = rest.len() - args.len();
+                if let Some(at) = write_value_start(args).map(|i| lead + i) {
+                    styled.push((Style::new().fg(Color::Yellow), rest[..at].to_string()));
+                    styled.push((Style::new().fg(Color::Green), rest[at..].to_string()));
                 } else {
-                    // No JSON found, color as path
+                    // No value yet: all path.
                     styled.push((Style::new().fg(Color::Yellow), rest.to_string()));
                 }
             }
@@ -173,6 +188,45 @@ mod tests {
         assert_eq!(styled.buffer.len(), 3);
         assert_eq!(styled.buffer[2].1, "\"hello\"");
         assert_eq!(styled.buffer[2].0.foreground, Some(Color::Green));
+    }
+
+    #[test]
+    fn scalar_and_register_values_split_where_write_parses_them() {
+        let highlighter = ReplHighlighter::new();
+        for (line, path, value) in [
+            ("write /path 42", " /path ", "42"),
+            ("write /path null", " /path ", "null"),
+            ("write /path @src", " /path ", "@src"),
+            ("write /x-y -1", " /x-y ", "-1"),
+        ] {
+            let styled = highlighter.highlight(line, 0);
+            assert_eq!(styled.buffer[1].1, path, "{line}");
+            assert_eq!(styled.buffer[2].1, value, "{line}");
+            assert_eq!(styled.buffer[2].0.foreground, Some(Color::Green));
+        }
+    }
+
+    #[test]
+    fn capture_prefix_is_a_register_then_the_command() {
+        let highlighter = ReplHighlighter::new();
+        let styled = highlighter.highlight("@out read /ctx", 0);
+        assert_eq!(styled.buffer[0].1, "@out ");
+        assert_eq!(styled.buffer[0].0.foreground, Some(Color::Magenta));
+        assert_eq!(styled.buffer[1].1, "read");
+        assert_eq!(styled.buffer[1].0.foreground, Some(Color::Cyan));
+        assert_eq!(styled.buffer[2].0.foreground, Some(Color::Yellow));
+
+        let styled = highlighter.highlight("@out write /x {}", 0);
+        assert_eq!(styled.buffer[3].1, "{}");
+        // A command that cannot be captured is flagged.
+        let styled = highlighter.highlight("@out cd /x", 0);
+        assert_eq!(styled.buffer[1].0.foreground, Some(Color::Red));
+        // A prefix being typed.
+        for partial in ["@ou", "@out "] {
+            let styled = highlighter.highlight(partial, 0);
+            assert_eq!(styled.buffer.len(), 1, "{partial}");
+            assert_eq!(styled.buffer[0].0.foreground, Some(Color::Magenta));
+        }
     }
 
     #[test]

@@ -8,6 +8,12 @@
 //! `{file}/append`, positioned writes at `{file}/at/{offset}`, and the
 //! store conventions (`Null` deletes, `Bytes` replaces). Reading a
 //! directory prefix returns a map of child names to sizes.
+//!
+//! Every file is bounded by a size cap ([`DEFAULT_MAX_FILE_SIZE`] unless
+//! set with [`MemFiles::with_max_file_size`]). A write that would grow a
+//! file past the cap — including a positioned write at a huge offset —
+//! fails with [`Error::ResourceLimit`] before anything is allocated, and
+//! offset arithmetic is checked, never wrapping.
 
 use std::collections::BTreeMap;
 
@@ -64,18 +70,66 @@ fn resolve(path: &Path) -> Resolved {
     Resolved::Whole(parts)
 }
 
+/// The default per-file size cap: 64 MiB. Shared by [`MemFiles`] and the
+/// shim's fd layer ([`crate::WasiIso::with_max_file_size`]).
+pub const DEFAULT_MAX_FILE_SIZE: u64 = 64 * 1024 * 1024;
+
 /// An in-memory tree of byte files.
-#[derive(Default)]
 pub struct MemFiles {
     files: BTreeMap<Vec<String>, Vec<u8>>,
+    max_file_size: u64,
+}
+
+impl Default for MemFiles {
+    fn default() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            max_file_size: DEFAULT_MAX_FILE_SIZE,
+        }
+    }
+}
+
+/// Saturating `u64` → `usize` (only ever used to clamp read ranges).
+fn clamp_usize(n: u64) -> usize {
+    usize::try_from(n).unwrap_or(usize::MAX)
 }
 
 impl MemFiles {
+    /// An empty tree with the default size cap ([`DEFAULT_MAX_FILE_SIZE`]).
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Directly seed a file (tests, fixtures).
+    /// Set the per-file size cap in bytes. Writes that would grow a file
+    /// past it fail with [`Error::ResourceLimit`].
+    pub fn with_max_file_size(mut self, max_file_size: u64) -> Self {
+        self.max_file_size = max_file_size;
+        self
+    }
+
+    /// The per-file size cap in bytes.
+    pub fn max_file_size(&self) -> u64 {
+        self.max_file_size
+    }
+
+    /// Fail unless a file may reach `end` bytes (`None`: the size
+    /// arithmetic overflowed).
+    fn check_size(&self, op: &str, end: Option<u64>) -> Result<usize, Error> {
+        match end {
+            Some(end) if end <= self.max_file_size => usize::try_from(end).map_err(|_| {
+                Error::resource_limit(format!("mem_files {op}: {end} bytes is not addressable"))
+            }),
+            Some(end) => Err(Error::resource_limit(format!(
+                "mem_files {op}: {end} bytes exceeds the {} byte file cap",
+                self.max_file_size
+            ))),
+            None => Err(Error::resource_limit(format!(
+                "mem_files {op}: file size overflows"
+            ))),
+        }
+    }
+
+    /// Directly seed a file (tests, fixtures). Not subject to the cap.
     pub fn insert(&mut self, path: &Path, bytes: Vec<u8>) {
         self.files.insert(components(path), bytes);
     }
@@ -123,8 +177,8 @@ impl Reader for MemFiles {
                 len: Some(len),
             } => self.files.get(&file).map(|bytes| {
                 // Stale offsets clamp (the pattern's rule).
-                let start = (offset as usize).min(bytes.len());
-                let end = start.saturating_add(len as usize).min(bytes.len());
+                let start = clamp_usize(offset).min(bytes.len());
+                let end = start.saturating_add(clamp_usize(len)).min(bytes.len());
                 Value::Bytes(bytes[start..end].to_vec())
             }),
             // A ranged read needs a length; `at/{offset}` alone is a
@@ -155,6 +209,7 @@ impl Writer for MemFiles {
             Resolved::Whole(file) => {
                 match bytes {
                     Some(bytes) => {
+                        self.check_size("write", u64::try_from(bytes.len()).ok())?;
                         self.files.insert(file, bytes);
                     }
                     // Null deletes (the store convention; O_TRUNC's shape).
@@ -167,6 +222,11 @@ impl Writer for MemFiles {
             Resolved::Append(file) => {
                 let bytes = bytes
                     .ok_or_else(|| Error::store("mem_files", "append", "append requires bytes"))?;
+                let current = self.files.get(&file).map_or(0, Vec::len);
+                self.check_size(
+                    "append",
+                    u64::try_from(current.saturating_add(bytes.len())).ok(),
+                )?;
                 self.files
                     .entry(file)
                     .or_default()
@@ -181,16 +241,18 @@ impl Writer for MemFiles {
                 let bytes = bytes.ok_or_else(|| {
                     Error::store("mem_files", "write_at", "positioned write requires bytes")
                 })?;
+                // Checked before touching the file: a huge offset is
+                // refused, never zero-filled.
+                let end = u64::try_from(bytes.len())
+                    .ok()
+                    .and_then(|len| offset.checked_add(len));
+                let end = self.check_size("write_at", end)?;
+                let start = end - bytes.len();
                 let contents = self.files.entry(file).or_default();
-                let offset = offset as usize;
-                if contents.len() < offset {
-                    contents.resize(offset, 0);
-                }
-                let end = offset + bytes.len();
                 if contents.len() < end {
                     contents.resize(end, 0);
                 }
-                contents[offset..end].copy_from_slice(&bytes);
+                contents[start..end].copy_from_slice(&bytes);
                 Ok(to.clone())
             }
             _ => Err(Error::permission_denied(format!(
@@ -251,6 +313,54 @@ mod tests {
             )
             .unwrap();
         assert_eq!(files.get(&path!("g")).unwrap(), &vec![0, 0, 0, b'Z']);
+    }
+
+    fn bytes(n: usize) -> Record {
+        Record::parsed(Value::Bytes(vec![b'x'; n]))
+    }
+
+    fn assert_resource_limit(result: Result<Path, Error>) {
+        match result {
+            Err(Error::ResourceLimit { .. }) => {}
+            other => panic!("expected a resource limit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn huge_offset_write_is_refused_without_allocating() {
+        let mut files = MemFiles::new();
+        let near_max = path!("f/at").child(structfs_core_store::PathComponent::from(u64::MAX - 1));
+        assert_resource_limit(files.write(&near_max, bytes(4)));
+        // Nothing was created, let alone zero-filled.
+        assert!(files.get(&path!("f")).is_none());
+    }
+
+    #[test]
+    fn size_cap_bounds_every_write_shape() {
+        let mut files = MemFiles::new().with_max_file_size(8);
+        assert_eq!(files.max_file_size(), 8);
+
+        // Exactly the cap succeeds; one byte more does not.
+        files.write(&path!("f/at/4"), bytes(4)).unwrap();
+        assert_eq!(files.get(&path!("f")).unwrap().len(), 8);
+        assert_resource_limit(files.write(&path!("f/at/5"), bytes(4)));
+        assert_resource_limit(files.write(&path!("f/append"), bytes(1)));
+        assert_resource_limit(files.write(&path!("g"), bytes(9)));
+        files.write(&path!("g"), bytes(8)).unwrap();
+        // A refused write leaves the file untouched.
+        assert_eq!(files.get(&path!("f")).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn huge_ranged_reads_clamp() {
+        let mut files = MemFiles::new();
+        files.insert(&path!("f"), b"abc".to_vec());
+        let range = path!("f/at")
+            .child(structfs_core_store::PathComponent::from(1u64))
+            .join(&path!("len"))
+            .child(structfs_core_store::PathComponent::from(u64::MAX));
+        let chunk = files.read(&range).unwrap().unwrap();
+        assert_eq!(chunk.as_value(), Some(&Value::Bytes(b"bc".to_vec())));
     }
 
     #[test]

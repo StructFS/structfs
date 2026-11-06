@@ -31,7 +31,8 @@
 //!
 //! The transcript is a store, not a file. Recording writes entries with the
 //! append-log convention (`write append` → `entries/{n}`) and replaying
-//! reads them back through the `entries/from/{0}` tail envelope, so any
+//! reads them back through the `entries/from/{n}` pages (`{items, next,
+//! done}`, followed until a page comes back empty — [`read_log`]), so any
 //! store honoring that convention can hold a transcript — `structfs-json-store`'s
 //! `LogStore` over a JSONL file (what the `fw` CLI mounts), an in-memory
 //! log (what the tests use), or anything else. The on-disk
@@ -160,7 +161,7 @@ pub struct TranscriptError {
     pub codec: Option<CodecDiagnostic>,
 }
 
-fn error_to_transcript(error: &Error) -> TranscriptError {
+pub(crate) fn error_to_transcript(error: &Error) -> TranscriptError {
     let parts = ErrorParts::of(error);
     let (component, position) = match parts.component {
         Some((component, position)) => (Some(component), Some(position)),
@@ -187,6 +188,74 @@ fn transcript_to_error(transcript: TranscriptError) -> Error {
         codec: transcript.codec,
     }
     .into_error("transcript", "replayed")
+}
+
+/// Every entry of an append-log store, in order — a transcript or a
+/// session log. Reads the `entries/from/{n}` pages (`{items, next, done}`)
+/// from cursor 0, following each page's `next`, until a page comes back
+/// empty: a live log is never `done`, so an empty page is "caught up".
+pub async fn read_log(log: &HostStore) -> Result<Vec<Value>, Error> {
+    let mut paging = LogPaging::default();
+    loop {
+        let page = log.read(&paging.at()).await?;
+        if paging.take(page)? {
+            return Ok(paging.entries);
+        }
+    }
+}
+
+/// [`read_log`] for a synchronous store held directly (the `fw` CLI's
+/// session log): the same paging, the same validation.
+pub fn read_log_sync(log: &mut impl structfs_core_store::Reader) -> Result<Vec<Value>, Error> {
+    let mut paging = LogPaging::default();
+    loop {
+        let page = log.read(&paging.at())?;
+        if paging.take(page)? {
+            return Ok(paging.entries);
+        }
+    }
+}
+
+/// The paging walk both [`read_log`] flavours share.
+#[derive(Default)]
+struct LogPaging {
+    cursor: u64,
+    entries: Vec<Value>,
+}
+
+impl LogPaging {
+    /// The page to read next.
+    fn at(&self) -> Path {
+        path!("entries/from").child(structfs_core_store::PathComponent::from(self.cursor))
+    }
+
+    /// Take one page; true once the log is drained (an empty page).
+    fn take(&mut self, page: Option<Record>) -> Result<bool, Error> {
+        let malformed =
+            |what: &str| Error::store("log", "read", format!("not an append log: {what}"));
+        let page = page
+            .ok_or_else(|| malformed("no entries/from/{n} pages"))?
+            .into_value(&structfs_core_store::NoCodec)?;
+        let Value::Map(mut page) = page else {
+            return Err(malformed("a page is not a map"));
+        };
+        let Some(Value::Array(items)) = page.remove("items") else {
+            return Err(malformed("a page has no items array"));
+        };
+        if items.is_empty() {
+            return Ok(true);
+        }
+        let next = match page.get("next") {
+            Some(Value::Integer(next)) => u64::try_from(*next).ok(),
+            Some(Value::Unsigned(next)) => Some(*next),
+            _ => None,
+        }
+        .filter(|next| *next > self.cursor)
+        .ok_or_else(|| malformed("a page's next cursor does not advance"))?;
+        self.entries.extend(items);
+        self.cursor = next;
+        Ok(false)
+    }
 }
 
 /// One block's transcript, held by its [`crate::Namespace`].
@@ -283,14 +352,31 @@ impl BlockTranscript {
             let components: Vec<&str> = entry.path.iter().collect();
             let found = matches!(entry.answer, TranscriptAnswer::Found(_));
             match (entry.op.as_str(), components.as_slice()) {
-                ("read", ["iso", "random", "uuid"]) if found => profile.entropy_words += 2,
-                ("read", ["iso", "random", "int"]) if found => profile.entropy_words += 1,
+                // Counts saturate, and each is bounded by what a found
+                // answer can have consumed, so a hostile transcript can
+                // neither overflow the profile nor make the fast-forward
+                // spin.
+                ("read", ["iso", "random", "uuid"]) if found => {
+                    profile.entropy_words = profile.entropy_words.saturating_add(2);
+                }
+                ("read", ["iso", "random", "int"]) if found => {
+                    profile.entropy_words = profile.entropy_words.saturating_add(1);
+                }
                 ("read", ["iso", "random", "bytes", n]) if found => {
-                    let n: u64 = n.parse().unwrap_or(0);
-                    profile.entropy_words += n.div_ceil(8);
+                    let n = n.parse::<u64>().unwrap_or(0).min(1 << 20);
+                    profile.entropy_words = profile.entropy_words.saturating_add(n.div_ceil(8));
                 }
                 ("read", ["iso", "time", "now" | "now_unix_ns" | "monotonic"]) if found => {
-                    profile.clock_ticks += 1;
+                    profile.clock_ticks = profile.clock_ticks.saturating_add(1);
+                }
+                // A virtual wait advanced the clock by its span: one tick
+                // per millisecond (`IsoSources::advance_after`).
+                ("read", ["iso", "time", "after", ms]) if found => {
+                    let ms = ms
+                        .parse::<u64>()
+                        .unwrap_or(0)
+                        .min(crate::determinism::MAX_AFTER_MS);
+                    profile.clock_ticks = profile.clock_ticks.saturating_add(ms);
                 }
                 ("write", [first, ..]) if *first != "iso" && profile.peer_write.is_none() => {
                     profile.peer_write = Some((index as u64, entry.path.clone()));
@@ -303,32 +389,7 @@ impl BlockTranscript {
 
     /// Load a transcript for replay through the append-log tail convention.
     pub(crate) async fn replaying(log: HostStore) -> Result<Self, Error> {
-        let page = log.read(&path!("entries/from/0")).await?.ok_or_else(|| {
-            Error::store(
-                "transcript",
-                "replay",
-                "transcript store has no entries path",
-            )
-        })?;
-        let items = match page.into_value(&structfs_core_store::NoCodec)? {
-            Value::Map(mut map) => match map.remove("items") {
-                Some(Value::Array(items)) => items,
-                _ => {
-                    return Err(Error::store(
-                        "transcript",
-                        "replay",
-                        "transcript store's tail page has no items array",
-                    ))
-                }
-            },
-            _ => {
-                return Err(Error::store(
-                    "transcript",
-                    "replay",
-                    "transcript store did not answer with a tail page",
-                ))
-            }
-        };
+        let items = read_log(&log).await?;
         let mut entries = VecDeque::with_capacity(items.len());
         for item in items {
             entries.push_back(from_value::<TranscriptEntry>(item)?);
@@ -575,6 +636,38 @@ mod tests {
             )
             .unwrap_err();
         assert!(lied.to_string().contains("different data"), "{lied}");
+    }
+
+    /// A hostile prefix cannot overflow the profile or demand an unbounded
+    /// fast-forward: each answer counts at most what it could consume.
+    #[test]
+    fn preamble_profiles_saturate_and_are_bounded() {
+        let found = |at: &str| TranscriptEntry {
+            op: "read".to_string(),
+            path: Path::parse(at).unwrap(),
+            answer: TranscriptAnswer::Found(Record::parsed(Value::Null)),
+            wrote: None,
+        };
+        let entries = [
+            found("iso/time/after/99999999999999999999"),
+            found("iso/time/after/18446744073709551615"),
+            found("iso/time/after/18446744073709551615"),
+            found("iso/random/bytes/18446744073709551615"),
+            found("iso/time/now"),
+        ];
+        let transcript = BlockTranscript::Replaying {
+            entries: entries.into_iter().collect(),
+            cursor: 0,
+            then_live: true,
+        };
+        let profile = transcript.preamble_profile();
+        // The unparsable span counts nothing; the others are capped.
+        assert_eq!(
+            profile.clock_ticks,
+            2 * crate::determinism::MAX_AFTER_MS + 1
+        );
+        assert_eq!(profile.entropy_words, (1 << 20) / 8);
+        assert!(profile.peer_write.is_none());
     }
 
     #[tokio::test]

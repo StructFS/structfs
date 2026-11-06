@@ -28,11 +28,13 @@ impl Default for Lease {
         Self::new(())
     }
 }
-/// Diagnostic identities for calls and for owner resources.
+/// Diagnostic identities for calls, owners and owner resources.
 ///
-/// One counter serves both spaces deliberately: ids are never compared across
+/// One counter serves every space deliberately: ids are never compared across
 /// spaces, and a single sequence makes a call id and the resource ids it
-/// created sort together in a log. Neither is authority.
+/// created sort together in a log. None is authority — owner identity for
+/// handle confinement and client binding is [`OwnerHandle::key`], which has
+/// its own non-saturating counter.
 static NEXT: AtomicU64 = AtomicU64::new(1);
 pub(crate) fn next_id() -> u64 {
     // Saturating rather than panicking: an exhausted diagnostic counter is not
@@ -338,7 +340,7 @@ impl Client {
     /// metadata cannot remove an existing owner constraint.
     pub fn owned_by(&self, owner: &OwnerHandle) -> Self {
         let mut client = self.clone();
-        if !client.owners.iter().any(|o| o.id() == owner.id()) {
+        if !client.owners.iter().any(|o| o.key() == owner.key()) {
             client.owners.push(owner.clone());
         }
         client
@@ -356,6 +358,9 @@ impl Client {
             ..self.clone()
         }
     }
+    /// Read through the router. A provider that answers a read with a write
+    /// response is broken; that is reported as a `Store` error here, the one
+    /// place a read response is checked.
     pub async fn read(&self, path: &Path) -> Result<Option<Record>, Error> {
         match self.call(Operation::Read(path.clone())).await? {
             Response::Read(r) => Ok(r),
@@ -366,6 +371,9 @@ impl Client {
             )),
         }
     }
+    /// Write through the router. A provider that answers a write with a read
+    /// response is broken; that is reported as a `Store` error here, the one
+    /// place a write response is checked.
     pub async fn write(&self, path: &Path, data: Record) -> Result<Path, Error> {
         match self.call(Operation::Write(path.clone(), data)).await? {
             Response::Written(p) => Ok(p),
@@ -473,18 +481,12 @@ impl Client {
         .instrument(span)
         .await?;
         guard.defuse();
+        // Only a write's result is a path to project; `read`/`write` check
+        // that the response kind matches the operation.
         match result {
-            Response::Read(_) if !is_read => Err(Error::store(
-                "service",
-                "write",
-                "provider response kind mismatch",
-            )),
-            Response::Written(_) if is_read => Err(Error::store(
-                "service",
-                "read",
-                "provider response kind mismatch",
-            )),
-            Response::Written(path) => Ok(Response::Written(self.project(&admitted, path)?)),
+            Response::Written(path) if !is_read => {
+                Ok(Response::Written(self.project(&admitted, path)?))
+            }
             response => Ok(response),
         }
     }

@@ -50,14 +50,21 @@
 //! **Stop verbs.** `close()` requests cleanup and never blocks;
 //! `join(timeout)` waits at most `timeout` for that cleanup:
 //!
-//! - `Owner`, `OwnerHandle`, `Registration`, `OwnedResource` and `OwnedTail`
-//!   have both; `join` returns the owner's `CloseReport`.
+//! - `Owner`, `OwnerHandle`, `Registration` and `OwnedTail` have both;
+//!   `join` returns the owner's `CloseReport`.
 //! - `CleanupSupervisor` has both; `join` returns every owner's report.
 //! - `BlockingStore` has both; `join` returns whether in-flight work
 //!   finished within the timeout.
-//! - [`handles::DuplexStream`] and [`handles::HandleStore`] have only
-//!   `close()`: a duplex stream discards its buffers synchronously, and a
-//!   handle store's supervised cleanup is joined through its owner.
+//! - [`handles::HandleStore`] has both; `join` (with `runtime`) awaits the
+//!   joins of unsupervised handles nobody else awaited and returns a
+//!   `handles::JoinReport` (supervised cleanup is joined through its owner).
+//! - [`handles::DuplexStream`] has only `close()`: it discards its buffers
+//!   synchronously, so there is nothing to join.
+//!
+//! Asynchronous, owner-supervised handle opens have one implementation:
+//! [`handles::HandleStore`] (configured `with_owner`, or reached by an
+//! owner-bound call). It registers cleanup at the protocol's admission point
+//! and finishes, closes and joins an open its caller abandoned.
 //!
 //! [`handles::HandleProtocol::close`] and [`handles::HandleProtocol::join`]
 //! are the protocol-level spellings of the same two steps. `cancel` is
@@ -89,7 +96,7 @@ pub use adapters::{BlockingStore, DetachedProvider, ImmediateStore};
 pub use admission::{CallBudget, CallBudgetSnapshot, CallLimits, CallMetrics, CallUsage};
 #[cfg(feature = "runtime")]
 pub use owner::{
-    CleanupSupervisor, CloseReport, OwnedResource, Owner, OwnerHandle, OwnerLimits, Registration,
+    CleanupSupervisor, CloseReport, Owner, OwnerHandle, OwnerLimits, Registration,
     RemainingResource, Reservation, ResourceId, ResourceKind,
 };
 #[cfg(feature = "runtime")]

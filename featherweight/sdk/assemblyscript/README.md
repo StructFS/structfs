@@ -2,7 +2,8 @@
 
 The complete StructFS ABI surface for an AssemblyScript block, per
 `isotope/spec/11-core-wasm-binding.md`: two imports, one `block_alloc`
-export, and safe `read`/`write` wrappers — about sixty lines, no
+export, and safe `read`/`write` wrappers — one file of about
+seventy-five lines, no
 bindgen, no component tooling.
 
 A block adds its own `manifest(ret: usize): i32` (fill the ret record

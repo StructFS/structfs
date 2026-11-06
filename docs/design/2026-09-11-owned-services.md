@@ -24,9 +24,12 @@ future does not stop cleanup. Repeated close observes the same retained resource
 > Superseded in 0.5: the stop verbs were renamed. `Owner::cancel` is now
 > `close()` (non-blocking), `close(timeout)` is `join(timeout)`, and the
 > untimed `join()` is `join_indefinitely()`; the same `close`/`join` split
-> applies to `OwnerHandle`, `Registration`, `OwnedResource` and
-> `CleanupSupervisor`. The semantics described here are otherwise unchanged.
-> See [migration-0.5](../migration-0.5.md).
+> applies to `OwnerHandle`, `Registration` and `CleanupSupervisor`.
+> `OwnerHandle::open` and `OwnedResource` (below) were removed in 0.5: an
+> asynchronous owner-supervised open goes through a `HandleStore` configured
+> `with_owner`, whose protocol calls `HandleCx::admit` before its effect. The
+> semantics described here are otherwise unchanged. See
+> [migration-0.5](../migration-0.5.md).
 
 Each owner limits resource count and retained byte reservations. Every resource
 has a unique opaque `ResourceId`, kind, and byte charge. Names and mount prefixes
@@ -78,7 +81,13 @@ provider completion. Cancellation cannot undo committed effects.
 
 ## Registrations and cleanup authority
 
-`OwnerHandle::open` reserves the cleanup slot and byte budget before dispatching
+> **Removed in 0.5.** The `OwnerHandle::open`/`OwnedResource` design in this
+> paragraph is history: the same guarantees now come from `HandleStore` under
+> an owner (`HandleCx::admit` reserves the cleanup slot and bytes; an abandoned
+> open is finished, closed and joined by the owner). See
+> [migration-0.5](../migration-0.5.md#handle-protocols).
+
+`OwnerHandle::open` reserved the cleanup slot and byte budget before dispatching
 an asynchronous handle open. The opener returns a public value and a host release
 callback. Once dispatched, opening is observed to completion even if the caller
 abandons delivery. Cleanup joins the opener and then releases its handle; a lost

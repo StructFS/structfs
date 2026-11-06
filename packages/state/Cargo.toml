@@ -9,12 +9,13 @@ description = "Revisioned tree state, atomic batches, bounded observation, and v
 readme = "README.md"
 
 [features]
-default = ["service"]
+default = ["runtime"]
 # The in-memory reference provider and its client, plus the profile host
 # pieces (`Profiled`, `HeadlessHost`/`Session`, `OperationHandle`). Native:
-# needs the service runtime. Without it the crate is the portable protocol and
-# profile schemas, usable from core-Wasm guests.
-service = [
+# needs the service runtime (and is named after it, `structfs-service`'s
+# `runtime`). Without it the crate is the portable protocol and profile
+# schemas, usable from core-Wasm guests.
+runtime = [
     "structfs-service/runtime",
     "dep:tokio",
     "dep:uuid",

@@ -12,7 +12,9 @@
 //! [`FsStore::new`] accepts any OS path the process can reach and follows
 //! symlinks: it is whole-filesystem access. [`FsStore::rooted`] confines
 //! every path to one directory tree, rejecting (after symlink resolution)
-//! anything outside it with `PermissionDenied`.
+//! anything outside it with `PermissionDenied`, and never reports the root's
+//! host location: open files' paths are reported relative to the root
+//! (`/sub/f.txt`).
 
 mod encoding;
 mod handles;
@@ -29,6 +31,28 @@ use structfs_core_store::{
 
 pub use encoding::{ContentEncoding, OpenMode};
 use handles::{parse_handle_operation, FileHandle};
+
+/// Resolve the host path `raw` inside the directory `root` by the rule a
+/// rooted [`FsStore`] applies to every request, for embedders that open
+/// files themselves (the REPL's confined `local`/`log`/`recording` mounts).
+///
+/// `root` is canonicalized. A relative `raw` is joined onto it; an absolute
+/// one must lie inside it. Every existing component's symlinks are resolved
+/// (the final one included), components that do not exist yet may not be
+/// `..`, and the result must lie inside `root`. Returns the resolved path.
+///
+/// # Errors
+///
+/// - `PermissionDenied`: the path resolves outside `root`, or crosses a
+///   dangling symlink (its target is unknown, and creating through it would
+///   write wherever it points).
+/// - `InvalidArgument`: a missing component cannot be resolved (`..`).
+/// - `Io`: any other failure resolving it — a symlink loop, a permission
+///   error, a `root` that does not exist.
+pub fn confine_path(root: impl AsRef<std::path::Path>, raw: &str) -> Result<PathBuf, Error> {
+    let root = std::fs::canonicalize(root.as_ref())?;
+    ops::confine_under(&root, raw, ops::Final::Follow)
+}
 
 /// Default cap on the bytes a single handle read may return (16 MiB).
 pub const DEFAULT_MAX_READ_LEN: u64 = 16 * 1024 * 1024;
@@ -97,6 +121,18 @@ impl FsStore {
     /// [`DEFAULT_MAX_READ_LEN`]). Larger reads fail with `ResourceLimit`.
     pub fn with_max_read_len(mut self, max: u64) -> Self {
         self.max_read_len = max;
+        self
+    }
+
+    /// Cap the `stat`/`readdir` answers retained under `results` (default
+    /// [`DEFAULT_MAX_RESULTS`]). Once the cap is reached, each new answer
+    /// evicts the oldest. A cap of 0 is treated as 1, so the answer an
+    /// action just returned is always readable.
+    pub fn with_max_results(mut self, max: usize) -> Self {
+        self.max_results = max.max(1);
+        while self.results.len() > self.max_results {
+            self.results.pop_first();
+        }
         self
     }
 

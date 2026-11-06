@@ -7,12 +7,21 @@ cargo fmt --all -- --check
 for consumer in tests/embedding tests/portable tests/applications/*; do
     cargo fmt --manifest-path "$consumer/Cargo.toml" -- --check
 done
+# Published archives carry crate sources only: no website, Node or site tooling.
+package_files=$(cargo package --workspace --list --allow-dirty --locked --offline)
+if grep -E '(^|/)(site|node_modules)/|(^|/)package\.json$' <<<"$package_files"; then
+    echo "error: a publishable crate packages the non-crate files listed above" >&2
+    exit 1
+fi
 cargo test --workspace --all-features --locked --offline
 cargo clippy --workspace --all-features --all-targets --locked --offline -- -D warnings
 RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps --locked --offline
 # Portable builds must not link to runtime-only items.
 RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-service --no-default-features --no-deps --locked --offline
 RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-state --no-default-features --no-deps --locked --offline
+RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-http --no-default-features --no-deps --locked --offline
+RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-http --no-default-features --features streaming --no-deps --locked --offline
+RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-http --no-deps --locked --offline
 # Avoid workspace feature unification hiding missing feature dependencies.
 for feature in '' async typed persist net net-blocking net-streaming os service service-runtime state full; do
     if [[ -z "$feature" ]]; then

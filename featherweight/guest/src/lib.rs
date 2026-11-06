@@ -77,7 +77,7 @@ pub mod sdk {
             .map_err(ValueError::Host)?
             .map(|b| {
                 codec
-                    .decode(&b.into(), &codec.profile.format())
+                    .decode(&b.into(), &codec.profile().format())
                     .map_err(ValueError::Codec)
             })
             .transpose()
@@ -92,7 +92,7 @@ pub mod sdk {
     ) -> Result<String, ValueError> {
         use structfs_serde_store::Codec;
         let bytes = codec
-            .encode(value, &codec.profile.format())
+            .encode(value, &codec.profile().format())
             .map_err(ValueError::Codec)?;
         write_typed(path, &bytes).map_err(ValueError::Host)
     }
@@ -194,7 +194,8 @@ pub mod sdk {
     }
 
     /// StructFS read: `Ok(Some(bytes))`, `Ok(None)` when absent, or the
-    /// host's diagnostic message on error.
+    /// host's typed error (status category plus diagnostic) on failure.
+    /// Use `.map_err(|e| e.message)` where only the text matters.
     pub fn read_typed(path: &str) -> Result<Option<Vec<u8>>, HostError> {
         let mut ret = Ret { ptr: 0, len: 0 };
         let status = unsafe { read(path.as_ptr(), path.len() as i32, &mut ret) };
@@ -205,7 +206,8 @@ pub mod sdk {
         }
     }
 
-    /// StructFS write: the result path, or the host's diagnostic message.
+    /// StructFS write: the result path (relative, as the host returns it),
+    /// or the host's typed error (status category plus diagnostic).
     pub fn write_typed(path: &str, data: &[u8]) -> Result<String, HostError> {
         let mut ret = Ret { ptr: 0, len: 0 };
         let status = unsafe {
@@ -221,14 +223,6 @@ pub mod sdk {
             status::OK => Ok(message(ret)),
             _ => Err(HostError::from_diagnostic(status, message(ret))),
         }
-    }
-    /// Compatibility wrapper returning only diagnostic text.
-    pub fn structfs_read(path: &str) -> Result<Option<Vec<u8>>, String> {
-        read_typed(path).map_err(|e| e.message)
-    }
-    /// Compatibility wrapper returning only diagnostic text.
-    pub fn structfs_write(path: &str, data: &[u8]) -> Result<String, String> {
-        write_typed(path, data).map_err(|e| e.message)
     }
 }
 
@@ -252,7 +246,7 @@ mod reference {
     }
 
     fn read_json(path: &str) -> Result<Option<serde_json::Value>, String> {
-        match sdk::structfs_read(path)? {
+        match sdk::read_typed(path).map_err(|e| e.message)? {
             Some(bytes) => serde_json::from_slice(&bytes)
                 .map(Some)
                 .map_err(|e| format!("decode {path}: {e}")),
@@ -262,7 +256,7 @@ mod reference {
 
     fn write_json(path: &str, value: &serde_json::Value) -> Result<(), String> {
         let bytes = serde_json::to_vec(value).map_err(|e| format!("encode {path}: {e}"))?;
-        sdk::structfs_write(path, &bytes)?;
+        sdk::write_typed(path, &bytes).map_err(|e| e.message)?;
         Ok(())
     }
 

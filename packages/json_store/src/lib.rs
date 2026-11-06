@@ -56,10 +56,14 @@
 //! `serde_json`, which silently turns `Value::Bytes` into an array of numbers
 //! and NaN/±inf into `null`.
 //!
-//! Reads accept both: a document is tried as the tagged form first and then
-//! as plain JSON, so files written by 0.4 and earlier still load. The order
-//! matters in one corner: a legacy document that is literally the array
-//! `["structfs-value", 1, <valid tagged body>]` reads as the tagged form.
+//! Reads accept both, and decide which from the document itself: a JSON
+//! array whose first element is the string `"structfs-value"` is the tagged
+//! form and is decoded only as tagged JSON; anything else is legacy plain
+//! JSON and is decoded only as that. There is no fallback between the two,
+//! so a file from a newer release fails with `UnsupportedVersion`, a tagged
+//! file past the limits with `ResourceLimit`, and a damaged envelope with its
+//! own codec error — none of them loads as the envelope array and is then
+//! saved back over the file. Files written by 0.4 and earlier still load.
 //! Writes are always tagged, so a file this version has written cannot be
 //! read back by 0.4.
 //!
@@ -69,10 +73,20 @@
 //! is touched and leaves the store writable. The tagged form carries at most
 //! 84 levels of nesting whatever the limits; a deeper legacy file loads but
 //! cannot be saved again.
+//!
+//! # Logs as stores
+//!
+//! A [`LogStore`] serves `len`, `entries/{n}` and bounded pages at
+//! `entries/from/{n}` in the shared `{items, next, done}` page form; see
+//! [`LogStore`] and the paging contract on it.
 
-pub mod append_log;
-pub mod persist;
+#![warn(missing_docs)]
 
-pub use append_log::{AppendBacking, JsonlFileBacking, LogStore, MemoryAppendBacking};
+mod append_log;
+mod persist;
+
+pub use append_log::{
+    AppendBacking, JsonlFileBacking, LogStore, MemoryAppendBacking, DEFAULT_LOG_PAGE_SIZE,
+};
 pub use persist::{BackedStore, Backing, Durability, JsonFileBacking};
 pub use structfs_core_store::{path, Error, Path, Reader, Record, Value, Writer};

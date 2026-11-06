@@ -62,15 +62,37 @@ impl SessionEntry {
     /// operation occupied exactly one transcript slot, so the horizon is
     /// a count of the block's entries up to and including `seq`. Blocks
     /// absent from the timeline by then simply start live from the top.
+    ///
+    /// The count is sound only over an unbroken timeline. An append the
+    /// log failed to keep still consumed its `seq`, so a dropped entry
+    /// shows as a gap — and since nobody can tell which block's operation
+    /// it was, a seek across it is refused, as is a `seq` past the end of
+    /// the log, rather than handing some block a miscounted horizon.
     pub fn cursors_at(
         entries: &[SessionEntry],
         seq: u64,
-    ) -> std::collections::HashMap<String, u64> {
+    ) -> Result<std::collections::HashMap<String, u64>, Error> {
+        let mut seen: Vec<&SessionEntry> = entries.iter().filter(|e| e.seq <= seq).collect();
+        seen.sort_by_key(|e| e.seq);
+        for (expected, entry) in (0u64..).zip(&seen) {
+            if entry.seq != expected {
+                return Err(Error::conflict(format!(
+                    "the session log is missing seq {expected} (an append that was \
+                     dropped): horizons past it cannot be counted — seek before it"
+                )));
+            }
+        }
+        if seen.last().map(|e| e.seq) != Some(seq) {
+            return Err(Error::invalid_argument(format!(
+                "seq {seq} is not on the session log's timeline (it holds {} entries)",
+                entries.len()
+            )));
+        }
         let mut cursors = std::collections::HashMap::new();
-        for entry in entries.iter().filter(|e| e.seq <= seq) {
+        for entry in seen {
             *cursors.entry(entry.block.clone()).or_insert(0) += 1;
         }
-        cursors
+        Ok(cursors)
     }
 }
 
@@ -113,6 +135,10 @@ impl SessionLog {
             outcome,
             entry,
         };
+        // The operation happened whether or not the log keeps it: its seq
+        // is consumed either way, so a dropped entry is a visible gap that
+        // seek refuses to count across (`SessionEntry::cursors_at`).
+        inner.seq += 1;
         let appended = match to_value(&record) {
             Ok(value) => {
                 inner
@@ -122,11 +148,13 @@ impl SessionLog {
             }
             Err(error) => Err(error),
         };
-        match appended {
-            Ok(_) => inner.seq += 1,
-            Err(error) => {
-                tracing::warn!(block, %error, "session log append failed; entry dropped");
-            }
+        if let Err(error) = appended {
+            tracing::warn!(
+                block,
+                seq = record.seq,
+                %error,
+                "session log append failed; entry dropped, leaving a gap"
+            );
         }
     }
 }
@@ -185,14 +213,11 @@ mod tests {
             )
             .await;
 
-        let all = store.read(&path!("")).await.unwrap().unwrap();
-        let Some(Value::Array(items)) = all.as_value() else {
-            panic!("expected the log's array");
-        };
+        let items = crate::transcript::read_log(&store).await.unwrap();
         assert_eq!(items.len(), 3);
         let entries: Vec<SessionEntry> = items
-            .iter()
-            .map(|item| structfs_serde_store::from_value(item.clone()).unwrap())
+            .into_iter()
+            .map(|item| structfs_serde_store::from_value(item).unwrap())
             .collect();
         assert_eq!(
             entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
@@ -234,10 +259,65 @@ mod tests {
             entry(2, "demo/a"),
             entry(3, "demo/a"),
         ];
-        let cursors = SessionEntry::cursors_at(&timeline, 2);
+        let cursors = SessionEntry::cursors_at(&timeline, 2).unwrap();
         assert_eq!(cursors.get("demo/a"), Some(&2));
         assert_eq!(cursors.get("demo/b"), Some(&1));
         assert_eq!(cursors.get("demo/c"), None);
+        // Past the end of the timeline: refused, not clamped.
+        let past = SessionEntry::cursors_at(&timeline, 9).unwrap_err();
+        assert!(matches!(past, Error::InvalidArgument { .. }), "{past}");
+
+        // A dropped append leaves a gap: seeking across it is refused,
+        // seeking before it still works.
+        let gapped = [entry(0, "demo/a"), entry(2, "demo/b"), entry(3, "demo/a")];
+        let across = SessionEntry::cursors_at(&gapped, 3).unwrap_err();
+        assert!(across.to_string().contains("missing seq 1"), "{across}");
+        assert_eq!(
+            SessionEntry::cursors_at(&gapped, 0).unwrap().get("demo/a"),
+            Some(&1)
+        );
+    }
+
+    /// A store that refuses its first append.
+    struct FlakyLog {
+        inner: LogStore<MemoryAppendBacking>,
+        fail_next: bool,
+    }
+    impl structfs_core_store::Reader for FlakyLog {
+        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+            self.inner.read(from)
+        }
+    }
+    impl structfs_core_store::Writer for FlakyLog {
+        fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
+            if std::mem::take(&mut self.fail_next) {
+                return Err(Error::overloaded("disk full"));
+            }
+            self.inner.write(to, data)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_append_consumes_its_seq() {
+        let store = host_store(FlakyLog {
+            inner: LogStore::open(MemoryAppendBacking::new()).unwrap(),
+            fail_next: true,
+        });
+        let session = SessionLog::new(store.clone());
+        for path in [path!("a"), path!("b"), path!("c")] {
+            session
+                .witness("demo/a", "read", &path, "found".into(), None)
+                .await;
+        }
+        let entries: Vec<SessionEntry> = crate::transcript::read_log(&store)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|item| structfs_serde_store::from_value(item).unwrap())
+            .collect();
+        // seq 0 was dropped: the survivors keep their true positions.
+        assert_eq!(entries.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 2]);
+        assert!(SessionEntry::cursors_at(&entries, 2).is_err());
     }
 
     #[test]

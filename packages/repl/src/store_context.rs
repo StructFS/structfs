@@ -13,7 +13,9 @@ use structfs_core_store::{
 };
 
 use crate::help_store::{HelpStore, HelpStoreHandle, HelpStoreState};
-use crate::mounts::{CoreReplStoreFactory, DefaultMountKind, MountConfig, DEFAULT_MOUNTS};
+use crate::mounts::{
+    ConfinedReplStoreFactory, CoreReplStoreFactory, DefaultMountKind, MountConfig, DEFAULT_MOUNTS,
+};
 
 #[derive(thiserror::Error, Debug)]
 #[non_exhaustive]
@@ -48,6 +50,9 @@ fn reserved_register(name: &str) -> Result<(), CoreError> {
 /// (`InvalidArgument`). Writing `name` replaces a register;
 /// writing `name/sub/path` sets that child inside the register's value
 /// (creating the register as a map, and intermediate maps, as needed).
+/// Writing `Null` deletes, per the store convention: `name` drops the
+/// register, `name/sub/path` removes that node from its value (with
+/// [`Value::remove`]'s rules for arrays).
 pub struct RegisterStore {
     registers: BTreeMap<String, Value>,
 }
@@ -59,25 +64,19 @@ impl RegisterStore {
         }
     }
 
-    /// Get a register value by name.
-    pub fn get(&self, name: &str) -> Option<&Value> {
+    #[cfg(test)]
+    fn get(&self, name: &str) -> Option<&Value> {
         self.registers.get(name)
     }
 
-    /// Set a register value.
-    ///
-    /// # Errors
-    ///
-    /// `InvalidArgument` for the reserved name `docs`, where the store
-    /// serves its documentation.
-    pub fn set(&mut self, name: &str, value: Value) -> Result<(), CoreError> {
-        reserved_register(name)?;
-        self.registers.insert(name.to_string(), value);
-        Ok(())
+    #[cfg(test)]
+    fn set(&mut self, name: &str, value: Value) -> Result<(), CoreError> {
+        let at = path!("").child(PathComponent::encode(name));
+        self.write(&at, Record::parsed(value)).map(|_| ())
     }
 
-    /// List all register names.
-    pub fn list(&self) -> Vec<&String> {
+    #[cfg(test)]
+    fn list(&self) -> Vec<&String> {
         self.registers.keys().collect()
     }
 
@@ -91,6 +90,7 @@ impl RegisterStore {
                 "read".into() => Value::String("read @name - Read register value".into()),
                 "dereference".into() => Value::String("*@name - Use register value as path".into()),
                 "write".into() => Value::String("write @name <value> - Set register directly".into()),
+                "delete".into() => Value::String("write @name null - Delete a register (@name/sub null deletes inside it)".into()),
             }),
             "examples".into() => Value::Array(vec![
                 Value::String("@result read /ctx/sys/time/now".into()),
@@ -164,14 +164,28 @@ impl Writer for RegisterStore {
         reserved_register(&register_name)?;
         let sub_path = to.slice(1, to.len());
 
-        if sub_path.is_empty() {
-            self.registers.insert(register_name, value);
-        } else {
-            let register = self
-                .registers
-                .entry(register_name)
-                .or_insert_with(Value::map);
-            register.set(&sub_path, value)?;
+        match (sub_path.is_empty(), value) {
+            // Null deletes (the store convention): the register itself...
+            (true, Value::Null) => {
+                self.registers.remove(&register_name);
+            }
+            // ...or the node inside it, as `Value::remove` does (deleting
+            // what is absent is a no-op).
+            (false, Value::Null) => {
+                if let Some(register) = self.registers.get_mut(&register_name) {
+                    register.remove(&sub_path)?;
+                }
+            }
+            (true, value) => {
+                self.registers.insert(register_name, value);
+            }
+            (false, value) => {
+                let register = self
+                    .registers
+                    .entry(register_name)
+                    .or_insert_with(Value::map);
+                register.set(&sub_path, value)?;
+            }
         }
         Ok(to.clone())
     }
@@ -218,7 +232,7 @@ pub fn is_register_path(path_str: &str) -> bool {
 }
 
 /// Parse a register path into (register_name, sub_path)
-pub fn parse_register_path(path_str: &str) -> Option<(String, Path)> {
+fn parse_register_path(path_str: &str) -> Option<(String, Path)> {
     if !path_str.starts_with('@') {
         return None;
     }
@@ -231,15 +245,38 @@ pub fn parse_register_path(path_str: &str) -> Option<(String, Path)> {
 }
 
 /// The store path a register reference (`@`, `@name`, `@name/sub`) names.
+///
+/// `name` is the register's name, addressed by its
+/// [`PathComponent::encode`] spelling (so `@my-reg` works); `sub` is a
+/// path into its value.
 pub fn register_store_path(path_str: &str) -> Result<Path, ContextError> {
     let (name, sub_path) = parse_register_path(path_str)
         .ok_or_else(|| ContextError::InvalidPath("Invalid register path".to_string()))?;
     if name.is_empty() {
         return Ok(registers_root());
     }
-    let name_path = Path::parse(&name)
-        .map_err(|e| ContextError::InvalidPath(format!("Invalid register name: {}", e)))?;
-    Ok(registers_root().join(&name_path).join(&sub_path))
+    Ok(registers_root()
+        .child(PathComponent::encode(&name))
+        .join(&sub_path))
+}
+
+impl StoreContext<ConfinedReplStoreFactory> {
+    /// A context whose every mount is confined by `factory` (see
+    /// [`ConfinedReplStoreFactory`]), with the [`DEFAULT_MOUNTS`] it
+    /// permits: `/ctx/sys` is rooted, and the default HTTP brokers are left
+    /// out unless the factory allows the network.
+    pub fn confined(factory: ConfinedReplStoreFactory) -> Self {
+        let ctx = Self::with_factory(factory);
+        let permitted: Vec<MountConfig> = DEFAULT_MOUNTS
+            .iter()
+            .filter_map(|mount| match mount.kind {
+                DefaultMountKind::Config(config) => Some(config()),
+                DefaultMountKind::Help => None,
+            })
+            .filter(|config| ctx.store.factory().permits(config))
+            .collect();
+        ctx.with_default_mounts(|config| permitted.contains(config))
+    }
 }
 
 impl<F: StoreFactory<Config = MountConfig>> StoreContext<F> {
@@ -249,13 +286,20 @@ impl<F: StoreFactory<Config = MountConfig>> StoreContext<F> {
     /// If `mount_defaults` is false, the context starts with no mounts. A
     /// default mount that fails is skipped and recorded as a warning.
     pub fn with_factory_and_mounts(factory: F, mount_defaults: bool) -> Self {
-        let mut ctx = Self::with_factory(factory);
+        let ctx = Self::with_factory(factory);
         if !mount_defaults {
             return ctx;
         }
+        ctx.with_default_mounts(|_| true)
+    }
 
+    /// Mount the [`DEFAULT_MOUNTS`] whose config `wanted` accepts (the help
+    /// store always), then index their docs.
+    fn with_default_mounts(mut self, wanted: impl Fn(&MountConfig) -> bool) -> Self {
+        let ctx = &mut self;
         for mount in DEFAULT_MOUNTS {
             let result = match mount.kind {
+                DefaultMountKind::Config(config) if !wanted(&config()) => continue,
                 DefaultMountKind::Config(config) => ctx.store.mount(mount.name, config()),
                 DefaultMountKind::Help => {
                     let state = Arc::new(RwLock::new(HelpStoreState::new()));
@@ -273,7 +317,7 @@ impl<F: StoreFactory<Config = MountConfig>> StoreContext<F> {
         for mount in DEFAULT_MOUNTS {
             ctx.index_mount(mount.name);
         }
-        ctx
+        self
     }
 }
 
@@ -363,6 +407,19 @@ impl<F: StoreFactory> StoreContext<F> {
     /// After mounting, the new store's docs (if any) join the help index.
     pub fn mount(&mut self, path: &str, config: F::Config) -> Result<(), ContextError> {
         self.store.mount(path, config)?;
+        self.index_mount(path);
+        Ok(())
+    }
+
+    /// Mount an already-built store at a path (it lists with a `null`
+    /// config, like the built-in help store). After mounting, its docs (if
+    /// any) join the help index.
+    pub fn mount_store(
+        &mut self,
+        path: &str,
+        store: structfs_core_store::overlay_store::StoreBox,
+    ) -> Result<(), ContextError> {
+        self.store.mount_store(path, store)?;
         self.index_mount(path);
         Ok(())
     }
@@ -768,11 +825,96 @@ mod tests {
         // Setting a child of a scalar is an error, and leaves it intact.
         ctx.write_register("@n", Value::Integer(7)).unwrap();
         let err = ctx.write_register("@n/x", Value::Integer(1)).unwrap_err();
-        assert!(matches!(
-            err,
-            ContextError::Store(CoreError::InvalidArgument { .. })
-        ));
+        assert!(
+            matches!(err, ContextError::Store(CoreError::Conflict { .. })),
+            "{err:?}"
+        );
         assert_eq!(ctx.get_register("n").unwrap(), Some(Value::Integer(7)));
+    }
+
+    #[test]
+    fn null_deletes_registers_and_nodes_inside_them() {
+        let mut ctx = StoreContext::new();
+        ctx.write_register(
+            "@doc",
+            Value::Map(btree! {
+                "keep".into() => Value::Integer(1),
+                "drop".into() => Value::Map(btree! {"deep".into() => Value::Integer(2)}),
+                "list".into() => Value::Array(vec![Value::from("a"), Value::from("b")]),
+            }),
+        )
+        .unwrap();
+
+        // A sub-path deletes that node only.
+        ctx.write_register("@doc/drop", Value::Null).unwrap();
+        // The last array element goes, as `Value::remove` does it.
+        ctx.write_register("@doc/list/1", Value::Null).unwrap();
+        let mut expected = Value::Map(btree! {
+            "keep".into() => Value::Integer(1),
+            "drop".into() => Value::Map(btree! {"deep".into() => Value::Integer(2)}),
+            "list".into() => Value::Array(vec![Value::from("a"), Value::from("b")]),
+        });
+        expected.remove(&path!("drop")).unwrap();
+        expected.remove(&path!("list/1")).unwrap();
+        assert_eq!(ctx.get_register("doc").unwrap(), Some(expected));
+        // Any other array element follows `Value::remove` too: refused or
+        // removed exactly as it would be.
+        ctx.write_register(
+            "@arr",
+            Value::Array(vec![Value::from(1i64), Value::from(2i64)]),
+        )
+        .unwrap();
+        let mut probe = Value::Array(vec![Value::from(1i64), Value::from(2i64)]);
+        let core = probe.remove(&path!("0"));
+        let repl = ctx.write_register("@arr/0", Value::Null);
+        assert_eq!(core.is_err(), repl.is_err(), "{core:?} vs {repl:?}");
+        assert_eq!(ctx.get_register("arr").unwrap(), Some(probe));
+        ctx.write_register("@arr", Value::Null).unwrap();
+        // Deleting what is absent is a no-op, in a register or not.
+        ctx.write_register("@doc/nothing", Value::Null).unwrap();
+        ctx.write_register("@ghost/x", Value::Null).unwrap();
+        assert!(!ctx.list_registers().contains(&"ghost".to_string()));
+
+        // `@name` null and the store path both drop the register.
+        ctx.write_register("@doc", Value::Null).unwrap();
+        assert_eq!(ctx.get_register("doc").unwrap(), None);
+        ctx.set_register("other", Value::Integer(3)).unwrap();
+        ctx.write(&path!("ctx/registers/other"), Value::Null)
+            .unwrap();
+        assert!(ctx.list_registers().is_empty());
+
+        // Through the command line too.
+        crate::commands::execute("write @x 1", &mut ctx);
+        crate::commands::execute("write @x null", &mut ctx);
+        assert_eq!(ctx.get_register("x").unwrap(), None);
+
+        // The store follows the conventions conformance certifies.
+        let mut store = RegisterStore::new();
+        store.set("r", Value::map()).unwrap();
+        store
+            .write(&path!("r/a/b"), Record::parsed(Value::Integer(1)))
+            .unwrap();
+        store
+            .write(&path!("r/a"), Record::parsed(Value::Null))
+            .unwrap();
+        assert_eq!(store.get("r"), Some(&Value::map()));
+        store
+            .write(&path!("r"), Record::parsed(Value::Null))
+            .unwrap();
+        assert!(store.read(&path!("r")).unwrap().is_none());
+    }
+
+    #[test]
+    fn register_names_are_addressed_by_their_spelling() {
+        let mut ctx = StoreContext::new();
+        ctx.write_register("@my-reg", Value::Integer(1)).unwrap();
+        assert_eq!(ctx.list_registers(), ["my-reg"]);
+        assert_eq!(
+            ctx.read_register("@my-reg").unwrap(),
+            Some(Value::Integer(1))
+        );
+        let spelled = path!("ctx/registers").child(PathComponent::encode("my-reg"));
+        assert_eq!(ctx.read(&spelled).unwrap(), Some(Value::Integer(1)));
     }
 
     #[test]
@@ -915,8 +1057,14 @@ mod tests {
         let spelled = path!("ctx/mounts").child(PathComponent::encode("data/x"));
         let walk_help = |ctx: &mut StoreContext| {
             for root in ["ctx/help", "ctx/help/meta"] {
-                let options = ReadConsistency::new(if root == "ctx/help" { 1 } else { 4 })
-                    .with_link_base(path!("ctx/help"));
+                // Topic links at `ctx/help` are minted by the mount overlay
+                // (base ""); `meta`'s are the help store's own.
+                let (depth, base) = if root == "ctx/help" {
+                    (1, path!(""))
+                } else {
+                    (4, path!("ctx/help"))
+                };
+                let options = ReadConsistency::new(depth).with_link_base(base);
                 check_read_consistency_with(&mut ctx.store, &Path::parse(root).unwrap(), &options);
             }
         };
@@ -1315,7 +1463,8 @@ mod tests {
             // plain (`ctx/sys`... spelled) and multi-component topics alike.
             // Depth 4 walks into every topic's docs, the http brokers'
             // included.
-            ("ctx/help", "ctx/help", 4),
+            // Topic links are minted by the mount overlay: base "".
+            ("ctx/help", "", 4),
             // The brokers hold no handles here, so no walk reaches a sync
             // `outstanding/{id}` (whose read would execute the request).
             ("ctx/http", "ctx/http", 6),
@@ -1327,6 +1476,10 @@ mod tests {
             ("ctx/repl/docs", "ctx/repl", 6),
             ("ctx/mounts", "", 4),
             ("ctx/sys/fs", "ctx/sys/fs", 8),
+            // The real environment: names such as `_` are listed by name
+            // and read back at their `PathComponent::encode` spelling.
+            ("ctx/sys/env", "ctx/sys/env", 2),
+            ("ctx/sys/proc", "ctx/sys/proc", 4),
             ("ctx/sys/docs", "ctx/sys/docs", 6),
         ];
         for (root, base, depth) in walks {

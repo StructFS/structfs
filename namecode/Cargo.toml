@@ -9,7 +9,9 @@ readme = "README.md"
 keywords = ["unicode", "identifier", "encoding", "punycode", "uax31"]
 categories = ["encoding", "text-processing"]
 rust-version = "1.96"
-exclude = ["proptest-regressions/"]
+# The website (Eleventy, Node tooling, its own wasm crate) is not part of the
+# library; `scripts/check-release.sh` fails if a package grows non-crate files.
+exclude = ["proptest-regressions/", "site/"]
 
 [dependencies]
 unicode-ident = "1.0"

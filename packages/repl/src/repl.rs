@@ -2,21 +2,38 @@
 //!
 //! This module contains the main REPL loop logic.
 
-use crate::commands::{self, CommandResult};
+use structfs_core_store::mount_store::StoreFactory;
+
+use crate::commands::{self, format_path, CommandResult};
 use crate::io::{ExitReason, IoError, IoHost, Output, PromptConfig, Signal};
+use crate::mounts::CoreReplStoreFactory;
 use crate::store_context::StoreContext;
 
 /// The platform-independent REPL core.
-pub struct ReplCore {
-    ctx: StoreContext,
+///
+/// It runs commands against a [`StoreContext`]: the default one
+/// ([`ReplCore::new`]), or one an embedder built ([`ReplCore::with_context`]).
+/// For a REPL that must stay inside one directory and off the network, use
+/// [`StoreContext::confined`] with a
+/// [`ConfinedReplStoreFactory`](crate::ConfinedReplStoreFactory): confining
+/// only `sys` is not enough, since `ctx/mounts` can mount `local`, `log`,
+/// `recording` (host paths) and `http` stores.
+pub struct ReplCore<F: StoreFactory = CoreReplStoreFactory> {
+    ctx: StoreContext<F>,
 }
 
 impl ReplCore {
     /// Create a new REPL core with default stores.
     pub fn new() -> Self {
-        Self {
-            ctx: StoreContext::new(),
-        }
+        Self::with_context(StoreContext::new())
+    }
+}
+
+impl<F: StoreFactory> ReplCore<F> {
+    /// A REPL core over an existing context: its mounts, registers,
+    /// current path and factory.
+    pub fn with_context(ctx: StoreContext<F>) -> Self {
+        Self { ctx }
     }
 
     /// Run the REPL loop, reading/writing through the provided I/O host.
@@ -74,12 +91,12 @@ impl ReplCore {
     }
 
     /// Get a reference to the store context.
-    pub fn context(&self) -> &StoreContext {
+    pub fn context(&self) -> &StoreContext<F> {
         &self.ctx
     }
 
     /// Get a mutable reference to the store context.
-    pub fn context_mut(&mut self) -> &mut StoreContext {
+    pub fn context_mut(&mut self) -> &mut StoreContext<F> {
         &mut self.ctx
     }
 
@@ -90,24 +107,13 @@ impl ReplCore {
     fn update_prompt(&self, io: &mut impl IoHost) -> Result<(), IoError> {
         let current_path = format_path(self.ctx.current_path());
 
-        io.write_prompt(PromptConfig {
-            mount_count: self.ctx.mount_count(),
-            current_path,
-        })
+        io.write_prompt(PromptConfig::new(self.ctx.mount_count(), current_path))
     }
 }
 
 impl Default for ReplCore {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-fn format_path(path: &structfs_core_store::Path) -> String {
-    if path.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", path)
     }
 }
 
@@ -181,6 +187,113 @@ mod tests {
         host.queue_inputs(["bogus", "exit"]);
         core.run(&mut host).unwrap();
         assert_eq!(host.errors().len(), 1);
+    }
+
+    #[test]
+    fn an_injected_context_confines_sys() {
+        let root = tempfile::tempdir().unwrap();
+        let factory = crate::ConfinedReplStoreFactory::new(root.path()).unwrap();
+        let ctx = StoreContext::confined(factory);
+        let mut core = ReplCore::with_context(ctx);
+        let mut host = TestHost::new();
+        host.queue_inputs([
+            "read /ctx/sys/env",
+            "read /ctx/sys/proc/self/cwd",
+            "write /ctx/sys/proc/self/cwd \"/tmp\"",
+            // A sys mounted later is confined too.
+            "write /ctx/mounts/more {\"type\": \"sys\"}",
+            "read /more/env",
+            "exit",
+        ]);
+        assert_eq!(core.run(&mut host).unwrap(), ExitReason::UserExit);
+        let outputs: Vec<String> = host
+            .output_with_style(crate::io::OutputStyle::Normal)
+            .into_iter()
+            .map(crate::commands::strip_ansi_codes)
+            .collect();
+        // Empty environments, and a cwd that reveals nothing.
+        assert_eq!(outputs[0].trim(), "{}", "{outputs:?}");
+        assert!(outputs[1].contains("\"/\""), "{outputs:?}");
+        assert_eq!(host.errors().len(), 1, "{:?}", host.errors());
+        assert!(
+            host.errors()[0].contains("ermission"),
+            "{:?}",
+            host.errors()
+        );
+        assert_eq!(outputs.last().unwrap().trim(), "{}", "{outputs:?}");
+        // The two default brokers are left out (the network is refused),
+        // `more` was added.
+        assert_eq!(core.context().mount_count(), DEFAULT_MOUNTS.len() - 1);
+    }
+
+    #[test]
+    fn a_confined_repl_mounts_nothing_outside_its_root() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let escaped = outside.path().join("escaped.json");
+        let factory = crate::ConfinedReplStoreFactory::new(root.path()).unwrap();
+        let mut ctx = StoreContext::confined(factory);
+        assert!(ctx.take_warnings().is_empty());
+        let mut run = |line: String| crate::commands::execute(&line, &mut ctx);
+        let refused = |result: CommandResult| match result {
+            CommandResult::Error(message) => message,
+            other => panic!("expected a refusal, got {other:?}"),
+        };
+
+        // Host paths outside the root, by absolute path, `..`, or symlink.
+        for (kind, path) in [
+            ("local", escaped.display().to_string()),
+            ("log", outside.path().join("l.jsonl").display().to_string()),
+            ("recording", outside.path().display().to_string()),
+            ("local", "../escaped.json".to_string()),
+        ] {
+            let message = refused(run(format!(
+                "write /ctx/mounts/x {{\"type\": \"{kind}\", \"path\": \"{path}\"}}"
+            )));
+            assert!(message.contains("outside"), "{kind} {path}: {message}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
+            let message = refused(run(
+                "write /ctx/mounts/x {\"type\": \"local\", \"path\": \"link/f.json\"}".into(),
+            ));
+            assert!(message.contains("outside"), "{message}");
+        }
+        assert!(!escaped.exists());
+
+        // The network.
+        for config in [
+            "{\"type\": \"http\", \"url\": \"https://api.test\"}",
+            "{\"type\": \"httpbroker\"}",
+            "{\"type\": \"backgroundhttpbroker\"}",
+        ] {
+            let message = refused(run(format!("write /ctx/mounts/net {config}")));
+            assert!(message.contains("ermission"), "{message}");
+        }
+
+        // Inside the root, relative or absolute, works.
+        run("write /ctx/mounts/notes {\"type\": \"local\", \"path\": \"notes.json\"}".into());
+        run("write /notes/a 1".into());
+        assert!(root.path().join("notes.json").exists());
+        let inside = root.path().join("log.jsonl").display().to_string();
+        assert!(matches!(
+            run(format!(
+                "write /ctx/mounts/log {{\"type\": \"log\", \"path\": \"{inside}\"}}"
+            )),
+            CommandResult::Ok { .. }
+        ));
+    }
+
+    #[test]
+    fn a_confined_factory_can_allow_the_network() {
+        let root = tempfile::tempdir().unwrap();
+        let factory = crate::ConfinedReplStoreFactory::new(root.path())
+            .unwrap()
+            .with_network(true);
+        let ctx = StoreContext::confined(factory);
+        assert_eq!(ctx.mount_count(), DEFAULT_MOUNTS.len());
+        assert!(crate::ConfinedReplStoreFactory::new(root.path().join("absent")).is_err());
     }
 
     #[test]

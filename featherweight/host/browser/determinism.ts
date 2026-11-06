@@ -6,9 +6,17 @@
 // key)`, the entropy stream is splitmix64 in little-endian words, uuids
 // are sixteen seeded bytes with the RFC 4122 version/variant bits set,
 // and the virtual clock starts at 2000-01-01T00:00:00Z advancing one
-// millisecond per read. The committed seeded fixture pins all of it
-// cross-host: a recording of a seeded run under the native runtime is
-// byte-identical to one made here.
+// millisecond per read (`time/after/{ms}` advances it `ms` ticks). The
+// committed seeded fixture pins all of it cross-host: a recording of
+// the seeded probe made here — canonical JSON (transcript.ts), the
+// native refusal messages (iso-store.ts) — is byte-identical to the one
+// the native runtime recorded, and test/determinism.test.ts compares
+// the raw text. The shared iso-parity fixture extends the same check
+// to the rest of the /iso surface.
+//
+// A seek (spec 12) fast-forwards fresh sources past the replayed prefix
+// (`fastForward`, sized by transcript.ts `preambleProfile`), so the
+// live continuation draws exactly what a straight run would have.
 //
 // Values that exceed 2^53 (the nanosecond clock, signed 64-bit ints)
 // travel as RawJson so no JavaScript number ever rounds them.
@@ -70,11 +78,18 @@ export class SeededSources {
   }
 
   /// The virtual now in unix nanoseconds; every read advances the clock
-  /// one tick, so time observably moves.
+  /// one tick, so time observably moves. Saturates at i64::MAX
+  /// nanoseconds, as the native clock does, instead of growing past what
+  /// a native integer holds.
   nowUnixNs(): RawJson {
-    const ns = EPOCH_NS + TICK_NS * this.ticks;
-    this.ticks += 1n;
+    const ns = saturate(EPOCH_NS + TICK_NS * this.ticks);
+    this.advance(1n);
     return new RawJson(ns.toString());
+  }
+
+  /// Advance the tick count, saturating at i64::MAX.
+  private advance(by: bigint): void {
+    this.ticks = saturate(this.ticks + by);
   }
 
   /// The virtual now as ISO 8601 with millisecond precision — the
@@ -92,14 +107,29 @@ export class SeededSources {
 
   /// `time/after/{ms}` under the virtual clock: the wait completes at
   /// once, having advanced virtual time by the requested span.
-  advanceAfter(ms: number): void {
-    this.ticks += (BigInt(ms) * 1_000_000n) / TICK_NS;
+  /// `ms` is exact (BigInt) whatever its size; callers refuse spans past
+  /// [`MAX_AFTER_MS`] before calling.
+  advanceAfter(ms: bigint | number): void {
+    this.advance((BigInt(ms) * 1_000_000n) / TICK_NS);
   }
 
   /// Fast-forward past a replayed prefix (spec 12 seek): `words`
-  /// entropy draws and `ticks` clock reads.
-  fastForward(words: number, ticks: number): void {
+  /// entropy draws and `ticks` clock reads (saturating).
+  fastForward(words: number, ticks: bigint | number): void {
     for (let i = 0; i < words; i += 1) splitmix64(this.entropy);
-    this.ticks += BigInt(ticks);
+    this.advance(BigInt(ticks));
   }
 }
+
+const I64_MAX = 2n ** 63n - 1n;
+
+const saturate = (n: bigint): bigint => (n > I64_MAX ? I64_MAX : n);
+
+/// The longest `time/after/{ms}` wait either host accepts: the span whose
+/// nanoseconds still fit an i64 (about 292 years) — the native runtime's
+/// `determinism::MAX_AFTER_MS`. Longer waits are refused with
+/// [`AFTER_TOO_LONG`] as an invalid argument, identically on both hosts.
+export const MAX_AFTER_MS = I64_MAX / 1_000_000n;
+
+/// The refusal message for a wait past [`MAX_AFTER_MS`].
+export const AFTER_TOO_LONG = `time/after: duration exceeds ${MAX_AFTER_MS} ms`;

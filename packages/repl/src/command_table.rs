@@ -71,7 +71,7 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "cd",
         aliases: &[],
-        capturable: true,
+        capturable: false,
         usage: "<path>",
         summary: "Change the current path",
         args: ArgKind::Path,
@@ -124,6 +124,29 @@ pub fn lookup(word: &str) -> Option<&'static CommandSpec> {
     COMMANDS.iter().find(|c| c.spellings().any(|s| s == word))
 }
 
+/// Split the `@name ` capture prefix off a line, for dispatch, completion
+/// and highlighting alike: `"@reg read /x"` is `(Some("@reg "), "read /x")`.
+///
+/// The prefix is an `@`, a non-empty register name without `/`, and the
+/// whitespace after it; a line without one is `(None, line)`. Whether the
+/// command that follows may be captured is the caller's question
+/// ([`CommandSpec::capturable`]).
+pub(crate) fn split_capture_prefix(line: &str) -> (Option<&str>, &str) {
+    let Some(name_and_rest) = line.strip_prefix('@') else {
+        return (None, line);
+    };
+    let Some(name_end) = name_and_rest.find(char::is_whitespace) else {
+        return (None, line);
+    };
+    let name = &name_and_rest[..name_end];
+    if name.is_empty() || name.contains('/') {
+        return (None, line);
+    }
+    let rest = name_and_rest[name_end..].trim_start();
+    let prefix_len = line.len() - rest.len();
+    (Some(&line[..prefix_len]), rest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -149,6 +172,18 @@ mod tests {
             for alias in spec.aliases {
                 assert!(row.contains(&format!("`{alias}`")), "{row} lacks {alias}");
             }
+        }
+    }
+
+    #[test]
+    fn capture_prefixes_split_off() {
+        assert_eq!(
+            split_capture_prefix("@reg  read /x"),
+            (Some("@reg  "), "read /x")
+        );
+        assert_eq!(split_capture_prefix("@reg "), (Some("@reg "), ""));
+        for plain in ["read /x", "@reg", "@ read", "@a/b read", ""] {
+            assert_eq!(split_capture_prefix(plain), (None, plain), "{plain}");
         }
     }
 

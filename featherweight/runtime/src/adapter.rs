@@ -8,9 +8,14 @@
 //! bindings. These hooks are that shared policy.
 //!
 //! They expose Wasmtime types, so they are `#[doc(hidden)]` and outside
-//! the crate's semver contract: an adapter must depend on the same
-//! Wasmtime release as this crate. [`wasmtime`] is re-exported here so an
-//! adapter can name the exact types the runtime was built against.
+//! the crate's semver contract. [`wasmtime`] is re-exported here, and an
+//! adapter should build on this re-export rather than depend on Wasmtime
+//! itself: it then names the exact engine release the runtime links and
+//! adds no Wasmtime features of its own (the `component-model` feature of
+//! this crate switches the component model on in the re-exported engine).
+//!
+//! An adapter whose guest blocks on namespace calls must run that work
+//! through [`crate::blocking`], never plain `spawn_blocking` (spec 13).
 
 use std::time::Duration;
 
@@ -64,6 +69,30 @@ pub fn start_ticker(engine: &wasmtime::Engine, interval: Duration) -> Result<Epo
             engine.increment_epoch();
         }
     })))
+}
+
+/// The default per-store linear-memory ceiling every binding applies:
+/// 64 MiB, the core binding's default.
+pub const DEFAULT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The resource limiter every binding installs on its stores
+/// (`store.limiter(|state| &mut state.limits)`): each linear memory is
+/// capped at `memory_bytes`, tables at 100,000 elements, and a failed
+/// growth traps when `trap_on_grow_failure` (otherwise the guest sees
+/// `memory.grow` return -1). The core binding adds its one-instance,
+/// one-memory, one-table shape on top; a component, which links several
+/// core instances, keeps the counts this leaves generous.
+pub fn store_limits(
+    memory_bytes: usize,
+    trap_on_grow_failure: bool,
+) -> wasmtime::StoreLimitsBuilder {
+    wasmtime::StoreLimitsBuilder::new()
+        .memory_size(memory_bytes)
+        .trap_on_grow_failure(trap_on_grow_failure)
+        .table_elements(100_000)
+        .instances(1_000)
+        .memories(100)
+        .tables(1_000)
 }
 
 /// Arm a store for one run: its fuel budget (`None` = unbounded) and an

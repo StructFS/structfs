@@ -38,14 +38,14 @@ cannot wire paths under `/iso/`.
 │   └── complete        # Write: signal shutdown complete
 │
 ├── time/               # Time services
-│   ├── now             # Current time (ISO 8601)
+│   ├── now             # Current time (ISO 8601 UTC, milliseconds, `Z`)
 │   ├── monotonic       # Monotonic counter (for durations)
 │   └── zone            # Current timezone
 │
 ├── random/             # Randomness
 │   ├── uuid            # Random UUID v4
-│   ├── int             # Random integer
-│   └── bytes/{n}       # n random bytes
+│   ├── int             # Random signed 64-bit integer
+│   └── bytes/{n}       # n random bytes (n <= 1 MiB)
 │
 ├── log/                # Logging
 │   ├── debug           # Write debug messages
@@ -62,6 +62,14 @@ cannot wire paths under `/iso/`.
 The POSIX closure (`09-posix-closure.md`) specifies `env`, `self/args`,
 `stdio`, `time/now_unix_ns`, `time/after/{ms}`, `timers`, `proc`, and
 exit codes on `shutdown/complete`.
+
+Every section listed by `read("/iso")` is itself readable as a map — none
+reads absent. Where reading a child has no effect, the listing holds the
+children's values, each equal to what reading beneath the section returns
+(`self` → `{id, state, args, interface?, last_error?}`, `shutdown` →
+`{requested, mode?}`, `env` → the variables). Where reading a child would
+consume an input or park (`time`, `random`, `stdio`, `server`), the listing
+holds each child's description instead; `timers` lists the armed timer ids.
 
 ## Server Protocol Paths
 
@@ -104,14 +112,24 @@ See `07-server-protocol.md` for complete Server Protocol details.
 The Block's unique identifier:
 
 ```
-read("/iso/self/id") → "block-a1b2c3d4-e5f6-..."
+read("/iso/self/id") → "block:demo/kv"
 ```
+
+The ID is `block:{key}`, where `key` is the Block's stable
+assembly-scoped key — the assembly name and the Block's name within it,
+joined by `/` (here, Block `kv` of assembly `demo`; a nested assembly's
+Blocks extend their parent's key, e.g. `block:demo/child/kv`). Later
+instantiations of the same scope in one runtime are disambiguated with
+an ordinal suffix in instantiation order (`block:demo/kv#2`). Because it derives from the
+assembly's shape rather
+than from the run, the same Block answers the same ID on every run,
+which seeded and replayed runs rely on (an ID is an input).
 
 This ID is:
 - Assigned by the runtime
-- Unique within the Isotope system
-- Stable for the Block's lifetime
-- Opaque (don't parse it)
+- Unique within the running system (keys are unique per assembly)
+- Stable for the Block's lifetime and across runs of the same assembly
+- Opaque to Blocks (don't parse it)
 
 ### `/iso/self/state`
 
@@ -183,10 +201,15 @@ terminate the Block.
 Current wall-clock time:
 
 ```
-read("/iso/time/now") → "2024-01-15T10:30:00Z"
+read("/iso/time/now") → "2024-01-15T10:30:00.000Z"
 ```
 
-ISO 8601 format, UTC.
+Always millisecond-precision ISO 8601 in UTC with a `Z` suffix —
+exactly `YYYY-MM-DDTHH:MM:SS.mmmZ` (24 characters), never an offset
+such as `+00:00` and never more or fewer fractional digits. The format
+is the same for live runs (wall clock) and seeded/simulated runs (the
+virtual clock, spec 12); only the source of the instant differs. For
+finer resolution read `/iso/time/now_unix_ns`.
 
 ### `/iso/time/monotonic`
 
@@ -209,6 +232,9 @@ Current timezone:
 read("/iso/time/zone") → "America/Los_Angeles"
 ```
 
+An IANA zone name. It does not affect `time/now`, which is always UTC.
+(Featherweight reports `UTC`.)
+
 ## Random Paths
 
 ### `/iso/random/uuid`
@@ -221,11 +247,17 @@ read("/iso/random/uuid") → "550e8400-e29b-41d4-a716-446655440000"
 
 ### `/iso/random/int`
 
-Random 64-bit integer:
+A random signed 64-bit integer (the full `i64` range, negative values
+included):
 
 ```
 read("/iso/random/int") → 7294619283746192837
 ```
+
+Live, it is drawn from a cryptographically secure generator (the
+operating system's CSPRNG or one seeded from it). Under a seeded or
+simulated run it comes from the run's deterministic entropy stream
+(spec 12) and is not secret.
 
 ### `/iso/random/bytes/{n}`
 
@@ -234,6 +266,20 @@ n random bytes:
 ```
 read("/iso/random/bytes/16") → <16 random bytes>
 ```
+
+Live, the bytes come from the same CSPRNG as `random/int`; seeded runs
+use the deterministic stream. `n` is capped at 1 MiB (1048576): a larger
+`n` — however many digits it has — is a `resource_limit` error, and a
+non-numeric `n` is `invalid_argument`. The answer is a byte string, which
+plain JSON cannot carry: a Block declaring `application/json` gets a codec
+error (`unsupported_value`) and should declare a format with bytes (CBOR,
+FlexBuffers, or the tagged Value JSON).
+
+`time/after/{ms}` likewise refuses a non-numeric `ms` as
+`invalid_argument` (`time/after: bad duration`), and a span past
+9223372036854 ms (about 292 years, the longest whose nanoseconds fit an
+i64) as `invalid_argument` (`time/after: duration exceeds 9223372036854
+ms`).
 
 ## Logging Paths
 

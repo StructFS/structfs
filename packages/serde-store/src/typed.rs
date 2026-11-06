@@ -9,9 +9,30 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use structfs_core_store::{Codec, Error, Path, Reader, Record, Writer};
+use structfs_core_store::{Codec, Error, NoCodec, Path, Reader, Record, Writer};
 
-use crate::convert::{from_value, to_value};
+use crate::{from_value_with_limits, to_value_with_limits, Limits};
+
+/// The one decode step every typed read shares, in every flavour: parse a
+/// raw record with `codec` (a parsed record never touches it), then convert
+/// under `limits`.
+pub(crate) fn decode_record<T: DeserializeOwned>(
+    record: Option<Record>,
+    codec: &dyn Codec,
+    limits: &Limits,
+) -> Result<Option<T>, Error> {
+    record
+        .map(|record| from_value_with_limits(record.into_value(codec)?, limits))
+        .transpose()
+}
+
+/// The parsed record a typed write produces.
+pub(crate) fn encode_record<T: Serialize + ?Sized>(
+    data: &T,
+    limits: &Limits,
+) -> Result<Record, Error> {
+    to_value_with_limits(data, limits).map(Record::parsed)
+}
 
 /// Extension trait for typed reads.
 ///
@@ -51,29 +72,42 @@ pub trait TypedReader: Reader {
     /// This method:
     /// 1. Reads the Record from the store
     /// 2. Parses it to a Value using the codec (if raw)
-    /// 3. Deserializes the Value to the target type
+    /// 3. Deserializes the Value to the target type under [`Limits::default`]
+    ///
+    /// A codec built with raised limits ([`ValueCodec::with_limits`](crate::ValueCodec::with_limits))
+    /// only raises the parse; use [`read_as_with_limits`](Self::read_as_with_limits)
+    /// to raise the conversion bounds too.
     fn read_as<T: DeserializeOwned>(
         &mut self,
         from: &Path,
         codec: Arc<dyn Codec>,
     ) -> Result<Option<T>, Error> {
-        let Some(record) = self.read(from)? else {
-            return Ok(None);
-        };
-
-        let value = record.into_value(codec.as_ref())?;
-        let typed = from_value(value)?;
-        Ok(Some(typed))
+        self.read_as_with_limits(from, codec, &Limits::default())
     }
 
-    /// Parsed-only typed read. Raw records require an explicit codec via `read_as`.
+    /// [`read_as`](Self::read_as), deserializing under `limits`.
+    fn read_as_with_limits<T: DeserializeOwned>(
+        &mut self,
+        from: &Path,
+        codec: Arc<dyn Codec>,
+        limits: &Limits,
+    ) -> Result<Option<T>, Error> {
+        decode_record(self.read(from)?, codec.as_ref(), limits)
+    }
+
+    /// Parsed-only typed read under [`Limits::default`]. Raw records require
+    /// an explicit codec via `read_as`.
     fn read_typed<T: DeserializeOwned>(&mut self, from: &Path) -> Result<Option<T>, Error> {
-        let Some(record) = self.read(from)? else {
-            return Ok(None);
-        };
-        Ok(Some(from_value(
-            record.into_value(&structfs_core_store::NoCodec)?,
-        )?))
+        self.read_typed_with_limits(from, &Limits::default())
+    }
+
+    /// [`read_typed`](Self::read_typed), deserializing under `limits`.
+    fn read_typed_with_limits<T: DeserializeOwned>(
+        &mut self,
+        from: &Path,
+        limits: &Limits,
+    ) -> Result<Option<T>, Error> {
+        decode_record(self.read(from)?, &NoCodec, limits)
     }
 
     /// Enumerate children at a prefix and deserialize each into `T`.
@@ -87,13 +121,23 @@ pub trait TypedReader: Reader {
         &mut self,
         from: &Path,
     ) -> Result<Option<Vec<(String, T)>>, Error> {
+        self.read_children_typed_with_limits(from, &Limits::default())
+    }
+
+    /// [`read_children_typed`](Self::read_children_typed), deserializing
+    /// each child under `limits`.
+    fn read_children_typed_with_limits<T: DeserializeOwned>(
+        &mut self,
+        from: &Path,
+        limits: &Limits,
+    ) -> Result<Option<Vec<(String, T)>>, Error> {
         let Some(children) = self.read_children(from)? else {
             return Ok(None);
         };
         let mut result = Vec::with_capacity(children.len());
         for name in children {
             let child_path = from.child(structfs_core_store::PathComponent::try_new(&name)?);
-            if let Some(value) = self.read_typed(&child_path)? {
+            if let Some(value) = self.read_typed_with_limits(&child_path, limits)? {
                 result.push((name, value));
             }
         }
@@ -138,12 +182,22 @@ pub trait TypedWriter: Writer {
     /// Serialize a Rust type and write it to the store.
     ///
     /// This method:
-    /// 1. Serializes the data to a Value
+    /// 1. Serializes the data to a Value under [`Limits::default`]
     /// 2. Wraps it in a Record::Parsed
     /// 3. Writes it to the store
     fn write_typed<T: Serialize + ?Sized>(&mut self, to: &Path, data: &T) -> Result<Path, Error> {
-        let value = to_value(data)?;
-        self.write(to, Record::parsed(value))
+        self.write_typed_with_limits(to, data, &Limits::default())
+    }
+
+    /// [`write_typed`](Self::write_typed), serializing under `limits`.
+    fn write_typed_with_limits<T: Serialize + ?Sized>(
+        &mut self,
+        to: &Path,
+        data: &T,
+        limits: &Limits,
+    ) -> Result<Path, Error> {
+        let record = encode_record(data, limits)?;
+        self.write(to, record)
     }
 }
 
@@ -153,7 +207,7 @@ impl<W: Writer + ?Sized> TypedWriter for W {}
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use serde::{Deserialize, Serialize};
+    use serde::Deserialize;
     use structfs_core_store::{path, Format, MemoryStore, Value};
 
     /// The type the sync, async and detached typed tests all round-trip, so
@@ -211,6 +265,97 @@ pub(crate) mod tests {
 
         let missing: Option<TestUser> = store.read_typed(&path!("nope")).unwrap();
         assert!(missing.is_none());
+    }
+
+    pub(crate) fn deep(depth: usize) -> Value {
+        let mut value = Value::from(1i64);
+        for _ in 0..depth {
+            value = Value::Array(vec![value]);
+        }
+        value
+    }
+
+    /// The default bounds refuse a tree the caller's raised bounds admit, in
+    /// both directions and for every typed read.
+    #[test]
+    fn with_limits_variants_honor_raised_limits() {
+        let raised = Limits::default().with_max_depth(100);
+        let mut store = MemoryStore::new();
+        assert!(store.write_typed(&path!("deep"), &deep(70)).is_err());
+        store
+            .write_typed_with_limits(&path!("deep"), &deep(70), &raised)
+            .unwrap();
+
+        assert!(store.read_typed::<Value>(&path!("deep")).is_err());
+        assert_eq!(
+            store
+                .read_typed_with_limits::<Value>(&path!("deep"), &raised)
+                .unwrap(),
+            Some(deep(70))
+        );
+        let codec: Arc<dyn Codec> = Arc::new(crate::JsonCodec);
+        assert!(store
+            .read_as::<Value>(&path!("deep"), codec.clone())
+            .is_err());
+        assert_eq!(
+            store
+                .read_as_with_limits::<Value>(&path!("deep"), codec, &raised)
+                .unwrap(),
+            Some(deep(70))
+        );
+        assert!(store.read_children_typed::<Value>(&path!("")).is_err());
+        assert_eq!(
+            store
+                .read_children_typed_with_limits::<Value>(&path!(""), &raised)
+                .unwrap()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    /// A raw record passes two bounds: the codec's (the parse) and the
+    /// caller's `limits` (the conversion). Both must be raised for a deep
+    /// document; raising either alone still fails, at that stage.
+    #[test]
+    fn raw_records_honor_both_codec_and_conversion_limits() {
+        use crate::{CodecProfile, ValueCodec};
+        let raw = format!("{}1{}", "[".repeat(70), "]".repeat(70));
+        let mut store = RecordStore::default();
+        store
+            .write(
+                &path!("raw"),
+                Record::raw(crate::Bytes::from(raw), Format::JSON),
+            )
+            .unwrap();
+        let raised = Limits::default().with_max_depth(100);
+        let default_codec: Arc<dyn Codec> = Arc::new(ValueCodec::new(CodecProfile::Json));
+        let raised_codec: Arc<dyn Codec> =
+            Arc::new(ValueCodec::new(CodecProfile::Json).with_limits(raised.clone()));
+
+        let stage = |result: Result<Option<Value>, Error>| match result {
+            Err(Error::Codec { kind, format, .. }) => Some((kind, format)),
+            Ok(_) => None,
+            Err(other) => panic!("unexpected error {other:?}"),
+        };
+        let resource = structfs_core_store::CodecErrorKind::ResourceLimit;
+        // Parse refused by the codec's default limits, whatever the caller's.
+        assert_eq!(
+            stage(store.read_as_with_limits(&path!("raw"), default_codec, &raised)),
+            Some((resource, Format::JSON))
+        );
+        // Parse admitted, conversion refused by the caller's default limits.
+        assert_eq!(
+            stage(store.read_as(&path!("raw"), raised_codec.clone())),
+            Some((resource, Format::VALUE))
+        );
+        // Both raised: the document reads.
+        assert_eq!(
+            store
+                .read_as_with_limits::<Value>(&path!("raw"), raised_codec, &raised)
+                .unwrap(),
+            Some(deep(70))
+        );
     }
 
     #[test]

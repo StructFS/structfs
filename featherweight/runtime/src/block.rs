@@ -303,6 +303,23 @@ impl BlockCell {
         }
     }
 
+    /// The Starting -> Running transition, when the driver's code begins.
+    /// Only a starting block moves: a shutdown requested while it was
+    /// starting already moved it to Stopping, which must not be undone.
+    pub(crate) fn mark_running(&self) {
+        let changed = {
+            let mut cell = self.lock();
+            let starting = cell.state == BlockState::Starting;
+            if starting {
+                cell.state = BlockState::Running;
+            }
+            starting
+        };
+        if changed {
+            self.gate.notify();
+        }
+    }
+
     /// Record a failure message for diagnostics.
     pub(crate) fn record_error(&self, message: impl Into<String>) {
         self.lock().last_error = Some(message.into());
@@ -463,6 +480,21 @@ mod tests {
             }
             _ => panic!("expected map"),
         }
+    }
+
+    #[test]
+    fn a_shutdown_requested_while_starting_is_not_undone_by_running() {
+        let cell = BlockCell::new("slow", FailurePolicy::FailFast);
+        assert!(cell.try_begin_start());
+        cell.request_shutdown(ShutdownMode::Graceful);
+        assert_eq!(cell.state(), BlockState::Stopping);
+        cell.mark_running();
+        assert_eq!(cell.state(), BlockState::Stopping);
+
+        let normal = BlockCell::new("fast", FailurePolicy::FailFast);
+        assert!(normal.try_begin_start());
+        normal.mark_running();
+        assert_eq!(normal.state(), BlockState::Running);
     }
 
     #[test]

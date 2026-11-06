@@ -24,10 +24,16 @@ Reading the root of `SysStore` returns a map with each sub-store's root.
 
 ```rust
 use structfs_core_store::{path, NoCodec, Reader};
-use structfs_sys::SysStore;
+use structfs_sys::{EnvStore, FsStore, SysStore};
 
-// Confine `fs` to one directory tree.
+// Confine `fs` to one directory tree; the environment is empty.
 let mut store = SysStore::rooted("/srv/data")?;
+
+// Or expose an explicit allowlist of variables (a snapshot taken now).
+let mut store = SysStore::confined(
+    FsStore::rooted("/srv/data")?,
+    EnvStore::allowlisted(["HOME", "LANG"]),
+);
 
 // Read an environment variable.
 let home = store.read(&path!("env/HOME"))?;
@@ -38,22 +44,44 @@ let now = store.read(&path!("time/now"))?.unwrap().into_value(&NoCodec)?;
 
 ### Exposure
 
-`SysStore::new()` (and `FsStore::new()`) give **whole-filesystem access**:
-whoever can write to the store can open, create, overwrite, and delete any
-file the process can reach, and symlinks are followed. The `structfs` REPL
-mounts it this way at `/ctx/sys`, because the REPL user is the process owner.
-
-Anything less trusted should use `SysStore::rooted(dir)` or
-`SysStore::with_fs(FsStore::rooted(dir)?)`. A rooted `fs` resolves relative
-request paths against the root, accepts absolute paths only inside it, and
-checks every path **after symlink resolution**: a symlink (or dangling
-symlink) that leads outside the root is `PermissionDenied`. `unlink`, `rmdir`
-and `rename` act on the directory entry itself, so removing an escaping
-symlink removes only the link. The check happens at request time; another
-process that swaps a directory for a symlink between check and use is outside
-this guarantee.
-
+`SysStore::new()` serves the real process. Its `fs` (like `FsStore::new()`)
+gives **whole-filesystem access**: whoever can write to the store can open,
+create, overwrite, and delete any file the process can reach, and symlinks
+are followed. `env` and `proc/self/env` read the real environment, and
 `proc/self/cwd` writes change the process-wide working directory.
+`SysStore::with_fs(fs)` is the same with a caller-supplied fs store.
+
+Anything less trusted should use `SysStore::rooted(dir)`, or
+`SysStore::confined(fs, env)` to choose the env view (`EnvStore::isolated()`,
+`EnvStore::allowlisted(names)`, `EnvStore::from_vars(pairs)`) or configure
+the fs store's limits. A rooted/confined store confines:
+
+| Path | Confinement |
+|---|---|
+| `fs` | Every request path resolves inside the root (see below) — when `fs` is an `FsStore::rooted` store, which `rooted` always uses |
+| `env` | Only the env store's variables (none for `rooted`) plus what is written through it; the process environment is never read past that base, never written |
+| `proc/self/env` | The same view as `env`, shared (writes to `env` show up here) |
+| `proc/self/cwd` | Always reads `/` — the root, which is what relative fs paths resolve against — and writes are `PermissionDenied` |
+
+It does **not** confine: `proc/self/pid`, `proc/self/args` and
+`proc/self/exe` (the real process; `exe` is a host path), `time` (real
+clocks; `time/sleep` blocks the calling thread up to an hour), `random` (the
+OS-seeded CSPRNG), and `docs` (static).
+
+A rooted `fs` resolves relative request paths against the root, accepts
+absolute paths only inside it, and checks every path **after symlink
+resolution**: a symlink (or dangling symlink) that leads outside the root is
+`PermissionDenied`. `unlink`, `rmdir` and `rename` act on the directory entry
+itself, so removing an escaping symlink removes only the link. The check
+happens at request time; another process that swaps a directory for a
+symlink between check and use is outside this guarantee.
+
+A rooted `fs` never reports the root's host location. The file path in
+`handles/{id}/meta` (`path`) and `meta/handles/{id}` (`state.file`) is
+relative to the root, written as an absolute `/`-separated path after symlink
+resolution (`/sub/f.txt`; `/` is the root itself). Errors name only the path
+the caller supplied, and OS errors carry no path. (An unrooted store reports
+the OS path.) `proc/self/exe` is still a host path; see the table above.
 
 ## Subsystems
 
@@ -66,11 +94,25 @@ write env/MY_VAR "x"  # Set a variable in the overlay
 write env/MY_VAR null # Unset a variable in the overlay
 ```
 
+Variable `NAME` has exactly one address, the component
+`PathComponent::encode(NAME)`: `NAME` itself when it is a plain component,
+a Namecode `_N_...` spelling otherwise (`_`, `my-var`, `1X`). Those are the
+spellings `read_children(env)` returns, so every listed variable reads back.
+A component that decodes to no name reads as absent; writing to one, or to a
+name no environment can hold (empty, or containing `=` or NUL), is
+`InvalidArgument`, as is a value containing NUL.
+
 Writes never mutate the process environment (`std::env::set_var` is undefined
 behaviour while other threads may read the environment). They land in an
-overlay private to the `EnvStore`; `proc/self/env` and child processes see the
-real environment. `EnvStore::overrides()` exposes the overlay so a caller can
+overlay private to the `EnvStore` (and handles made with `EnvStore::share`);
+child processes see the real environment, and so does `proc/self/env` in an
+unrooted store. `EnvStore::overrides()` returns the overlay so a caller can
 apply it when spawning a process.
+
+An `EnvStore` reads the live process environment (`EnvStore::new()`) or a
+fixed base that never consults the process: `EnvStore::isolated()` (empty),
+`EnvStore::from_vars(pairs)`, or `EnvStore::allowlisted(names)` (a snapshot
+of the named process variables).
 
 ### Time (`time/`)
 
@@ -95,7 +137,8 @@ read random/bytes/16  # N random bytes as a bytes value (at most 1 MiB)
 ```
 
 The store is read-only. `random/bytes/{n}` above `MAX_RANDOM_BYTES` (1 MiB) is
-`ResourceLimit`.
+`ResourceLimit`. `n` has one spelling, its decimal form: `bytes/05` (or any
+other non-canonical count) reads as absent.
 
 ### Process (`proc/`)
 
@@ -105,13 +148,15 @@ read proc/self/cwd          # Current working directory
 write proc/self/cwd "/tmp"  # Change the process-wide working directory
 read proc/self/args         # Command-line arguments
 read proc/self/exe          # Path to the executable
-read proc/self/env          # The real process environment
+read proc/self/env          # The process environment (rooted: the env view)
 ```
 
 Reading `proc` or `proc/self` returns every entry's value, and every part of
 an entry reads back beneath it: `proc/self/args/0`, `proc/self/env/HOME` (a
 variable whose name is not a path component is reached by its
-`PathComponent::encode` spelling).
+`PathComponent::encode` spelling). In a rooted store (`ProcStore::rooted(env)`)
+`proc/self/env` is `env`'s view and `proc/self/cwd` reads `/` and rejects
+writes with `PermissionDenied`.
 
 ### Filesystem (`fs/`)
 
@@ -132,7 +177,7 @@ read fs/handles/0/at/10/len/4          # Read at most 4 bytes from byte 10
 write fs/handles/0/at/10 "text"        # Write from byte 10
 read fs/handles/0/position             # The cursor position
 write fs/handles/0/position {"pos": 0} # Seek
-read fs/handles/0/meta                 # Size and type of the open file
+read fs/handles/0/meta                 # Size, type and path of the open file
 write fs/handles/0/close null          # Close the handle
 write fs/handles/0 null                # Also closes the handle (null deletes)
 
@@ -163,7 +208,12 @@ unsigned byte count, `kind` is `file`, `dir`, `symlink` or `other` (symlinks
 are followed, so `stat` reports the target), `modified` is an RFC 3339 string
 or null where the platform has no modification time. A `readdir` answer is an
 array of `{"name", "kind"}` entries sorted by name. The newest 256 answers are
-retained (`DEFAULT_MAX_RESULTS`); older ones are evicted.
+retained (`DEFAULT_MAX_RESULTS`, configurable with
+`FsStore::with_max_results`; 0 is treated as 1); older ones are evicted.
+
+Byte counts and offsets are unsigned integers everywhere: `stat` `size`,
+`handles/{id}/meta` `size`, `handles/{id}/position` `position`, and the
+`position` in `meta/handles/{id}`.
 
 #### Open modes
 
@@ -199,6 +249,9 @@ encodings are `InvalidArgument`; nothing falls back silently.
 - On a rooted store, `rmdir`, `unlink` and `rename` (either side) of the root
   itself are `PermissionDenied`.
 - Negative seek positions are `InvalidArgument`.
+- The `{offset}` and `{n}` of `at/{offset}` and `at/{offset}/len/{n}` have
+  one spelling, their decimal form, like ids: `at/05` or `len/+5` is an
+  invalid handle path (`InvalidArgument`).
 - Under `handles`, `results` and `meta/handles`, a malformed id (neither a
   number nor a listing key like `items`) is `InvalidArgument` and an unknown
   id reads as absent; writing to an unknown handle or result is `NotFound`.

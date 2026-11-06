@@ -28,8 +28,11 @@ Type 'help' for available commands, 'exit' to quit.
 ```
 
 Pass `--vi` or `--emacs` to choose the line-editing mode; otherwise
-`STRUCTFS_EDIT_MODE`, then a vi-family `EDITOR`/`VISUAL`, then the inputrc's
-`set editing-mode` directive decide.
+`STRUCTFS_EDIT_MODE` (an unrecognised value is reported and ignored), then
+the inputrc's `set editing-mode` directive, then a vi-family
+`EDITOR`/`VISUAL` decide; the default is emacs. In emacs mode Ctrl-D on an
+empty line exits, as in readline, and deletes the character under the
+cursor otherwise.
 
 ## Commands
 
@@ -59,8 +62,32 @@ The REPL starts with these mounts (this table is checked against the code):
 | `/ctx/help` | Documentation system |
 
 `/ctx/sys` can read and write any file the REPL process can: it is not
-confined to a directory. Embedders that need confinement use
-`structfs_sys::SysStore::rooted`.
+confined to a directory. Rooting only `sys` is not confinement: through
+`/ctx/mounts` a user can still mount `local`, `log` and `recording` stores
+at any host path, and `http` stores and brokers. Embedders that need a
+confined REPL use the shipped factory:
+
+```rust
+let factory = ConfinedReplStoreFactory::new(root)?; // .with_network(true) to allow HTTP
+let core = ReplCore::with_context(StoreContext::confined(factory));
+```
+
+| Mount type | Under `ConfinedReplStoreFactory` |
+|------------|----------------------------------|
+| `sys` (including `/ctx/sys`) | `SysStore::rooted(root)`: fs inside `root` (reported root-relative), empty `env`/`proc/self/env`, read-only `proc/self/cwd` of `"/"`; pid, args, exe, clocks and randomness are not confined |
+| `local`, `log`, `recording` | `path` relative to `root`, or absolute inside it; must stay inside after symlink resolution, and `..` is refused (`PermissionDenied`); recordings never follow symlinks |
+| `http`, `httpbroker`, `backgroundhttpbroker` | `PermissionDenied` unless `with_network(true)`; `StoreContext::confined` then also leaves out the default `/ctx/http` and `/ctx/http_sync` |
+| `memory`, `repl`, `registers` | unchanged |
+
+Checks happen when a mount is created; a process that swaps a directory for
+a symlink afterwards is outside the guarantee.
+
+## Embedding
+
+`ReplCore` runs the command loop against any `IoHost`; every type a host
+builds has a public constructor (`InputLine::new`, `Output::normal` and
+friends, `PromptConfig::new`), so hosts can be written outside this crate
+(the `IoHost` rustdoc has a complete example).
 
 ## Mount types
 
@@ -85,7 +112,16 @@ register named `docs` is refused.
 | `backgroundhttpbroker` | | Background HTTP request broker (`asynchttpbroker` is accepted as an alias) |
 | `log` | `path` | A JSONL append log; page with `entries/from/{n}` |
 | `recording` | `path` | A recorded `fw` run's directory, read-only |
-| `sys`, `help`, `repl`, `registers` | | The built-in stores |
+| `sys`, `repl`, `registers` | | The built-in stores |
+
+The help store at `/ctx/help` is built in and indexes every mount's docs;
+it is not a mount type. Factory failures keep their typed errors (a bad
+`http` URL or a missing `recording` directory is `InvalidArgument`).
+
+A `recording` mount lists each log and directory by its name on disk,
+linked to its `PathComponent::encode` spelling (so `fw-demo` is reachable);
+each log reads as a `log` mount does, with the `entries` link its root
+holds pointing at the log's path in the recording.
 
 ## Examples
 
@@ -145,17 +181,29 @@ Registers store command output for later use:
 > read *@handle          # Uses handle value as path
 > read /foo/*@handle     # Interpolation anywhere in path
 
+# Work inside a register: cd, ls, read and write resolve @name alike
+> cd @result
+
+# Delete a node inside a register, or the register itself (null deletes)
+> write @config/old null
+> write @config null
+
 # List all registers
 > registers
 ```
 
+`cd`, `help`, `registers` and `exit` produce nothing to capture, so
+`@name cd ...` is not a capture (the highlighter marks it). Register names
+that are not path components (`@my-reg`) are addressed by their
+`PathComponent::encode` spelling under `/ctx/registers`.
+
 ## Features
 
-- **Syntax highlighting**: JSON is highlighted as you type
-- **Tab completion**: Complete commands with Tab
+- **Syntax highlighting**: the value of a `write` is highlighted where `write` itself parses it, and an `@name` capture prefix as a register
+- **Tab completion**: Complete commands with Tab, including after an `@name` capture prefix (capturable commands only)
 - **History**: Command history persisted across sessions
 - **Registers**: Store and reuse command output with `@name` and `*@name`
-- **Vi mode**: `--vi`/`--emacs`, then `STRUCTFS_EDIT_MODE`, then a vi-family `EDITOR`/`VISUAL`, then `.inputrc`
+- **Vi mode**: `--vi`/`--emacs`, then `STRUCTFS_EDIT_MODE`, then the inputrc's `set editing-mode`, then a vi-family `EDITOR`/`VISUAL`
 
 ## Path Syntax
 

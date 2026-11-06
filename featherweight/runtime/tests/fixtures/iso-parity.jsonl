@@ -1,0 +1,89 @@
+{"answer":{"found":{"parsed":"block:parity/probe"}},"op":"read","path":"iso/self/id"}
+{"answer":{"found":{"parsed":{"args":[],"id":"block:parity/probe","state":"running"}}},"op":"read","path":"iso/self"}
+{"answer":{"found":{"parsed":"running"}},"op":"read","path":"iso/self/state"}
+{"answer":{"found":{"parsed":"3272f848-413b-4f8d-8486-f2125f57d793"}},"op":"read","path":"iso/random/uuid"}
+{"answer":{"found":{"parsed":8646113289140600081}},"op":"read","path":"iso/random/int"}
+{"answer":{"found":{"parsed":[146,201,26,165,191]}},"op":"read","path":"iso/random/bytes/5"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/random/bytes/0"}
+{"answer":{"found":{"parsed":946684800000000000}},"op":"read","path":"iso/time/now_unix_ns"}
+{"answer":{"found":{"parsed":250}},"op":"read","path":"iso/time/after/250"}
+{"answer":{"found":{"parsed":"2000-01-01T00:00:00.251Z"}},"op":"read","path":"iso/time/now"}
+{"answer":{"found":{"parsed":252000000}},"op":"read","path":"iso/time/monotonic"}
+{"answer":{"found":{"parsed":"UTC"}},"op":"read","path":"iso/time/zone"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"time/after: bad duration"}},"op":"read","path":"iso/time/after/soon"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"time/after: duration exceeds 9223372036854 ms"}},"op":"read","path":"iso/time/after/9223372036855"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"time/after: duration exceeds 9223372036854 ms"}},"op":"read","path":"iso/time/after/99999999999999999999999"}
+{"answer":{"failed":{"kind":"resource_limit","message":"random/bytes limited to 1MiB"}},"op":"read","path":"iso/random/bytes/2000000"}
+{"answer":{"failed":{"kind":"resource_limit","message":"random/bytes limited to 1MiB"}},"op":"read","path":"iso/random/bytes/99999999999999999999999"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"random/bytes: bad byte count"}},"op":"read","path":"iso/random/bytes/x"}
+{"answer":"absent","op":"read","path":"iso/nonexistent"}
+{"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/env"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/self/args"}
+{"answer":{"found":{"parsed":{"requests":"read: next mailbox event (blocking)","responses":"write responses/{token}"}}},"op":"read","path":"iso/server"}
+{"answer":{"found":{"parsed":{"requested":false}}},"op":"read","path":"iso/shutdown"}
+{"answer":{"found":{"parsed":false}},"op":"read","path":"iso/shutdown/requested"}
+{"answer":"absent","op":"read","path":"iso/shutdown/mode"}
+{"answer":{"found":{"parsed":{"after":"read after/{ms}: wait ms milliseconds (blocking)","monotonic":"read: nanoseconds since block start","now":"read: ISO 8601 UTC, millisecond precision","now_unix_ns":"read: nanoseconds since the unix epoch","zone":"read: the time zone (UTC)"}}},"op":"read","path":"iso/time"}
+{"answer":{"found":{"parsed":{"bytes":"read bytes/{n}: n random bytes (n <= 1MiB)","int":"read: a random signed 64-bit integer","uuid":"read: a random v4 uuid"}}},"op":"read","path":"iso/random"}
+{"answer":{"found":{"parsed":{"debug":"write: a debug log line","error":"write: an error log line","info":"write: an info log line","warn":"write: a warning log line"}}},"op":"read","path":"iso/log"}
+{"answer":{"found":{"parsed":{"stderr":"write: text to standard error","stdin":"read: the next input line (blocking)","stdout":"write: text to standard output"}}},"op":"read","path":"iso/stdio"}
+{"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/timers"}
+{"answer":{"found":{"parsed":{"capabilities":"Granted mount prefixes; listing grants no authority","env":"Environment variables","execution":"Instance budget and measured usage","log":"Logging: debug, info, warn, error","meta":"Path descriptors: readable/writable/blocking","random":"Randomness: uuid, int, bytes/{n}","self":"Block identity: id, state, args, interface","server":"Server protocol: the event mailbox, responses","shutdown":"Lifecycle control: requested, mode, complete","stdio":"Standard streams: stdin, stdout, stderr","time":"Time services: now, now_unix_ns, monotonic, zone, after/{ms}","timers":"Mailbox timers: write {ms, tag}"}}},"op":"read","path":"iso"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/capabilities"}
+{"answer":{"found":{"parsed":{"budget":"read: instance budget and measured usage"}}},"op":"read","path":"iso/execution"}
+{"answer":{"wrote":"iso/log/info"},"op":"write","path":"iso/log/info","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/log/bogus"}},"op":"write","path":"iso/log/bogus","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/time/now"}},"op":"write","path":"iso/time/now","wrote":"92a337913d030e9a"}
+{"answer":{"wrote":"iso/stdio/stdout"},"op":"write","path":"iso/stdio/stdout","wrote":"92a337913d030e9a"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"a5bf2bfbe34c1ad9"}
+{"answer":{"found":{"parsed":1.0}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"5338aece5386398d"}
+{"answer":{"found":{"parsed":1e21}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"b91bc26fd0732d07"}
+{"answer":{"found":{"parsed":1.2345678901234568e20}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"314b026a0f0fc71d"}
+{"answer":{"found":{"parsed":-0.0}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"8feef30593712d38"}
+{"answer":{"found":{"parsed":5e-324}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"23e9de0426977fdd"}
+{"answer":{"found":{"parsed":0.1}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"68715bcdce49967a"}
+{"answer":{"found":{"parsed":1e-7}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"29a27d757889902d"}
+{"answer":{"found":{"parsed":0.00001}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"1a355b4220218d45"}
+{"answer":{"found":{"parsed":123456.789}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"0043639e59108729"}
+{"answer":{"found":{"parsed":1000000000000000.0}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"5aa5d3ce576137fb"}
+{"answer":{"found":{"parsed":1e16}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"83c2abce952e3b0e"}
+{"answer":{"found":{"parsed":1.7976931348623157e308}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"d882e29d0735fbe5"}
+{"answer":{"found":{"parsed":2500.0}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"65c5c24294174011"}
+{"answer":{"found":{"parsed":[1.5,{"a":-0.00001,"b":2.0,"c":3}]}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"64a579e280a6fbd8"}
+{"answer":{"found":{"parsed":9007199254740993}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"01c6170e6309e5b7"}
+{"answer":{"found":{"parsed":18446744073709551615}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"b5b8cbfc4f3132d8"}
+{"answer":{"found":{"parsed":-9223372036854775808}},"op":"read","path":"iso/self/interface"}
+{"answer":{"wrote":"iso/self/interface"},"op":"write","path":"iso/self/interface","wrote":"14cb0a96646f417a"}
+{"answer":{"found":{"parsed":0}},"op":"read","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"out_of_range","message":"OutOfRange","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: OutOfRange"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"out_of_range","message":"OutOfRange","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: OutOfRange"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"syntax","message":"Syntax","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: Syntax"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"syntax","message":"Syntax","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: Syntax"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"syntax","message":"Syntax","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: Syntax"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"syntax","message":"Syntax","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: Syntax"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"syntax","message":"Syntax","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: Syntax"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"duplicate_key","message":"DuplicateKey","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: DuplicateKey"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"invalid_unicode","message":"InvalidUnicode","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: InvalidUnicode"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"failed":{"codec":{"format":"application/json","kind":"syntax","message":"Syntax","operation":"decode"},"kind":"codec","message":"decode failed for format application/json: Syntax"}},"op":"write","path":"iso/self/interface"}
+{"answer":{"found":{"parsed":{"args":[],"id":"block:parity/probe","interface":0,"state":"running"}}},"op":"read","path":"iso/self"}
+{"answer":{"found":{"parsed":9223372036854}},"op":"read","path":"iso/time/after/9223372036854"}
+{"answer":{"found":{"parsed":9223372036854}},"op":"read","path":"iso/time/after/9223372036854"}
+{"answer":{"found":{"parsed":9223372036854775807}},"op":"read","path":"iso/time/now_unix_ns"}
+{"answer":{"found":{"parsed":"2262-04-11T23:47:16.854Z"}},"op":"read","path":"iso/time/now"}
+{"answer":{"found":{"parsed":8276687236854775807}},"op":"read","path":"iso/time/monotonic"}

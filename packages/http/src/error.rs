@@ -23,6 +23,7 @@
 //! | `Status { .. }` | same status mapping as above |
 //! | `UrlParse`, `InvalidUrl`, `InvalidMethod`, `InvalidHeader*` | `InvalidArgument` |
 //! | `Json(e)` | `Codec` (JSON decode) |
+//! | `BodyTooLarge` | `ResourceLimit` |
 //! | `ClientBuild`, `Runtime`, `Other` | `Store { store: "http" }` |
 //!
 //! A response status only becomes a typed error when a store decides the
@@ -74,6 +75,12 @@ pub enum Error {
         message: String,
         path: Option<structfs_core_store::Path>,
     },
+
+    /// A response body exceeded the executor's byte limit. Detected while
+    /// reading (or from `Content-Length` before reading), never after
+    /// buffering the whole body.
+    #[error("HTTP response body exceeds the {limit}-byte limit")]
+    BodyTooLarge { limit: usize },
 
     #[error("JSON error: {0}")]
     Json(#[from] serde_json::Error),
@@ -197,6 +204,8 @@ impl From<Error> for CoreError {
 
             Error::Json(_) => CoreError::decode(Format::JSON, message),
 
+            Error::BodyTooLarge { .. } => CoreError::resource_limit(message),
+
             Error::ClientBuild { .. } | Error::Runtime { .. } | Error::Other { .. } => {
                 CoreError::store("http", "request", message)
             }
@@ -316,6 +325,13 @@ mod tests {
             CoreError::NotFound { path } => assert_eq!(path.to_string(), "users/1"),
             other => panic!("expected NotFound, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_oversized_body_is_a_resource_limit() {
+        let core: CoreError = Error::BodyTooLarge { limit: 16 }.into();
+        assert!(matches!(core, CoreError::ResourceLimit { .. }), "{core:?}");
+        assert!(core.to_string().contains("16-byte"), "{core}");
     }
 
     #[test]

@@ -19,7 +19,7 @@ structfs-http = { workspace = true, optional = true }
 structfs-sys = { workspace = true, optional = true }
 # Workspace entry disables `runtime`, so `service` alone stays portable.
 structfs-service = { workspace = true, optional = true }
-structfs-state = { workspace = true, features = ["service"], optional = true }
+structfs-state = { workspace = true, features = ["runtime"], optional = true }
 
 [dev-dependencies]
 serde = { workspace = true }

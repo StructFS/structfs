@@ -15,6 +15,11 @@ use crate::{Error, NoCodec, Path, Reader, Record, Value, Writer};
 ///   [`PathComponent::encode(k)`](crate::PathComponent::encode) and nowhere
 ///   else (see [`PathComponent::key_of`](crate::PathComponent::key_of)), and
 ///   `read_children` returns those spellings.
+/// - **Array elements keep their addresses**: element `i` is addressed only
+///   by its canonical decimal `i` (`01` addresses nothing), and writing
+///   `Null` deletes only the *last* element; deleting any other is
+///   `Error::Conflict` (it would shift later elements onto new indices), so
+///   rewrite the array instead.
 ///
 /// This is the reference implementation certified by the
 /// [`conformance`](crate::conformance) suite; use that suite to verify
@@ -105,9 +110,7 @@ impl Reader for MemoryStore {
         offset: usize,
         limit: usize,
     ) -> Result<Option<crate::ChildPage>, Error> {
-        if limit == 0 {
-            return Err(Error::invalid_argument("child page limit must be positive"));
-        }
+        crate::children::check_page_limit(limit)?;
         let Some(value) = self.root.as_ref().and_then(|root| root.get(from)) else {
             return Ok(None);
         };
@@ -116,24 +119,18 @@ impl Reader for MemoryStore {
             Value::Array(a) => a.len(),
             _ => 0,
         };
-        if offset > len {
-            return Err(Error::invalid_argument("child cursor past end"));
-        }
-        let end = offset.saturating_add(limit).min(len);
+        let (end, next) = crate::children::page_bounds(offset, limit, len)?;
         let names = match value {
             Value::Map(m) => m
                 .keys()
+                .take(end)
                 .skip(offset)
-                .take(limit)
                 .map(|key| crate::PathComponent::encode(key).into_string())
                 .collect(),
             Value::Array(_) => (offset..end).map(|n| n.to_string()).collect(),
             _ => Vec::new(),
         };
-        Ok(Some(crate::ChildPage::new(
-            names,
-            (end < len).then_some(end),
-        )))
+        Ok(Some(crate::ChildPage::new(names, next)))
     }
 
     fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
@@ -256,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn paging_argument_errors_are_invalid_argument() {
+    fn paging_argument_errors_are_typed() {
         let mut store = MemoryStore::new();
         store
             .write(&path!("m/a"), Record::parsed(Value::from(1i64)))
@@ -267,12 +264,66 @@ mod tests {
         ));
         assert!(matches!(
             store.read_children_page(&path!("m"), 2, 1),
-            Err(Error::InvalidArgument { .. })
+            Err(Error::Conflict { .. })
         ));
         assert!(matches!(
             MemoryStore::from_entries([(path!("a"), Value::Null), (path!("a/b"), Value::Null)]),
             Err(Error::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn array_rules_hold_through_writes() {
+        let mut store = MemoryStore::new();
+        store
+            .write(
+                &path!("items"),
+                Record::parsed(Value::from(vec!["a", "b", "c"])),
+            )
+            .unwrap();
+        assert!(matches!(
+            store.write(&path!("items/1"), Record::parsed(Value::Null)),
+            Err(Error::Conflict { .. })
+        ));
+        // Index `len` appends; beyond it is Conflict.
+        store
+            .write(&path!("items/3"), Record::parsed(Value::from("d")))
+            .unwrap();
+        assert!(matches!(
+            store.write(&path!("items/5"), Record::parsed(Value::from("f"))),
+            Err(Error::Conflict { .. })
+        ));
+        // Deleting beyond the end deletes nothing.
+        store
+            .write(&path!("items/9"), Record::parsed(Value::Null))
+            .unwrap();
+        // A huge index is refused, not a panic.
+        assert!(store
+            .write(
+                &Path::parse("items/99999999999999999999999").unwrap(),
+                Record::parsed(Value::from(1i64)),
+            )
+            .is_err());
+        assert_eq!(
+            store.read(&path!("items")).unwrap().unwrap().as_value(),
+            Some(&Value::from(vec!["a", "b", "c", "d"]))
+        );
+        // Deleting inside an inner element is fine: no index moves.
+        store
+            .write(
+                &path!("l"),
+                Record::parsed(Value::Array(vec![Value::Map(
+                    [("x".to_string(), Value::from(1i64))].into(),
+                )])),
+            )
+            .unwrap();
+        store
+            .write(&path!("l/0/x"), Record::parsed(Value::Null))
+            .unwrap();
+        assert_eq!(
+            store.read(&path!("l/0")).unwrap().unwrap().as_value(),
+            Some(&Value::map())
+        );
     }
 
     #[test]

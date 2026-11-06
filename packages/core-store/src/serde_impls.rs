@@ -168,7 +168,7 @@ impl<'de> Deserialize<'de> for Value {
 
 /// Wire representation of `Record`. Kept separate from `Record` itself so
 /// the in-memory type can hold `Bytes` and stay `#[non_exhaustive]`.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 enum RecordRepr {
     #[serde(rename = "raw")]
     Raw { bytes: Vec<u8>, format: Format },
@@ -176,16 +176,23 @@ enum RecordRepr {
     Parsed(Value),
 }
 
+/// The borrowed twin of [`RecordRepr`], so serializing a `Record` copies
+/// neither its bytes nor its value. Same wire form.
+#[derive(Serialize)]
+enum RecordReprRef<'a> {
+    #[serde(rename = "raw")]
+    Raw { bytes: &'a [u8], format: &'a Format },
+    #[serde(rename = "parsed")]
+    Parsed(&'a Value),
+}
+
 impl Serialize for Record {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let repr = match self {
-            Record::Raw { bytes, format } => RecordRepr::Raw {
-                bytes: bytes.to_vec(),
-                format: format.clone(),
-            },
-            Record::Parsed(v) => RecordRepr::Parsed(v.clone()),
-        };
-        repr.serialize(serializer)
+        match self {
+            Record::Raw { bytes, format } => RecordReprRef::Raw { bytes, format },
+            Record::Parsed(v) => RecordReprRef::Parsed(v),
+        }
+        .serialize(serializer)
     }
 }
 

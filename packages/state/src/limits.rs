@@ -192,7 +192,7 @@ pub(crate) fn size<T: Serialize>(value: &T) -> Result<usize, Fault> {
         .canonical()
         .map_err(|_| limit("canonical codec unavailable"))?;
     let bytes = codec
-        .encode(&value, &codec.profile.format())
+        .encode(&value, &codec.profile().format())
         .map(|b| b.len())
         .map_err(|_| limit("encoded value bounds"))?;
     #[cfg(test)]

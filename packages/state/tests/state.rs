@@ -1,6 +1,6 @@
-#![cfg(feature = "service")]
+#![cfg(feature = "runtime")]
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use structfs_core_store::{path, Record, Value};
+use structfs_core_store::{path, Error, Record, Value};
 use structfs_service::*;
 use structfs_state::*;
 fn setup(limits: StateLimits) -> (CleanupSupervisor, Owner, Arc<State>, StateClient, Client) {
@@ -229,8 +229,8 @@ async fn grants_confine_payload_paths_and_snapshot_keys_are_lossless() {
 }
 #[tokio::test]
 async fn handle_limits_request_cleanup_and_parked_read_cancellation() {
-    // The owner-bound client and `c` are different principals, so the shared
-    // ceiling (not the per-principal budget) is what refuses `c` here.
+    // The owner-bound client and `c` are different principals in one view:
+    // they share the view's budget of one (and the global ceiling of one).
     let (s, _o, state, c, raw) = setup(StateLimits::default().with_handles(1).with_max_handles(1));
     let request = s.owner(OwnerLimits::default()).unwrap();
     let scoped = StateClient::new(raw.owned_by(&request.handle()));
@@ -521,7 +521,8 @@ async fn handle_ids_are_random_decimal_u64s_and_listed_per_view() {
     };
     assert_eq!(items.len(), 2);
     for path in [&a, &b] {
-        assert!(items.contains(&Value::from(path.to_string())));
+        let link = structfs_core_store::Reference::with_type(path.to_string(), "state-handle");
+        assert!(items.contains(&link.to_value()));
     }
     // Another view sees none of them.
     let other = route(state.view(path!(""), true));
@@ -619,4 +620,165 @@ async fn conventional_writes_translate_without_changing_internal_state_semantics
         Some(Value::Bool(true))
     );
     assert!(owner.join(Duration::from_secs(1)).await.is_quiescent());
+}
+
+fn bad_batch() -> Command {
+    Command::Batch {
+        expected: None,
+        mutations: vec![],
+    }
+}
+
+#[tokio::test]
+async fn one_view_with_many_owners_shares_its_handle_budget() {
+    let (s, _o, state, _c, raw) = setup(StateLimits::default().with_handles(2).with_max_handles(4));
+    let snapshot = || Command::Snapshot {
+        prefix: "".into(),
+        limits: reads(),
+    };
+    // Spreading opens over many owners does not multiply the view's share.
+    let (mut held, mut owners) = (vec![], vec![]);
+    for _ in 0..5 {
+        let owner = s.owner(OwnerLimits::default()).unwrap();
+        let client = StateClient::new(raw.owned_by(&owner.handle()));
+        match client.open(snapshot()).await {
+            Ok(handle) => held.push(handle),
+            Err(ClientError::Transport(e)) => assert!(matches!(e, Error::Overloaded { .. })),
+            Err(other) => panic!("unexpected {other}"),
+        }
+        owners.push(owner);
+    }
+    assert_eq!(held.len(), 2);
+    // ...so it cannot starve another view of its own share.
+    let other = StateClient::new(route(state.view(path!(""), true)));
+    for _ in 0..2 {
+        held.push(other.open(snapshot()).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_noisy_multi_owner_view_cannot_evict_another_views_fault() {
+    let (s, _o, state, _c, _raw) = setup(StateLimits::default().with_handles(8).with_max_faults(8));
+    let quiet = route(state.view(path!(""), true));
+    let kept = submit(&quiet, bad_batch()).await;
+    let noisy = route(state.view(path!(""), true));
+    for _ in 0..32 {
+        let owner = s.owner(OwnerLimits::default()).unwrap();
+        submit(&noisy.owned_by(&owner.handle()), bad_batch()).await;
+        // Faults hold no owner registration: closing the owner keeps them.
+        assert!(owner.join(Duration::from_secs(1)).await.is_quiescent());
+    }
+    assert!(matches!(
+        reply(&quiet, &kept).await,
+        Some(Reply::Error(Fault::ResourceLimit { .. }))
+    ));
+}
+
+/// A sync `Reader` over a routed client, for the read-consistency check.
+/// Use it on a blocking thread of a multi-thread runtime.
+struct Blocking(Client, tokio::runtime::Handle);
+impl structfs_core_store::Reader for Blocking {
+    fn read(
+        &mut self,
+        from: &structfs_core_store::Path,
+    ) -> Result<Option<Record>, structfs_core_store::Error> {
+        self.1.block_on(self.0.read(from))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_with_open_handles_and_faults_is_read_consistent() {
+    let (_s, _o, _state, c, raw) = setup(StateLimits::default());
+    c.batch(None, vec![set("tree/x", 1i64.into())])
+        .await
+        .unwrap();
+    let observed = submit(
+        &raw,
+        Command::Observe {
+            prefix: "tree".into(),
+            limits: reads(),
+        },
+    )
+    .await;
+    let snapshot = submit(
+        &raw,
+        Command::Snapshot {
+            prefix: "".into(),
+            limits: reads(),
+        },
+    )
+    .await;
+    let fault = submit(&raw, bad_batch()).await;
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        let mut view = Blocking(raw, runtime);
+        for root in [
+            path!(""),
+            path!("operations"),
+            path!("outstanding"),
+            path!("data"),
+            observed,
+            snapshot,
+            fault,
+        ] {
+            structfs_core_store::conformance::check_read_consistency(&mut view, &root, 8);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn every_listed_key_reads_back_and_cursors_have_one_spelling() {
+    let (_s, _o, state, _c, raw) = setup(StateLimits::default());
+    let value = |path: &str| {
+        let raw = raw.clone();
+        let path = structfs_core_store::Path::parse(path).unwrap();
+        async move {
+            raw.read(&path)
+                .await
+                .map(|r| r.map(|r| r.into_value(&structfs_core_store::NoCodec).unwrap()))
+        }
+    };
+    // The root's capabilities read back field by field.
+    assert_eq!(value("version").await.unwrap(), Some(Value::Integer(1)));
+    assert_eq!(value("nope").await.unwrap(), None);
+    // The write-only `operations` reads as its schema.
+    assert_eq!(
+        value("operations/method").await.unwrap(),
+        Some(Value::from("write"))
+    );
+    // A handle's reply navigates.
+    let handle = submit(
+        &raw,
+        Command::Snapshot {
+            prefix: "".into(),
+            limits: reads(),
+        },
+    )
+    .await;
+    let at = |sub: &str| format!("{handle}/{sub}");
+    assert_eq!(value(&at("status")).await.unwrap(), Some(Value::from("ok")));
+    assert_eq!(
+        value(&at("value/token/revision")).await.unwrap(),
+        Some(structfs_serde_store::to_value(&state.token().revision).unwrap())
+    );
+    assert_eq!(value(&at("bogus")).await.unwrap(), None);
+    assert!(value(&at("snapshot/0")).await.unwrap().is_some());
+    for cursor in ["snapshot/00", "snapshot/x", "changes/007"] {
+        assert!(matches!(
+            value(&at(cursor)).await,
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+    // A fault navigates too.
+    let fault = submit(&raw, bad_batch()).await;
+    assert_eq!(
+        value(&format!("{fault}/status")).await.unwrap(),
+        Some(Value::from("error"))
+    );
+    assert_eq!(
+        value(&format!("{fault}/value/kind")).await.unwrap(),
+        Some(Value::from("resource_limit"))
+    );
 }

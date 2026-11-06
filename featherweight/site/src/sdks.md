@@ -20,11 +20,17 @@ reference kv block, in one crate. The `sdk` module is the whole ABI
 surface; everything else is ordinary library code.
 
 ```rust
-use featherweight_guest::sdk::{structfs_read, structfs_write};
+use featherweight_guest::sdk::{read_typed, write_typed};
 
-let bytes = structfs_read("iso/env")?;          // Ok(Some(bytes)) | Ok(None)
-structfs_write("iso/stdio/stdout", b"hello")?;  // Ok(result path)
+let bytes = read_typed("iso/env")?;          // Ok(Some(bytes)) | Ok(None)
+write_typed("iso/stdio/stdout", b"hello")?;  // Ok(result path, relative)
 ```
+
+Errors are `sdk::HostError { status, message }`, with `status` one of
+the binding's typed codes (`sdk::status`). The optional `value-codecs`
+feature adds `read_value`/`write_value` over StructFS Values, and
+`state` adds a revisioned-state client and capability-profile
+discovery.
 
 ```bash
 rustup target add wasm32-unknown-unknown
@@ -38,8 +44,9 @@ runtime and the [browser host](/demo/) unmodified.
 
 ## AssemblyScript
 
-A [~60-line reference
+A [single-file reference
 SDK](https://github.com/structfs/structfs/tree/main/featherweight/sdk/assemblyscript)
+(about 75 lines)
 demonstrating that the binding is an afternoon's work in any language
 that targets wasm: two `@external` declarations, a `block_alloc`
 export, and byte-buffer helpers.
@@ -47,8 +54,8 @@ export, and byte-buffer helpers.
 ## JavaScript — the browser host
 
 The host side of the ABI, for running blocks rather than writing them:
-[~120 lines of dependency-free ES
-modules](https://github.com/structfs/structfs/tree/main/featherweight/host/browser)
+[dependency-free TypeScript, compiled to ES
+modules](https://github.com/structfs/structfs/tree/main/featherweight/host/browser),
 that execute the same guest binaries wasmtime runs — batch mode
 anywhere, resident mode (a worker parked in `Atomics.wait`) wherever
 COOP/COEP headers allow `SharedArrayBuffer`. [It powers the
@@ -56,11 +63,14 @@ demo.](/demo/)
 
 ## POSIX programs — `featherweight-wasi`
 
-Not an SDK but a compatibility layer: the WASI syscall surface
-implemented over the same store paths, so programs written against
-libc-style interfaces run without knowing Isotope exists. Args, env,
+Not an SDK but the core of a compatibility layer: the WASI preview1
+syscall surface implemented over the same store paths — args, env,
 clocks, random, stdio, exit codes, and file descriptors over the
-byte-stream pattern.
+byte-stream pattern (with a per-file size cap). Today it is a Rust
+library that native blocks call directly; the wasm packaging that would
+let stock WASI binaries run against it (preview1 imports composed on at
+load time) is future work, so a `wasm32-wasi` binary does not run on
+Featherweight yet.
 
 ## Crates
 

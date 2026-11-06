@@ -223,25 +223,21 @@ async fn handles_answer_only_to_their_principal() {
     // A foreign release is a no-op, exactly like an unknown id.
     release(&other, &receipt).await.unwrap();
     assert!(read(&me, &receipt).await.is_some());
-    // Releasing a write receipt needs a writable view, even for the
-    // principal that opened it (the same view id, read-only grant).
-    let me_read_only = Arc::new(View::new(
-        state.clone(),
-        100,
-        Arc::new(Grant {
-            base: path!(""),
-            writable: false,
-        }),
-    )) as Arc<dyn Service>;
+    release(&me, &second).await.unwrap();
+    assert!(read(&me, &second).await.is_none());
+    // The 0.4 `release` spelling still releases, but only with Null.
     assert!(matches!(
-        release(&me_read_only, &receipt).await,
-        Err(Error::PermissionDenied { .. })
+        me.call(
+            CallContext::default(),
+            Operation::Write(
+                receipt.join(&path!("release")),
+                Record::parsed(Value::from(true))
+            )
+        )
+        .await,
+        Err(Error::InvalidArgument { .. })
     ));
     assert!(read(&me, &receipt).await.is_some());
-    // ...but a pinned read is releasable through it.
-    release(&me_read_only, &second).await.unwrap();
-    assert!(read(&me, &second).await.is_none());
-    // The 0.4 `release` spelling still releases.
     release(&me, &receipt.join(&path!("release")))
         .await
         .unwrap();

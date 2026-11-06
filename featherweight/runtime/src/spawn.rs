@@ -29,12 +29,13 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use structfs_core_store::{path, DetachedFuture, Error, Path, Record, Value};
-use structfs_service::handles::{CancelToken, HandleCx, HandleProtocol, HandleStore, Opened};
-use structfs_service::OwnerLimits;
+use structfs_service::handles::{
+    CancelToken, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
+};
 
 use crate::assembly::AssemblyDef;
 use crate::namespace::{GrantStore, HostInner, HostStore, WiringTable};
-use crate::runtime::{AssemblyInstance, RuntimeInner};
+use crate::runtime::{AssemblyInstance, RuntimeInner, SpawnedChildren};
 
 /// A spawn/management store: `HandleStore` over [`SpawnProtocol`].
 pub type ProcStore = HandleStore<SpawnProtocol>;
@@ -53,6 +54,10 @@ struct Spawner {
     /// The spawner's wiring, for resolving grants. `None` for the
     /// management surface, which has no namespace to delegate from.
     spawner_wiring: Option<Arc<WiringTable>>,
+    /// The spawning block's assembly's list of spawned children, so that
+    /// assembly's shutdown deadline covers them. `None` for the management
+    /// surface, whose handles belong to the host.
+    registry: Option<SpawnedChildren>,
 }
 
 impl SpawnProtocol {
@@ -61,17 +66,30 @@ impl SpawnProtocol {
         base_dir: PathBuf,
         handle: tokio::runtime::Handle,
         spawner_wiring: Option<Arc<WiringTable>>,
+        registry: Option<SpawnedChildren>,
     ) -> ProcStore {
-        HandleStore::new(Self {
-            spawner: Arc::new(Spawner {
-                runtime,
-                base_dir,
-                spawner_wiring,
-            }),
-            handle,
-        })
+        HandleStore::with_config(
+            Self {
+                spawner: Arc::new(Spawner {
+                    runtime,
+                    base_dir,
+                    spawner_wiring,
+                    registry,
+                }),
+                handle,
+            },
+            // Every spawner (and the management surface) is one store and
+            // one scope; each live handle is a whole assembly.
+            HandleConfig::default()
+                .with_handles(MAX_SPAWNED)
+                .with_max_handles(MAX_SPAWNED),
+        )
     }
 }
+
+/// Live spawned assemblies one spawn store (one block's `iso/proc`, or the
+/// management surface) may hold at once; spawning past it is `Overloaded`.
+const MAX_SPAWNED: usize = 1024;
 
 impl Spawner {
     /// Split a spawn request into its definition and grant bindings.
@@ -139,9 +157,11 @@ impl HandleProtocol for SpawnProtocol {
     type Handle = SpawnedAssembly;
 
     fn open(&self, cx: HandleCx, request: Value) -> DetachedFuture<Opened<Self::Handle>> {
-        // Instantiation is synchronous, and runs when the store polls the open.
+        // Instantiation's blocking work (definition files, parsing, artifact
+        // compilation) runs on the blocking pool when the store polls the
+        // open, never on the async worker serving it.
         let spawner = self.spawner.clone();
-        Box::pin(async move { spawner.spawn(cx, request).map(Opened::Handle) })
+        Box::pin(async move { spawner.spawn(cx, request).await.map(Opened::Handle) })
     }
 
     fn read(&self, handle: Arc<Self::Handle>, sub: Path) -> DetachedFuture<Option<Record>> {
@@ -199,7 +219,7 @@ impl HandleProtocol for SpawnProtocol {
 
 impl Spawner {
     /// Instantiate the requested assembly.
-    fn spawn(&self, cx: HandleCx, request: Value) -> Result<SpawnedAssembly, Error> {
+    async fn spawn(&self, cx: HandleCx, request: Value) -> Result<SpawnedAssembly, Error> {
         let runtime = self
             .runtime
             .upgrade()
@@ -209,12 +229,16 @@ impl Spawner {
             .map_err(|e| Error::invalid_argument(e.to_string()))?;
         let imports = self.resolve_grants(&runtime, grants)?;
         let instance = runtime
-            .instantiate(&def, imports, &self.base_dir)
+            .instantiate_async(&def, imports, &self.base_dir)
+            .await
             .map_err(|e| match e {
                 crate::RuntimeError::Store(error) => error,
                 crate::RuntimeError::Assembly(message) => Error::invalid_argument(message),
                 other => Error::store("proc", "spawn", other.to_string()),
             })?;
+        if let Some(registry) = &self.registry {
+            crate::runtime::register_spawned(registry, &instance);
+        }
         Ok(SpawnedAssembly {
             instance,
             cancel: cx.cancel,
@@ -249,21 +273,10 @@ impl SpawnProtocol {
                 report.remaining.len()
             )))
         };
-        let supervised = self.spawner.runtime.upgrade().and_then(|runtime| {
-            runtime
+        match self.spawner.runtime.upgrade() {
+            Some(runtime) => runtime
                 .ctx()
-                .cleanup()
-                .owner(OwnerLimits::default().with_resources(1))
-                .ok()
-        });
-        match supervised {
-            // Dropping the owner closes its admissions; the supervisor keeps
-            // the escalation task and its outcome until it finishes.
-            Some(owner) => {
-                if let Err(error) = owner.handle().spawn(escalate) {
-                    tracing::warn!(%error, "could not supervise a spawned assembly's shutdown");
-                }
-            }
+                .supervise("a released spawn handle's shutdown", escalate),
             None => {
                 // The runtime is gone; nothing is left to report to.
                 self.handle.spawn(async move {

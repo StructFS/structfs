@@ -31,8 +31,8 @@ impl StateClient {
     pub fn new(client: Client) -> Self {
         Self { client }
     }
-    /// Submit a command and return its handle without reading the reply.
-    async fn submit(&self, command: Command) -> Result<StateHandle, ClientError> {
+    /// Submit a command and return its handle path without reading the reply.
+    async fn submit(&self, command: Command) -> Result<Path, ClientError> {
         let path = self
             .client
             .write(
@@ -44,24 +44,21 @@ impl StateClient {
         if path.len() != 2 || &path[0] != "outstanding" {
             return Err(Error::permission_denied("invalid state handle").into());
         }
-        Ok(StateHandle {
-            client: self.client.clone(),
-            path,
-            granted: None,
-        })
+        Ok(path)
     }
     /// Submit a command and surface a rejection before returning the handle.
     /// The descriptor read here also pins the handle's epoch, which
     /// [`StateHandle::changes`] checks every caller-supplied token against.
     pub async fn open(&self, command: Command) -> Result<StateHandle, ClientError> {
-        let mut handle = self.submit(command).await?;
-        match handle.describe().await {
-            Ok(descriptor) => {
-                handle.granted = Some(descriptor.token);
-                Ok(handle)
-            }
+        let path = self.submit(command).await?;
+        match read_reply::<Descriptor>(&self.client, &path).await {
+            Ok(descriptor) => Ok(StateHandle {
+                client: self.client.clone(),
+                path,
+                granted: descriptor.token,
+            }),
             Err(e) => {
-                let _ = handle.close().await;
+                let _ = release(&self.client, &path).await;
                 Err(e)
             }
         }
@@ -75,14 +72,14 @@ impl StateClient {
         expected: Option<Token>,
         mutations: Vec<Mutation>,
     ) -> Result<Token, ClientError> {
-        let h = self
+        let path = self
             .submit(Command::Batch {
                 expected,
                 mutations,
             })
             .await?;
-        let described = h.describe().await;
-        let _ = h.close().await;
+        let described = read_reply::<Descriptor>(&self.client, &path).await;
+        let _ = release(&self.client, &path).await;
         Ok(described?.token)
     }
     /// Conventional store assignment. Null deletes; non-Null values replace the
@@ -117,17 +114,33 @@ impl StateClient {
 pub struct StateHandle {
     client: Client,
     path: Path,
-    /// The descriptor token read when the handle was opened, if it was.
-    granted: Option<Token>,
+    /// The descriptor token read when the handle was opened.
+    granted: Token,
 }
+
+/// Read a typed reply at `path`. Released, aged-out, unknown and foreign
+/// handles all read as absent, which is `Fault::Closed`.
+async fn read_reply<T: serde::de::DeserializeOwned>(
+    client: &Client,
+    path: &Path,
+) -> Result<T, ClientError> {
+    let Some(r) = client.read(path).await? else {
+        return Err(ClientError::State(Fault::Closed));
+    };
+    let reply: Reply<T> = from_value(r.into_value(&structfs_core_store::NoCodec)?)?;
+    reply.into_result().map_err(ClientError::State)
+}
+
+/// Release the handle at `path`: the handle-store release, Null written to
+/// the handle itself.
+async fn release(client: &Client, path: &Path) -> Result<(), ClientError> {
+    client.write(path, Record::parsed(Value::Null)).await?;
+    Ok(())
+}
+
 impl StateHandle {
     async fn read<T: serde::de::DeserializeOwned>(&self, suffix: &Path) -> Result<T, ClientError> {
-        // Released, aged-out, unknown and foreign handles all read as absent.
-        let Some(r) = self.client.read(&self.path.join(suffix)).await? else {
-            return Err(ClientError::State(Fault::Closed));
-        };
-        let reply: Reply<T> = from_value(r.into_value(&structfs_core_store::NoCodec)?)?;
-        reply.into_result().map_err(ClientError::State)
+        read_reply(&self.client, &self.path.join(suffix)).await
     }
     pub async fn describe(&self) -> Result<Descriptor, ClientError> {
         self.read(&path!("")).await
@@ -142,13 +155,9 @@ impl StateHandle {
     /// checked here, locally, against the epoch this handle was granted at
     /// [`StateClient::open`] — no extra round trip per page.
     pub async fn changes(&self, after: &Token) -> Result<ChangePage, ClientError> {
-        let granted = match &self.granted {
-            Some(granted) => granted.clone(),
-            None => self.describe().await?.token,
-        };
-        if after.epoch != granted.epoch {
+        if after.epoch != self.granted.epoch {
             return Err(ClientError::State(Fault::EpochMismatch {
-                current: granted,
+                current: self.granted.clone(),
             }));
         }
         self.read(&cursor_path("changes", after.revision)).await
@@ -156,11 +165,7 @@ impl StateHandle {
     /// Request release of the handle. Idempotent; the provider also reclaims
     /// it when the handle ages out or its owner closes.
     pub async fn close(&self) -> Result<(), ClientError> {
-        // The handle-store release: Null written to the handle itself.
-        self.client
-            .write(&self.path, Record::parsed(Value::Null))
-            .await?;
-        Ok(())
+        release(&self.client, &self.path).await
     }
 }
 
@@ -194,7 +199,7 @@ impl StateHandle {
             }
             for node in page.items {
                 let n = codec
-                    .encode(&to_value(&node)?, &codec.profile.format())?
+                    .encode(&to_value(&node)?, &codec.profile().format())?
                     .len();
                 if nodes.len() >= max_nodes || n > max_bytes.saturating_sub(bytes) {
                     return Err(Error::resource_limit("projection bounds").into());

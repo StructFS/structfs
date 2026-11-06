@@ -6,7 +6,7 @@
 //! The schema types are portable (available with `default-features = false`,
 //! including in core-Wasm guests). The host pieces — `Profiled` (the
 //! `meta/profiles` decorator), `HeadlessHost`/`Session` and
-//! `OperationHandle` — need the crate's `service` feature.
+//! `OperationHandle` — need the crate's `runtime` feature.
 //!
 //! `Profiled` lives here rather than in `structfs-service` because it
 //! validates and serves [`Declaration`]s, which are this module's schema;
@@ -238,11 +238,11 @@ impl ProcessRequest {
         }
     }
 }
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 mod host;
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 pub use host::{HeadlessHost, Profiled, Session};
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 mod operation;
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 pub use operation::OperationHandle;

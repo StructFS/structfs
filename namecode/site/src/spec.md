@@ -1,4 +1,6 @@
 ---
+# Generated from namecode/SPEC.md: edit that file, then run
+# `NAMECODE_BLESS_SITE=1 cargo test -p namecode site_spec`.
 layout: base.njk
 title: Specification
 templateClass: doc-page
@@ -48,9 +50,15 @@ Namecode solves this by providing a reversible, deterministic encoding that:
 | **Deterministic** | Same input always produces same output |
 | **O(n) Complexity** | Both encode and decode run in linear time |
 
-Namecode is **not idempotent**: `encode(encode(s))` encodes twice. Idempotency and injectivity cannot both hold, because an idempotent encoder must pass some encoding `t` through unchanged, and then `t` is the encoding of both `t` and of whatever `t` decodes to. Injectivity is the property callers actually depend on — it is what makes a round trip through an identifier lossless — so it wins. Use `is_encoded(s)` to test whether a string is already an encoding.
+Namecode is **not idempotent**: `encode(encode(s))` encodes twice. Idempotency
+and injectivity cannot both hold, because an idempotent encoder must pass some
+encoding `t` through unchanged, and then `t` is the encoding of both `t` and of
+whatever `t` decodes to. Injectivity is the property callers actually depend on
+— it is what makes a round trip through an identifier lossless — so it wins.
+Use `is_encoded(s)` to test whether a string is already an encoding.
 
-Note: `decode` only accepts strings with the `_N_` prefix, and only the canonical spelling of each value.
+Note: `decode` only accepts strings with the `_N_` prefix, and only the
+canonical spelling of each value.
 
 ### Non-Goals
 
@@ -85,16 +93,22 @@ insertions  = { position_delta codepoint }
 
 ### Decision Tree
 
-<pre class="decision-tree"><span class="dt-question">Is input a valid XID identifier AND doesn't start with "_N_"?</span>
-  <span class="dt-note">(the empty string is not a valid identifier, so it takes the No branch)</span>
-  └─ <span class="dt-yes">Yes</span> → return input unchanged <span class="dt-note">(passthrough)</span>
-  └─ <span class="dt-no">No</span>  ↓
+```text
+Is input a valid XID identifier AND doesn't start with "_N_"?
+  (the empty string is not a valid identifier, so it takes the No branch)
+  └─ Yes → return input unchanged (passthrough)
+  └─ No  ↓
 
-<span class="dt-question">Encode the input:</span>
+Encode the input:
   1. Extract basic characters (XID_Continue, avoiding __ and trailing _)
   2. Record positions and codepoints of non-basic characters
   3. Encode insertions using Bootstring
-  4. Return <span class="dt-string">"_N_"</span> + basic + <span class="dt-string">"__"</span> + encoded_insertions</pre>
+  4. Return "_N_" + basic + "__" + encoded_insertions
+     (or "_N_" + basic when there are no insertions)
+```
+
+Note there is no "is the input already an encoding?" branch. An input that is
+already an encoding is encoded again, like any other `_N_`-prefixed string.
 
 ### Examples
 
@@ -213,14 +227,18 @@ encode("_N_test") → "_N__N_test" (not "_N_test")
 decode("_N__N_test") → "_N_test"
 ```
 
-This holds even when the input *is* a valid Namecode encoding of some other string. `_N_helloworld__fa0b` encodes `hello world`, but as an input to `encode` it is just a string, and it is encoded like any other:
+This holds even when the input *is* a valid Namecode encoding of some other
+string. `_N_helloworld__fa0b` encodes `hello world`, but as an input to
+`encode` it is just a string, and it is encoded like any other:
 
-```
+```text
 encode("_N_helloworld__fa0b") → "_N__N_helloworld_fa0b__oa3l"
 decode("_N__N_helloworld_fa0b__oa3l") → "_N_helloworld__fa0b"
 ```
 
-Passing it through instead would make `decode` lossy for anyone who stored that literal, which is exactly the ambiguity the prefix rule exists to prevent.
+Passing it through instead would make `decode` lossy for anyone who stored
+that literal, which is exactly the ambiguity the prefix rule exists to
+prevent.
 
 ### Double Underscore Passthrough
 
@@ -259,7 +277,9 @@ Decoding can fail with these errors:
 | `Overflow` | Arithmetic overflow during decoding |
 | `NonCanonical` | Input parses, but re-encoding the result does not reproduce it (e.g. `_N___`, a redundant spelling of `_N_`) |
 
-The `NonCanonical` check is what keeps the encoding one-to-one: without it, `_N_` and `_N___` would both decode to the empty string and `encode` would not be invertible.
+The `NonCanonical` check is what keeps the encoding one-to-one: without it,
+`_N_` and `_N___` would both decode to the empty string and `encode` would not
+be invertible.
 
 ## API
 
@@ -298,7 +318,25 @@ namecode decode "_N_helloworld__fa0b"
 # Pipe mode
 echo "foo-bar" | namecode encode
 cat encoded.txt | namecode decode
+
+# `encode | decode` is the identity: a passthrough decodes to itself
+echo "foo" | namecode encode | namecode decode
+# Output: foo
+
+# --strict accepts only `_N_` encodings, like the library's `decode`
+namecode decode --strict foo
+# Error decoding 'foo': input is not a namecode-encoded string (exit 1)
 ```
+
+The CLI's `decode` answers a string that `encode` passes through with that
+string, so it inverts `encode` for every input. Anything else that is not a
+canonical encoding (a non-identifier such as `hello world`, or a malformed
+`_N_` string) is an error, and the CLI exits 1.
+
+`--strict` may appear anywhere among `decode`'s arguments. Any other argument
+starting with `--` (including `--strict` given to `encode`) is a usage error,
+and the CLI exits 2. `--` ends options: every argument after it is an input,
+so `namecode encode -- --flag` encodes the string `--flag`.
 
 ## Compatibility
 
@@ -316,7 +354,13 @@ Namecode output is valid in:
 
 ### Version Compatibility
 
-The encoding format is stable. Any string encoded with Namecode 1.0 will decode correctly with future versions.
+This specification is a pre-1.0 draft, and the format is not yet frozen.
+0.2 already differs from 0.1: the empty string and inputs that look encoded
+now encode differently, and `decode` rejects non-canonical spellings 0.1
+accepted (see the note at the top). A string that 0.1 encoded with neither of
+those properties decodes the same under 0.2. Until 1.0, a minor version may
+change the format again and says so in its change note; a format stability
+guarantee is made at 1.0.
 
 Future versions may add:
 - Alternative prefixes for different use cases

@@ -152,7 +152,7 @@ The protocol error types (spec 06) map onto errno for shim layers:
 | Protocol error | errno |
 |---|---|
 | `not_found`, `no_route` | `ENOENT` |
-| `forbidden`, `not_readable`, `not_writable` | `EACCES` |
+| `forbidden` | `EACCES` |
 | `unavailable` | `EAGAIN` |
 | `timeout` | `ETIMEDOUT` |
 | `conflict` | `EEXIST` |

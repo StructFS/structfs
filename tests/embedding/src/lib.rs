@@ -19,7 +19,7 @@ mod tests {
             ("present".into(), Value::Null),
         ]));
         let source = ValueCodec::new(Profile::ValueJson).canonical().unwrap();
-        let bytes = source.encode(&state, &source.profile.format()).unwrap();
+        let bytes = source.encode(&state, &source.profile().format()).unwrap();
         for profile in [Profile::ValueJson, Profile::Cbor, Profile::Flexbuffers] {
             let target = ValueCodec::new(profile);
             let encoded = transcode(&bytes, &source, &target).unwrap();

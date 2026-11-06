@@ -1,0 +1,127 @@
+// The /iso surface's answers, held to the native runtime's
+// (featherweight/runtime/src/iso.rs): identity, live sleeps, the full
+// random/int range, the canonical time/now rendering, and the refusal
+// messages for unwritable and unwired paths.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { SeededSources } from "../determinism.ts";
+import { IsoStore } from "../iso-store.ts";
+import { RawJson, status, StoreError } from "../structfs-host.ts";
+
+const refused = (code: number, message: string) => (error: unknown) =>
+  error instanceof StoreError && error.code === code && error.message === message;
+
+test("live time/after really sleeps and answers the duration", () => {
+  const iso = new IsoStore();
+  const start = performance.now();
+  assert.equal(iso.read("iso/time/after/30"), 30);
+  assert.ok(performance.now() - start >= 29.5, "slept at least 30ms");
+});
+
+test("seeded time/after completes at once, advancing virtual time", () => {
+  const iso = new IsoStore({ sources: new SeededSources(1, "b") });
+  const start = performance.now();
+  assert.equal(iso.read("iso/time/after/5000"), 5000);
+  assert.ok(performance.now() - start < 1000);
+  assert.equal(iso.read("iso/time/now"), "2000-01-01T00:00:05.000Z");
+});
+
+test("iso/self/id is block:{key}; iso/self is the identity map", () => {
+  assert.equal(new IsoStore().read("iso/self/id"), "block:block");
+  const iso = new IsoStore({ block: "cross-host/probe", args: ["a"] });
+  assert.equal(iso.read("iso/self/id"), "block:cross-host/probe");
+  assert.deepEqual(iso.read("iso/self"), {
+    id: "block:cross-host/probe",
+    args: ["a"],
+    state: "running",
+  });
+  iso.write("iso/self/interface", { name: "x" });
+  assert.deepEqual(iso.read("iso/self"), {
+    id: "block:cross-host/probe",
+    args: ["a"],
+    state: "running",
+    interface: { name: "x" },
+  });
+  assert.equal(iso.read("iso/self/state"), "running");
+});
+
+test("log levels are debug, info, warn, error; nothing else is writable", () => {
+  const logged: string[] = [];
+  const iso = new IsoStore({ onLog: (level) => logged.push(level) });
+  for (const level of ["debug", "info", "warn", "error"]) {
+    assert.equal(iso.write(`iso/log/${level}`, "m"), `iso/log/${level}`);
+  }
+  assert.deepEqual(logged, ["debug", "info", "warn", "error"]);
+  for (const path of ["iso/log/bogus", "iso/log/other", "iso/time/now", "iso/self/id", "iso"]) {
+    assert.throws(
+      () => iso.write(path, "m"),
+      refused(status.PERMISSION_DENIED, `iso path is not writable: ${path}`),
+    );
+  }
+  assert.deepEqual(logged, ["debug", "info", "warn", "error"]);
+});
+
+test("non-iso paths are unwired; unknown iso paths are absent", () => {
+  const iso = new IsoStore();
+  const message = "path is not wired into this namespace: secrets";
+  assert.throws(() => iso.read("secrets"), refused(status.PERMISSION_DENIED, message));
+  assert.throws(() => iso.write("secrets", 1), refused(status.PERMISSION_DENIED, message));
+  assert.throws(
+    () => iso.read("isotope/x"),
+    refused(status.PERMISSION_DENIED, "path is not wired into this namespace: isotope/x"),
+  );
+  assert.equal(iso.read("iso/nonexistent"), undefined);
+  assert.equal(iso.read("iso/time/never"), undefined);
+});
+
+/// Every one of `bits` bit positions takes both values across samples.
+const everyBitVaries = (samples: readonly bigint[], bits: number): void => {
+  for (let bit = 0n; bit < BigInt(bits); bit += 1n) {
+    const values = new Set(samples.map((s) => (s >> bit) & 1n));
+    assert.equal(values.size, 2, `bit ${bit} never varied`);
+  }
+};
+
+test("live random/int covers the full signed 64-bit range", () => {
+  const iso = new IsoStore();
+  const samples: bigint[] = [];
+  for (let i = 0; i < 512; i += 1) {
+    const value = iso.read("iso/random/int");
+    assert.ok(value instanceof RawJson);
+    assert.match(value.text, /^-?\d+$/);
+    samples.push(BigInt(value.text));
+  }
+  assert.ok(samples.some((s) => s < 0n), "some negative");
+  assert.ok(
+    samples.some((s) => (s < 0n ? -s : s) > 2n ** 53n),
+    "some beyond 2^53",
+  );
+  assert.ok(samples.every((s) => s >= -(2n ** 63n) && s < 2n ** 63n));
+  everyBitVaries(samples.map((s) => BigInt.asUintN(64, s)), 64);
+});
+
+test("live random/bytes varies every bit", () => {
+  const iso = new IsoStore();
+  const samples: bigint[] = [];
+  for (let i = 0; i < 256; i += 1) {
+    const bytes = iso.read("iso/random/bytes/8") as Uint8Array;
+    assert.equal(bytes.length, 8);
+    let word = 0n;
+    for (const byte of bytes) {
+      assert.ok(Number.isInteger(byte) && byte >= 0 && byte < 256);
+      word = (word << 8n) | BigInt(byte);
+    }
+    samples.push(word);
+  }
+  everyBitVaries(samples, 64);
+});
+
+test("time/now is millisecond ISO 8601 UTC with a Z, live and seeded", () => {
+  const canonical = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+  assert.match(String(new IsoStore().read("iso/time/now")), canonical);
+  const seeded = new IsoStore({ sources: new SeededSources(42, "b") });
+  assert.match(String(seeded.read("iso/time/now")), canonical);
+  assert.equal(seeded.read("iso/time/now"), "2000-01-01T00:00:00.001Z");
+});

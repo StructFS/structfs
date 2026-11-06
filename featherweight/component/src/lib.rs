@@ -30,10 +30,12 @@ use structfs_core_store::{Codec, CoreToLL, Format, NoCodec, Reader, Writer};
 use structfs_ll_store::{LLReader, LLWriter};
 use structfs_serde_store::MultiCodec;
 use structfs_service::handles::CancelToken;
-use wasmtime::component::{bindgen, Component, Linker};
-use wasmtime::{Config, Engine, Store};
 
 use featherweight_runtime::adapter;
+// The runtime's own Wasmtime: the adapter never links a second engine
+// release, and enables nothing beyond the component model on it.
+use featherweight_runtime::adapter::wasmtime::component::{bindgen, Component, Linker};
+use featherweight_runtime::adapter::wasmtime::{self, Config, Engine, Store};
 use featherweight_runtime::core_wasm::is_component;
 use featherweight_runtime::{
     ArtifactLoader, DriverContext, NoOpStore, Result, RuntimeConfig, RuntimeError, WasmBlockDriver,
@@ -44,6 +46,7 @@ use featherweight_runtime::{
 bindgen!({
     path: "wit/world.wit",
     world: "block-world",
+    wasmtime_crate: featherweight_runtime::adapter::wasmtime,
 });
 
 /// Fuel for a component's `manifest` export: component instantiation runs
@@ -51,16 +54,26 @@ bindgen!({
 const MANIFEST_FUEL: u64 = 10_000_000_000;
 
 /// State held by the Wasmtime store for each Block run: the Block's root
-/// store, wrapped in a CoreToLL bridge. The Block world declares no
-/// resources, so no resource table is needed.
+/// store, wrapped in a CoreToLL bridge, and the store's resource limiter.
+/// The Block world declares no resources, so no resource table is needed.
 struct WasmBlockState<S, C> {
     root: Arc<Mutex<CoreToLL<S, C>>>,
+    limits: wasmtime::StoreLimits,
 }
 
 impl<S, C> WasmBlockState<S, C> {
+    #[cfg(test)]
     fn new(root: S, codec: C, format: Format) -> Self {
+        Self::limited(root, codec, format, adapter::DEFAULT_MEMORY_LIMIT)
+    }
+
+    /// State whose store caps every linear memory at `memory_limit`
+    /// bytes, with the limiter every binding shares (growth past the cap
+    /// traps, as in the core binding).
+    fn limited(root: S, codec: C, format: Format, memory_limit: usize) -> Self {
         Self {
             root: Arc::new(Mutex::new(CoreToLL::new(root, codec, format))),
+            limits: adapter::store_limits(memory_limit, true).build(),
         }
     }
 
@@ -106,16 +119,32 @@ fn wasm(operation: &'static str) -> impl Fn(wasmtime::Error) -> RuntimeError {
 pub struct ComponentEngine {
     engine: Engine,
     _ticker: adapter::EpochTicker,
+    /// Per-store linear-memory ceiling, applied to every core memory a
+    /// component instantiates.
+    memory_limit: usize,
 }
 
 impl ComponentEngine {
-    /// An engine with the default 10 ms epoch tick.
+    /// An engine with the default 10 ms epoch tick and the core binding's
+    /// default 64 MiB per-memory ceiling.
     pub fn new() -> Result<Arc<Self>> {
         Self::with_epoch_interval(adapter::DEFAULT_EPOCH_INTERVAL)
     }
 
     /// An engine whose ticker interrupts cancelled guests every `interval`.
     pub fn with_epoch_interval(interval: std::time::Duration) -> Result<Arc<Self>> {
+        Self::with_limits(interval, adapter::DEFAULT_MEMORY_LIMIT)
+    }
+
+    /// An engine whose ticker interrupts cancelled guests every `interval`
+    /// and whose stores cap each linear memory at `memory_limit` bytes
+    /// (growth past it traps the guest).
+    pub fn with_limits(interval: std::time::Duration, memory_limit: usize) -> Result<Arc<Self>> {
+        if memory_limit == 0 {
+            return Err(RuntimeError::EngineConfig(
+                "memory limit must be positive".into(),
+            ));
+        }
         let mut config = Config::new();
         config.wasm_component_model(true);
         adapter::configure_engine(&mut config);
@@ -124,6 +153,7 @@ impl ComponentEngine {
         Ok(Arc::new(Self {
             engine,
             _ticker: ticker,
+            memory_limit,
         }))
     }
 
@@ -152,8 +182,10 @@ impl ComponentEngine {
     pub fn prepare(self: &Arc<Self>, bytes: &[u8]) -> Result<PreparedComponent> {
         let component = Component::new(&self.engine, bytes).map_err(wasm("component"))?;
         let linker = self.linker::<NoOpStore, NoCodec>()?;
-        let state = WasmBlockState::new(NoOpStore, NoCodec, Format::OCTET_STREAM);
+        let state =
+            WasmBlockState::limited(NoOpStore, NoCodec, Format::OCTET_STREAM, self.memory_limit);
         let mut store = Store::new(&self.engine, state);
+        store.limiter(|state| &mut state.limits);
         store.set_fuel(MANIFEST_FUEL).map_err(wasm("fuel"))?;
         store.set_epoch_deadline(u64::MAX / 2);
         let instance = BlockWorld::instantiate(&mut store, &component, &linker)
@@ -203,9 +235,10 @@ impl PreparedComponent {
         C: Codec + Send + Sync + 'static,
     {
         let linker = self.engine.linker::<S, C>()?;
-        let state = WasmBlockState::new(root, codec, format);
+        let state = WasmBlockState::limited(root, codec, format, self.engine.memory_limit);
         let mut store = Store::new(&self.engine.engine, state);
-        usage.configure_wasm(fuel, None);
+        store.limiter(|state| &mut state.limits);
+        usage.configure_wasm(fuel, Some(self.engine.memory_limit));
         adapter::arm_store(&mut store, fuel, false, move || {
             if cancel.is_cancelled() {
                 Err("guest interrupted: immediate shutdown".to_string())
@@ -249,7 +282,11 @@ impl WasmBlockDriver for ComponentDriver {
             // Component calls are synchronous: the run owns a blocking worker,
             // and joining it is required even after cancellation — the
             // namespace and the component store stay owned until it returns.
-            let task = tokio::task::spawn_blocking(move || {
+            // `featherweight_runtime::blocking` carries the block's identity
+            // to that worker, so under simulation the guest's calls to its
+            // peers park through the deterministic scheduler instead of
+            // holding the turn (spec 13, *Blocking in adapters*).
+            let task = featherweight_runtime::blocking(move || {
                 self.0.run(
                     context.namespace,
                     MultiCodec::standard(),

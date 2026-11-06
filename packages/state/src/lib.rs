@@ -1,34 +1,40 @@
-//! Revisioned state protocol and capability profiles; with `service`, the
+//! Revisioned state protocol and capability profiles; with `runtime`, the
 //! in-memory reference provider, its client, and the profile host pieces.
 //!
 //! # Layout
 //!
 //! - The root holds the revisioned-state protocol: [`Request`]/[`Command`],
 //!   [`Descriptor`], [`Fault`]/[`Reply`], the page types, [`Projection`];
-//!   with `service`, `State`, `StateClient` and `StateHandle`.
+//!   with `runtime`, `State`, `StateClient` and `StateHandle`.
 //! - [`profiles`] holds the capability-profile schemas (formerly the
-//!   `structfs-profiles` crate) and, with `service`, `Profiled`,
+//!   `structfs-profiles` crate) and, with `runtime`, `Profiled`,
 //!   `HeadlessHost`/`Session` and `OperationHandle`.
 //!
 //! The protocol and profile schemas build with `default-features = false`
-//! and are usable from core-Wasm guests.
+//! and are usable from core-Wasm guests. The `runtime` feature (default) is
+//! named after, and enables, `structfs-service`'s `runtime`.
 //!
 //! # Wire surface of a state view
 //!
 //! | Path | Operation |
 //! | --- | --- |
-//! | (root) | read [`Capabilities`] |
+//! | (root) | read [`Capabilities`]; each field reads back beneath it (`version`, ...) |
 //! | `data/...` | read committed values |
-//! | `operations` | write a [`Request`]; returns `outstanding/{id}` |
-//! | `outstanding/{id}` | read a [`Reply`] of the [`Descriptor`] (or the command's [`Fault`]); write Null to release |
+//! | `operations` | write a [`Request`]; returns `outstanding/{id}`. Read: the action's schema |
+//! | `outstanding/{id}` | read a [`Reply`] of the [`Descriptor`] (or the command's [`Fault`]), navigable (`status`, `value/token`, ...); write Null to release |
 //! | `outstanding/{id}/snapshot/{offset}` | read a [`SnapshotPage`] |
 //! | `outstanding/{id}/changes/{revision}` | read (parking) a [`ChangePage`] |
-//! | `outstanding` | list the caller's live handles |
+//! | `outstanding` | list the caller's live handles: `{"items": [Reference, ...]}` |
+//!
+//! Every path a read lists reads back (the read-consistency rule); any other
+//! path reads as absent. Offsets and revisions are canonical decimals (`05`
+//! is `InvalidArgument`).
 //!
 //! The outstanding handles are a `structfs_service::handles::HandleStore`:
 //! released, aged-out, unknown and foreign handles read as absent, and a
-//! non-Null write to a handle is `Conflict`. `outstanding/{id}/release` (Null)
-//! is still accepted as an alias for the release write.
+//! non-Null write to a handle is `Conflict`. A Null write to
+//! `outstanding/{id}/release` is still accepted as an alias for the release
+//! write; any other value written there is `InvalidArgument`.
 //!
 //! # Conventions
 //!
@@ -47,7 +53,9 @@
 //! the view is the grant — so hosts should call `State::view` once per block
 //! or tenant. Another view's handle reads as absent (the client reports
 //! `Fault::Closed`), and releasing it is a silent no-op, exactly like an
-//! unknown id.
+//! unknown id. **Budgets are per view too**: every owner bound to one view
+//! draws on that view's `StateLimits::handles`, so many owners cannot
+//! multiply a view's share.
 //!
 //! **One page envelope.** [`SnapshotPage`] and [`ChangePage`] are built on
 //! `structfs_service::Page`, as is `OwnedTail`'s tail read: `items` (this
@@ -263,21 +271,21 @@ impl<T> Reply<T> {
         }
     }
 }
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 mod limits;
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 pub use limits::StateLimits;
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 mod paging;
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 mod provider;
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 pub use provider::State;
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 mod client;
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 mod view;
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 pub use client::{ClientError, StateClient, StateHandle};
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[non_exhaustive]

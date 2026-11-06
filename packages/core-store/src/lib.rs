@@ -48,11 +48,15 @@
 //! schema rather than being listed without a readable child.
 //! [`conformance::check_read_consistency`] certifies the rule.
 //!
+//! Array element `i` likewise has the one address `i` (never `01`), and
+//! elements keep their addresses: writing `Null` deletes only an array's
+//! last element (`Error::Conflict` otherwise; rewrite the array instead).
+//!
 //! Names-only discovery is part of the `Reader` contract:
 //! [`Reader::read_children`] enumerates a path's children and
 //! [`Reader::read_children_page`] pages them; [`ChildNames`] exposes paging
-//! as an ordinary read at `offset/limit/target...` so it survives any
-//! adapter that only forwards `read`.
+//! as an ordinary read at `{offset}/{limit}/{target}` (the target spelled as
+//! one component) so it survives any adapter that only forwards `read`.
 //!
 //! # Composition
 //!
@@ -60,8 +64,9 @@
 //!   redirects) and [`mount_store::MountStore`] (config-driven mounts
 //!   managed through `ctx/mounts`).
 //! - Combinators: [`ReadOnly`] (reject writes), [`Rooted`] (confine to a
-//!   subtree), [`Cascade`] (layer a primary over a fallback), [`Masked`]
-//!   (redact reads matching a [`PathPattern`]), and [`Shared`] (a cloneable
+//!   subtree), [`Cascade`] (layer a primary over a fallback; writes hide the
+//!   fallback beneath them), [`Masked`] (redact every read that reaches a
+//!   path matching a [`PathPattern`]), and [`Shared`] (a cloneable
 //!   `Arc<Mutex<_>>` handle). With the `async` feature, `DetachedShared`
 //!   and `SyncToAsync` do the same for detached and async stores.
 //! - Bridging: [`CoreToLL`] serves a Core store through the byte-level
@@ -73,7 +78,10 @@ extern crate self as structfs_core_store;
 
 pub use bytes::Bytes;
 
+#[cfg(feature = "async")]
+mod async_traits;
 mod bridge;
+mod children;
 mod combinators;
 pub mod conformance;
 mod error;
@@ -85,31 +93,41 @@ pub mod overlay_store;
 mod path;
 mod path_pattern;
 pub mod path_serde;
-pub mod path_trie;
+mod path_trie;
 mod record;
 mod reference;
 mod serde_impls;
+#[cfg(test)]
+mod test_support;
 mod traits;
 mod value;
 
-#[cfg(test)]
-mod test_support;
-
+#[cfg(feature = "async")]
+pub use async_traits::{
+    AsyncReader, AsyncStore, AsyncWriter, DetachedFuture, DetachedReader, DetachedStore,
+    DetachedWriter, SharedReader, SharedWriter, SyncToAsync,
+};
 pub use bridge::{protocol as bridge_protocol, CoreToLL};
+pub use children::{ChildNames, ChildPage};
 #[cfg(feature = "async")]
 pub use combinators::DetachedShared;
 pub use combinators::{Cascade, Masked, ReadOnly, Rooted, Shared};
-pub use error::{CodecErrorKind, CodecOperation, Error};
+pub use error::{CodecDiagnostic, CodecErrorKind, CodecOperation, Error};
 pub use format::Format;
 pub use lazy_record::LazyRecord;
 pub use memory_store::MemoryStore;
 pub use path::{Path, PathComponent, PathError};
 pub use path_pattern::{matches_prefix_suffix, PathPattern};
-pub use path_trie::PathTrie;
+pub use path_trie::{PathTrie, PathTrieIter};
 pub use record::Record;
 pub use reference::{Reference, TypeDescriptor, TypeInfo};
 pub use traits::{Codec, NoCodec, Reader, Store, Writer};
 pub use value::Value;
+
+// Re-export LL types for convenience
+#[cfg(feature = "async")]
+pub use structfs_ll_store::{AsyncLLReader, AsyncLLStore, AsyncLLWriter, SyncToAsyncLL};
+pub use structfs_ll_store::{LLError, LLPath, LLReader, LLStore, LLWriter};
 
 /// Compile-time validated path construction.
 ///
@@ -135,25 +153,3 @@ pub use structfs_path_macro::path as __path;
 macro_rules! path {
     ($($input:tt)*) => { $crate::__path!($crate; $($input)*) };
 }
-
-// Re-export LL types for convenience
-pub use structfs_ll_store::{LLError, LLPath, LLReader, LLStore, LLWriter};
-
-// Async support
-#[cfg(feature = "async")]
-mod async_traits;
-
-#[cfg(feature = "async")]
-pub use async_traits::{
-    AsyncReader, AsyncStore, AsyncWriter, DetachedFuture, DetachedReader, DetachedStore,
-    DetachedWriter, SharedReader, SharedWriter, SyncToAsync,
-};
-
-// Re-export async LL types when async feature is enabled
-#[cfg(feature = "async")]
-pub use structfs_ll_store::{AsyncLLReader, AsyncLLStore, AsyncLLWriter, SyncToAsyncLL};
-
-mod children;
-pub use children::{ChildNames, ChildPage};
-
-pub use error::CodecDiagnostic;

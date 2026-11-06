@@ -10,6 +10,7 @@ import { Worker } from "node:worker_threads";
 
 import {
   instantiate,
+  JsonFloat,
   RawJson,
   status,
   StoreError,
@@ -112,13 +113,16 @@ test("the JSONL round trip preserves integers beyond 2^53", () => {
   assert.equal(valueText(value), ns);
 });
 
-test("digests are cross-host-comparable exactly when unambiguous", () => {
+test("digests cover every payload, over its canonical rendering", () => {
   // Matches the native runtime's fnv1a-64 over {"parsed":"hi"} — the
-  // committed fixture pins the same value end to end.
+  // committed fixtures pin the rest (maps, floats) end to end.
   assert.equal(digestOf("hi"), "a528605174a7fbcb");
   assert.equal(digestOf(42), digestOf(42));
-  assert.equal(digestOf({ nested: true }), undefined);
-  assert.equal(digestOf(0.1), undefined);
+  // Key order does not change a digest: the rendering is canonical.
+  assert.equal(digestOf({ b: 1, a: 2 }), digestOf({ a: 2, b: 1 }));
+  // A float stays a float: 1.0 and 1 are different payloads.
+  assert.notEqual(digestOf(new JsonFloat(1)), digestOf(1));
+  assert.equal(digestOf(new JsonFloat(0.1)), digestOf(0.1));
 });
 
 test("cross-host: the native runtime's recording replays this guest", async () => {

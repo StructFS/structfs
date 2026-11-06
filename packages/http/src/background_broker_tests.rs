@@ -247,3 +247,229 @@ fn constructing_with_the_default_executor_works() {
     assert!(BackgroundHttpBrokerStore::with_default_timeout().is_ok());
     assert!(BackgroundHttpBrokerStore::new(Duration::from_secs(5)).is_ok());
 }
+
+#[test]
+fn the_default_limits_are_explicit() {
+    let store = broker(MockExecutor::new());
+    assert_eq!(store.limits(), BrokerLimits::default());
+    assert_eq!(store.limits().max_handles, 256);
+    assert_eq!(store.limits().max_in_flight, 16);
+}
+
+#[test]
+fn queuing_past_the_handle_limit_is_overloaded() {
+    let mut store = BackgroundHttpBrokerStore::with_limits(
+        MockExecutor::new(),
+        Duration::from_secs(5),
+        BrokerLimits::default().with_max_handles(2),
+    )
+    .unwrap();
+    let first = queue(&mut store, HttpRequest::get("https://api.test/1"));
+    queue(&mut store, HttpRequest::get("https://api.test/2"));
+
+    let error = store
+        .write(
+            &path!(""),
+            Record::parsed(to_value(&HttpRequest::get("https://api.test/3")).unwrap()),
+        )
+        .unwrap_err();
+    assert!(matches!(error, Error::Overloaded { .. }), "{error:?}");
+
+    store.write(&first, Record::parsed(Value::Null)).unwrap();
+    queue(&mut store, HttpRequest::get("https://api.test/3"));
+}
+
+/// An executor whose calls block until the gate opens, recording how many
+/// run at once.
+#[derive(Clone, Default)]
+struct GatedExecutor(std::sync::Arc<(std::sync::Mutex<Gated>, std::sync::Condvar)>);
+
+#[derive(Default)]
+struct Gated {
+    open: bool,
+    running: usize,
+    peak: usize,
+    calls: usize,
+}
+
+impl GatedExecutor {
+    fn state(&self) -> std::sync::MutexGuard<'_, Gated> {
+        self.0 .0.lock().unwrap()
+    }
+
+    fn open(&self) {
+        self.state().open = true;
+        self.0 .1.notify_all();
+    }
+
+    /// Wait until `n` calls are executing at once.
+    fn wait_running(&self, n: usize) {
+        let state = self.state();
+        let (state, timeout) = self
+            .0
+             .1
+            .wait_timeout_while(state, Duration::from_secs(10), |s| s.running < n)
+            .unwrap();
+        assert!(!timeout.timed_out(), "only {} running", state.running);
+    }
+}
+
+impl BlockingHttpExecutor for GatedExecutor {
+    fn execute(&self, _request: &HttpRequest) -> Result<HttpResponse, crate::Error> {
+        let mut state = self.state();
+        state.calls += 1;
+        state.running += 1;
+        state.peak = state.peak.max(state.running);
+        self.0 .1.notify_all();
+        let mut state = self.0 .1.wait_while(state, |s| !s.open).unwrap();
+        state.running -= 1;
+        Ok(HttpResponse::new(200))
+    }
+}
+
+fn gated_broker(max_in_flight: usize) -> (BackgroundHttpBrokerStore<GatedExecutor>, GatedExecutor) {
+    let executor = GatedExecutor::default();
+    let store = BackgroundHttpBrokerStore::with_limits(
+        executor.clone(),
+        Duration::from_secs(5),
+        BrokerLimits::default()
+            .with_max_handles(1000)
+            .with_max_in_flight(max_in_flight),
+    )
+    .unwrap();
+    (store, executor)
+}
+
+fn queue_gated(store: &mut BackgroundHttpBrokerStore<GatedExecutor>) -> Path {
+    let request = HttpRequest::get("https://api.test/slow");
+    store
+        .write(&path!(""), Record::parsed(to_value(&request).unwrap()))
+        .unwrap()
+}
+
+#[test]
+fn writing_and_releasing_in_a_loop_stays_within_the_execution_limit() {
+    let (mut store, executor) = gated_broker(2);
+
+    // Fill both execution slots with requests that block.
+    queue_gated(&mut store);
+    queue_gated(&mut store);
+    executor.wait_running(2);
+
+    // Every further request queues without a thread, and releasing it
+    // means it never runs.
+    for _ in 0..50 {
+        let handle = queue_gated(&mut store);
+        store.write(&handle, Record::parsed(Value::Null)).unwrap();
+    }
+    {
+        let state = executor.state();
+        assert_eq!(state.peak, 2);
+        assert_eq!(state.calls, 2);
+    }
+
+    // Once the slots free up, a new request runs; the released ones never
+    // did.
+    executor.open();
+    let handle = queue_gated(&mut store);
+    let response = store
+        .read(&handle.join(&path!("response/wait/status")))
+        .unwrap()
+        .unwrap();
+    assert_eq!(value_of(response), to_value(&200u16).unwrap());
+    let state = executor.state();
+    assert_eq!(state.calls, 3);
+    assert!(state.peak <= 2, "peak {}", state.peak);
+}
+
+#[test]
+fn releasing_an_executing_request_returns_promptly() {
+    let (mut store, executor) = gated_broker(1);
+    let handle = queue_gated(&mut store);
+    executor.wait_running(1);
+
+    // Safety valve: if release waited for the blocked call, the gate opens
+    // after a while and the elapsed-time check below fails instead of the
+    // test hanging.
+    let valve = executor.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        valve.open();
+    });
+
+    let started = std::time::Instant::now();
+    store.write(&handle, Record::parsed(Value::Null)).unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "release waited {:?}",
+        started.elapsed()
+    );
+    assert!(store.read(&handle).unwrap().is_none());
+
+    // The abandoned call still holds its slot until it returns; then the
+    // next request runs.
+    executor.open();
+    let next = queue_gated(&mut store);
+    assert!(store
+        .read(&next.join(&path!("response/wait")))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn dropping_the_broker_does_not_wait_for_executing_requests() {
+    let (mut store, executor) = gated_broker(1);
+    queue_gated(&mut store);
+    executor.wait_running(1);
+
+    let started = std::time::Instant::now();
+    drop(store);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Let the abandoned call finish.
+    executor.open();
+}
+
+/// An executor with a bug.
+struct Panicking;
+
+impl BlockingHttpExecutor for Panicking {
+    fn execute(&self, _request: &HttpRequest) -> Result<HttpResponse, crate::Error> {
+        panic!("executor bug");
+    }
+}
+
+#[test]
+fn a_panicking_executor_fails_the_request_instead_of_hanging_it() {
+    let mut store =
+        BackgroundHttpBrokerStore::with_executor(Panicking, Duration::from_secs(5)).unwrap();
+    let handle = store
+        .write(
+            &path!(""),
+            Record::parsed(to_value(&HttpRequest::get("https://api.test/x")).unwrap()),
+        )
+        .unwrap();
+
+    let (done, waited) = std::sync::mpsc::channel();
+    let wait_at = handle.join(&path!("response/wait"));
+    std::thread::spawn(move || {
+        let result = store.read(&wait_at).map(|_| ());
+        let state = store
+            .read(&handle.join(&path!("state")))
+            .unwrap()
+            .map(|r| r.into_value(&NoCodec).unwrap());
+        let error = store
+            .read(&handle.join(&path!("error")))
+            .unwrap()
+            .map(|r| r.into_value(&NoCodec).unwrap());
+        done.send((result, state, error)).unwrap();
+    });
+    let (result, state, error) = waited
+        .recv_timeout(Duration::from_secs(5))
+        .expect("response/wait settles after a panic");
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(state, Some(Value::String("failed".into())));
+    assert!(
+        matches!(&error, Some(Value::String(message)) if message.contains("executor bug")),
+        "{error:?}"
+    );
+}

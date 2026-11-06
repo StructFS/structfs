@@ -11,6 +11,14 @@ pub struct InputLine {
     pub line: String,
 }
 
+impl InputLine {
+    /// A line the user entered, as an [`IoHost`](super::IoHost) hands it to
+    /// the core from [`read_input`](super::IoHost::read_input).
+    pub fn new(line: impl Into<String>) -> Self {
+        Self { line: line.into() }
+    }
+}
+
 /// A signal from the host (Ctrl+C, Ctrl+D, etc.).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "signal", rename_all = "lowercase")]
@@ -85,6 +93,16 @@ pub struct PromptConfig {
     pub mount_count: usize,
     /// Current working path (formatted with leading /).
     pub current_path: String,
+}
+
+impl PromptConfig {
+    /// A prompt showing `mount_count` mounts at `current_path`.
+    pub fn new(mount_count: usize, current_path: impl Into<String>) -> Self {
+        Self {
+            mount_count,
+            current_path: current_path.into(),
+        }
+    }
 }
 
 /// Reason the REPL exited.

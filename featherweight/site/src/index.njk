@@ -24,8 +24,8 @@ layout: base.njk
       <p>Plain <code>cargo build --target wasm32-unknown-unknown</code> output runs directly — two imports, no bindgen, no component tooling. Other bindings plug in as adapters; <code>featherweight-component</code> runs WIT components.</p>
     </div>
     <div class="feature-card">
-      <h3>The WASI shim</h3>
-      <p>POSIX-style programs run through <code>featherweight-wasi</code>: args, env, clocks, stdio, and file descriptors, all bottoming out in store reads and writes. The runtime itself has no WASI dependency.</p>
+      <h3>The WASI shim core</h3>
+      <p><code>featherweight-wasi</code> maps WASI preview1 — args, env, clocks, stdio, and file descriptors — onto store reads and writes, as a Rust library native blocks call today. The runtime itself has no WASI dependency; running stock WASI binaries is future work.</p>
     </div>
     <div class="feature-card">
       <h3>Guest metering</h3>
@@ -55,5 +55,6 @@ cd structfs
 cargo run -p featherweight -- shell</code></pre>
   <p>See the <a href="/quickstart/">quickstart</a> for the demo assembly
   and building your first wasm block, and the <a href="/sdks/">SDKs
-  page</a> for writing blocks in Rust, AssemblyScript, or JavaScript.</p>
+  page</a> for writing blocks in Rust or AssemblyScript and hosting them
+  from JavaScript.</p>
 </section>

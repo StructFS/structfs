@@ -106,7 +106,7 @@ impl CoreWasmEngine {
     /// `.wasm` loader uses these defaults unless given an engine with
     /// `RuntimeConfig::with_core_engine`.
     pub fn new(compile_parallelism: usize) -> Result<Arc<Self>> {
-        Self::with_limits(compile_parallelism, 10_000, 64 * 1024 * 1024)
+        Self::with_limits(compile_parallelism, 10_000, adapter::DEFAULT_MEMORY_LIMIT)
     }
 
     /// Bound active stores and per-store linear memory. Waiting for a store
@@ -183,11 +183,8 @@ impl CoreWasmEngine {
     }
 
     fn store_limits(&self, memory: usize, growth: GrowthFailure) -> wasmtime::StoreLimits {
-        wasmtime::StoreLimitsBuilder::new()
-            .memory_size(memory)
-            .trap_on_grow_failure(growth == GrowthFailure::Trap)
+        adapter::store_limits(memory, growth == GrowthFailure::Trap)
             .memories(1)
-            .table_elements(100_000)
             .tables(1)
             .instances(1)
             .build()

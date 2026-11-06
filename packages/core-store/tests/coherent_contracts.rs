@@ -267,9 +267,19 @@ fn child_projection_uses_override_and_distinguishes_missing_leaf_and_pages() {
         leaf.as_value().unwrap().get(&path!("names")),
         Some(&Value::Array(vec![]))
     );
-    let array = projection.read(&path!("0/2")).unwrap().unwrap();
+    // The root target is spelled as one component, like any target; the
+    // page's own fields navigate beneath it.
+    let root = ChildNames::<MemoryStore>::address(0, 2, &path!(""));
+    let names = projection
+        .read(&root.join(&path!("names")))
+        .unwrap()
+        .unwrap();
     assert_eq!(
-        array.as_value().unwrap().get(&path!("names")),
+        names.as_value(),
         Some(&Value::Array(vec![Value::from("0"), Value::from("1")]))
     );
+    assert!(matches!(
+        projection.read(&path!("0/2")),
+        Err(Error::InvalidArgument { .. })
+    ));
 }

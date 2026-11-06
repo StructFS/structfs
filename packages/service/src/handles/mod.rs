@@ -8,12 +8,13 @@
 //!
 //! - [`HandleStore`] + [`HandleProtocol`]: generic `outstanding/{id}`
 //!   scaffolding — id minting (sequential or random), routing, the
-//!   no-overwrite rule, Null-write release with cancellation, listing — plus
-//!   the features every protocol gets for free: per-[`Principal`]
-//!   confinement, per-principal and global handle budgets, typed faults
+//!   no-overwrite rule, Null-write release with cancellation, a
+//!   read-consistent listing ([`outstanding_listing`]) — plus the features
+//!   every protocol gets for free: per-[`Principal`] confinement, per-scope
+//!   and global handle and fault budgets (bounded by default), typed faults
 //!   readable as values ([`Opened::Fault`]), and, with the `runtime` feature,
-//!   the call context in [`HandleCx`], handle ageing and owner-supervised
-//!   cleanup. See [`HandleConfig`].
+//!   the call context in [`HandleCx`], handle ageing, owner-supervised
+//!   cleanup and `HandleStore::join`. See [`HandleConfig`].
 //! - [`DuplexStream`]: a bounded, consuming byte transport with independent
 //!   per-direction capacity and EOF state.
 //! - [`Gate`] / [`CancelToken`]: park-until-predicate with the
@@ -33,4 +34,9 @@ pub mod conformance;
 
 pub use duplex::{DuplexStream, StreamReadiness, StreamStore};
 pub use gate::{CancelToken, Cancelled, Gate};
-pub use store::{Caller, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened, Principal};
+#[cfg(feature = "runtime")]
+pub use store::JoinReport;
+pub use store::{
+    outstanding_listing, Caller, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
+    OwnerKey, Principal, DEFAULT_FAULTS, DEFAULT_HANDLES, DEFAULT_MAX_FAULTS, DEFAULT_MAX_HANDLES,
+};

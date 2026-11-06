@@ -98,7 +98,7 @@ pub use structfs_core_store::{
 
 pub use structfs_core_store::mount_store::{MountStore, StoreFactory};
 pub use structfs_core_store::overlay_store::{OverlayStore, RedirectMode, StoreBox};
-pub use structfs_core_store::path_trie::{PathTrie, PathTrieIter};
+pub use structfs_core_store::{PathTrie, PathTrieIter};
 
 /// Construct a validated [`Path`] from string literals (checked at compile
 /// time) and [`PathComponent`] expressions. Expansion is hygienic through
@@ -150,9 +150,10 @@ pub mod typed {
     //! shadow the `serde` crate. [`CodecProfile`] is the codec wire profile —
     //! unrelated to the capability contracts in `structfs::state::profiles`.
     pub use structfs_serde_store::{
-        from_value, from_value_with_limits, json_to_value, to_value, to_value_with_limits,
-        transcode, value_to_json, CborCodec, CodecProfile, ExplicitOption, FlexbuffersCodec,
-        JsonCodec, Limits, MultiCodec, TypedReader, TypedWriter, ValueCodec, ValueJsonCodec,
+        from_value, from_value_with_limits, json_to_value, json_to_value_with_limits, to_value,
+        to_value_with_limits, transcode, value_to_json, value_to_json_with_limits, CborCodec,
+        CodecProfile, ExplicitOption, FlexbuffersCodec, JsonCodec, Limits, MultiCodec, TypedReader,
+        TypedWriter, ValueCodec, ValueJsonCodec,
     };
 
     #[cfg(feature = "async")]
@@ -170,7 +171,7 @@ pub mod persist {
     //! on-disk encoding, and so that it does not shadow a `json` crate.
     pub use structfs_json_store::{
         AppendBacking, BackedStore, Backing, Durability, JsonFileBacking, JsonlFileBacking,
-        LogStore, MemoryAppendBacking,
+        LogStore, MemoryAppendBacking, DEFAULT_LOG_PAGE_SIZE,
     };
 }
 

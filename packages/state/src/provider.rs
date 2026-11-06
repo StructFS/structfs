@@ -1,8 +1,8 @@
 //! The in-memory reference state provider: commits, handles and retention.
 //!
 //! Outstanding handles are a [`HandleStore`] over [`StateProtocol`]: the store
-//! owns ids (random decimal `u64`s), per-principal confinement, the
-//! per-principal and global handle and fault budgets, ageing, and owner
+//! owns ids (random decimal `u64`s), per-principal confinement, the per-view
+//! and global handle and fault budgets, ageing, and owner
 //! registration; this module owns what a handle *is* — a pinned snapshot, a
 //! change cursor, or a committed-batch receipt — and the commit itself.
 
@@ -14,7 +14,7 @@ use std::{
     },
 };
 
-use structfs_core_store::{DetachedFuture, Error, Path, Record, Value};
+use structfs_core_store::{DetachedFuture, Error, Path, PathComponent, Record, Value};
 use structfs_serde_store::{from_value, to_value};
 use structfs_service::handles::{
     CancelToken, Gate, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
@@ -139,8 +139,10 @@ impl State {
             .and_then(|n| n.checked_add(limits.history_bytes))
             .and_then(|n| n.checked_add(limits.snapshot_bytes))
             .ok_or_else(|| Error::resource_limit("state reservation overflow"))?;
-        // Handles and faults are bounded per principal (`handles`) and
-        // globally (`max_handles`, `max_faults`), age out after `handle_age`,
+        // Handles and faults are bounded per view, across all of its owners
+        // (`handles`), and globally (`max_handles`, `max_faults`; a full fault
+        // table evicts from the view holding the most), age out after
+        // `handle_age`,
         // and register their cleanup with the calling owner or, failing
         // that, the state's own owner.
         let config = HandleConfig::default()
@@ -283,11 +285,7 @@ impl State {
                 "state handles are opened through a view",
             ));
         };
-        let call = cx.caller.call();
-        if let Some(call) = call {
-            call.ensure_active()?;
-        }
-        self.owner.ensure_open()?;
+        self.ensure_active(&cx)?;
         let request: Request = from_value(request)?;
 
         // Lock-free pre-flight. A malformed command is rejected here, before
@@ -301,58 +299,68 @@ impl State {
         if let Err(fault) = precheck {
             return refused(fault);
         }
+        let prepared = match self.prepare(&inner, &grant.base, request.command) {
+            Ok(prepared) => prepared,
+            Err(fault) => return refused(fault),
+        };
+        let expires = self.admit(&cx, &inner, prepared.bytes)?;
+        let pinned = self.commit(&mut inner, prepared, expires, cx.cancel);
+        drop(inner);
+        self.gate.notify();
+        Ok(Opened::Handle(pinned))
+    }
 
+    /// The opening call is still wanted and the state's owner still open.
+    fn ensure_active(&self, cx: &HandleCx) -> Result<(), Error> {
+        if let Some(call) = cx.caller.call() {
+            call.ensure_active()?;
+            if let Some(owner) = call.owner() {
+                owner.ensure_open()?;
+            }
+        }
+        self.owner.ensure_open()
+    }
+
+    /// Validate a command against the current state and prepare what opening
+    /// it pins (and, for a batch, commits).
+    fn prepare(&self, inner: &Inner, base: &Path, command: Command) -> Result<Prepared, Fault> {
         let current = self.token_at(inner.revision);
-        let base = &grant.base;
-        let prepared = match request.command {
+        let read = |relative, limits, snapshot, after| ReadSpec {
+            relative,
+            limits,
+            snapshot,
+            after,
+        };
+        match command {
             Command::Batch {
                 expected,
                 mutations,
-            } => self.prepare_batch(&inner, base, &current, expected, mutations),
-            Command::Snapshot { prefix, limits } => self.prepare_read(
-                &inner,
-                base,
-                ReadSpec {
-                    relative: prefix,
-                    limits,
-                    snapshot: true,
-                    after: None,
-                },
-                &current,
-            ),
-            Command::Observe { prefix, limits } => self.prepare_read(
-                &inner,
-                base,
-                ReadSpec {
-                    relative: prefix,
-                    limits,
-                    snapshot: true,
-                    after: Some(current.clone()),
-                },
-                &current,
-            ),
+            } => self.prepare_batch(inner, base, &current, expected, mutations),
+            Command::Snapshot { prefix, limits } => {
+                self.prepare_read(inner, base, read(prefix, limits, true, None), &current)
+            }
+            Command::Observe { prefix, limits } => {
+                let after = Some(current.clone());
+                self.prepare_read(inner, base, read(prefix, limits, true, after), &current)
+            }
             Command::Watch {
                 prefix,
                 after,
                 limits,
             } => self.prepare_read(
-                &inner,
+                inner,
                 base,
-                ReadSpec {
-                    relative: prefix,
-                    limits,
-                    snapshot: false,
-                    after: Some(after),
-                },
+                read(prefix, limits, false, Some(after)),
                 &current,
             ),
-        };
-        let prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(fault) => return refused(fault),
-        };
+        }
+    }
 
-        if prepared.bytes
+    /// Admit a prepared handle — the retention budget, the view's handle
+    /// budget, the global ceiling, then the owner registration — before
+    /// anything is committed. Returns when the handle ages out.
+    fn admit(&self, cx: &HandleCx, inner: &Inner, bytes: usize) -> Result<Instant, Error> {
+        if bytes
             > self
                 .limits
                 .total_snapshot_bytes
@@ -363,17 +371,22 @@ impl State {
         let expires = cx
             .expires()
             .ok_or_else(|| Error::resource_limit("handle age overflow"))?;
-        // Per principal first, then the global ceiling, then the owner
-        // registration: all before the commit below.
-        cx.admit(prepared.bytes)?;
-        if let Some(call) = call {
-            call.ensure_active()?;
-            if let Some(owner) = call.owner() {
-                owner.ensure_open()?;
-            }
-        }
-        self.owner.ensure_open()?;
+        cx.admit(bytes)?;
+        // Admission can race a cancellation or an owner close; re-check
+        // before committing.
+        self.ensure_active(cx)?;
+        Ok(expires)
+    }
 
+    /// Apply an admitted command: commit a batch into the tree and history,
+    /// charge the pinned bytes, and build the handle.
+    fn commit(
+        &self,
+        inner: &mut Inner,
+        prepared: Prepared,
+        expires: Instant,
+        cancel: CancelToken,
+    ) -> Pinned {
         if let Some((root, history)) = prepared.commit {
             inner.root = root;
             inner.revision = history.change.token.revision;
@@ -382,21 +395,22 @@ impl State {
             while inner.history.len() > self.limits.history_records
                 || inner.history_bytes > self.limits.history_bytes
             {
-                inner.history_bytes -= inner.history.pop_front().unwrap().bytes;
+                let Some(evicted) = inner.history.pop_front() else {
+                    break;
+                };
+                inner.history_bytes -= evicted.bytes;
             }
         }
         inner.snapshot_bytes += prepared.bytes;
-        drop(inner);
-        self.gate.notify();
-        Ok(Opened::Handle(Pinned {
+        Pinned {
             prefix: prepared.prefix,
             descriptor: prepared.descriptor,
             nodes: prepared.nodes,
             snapshot_bytes: prepared.bytes,
             limits: prepared.limits,
             expires,
-            cancel: cx.cancel,
-        }))
+            cancel,
+        }
     }
 
     /// Everything that can be decided without the state lock: protocol
@@ -606,15 +620,23 @@ impl State {
         if inner.closed {
             return Ok(Step::Reply(Ok(None)));
         }
-        if sub.is_empty() {
-            return Ok(Step::Reply(reply(Ok(handle.descriptor.clone()))));
+        let is_page = sub.len() == 2 && matches!(&sub[0], "snapshot" | "changes");
+        if !is_page {
+            // The handle itself is its descriptor reply, navigable like any
+            // value: `status`, `value/token/revision`, ...
+            let described = to_value(&Reply::<Descriptor>::Ok(handle.descriptor.clone()))?;
+            return Ok(Step::Reply(Ok(described
+                .get(sub)
+                .cloned()
+                .map(Record::parsed))));
         }
-        if sub.len() != 2 {
-            return Err(Error::not_found(sub.clone()));
-        }
-        let cursor: u64 = sub[1]
-            .parse()
-            .map_err(|_| Error::invalid_argument("state cursor must be a number"))?;
+        // One spelling per cursor: `05` is not cursor 5.
+        let cursor = PathComponent::id_of(&sub[1]).ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "state cursor must be a canonical decimal, got '{}'",
+                &sub[1]
+            ))
+        })?;
 
         if &sub[0] == "snapshot" && handle.descriptor.snapshot {
             return Ok(Step::Reply(reply::<SnapshotPage>(snapshot_page(
@@ -719,6 +741,10 @@ impl HandleProtocol for StateProtocol {
                 None => Ok(None),
             }
         })
+    }
+
+    fn handle_type(&self) -> &str {
+        "state-handle"
     }
 
     fn write(&self, _handle: Arc<Pinned>, sub: Path, _data: Record) -> DetachedFuture<Path> {

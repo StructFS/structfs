@@ -125,6 +125,10 @@ returns `CursorExpired` with the earliest resumable token; it never jumps a stal
 cursor silently to the current tail. Live watch pages have `done:false`; closing
 or expiring their handle produces a typed closed fault rather than a final drain.
 
+> **Superseded (0.5).** On the wire a closed or expired handle now reads as
+> absent, like every released `HandleStore` handle; `StateClient` and the guest
+> SDK still report it as `Fault::Closed`. See `packages/state/README.md`.
+
 ## Bounds and lifecycle
 
 The provider bounds request bytes, state bytes/depth/nodes, batch mutations, history bytes/count,
@@ -170,7 +174,14 @@ CBOR, and FlexBuffers.
 
 An actual Wasm guest observes, reads its snapshot, commits u64::MAX, and reads
 changes through an import. Its abandoned handles exhaust the configured capacity
-until instance shutdown releases them. The guest's typed `state` SDK also builds
+until instance shutdown releases them.
+
+> **Superseded (0.5).** The handle capacity is now a per-view budget shared by
+> every owner bound to the view, under a global ceiling, so abandoned handles
+> exhaust only their own view's share; they are still released at instance
+> shutdown (or when they age out). See `packages/state/README.md`.
+
+The guest's typed `state` SDK also builds
 for wasm32-unknown-unknown without the native provider/runtime dependencies.
 The archive consumer exercises projections and rejection of a superseded effect.
 

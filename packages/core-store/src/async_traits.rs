@@ -306,7 +306,7 @@ impl<S: crate::Writer + 'static> DetachedWriter for crate::Shared<S> {
 mod tests {
     use super::*;
     use crate::test_support::RawMapStore;
-    use crate::{Format, Value};
+    use crate::{path, Format, Value};
     use bytes::Bytes;
 
     /// An async store that holds raw records verbatim: the raw-capable map

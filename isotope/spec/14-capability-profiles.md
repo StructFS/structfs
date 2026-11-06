@@ -84,7 +84,10 @@ profile can forcibly stop arbitrary native code or promise rollback.
 Reuse `structfs_service::handles::DuplexStream`: read `rx/{max}` consumes Bytes; empty Bytes
 means EOF; write `tx` transfers Bytes with bounded backpressure. `ready/read`,
 `ready/write`, `ready/both` park for advisory readiness. Null to `shutdown` closes
-transmit after accepted data, and Null to the root releases both directions. EOF
+transmit after accepted data, and Null to the root releases both directions.
+Reading the root returns the advisory readiness snapshot without parking (each
+field reads back beneath it); `rx/{max}` takes a canonical decimal, and any
+other path reads as absent. EOF
 must not strand the final readable chunk. Oversized writes fail before transfer;
 pending-write cancellation transfers no bytes. Provider ownership cleans up both
 ends independently of guest final writes. Readiness does not reserve data or space.

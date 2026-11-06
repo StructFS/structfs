@@ -20,11 +20,11 @@ structfs-path-validation = { workspace = true }
 structfs-path-macro = { workspace = true }
 namecode = { workspace = true }
 bytes = "1.9"
-collection_literals = { workspace = true }
 serde.workspace = true
 async-trait = { workspace = true, optional = true }
 
 [dev-dependencies]
+collection_literals = { workspace = true }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }
 trybuild = "1.0"

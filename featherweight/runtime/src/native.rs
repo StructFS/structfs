@@ -36,6 +36,14 @@ where
     }
 }
 
+/// The value a record holds, decoding raw bytes (a replayed raw answer, a
+/// store that keeps encoded records) with the standard transports. A raw
+/// record is never mistaken for Null — Null on the mailbox is the
+/// shutdown signal.
+fn value_of(record: Record) -> Result<Value, Error> {
+    record.into_value(&structfs_serde_store::MultiCodec::standard())
+}
+
 /// The canonical block run loop
 /// ([spec 07](https://github.com/StructFS/structfs/blob/main/isotope/spec/07-server-protocol.md)):
 /// read mailbox events until shutdown unblocks with Null, dispatch each
@@ -54,8 +62,7 @@ pub fn serve_requests(
         let Some(record) = ns.read(&path!("iso/server/requests"))? else {
             break;
         };
-        let value = record.as_value().cloned().unwrap_or(Value::Null);
-        let event = EventEnvelope::from_value(&value)?;
+        let event = EventEnvelope::from_value(&value_of(record)?)?;
         if event == EventEnvelope::Shutdown {
             break;
         }
@@ -115,8 +122,11 @@ impl NativeBlock for KvBlock {
         )?;
         let store = &mut self.store;
         serve_only_requests(ns, |_ns, request| match request.op.as_str() {
-            "read" => match store.read(&request.path) {
-                Ok(Some(record)) => ok_value(record.as_value().cloned().unwrap_or(Value::Null)),
+            "read" => match store
+                .read(&request.path)
+                .and_then(|found| found.map(value_of).transpose())
+            {
+                Ok(Some(value)) => ok_value(value),
                 Ok(None) => ok_absent(),
                 Err(e) => error_to_response(&e),
             },
@@ -180,12 +190,13 @@ pub struct ShellBlock;
 
 impl ShellBlock {
     fn read_stdin(ns: &mut Namespace) -> Result<Option<String>, Error> {
-        match ns.read(&path!("iso/stdio/stdin"))? {
-            Some(record) => match record.as_value() {
-                Some(Value::String(line)) => Ok(Some(line.clone())),
-                _ => Ok(None),
-            },
-            None => Ok(None),
+        match ns
+            .read(&path!("iso/stdio/stdin"))?
+            .map(value_of)
+            .transpose()?
+        {
+            Some(Value::String(line)) => Ok(Some(line)),
+            _ => Ok(None),
         }
     }
 
@@ -219,11 +230,11 @@ impl ShellBlock {
 
     fn read_and_print(ns: &mut Namespace, raw: &str) {
         if let Some(path) = Self::parse_path(ns, raw) {
-            match ns.read(&path) {
-                Ok(Some(record)) => {
-                    let value = record.as_value().cloned().unwrap_or(Value::Null);
-                    Self::print_value(ns, &value);
-                }
+            match ns
+                .read(&path)
+                .and_then(|found| found.map(value_of).transpose())
+            {
+                Ok(Some(value)) => Self::print_value(ns, &value),
                 Ok(None) => Self::print(ns, "(absent)"),
                 Err(e) => Self::print(ns, format!("error: {e}")),
             }
@@ -245,8 +256,9 @@ impl ShellBlock {
                     let text = json.join(" ");
                     match serde_json::from_str::<serde_json::Value>(&text) {
                         Ok(json) => {
-                            let value = structfs_serde_store::json_to_value(json);
-                            match ns.write(&path, Record::parsed(value)) {
+                            match structfs_serde_store::json_to_value(json)
+                                .and_then(|value| ns.write(&path, Record::parsed(value)))
+                            {
                                 Ok(result) => Self::print(ns, format!("-> {result}")),
                                 Err(e) => Self::print(ns, format!("error: {e}")),
                             }
@@ -280,8 +292,9 @@ impl ShellBlock {
                 let text = json.join(" ");
                 match serde_json::from_str::<serde_json::Value>(&text) {
                     Ok(json) => {
-                        let value = structfs_serde_store::json_to_value(json);
-                        match ns.write(&path!("iso/proc"), Record::parsed(value)) {
+                        match structfs_serde_store::json_to_value(json)
+                            .and_then(|value| ns.write(&path!("iso/proc"), Record::parsed(value)))
+                        {
                             Ok(handle) => Self::print(ns, format!("-> {handle}")),
                             Err(e) => Self::print(ns, format!("error: {e}")),
                         }
@@ -325,11 +338,11 @@ impl NativeBlock for ShellBlock {
 
         // Config may not be wired at all (unwired reads are denied);
         // fall back to the default prompt either way.
-        let prompt = match ns.read(&path!("config/prompt")) {
-            Ok(Some(record)) => match record.as_value() {
-                Some(Value::String(prompt)) => prompt.clone(),
-                _ => "fw> ".to_string(),
-            },
+        let prompt = match ns
+            .read(&path!("config/prompt"))
+            .and_then(|found| found.map(value_of).transpose())
+        {
+            Ok(Some(Value::String(prompt))) => prompt,
             _ => "fw> ".to_string(),
         };
 
@@ -378,4 +391,37 @@ pub fn register_builtins(config: &mut crate::runtime::RuntimeConfig) {
         "shell",
         Arc::new(|| Box::new(ShellBlock) as Box<dyn NativeBlock>),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A raw mailbox record is an event, not the Null shutdown signal.
+    #[test]
+    fn raw_records_decode_instead_of_reading_as_null() {
+        let raw = Record::raw(
+            bytes::Bytes::from_static(br#"{"op":"signal","signal":"wake","data":1}"#),
+            structfs_core_store::Format::JSON,
+        );
+        let event = EventEnvelope::from_value(&value_of(raw).unwrap()).unwrap();
+        assert_eq!(
+            event,
+            EventEnvelope::Signal {
+                name: "wake".into(),
+                data: Value::Integer(1)
+            }
+        );
+        // Undecodable bytes are an error, never a silent Null.
+        let garbage = Record::raw(
+            bytes::Bytes::from_static(b"{not json"),
+            structfs_core_store::Format::JSON,
+        );
+        assert!(value_of(garbage).is_err());
+        // A parsed record passes through untouched.
+        assert_eq!(
+            value_of(Record::parsed(Value::from("x"))).unwrap(),
+            Value::from("x")
+        );
+    }
 }

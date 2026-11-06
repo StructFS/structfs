@@ -26,7 +26,9 @@ runtime: blocks are pico-processes whose entire world is
 
 There are exactly two supported ways to run guest code:
 
-1. **Assemblies** — `Runtime::instantiate(&def, imports, base_dir)` wires
+1. **Assemblies** — `Runtime::instantiate_async(&def, imports, base_dir)`
+   (from async code) or `Runtime::instantiate` (from synchronous code; it
+   blocks while it reads definition files and compiles artifacts) wires
    blocks into namespaces and starts them. Code reaches an assembly as a
    `builtin:` native block, a `.wasm` file (loaded by the built-in core-wasm
    loader or a registered adapter loader), or an artifact identifier
@@ -62,7 +64,11 @@ let runtime = Runtime::new(config);
 let def = AssemblyDef::from_str(
     r#"{"assembly": "demo", "blocks": {"kv": "builtin:kv"}, "public": "kv"}"#,
 )?;
-let assembly = runtime.instantiate(&def, HashMap::new(), ".".as_ref())?;
+// From async code, instantiate on the blocking pool: definition files and
+// wasm compilation never stall this task's executor.
+let assembly = runtime
+    .instantiate_async(&def, HashMap::new(), ".".as_ref())
+    .await?;
 
 use structfs_core_store::{path, Value};
 assembly.write(path!("users/alice"), Value::from("hi")).await?;
@@ -76,6 +82,11 @@ assert_eq!(
 A failed `instantiate` leaves nothing behind: blocks it already created,
 nested assemblies and started blocks included, are shut down and
 deregistered (`Runtime::registered_blocks()` returns to its prior value).
+`instantiate_async` is cancel-safe as well: dropping its future before it
+resolves shuts down whatever the instantiation produced, under the
+runtime's cleanup supervisor. Definitions are validated again at
+instantiation: one block wiring the same prefix twice, or wiring at or
+beneath `config` when it has config, is refused.
 
 ## The wasm binding
 
@@ -90,11 +101,28 @@ server-protocol error types and the transcript/session labels).
 Other artifact kinds attach as adapters through
 `RuntimeConfig::register_loader` — for example `featherweight-component`
 teaches the runtime to run WIT component-model artifacts as blocks.
-Adapters configure, tick and arm their Wasmtime engines with the runtime's
-hidden `adapter` hooks so metering and cancellation match the core binding;
-those hooks name Wasmtime types and are outside the semver contract (an
-adapter must build against the same Wasmtime release). WASI is a shim above
-the Block ABI (`featherweight-wasi`), never a runtime dependency.
+Adapters configure, tick, limit and arm their Wasmtime engines with the
+runtime's hidden `adapter` hooks (`configure_engine`, `start_ticker`,
+`store_limits`, `arm_store`) so metering, memory limits and cancellation
+match the core binding; those hooks name Wasmtime types and are outside the
+semver contract. An adapter builds on the runtime's re-exported engine,
+`featherweight_runtime::adapter::wasmtime` — `featherweight-component` turns
+on this crate's `component-model` feature rather than depending on Wasmtime
+itself — so it always links the runtime's exact Wasmtime release. WASI is a
+shim above the Block ABI (`featherweight-wasi`), never a runtime dependency.
+
+### How adapters block
+
+A driver whose guest makes synchronous namespace calls must run that work
+with `featherweight_runtime::blocking(work)`, never a bare
+`tokio::task::spawn_blocking`. The helper carries the block's identity to
+the blocking worker, so under `Determinism::Simulation` a call to a peer
+parks through the deterministic scheduler and releases the turn; without
+it, the call holds the turn while the peer can never run, and times out.
+Outside simulation it is plain blocking-pool execution. The component
+adapter runs every component this way (spec 13, *Blocking in adapters*).
+Whichever way a block's run ends — including a driver panic — the runtime
+takes it out of the simulated schedule, so the other blocks keep running.
 
 ## Execution and host providers
 
@@ -246,15 +274,18 @@ with an `Arc<dyn WasmBlockDriver>`. Implement `execute(DriverContext)` for
 asynchronous execution; the context supplies namespace, cancellation, metering,
 the execution scope, the shared call budget and the instance meter. The built-in
 core driver uses the same entry point. A synchronous adapter must do its own
-blocking inside `execute`; the runtime never bridges it.
+blocking inside `execute` — through `featherweight_runtime::blocking` (see
+*How adapters block*); the runtime never bridges it.
 
 For persistent services, keep one assembly and create an `assembly.request(...)`
 owner per client. Its deadline/cancellation and local call budget do not stop
 other clients. Server adapters can use `namespace.request_cancellation` to cancel
 request-owned provider waits. Cancellation cannot undo committed effects.
 Always call `shutdown` and inspect its `ShutdownReport` before refunding instance
-reservations. Driver panics become terminal failures; noncooperative native code
-is reported as remaining work.
+reservations. One deadline covers the whole tree, including assemblies the
+instance's blocks spawned through `iso/proc`; a shutdown future dropped midway
+loses no task (a later call still joins and reports it). Driver panics become
+terminal failures; noncooperative native code is reported as remaining work.
 
 `AssemblyInstance::public_cell()` and `cell(name)` return a read-only
 `BlockView`: identity, state, last error, exit code, declared interface,
@@ -303,8 +334,9 @@ Run `cargo run --manifest-path tests/embedding/Cargo.toml --example cancelled_ht
 from the repository root. The [example](../../tests/embedding/examples/cancelled_http.rs)
 and its [implementation](../../tests/embedding/src/lifecycle.rs) reuse one prepared
 module across real loopback HTTP disconnects. The external allocator returns
-accepted results after cancellation; `OwnerHandle::open` retains them until their
-release callbacks join the actual producer, independently of public handle aliases.
+accepted results after cancellation; its opens go through a `HandleStore`
+supervised by the request's owner, which retains them until the protocol's
+`close` and `join` stop the actual producer, independently of public handle aliases.
 Incomplete or failed cleanup retains the engine reservation and supervisor slot;
 the example acknowledges a lost release reply only after checking actual termination.
 The same guest also demonstrates a nonzero exit without a required trap diagnostic.
@@ -313,7 +345,7 @@ The HTTP exchange and allocator are deterministic fixtures. Adapt the lifecycle
 ownership to your HTTP framework and external protocol. Keep the executor alive
 until engine ticking and all retained cleanup are finished; a grace timeout is not
 proof of resource release. The release gate runs this example against extracted
-Cargo archives. See the [migration guide](../../docs/migration-0.4.md).
+Cargo archives. See the [migration guide](../../docs/migration-0.5.md).
 
 Assembly standard sections and block fields are strict. Unknown fields fail except
 for ignored `x-` extension metadata. `config` and `failure` keys must name blocks;
@@ -335,5 +367,6 @@ a run whose blocking worker never started returns the untouched host with
 `RuntimeError::AlreadyJoined`.
 
 The prepared_hosting example measures 100 fresh sync and async runs over one
-prepared module. See [0.4 migration](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md)
+prepared module. See [0.5 migration](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
+(and, for the hosting model's introduction, [0.4 migration](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md))
 for policy defaults, panic/recovery limits and the retained provider interfaces.

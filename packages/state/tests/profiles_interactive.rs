@@ -17,7 +17,7 @@ fn shared_input_corpus() {
     }
     assert_eq!(last, 6);
 }
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 #[tokio::test(flavor = "current_thread")]
 async fn queue_bounds_identity_and_presentation_are_independent() {
     use std::{sync::Arc, time::Duration};
@@ -51,7 +51,7 @@ async fn queue_bounds_identity_and_presentation_are_independent() {
     assert!(!replacement.status().closed);
 }
 
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 #[tokio::test]
 async fn discovery_is_pure_read_only_and_version_checked() {
     use std::sync::{
@@ -113,7 +113,7 @@ fn persistence_acknowledgments_cannot_claim_memory_is_durable() {
     ack.validate().unwrap();
 }
 
-#[cfg(feature = "service")]
+#[cfg(feature = "runtime")]
 #[tokio::test]
 async fn shared_service_client_preserves_session_acceptance_and_release() {
     use std::{sync::Arc, time::Duration};

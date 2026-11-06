@@ -87,3 +87,140 @@ async fn adapter_panic_is_terminal_and_reclaimable() {
     assert!(assembly.shutdown(Duration::from_secs(2)).await.complete());
     assert_eq!(runtime.registered_blocks(), 0);
 }
+
+/// A loader whose "compilation" takes a while — a stand-in for a large
+/// wasm compile — and whose blocks idle until shut down.
+struct SlowLoader;
+struct IdleDriver;
+const COMPILE: Duration = Duration::from_millis(400);
+
+impl ArtifactLoader for SlowLoader {
+    fn matches(&self, bytes: &[u8]) -> bool {
+        bytes.starts_with(b"slow")
+    }
+    fn load(&self, _: Vec<u8>) -> Result<Arc<dyn WasmBlockDriver>> {
+        std::thread::sleep(COMPILE);
+        Ok(Arc::new(IdleDriver))
+    }
+}
+impl WasmBlockDriver for IdleDriver {
+    fn manifest(&self) -> Result<Vec<u8>> {
+        Ok(br#"{"serialization":"application/json"}"#.to_vec())
+    }
+    fn execute(
+        self: Arc<Self>,
+        context: DriverContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<i32>> + Send>> {
+        Box::pin(async move {
+            context.cancel.cancelled().await;
+            Ok(0)
+        })
+    }
+}
+
+/// Spawning through the management store (the `iso/proc` protocol) does
+/// its blocking work — definition files, artifact compilation — on the
+/// blocking pool: on a current-thread runtime, a timer set before the
+/// spawn still fires while the compile is in progress.
+#[test]
+fn a_spawn_that_compiles_does_not_stall_other_tasks() {
+    use structfs_core_store::{path, DetachedWriter as _, Record};
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("slow.wasm"), b"slow artifact").unwrap();
+        let mut config = RuntimeConfig::new(tokio::runtime::Handle::current());
+        config.register_loader(Arc::new(SlowLoader));
+        let runtime = Runtime::new(config);
+        let mut store = runtime.management_store(dir.path());
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "slow", "blocks": {"main": "slow.wasm"}, "public": "main"
+        }))
+        .unwrap();
+
+        let started = tokio::time::Instant::now();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            started.elapsed()
+        });
+        let handle = store
+            .write_detached(&path!(""), Record::parsed(def))
+            .await
+            .unwrap();
+        let spawned_after = started.elapsed();
+        let fired_after = timer.await.unwrap();
+        assert!(spawned_after >= COMPILE, "{spawned_after:?}");
+        assert!(
+            fired_after < COMPILE,
+            "the timer waited for the compile ({fired_after:?}): the spawn \
+             blocked the runtime's only thread"
+        );
+
+        // `instantiate_async` is the same work for embedders.
+        let other = runtime
+            .instantiate_async(
+                &AssemblyDef::from_value(
+                    &structfs_serde_store::json_to_value(serde_json::json!({
+                        "assembly": "slow2", "blocks": {"main": "slow.wasm"}, "public": "main"
+                    }))
+                    .unwrap(),
+                )
+                .unwrap(),
+                HashMap::new(),
+                dir.path(),
+            )
+            .await
+            .unwrap();
+        assert!(other.shutdown(Duration::from_secs(2)).await.complete());
+        store
+            .write_detached(&handle, Record::parsed(structfs_core_store::Value::Null))
+            .await
+            .unwrap();
+    });
+}
+
+/// Dropping `instantiate_async` mid-compile leaves nothing running: when
+/// the compile finishes, the abandoned assembly is shut down and
+/// deregistered under the cleanup supervisor, which then goes quiescent.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_instantiation_is_reaped() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("slow.wasm"), b"slow artifact").unwrap();
+    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current());
+    config.register_loader(Arc::new(SlowLoader));
+    let runtime = Runtime::new(config);
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "abandoned", "blocks": {"main": "slow.wasm"}, "public": "main"}"#,
+    )
+    .unwrap();
+    // Give up long before the compile finishes: the future is dropped.
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(50),
+        runtime.instantiate_async(&def, HashMap::new(), dir.path()),
+    )
+    .await;
+    assert!(abandoned.is_err(), "the compile outlasts the timeout");
+
+    // Once the compile completes, the instance is created — and reaped.
+    tokio::time::sleep(COMPILE).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while runtime.registered_blocks() != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the abandoned assembly was deregistered");
+    let reports = runtime
+        .cleanup_supervisor()
+        .join(Duration::from_secs(5))
+        .await;
+    // The reaping ran under supervision (and finished cleanly).
+    assert!(!reports.is_empty());
+    assert!(
+        reports.iter().all(|report| report.is_quiescent()),
+        "{reports:?}"
+    );
+}

@@ -7,7 +7,7 @@ use structfs_core_store::{Error, NoCodec, Path, PathComponent, Reader, Record, V
 use structfs_serde_store::{from_value, to_value};
 
 use crate::broker_common::{
-    outstanding_path, read_surface, BrokerKind, CachedFailure, HandleMeta, RequestId,
+    outstanding_path, read_surface, BrokerKind, BrokerLimits, CachedFailure, HandleMeta, RequestId,
     OUTSTANDING_PREFIX,
 };
 use crate::executor::{BlockingHttpExecutor, BlockingReqwestExecutor};
@@ -93,10 +93,17 @@ impl SyncRequestHandle {
 /// # Ok(())
 /// # }
 /// ```
+///
+/// # Limits
+///
+/// At most [`BrokerLimits::max_handles`] handles are live at once (256 by
+/// default); queuing another fails with `Overloaded` until one is
+/// released. Use [`HttpBrokerStore::with_limits`] to change it.
 pub struct HttpBrokerStore<E: BlockingHttpExecutor = BlockingReqwestExecutor> {
     handles: BTreeMap<RequestId, SyncRequestHandle>,
     next_request_id: RequestId,
     executor: E,
+    limits: BrokerLimits,
 }
 
 impl HttpBrokerStore<BlockingReqwestExecutor> {
@@ -124,11 +131,22 @@ impl<E: BlockingHttpExecutor> HttpBrokerStore<E> {
     ///
     /// This is also how tests substitute a mock executor.
     pub fn with_executor(executor: E) -> Self {
+        Self::with_limits(executor, BrokerLimits::default())
+    }
+
+    /// Create a broker over a custom executor with explicit limits.
+    pub fn with_limits(executor: E, limits: BrokerLimits) -> Self {
         Self {
             handles: BTreeMap::new(),
             next_request_id: 0,
             executor,
+            limits,
         }
+    }
+
+    /// The limits this broker enforces.
+    pub fn limits(&self) -> BrokerLimits {
+        self.limits
     }
 
     /// The ids of the queued handles, ascending.
@@ -272,6 +290,14 @@ impl<E: BlockingHttpExecutor> Writer for HttpBrokerStore<E> {
             let request: HttpRequest = from_value(value).map_err(|e| {
                 Error::invalid_argument(format!("Data must be an HttpRequest: {e}"))
             })?;
+
+            if self.handles.len() >= self.limits.max_handles {
+                return Err(Error::overloaded(format!(
+                    "HTTP broker holds {} handles, its limit; release one (write null to \
+                     outstanding/{{id}}) before queuing another",
+                    self.handles.len()
+                )));
+            }
 
             let request_id = self.next_request_id;
             self.next_request_id += 1;

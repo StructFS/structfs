@@ -31,6 +31,37 @@ fn items(store: &mut HttpBrokerStore<MockExecutor>, at: &Path) -> Vec<Value> {
 }
 
 #[test]
+fn queuing_past_the_handle_limit_is_overloaded() {
+    let mut store = HttpBrokerStore::with_limits(
+        MockExecutor::new(),
+        BrokerLimits::default().with_max_handles(2),
+    );
+    assert_eq!(store.limits().max_handles, 2);
+    let first = queue(&mut store, HttpRequest::get("https://api.test/1"));
+    queue(&mut store, HttpRequest::get("https://api.test/2"));
+
+    let error = store
+        .write(
+            &path!(""),
+            Record::parsed(to_value(&HttpRequest::get("https://api.test/3")).unwrap()),
+        )
+        .unwrap_err();
+    assert!(matches!(error, Error::Overloaded { .. }), "{error:?}");
+    assert_eq!(store.handle_count(), 2);
+
+    // Releasing a handle frees its slot.
+    store.write(&first, Record::parsed(Value::Null)).unwrap();
+    queue(&mut store, HttpRequest::get("https://api.test/3"));
+}
+
+#[test]
+fn the_default_handle_limit_is_256() {
+    let store = broker(MockExecutor::new());
+    assert_eq!(store.limits().max_handles, 256);
+    assert_eq!(BrokerLimits::default().max_in_flight, 16);
+}
+
+#[test]
 fn parse_handle_path_splits_id_from_sub_path() {
     let parse = HttpBrokerStore::<MockExecutor>::parse_handle_path;
     assert!(parse(&path!("outstanding")).is_none());

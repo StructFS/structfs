@@ -17,17 +17,22 @@ Each is generic over its persistence trait, so the medium is swappable:
 pub trait Backing: Send + Sync {
     fn load(&mut self) -> Result<Option<Value>, Error>;
     fn save(&mut self, root: &Value) -> Result<(), Error>;
+    /// Whether the last failed save may have changed storage (default: true).
+    fn last_failure_ambiguous(&self) -> bool { true }
 }
 
 pub trait AppendBacking: Send + Sync {
     fn load(&mut self) -> Result<Vec<Value>, Error>;
     fn append(&mut self, entry: &Value) -> Result<(), Error>;
+    /// Whether the last failed append may have changed storage (default: true).
+    fn last_failure_ambiguous(&self) -> bool { true }
 }
 ```
 
 Implementations shipped here: `JsonFileBacking` (a snapshot file),
 `JsonlFileBacking` (a log file) and `MemoryAppendBacking` (an ephemeral log,
-and the test double).
+and the test double). Every item is at the crate root
+(`structfs_json_store::LogStore`); there are no public modules.
 
 ## Snapshots
 
@@ -54,12 +59,17 @@ an empty store.
 | `write append <value>` | Append an entry | Returns `entries/{n}` |
 | `write append null` | — | `InvalidArgument` (see below) |
 | `write <anything else>` | — | `PermissionDenied` |
-| `read ` (root) | All entries | `Value::Array` |
+| `read ` (root) | What the log holds | `{"len": n, "entries": {"path": "entries"}}` |
 | `read len` | Entry count | `Value::Integer` |
+| `read entries` | The first page | Same as `entries/from/0` |
 | `read entries/{n}` | One entry | The entry, or `None` past the end |
-| `read entries/{x}` | Non-numeric `{x}` | `InvalidArgument` |
-| `read entries/from/{n}` | Tail from a cursor | `{items, next, status}` |
-| `read entries/from/{x}` | Non-numeric `{x}` | `InvalidArgument` |
+| `read entries/{n}/{rest}` | Inside one entry | The value at `rest`, or `None` |
+| `read entries/from/{n}` | One page from a cursor | `{items, next, done}` |
+| `read entries/from/{n}/{rest}` | Inside a page | `items/0`, `next`, `done`, … |
+| `read entries/{x}`, `entries/from/{x}` | `{x}` not a canonical index (`05`, `nope`) | `InvalidArgument` |
+
+Every listed key reads back at its path, and each entry has exactly one
+address (`entries/5`, never `entries/05`).
 
 ```rust
 use structfs_json_store::{JsonlFileBacking, LogStore};
@@ -69,12 +79,19 @@ let mut log = LogStore::open(JsonlFileBacking::new("ledger.jsonl"))?;
 let at = log.write(&path!("append"), Record::parsed(Value::from("started")))?;
 // at == entries/0
 let page = log.read(&path!("entries/from/0"))?.unwrap();
-// {"items": [...], "next": 1, "status": "open"}
+// {"items": ["started"], "next": 1, "done": false}
 ```
 
-The tail read returns an `{items, next, status}` envelope, so consumers page
-with a cursor instead of re-reading the whole ledger. A log has no terminal state, so `status` is always
-`"open"`.
+A page is the shared StructFS page form `{items, next, done}`: at most
+`page_size()` entries (`DEFAULT_LOG_PAGE_SIZE`, 256, unless set with
+`LogStore::with_page_size(NonZeroUsize)`), `next` the cursor just after them.
+A log is live, so `done` is always `false`; a page shorter than the page size
+means the reader has caught up for now. To follow a log, keep reading from the
+last `next`. To drain one with no concurrent writer, read `entries/from/{next}`
+until `items` is empty; to drain a live log in bounded time, read `len` first
+and stop once `next >= len`. Entries never move, so no entry is skipped or
+repeated however appends interleave. A cursor past the end is clamped to an
+empty page whose `next` is `len`.
 
 **Writing `Null` to `append` is rejected.** It is the one place in this crate
 where `Null` does not mean deletion: an append-only log has nothing to delete,
@@ -85,17 +102,25 @@ and a stored `Null` entry would read back indistinguishably from an absent one.
 `JsonFileBacking` and `JsonlFileBacking` default to `Durability::Buffered`: an
 acknowledgement means OS writes completed, not power-loss durability. Select
 `with_durability(Durability::Synced)` to synchronize file contents and the parent
-directory before acknowledgement. Synced mode requires an existing parent and
+directory before acknowledgement. Both modes create missing parent directories;
+Synced mode also makes the route to the file durable: directories the backing
+creates are synchronized strictly (a failed sync fails the write and is retried
+in full by the next one), and the first write through each backing instance
+synchronizes the file's pre-existing ancestor chain once, best effort, since a
+directory found existing may have been created by a process that crashed
+before syncing it. Ancestors this process may not open or sync (traversable
+but unreadable directories, read-only or sync-less filesystems) are skipped. Synced mode requires
 filesystem support for these operations. Use one serialized writer.
 
 `BackedStore` and `LogStore` publish memory only after backing acknowledgement.
 A backing error leaves the previous memory state readable. Only a failure that
 may already have touched disk (`last_failure_ambiguous()`) fences further
 writes; failures before that point (limits, encoding, temp file, a rejected
-partial tail) leave the store writable. `needs_recovery()` reports the fence. `recover()` explicitly reloads
-disk; it may adopt an unacknowledged write. Do not blindly retry non-idempotent
-appends. The log file requires newline-terminated records and rejects incomplete
-tails rather than silently truncating them.
+partial tail) leave the store writable. `needs_recovery()` reports the fence.
+`recover()` explicitly reloads disk; it may adopt an unacknowledged write. Do
+not blindly retry non-idempotent appends. The log file requires
+newline-terminated records and rejects incomplete tails rather than silently
+truncating them.
 
 ## On-disk format
 
@@ -104,12 +129,19 @@ Both file backings write **StructFS Value JSON v1** — the
 a whole document for a snapshot, one per line for a log.
 
 Before 0.5 they wrote plain `serde_json`, which silently turns `Value::Bytes`
-into an array of numbers and NaN/±inf into `null`. Reads accept both: a
-document is tried as the tagged form first and then as plain JSON, so files
-written by 0.4 and earlier still load. The order matters in one corner: a legacy
-document that is literally the array `["structfs-value", 1, <valid tagged body>]`
-reads as the tagged form. Writes are always tagged, so **a file this version has
-written cannot be read back by 0.4**.
+into an array of numbers and NaN/±inf into `null`. Reads accept both, and
+decide which from the document itself: a JSON array whose first element decodes
+to the string `structfs-value` (any escaped spelling) is the tagged form and is
+decoded only as tagged; anything else is legacy plain JSON and is decoded only
+as that. A leading UTF-8 BOM is ignored. There is no fallback between them, so
+a file from a newer release fails with `UnsupportedVersion`, a tagged file past
+tightened limits with `ResourceLimit`, and a damaged envelope with its own
+codec error — instead of loading the envelope as data and saving that back over
+the file. A pre-0.5 plain array that happens to start with the tag string
+cannot be loaded; the error says so, and such a file must be rewritten in the
+tagged form. Errors keep their `CodecErrorKind` and name the file (and, for a
+log, the line). Writes are always tagged, so **a file this version has written
+cannot be read back by 0.4**.
 
 Loads **and saves** are bounded by the backing's `Limits` —
 `Limits::default()` (16 MiB, depth 64, 65536 entries per collection) unless set

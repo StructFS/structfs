@@ -18,7 +18,6 @@ use featherweight_runtime::{
     host_store, register_builtins, AssemblyDef, Determinism, Runtime, RuntimeConfig, SessionEntry,
     TranscriptMode, TranscriptProvider,
 };
-use structfs_core_store::{path, Reader as _};
 use structfs_json_store::{JsonlFileBacking, LogStore};
 
 /// The demo: a shell as the public block, with services wired in.
@@ -183,21 +182,18 @@ fn seek_horizons(
         usage_error(format!("--at needs {}", session.display()));
     }
     let entries = LogStore::open(JsonlFileBacking::new(&session))
-        .and_then(|mut log| log.read(&path!("")))
-        .and_then(
-            |all| match all.map(|r| r.into_value(&structfs_core_store::NoCodec)) {
-                Some(Ok(structfs_core_store::Value::Array(items))) => items
-                    .into_iter()
-                    .map(structfs_serde_store::from_value::<SessionEntry>)
-                    .collect(),
-                Some(Err(e)) => Err(e),
-                _ => Ok(Vec::new()),
-            },
-        )
+        .and_then(|mut log| featherweight_runtime::transcript::read_log_sync(&mut log))
+        .and_then(|items| {
+            items
+                .into_iter()
+                .map(structfs_serde_store::from_value::<SessionEntry>)
+                .collect::<Result<Vec<_>, _>>()
+        })
         .unwrap_or_else(|e| {
             usage_error(format!("{} is not a session log: {e}", session.display()))
         });
-    let cursors = SessionEntry::cursors_at(&entries, seq);
+    let cursors = SessionEntry::cursors_at(&entries, seq)
+        .unwrap_or_else(|e| usage_error(format!("cannot seek to --at {seq}: {e}")));
     Arc::new(move |key: &str| Some(cursors.get(key).copied().unwrap_or(0)))
 }
 
@@ -274,13 +270,14 @@ fn main() {
     featherweight_component::register(&mut config);
     let runtime = Runtime::new(config);
 
-    let assembly = runtime
-        .instantiate(&def, HashMap::new(), &base_dir)
-        .unwrap_or_else(|e| failure(e));
-
-    rt.block_on(async {
+    let (assembly, report) = rt.block_on(async {
+        let assembly = runtime
+            .instantiate_async(&def, HashMap::new(), &base_dir)
+            .await
+            .unwrap_or_else(|e| failure(e));
         assembly.wait_public_terminal().await;
-        assembly.shutdown(Duration::from_secs(5)).await;
+        let report = assembly.shutdown(Duration::from_secs(5)).await;
+        (assembly, report)
     });
 
     let public = assembly.public_cell();
@@ -291,4 +288,29 @@ fn main() {
             public.last_error().unwrap_or_default()
         ));
     }
+    if !report.complete() {
+        // The run's outcome stands, but work outlived the shutdown deadline:
+        // say so, and never report such a run as a clean success.
+        let providers = report
+            .providers
+            .iter()
+            .filter(|provider| !provider.is_quiescent())
+            .count();
+        eprintln!(
+            "fw: assembly '{}' did not shut down cleanly: {} block(s) unjoined, \
+             {} provider(s) still busy after 5s",
+            assembly.name,
+            report.remaining.len(),
+            providers
+        );
+    }
+    // The public block's exit code is the process's (spec 05: what it
+    // declared at iso/shutdown/complete, or its run's return). A code
+    // outside the portable 0..=255 range exits 1, and a non-quiescent
+    // shutdown never exits 0.
+    let code = match public.exit_code() {
+        0 if !report.complete() => 1,
+        code => u8::try_from(code).map(i32::from).unwrap_or(1),
+    };
+    std::process::exit(code);
 }

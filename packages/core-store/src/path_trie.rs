@@ -204,6 +204,23 @@ impl<T> PathTrie<T> {
     pub fn iter(&self) -> PathTrieIter<'_, T> {
         PathTrieIter::new(self)
     }
+
+    /// The direct children of this node, by component, in order.
+    pub(crate) fn children(&self) -> impl Iterator<Item = (&str, &PathTrie<T>)> {
+        self.children
+            .iter()
+            .map(|(name, child)| (name.as_str(), child))
+    }
+
+    /// The direct child at `component`.
+    pub(crate) fn child(&self, component: &str) -> Option<&PathTrie<T>> {
+        self.children.get(component)
+    }
+
+    /// The value at this node itself.
+    pub(crate) fn value(&self) -> Option<&T> {
+        self.value.as_ref()
+    }
 }
 
 /// Iterator over (Path, &T) pairs in a PathTrie.

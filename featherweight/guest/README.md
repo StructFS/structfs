@@ -12,8 +12,9 @@ guest touches is the `sdk` module:
   linear memory),
 - one export the guest provides (`block_alloc`, a bump allocator
   suffices),
-- safe wrappers: `structfs_read(path) -> Result<Option<Vec<u8>>, String>`
-  and `structfs_write(path, data) -> Result<String, String>`.
+- safe wrappers: `read_typed(path) -> Result<Option<Vec<u8>>, HostError>`
+  and `write_typed(path, data) -> Result<String, HostError>` (the result
+  path, relative as the host returns it).
 
 Payload bytes are in the serialization the guest's `manifest()`
 declares (plain JSON, tagged StructFS Value JSON v1, CBOR, or FlexBuffers on the
@@ -92,11 +93,14 @@ using the legacy Null-as-absence envelope should migrate using Isotope 07's
 `present` field. The sample kv store retains its documented delete-on-null
 convention; the Value and ABI layers distinguish present Null from absence.
 
-`sdk::read_typed` and `sdk::write_typed` preserve `HostError { status, message }`;
-`sdk::status` names every spec 11 status code, including `INVALID_ARGUMENT`
-(-10) for requests that are malformed independent of store state.
-Value/profile helpers use that typed host error; existing `structfs_read` and
-`structfs_write` remain diagnostic-only compatibility wrappers.
+`sdk::read_typed` and `sdk::write_typed` are the one byte-level API; they
+preserve `HostError { status, message }`, and `sdk::status` names every spec 11
+status code, including `INVALID_ARGUMENT` (-10) for requests that are malformed
+independent of store state. Value/profile helpers use that typed host error.
+Where only the text matters, take `error.message`. (0.5 removed the
+diagnostic-only `structfs_read`/`structfs_write` wrappers: replace
+`structfs_read(p)` with `read_typed(p).map_err(|e| e.message)`, likewise for
+writes.)
 
 The Rust SDK's `HostError` includes optional codec diagnostics decoded from the
 versioned UTF-8 error envelope. Plain diagnostic text remains accepted. Codec

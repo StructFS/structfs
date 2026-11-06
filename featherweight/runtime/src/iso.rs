@@ -125,6 +125,26 @@ fn descriptor(readable: bool, writable: bool, blocking: bool) -> Value {
     ]))
 }
 
+/// A numeric path argument: `Err` (invalid argument, `malformed`) unless
+/// it is all ASCII digits; `Ok(None)` for digits too large for a u64, which
+/// callers refuse as past their limit; `Ok(Some(n))` otherwise.
+fn decimal_argument(component: &str, malformed: &'static str) -> Result<Option<u64>, Error> {
+    if component.is_empty() || !component.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::invalid_argument(malformed));
+    }
+    Ok(component.parse().ok())
+}
+
+/// A section listing of child descriptions.
+fn docs(entries: &[(&str, &str)]) -> Value {
+    Value::Map(
+        entries
+            .iter()
+            .map(|(name, doc)| (name.to_string(), Value::from(*doc)))
+            .collect(),
+    )
+}
+
 impl IsoSurface {
     pub(crate) fn new(config: IsoConfig) -> Self {
         Self {
@@ -158,7 +178,11 @@ impl IsoSurface {
             "units": { "calls_bytes": "logical_payload_bytes", "linear_memory_bytes": "wasm_linear_memory_bytes",
                 "wasm_fuel_consumed": "wasmtime_fuel" },
         });
-        structfs_serde_store::json_to_value(view)
+        // A shallow view far inside the default conversion limits; should a
+        // hierarchy ever outgrow them, report that instead of panicking.
+        structfs_serde_store::json_to_value(view).unwrap_or_else(|e| {
+            Value::Map([("error".to_string(), Value::from(e.to_string()))].into())
+        })
     }
 
     fn directory(&self) -> Value {
@@ -316,10 +340,25 @@ impl IsoSurface {
                     .collect(),
             )),
             // === self ===
-            (1, "self") => Some(Value::Map(BTreeMap::from([
-                ("id".to_string(), Value::from(self.cell.id.as_str())),
-                ("state".to_string(), Value::from(self.cell.state().as_str())),
-            ]))),
+            // Every readable child, by value: each entry reads back the
+            // same beneath `self/` (read consistency).
+            (1, "self") => {
+                let mut map = BTreeMap::from([
+                    ("id".to_string(), Value::from(self.cell.id.as_str())),
+                    ("state".to_string(), Value::from(self.cell.state().as_str())),
+                    (
+                        "args".to_string(),
+                        Value::Array(self.args.iter().map(|a| Value::from(a.as_str())).collect()),
+                    ),
+                ]);
+                if let Some(interface) = self.cell.interface() {
+                    map.insert("interface".to_string(), interface);
+                }
+                if let Some(error) = self.cell.last_error() {
+                    map.insert("last_error".to_string(), Value::from(error));
+                }
+                Some(Value::Map(map))
+            }
             (3, "server") if &path[1] == "cancelled" => {
                 let token = path[2]
                     .parse()
@@ -360,6 +399,54 @@ impl IsoSurface {
                 };
                 return Ok(line.map(|line| Record::parsed(Value::String(line))));
             }
+            // === section listings ===
+            // Every section the directory advertises reads as a map. Where
+            // reading a child has no effect (`shutdown`), the listing holds
+            // the values; where it would consume an input (a clock tick,
+            // entropy) or park, it holds the child's description instead.
+            (1, "shutdown") => {
+                let mut map = BTreeMap::from([(
+                    "requested".to_string(),
+                    Value::Bool(self.cell.shutdown_requested()),
+                )]);
+                if let Some(mode) = self.cell.shutdown_mode() {
+                    map.insert("mode".to_string(), Value::from(mode.as_str()));
+                }
+                Some(Value::Map(map))
+            }
+            (1, "time") => Some(docs(&[
+                ("now", "read: ISO 8601 UTC, millisecond precision"),
+                ("now_unix_ns", "read: nanoseconds since the unix epoch"),
+                ("monotonic", "read: nanoseconds since block start"),
+                ("zone", "read: the time zone (UTC)"),
+                ("after", "read after/{ms}: wait ms milliseconds (blocking)"),
+            ])),
+            (1, "random") => Some(docs(&[
+                ("uuid", "read: a random v4 uuid"),
+                ("int", "read: a random signed 64-bit integer"),
+                ("bytes", "read bytes/{n}: n random bytes (n <= 1MiB)"),
+            ])),
+            (1, "log") => Some(docs(&[
+                ("debug", "write: a debug log line"),
+                ("info", "write: an info log line"),
+                ("warn", "write: a warning log line"),
+                ("error", "write: an error log line"),
+            ])),
+            (1, "stdio") => Some(docs(&[
+                ("stdin", "read: the next input line (blocking)"),
+                ("stdout", "write: text to standard output"),
+                ("stderr", "write: text to standard error"),
+            ])),
+            (1, "timers") => {
+                let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+                timers.retain(|_, task| !task.is_finished());
+                Some(Value::Map(
+                    timers
+                        .keys()
+                        .map(|id| (id.to_string(), Value::from("armed: write Null to cancel")))
+                        .collect(),
+                ))
+            }
             // === shutdown ===
             (2, "shutdown") if &path[1] == "requested" => {
                 Some(Value::Bool(self.cell.shutdown_requested()))
@@ -370,15 +457,16 @@ impl IsoSurface {
                 .map(|mode| Value::from(mode.as_str())),
             // === time ===
             (2, "time") if &path[1] == "now" => {
-                Some(Value::String(match self.sources.now_unix_ns() {
-                    // Millisecond ISO 8601 with a Z: the rendering both
-                    // hosts pin for seeded time, so a seeded run reads
-                    // the same string here and in the browser host.
-                    Some(ns) => chrono::DateTime::from_timestamp_nanos(ns)
-                        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
-                        .to_string(),
-                    None => chrono::Utc::now().to_rfc3339(),
-                }))
+                // Millisecond ISO 8601 UTC with a Z, live and seeded: the
+                // one rendering both hosts pin (spec 04, spec 12), so a
+                // block reads the same shape here and in the browser host.
+                let now = match self.sources.now_unix_ns() {
+                    Some(ns) => chrono::DateTime::from_timestamp_nanos(ns),
+                    None => chrono::Utc::now(),
+                };
+                Some(Value::String(
+                    now.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
+                ))
             }
             (2, "time") if &path[1] == "now_unix_ns" => {
                 Some(Value::Integer(match self.sources.now_unix_ns() {
@@ -394,9 +482,9 @@ impl IsoSurface {
             }
             (2, "time") if &path[1] == "zone" => Some(Value::from("UTC")),
             (3, "time") if &path[1] == "after" => {
-                let ms: u64 = path[2]
-                    .parse()
-                    .map_err(|_| Error::invalid_argument("time/after: bad duration"))?;
+                let ms = decimal_argument(&path[2], "time/after: bad duration")?
+                    .filter(|ms| *ms <= crate::determinism::MAX_AFTER_MS)
+                    .ok_or_else(crate::determinism::after_too_long)?;
                 // Simulation semantics under the virtual clock: the wait
                 // completes at once, having advanced virtual time.
                 if self.sources.advance_after(ms) {
@@ -412,44 +500,29 @@ impl IsoSurface {
                 }
             }
             // === random ===
+            // Live entropy is the OS CSPRNG; seeded entropy is the
+            // pinned splitmix64 stream (spec 12). Either way a uuid is
+            // sixteen entropy bytes with the v4 version/variant bits set.
             (2, "random") if &path[1] == "uuid" => {
-                let id = match self.sources.entropy_bytes(16) {
-                    Some(bytes) => {
-                        uuid::Builder::from_random_bytes(bytes.try_into().expect("16 bytes"))
-                            .into_uuid()
-                    }
-                    None => uuid::Uuid::new_v4(),
-                };
-                Some(Value::String(id.to_string()))
+                let bytes: [u8; 16] = self.sources.bytes(16).try_into().expect("16 bytes");
+                Some(Value::String(
+                    uuid::Builder::from_random_bytes(bytes)
+                        .into_uuid()
+                        .to_string(),
+                ))
             }
             (2, "random") if &path[1] == "int" => {
-                let bytes = match self.sources.entropy_bytes(8) {
-                    Some(bytes) => bytes,
-                    None => uuid::Uuid::new_v4().as_bytes()[..8].to_vec(),
-                };
-                Some(Value::Integer(i64::from_le_bytes(
-                    bytes[..8].try_into().unwrap(),
-                )))
+                let bytes: [u8; 8] = self.sources.bytes(8).try_into().expect("8 bytes");
+                Some(Value::Integer(i64::from_le_bytes(bytes)))
             }
             (3, "random") if &path[1] == "bytes" => {
-                let n: usize = path[2]
-                    .parse()
-                    .map_err(|_| Error::invalid_argument("random/bytes: bad byte count"))?;
-                if n > 1 << 20 {
-                    return Err(Error::resource_limit("random/bytes limited to 1MiB"));
-                }
-                let bytes = match self.sources.entropy_bytes(n) {
-                    Some(bytes) => bytes,
-                    None => {
-                        let mut bytes = Vec::with_capacity(n);
-                        while bytes.len() < n {
-                            bytes.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
-                        }
-                        bytes.truncate(n);
-                        bytes
-                    }
-                };
-                Some(Value::Bytes(bytes))
+                // A count of any size that is not a number is malformed;
+                // a number past the limit — however many digits — is the
+                // limit (the browser host answers the same).
+                let n = decimal_argument(&path[2], "random/bytes: bad byte count")?
+                    .filter(|n| *n <= 1 << 20)
+                    .ok_or_else(|| Error::resource_limit("random/bytes limited to 1MiB"))?;
+                Some(Value::Bytes(self.sources.bytes(n as usize)))
             }
             _ => None,
         };
@@ -623,17 +696,198 @@ mod tests {
             panic!("budget is a map");
         };
         assert_eq!(budget.get("scope"), Some(&Value::from("instance")));
-        // Every top-level section the directory advertises is served.
+        // Every top-level section the directory advertises reads as a
+        // listing — never absent, never parked (read consistency).
         let Some(Value::Map(sections)) = read_value(&iso, &path!("")).await else {
             panic!("directory");
         };
         for section in sections.keys() {
             let at = Path::parse(section).unwrap();
-            if section == "server" || section == "stdio" {
-                continue; // directories of parking paths
-            }
-            assert!(iso.read(&at).await.is_ok(), "{section}");
+            let read = tokio::time::timeout(std::time::Duration::from_secs(1), iso.read(&at))
+                .await
+                .unwrap_or_else(|_| panic!("{section} parked"))
+                .unwrap();
+            let value = read
+                .unwrap_or_else(|| panic!("{section} is advertised but absent"))
+                .as_value()
+                .cloned()
+                .unwrap();
+            assert!(
+                matches!(value, Value::Map(_) | Value::Array(_)),
+                "{section}: {value:?}"
+            );
         }
+        // Listings that hold values read back the same beneath them.
+        iso.write(&path!("self/interface"), Value::from("iface"))
+            .await
+            .unwrap();
+        for listing in ["self", "shutdown"] {
+            let Some(Value::Map(children)) = read_value(&iso, &Path::parse(listing).unwrap()).await
+            else {
+                panic!("{listing} is a map");
+            };
+            assert!(!children.is_empty(), "{listing}");
+            for (child, value) in children {
+                let at = Path::parse(&format!("{listing}/{child}")).unwrap();
+                assert_eq!(read_value(&iso, &at).await, Some(value), "{at}");
+            }
+        }
+    }
+
+    /// Every bit position of `samples` takes both values: live entropy
+    /// is uniform, with no fixed version or variant bits.
+    fn every_bit_varies(samples: &[Vec<u8>]) {
+        let width = samples[0].len();
+        for byte in 0..width {
+            for bit in 0..8 {
+                let ones = samples
+                    .iter()
+                    .filter(|sample| sample[byte] & (1 << bit) != 0)
+                    .count();
+                assert!(
+                    ones > 0 && ones < samples.len(),
+                    "bit {bit} of byte {byte} is fixed across {} samples",
+                    samples.len()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn live_entropy_has_no_fixed_bits() {
+        let (_cell, iso) = surface();
+        let mut ints = Vec::new();
+        let mut blocks = Vec::new();
+        for _ in 0..256 {
+            match read_value(&iso, &path!("random/int")).await {
+                Some(Value::Integer(n)) => ints.push(n.to_le_bytes().to_vec()),
+                other => panic!("random/int: {other:?}"),
+            }
+            match read_value(&iso, &path!("random/bytes/32")).await {
+                Some(Value::Bytes(bytes)) => blocks.push(bytes),
+                other => panic!("random/bytes: {other:?}"),
+            }
+        }
+        every_bit_varies(&ints);
+        every_bit_varies(&blocks);
+        // The full signed range: both signs, and magnitudes past 2^53.
+        let ints: Vec<i64> = ints
+            .iter()
+            .map(|b| i64::from_le_bytes(b[..].try_into().unwrap()))
+            .collect();
+        assert!(ints.iter().any(|n| *n < 0) && ints.iter().any(|n| *n > 0));
+        assert!(ints.iter().any(|n| n.unsigned_abs() > 1 << 53));
+        // Live uuids are still v4-shaped.
+        let Some(Value::String(uuid)) = read_value(&iso, &path!("random/uuid")).await else {
+            panic!("uuid");
+        };
+        assert_eq!(uuid.as_bytes()[14], b'4', "{uuid}");
+    }
+
+    #[tokio::test]
+    async fn time_now_is_millisecond_iso_8601_live() {
+        let (_cell, iso) = surface();
+        let Some(Value::String(now)) = read_value(&iso, &path!("time/now")).await else {
+            panic!("time/now");
+        };
+        // YYYY-MM-DDTHH:MM:SS.mmmZ — the browser host's toISOString shape.
+        assert_eq!(now.len(), 24, "{now}");
+        assert!(now.ends_with('Z') && now.as_bytes()[19] == b'.', "{now}");
+    }
+
+    /// The shared parity fixture: the browser host recorded the operation
+    /// list in `iso-parity-ops.json` against its seeded `/iso` surface,
+    /// each write's payload decoded from its JSON text by the host's own
+    /// guest-boundary decoder (`"x"` when none is given); this surface,
+    /// behind this host's decoder, must answer every line byte-for-byte
+    /// the same, in spec 12's canonical interchange form.
+    #[tokio::test]
+    async fn the_iso_parity_fixture_matches_this_surface() {
+        use crate::transcript::{digest, error_to_transcript, TranscriptAnswer, TranscriptEntry};
+        use structfs_core_store::Codec as _;
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let expected = std::fs::read_to_string(fixtures.join("iso-parity.jsonl")).unwrap();
+        let ops: Vec<serde_json::Value> = serde_json::from_str(
+            &std::fs::read_to_string(fixtures.join("iso-parity-ops.json")).unwrap(),
+        )
+        .unwrap();
+        let cell = Arc::new(BlockCell::keyed(
+            "probe",
+            FailurePolicy::FailFast,
+            "parity/probe",
+        ));
+        // As the browser's surface reports itself: a running block.
+        assert!(cell.try_begin_start());
+        cell.mark_running();
+        let iso = IsoSurface::new(IsoConfig {
+            cell,
+            log: Arc::new(StderrLog),
+            stdio: Arc::new(NullStdio),
+            env: Arc::new(BTreeMap::new()),
+            args: Arc::new(Vec::new()),
+            proc: None,
+            handle: tokio::runtime::Handle::current(),
+            sources: crate::determinism::Determinism::Seeded { seed: 42 }
+                .sources_for("parity/probe"),
+            capabilities: Vec::new(),
+            calls: crate::CallBudget::shared(Default::default()),
+            execution: None,
+        });
+        let mut rendered = Vec::new();
+        for op in &ops {
+            let at = Path::parse(op["path"].as_str().unwrap()).unwrap();
+            let rel = at.strip_prefix(&path!("iso")).expect("an iso path");
+            let (answer, wrote) = match op["op"].as_str().unwrap() {
+                "read" => (
+                    match iso.read(&rel).await {
+                        Ok(Some(record)) => TranscriptAnswer::Found(record),
+                        Ok(None) => TranscriptAnswer::Absent,
+                        Err(error) => TranscriptAnswer::Failed(error_to_transcript(&error)),
+                    },
+                    None,
+                ),
+                _ => {
+                    // The guest boundary's decode (core_wasm's write
+                    // import): JSON text to a Value, or a codec refusal.
+                    let text = op["data"].as_str().unwrap_or("\"x\"").to_string();
+                    match structfs_serde_store::MultiCodec::standard().decode(
+                        &bytes::Bytes::from(text),
+                        &structfs_core_store::Format::JSON,
+                    ) {
+                        Err(error) => (TranscriptAnswer::Failed(error_to_transcript(&error)), None),
+                        Ok(data) => {
+                            let wrote = digest(&Record::parsed(data.clone()));
+                            (
+                                match iso.write(&rel, data).await {
+                                    Ok(result) => {
+                                        TranscriptAnswer::Wrote(path!("iso").join(&result))
+                                    }
+                                    Err(error) => {
+                                        TranscriptAnswer::Failed(error_to_transcript(&error))
+                                    }
+                                },
+                                wrote,
+                            )
+                        }
+                    }
+                }
+            };
+            let entry = TranscriptEntry {
+                op: op["op"].as_str().unwrap().to_string(),
+                path: at,
+                answer,
+                wrote,
+            };
+            rendered.push(
+                serde_json::to_string(&structfs_serde_store::to_value(&entry).unwrap()).unwrap(),
+            );
+        }
+        let rendered = format!("{}\n", rendered.join("\n"));
+        for (ours, theirs) in rendered.lines().zip(expected.lines()) {
+            assert_eq!(ours, theirs);
+        }
+        assert_eq!(rendered, expected);
+        assert!(ops.len() >= 40, "the fixture covers the whole surface");
     }
 
     #[tokio::test]

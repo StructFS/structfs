@@ -114,9 +114,11 @@ impl Value {
     /// component [`PathComponent::encode(k)`](PathComponent::encode), and by
     /// nothing else (see [`PathComponent::key_of`]). So a key that is not a
     /// valid component (`my-key`, `read env/HOME`) is reachable through its
-    /// Namecode spelling, and no key has two addresses. Every `Value` path
-    /// method ([`get_mut`](Self::get_mut), [`set`](Self::set),
-    /// [`remove`](Self::remove)) resolves keys the same way.
+    /// Namecode spelling, and no key has two addresses. Array element `i` is
+    /// addressed by its canonical decimal form only (`1`, never `01`; the
+    /// rule of [`PathComponent::id_of`]). Every `Value` path method
+    /// ([`get_mut`](Self::get_mut), [`set`](Self::set),
+    /// [`remove`](Self::remove)) resolves keys and indices the same way.
     ///
     /// This is the helper for lens stores that build a node and then serve
     /// every path beneath it: `node.get(&rest).cloned()` answers
@@ -137,10 +139,7 @@ impl Value {
         for component in path.iter() {
             current = match current {
                 Value::Map(map) => map.get(PathComponent::key_of(component)?.as_ref())?,
-                Value::Array(arr) => {
-                    let index: usize = component.parse().ok()?;
-                    arr.get(index)?
-                }
+                Value::Array(arr) => arr.get(PathComponent::index_of(component)?)?,
                 _ => return None,
             };
         }
@@ -192,10 +191,7 @@ impl Value {
         for component in path.iter() {
             current = match current {
                 Value::Map(map) => map.get_mut(PathComponent::key_of(component)?.as_ref())?,
-                Value::Array(arr) => {
-                    let index: usize = component.parse().ok()?;
-                    arr.get_mut(index)?
-                }
+                Value::Array(arr) => arr.get_mut(PathComponent::index_of(component)?)?,
                 _ => return None,
             };
         }
@@ -204,122 +200,127 @@ impl Value {
 
     /// Set a value at a path, creating intermediate maps as needed.
     ///
+    /// Setting index `len` of an array appends; any other index must name an
+    /// existing element.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`] if the path traverses through a
-    /// non-container value (e.g., trying to set `foo/bar` when `foo` is a
-    /// string), names an array index that is not numeric or is out of
-    /// bounds, or spells a map key with a `_N_` component that is not any
-    /// key's [`PathComponent::encode`] spelling.
+    /// - [`Error::InvalidArgument`] if a component spells a map key with a
+    ///   `_N_` form that is not any key's [`PathComponent::encode`] spelling
+    ///   (no state could make that path valid).
+    /// - [`Error::Conflict`] if the path does not fit the value's current
+    ///   shape: it traverses a non-container (setting `foo/bar` when `foo` is
+    ///   a string), or names an array element that is not a canonical index
+    ///   (`01`, `x`) or lies beyond the end.
     pub fn set(&mut self, path: &Path, value: Value) -> Result<(), Error> {
-        if path.is_empty() {
+        let Some((last, parents)) = path_split_last(path) else {
             *self = value;
             return Ok(());
-        }
+        };
 
         let mut current = self;
-
-        // Navigate to parent, creating intermediate maps
-        for (i, component) in path.iter().enumerate() {
-            let is_last = i == path.len() - 1;
-
-            if is_last {
-                // Set the value at the last component
-                match current {
-                    Value::Map(map) => {
-                        map.insert(map_key(component)?, value);
-                        return Ok(());
-                    }
-                    Value::Array(arr) => {
-                        let index: usize = component.parse().map_err(|_| {
-                            Error::invalid_argument(format!("invalid array index: {}", component))
-                        })?;
-                        if index < arr.len() {
-                            arr[index] = value;
-                        } else if index == arr.len() {
-                            arr.push(value);
-                        } else {
-                            return Err(Error::invalid_argument(format!(
-                                "array index {} out of bounds",
-                                index
-                            )));
-                        }
-                        return Ok(());
-                    }
-                    _ => {
-                        return Err(Error::invalid_argument(format!(
-                            "cannot set child '{}' on non-container value",
-                            component
-                        )));
-                    }
+        for component in parents.iter() {
+            current = match current {
+                Value::Map(map) => map
+                    .entry(map_key(component)?)
+                    .or_insert_with(|| Value::Map(BTreeMap::new())),
+                Value::Array(arr) => {
+                    let index = array_index(component, arr.len())?;
+                    let len = arr.len();
+                    arr.get_mut(index)
+                        .ok_or_else(|| out_of_bounds(index, len))?
                 }
-            } else {
-                // Navigate or create intermediate map
-                match current {
-                    Value::Map(map) => {
-                        current = map
-                            .entry(map_key(component)?)
-                            .or_insert_with(|| Value::Map(BTreeMap::new()));
-                    }
-                    Value::Array(arr) => {
-                        let index: usize = component.parse().map_err(|_| {
-                            Error::invalid_argument(format!("invalid array index: {}", component))
-                        })?;
-                        current = arr.get_mut(index).ok_or_else(|| {
-                            Error::invalid_argument(format!("array index {} out of bounds", index))
-                        })?;
-                    }
-                    _ => {
-                        return Err(Error::invalid_argument(format!(
-                            "cannot navigate through non-container at '{}'",
-                            component
-                        )));
-                    }
+                _ => {
+                    return Err(Error::conflict(format!(
+                        "cannot navigate through non-container at '{component}'"
+                    )))
                 }
-            }
+            };
         }
 
+        match current {
+            Value::Map(map) => {
+                map.insert(map_key(last)?, value);
+            }
+            Value::Array(arr) => {
+                let index = array_index(last, arr.len())?;
+                if index < arr.len() {
+                    arr[index] = value;
+                } else if index == arr.len() {
+                    arr.push(value);
+                } else {
+                    return Err(out_of_bounds(index, arr.len()));
+                }
+            }
+            _ => {
+                return Err(Error::conflict(format!(
+                    "cannot set child '{last}' on non-container value"
+                )))
+            }
+        }
         Ok(())
     }
 
     /// Remove a value at a path, returning it if it existed.
     ///
+    /// Array elements keep their addresses: only the **last** element of an
+    /// array can be removed, because removing any other would shift every
+    /// later element onto a neighbour's index (after deleting `items/0`,
+    /// `items/0` would read the old `items/1`). To drop an inner element,
+    /// rewrite the whole array.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`] if the final component addresses an
-    /// array with a non-numeric index.
+    /// [`Error::Conflict`] if the final component names an array element
+    /// other than the last.
     pub fn remove(&mut self, path: &Path) -> Result<Option<Value>, Error> {
-        if path.is_empty() {
+        let Some((last, parent_path)) = path_split_last(path) else {
             let old = std::mem::replace(self, Value::Null);
             return Ok(Some(old));
-        }
+        };
 
-        // Navigate to parent
-        let parent_path = path.slice(0, path.len() - 1);
-        let last_component = &path[path.len() - 1];
-
-        let parent = match self.get_mut(&parent_path) {
-            Some(p) => p,
-            None => return Ok(None),
+        let Some(parent) = self.get_mut(&parent_path) else {
+            return Ok(None);
         };
 
         match parent {
-            Value::Map(map) => {
-                Ok(PathComponent::key_of(last_component).and_then(|k| map.remove(k.as_ref())))
-            }
-            Value::Array(arr) => {
-                let index: usize = last_component.parse().map_err(|_| {
-                    Error::invalid_argument(format!("invalid array index: {}", last_component))
-                })?;
-                if index < arr.len() {
-                    Ok(Some(arr.remove(index)))
-                } else {
-                    Ok(None)
-                }
-            }
+            Value::Map(map) => Ok(PathComponent::key_of(last).and_then(|k| map.remove(k.as_ref()))),
+            Value::Array(arr) => match PathComponent::index_of(last) {
+                Some(index) if index + 1 == arr.len() => Ok(arr.pop()),
+                Some(index) if index < arr.len() => Err(Error::conflict(format!(
+                    "cannot delete element {index} of an array of {}: later elements \
+                     would change address; write the whole array without it instead",
+                    arr.len()
+                ))),
+                _ => Ok(None),
+            },
             _ => Ok(None),
         }
     }
+}
+
+/// `path` split into its last component and the parent path, or `None` for
+/// the root.
+fn path_split_last(path: &Path) -> Option<(&str, Path)> {
+    let n = path.len().checked_sub(1)?;
+    Some((&path[n], path.slice(0, n)))
+}
+
+/// The array index `component` addresses, for a write: only a canonical
+/// decimal index (see [`PathComponent::id_of`]) addresses an element.
+fn array_index(component: &str, len: usize) -> Result<usize, Error> {
+    PathComponent::index_of(component).ok_or_else(|| {
+        Error::conflict(format!(
+            "'{component}' is not an index of an array of {len} (indices are \
+             canonical decimals: `1`, not `01`)"
+        ))
+    })
+}
+
+fn out_of_bounds(index: usize, len: usize) -> Error {
+    Error::conflict(format!(
+        "array index {index} out of bounds for an array of {len}"
+    ))
 }
 
 /// The map key `component` addresses, for a write: a `_N_` spelling that is
@@ -681,7 +682,7 @@ mod tests {
     fn set_on_primitive_error() {
         let mut value = Value::from("hello");
         let result = value.set(&path!("foo"), Value::from("bar"));
-        assert!(matches!(result, Err(Error::InvalidArgument { .. })));
+        assert!(matches!(result, Err(Error::Conflict { .. })));
     }
 
     #[test]
@@ -723,7 +724,7 @@ mod tests {
         let mut value = Value::map();
         value.set(&path!("foo"), Value::from("primitive")).unwrap();
         let result = value.set(&path!("foo/bar"), Value::from("x"));
-        assert!(matches!(result, Err(Error::InvalidArgument { .. })));
+        assert!(matches!(result, Err(Error::Conflict { .. })));
     }
 
     #[test]
@@ -742,16 +743,23 @@ mod tests {
     }
 
     #[test]
-    fn remove_from_array() {
-        let mut value = Value::Array(vec![Value::from("a"), Value::from("b"), Value::from("c")]);
-        let removed = value.remove(&path!("1")).unwrap();
-        assert_eq!(removed, Some(Value::from("b")));
-
-        // Array should now be [a, c]
-        match &value {
-            Value::Array(arr) => assert_eq!(arr.len(), 2),
-            _ => panic!("Expected array"),
+    fn remove_from_array_only_pops_the_last_element() {
+        let abc = || Value::Array(vec![Value::from("a"), Value::from("b"), Value::from("c")]);
+        let mut value = abc();
+        // Removing an inner element would shift `c` onto index 1.
+        for inner in ["0", "1"] {
+            let err = value.remove(&Path::parse(inner).unwrap()).unwrap_err();
+            assert!(matches!(err, Error::Conflict { .. }), "{err}");
+            assert!(err.to_string().contains("whole array"), "{err}");
         }
+        assert_eq!(value, abc());
+        assert_eq!(value.remove(&path!("2")).unwrap(), Some(Value::from("c")));
+        assert_eq!(
+            value,
+            Value::Array(vec![Value::from("a"), Value::from("b")])
+        );
+        assert_eq!(value.get(&path!("1")), Some(&Value::from("b")));
+        assert_eq!(value.get(&path!("2")), None);
     }
 
     #[test]
@@ -762,10 +770,34 @@ mod tests {
     }
 
     #[test]
-    fn remove_invalid_array_index_error() {
+    fn remove_of_a_non_index_under_an_array_removes_nothing() {
         let mut value = Value::Array(vec![Value::from("a")]);
-        let result = value.remove(&path!("not_a_number"));
-        assert!(matches!(result, Err(Error::InvalidArgument { .. })));
+        assert_eq!(value.remove(&path!("not_a_number")).unwrap(), None);
+        // `00` is not how index 0 is spelled.
+        assert_eq!(value.remove(&path!("00")).unwrap(), None);
+        assert_eq!(value, Value::Array(vec![Value::from("a")]));
+    }
+
+    #[test]
+    fn array_indices_have_one_spelling() {
+        let mut value = Value::map();
+        value
+            .set(
+                &path!("items"),
+                Value::Array(vec![Value::from("a"), Value::from("b")]),
+            )
+            .unwrap();
+        assert_eq!(value.get(&path!("items/1")), Some(&Value::from("b")));
+        assert_eq!(value.get(&path!("items/01")), None);
+        assert!(value.get_mut(&path!("items/00")).is_none());
+        // A write through a second spelling is refused, not an overwrite.
+        for spelling in ["items/00", "items/01", "items/00/x"] {
+            let err = value
+                .set(&Path::parse(spelling).unwrap(), Value::from("z"))
+                .unwrap_err();
+            assert!(matches!(err, Error::Conflict { .. }), "{spelling}: {err}");
+        }
+        assert_eq!(value.get(&path!("items/0")), Some(&Value::from("a")));
     }
 
     #[test]

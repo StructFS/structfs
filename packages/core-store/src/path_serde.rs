@@ -17,19 +17,27 @@
 use crate::Path;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+/// `#[serde(with = "...")]` adapter for a `Path` field carried as an array of
+/// component strings.
 pub mod components {
     use super::*;
+    /// Serialize `path` as an array of its components (`[]` for the root).
     pub fn serialize<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_seq(path.iter())
     }
+    /// Deserialize an array of components, validating each as exactly one
+    /// path component.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Path, D::Error> {
         Path::try_from_components(Vec::<String>::deserialize(deserializer)?)
             .map_err(serde::de::Error::custom)
     }
 }
 
+/// `#[serde(with = "...")]` adapter for an `Option<Path>` field carried as an
+/// array of component strings or `null`.
 pub mod optional_components {
     use super::*;
+    /// Serialize `Some(path)` as [`components`] does, `None` as `null`.
     pub fn serialize<S: Serializer>(path: &Option<Path>, serializer: S) -> Result<S::Ok, S::Error> {
         struct Components<'a>(&'a Path);
         impl Serialize for Components<'_> {
@@ -42,6 +50,8 @@ pub mod optional_components {
             None => serializer.serialize_none(),
         }
     }
+    /// Deserialize `null` (or a missing field, with `#[serde(default)]`) as
+    /// `None` and an array as [`components`] does.
     pub fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
     ) -> Result<Option<Path>, D::Error> {

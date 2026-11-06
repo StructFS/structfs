@@ -13,10 +13,12 @@ use std::{
     time::Duration,
 };
 use structfs_core_store::{
-    path, DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record,
+    path, DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record, Value,
 };
-use structfs_service::handles::CancelToken;
-use structfs_service::{CleanupSupervisor, OwnedResource, OwnerHandle, OwnerLimits};
+use structfs_service::handles::{
+    CancelToken, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
+};
+use structfs_service::{CleanupSupervisor, OwnerHandle, OwnerLimits};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -72,12 +74,97 @@ impl Allocation {
         }
     }
 }
-struct Broker {
-    owner: OwnerHandle,
+/// The external allocator as a handle protocol. Opens go through a
+/// `HandleStore` supervised by the request's owner: the open admits (which
+/// registers its cleanup with the owner) before the external effect, and an
+/// open whose caller disconnects is finished, closed and joined by the owner.
+struct Allocator {
     allocation: Allocation,
-    alias: Path,
     fail_cleanup: bool,
-    handles: Arc<Mutex<Vec<OwnedResource<Path>>>>,
+}
+/// One accepted allocation: the producer it started and how to stop it.
+struct Allocated {
+    stop: CancelToken,
+    producer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+impl HandleProtocol for Allocator {
+    type Handle = Allocated;
+    fn open(&self, cx: HandleCx, _: Value) -> DetachedFuture<Opened<Allocated>> {
+        let allocation = self.allocation.clone();
+        Box::pin(async move {
+            // Cleanup is registered (and 64 bytes charged) before the effect.
+            cx.admit(64)?;
+            allocation.live.fetch_add(1, Ordering::SeqCst);
+            let stop = CancelToken::new();
+            let producer_stop = stop.clone();
+            let producer_state = allocation.clone();
+            let producer = tokio::spawn(async move {
+                producer_stop.cancelled().await;
+                producer_state.join.acquire().await.unwrap().forget();
+                producer_state.live.fetch_sub(1, Ordering::SeqCst);
+            });
+            allocation.accepted.add_permits(1);
+            // The external broker has accepted the effect. A disconnected
+            // caller must not cancel observation of its eventual result.
+            allocation.reply.acquire().await.unwrap().forget();
+            Ok(Opened::Handle(Allocated {
+                stop,
+                producer: Mutex::new(Some(producer)),
+            }))
+        })
+    }
+    fn read(&self, _: Arc<Allocated>, _: Path) -> DetachedFuture<Option<Record>> {
+        Box::pin(async { Ok(Some(Record::parsed(Value::from("allocated")))) })
+    }
+    fn write(&self, _: Arc<Allocated>, _: Path, _: Record) -> DetachedFuture<Path> {
+        Box::pin(async { Err(Error::permission_denied("allocations are read only")) })
+    }
+    // Cleanup uses host-owned identity (the handle), not a guessed path
+    // derived from the public alias, and joins actual work.
+    fn close(&self, allocated: Arc<Allocated>) {
+        self.allocation.cleanup_started.add_permits(1);
+        allocated.stop.cancel();
+    }
+    fn join(&self, allocated: Arc<Allocated>) -> DetachedFuture<()> {
+        let allocation = self.allocation.clone();
+        let fail_cleanup = self.fail_cleanup;
+        Box::pin(async move {
+            let producer = allocated.producer.lock().unwrap().take();
+            if let Some(producer) = producer {
+                producer
+                    .await
+                    .map_err(|e| Error::store("demo", "join", e.to_string()))?;
+                allocation.released.fetch_add(1, Ordering::SeqCst);
+            }
+            if fail_cleanup {
+                Err(Error::store(
+                    "demo",
+                    "release",
+                    "release acknowledgement lost",
+                ))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+/// The store the guest sees: `open` allocates and answers with a public
+/// alias, never the host's handle path.
+struct Broker {
+    store: HandleStore<Allocator>,
+    alias: Path,
+}
+impl Broker {
+    fn new(owner: OwnerHandle, allocation: Allocation, alias: Path, fail_cleanup: bool) -> Self {
+        let store = HandleStore::with_config(
+            Allocator {
+                allocation,
+                fail_cleanup,
+            },
+            HandleConfig::default().with_owner(owner),
+        );
+        Self { store, alias }
+    }
 }
 impl DetachedReader for Broker {
     fn read_detached(&mut self, _: &Path) -> DetachedFuture<Option<Record>> {
@@ -89,51 +176,13 @@ impl DetachedWriter for Broker {
         if to != &path!("open") {
             return Box::pin(async { Err(Error::permission_denied("only open is exposed")) });
         }
-        let owner = self.owner.clone();
-        let allocation = self.allocation.clone();
+        let opening = self
+            .store
+            .write_detached(&path!(""), Record::parsed(Value::Null));
         let alias = self.alias.clone();
-        let fail_cleanup = self.fail_cleanup;
-        let handles = self.handles.clone();
         Box::pin(async move {
-            let handle = owner
-                .open(64, move |_request_cancel| async move {
-                    allocation.live.fetch_add(1, Ordering::SeqCst);
-                    let stop = CancelToken::new();
-                    let producer_stop = stop.clone();
-                    let producer_state = allocation.clone();
-                    let producer = tokio::spawn(async move {
-                        producer_stop.cancelled().await;
-                        producer_state.join.acquire().await.unwrap().forget();
-                        producer_state.live.fetch_sub(1, Ordering::SeqCst);
-                    });
-                    allocation.accepted.add_permits(1);
-                    // The external broker has accepted the effect. A disconnected
-                    // caller must not cancel observation of its eventual result.
-                    allocation.reply.acquire().await.unwrap().forget();
-                    Ok((alias, move || async move {
-                        // Cleanup uses host-owned identity, not a guessed path
-                        // derived from the public alias, and joins actual work.
-                        allocation.cleanup_started.add_permits(1);
-                        stop.cancel();
-                        producer
-                            .await
-                            .map_err(|e| Error::store("demo", "join", e.to_string()))?;
-                        allocation.released.fetch_add(1, Ordering::SeqCst);
-                        if fail_cleanup {
-                            Err(Error::store(
-                                "demo",
-                                "release",
-                                "release acknowledgement lost",
-                            ))
-                        } else {
-                            Ok(())
-                        }
-                    }))
-                })
-                .await?;
-            let result = handle.with(Clone::clone)?;
-            handles.lock().unwrap().push(handle);
-            Ok(result)
+            opening.await?;
+            Ok(alias)
         })
     }
 }
@@ -167,13 +216,12 @@ pub async fn cancelled_http_demo() -> DemoResult<()> {
         let runtime = Runtime::new(config);
         let imports = HashMap::from([(
             "broker".into(),
-            async_host_store(Broker {
-                owner: owner_handle.clone(),
-                allocation: allocation.clone(),
+            async_host_store(Broker::new(
+                owner_handle.clone(),
+                allocation.clone(),
                 alias,
                 fail_cleanup,
-                handles: Arc::default(),
-            }),
+            )),
         )]);
         let assembly = runtime.instantiate(&definition, imports, ".".as_ref())?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -281,13 +329,12 @@ pub async fn cancelled_http_demo() -> DemoResult<()> {
         &definition,
         HashMap::from([(
             "broker".into(),
-            async_host_store(Broker {
-                owner: owner.handle(),
+            async_host_store(Broker::new(
+                owner.handle(),
                 allocation,
-                alias: path!("outstanding/1"),
-                fail_cleanup: false,
-                handles: Arc::default(),
-            }),
+                path!("outstanding/1"),
+                false,
+            )),
         )]),
         ".".as_ref(),
     )?;

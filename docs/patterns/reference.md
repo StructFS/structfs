@@ -56,18 +56,17 @@ Type information about the referenced value:
 
 ## Detection
 
-A value is a reference if it's a map containing a `path` key whose value is a
-string. The `type` field, if present, confirms it's a reference and provides
-type information.
+A value is a reference exactly when it has the canonical link shape: a map
+whose only entries are a string `path` and, optionally, a well-formed `type`
+(`{"name": ..., "schema"?: ...}`). A map with any other entry is data, even if
+it carries a `path` field. `Reference::from_value` is the one definition, and
+`conformance::check_read_consistency` uses the same test:
 
 ```rust
+use structfs_core_store::{Reference, Value};
+
 fn is_reference(value: &Value) -> bool {
-    match value {
-        Value::Map(m) => {
-            matches!(m.get("path"), Some(Value::String(_)))
-        }
-        _ => false,
-    }
+    Reference::from_value(value).is_some()
 }
 ```
 

@@ -271,13 +271,8 @@ async fn seeded_runs_transcribe_identically() {
         );
         let cell = run_assembly(&runtime, UNWIRED).await;
         assert_eq!(cell.state(), BlockState::Stopped);
-        provider("probed/probe")
-            .unwrap()
-            .read(&path!(""))
+        featherweight_runtime::transcript::read_log(&provider("probed/probe").unwrap())
             .await
-            .unwrap()
-            .unwrap()
-            .into_value(&structfs_core_store::NoCodec)
             .unwrap()
     };
 
@@ -297,7 +292,7 @@ impl NativeBlock for TwinSpawner {
             "assembly": "twin",
             "blocks": {"kv": "builtin:kv"},
             "public": "kv"
-        }));
+        }))?;
         let first = ns.write(&path!("iso/proc"), Record::parsed(def.clone()))?;
         let second = ns.write(&path!("iso/proc"), Record::parsed(def))?;
         // Use both children so their blocks actually start and get keys.
@@ -595,23 +590,15 @@ async fn a_value_envelope_recording_replays() {
     .await;
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
 
-    let mut envelope =
-        LogStore::open(structfs_json_store::JsonlFileBacking::new(&enveloped)).unwrap();
-    let mut plain =
-        LogStore::open(Spec12File(fixtures_dir().join("seeded-recorded.jsonl"))).unwrap();
+    let envelope =
+        host_store(LogStore::open(structfs_json_store::JsonlFileBacking::new(&enveloped)).unwrap());
+    let plain = host_store(
+        LogStore::open(Spec12File(fixtures_dir().join("seeded-recorded.jsonl"))).unwrap(),
+    );
+    let read_log = featherweight_runtime::transcript::read_log;
     assert_eq!(
-        envelope
-            .read(&path!(""))
-            .unwrap()
-            .unwrap()
-            .into_value(&structfs_core_store::NoCodec)
-            .unwrap(),
-        plain
-            .read(&path!(""))
-            .unwrap()
-            .unwrap()
-            .into_value(&structfs_core_store::NoCodec)
-            .unwrap(),
+        read_log(&envelope).await.unwrap(),
+        read_log(&plain).await.unwrap()
     );
 }
 
@@ -705,17 +692,11 @@ fn session_store() -> HostStore {
 }
 
 async fn session_entries(store: &HostStore) -> Vec<SessionEntry> {
-    let all = store
-        .read(&structfs_core_store::path!(""))
+    featherweight_runtime::transcript::read_log(store)
         .await
         .unwrap()
-        .unwrap();
-    let Some(Value::Array(items)) = all.as_value() else {
-        panic!("expected the session log's array");
-    };
-    items
-        .iter()
-        .map(|item| structfs_serde_store::from_value(item.clone()).unwrap())
+        .into_iter()
+        .map(|item| structfs_serde_store::from_value(item).unwrap())
         .collect()
 }
 
@@ -893,6 +874,66 @@ async fn a_seek_continues_the_same_seeded_run() {
     // Reads 0 and 1 came from the transcript; read 2 ran live off the
     // fast-forwarded seeded source — and all three match the straight run.
     assert_eq!(recorded, sought);
+}
+
+/// A seek whose prefix spans a virtual sleep and entropy reads hands off
+/// with the clock and the entropy stream exactly where a straight run has
+/// them: the sleep's span is fast-forwarded, not just the clock reads.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_past_a_sleep_and_entropy_continues_the_straight_run() {
+    struct Sleeper {
+        seen: Seen,
+    }
+    impl NativeBlock for Sleeper {
+        fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+            for at in [
+                "iso/random/uuid",
+                "iso/time/after/500",
+                "iso/random/int",
+                "iso/time/now_unix_ns",
+                "iso/random/bytes/12",
+                // The handoff point in the seek below: everything from
+                // here runs live off fast-forwarded sources.
+                "iso/time/now_unix_ns",
+                "iso/random/uuid",
+                "iso/time/now",
+                "iso/time/monotonic",
+            ] {
+                let answer = ns.read(&structfs_core_store::Path::parse(at).unwrap())?;
+                self.seen.lock().unwrap().push(format!(
+                    "{at}: {:?}",
+                    answer.and_then(|r| r.as_value().cloned())
+                ));
+            }
+            Ok(())
+        }
+    }
+    let run = |mode: TranscriptMode, seen: Seen| async move {
+        let runtime = runtime_with(
+            config()
+                .with_transcripts(mode)
+                .with_determinism(Determinism::Seeded { seed: 99 }),
+            "probe",
+            Arc::new(move || Box::new(Sleeper { seen: seen.clone() }) as Box<dyn NativeBlock>),
+        );
+        let cell = run_assembly(&runtime, UNWIRED).await;
+        assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    };
+    let (_transcripts, provider) = shared_transcripts();
+    let straight: Seen = Arc::default();
+    run(TranscriptMode::Record(provider.clone()), straight.clone()).await;
+    let sought: Seen = Arc::default();
+    run(
+        TranscriptMode::Seek {
+            provider,
+            to: Arc::new(|_| Some(5)),
+        },
+        sought.clone(),
+    )
+    .await;
+    let straight = straight.lock().unwrap().clone();
+    assert_eq!(straight.len(), 9);
+    assert_eq!(straight, sought.lock().unwrap().clone());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1498,21 +1539,15 @@ async fn wasm_race(seed: u64) -> (String, Timeline) {
         .unwrap_or_else(|_| panic!("racer {name} did not finish under seed {seed}"));
     }
     let timeline = timeline_of(&session).await;
-    let order = match shared
-        .read(&path!(""))
+    let order = featherweight_runtime::transcript::read_log(&shared)
         .await
         .unwrap()
-        .and_then(|r| r.as_value().cloned())
-    {
-        Some(Value::Array(items)) => items
-            .iter()
-            .filter_map(|v| match v {
-                Value::String(s) => s.chars().next(),
-                _ => None,
-            })
-            .collect::<String>(),
-        other => panic!("expected the log's array, got {other:?}"),
-    };
+        .iter()
+        .filter_map(|v| match v {
+            Value::String(s) => s.chars().next(),
+            _ => None,
+        })
+        .collect::<String>();
     assembly.shutdown(Duration::from_secs(2)).await;
     (order, timeline)
 }
@@ -1558,5 +1593,184 @@ async fn seed_sweep_diversity_report() {
     eprintln!("distinct interleavings across 16 seeds: {}", orders.len());
     for o in &orders {
         eprintln!("  {o}");
+    }
+}
+
+// === Simulation × binding adapters ===
+
+/// A binding adapter's driver whose guest makes synchronous namespace
+/// calls — the shape of the component adapter — running them on a
+/// blocking worker through `featherweight_runtime::blocking`.
+struct BlockingAdapter {
+    seen: Seen,
+}
+
+impl featherweight_runtime::WasmBlockDriver for BlockingAdapter {
+    fn execute(
+        self: Arc<Self>,
+        context: featherweight_runtime::DriverContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = featherweight_runtime::Result<i32>> + Send>,
+    > {
+        Box::pin(async move {
+            let mut ns = context.namespace;
+            let seen = self.seen.clone();
+            featherweight_runtime::blocking(move || {
+                // Calls into a peer block: each parks through the turnstile.
+                for i in 0..3i64 {
+                    ns.write(&path!("peer/n"), Record::parsed(Value::Integer(i)))
+                        .map_err(featherweight_runtime::RuntimeError::Store)?;
+                    let back = ns
+                        .read(&path!("peer/n"))
+                        .map_err(featherweight_runtime::RuntimeError::Store)?;
+                    seen.lock()
+                        .unwrap()
+                        .push(format!("{:?}", back.and_then(|r| r.as_value().cloned())));
+                }
+                Ok(0)
+            })
+            .await
+            .map_err(|e| featherweight_runtime::RuntimeError::Assembly(e.to_string()))?
+        })
+    }
+
+    fn manifest(&self) -> featherweight_runtime::Result<Vec<u8>> {
+        Ok(br#"{"serialization":"application/json"}"#.to_vec())
+    }
+}
+
+/// Adapters block through `featherweight_runtime::blocking`: the block's
+/// identity rides to the blocking worker, so under simulation its calls
+/// to a peer release the turn and the peer gets to answer. (A plain
+/// `spawn_blocking` would hold the turn and time out.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocking_adapter_calls_its_peers_under_simulation() {
+    for seed in [1, 2, 3] {
+        let seen: Seen = Arc::default();
+        let mut config = config()
+            .with_determinism(Determinism::Simulation { seed })
+            // A held turn would surface as this deadline, not a hang.
+            .with_timeout(Duration::from_secs(3));
+        register_builtins(&mut config);
+        config.register_artifact(
+            "adapter:caller",
+            Arc::new(BlockingAdapter { seen: seen.clone() }),
+        );
+        let runtime = Runtime::new(config);
+        let def = AssemblyDef::from_str(
+            r#"{"assembly": "adapted",
+                "blocks": {"caller": "adapter:caller", "kv": "builtin:kv"},
+                "public": "caller",
+                "wiring": ["caller:/peer -> kv"]}"#,
+        )
+        .unwrap();
+        let assembly = runtime
+            .instantiate(&def, HashMap::new(), &std::env::temp_dir())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), assembly.wait_public_terminal())
+            .await
+            .expect("the adapter's block finished");
+        let cell = assembly.public_cell();
+        assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+        assert_eq!(
+            seen.lock().unwrap().clone(),
+            vec!["Some(Integer(0))", "Some(Integer(1))", "Some(Integer(2))"]
+        );
+        assert!(assembly.shutdown(Duration::from_secs(2)).await.complete());
+    }
+}
+
+/// A driver whose task panics mid-run: the block must still leave the
+/// schedule, or the turn it held would wedge every other block.
+struct PanickingDriver;
+
+impl featherweight_runtime::WasmBlockDriver for PanickingDriver {
+    fn execute(
+        self: Arc<Self>,
+        context: featherweight_runtime::DriverContext,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = featherweight_runtime::Result<i32>> + Send>,
+    > {
+        Box::pin(async move {
+            let mut ns = context.namespace;
+            // One boundary operation first: the panic lands while this
+            // block holds the turn it was just granted back.
+            let _ =
+                structfs_core_store::AsyncReader::read_async(&mut ns, &path!("iso/self/id")).await;
+            panic!("the driver panicked while holding the turn");
+        })
+    }
+
+    fn manifest(&self) -> featherweight_runtime::Result<Vec<u8>> {
+        Ok(br#"{"serialization":"application/json"}"#.to_vec())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicking_driver_leaves_the_simulated_schedule() {
+    struct Worker {
+        seen: Seen,
+    }
+    impl NativeBlock for Worker {
+        fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+            for _ in 0..5 {
+                let uuid = ns.read(&path!("iso/random/uuid"))?;
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push(format!("{:?}", uuid.and_then(|r| r.as_value().cloned())));
+            }
+            Ok(())
+        }
+    }
+    for seed in 0..6u64 {
+        let seen: Seen = Arc::default();
+        let captured = seen.clone();
+        let mut config = config().with_determinism(Determinism::Simulation { seed });
+        config.register_artifact("adapter:panics", Arc::new(PanickingDriver));
+        config.register_builtin(
+            "worker",
+            Arc::new(move || {
+                Box::new(Worker {
+                    seen: captured.clone(),
+                }) as Box<dyn NativeBlock>
+            }),
+        );
+        let runtime = Runtime::new(config);
+        // Isolate: the panic fails its own block without stopping the
+        // worker — which then needs the schedule to keep moving.
+        let def = AssemblyDef::from_str(
+            r#"{"assembly": "panicky",
+                "blocks": {"bad": "adapter:panics", "worker": "builtin:worker"},
+                "public": "worker",
+                "failure": {"bad": "isolate"}}"#,
+        )
+        .unwrap();
+        let assembly = runtime
+            .instantiate(&def, HashMap::new(), &std::env::temp_dir())
+            .unwrap();
+        for name in ["bad", "worker"] {
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                assembly.cell(name).unwrap().wait_terminal(),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("seed {seed}: {name} wedged behind the panicked block"));
+        }
+        assert_eq!(
+            assembly.cell("bad").unwrap().state(),
+            BlockState::Failed,
+            "seed {seed}"
+        );
+        assert_eq!(
+            assembly.cell("worker").unwrap().state(),
+            BlockState::Stopped,
+            "seed {seed}"
+        );
+        assert_eq!(seen.lock().unwrap().len(), 5, "seed {seed}");
+        assert!(
+            assembly.shutdown(Duration::from_secs(2)).await.complete(),
+            "seed {seed}: shutdown left work behind"
+        );
     }
 }

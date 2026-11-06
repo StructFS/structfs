@@ -148,35 +148,6 @@ impl DocsIndex {
         self.topics.remove(name);
     }
 
-    /// List all topic names.
-    pub fn list_topics(&self) -> Value {
-        let topics: Vec<Value> = self
-            .topics
-            .keys()
-            .map(|k| Value::String(k.clone()))
-            .collect();
-        Value::Array(topics)
-    }
-
-    /// List topics with full metadata.
-    pub fn list_topics_full(&self) -> Value {
-        let topics: Vec<Value> = self
-            .topics
-            .iter()
-            .map(|(name, manifest)| {
-                let mut map = btree! {
-                    "name".into() => Value::String(name.clone()),
-                    "title".into() => Value::String(manifest.title.clone()),
-                };
-                if let Some(ref desc) = manifest.description {
-                    map.insert("description".into(), Value::String(desc.clone()));
-                }
-                Value::Map(map)
-            })
-            .collect();
-        Value::Array(topics)
-    }
-
     /// Search across all topics.
     pub fn search(&self, query: &str) -> Value {
         let query_lower = query.to_lowercase();
@@ -327,11 +298,6 @@ impl HelpStore {
     /// Use this when you need to update the help index after mounting.
     pub fn with_shared_state(state: HelpStoreHandle) -> Self {
         Self { state }
-    }
-
-    /// Get a handle to the shared state for external updates.
-    pub fn handle(&self) -> HelpStoreHandle {
-        Arc::clone(&self.state)
     }
 
     /// The shared state. It is plain data that `StoreContext` rebuilds
@@ -827,36 +793,6 @@ mod tests {
     }
 
     #[test]
-    fn test_docs_index_list_topics_full() {
-        let mut index = DocsIndex::new();
-        index.add_topic(
-            "test",
-            Some(Value::Map({
-                let mut m = BTreeMap::new();
-                m.insert("title".into(), Value::String("Test Title".into()));
-                m.insert("description".into(), Value::String("Test Desc".into()));
-                m
-            })),
-        );
-
-        let value = index.list_topics_full();
-        match value {
-            Value::Array(arr) => {
-                assert_eq!(arr.len(), 1);
-                if let Value::Map(map) = &arr[0] {
-                    assert_eq!(map.get("name"), Some(&Value::String("test".into())));
-                    assert_eq!(map.get("title"), Some(&Value::String("Test Title".into())));
-                    assert_eq!(
-                        map.get("description"),
-                        Some(&Value::String("Test Desc".into()))
-                    );
-                }
-            }
-            _ => panic!("Expected array"),
-        }
-    }
-
-    #[test]
     fn test_search_by_name() {
         let mut index = DocsIndex::new();
         index.add_topic("system", None);
@@ -937,15 +873,14 @@ mod tests {
     }
 
     #[test]
-    fn test_handle_returns_shared_state() {
-        let help = HelpStore::new();
-        let handle = help.handle();
+    fn shared_state_updates_are_visible() {
+        let handle: HelpStoreHandle = Arc::new(RwLock::new(HelpStoreState::new()));
+        let mut help = HelpStore::with_shared_state(Arc::clone(&handle));
 
         // Modify via handle
         handle.write().unwrap().index_docs("test", None).unwrap();
 
         // Should be visible through HelpStore
-        let mut help = HelpStore::with_shared_state(handle);
         let value = read_help(&mut help, "");
         assert!(matches!(value, Value::Map(map) if map.contains_key("test")));
     }

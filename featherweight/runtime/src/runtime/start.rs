@@ -38,6 +38,9 @@ pub(crate) struct BlockRuntime {
     pub(super) stdio_kind: String,
     pub(super) spawn: bool,
     pub(super) base_dir: std::path::PathBuf,
+    /// Where this block's `iso/proc` spawns are registered: its assembly's
+    /// list, so the assembly's shutdown deadline covers them.
+    pub(super) spawned: super::instance::SpawnedChildren,
     /// Assembly-scoped transcript identity (spec 12): `root/block`,
     /// `root/nested/block`, with `#n` appended when a key recurs across
     /// instantiations (the same definition spawned twice). Unlike
@@ -105,6 +108,7 @@ impl RtCtx {
                 block.base_dir.clone(),
                 self.handle.clone(),
                 Some(block.wiring.clone()),
+                Some(block.spawned.clone()),
             )
         });
         // The session log (spec 12) witnesses every mode — live,
@@ -202,18 +206,22 @@ async fn run_block(
     transcript: Option<TranscriptSource>,
     session: Option<SessionWitness>,
 ) {
-    let turnstile = ctx.turnstile.clone();
-    let key = block.transcript_key.clone();
-    if let Some(turnstile) = &turnstile {
-        turnstile.start(&key).await;
+    // Armed before the first await: however the run ends — returning,
+    // panicking, or the task being dropped mid-wait — the block leaves the
+    // schedule and its outcome is recorded. A block that ended still
+    // enrolled would hold (or be granted) the turn forever.
+    let mut guard = RunGuard {
+        block: block.clone(),
+        sim: ctx
+            .turnstile
+            .clone()
+            .map(|turnstile| (turnstile, block.transcript_key.clone())),
+        outcome: None,
+    };
+    if let Some((turnstile, key)) = &guard.sim {
+        turnstile.start(key).await;
     }
-    let mut run_guard = RunGuard(block.clone(), true);
-    let result = drive(&ctx, &block, iso, transcript, session).await;
-    if let Some(turnstile) = &turnstile {
-        turnstile.exit(&key);
-    }
-    finalize(&block, result);
-    run_guard.1 = false;
+    guard.outcome = Some(drive(&ctx, &block, iso, transcript, session).await);
 }
 
 async fn drive(
@@ -238,8 +246,9 @@ async fn drive(
     );
     // Spec 05 ties Running to "begins reading requests", but an
     // interactive or client-only block may never read them; the
-    // strawman marks Running when the driver's code starts.
-    block.cell.set_state(BlockState::Running);
+    // strawman marks Running when the driver's code starts — unless a
+    // shutdown requested during Starting already moved it to Stopping.
+    block.cell.mark_running();
 
     let _watch = ctx.execution_scope().map(|scope| {
         let cell = block.cell.clone();
@@ -282,12 +291,25 @@ async fn drive(
     }
 }
 
-struct RunGuard(Arc<BlockRuntime>, bool);
+/// Ends a block's run exactly once: leaves the deterministic schedule (so
+/// the turn passes on and later wakes are ignored), then records the
+/// outcome — `None` means the driver panicked or its task was dropped.
+struct RunGuard {
+    block: Arc<BlockRuntime>,
+    sim: Option<(Arc<crate::turnstile::Turnstile>, String)>,
+    outcome: Option<std::result::Result<(), String>>,
+}
+
 impl Drop for RunGuard {
     fn drop(&mut self) {
-        if self.1 {
-            finalize(&self.0, Err("driver task aborted or panicked".into()));
+        if let Some((turnstile, key)) = &self.sim {
+            turnstile.exit(key);
         }
+        let outcome = self
+            .outcome
+            .take()
+            .unwrap_or_else(|| Err("driver task aborted or panicked".into()));
+        finalize(&self.block, outcome);
     }
 }
 

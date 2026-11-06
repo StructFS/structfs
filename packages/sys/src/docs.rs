@@ -24,9 +24,11 @@ const SUBSYSTEMS: &[Subsystem] = &[
         name: "env",
         title: "Environment Variables",
         summary: "Environment variables - read, set and unset in an overlay",
-        description: "Reads see the process environment. Writes go to an in-process \
-                      overlay private to this store; the process environment is never \
-                      mutated, so child processes and proc/self/env do not see them.",
+        description: "Reads see the process environment (in a rooted store: only an \
+                      explicit set of variables, none by default). Writes go to an \
+                      in-process overlay; the process environment is never mutated, so \
+                      child processes do not see them. A variable NAME is addressed by \
+                      PathComponent::encode(NAME).",
         paths: &[
             ("read env", "All variables (with the overlay applied) as a map"),
             ("read env/HOME", "One variable as a string; absent variables read as null"),
@@ -65,14 +67,15 @@ const SUBSYSTEMS: &[Subsystem] = &[
         title: "Process Information",
         summary: "Process info - PID, CWD, args, executable, environment",
         description: "Information about the current process. Reading proc or proc/self \
-                      returns every entry's value.",
+                      returns every entry's value. In a rooted store, proc/self/env is the \
+                      env view and proc/self/cwd reads / and is read-only.",
         paths: &[
             ("read proc/self/pid", "Process ID"),
             ("read proc/self/cwd", "Current working directory"),
             ("write proc/self/cwd \"/tmp\"", "Change the process-wide working directory"),
             ("read proc/self/args", "Command-line arguments"),
             ("read proc/self/exe", "Path to the executable"),
-            ("read proc/self/env", "The real process environment"),
+            ("read proc/self/env", "The process environment (rooted: the env view)"),
         ],
     },
     Subsystem {
