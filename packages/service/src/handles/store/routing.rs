@@ -36,8 +36,10 @@ pub fn outstanding_listing(ids: impl IntoIterator<Item = u64>, type_name: &str) 
 ///
 /// `None` for any other shape: the `outstanding` listing itself, another
 /// first component, or an id that is not the canonical decimal
-/// ([`PathComponent::id_of`]: `outstanding/05` is no handle). Every store
-/// that serves `outstanding/{id}` handles parses them with this.
+/// ([`PathComponent::id_of`]: `outstanding/05` is no handle). `HandleStore`
+/// (reads and writes), both HTTP brokers (handle and `meta/outstanding`
+/// paths) and the handle conformance checks parse handle paths with this;
+/// a store serving `outstanding/{id}` itself should too.
 ///
 /// ```
 /// use structfs_core_store::path;
@@ -72,8 +74,8 @@ impl<P: HandleProtocol> HandleStore<P> {
         };
         let rest = from.slice(1, from.len());
         match first {
-            OUTSTANDING => match rest.iter().next().and_then(PathComponent::id_of) {
-                Some(id) => self.read_handle(caller, id, rest.slice(1, rest.len())),
+            OUTSTANDING => match parse_handle_path(from) {
+                Some((id, sub)) => self.read_handle(caller, id, sub),
                 None => ready(
                     self.listing(&caller.principal)
                         .read_listing(&rest, |id| {

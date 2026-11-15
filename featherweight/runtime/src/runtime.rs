@@ -71,6 +71,15 @@ pub(crate) struct RtCtx {
     runtime: Weak<RuntimeInner>,
 }
 
+/// Take the driver task handles out of removed registrations (blocks never
+/// started have none).
+fn take_tasks(blocks: &[Arc<BlockRuntime>]) -> Vec<tokio::task::JoinHandle<()>> {
+    blocks
+        .iter()
+        .filter_map(|block| block.task.lock().unwrap_or_else(|e| e.into_inner()).take())
+        .collect()
+}
+
 /// Provider owners for each assembly bound this many resources.
 const PROVIDER_RESOURCES: usize = 65536;
 
@@ -82,6 +91,31 @@ impl RtCtx {
 
     fn lock_blocks(&self) -> std::sync::MutexGuard<'_, BTreeMap<BlockId, Arc<BlockRuntime>>> {
         self.blocks.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Remove `cells`' registrations and return them. The caller drops them
+    /// after the registry lock is released (it is, on return): a
+    /// registration may hold the last reference to another assembly — an
+    /// import holding its instance — whose own drop takes the lock.
+    fn deregister(&self, cells: &[Arc<crate::block::BlockCell>]) -> Vec<Arc<BlockRuntime>> {
+        let mut blocks = self.lock_blocks();
+        cells
+            .iter()
+            .filter_map(|cell| blocks.remove(&cell.id))
+            .collect()
+    }
+
+    /// Join driver tasks nobody else will await, under the cleanup
+    /// supervisor (a failed join is counted in its reports).
+    fn supervise_joins(&self, what: &'static str, tasks: Vec<tokio::task::JoinHandle<()>>) {
+        self.supervise(what, |_cancel| async move {
+            for task in tasks {
+                task.await.map_err(|e| {
+                    structfs_core_store::Error::store("runtime", "join", e.to_string())
+                })?;
+            }
+            Ok(())
+        });
     }
 
     pub(crate) fn execution_scope(&self) -> Option<crate::execution::ExecutionScope> {

@@ -11,7 +11,7 @@
 //! `operations`). Handle paths are `outstanding/{id}` relative to the store,
 //! with a decimal `u64` id, whatever the mint path.
 
-use structfs_core_store::{DetachedStore, Error, Path, PathComponent, Record, Value};
+use structfs_core_store::{DetachedStore, Error, Path, Record, Value};
 
 /// Run every handle-protocol check against a store that opens handles on a
 /// root write.
@@ -46,7 +46,7 @@ pub async fn check_mint_returns_handle_path<S: DetachedStore>(
         .await
         .expect("mint write failed");
     assert!(
-        path.len() == 2 && &path[0] == "outstanding" && PathComponent::id_of(&path[1]).is_some(),
+        super::parse_handle_path(&path).is_some_and(|(_, sub)| sub.is_empty()),
         "mint must return outstanding/{{id}} with a canonical decimal id, got: {}",
         path
     );

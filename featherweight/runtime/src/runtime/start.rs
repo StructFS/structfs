@@ -146,11 +146,21 @@ impl RtCtx {
         let run = run_block(self.clone(), block.clone(), iso, transcript, session);
         // The handle is stored in the same critical section that spawns the
         // task, so shutdown can never observe a started block without it.
-        let mut task = block.task.lock().unwrap_or_else(|e| e.into_inner());
-        *task = Some(
+        *block.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(
             self.handle
                 .spawn(crate::turnstile::scope_block(identity, run)),
         );
+        // A concurrent deregistration (a dropped instance, a rolled-back
+        // instantiation) may have removed the block between our lookup and
+        // the store above, and so taken no handle. Whoever takes the handle
+        // owns its join: here, the cleanup supervisor. (If the deregistration
+        // took it first, the take below finds nothing.)
+        if !self.lock_blocks().contains_key(&cell.id) {
+            let orphaned = block.task.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(task) = orphaned {
+                self.supervise_joins("a block started while its assembly was dropped", vec![task]);
+            }
+        }
         Ok(())
     }
 }

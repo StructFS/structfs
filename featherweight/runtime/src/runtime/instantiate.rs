@@ -54,14 +54,10 @@ impl Drop for Rollback {
         for cell in &cells {
             cell.request_shutdown(ShutdownMode::Immediate);
         }
-        let started: Vec<tokio::task::JoinHandle<()>> = {
-            let mut blocks = self.ctx.lock_blocks();
-            cells
-                .iter()
-                .filter_map(|cell| blocks.remove(&cell.id))
-                .filter_map(|block| block.task.lock().unwrap_or_else(|e| e.into_inner()).take())
-                .collect()
-        };
+        let removed = self.ctx.deregister(&cells);
+        let started = super::take_tasks(&removed);
+        // Dropped outside the registry lock (see `RtCtx::deregister`).
+        drop(removed);
         {
             // Release a claim only while it is still the latest use of its
             // base: a concurrent instantiation may have claimed after us.
@@ -84,13 +80,7 @@ impl Drop for Rollback {
             return;
         }
         self.ctx
-            .supervise("a failed instantiation's tasks", |_cancel| async move {
-                for task in started {
-                    task.await
-                        .map_err(|e| Error::store("runtime", "rollback", e.to_string()))?;
-                }
-                Ok(())
-            });
+            .supervise_joins("a failed instantiation's tasks", started);
     }
 }
 

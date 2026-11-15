@@ -62,11 +62,20 @@ impl AssemblyInstance {
     /// immediately; use [`AssemblyInstance::shutdown`] to also wait and
     /// escalate.
     pub fn request_shutdown(&self) {
+        self.request_shutdown_mode(ShutdownMode::Graceful);
+    }
+
+    /// Request `mode` shutdown of every block not already stopped, in this
+    /// tree and, recursively, in the assemblies its blocks spawned (at any
+    /// depth). A stopped block keeps the mode it stopped under.
+    pub(super) fn request_shutdown_mode(&self, mode: ShutdownMode) {
         for cell in self.all_cells() {
-            cell.request_shutdown(ShutdownMode::Graceful);
+            if !cell.state().is_terminal() {
+                cell.request_shutdown(mode);
+            }
         }
         for child in self.spawned_children() {
-            child.request_shutdown();
+            child.request_shutdown_mode(mode);
         }
     }
 
@@ -274,97 +283,303 @@ mod tests {
         assert!(kept.shutdown(Duration::from_secs(2)).await.complete());
     }
 
-    /// A native block that parks on its mailbox until shutdown, flagging
-    /// when its run starts and when it ends (however it ends).
-    struct Parker {
-        started: Arc<std::sync::atomic::AtomicBool>,
-        stopped: Arc<std::sync::atomic::AtomicBool>,
-    }
+    mod drop_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+        use structfs_core_store::{path, Error, Path, Reader, Record, Value, Writer};
 
-    impl Drop for SetOnDrop {
-        fn drop(&mut self) {
-            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        use crate::NativeBlock;
+
+        /// How many parker runs started and ended (however they ended).
+        #[derive(Default)]
+        struct Counts {
+            started: AtomicUsize,
+            stopped: AtomicUsize,
         }
-    }
 
-    impl crate::NativeBlock for Parker {
-        fn run(
-            &mut self,
-            ns: &mut crate::Namespace,
-        ) -> std::result::Result<(), structfs_core_store::Error> {
-            let _stopped = SetOnDrop(self.stopped.clone());
-            self.started
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            // Never called upon: the block only parks until shutdown.
-            crate::native::serve_only_requests(ns, |_, _| structfs_core_store::Value::Null)
-        }
-    }
+        struct CountOnDrop(Arc<Counts>);
 
-    /// Poll `flag` for up to `limit`.
-    fn wait_for(flag: &std::sync::atomic::AtomicBool, limit: Duration) -> bool {
-        let start = std::time::Instant::now();
-        while start.elapsed() < limit {
-            if flag.load(std::sync::atomic::Ordering::SeqCst) {
-                return true;
+        impl Drop for CountOnDrop {
+            fn drop(&mut self) {
+                self.0.stopped.fetch_add(1, Ordering::SeqCst);
             }
-            std::thread::sleep(Duration::from_millis(10));
         }
-        flag.load(std::sync::atomic::Ordering::SeqCst)
-    }
 
-    /// Dropping the last handle without `shutdown` stops the blocks (a
-    /// native block parked on the blocking pool would otherwise keep the
-    /// Tokio runtime from ever dropping) and releases their registrations.
-    #[test]
-    fn dropping_the_last_handle_stops_its_blocks() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
+        /// Parks on its mailbox until shutdown.
+        struct Parker(Arc<Counts>);
+
+        impl NativeBlock for Parker {
+            fn run(&mut self, ns: &mut crate::Namespace) -> Result<(), Error> {
+                let _stopped = CountOnDrop(self.0.clone());
+                self.0.started.fetch_add(1, Ordering::SeqCst);
+                // Never called upon: the block only parks until shutdown.
+                crate::native::serve_only_requests(ns, |_, _| Value::Null)
+            }
+        }
+
+        /// Returns at once.
+        struct Quitter;
+
+        impl NativeBlock for Quitter {
+            fn run(&mut self, _ns: &mut crate::Namespace) -> Result<(), Error> {
+                Ok(())
+            }
+        }
+
+        /// Spawns `child` through `iso/proc`, then parks.
+        struct Spawner(Value);
+
+        impl NativeBlock for Spawner {
+            fn run(&mut self, ns: &mut crate::Namespace) -> Result<(), Error> {
+                ns.write(&path!("iso/proc"), Record::parsed(self.0.clone()))?;
+                crate::native::serve_only_requests(ns, |_, _| Value::Null)
+            }
+        }
+
+        /// `{assembly: name, blocks: {b: block}, public: b}`.
+        fn single(name: &str, block: Value) -> Value {
+            Value::Map(
+                [
+                    ("assembly".to_string(), Value::from(name)),
+                    (
+                        "blocks".to_string(),
+                        Value::Map([("b".to_string(), block)].into()),
+                    ),
+                    ("public".to_string(), Value::from("b")),
+                ]
+                .into(),
+            )
+        }
+
+        fn spawning(artifact: &str) -> Value {
+            Value::Map(
+                [
+                    ("artifact".to_string(), Value::from(artifact)),
+                    ("spawn".to_string(), Value::Bool(true)),
+                ]
+                .into(),
+            )
+        }
+
+        /// A runtime with `parker`, `quitter`, `spawn_parker` (spawns a
+        /// parker assembly) and `spawn_spawner` (spawns a `spawn_parker`
+        /// assembly: the parker is its grandchild).
+        fn fixture() -> (tokio::runtime::Runtime, Runtime, Arc<Counts>) {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let counts = Arc::new(Counts::default());
+            let mut config = RuntimeConfig::new(rt.handle().clone());
+            let parker = counts.clone();
+            config.register_builtin(
+                "parker",
+                Arc::new(move || Box::new(Parker(parker.clone())) as Box<dyn NativeBlock>),
+            );
+            config.register_builtin(
+                "quitter",
+                Arc::new(|| Box::new(Quitter) as Box<dyn NativeBlock>),
+            );
+            let child = single("child", Value::from("builtin:parker"));
+            config.register_builtin(
+                "spawn_parker",
+                Arc::new(move || Box::new(Spawner(child.clone())) as Box<dyn NativeBlock>),
+            );
+            let middle = single("middle", spawning("builtin:spawn_parker"));
+            config.register_builtin(
+                "spawn_spawner",
+                Arc::new(move || Box::new(Spawner(middle.clone())) as Box<dyn NativeBlock>),
+            );
+            (rt, Runtime::new(config), counts)
+        }
+
+        /// Poll `done` for up to five seconds.
+        fn eventually(mut done: impl FnMut() -> bool) -> bool {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(5) {
+                if done() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done()
+        }
+
+        /// Drop the runtime and its Tokio runtime, bounded: a block task
+        /// left running would make the Tokio shutdown wait out its timeout.
+        fn finish(rt: tokio::runtime::Runtime, runtime: Runtime) {
+            drop(runtime);
+            let start = std::time::Instant::now();
+            rt.shutdown_timeout(Duration::from_secs(5));
+            assert!(
+                start.elapsed() < Duration::from_secs(4),
+                "the Tokio runtime waited on a block task"
+            );
+        }
+
+        fn instantiate(
+            runtime: &Runtime,
+            def: Value,
+            dir: &std::path::Path,
+        ) -> Arc<AssemblyInstance> {
+            let def = AssemblyDef::from_value(&def).unwrap();
+            runtime.instantiate(&def, HashMap::new(), dir).unwrap()
+        }
+
+        /// Dropping the last handle without `shutdown` stops the blocks (a
+        /// native block parked on the blocking pool would otherwise keep
+        /// the Tokio runtime from ever dropping), releases their
+        /// registrations, and joins their tasks under the supervisor.
+        #[test]
+        fn dropping_the_last_handle_stops_its_blocks() {
+            let (rt, runtime, counts) = fixture();
+            let assembly = instantiate(
+                &runtime,
+                single("dropped", Value::from("builtin:parker")),
+                ".".as_ref(),
+            );
+            assert!(eventually(|| counts.started.load(Ordering::SeqCst) == 1));
+            assert_eq!(counts.stopped.load(Ordering::SeqCst), 0);
+            let supervisor = runtime.cleanup_supervisor();
+            let owners = supervisor.reports().len();
+
+            drop(assembly);
+            assert_eq!(runtime.registered_blocks(), 0);
+            assert!(
+                eventually(|| counts.stopped.load(Ordering::SeqCst) == 1),
+                "a dropped assembly's block kept running"
+            );
+            // One supervised join, finished without failures.
+            assert!(eventually(|| {
+                let reports = supervisor.reports();
+                reports.len() == owners + 1
+                    && reports.iter().all(|r| r.is_quiescent() && r.failures == 0)
+            }));
+            finish(rt, runtime);
+        }
+
+        /// A nested assembly's blocks stop with their parent's drop.
+        #[test]
+        fn dropping_stops_nested_assemblies() {
+            let (rt, runtime, counts) = fixture();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("child.yaml"),
+                "assembly: child\nblocks:\n  p: builtin:parker\npublic: p\n",
+            )
             .unwrap();
-        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let mut config = RuntimeConfig::new(rt.handle().clone());
-        let (on_start, on_stop) = (started.clone(), stopped.clone());
-        config.register_builtin(
-            "parker",
-            Arc::new(move || {
-                Box::new(Parker {
-                    started: on_start.clone(),
-                    stopped: on_stop.clone(),
-                }) as Box<dyn crate::NativeBlock>
-            }),
-        );
-        let runtime = Runtime::new(config);
-        let def = AssemblyDef::from_str(
-            r#"{"assembly": "dropped", "blocks": {"p": "builtin:parker"}, "public": "p"}"#,
-        )
-        .unwrap();
-        let assembly = runtime
-            .instantiate(&def, HashMap::new(), ".".as_ref())
+            let assembly = instantiate(
+                &runtime,
+                single("parent", Value::from("child.yaml")),
+                dir.path(),
+            );
+            assert!(eventually(|| counts.started.load(Ordering::SeqCst) == 1));
+            drop(assembly);
+            assert_eq!(runtime.registered_blocks(), 0);
+            assert!(eventually(|| counts.stopped.load(Ordering::SeqCst) == 1));
+            finish(rt, runtime);
+        }
+
+        /// Assemblies spawned through `iso/proc` — grandchildren included —
+        /// stop with the spawner's drop.
+        #[test]
+        fn dropping_stops_spawned_assemblies() {
+            let (rt, runtime, counts) = fixture();
+            let assembly = instantiate(
+                &runtime,
+                single("top", spawning("builtin:spawn_spawner")),
+                ".".as_ref(),
+            );
+            assert!(eventually(|| counts.started.load(Ordering::SeqCst) == 1));
+            drop(assembly);
+            assert!(
+                eventually(|| counts.stopped.load(Ordering::SeqCst) == 1),
+                "a spawned grandchild kept running"
+            );
+            assert!(eventually(|| runtime.registered_blocks() == 0));
+            finish(rt, runtime);
+        }
+
+        /// After a complete `shutdown`, drop changes nothing: the blocks
+        /// keep the mode they stopped under, and there is nothing left to
+        /// supervise.
+        #[test]
+        fn dropping_after_a_complete_shutdown_is_inert() {
+            let (rt, runtime, counts) = fixture();
+            let assembly = instantiate(
+                &runtime,
+                single("clean", Value::from("builtin:parker")),
+                ".".as_ref(),
+            );
+            assert!(eventually(|| counts.started.load(Ordering::SeqCst) == 1));
+            let report = rt.block_on(assembly.shutdown(Duration::from_secs(5)));
+            assert!(report.complete());
+            let cell = assembly.public.clone();
+            assert_eq!(cell.shutdown_mode(), Some(ShutdownMode::Graceful));
+            let owners = runtime.cleanup_supervisor().reports().len();
+
+            drop(assembly);
+            assert_eq!(cell.shutdown_mode(), Some(ShutdownMode::Graceful));
+            assert_eq!(runtime.cleanup_supervisor().reports().len(), owners);
+            finish(rt, runtime);
+        }
+
+        /// Holds another assembly's instance, as an import store can.
+        struct HoldsInstance(#[allow(dead_code)] Arc<AssemblyInstance>);
+
+        impl Reader for HoldsInstance {
+            fn read(&mut self, _: &Path) -> Result<Option<Record>, Error> {
+                Ok(None)
+            }
+        }
+
+        impl Writer for HoldsInstance {
+            fn write(&mut self, to: &Path, _: Record) -> Result<Path, Error> {
+                Ok(to.clone())
+            }
+        }
+
+        /// A registration can hold the last reference to another assembly
+        /// (here B's import holds A); dropping B drops that registration,
+        /// and so A, whose own drop takes the registry lock. B's drop must
+        /// not hold the lock then.
+        #[test]
+        fn dropping_a_registration_that_holds_another_assembly_does_not_deadlock() {
+            let (rt, runtime, counts) = fixture();
+            let a = instantiate(
+                &runtime,
+                single("a", Value::from("builtin:parker")),
+                ".".as_ref(),
+            );
+            assert!(eventually(|| counts.started.load(Ordering::SeqCst) == 1));
+            let b_def = AssemblyDef::from_str(
+                r#"{"assembly": "b", "blocks": {"q": "builtin:quitter"}, "public": "q",
+                    "imports": {"a": "assembly a"}, "wiring": ["q:/services/a -> $a"]}"#,
+            )
             .unwrap();
-        assert!(
-            wait_for(&started, Duration::from_secs(5)),
-            "block never ran"
-        );
-        assert!(!stopped.load(std::sync::atomic::Ordering::SeqCst));
+            let imports = HashMap::from([("a".to_string(), crate::host_store(HoldsInstance(a)))]);
+            let b = runtime.instantiate(&b_def, imports, ".".as_ref()).unwrap();
+            assert!(eventually(|| b.public.state().is_terminal()));
+            // The finished block's task releases its registration reference
+            // as it ends; let it.
+            std::thread::sleep(Duration::from_millis(100));
 
-        drop(assembly);
-        assert_eq!(runtime.registered_blocks(), 0);
-        assert!(
-            wait_for(&stopped, Duration::from_secs(5)),
-            "a dropped assembly's block kept running"
-        );
-
-        drop(runtime);
-        let start = std::time::Instant::now();
-        rt.shutdown_timeout(Duration::from_secs(5));
-        assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "the Tokio runtime waited on a block task"
-        );
+            let (done, dropped) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                drop(b);
+                let _ = done.send(());
+            });
+            assert!(
+                dropped.recv_timeout(Duration::from_secs(10)).is_ok(),
+                "dropping B deadlocked on the block registry"
+            );
+            // A went with B's import, and its block stopped.
+            assert!(eventually(|| counts.stopped.load(Ordering::SeqCst) == 1));
+            assert_eq!(runtime.registered_blocks(), 0);
+            finish(rt, runtime);
+        }
     }
 
     /// A nested assembly's public cell is also the parent's cell for the

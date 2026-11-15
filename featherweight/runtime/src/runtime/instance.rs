@@ -7,7 +7,7 @@ use std::sync::Arc;
 use structfs_core_store::{Error, Path, Value};
 
 use super::instantiate::KeyClaim;
-use super::RtCtx;
+use super::{take_tasks, RtCtx};
 use crate::block::{BlockCell, BlockView};
 
 /// A running (or runnable) assembly.
@@ -66,34 +66,21 @@ impl std::fmt::Debug for AssemblyInstance {
 /// [`AssemblyInstance::shutdown`] before dropping.
 impl Drop for AssemblyInstance {
     fn drop(&mut self) {
+        // Blocks a completed `shutdown` already stopped keep their reported
+        // mode; spawned descendants are covered at every depth.
+        self.request_shutdown_mode(crate::block::ShutdownMode::Immediate);
         let cells = self.all_cells();
-        for cell in &cells {
-            cell.request_shutdown(crate::block::ShutdownMode::Immediate);
-        }
-        for child in self.spawned_children() {
-            for cell in child.all_cells() {
-                cell.request_shutdown(crate::block::ShutdownMode::Immediate);
-            }
-        }
-        let started: Vec<tokio::task::JoinHandle<()>> = {
-            let mut blocks = self.ctx.lock_blocks();
-            cells
-                .iter()
-                .filter_map(|cell| blocks.remove(&cell.id))
-                .filter_map(|block| block.task.lock().unwrap_or_else(|e| e.into_inner()).take())
-                .collect()
-        };
+        let removed = self.ctx.deregister(&cells);
+        let started = take_tasks(&removed);
+        // Dropped outside the registry lock: a registration may hold the last
+        // reference to another assembly (an import holding its instance),
+        // whose own drop takes the lock.
+        drop(removed);
         if started.is_empty() {
             return;
         }
         self.ctx
-            .supervise("a dropped assembly's tasks", |_cancel| async move {
-                for task in started {
-                    task.await
-                        .map_err(|e| Error::store("runtime", "drop", e.to_string()))?;
-                }
-                Ok(())
-            });
+            .supervise_joins("a dropped assembly's tasks", started);
     }
 }
 

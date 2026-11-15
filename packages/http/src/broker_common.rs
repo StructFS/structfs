@@ -8,7 +8,8 @@
 
 use collection_literals::btree;
 
-use structfs_core_store::{Error, Path, PathComponent, Record, Reference, Value};
+use structfs_core_store::{Error, Path, Record, Reference, Value};
+use structfs_service::handles::parse_handle_path;
 
 pub(crate) const OUTSTANDING_PREFIX: &str = "outstanding";
 pub(crate) const DOCS_PATH: &str = "docs";
@@ -248,13 +249,6 @@ fn outstanding_listing(ids: &[RequestId]) -> Value {
     structfs_service::handles::outstanding_listing(ids.iter().copied(), REQUEST_HANDLE)
 }
 
-/// The first component of `path` as a handle id, if it spells one
-/// canonically ([`PathComponent::id_of`]: `05` is a malformed id, not a
-/// second address of handle 5).
-fn handle_id(path: &Path) -> Option<RequestId> {
-    path.iter().next().and_then(PathComponent::id_of)
-}
-
 /// Read `rest` beneath an id-keyed collection's `listing`, for a first
 /// component that is not an id: [`Value::read_listing`], the rule the sys
 /// fs store shares (a listing key such as `items` navigates the listing;
@@ -291,7 +285,7 @@ pub(crate) fn read_surface(
         QUEUE_PATH => Ok(queue_action_descriptor().get(&rest).cloned()),
         META_PATH => read_meta(kind, &rest, ids, meta_of),
         OUTSTANDING_PREFIX => {
-            if handle_id(&rest).is_some() {
+            if parse_handle_path(from).is_some() {
                 return None;
             }
             listing_read(outstanding_listing(ids), &rest)
@@ -458,7 +452,8 @@ fn read_meta(
     match path.iter().next() {
         Some(QUEUE_PATH) => Ok(queue_action_descriptor().get(&rest).cloned()),
         Some(OUTSTANDING_PREFIX) => {
-            let Some(id) = handle_id(&rest) else {
+            // `meta/outstanding/{id}` mirrors the handle path itself.
+            let Some((id, sub)) = parse_handle_path(path) else {
                 let listing = listing(
                     ids,
                     |id| format!("meta/outstanding/{id}"),
@@ -470,10 +465,10 @@ fn read_meta(
                 return Ok(None);
             };
             let (summary, full) = handle_meta_node(kind, id, meta);
-            if rest.len() == 1 {
+            if sub.is_empty() {
                 return Ok(Some(summary));
             }
-            Ok(full.get(&rest.slice(1, rest.len())).cloned())
+            Ok(full.get(&sub).cloned())
         }
         _ => Ok(meta_root().get(path).cloned()),
     }
