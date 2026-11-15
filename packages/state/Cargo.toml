@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 description = "Revisioned tree state, atomic batches, bounded observation, and versioned capability profiles for StructFS"
 readme = "README.md"
+keywords = ["store", "state", "revision", "transaction", "capability"]
+categories = ["data-structures", "asynchronous"]
 
 [features]
 default = ["runtime"]
