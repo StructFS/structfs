@@ -63,8 +63,10 @@ fn the_default_handle_limit_is_256() {
 
 #[test]
 fn parse_handle_path_splits_id_from_sub_path() {
-    let parse = HttpBrokerStore::<MockExecutor>::parse_handle_path;
+    // The broker parses handle paths with the shared handle-protocol helper.
+    let parse = structfs_service::handles::parse_handle_path;
     assert!(parse(&path!("outstanding")).is_none());
+    assert!(parse(&path!("outstanding/01")).is_none());
     assert!(parse(&path!("other/123")).is_none());
     assert!(parse(&path!("outstanding/abc")).is_none());
     assert!(parse(&path!("")).is_none());

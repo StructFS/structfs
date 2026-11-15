@@ -34,7 +34,7 @@ The plan is read-only and offline. The gate runs release-driver regressions,
 formatting (including external consumers), all-feature workspace tests and Clippy,
 strict workspace docs, isolated facade feature checks, and actual extracted-archive
 consumer verification. The archive gate checks guest feature modes, portable profiles, the independent
-HTTP/handles browser consumer, detached regressions, release-mode path validation,
+portable HTTP/service consumer (`tests/portable`, also built for wasm32), detached regressions, release-mode path validation,
 and the real loopback disconnect lifecycle example. It never publishes or tags. On macOS the HTTP tests need ordinary
 SystemConfiguration access, so a restricted execution sandbox may prevent them
 from initializing.
@@ -55,8 +55,10 @@ The existing CI workflows remain additional automation. Windows and actual brows
 engines are not certified by local macOS and Node tests.
 
 Review changelog, migration guide, spec matrix, packaged README links and ignored
-tests. The three ignored runtime tests regenerate fixtures or print scheduling
-diagnostics; ignored documentation snippets are illustrative and are not executed
+tests. The four ignored `featherweight-runtime` tests regenerate committed fixtures
+(three) or print scheduling diagnostics (one); the two ignored `structfs-http`
+redirect tests bind loopback sockets and are run by hand (`--ignored`) where that is
+permitted; no gate runs them. Ignored documentation snippets are illustrative and are not executed
 acceptance tests. The 10,000-session capacity harness is an explicit additional
 performance run, not a substitute for latency/throughput measurements of a real
 production provider. Record hardware, toolchain, workload, latency and memory

@@ -198,10 +198,8 @@ impl Writer for MemFiles {
             // Strings are accepted as UTF-8 bytes for convenience.
             Value::String(text) => Some(text.clone().into_bytes()),
             _ => {
-                return Err(Error::store(
-                    "mem_files",
-                    "write",
-                    "files accept Bytes, String, or Null",
+                return Err(Error::invalid_argument(
+                    "mem_files: files accept Bytes, String, or Null",
                 ))
             }
         };
@@ -221,7 +219,7 @@ impl Writer for MemFiles {
             }
             Resolved::Append(file) => {
                 let bytes = bytes
-                    .ok_or_else(|| Error::store("mem_files", "append", "append requires bytes"))?;
+                    .ok_or_else(|| Error::invalid_argument("mem_files: append requires bytes"))?;
                 let current = self.files.get(&file).map_or(0, Vec::len);
                 self.check_size(
                     "append",
@@ -239,7 +237,7 @@ impl Writer for MemFiles {
                 len: None,
             } => {
                 let bytes = bytes.ok_or_else(|| {
-                    Error::store("mem_files", "write_at", "positioned write requires bytes")
+                    Error::invalid_argument("mem_files: positioned write requires bytes")
                 })?;
                 // Checked before touching the file: a huge offset is
                 // refused, never zero-filled.

@@ -216,8 +216,10 @@ fn wasi_errno_agrees_with_the_error_taxonomy() {
             ErrorKind::DeadlineExceeded => errno::TIMEDOUT,
             ErrorKind::Cancelled => errno::INTR,
             ErrorKind::InvalidPath | ErrorKind::InvalidArgument => errno::INVAL,
-            // Resource limits have no errno analogue (spec 11); they and
-            // every untyped failure surface as EIO.
+            // A store's configured limit is ENOSPC (a file write past the
+            // size cap is EFBIG at the fd_write call site).
+            ErrorKind::ResourceLimit => errno::NOSPC,
+            // A codec's decode limit and every untyped failure are EIO.
             _ => errno::IO,
         };
         assert_eq!(

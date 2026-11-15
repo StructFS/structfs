@@ -30,7 +30,7 @@ refines sections 5 and 6 below with normative codec rules, canonical JSON bytes,
 typed conversion behavior, limits, and conformance vectors. It remains a draft
 contract rather than a claim of implementation.
 
-The [existing embedding release gate](../featherweight-release-readiness.md)
+The [existing embedding release gate](../history/featherweight-release-readiness-2026-09-12.md)
 records completed runtime work. This proposal adds application-level release
 requirements; it does not retroactively change those recorded results. Publication
 requires a fresh gate run against the final implementation.
@@ -142,7 +142,8 @@ these revisions. Ox references are evidence, not build dependencies.
   separates guest execution from configuration snapshots. Recheck before the
   conversation fixture; no runtime change may weaken these invariants.
 - [x] **B14. Archive-based verification is implemented.** Verified with
-  `sed -n '30,86p' scripts/check-featherweight-release.py`: actual archives are
+  `sed -n '30,86p' scripts/check-featherweight-release.py` (since ported to
+  `scripts/check-featherweight-release.sh`): actual archives are
   extracted and an independent consumer is built against them. Extend this gate
   rather than substituting workspace-only tests.
 

@@ -27,9 +27,10 @@
 //!
 //! ## Example
 //!
-//! ```rust,no_run
+//! ```rust
 //! use featherweight_runtime::{AssemblyDef, Runtime, RuntimeConfig, register_builtins};
 //! use std::collections::HashMap;
+//! use std::time::Duration;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let rt = tokio::runtime::Runtime::new()?;
@@ -50,8 +51,16 @@
 //!     assembly.write(path!("users/alice"), Value::from("hi")).await?;
 //!     let value = assembly.read(path!("users/alice")).await?;
 //!     assert_eq!(value, Some(Value::from("hi")));
+//!
+//!     // Stop the blocks and join their tasks: a native block left running
+//!     // would keep `rt` from dropping. (Dropping the last handle requests
+//!     // an immediate shutdown but does not wait for it.)
+//!     let report = assembly.shutdown(Duration::from_secs(5)).await;
+//!     assert!(report.complete());
 //!     Ok::<_, structfs_core_store::Error>(())
 //! })?;
+//! # drop((assembly, runtime));
+//! # rt.shutdown_timeout(Duration::from_secs(5));
 //! # Ok(())
 //! # }
 //! ```

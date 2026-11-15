@@ -192,8 +192,8 @@ Registers store command output for later use:
 > registers
 ```
 
-`cd`, `help`, `registers` and `exit` produce nothing to capture, so
-`@name cd ...` is not a capture (the highlighter marks it). Register names
+`cd`, `help`, `registers` and `exit` are not capturable, so `@name cd ...`
+is not a capture (the highlighter marks it). Register names
 that are not path components (`@my-reg`) are addressed by their
 `PathComponent::encode` spelling under `/ctx/registers`.
 

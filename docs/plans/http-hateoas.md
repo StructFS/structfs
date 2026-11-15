@@ -1,5 +1,11 @@
 # Plan: HATEOAS Refactor for HTTP Stores
 
+> **Status: partially implemented.** Both brokers serve the reference-based
+> root, the `{items: [Reference]}` outstanding listing, `meta/queue`,
+> `meta/outstanding/{id}` and the delete descriptor
+> (`packages/http/src/broker_common.rs`). Open: the `HttpClientStore` `meta`
+> paths (§HttpClientStore) — the client store serves only `docs`.
+
 This plan describes refactoring all HTTP stores (HttpBrokerStore, BackgroundHttpBrokerStore,
 HttpClientStore) to follow hypermedia principles using the reference pattern. Clients
 discover state transitions by following references in responses, not by constructing

@@ -21,8 +21,8 @@ browser support for OS I/O or native Wasmtime execution.
 | HTTP request/response/status schemas | Yes | Yes | `structfs-http`, defaults disabled, or facade `net` | `structfs-http`, defaults disabled; the facade `http` feature enables `blocking` |
 | HTTP stores and BlockingReqwestExecutor | Yes | No | HTTP `blocking` (enabled by default), or facade `net-blocking`; includes native executor | HTTP `blocking`, or facade `http`; the executor is `ReqwestExecutor` |
 | HTTP streaming executor | Yes | No | HTTP `streaming`, or facade `net-streaming` | HTTP `streaming`, or facade `http-streaming` |
-| Featherweight guest SDK | Guest target | Yes | Existing guest feature combinations checked by the archive gate |
-| Featherweight runtime and service cleanup example | Yes | No native-runtime support promised | Keep the selected Tokio runtime alive through engine ticking and retained cleanup |
+| Featherweight guest SDK | Guest target | Yes | `featherweight-guest`, no default features; `reference-guest`, `value-codecs`, `state` (state client and profile schemas); combinations checked by the archive gate | Default feature `reference-guest`; profile schemas behind a separate `profiles` feature |
+| Featherweight runtime and service cleanup example | Yes | No native-runtime support promised | `featherweight-runtime`; keep the selected Tokio runtime alive through engine ticking and retained cleanup | Same |
 
 Use target-specific dependencies for native host functionality in a shared
 crate. On 0.5.0 (not yet published; until it is, consume this checkout by

@@ -67,10 +67,13 @@
 //!
 //! `config` (budgets, ids, clock), `principal` (callers and the scope
 //! budget), `protocol` (the trait and its open context), `table` (slots,
-//! sweeping, release, deferred joins), `open` (reserve, open, admit,
-//! install) and `routing` (paths to listing, docs, handles and faults).
+//! sweeping, release, draining), `joins` (the deferred joins nobody else
+//! awaits, and `HandleStore::join`'s wait on them), `open` (reserve, open,
+//! admit, install) and `routing` (paths to listing, docs, handles and
+//! faults).
 
 mod config;
+mod joins;
 mod open;
 mod principal;
 mod protocol;
@@ -89,7 +92,7 @@ pub use config::{
 };
 pub use principal::{Caller, OwnerKey, Principal};
 pub use protocol::{HandleCx, HandleProtocol, Opened};
-pub use routing::outstanding_listing;
+pub use routing::{outstanding_listing, parse_handle_path};
 
 use config::now;
 use table::{Inner, Slot, Visible};

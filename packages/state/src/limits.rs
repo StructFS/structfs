@@ -32,13 +32,14 @@ pub struct StateLimits {
     pub change_bytes: usize,
     pub snapshot_bytes: usize,
     pub total_snapshot_bytes: usize,
-    /// Live handles one principal (view, or owner-bound client) may hold.
+    /// Live handles one view may hold, shared by every owner-bound client of
+    /// that view.
     pub handles: usize,
-    /// Live handles across every principal together; the global ceiling
-    /// above the per-principal `handles` budget.
+    /// Live handles across every view together; the global ceiling above
+    /// the per-view `handles` budget.
     pub max_handles: usize,
-    /// Rejected-command faults retained across every principal together.
-    /// Each principal is separately held to `handles` faults.
+    /// Rejected-command faults retained across every view together. Each
+    /// view is separately held to `handles` faults.
     pub max_faults: usize,
     pub mutations: usize,
     pub depth: usize,
@@ -108,19 +109,22 @@ impl StateLimits {
         self.total_snapshot_bytes = bytes;
         self
     }
-    /// Live handles admitted at once for one principal, so a single view or
-    /// owner cannot exhaust the handles every other view needs.
+    /// Live handles admitted at once for one view (shared by every owner
+    /// bound to it), so a single view cannot exhaust the handles every other
+    /// view needs. Also each view's fault bound.
     pub fn with_handles(mut self, handles: usize) -> Self {
         self.handles = handles;
         self
     }
-    /// Live handles admitted at once across all principals.
+    /// Live handles admitted at once across all views.
     pub fn with_max_handles(mut self, handles: usize) -> Self {
         self.max_handles = handles;
         self
     }
-    /// Rejected-command faults retained across all principals; past this the
-    /// globally oldest fault is dropped (and then reads as `Fault::Closed`).
+    /// Rejected-command faults retained across all views; past this the
+    /// oldest fault of the view holding the most is dropped (never one of a
+    /// view holding fewer than the inserter's), and then reads as
+    /// `Fault::Closed`.
     pub fn with_max_faults(mut self, faults: usize) -> Self {
         self.max_faults = faults;
         self

@@ -23,6 +23,17 @@ NC='\033[0m' # No Color
 # Default threshold for "needs coverage"
 DEFAULT_THRESHOLD=95
 
+# Files the quality gate excludes as intentionally untestable (real I/O,
+# entry points). Keep in sync with EXCLUDED_FILES in quality_gates.sh, so
+# these reports measure what the gate measures.
+EXCLUDED_FILES=(
+    "packages/repl/src/host/terminal.rs"
+    "packages/repl/src/lib.rs"
+    "packages/repl/src/main.rs"
+    "featherweight/guest"
+)
+EXCLUDE_REGEX=$(IFS='|'; echo "${EXCLUDED_FILES[*]}")
+
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [COMMAND] [OPTIONS]
@@ -31,7 +42,7 @@ Analyze and generate test coverage reports for StructFS.
 
 Commands:
     (none)          Show summary with overall coverage and top gaps
-    gaps            List files below threshold, sorted by uncovered lines
+    gaps            List files below threshold, sorted by missed regions
     file <path>     Show uncovered lines for a specific file
     html            Generate HTML report and open in browser
     lcov            Generate LCOV report for CI integration
@@ -85,11 +96,11 @@ ensure_coverage_data() {
     echo -e "${DIM}Running tests with coverage instrumentation...${NC}" >&2
 
     # Run tests once to generate profiling data, capture summary output
-    cargo llvm-cov --workspace --all-features --locked 2>&1 | tee "$summary_file" | grep -E "^(running|test |TOTAL)" >&2 || true
+    cargo llvm-cov --workspace --all-features --locked --ignore-filename-regex "$EXCLUDE_REGEX" 2>&1 | tee "$summary_file" | grep -E "^(running|test |TOTAL)" >&2 || true
 
     # Generate detailed line-by-line output without re-running tests
     echo -e "${DIM}Generating detailed coverage report...${NC}" >&2
-    cargo llvm-cov report --text 2>&1 > "$detail_file"
+    cargo llvm-cov report --text --ignore-filename-regex "$EXCLUDE_REGEX" 2>&1 > "$detail_file"
 
     echo -e "${DIM}Coverage data cached.${NC}" >&2
 }
@@ -141,7 +152,7 @@ show_summary() {
     show_gaps_internal "$threshold" "$top_n" "true"
 }
 
-# Show files below threshold sorted by uncovered lines
+# Show files below threshold sorted by missed regions
 show_gaps() {
     local threshold="$1"
     local top_n="$2"
@@ -150,7 +161,7 @@ show_gaps() {
     ensure_coverage_data "$skip_tests"
 
     echo ""
-    echo -e "${BOLD}Files below ${threshold}% coverage (sorted by uncovered lines):${NC}"
+    echo -e "${BOLD}Files below ${threshold}% region coverage (sorted by missed regions):${NC}"
     echo ""
     show_gaps_internal "$threshold" "$top_n" "false"
 }
@@ -192,9 +203,9 @@ show_gaps_internal() {
             fi
 
             if [[ "$compact" == "true" ]]; then
-                printf "  ${pct_color}%5.1f%%${NC}  %4d uncovered  %s\n" "$pct" "$missed" "$file"
+                printf "  ${pct_color}%5.1f%%${NC}  %4d missed regions  %s\n" "$pct" "$missed" "$file"
             else
-                printf "${pct_color}%6.2f%%${NC}  %5d uncovered  %s\n" "$pct" "$missed" "$file"
+                printf "${pct_color}%6.2f%%${NC}  %5d missed regions  %s\n" "$pct" "$missed" "$file"
             fi
         done
 
@@ -252,7 +263,7 @@ show_file() {
         local pct missed
         pct=$(echo "$file_summary" | awk '{print $4}')
         missed=$(echo "$file_summary" | awk '{print $3}')
-        echo -e "${DIM}Coverage: $pct ($missed lines uncovered)${NC}"
+        echo -e "${DIM}Region coverage: $pct ($missed regions missed)${NC}"
     fi
 }
 
@@ -265,10 +276,10 @@ generate_html() {
 
     if [[ "$skip_tests" != "true" ]]; then
         echo "Running tests with coverage instrumentation..."
-        cargo llvm-cov --workspace --all-features --locked --html --output-dir "$COVERAGE_DIR"
+        cargo llvm-cov --workspace --all-features --locked --ignore-filename-regex "$EXCLUDE_REGEX" --html --output-dir "$COVERAGE_DIR"
     else
         echo "Generating HTML from cached data..."
-        cargo llvm-cov --workspace --all-features --locked --html --output-dir "$COVERAGE_DIR" --no-run
+        cargo llvm-cov --workspace --all-features --locked --ignore-filename-regex "$EXCLUDE_REGEX" --html --output-dir "$COVERAGE_DIR" --no-run
     fi
 
     echo -e "${GREEN}HTML report generated at: $COVERAGE_DIR/html/index.html${NC}"
@@ -295,7 +306,7 @@ generate_lcov() {
     if [[ "$skip_tests" != "true" ]]; then
         echo "Running tests with coverage instrumentation..."
     fi
-    cargo llvm-cov --workspace --all-features --locked --lcov --output-path "$COVERAGE_DIR/lcov.info"
+    cargo llvm-cov --workspace --all-features --locked --ignore-filename-regex "$EXCLUDE_REGEX" --lcov --output-path "$COVERAGE_DIR/lcov.info"
 
     echo -e "${GREEN}LCOV report generated at: $COVERAGE_DIR/lcov.info${NC}"
 }
@@ -308,7 +319,7 @@ generate_json() {
     if [[ "$skip_tests" != "true" ]]; then
         echo "Running tests with coverage instrumentation..."
     fi
-    cargo llvm-cov --workspace --all-features --locked --json --output-path "$COVERAGE_DIR/coverage.json"
+    cargo llvm-cov --workspace --all-features --locked --ignore-filename-regex "$EXCLUDE_REGEX" --json --output-path "$COVERAGE_DIR/coverage.json"
 
     echo -e "${GREEN}JSON report generated at: $COVERAGE_DIR/coverage.json${NC}"
 }

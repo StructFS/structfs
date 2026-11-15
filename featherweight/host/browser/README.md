@@ -158,7 +158,8 @@ table is regenerated with
 
 ## Hosting support boundary
 
-The 0.4 native core-Wasm recoverable-host API is not implemented by this adapter.
+The native core-Wasm recoverable-host API (`CoreWasmBlock::start_sync`/
+`start_async`, introduced in 0.4) is not implemented by this host.
 It does not advertise host-state recovery or arbitrary ExecutionPolicy support.
 Its existing documented execution/teardown contract remains separate. Matching
 core import signatures is not a claim that native scheduling and limit policies

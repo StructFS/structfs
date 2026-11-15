@@ -121,8 +121,9 @@ stock binaries.
 The protocol error taxonomy maps per spec 09: `not_found`/`no_route`→`ENOENT`,
 `forbidden`→`EACCES`/`ENOTCAPABLE`, `unavailable`→`EAGAIN`,
 `timeout`→`ETIMEDOUT`, `conflict`→`EEXIST`, cancellation→`EINTR`,
-`invalid_path`/`invalid_argument`→`EINVAL`, resource limits and unmapped
-store errors→`EIO`.
+`invalid_path`/`invalid_argument`→`EINVAL`, a store's `resource_limit`→`ENOSPC`
+(a configured limit, not a transient one: that is `unavailable`/`EAGAIN`),
+codec decode limits and unmapped store errors→`EIO`.
 
 Two file-descriptor errnos come from the shim itself rather than the
 table: every file is bounded by a size cap (64 MiB by default,

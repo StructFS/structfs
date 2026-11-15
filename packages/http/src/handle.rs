@@ -141,9 +141,10 @@ mod tests {
         assert_ne!(RequestState::Pending, RequestState::Complete);
     }
 
-    /// The wire form must be byte-identical to what the deleted
-    /// `SerializableReference`/`SerializableTypeInfo` pair produced, so
-    /// existing handle readers keep parsing.
+    /// The wire form must stay byte-identical to 0.4's (which serialized
+    /// through the `SerializableReference`/`SerializableTypeInfo` pair,
+    /// removed in 0.5 in favour of `Reference` itself), so existing handle
+    /// readers keep parsing.
     #[test]
     fn request_status_wire_form_is_unchanged() {
         assert_eq!(

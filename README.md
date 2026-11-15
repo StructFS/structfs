@@ -8,25 +8,31 @@ read/write interface.
 
 ## Library quickstart
 
-**0.4.0** is published for every workspace crate (see
+**0.4.0** is the latest published release of every `structfs-*` and
+`featherweight*` crate (namecode is versioned separately; see
 [registry status](docs/release-status.md)). This checkout is **0.5.0**
 (not yet published), a breaking release guided by the
-[2026-09-17 code audit](docs/code-audit-2026-09-17.md); its renames are in the
-[0.5 migration guide](docs/migration-0.5.md). See also the
+[2026-09-17 code audit](docs/code-audit-2026-09-17.md); its breaking changes
+are in the [0.5 migration guide](docs/migration-0.5.md). See also the
 [0.4 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md)
 and [platform matrix](https://github.com/StructFS/structfs/blob/main/docs/platforms.md).
 
-The quickstart targets this checkout's 0.5.0 line, which is not yet published
-to crates.io; until it is, point the dependency at this repository (a `path`
-or `git` dependency):
+The quickstart targets this checkout's 0.5.0 line. It is not on crates.io
+yet, so depend on this repository with a `git` (or local `path`) dependency:
 
 ```toml
 [dependencies]
-structfs = "0.5.0"
+structfs = { git = "https://github.com/StructFS/structfs" }
+# or, from a local checkout:
+# structfs = { path = "../structfs/packages/structfs" }
 ```
 
-The published 0.4.0 release used the older feature names:
-`structfs = { version = "0.4.0", features = ["json"] }`.
+The published 0.4.0 release (crates.io) uses the older feature names:
+
+```toml
+[dependencies]
+structfs = { version = "0.4.0", features = ["json"] }
+```
 
 ```rust
 use structfs::{path, MemoryStore, Reader, Record, Value, Writer};
@@ -43,10 +49,13 @@ Default features expose only the core contract. On this 0.5 line the facade's
 features are `async`, `typed`, `persist`, `net` (portable HTTP schema),
 `net-blocking`, `net-streaming`, `os`, `service` (portable handles and
 `Page`), `service-runtime` and `state` (which includes capability profiles);
-`full` enables them all. Each feature adds a module of the same
-name (`structfs::typed`, `structfs::persist`, …), and the 0.4 feature/module
-names `serde`, `json`, `http` and `sys` are gone so that `use structfs::*`
-no longer shadows those crates. See the
+`full` enables them all. `typed`, `persist`, `net`, `os`, `service` and
+`state` each add a module of the same name (`structfs::typed`,
+`structfs::persist`, …); `async` adds the async traits at the root, and
+`net-blocking`, `net-streaming` and `service-runtime` widen an existing
+module. The 0.4 features `serde`, `json`, `http`, `http-streaming`, `sys`
+and `profiles` are gone (the old module names no longer shadow the
+`serde` crate and friends under `use structfs::*`). See the
 [facade README](packages/structfs/README.md) for the full table and the
 [0.5 migration guide](docs/migration-0.5.md) for the old-to-new mapping.
 Rust 1.96+ is supported. Higher-level consistency, persistence, observation and
@@ -80,7 +89,7 @@ cargo run -p structfs-repl
 - **System primitives**: Access OS functionality (env, time, fs, proc, random) through paths
 - **Interactive REPL**: Explore stores with syntax highlighting and tab completion
 - **Registers**: Store command output and dereference paths with `@name` and `*@name`
-- **Vi mode support**: `--vi`/`--emacs`, then `STRUCTFS_EDIT_MODE`, then a vi-family `EDITOR`/`VISUAL`, then `.inputrc`
+- **Vi mode support**: `--vi`/`--emacs`, then `STRUCTFS_EDIT_MODE`, then the inputrc's `set editing-mode`, then a vi-family `EDITOR`/`VISUAL`
 
 ## Packages
 
@@ -94,7 +103,7 @@ cargo run -p structfs-repl
 | `structfs-core-store` | Core traits (`Reader`, `Writer`, `Path`, `Value`) and mount system |
 | `structfs-serde-store` | Serde integration for typed access |
 | `structfs-json-store` | Durable snapshot (`BackedStore`) and append-log (`LogStore`) stores |
-| `structfs-http` | HTTP client store and broker for arbitrary requests |
+| `structfs-http` | Portable HTTP schema; native client store and sync/background request brokers (`blocking`), async streaming executor (`streaming`) |
 | `structfs-sys` | OS primitives (environment, time, filesystem, process, random) |
 | `structfs-repl` | Interactive REPL with the `structfs` binary |
 | `featherweight-runtime` | Strawman Isotope runtime: blocks, assemblies, namespaces, and the `/iso` store over StructFS |

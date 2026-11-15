@@ -1,5 +1,9 @@
 # Plan: Make Meta the Canonical Interface for FsStore
 
+> **Status: open.** Not implemented: `handles/{id}/position`,
+> `handles/{id}/meta` and `handles/{id}/close` still exist alongside
+> `meta/handles/{id}/...` (`packages/sys/src/fs/handles.rs`).
+
 This plan addresses the concision problem identified in the current FsStore
 implementation: there are multiple ways to perform the same action. Per
 representation.md, "a StructFS interface is concise if there is one and only

@@ -4,7 +4,7 @@ The `scripts/coverage.sh` script provides tools for analyzing test coverage in S
 
 ## Integration with Quality Gates
 
-When `./scripts/quality_gates.sh` fails on coverage, it outputs debugging instructions directing you to use this script. The quality gates exclude intentionally untestable files:
+When `./scripts/quality_gates.sh` fails on coverage, it outputs debugging instructions directing you to use this script. The quality gates exclude intentionally untestable files, and this script applies the same exclusions (its `EXCLUDED_FILES` list is kept in sync with the gate's), so its totals match the gate's:
 - `packages/repl/src/host/terminal.rs` (real terminal I/O)
 - `packages/repl/src/lib.rs` (entry point)
 - `packages/repl/src/main.rs` (entry point)
@@ -34,7 +34,7 @@ When `./scripts/quality_gates.sh` fails on coverage, it outputs debugging instru
 ./scripts/coverage.sh
 ```
 
-Shows overall coverage percentage and the top 10 files with the most uncovered lines. Files are color-coded:
+Shows overall region coverage and the top 10 files with the most missed regions. Files are color-coded:
 - **Green**: At or above target (95%)
 - **Yellow**: Between 80-95%
 - **Red**: Below 80%
@@ -48,7 +48,7 @@ Shows overall coverage percentage and the top 10 files with the most uncovered l
 ./scripts/coverage.sh gaps -n 5       # Top 5 only
 ```
 
-Lists all files below the threshold (default 95%), sorted by number of uncovered lines. This helps prioritize where to add tests for maximum impact.
+Lists all files below the threshold (default 95% region coverage), sorted by number of missed regions. This helps prioritize where to add tests for maximum impact.
 
 ### file
 
@@ -134,7 +134,7 @@ Generate machine-readable coverage reports for CI integration.
 
 The coverage percentage shown is **region coverage** (code regions executed vs total). This is more granular than line coverage and accounts for branches within lines.
 
-Files with 0% coverage that are intentionally untestable (like `terminal.rs` for real terminal I/O) should be excluded from coverage targets in CI.
+Files that are intentionally untestable (like `terminal.rs` for real terminal I/O) are excluded from both the gate and this script; add a new one to `EXCLUDED_FILES` in both scripts.
 
 ## How It Works
 

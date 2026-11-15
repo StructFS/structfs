@@ -46,6 +46,11 @@ pub fn errno_from_error(error: &Error) -> Errno {
         Error::Conflict { .. } => errno::EXIST,
         Error::Cancelled { .. } => errno::INTR,
         Error::Path(_) | Error::InvalidArgument { .. } => errno::INVAL,
+        // A configured limit was hit: not transient (that is `Overloaded`,
+        // EAGAIN), so ENOSPC. File writes past the size cap map to EFBIG
+        // at the call site (`fd_write`), where the limit is known to be a
+        // file size.
+        Error::ResourceLimit { .. } => errno::NOSPC,
         _ => errno::IO,
     }
 }
@@ -1021,9 +1026,30 @@ mod tests {
             errno::INVAL
         );
         assert_eq!(
+            errno_from_error(&Error::resource_limit("full")),
+            errno::NOSPC
+        );
+        assert_eq!(
             errno_from_error(&Error::store("s", "op", "weird")),
             errno::IO
         );
+    }
+
+    #[test]
+    fn non_byte_file_writes_are_invalid_arguments() {
+        let mut files = MemFiles::new();
+        let err = files
+            .write(&path!("f"), Record::parsed(Value::Integer(1)))
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+        assert_eq!(errno_from_error(&err), errno::INVAL);
+        // Append and positioned writes need bytes; Null is not a payload.
+        for target in [path!("f/append"), path!("f/at/0")] {
+            let err = files
+                .write(&target, Record::parsed(Value::Null))
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+        }
     }
 
     #[test]

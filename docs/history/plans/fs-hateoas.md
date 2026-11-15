@@ -1,5 +1,11 @@
 # Plan: HATEOAS Refactor for FsStore
 
+> **Status: implemented**, except Phase 3 (paginating the `handles`
+> listing), which was not done. The root listing, the `{items: [Reference]}`
+> handle collection, and the `meta/` action descriptors are in
+> `packages/sys/src/fs.rs` and `packages/sys/src/fs/meta.rs`. Kept as a
+> historical record.
+
 This plan describes refactoring FsStore to follow hypermedia principles using
 the reference pattern. Clients discover state transitions by following
 references in responses, not by constructing paths from out-of-band knowledge.

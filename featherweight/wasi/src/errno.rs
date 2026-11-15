@@ -15,6 +15,9 @@ pub const INTR: Errno = 27;
 pub const INVAL: Errno = 28;
 pub const IO: Errno = 29;
 pub const NOENT: Errno = 44;
+/// No space left: a store refused the operation at a configured resource
+/// limit (`resource_limit`). A file write past the size cap is `FBIG`.
+pub const NOSPC: Errno = 51;
 pub const NOSYS: Errno = 52;
 pub const NOTSUP: Errno = 58;
 /// Value too large: a file offset is not representable (seek arithmetic).

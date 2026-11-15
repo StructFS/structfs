@@ -9,10 +9,18 @@ candidate. It builds on the first letter's work; publication remains separate.
 > (`structfs_service::handles`), and owner supervision moved into
 > `HandleStore` itself (`HandleConfig::with_owner`, or an owner-bound caller).
 > `close_wait`/`close_complete` and `SupervisedProtocol` are gone; the owner
-> runs `close` then `HandleProtocol::join`. The semantics below — early
-> inaccessibility, shared waits for repeated releases, tombstones until the
-> owner reports completion, the open-time registration handoff, panic
-> reporting — are unchanged. See [migration-0.5](../migration-0.5.md).
+> runs `close` then `HandleProtocol::join`. Early inaccessibility, shared
+> waits for repeated releases of a supervised handle, the open-time
+> registration handoff and panic reporting carry over. Tombstones changed:
+> an unsupervised release now removes its entry at once and its future owns
+> the join (a dropped future hands the join to the store, which
+> `HandleStore::join` awaits), so no tombstone is left per abandoned
+> release; only a supervised handle's entry stays, inaccessible, until its
+> owner reports the cleanup finished. The paragraphs below describe the 0.4
+> candidate, not the current API: read `close_wait`/`close_complete` as
+> `join`, and `SupervisedProtocol` as `HandleConfig::with_owner`. See
+> [migration-0.5](../migration-0.5.md) and the CHANGELOG's *service*
+> entries.
 
 `HandleStore` makes a released handle inaccessible immediately and requests
 `HandleProtocol::close` once. The Null-write future then awaits `close_wait`.
@@ -21,7 +29,8 @@ not undo release. Pending or failed releases retain tombstones; successful waits
 remove them. Protocols can expose `close_complete` so the next operation reaps
 completed abandoned tombstones. The conservative default does not infer completion.
 
-`structfs_service::SupervisedProtocol` provides the concrete ownership integration.
+In the 0.4 candidate, `structfs_service::SupervisedProtocol` (removed in 0.5;
+see the note above) provided the concrete ownership integration.
 It reserves a cleanup registration before invoking the inner protocol's open,
 uses that registration's cancellation token for parked reads, and runs inner
 close followed by the supplied producer-join callback under the existing owner.

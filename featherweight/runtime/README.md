@@ -76,8 +76,17 @@ assert_eq!(
     assembly.read(path!("users/alice")).await?,
     Some(Value::from("hi")),
 );
+// Stop the blocks and join their tasks before the runtime goes away: a
+// native block left running keeps the Tokio runtime from dropping.
+let report = assembly.shutdown(std::time::Duration::from_secs(5)).await;
+assert!(report.complete());
 # Ok(()) }
 ```
+
+Dropping the last `Arc<AssemblyInstance>` without `shutdown` still requests
+an immediate shutdown of its blocks, but does not wait for them: their tasks
+are joined in the background under the runtime's cleanup supervisor. Call
+`shutdown(timeout)` to wait and get the `ShutdownReport`.
 
 A failed `instantiate` leaves nothing behind: blocks it already created,
 nested assemblies and started blocks included, are shut down and

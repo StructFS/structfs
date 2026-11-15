@@ -581,14 +581,14 @@ impl IsoSurface {
             ["timers"] => {
                 // A wall-clock timer delivers from a tokio task no turn
                 // governs — arrival order would be the host's, not the
-                // seed's. Refused loudly rather than quietly racy.
+                // seed's. Refused loudly rather than quietly racy, as a
+                // `Conflict`: the request is well formed, but does not fit
+                // the runtime's current (simulated) mode.
                 if self.cell.simulated() {
-                    return Err(Error::store(
-                        "iso",
-                        "timers",
-                        "mailbox timers are not supported under deterministic \
-                         simulation: their delivery order would be wall-clock, \
-                         not seeded",
+                    return Err(Error::conflict(
+                        "iso timers: mailbox timers are not supported under \
+                         deterministic simulation: their delivery order would \
+                         be wall-clock, not seeded",
                     ));
                 }
                 let Value::Map(ref map) = value else {
@@ -621,7 +621,9 @@ impl IsoSurface {
                 if !value.is_null() {
                     return Err(Error::invalid_argument("timers accept only Null (cancel)"));
                 }
-                if let Ok(id) = id.parse::<u64>() {
+                // Only the canonical spelling names a timer: `timers/01`
+                // is no timer, so it cancels nothing.
+                if let Some(id) = structfs_core_store::PathComponent::id_of(id) {
                     if let Some(task) = self
                         .timers
                         .lock()
@@ -919,6 +921,56 @@ mod tests {
             .await
             .unwrap()
             .map(|r| r.as_value().unwrap().clone())
+    }
+
+    /// Under simulation a wall-clock timer is refused as a `Conflict` with
+    /// the runtime's mode, not as a stringly store error.
+    #[tokio::test]
+    async fn simulated_timers_are_refused_as_conflict() {
+        let mut cell = BlockCell::new("test", FailurePolicy::FailFast);
+        cell.attach_simulation("test", crate::turnstile::Turnstile::new(7));
+        let cell = Arc::new(cell);
+        let iso = IsoSurface::new(IsoConfig {
+            cell: cell.clone(),
+            log: Arc::new(StderrLog),
+            stdio: Arc::new(NullStdio),
+            env: Arc::new(BTreeMap::new()),
+            args: Arc::new(Vec::new()),
+            proc: None,
+            handle: tokio::runtime::Handle::current(),
+            sources: crate::determinism::Determinism::Live.sources_for("test"),
+            capabilities: Vec::new(),
+            calls: crate::CallBudget::shared(Default::default()),
+            execution: None,
+        });
+        let value = Value::Map(BTreeMap::from([("ms".into(), Value::Integer(1))]));
+        let err = iso.write(&path!("timers"), value).await.unwrap_err();
+        assert!(matches!(err, Error::Conflict { .. }), "{err}");
+    }
+
+    /// A timer is addressed only by its canonical id: `timers/01` is no
+    /// timer, so writing Null there leaves timer 1 pending.
+    #[tokio::test]
+    async fn only_the_canonical_timer_id_cancels() {
+        let (cell, iso) = surface();
+        let value = Value::Map(BTreeMap::from([
+            ("ms".into(), Value::Integer(60000)),
+            ("tag".into(), Value::from("tick")),
+        ]));
+        let timer = iso.write(&path!("timers"), value).await.unwrap();
+        let id = timer[1].to_string();
+        let padded = path!("timers").join(&Path::from_components(vec![format!("0{id}")]));
+        iso.write(&padded, Value::Null).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(cell.events.usage().calls, 1, "a padded id cancelled");
+        iso.write(&timer, Value::Null).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while cell.events.usage().calls != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

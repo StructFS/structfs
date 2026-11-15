@@ -8,7 +8,8 @@ set -euo pipefail
 
 MIN_COVERAGE=90
 
-# Files that are intentionally untestable (real I/O, entry points)
+# Files that are intentionally untestable (real I/O, entry points). Keep in
+# sync with EXCLUDED_FILES in coverage.sh.
 EXCLUDED_FILES=(
     "packages/repl/src/host/terminal.rs"
     "packages/repl/src/lib.rs"
@@ -120,7 +121,7 @@ else
                 pct = $4
                 gsub(/%/, "", pct)
                 if (pct + 0 < threshold + 0) {
-                    printf "  %6s  %4d uncovered  %s\n", pct "%", missed, file
+                    printf "  %6s  %4d missed regions  %s\n", pct "%", missed, file
                 }
             }' | sort -t'%' -k1 -n | head -10
         echo ""

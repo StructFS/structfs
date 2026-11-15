@@ -1,5 +1,9 @@
 # Implementation Plan: FsStore Meta Lens
 
+> **Status: implemented.** The `meta/` lens lives in
+> `packages/sys/src/fs/meta.rs` (the module split replaced the single
+> `fs.rs` this plan names). Kept as a historical record.
+
 This plan describes adding meta lens support to `packages/sys/src/fs.rs`.
 
 ## Overview

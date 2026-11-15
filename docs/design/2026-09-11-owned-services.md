@@ -143,8 +143,10 @@ terminal status atomically. `done` becomes true only when that page reaches the
 finished tail's end. Finish preserves readable entries; release/owner close
 clears them and wakes parked readers. Cancellation also wakes a parked read.
 Limits describe retained payload capacity and logical metadata, not allocator
-RSS. The older unbounded `structfs-handles::TailLog` remains a compatibility API;
-new application operation/result surfaces should use the bounded owned API.
+RSS. (As written for 0.4: "The older unbounded `structfs-handles::TailLog`
+remains a compatibility API." Superseded — 0.5 removed `TailLog` and retired
+`structfs-handles`; see the note above. `OwnedTail` is the only tail, and new
+application operation/result surfaces use it.)
 
 ## Featherweight integration
 

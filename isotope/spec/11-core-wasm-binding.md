@@ -80,7 +80,7 @@ binding natively:
 | `-5` | deadline exceeded | `ETIMEDOUT` |
 | `-6` | cancelled (interrupted parked read) | `EINTR` |
 | `-7` | invalid path | `EINVAL` |
-| `-8` | resource limit | — |
+| `-8` | resource limit | `ENOSPC` (a codec's decode limit: `EIO`) |
 | `-9` | other store/codec error | `EIO` |
 | `-10` | invalid argument (the request is malformed independent of store state) | `EINVAL` |
 

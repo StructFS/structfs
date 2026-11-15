@@ -418,13 +418,7 @@ CLAUDE.md's "prefer typed variants" rule is not followed at the seams:
 ## Resolution notes (0.5 cleanup)
 
 The 0.5 cleanup (see [CHANGELOG](../CHANGELOG.md) and
-[migration-0.5](migration-0.5.md)) acted on most of the list above. These
-recommendations were deliberately not followed:
-
-- **`Profiled` not moved into `service`.** With `profiles` merged into
-  `state`, it lives at `structfs_state::profiles::Profiled` (behind state's
-  `service` feature): it validates and serves `Declaration`s, which are state's
-  schema, and `service` does not depend on `state`.
+[migration-0.5](migration-0.5.md)) acted on most of the list above.
 
 The substrate consolidation (recommendation 7) was carried out after the
 first round: `handles` is `structfs_service::handles` (portable with the
@@ -434,14 +428,34 @@ budgets, typed faults, random ids, call context, ageing and owner-supervised
 cleanup (retiring `SupervisedProtocol` and the `close_wait`/`close_complete`
 hooks), state's outstanding handles are a `HandleStore`, and `service::Page`
 is the one page envelope.
+
+These recommendations were deliberately not followed, or were carried out
+differently:
+
+- **`Profiled` not moved into `service`.** With `profiles` merged into
+  `state`, it lives at `structfs_state::profiles::Profiled` (behind state's
+  `runtime` feature): it validates and serves `Declaration`s, which are state's
+  schema, and `service` does not depend on `state`.
+- **No single `HttpExecutor` seam.** Recommendation 8 asked for one execution
+  trait; 0.5 has two, split by execution model: `BlockingHttpExecutor`
+  (`structfs_http::executor`, `blocking` feature, used by the client store and
+  both brokers) and `AsyncHttpExecutor` (`structfs_http::streaming`,
+  `streaming` feature). Both return the typed `structfs_http::Error` instead of
+  `String`, and the background broker now runs through
+  `BlockingHttpExecutor` rather than a bare fn pointer.
+- **Wasmtime is not fully gone from the runtime's public surface.** The
+  public `Engine`/`Config`/`Store` signatures were removed from the documented
+  API, but `featherweight_runtime::adapter` is a `#[doc(hidden)]` module that
+  re-exports `wasmtime` and exposes engine hooks typed in Wasmtime, so binding
+  adapters (`featherweight-component`) share the core binding's metering
+  policy and link the exact engine release. It is outside the semver contract.
+  The exact `=48.0.1` pin lives only in the `fw` binary's manifest; the
+  libraries depend on `48.0.1` (caret).
 - **`OverlayStore` keeps `Err(NoRoute)`** for unrouted paths; this is now
   documented on the type and in the `Reader::read` contract.
 - **Per-call owned-wrapper allocation kept.** `Client::call` wraps the provider
   in one `Arc<OwnedService>` per `owned_by` owner per call; removing it is low
   value next to the call itself.
-- **`json_to_value` stays infallible.** Every parsed JSON DOM value has a
-  `Value` form (an unrepresentable `arbitrary_precision` number falls back to
-  the nearest finite `f64` or its literal string).
 - **`read_children_typed` is sync-only.** The async and detached reader traits
   have no child enumeration to build it on.
 - **namecode `encode` is not idempotent.** Encoding every `_N_`-prefixed input
@@ -455,3 +469,20 @@ is the one page envelope.
   `path_serde::components`.
 - **`OwnerHandle::child` kept.** It is the only constructor for nested owner
   scopes (and the only producer of `ResourceKind::Child`).
+- **`BackgroundHttpBrokerStore` still panics inside a Tokio runtime.** It owns
+  a small Tokio runtime and `block_on`s its handle store from the calling
+  thread, and the blocking reqwest client it builds panics if constructed
+  inside a runtime. Both are documented on the type (`# Runtime constraints`)
+  and on its constructors (`# Panics`); async callers use the handle store or
+  `streaming::AsyncHttpExecutor` directly. Making it runtime-agnostic would
+  mean a second, async broker surface, which 0.5 does not add.
+- **Dropping an `AssemblyInstance` requests shutdown but does not join.** The
+  last handle's drop asks every block (nested and spawned assemblies
+  included) to stop immediately and joins their tasks in the background
+  under the runtime's cleanup supervisor; it cannot wait in `Drop`.
+  `AssemblyInstance::shutdown(timeout)` remains the way to wait and get a
+  `ShutdownReport`.
+- **ResourceLimit maps to `ENOSPC` in the WASI shim**, not to a new errno per
+  limit kind: the shim cannot tell which limit a store hit, except on
+  `fd_write`, where a file-size limit is `EFBIG`. Codec decode limits stay
+  `EIO`.

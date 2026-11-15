@@ -9,14 +9,18 @@ read/write interface.
 ## Library quickstart
 
 This README describes **0.5.0**, which is not yet published (0.4.0 is the
-published release); until it is, depend on this repository by `path` or `git`.
+published release, with the older feature names); until it is, depend on this
+repository by `git` or `path`.
 See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md)
 and [platform matrix](https://github.com/StructFS/structfs/blob/main/docs/platforms.md).
 
 ```toml
 [dependencies]
-structfs = { version = "0.5.0", features = ["persist"] }
+structfs = { git = "https://github.com/StructFS/structfs", features = ["persist"] }
 ```
+
+Once 0.5.0 is on crates.io this becomes
+`structfs = { version = "0.5.0", features = ["persist"] }`.
 
 The `path!` macro expands hygienically through the facade, so no direct
 `structfs-core-store` dependency is needed.

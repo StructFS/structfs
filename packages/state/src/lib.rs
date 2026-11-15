@@ -305,8 +305,19 @@ pub struct Projection {
     pub token: Token,
     root: Option<Value>,
 }
+/// The array index a snapshot path component spells: only the canonical
+/// decimal (`1`, never `01`), as every StructFS index is addressed.
+#[cfg_attr(not(feature = "runtime"), allow(dead_code))]
+fn index_of(component: &str) -> Option<usize> {
+    structfs_core_store::PathComponent::id_of(component).and_then(|n| usize::try_from(n).ok())
+}
+
 impl Projection {
-    pub fn from_nodes(token: Token, nodes: Vec<Node>) -> Result<Self, Fault> {
+    /// Assemble a projection from a snapshot's nodes (parents first). Used
+    /// by the client; crate-private so the public surface builds
+    /// projections only from fetched snapshots.
+    #[cfg_attr(not(feature = "runtime"), allow(dead_code))]
+    pub(crate) fn from_nodes(token: Token, nodes: Vec<Node>) -> Result<Self, Fault> {
         let mut root = None;
         for node in nodes {
             if node.path.len() > 64 {
@@ -329,7 +340,7 @@ impl Projection {
             for component in &node.path[..node.path.len() - 1] {
                 parent = match parent {
                     Value::Map(m) => m.get_mut(component),
-                    Value::Array(a) => component.parse::<usize>().ok().and_then(|i| a.get_mut(i)),
+                    Value::Array(a) => index_of(component).and_then(|i| a.get_mut(i)),
                     _ => None,
                 }
                 .ok_or_else(|| Fault::Invalid {
@@ -345,7 +356,7 @@ impl Projection {
                         });
                     }
                 }
-                Value::Array(a) if key.parse::<usize>().ok() == Some(a.len()) => a.push(node.value),
+                Value::Array(a) if index_of(key) == Some(a.len()) => a.push(node.value),
                 _ => {
                     return Err(Fault::Invalid {
                         message: "invalid snapshot node".into(),
@@ -370,5 +381,61 @@ impl structfs_core_store::Reader for Projection {
             .and_then(|v| v.get(p))
             .cloned()
             .map(structfs_core_store::Record::parsed))
+    }
+}
+
+#[cfg(test)]
+mod projection_tests {
+    use super::*;
+
+    fn node(path: &[&str], value: Value) -> Node {
+        Node {
+            path: path.iter().map(|c| c.to_string()).collect(),
+            value,
+        }
+    }
+
+    /// Array elements are addressed only by canonical decimal indices: a
+    /// snapshot spelling `01` (or a padded parent) is invalid, not index 1.
+    #[test]
+    fn snapshot_array_indices_are_canonical() {
+        let token = Token::new("e", 1);
+        let root = || node(&[], Value::Array(Vec::new()));
+        let ok = Projection::from_nodes(
+            token.clone(),
+            vec![
+                root(),
+                node(&["0"], Value::Integer(0)),
+                node(&["1"], Value::Array(Vec::new())),
+                node(&["1", "0"], Value::Integer(10)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            ok.root(),
+            Some(&Value::Array(vec![
+                Value::Integer(0),
+                Value::Array(vec![Value::Integer(10)]),
+            ]))
+        );
+        let padded_leaf = vec![
+            root(),
+            node(&["0"], Value::Integer(0)),
+            node(&["01"], Value::Integer(1)),
+        ];
+        assert!(matches!(
+            Projection::from_nodes(token.clone(), padded_leaf),
+            Err(Fault::Invalid { .. })
+        ));
+        let padded_parent = vec![
+            root(),
+            node(&["0"], Value::Integer(0)),
+            node(&["1"], Value::Array(Vec::new())),
+            node(&["01", "0"], Value::Integer(10)),
+        ];
+        assert!(matches!(
+            Projection::from_nodes(token, padded_parent),
+            Err(Fault::Invalid { .. })
+        ));
     }
 }

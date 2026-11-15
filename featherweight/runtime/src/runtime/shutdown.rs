@@ -274,6 +274,99 @@ mod tests {
         assert!(kept.shutdown(Duration::from_secs(2)).await.complete());
     }
 
+    /// A native block that parks on its mailbox until shutdown, flagging
+    /// when its run starts and when it ends (however it ends).
+    struct Parker {
+        started: Arc<std::sync::atomic::AtomicBool>,
+        stopped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for SetOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    impl crate::NativeBlock for Parker {
+        fn run(
+            &mut self,
+            ns: &mut crate::Namespace,
+        ) -> std::result::Result<(), structfs_core_store::Error> {
+            let _stopped = SetOnDrop(self.stopped.clone());
+            self.started
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            // Never called upon: the block only parks until shutdown.
+            crate::native::serve_only_requests(ns, |_, _| structfs_core_store::Value::Null)
+        }
+    }
+
+    /// Poll `flag` for up to `limit`.
+    fn wait_for(flag: &std::sync::atomic::AtomicBool, limit: Duration) -> bool {
+        let start = std::time::Instant::now();
+        while start.elapsed() < limit {
+            if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Dropping the last handle without `shutdown` stops the blocks (a
+    /// native block parked on the blocking pool would otherwise keep the
+    /// Tokio runtime from ever dropping) and releases their registrations.
+    #[test]
+    fn dropping_the_last_handle_stops_its_blocks() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut config = RuntimeConfig::new(rt.handle().clone());
+        let (on_start, on_stop) = (started.clone(), stopped.clone());
+        config.register_builtin(
+            "parker",
+            Arc::new(move || {
+                Box::new(Parker {
+                    started: on_start.clone(),
+                    stopped: on_stop.clone(),
+                }) as Box<dyn crate::NativeBlock>
+            }),
+        );
+        let runtime = Runtime::new(config);
+        let def = AssemblyDef::from_str(
+            r#"{"assembly": "dropped", "blocks": {"p": "builtin:parker"}, "public": "p"}"#,
+        )
+        .unwrap();
+        let assembly = runtime
+            .instantiate(&def, HashMap::new(), ".".as_ref())
+            .unwrap();
+        assert!(
+            wait_for(&started, Duration::from_secs(5)),
+            "block never ran"
+        );
+        assert!(!stopped.load(std::sync::atomic::Ordering::SeqCst));
+
+        drop(assembly);
+        assert_eq!(runtime.registered_blocks(), 0);
+        assert!(
+            wait_for(&stopped, Duration::from_secs(5)),
+            "a dropped assembly's block kept running"
+        );
+
+        drop(runtime);
+        let start = std::time::Instant::now();
+        rt.shutdown_timeout(Duration::from_secs(5));
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "the Tokio runtime waited on a block task"
+        );
+    }
+
     /// A nested assembly's public cell is also the parent's cell for the
     /// nesting block: the tree lists it once.
     #[tokio::test(flavor = "multi_thread")]

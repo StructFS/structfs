@@ -158,7 +158,8 @@ The protocol error types (spec 06) map onto errno for shim layers:
 | `conflict` | `EEXIST` |
 | cancellation (a released handle / interrupted parked read) | `EINTR` |
 | `invalid_path`, `invalid_argument` | `EINVAL` |
-| `resource_limit`, `store_error` | `EIO` |
+| `resource_limit` | `ENOSPC` (a write past a file's size cap: `EFBIG`) |
+| `store_error` | `EIO` |
 
 Cancellation-fails-reads is exactly the interrupted-syscall semantic.
 

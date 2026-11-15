@@ -21,6 +21,7 @@ title: Implementations
   <div class="impl-install">
     <h3>Use as a library</h3>
     <pre><code>cargo add structfs</code></pre>
+    <p class="concept-detail">That installs the published 0.4.0 release. The repository carries 0.5.0, which is not yet on crates.io; the packages and features below describe it.</p>
   </div>
 
   <div class="impl-links">
@@ -50,24 +51,28 @@ title: Implementations
       <p><code>structfs-serde-store</code>: typed access (<code>read_typed</code>/<code>write_typed</code>) on any store, and the transport codecs — JSON, CBOR, and FlexBuffers, all equivalent-tier.</p>
     </div>
     <div class="consequence-card">
-      <h3>Handles</h3>
-      <p><code>structfs-handles</code>: the <a href="/patterns/#the-handle-protocol">handle protocol</a> as a primitive — <code>outstanding/{id}</code> scaffolding, atomic tail reads, parking, cancellation. Certified by its own conformance suite.</p>
+      <h3>JSON store</h3>
+      <p><code>structfs-json-store</code>: durable stores — whole-file JSON snapshots behind a pluggable backing, and append-only JSONL <a href="/patterns/#append-logs">append logs</a> with cursor paging and explicit sync acknowledgement. (The in-memory reference store, <code>MemoryStore</code>, lives in the core.)</p>
     </div>
     <div class="consequence-card">
-      <h3>JSON store</h3>
-      <p><code>structfs-json-store</code>: in-memory tree of structured values with optional file persistence and <a href="/patterns/#append-logs">append logs</a>. The default for experimentation.</p>
+      <h3>Service</h3>
+      <p><code>structfs-service</code>: the async substrate. Portable: the <a href="/patterns/#the-handle-protocol">handle protocol</a> as a primitive — <code>outstanding/{id}</code> scaffolding, atomic tail reads, parking, cancellation, byte streams — certified by its own conformance suite. With the <code>runtime</code> feature: scoped service routing, call contexts, owned cleanup, and call admission.</p>
+    </div>
+    <div class="consequence-card">
+      <h3>State</h3>
+      <p><code>structfs-state</code>: revisioned tree state with atomic batches and bounded observation, plus the versioned capability profiles.</p>
     </div>
     <div class="consequence-card">
       <h3>HTTP</h3>
-      <p><code>structfs-http</code>: HTTP client store (reads become GETs, writes become POSTs) and broker store (write queues, read executes).</p>
+      <p><code>structfs-http</code>: the portable HTTP schema, a client store confined below its base URL (reads become GETs, writes become POSTs), and broker stores (write queues, read executes).</p>
     </div>
     <div class="consequence-card">
       <h3>System primitives</h3>
-      <p><code>structfs-sys</code>: environment variables, time, random numbers, process info, filesystem handles: OS functionality as stores.</p>
+      <p><code>structfs-sys</code>: environment variables, time, random numbers, process info, filesystem handles: OS functionality as stores, optionally rooted at a directory.</p>
     </div>
     <div class="consequence-card">
       <h3>Facade</h3>
-      <p><code>structfs</code>: one crate that re-exports the family behind feature flags (<code>serde</code>, <code>json</code>, <code>http</code>, <code>sys</code>, <code>async</code>, <code>full</code>). Start here.</p>
+      <p><code>structfs</code>: one crate that re-exports the family behind feature flags (<code>async</code>, <code>typed</code>, <code>persist</code>, <code>net</code>, <code>net-blocking</code>, <code>net-streaming</code>, <code>os</code>, <code>service</code>, <code>service-runtime</code>, <code>state</code>, <code>full</code>). Start here.</p>
     </div>
   </div>
 </section>
@@ -77,7 +82,7 @@ title: Implementations
   <div class="concept-prose">
     <p class="concept-lead">If everything is a store, what does an operating surface look like?</p>
     <p class="concept-detail"><a href="https://github.com/StructFS/structfs/tree/main/isotope/spec">Isotope</a> is a virtual-OS specification built on the StructFS model: <em>blocks</em> are pico-processes whose entire world is store reads and writes. A block's "syscall surface" is a store at <code>/iso/</code> (identity, time, randomness, stdio, lifecycle), its capabilities are the paths wired into its namespace (unwired paths are denied — reads and writes alike), and serving requests means reading a mailbox path. Assemblies compose blocks the way mounts compose stores, and nest fractally.</p>
-    <p class="concept-detail"><a href="https://github.com/StructFS/structfs/tree/main/featherweight">Featherweight</a> is the strawman runtime that makes the spec concrete: assembly instantiation with capability wiring, a two-function wasm Block ABI (any language that targets wasm can implement it in an afternoon — no bindgen, no component tooling), a WASI compatibility shim layered <em>above</em> the ABI, adapters for WIT components, and a dependency-free browser host that runs the same guest binaries in a Web Worker. The crates are being prepared for release.</p>
+    <p class="concept-detail"><a href="https://github.com/StructFS/structfs/tree/main/featherweight">Featherweight</a> is the strawman runtime that makes the spec concrete: assembly instantiation with capability wiring, a two-function wasm Block ABI (any language that targets wasm can implement it in an afternoon — no bindgen, no component tooling), a WASI compatibility shim layered <em>above</em> the ABI, adapters for WIT components, and a dependency-free TypeScript browser host that runs the same guest binaries in a Web Worker. The <code>featherweight-*</code> crates are published at 0.4.0; the repository carries 0.5.0.</p>
   </div>
 </section>
 
@@ -90,20 +95,23 @@ title: Implementations
   <h3 class="walkthrough-heading">Your first store</h3>
   <div class="concept-exchange">
     <span class="ex-prompt">$</span> structfs<br>
+    <span class="ex-prompt">></span> write /ctx/mounts/data {"type": "memory"}<br>
+    <span class="ex-result">ok</span><br>
+    <br>
     <span class="ex-prompt">></span> write /data/greeting "Hello, World!"<br>
-    <span class="ex-result">Written to: /data/greeting</span><br>
+    <span class="ex-result">ok</span><br>
     <br>
     <span class="ex-prompt">></span> read /data/greeting<br>
     <span class="ex-result">"Hello, World!"</span>
   </div>
   <div class="concept-prose" style="margin-top: 0.75rem;">
-    <p class="concept-detail">A memory store is already mounted at <code>/data</code>. You wrote a string to a path, then read it back. That's the entire interface.</p>
+    <p class="concept-detail">Writing a config to <code>/ctx/mounts/data</code> mounts an in-memory store at <code>/data</code>. You wrote a string to a path, then read it back. That's the entire interface.</p>
   </div>
 
   <h3 class="walkthrough-heading">Structured data</h3>
   <div class="concept-exchange">
     <span class="ex-prompt">></span> write /data/users/alice {"name": "Alice", "email": "alice@example.com"}<br>
-    <span class="ex-result">Written to: /data/users/alice</span><br>
+    <span class="ex-result">ok</span><br>
     <br>
     <span class="ex-prompt">></span> read /data/users/alice<br>
     <span class="ex-result">{"name": "Alice", "email": "alice@example.com"}</span>
@@ -129,27 +137,28 @@ title: Implementations
 
   <h3 class="walkthrough-heading">Mount more stores</h3>
   <div class="concept-exchange">
-    <span class="ex-prompt">></span> write /ctx/mounts/scratch {"type": "memory"}<br>
-    <span class="ex-result">Written to: /ctx/mounts/scratch</span><br>
+    <span class="ex-prompt">></span> write /ctx/mounts/notes {"type": "local", "path": "/tmp/notes.json"}<br>
+    <span class="ex-result">ok</span><br>
     <br>
-    <span class="ex-prompt">></span> write /scratch/temp "ephemeral"<br>
-    <span class="ex-prompt">></span> read /scratch/temp<br>
-    <span class="ex-result">"ephemeral"</span>
+    <span class="ex-prompt">></span> write /notes/todo "ship it"<br>
+    <span class="ex-prompt">></span> read /ctx/mounts<br>
+    <span class="ex-result">{"data": {"type": "memory"}, "notes": {"type": "local", "path": "/tmp/notes.json"}, ...}</span>
   </div>
   <div class="concept-prose" style="margin-top: 0.75rem;">
-    <p class="concept-detail">The mount system itself is a store at <code>/ctx/mounts</code>. Even configuration uses the same interface.</p>
+    <p class="concept-detail">The mount system itself is a store at <code>/ctx/mounts</code>: write a config to mount, read to list, write <code>null</code> to unmount. Even configuration uses the same interface. A <code>local</code> mount persists to a JSON file after every write.</p>
   </div>
 
   <h3 class="walkthrough-heading">HTTP broker</h3>
   <div class="concept-exchange">
-    <span class="ex-prompt">></span> write /ctx/http {"method": "GET", "path": "https://httpbin.org/get"}<br>
-    <span class="ex-result">Written to: /ctx/http/outstanding/0</span><br>
+    <span class="ex-prompt">></span> write /ctx/http_sync {"method": "GET", "path": "https://httpbin.org/get"}<br>
+    <span class="ex-result">ok</span><br>
+    <span class="ex-result">→ /ctx/http_sync/outstanding/0</span><br>
     <br>
-    <span class="ex-prompt">></span> read /ctx/http/outstanding/0<br>
+    <span class="ex-prompt">></span> read /ctx/http_sync/outstanding/0<br>
     <span class="ex-result">{"status": 200, "headers": {...}, "body": {...}}</span>
   </div>
   <div class="concept-prose" style="margin-top: 0.75rem;">
-    <p class="concept-detail">Write queues the request. Read executes it. The <a href="/stores/#the-broker-pattern">broker pattern</a> in action.</p>
+    <p class="concept-detail">Write queues the request. Read executes it. The <a href="/stores/#the-broker-pattern">broker pattern</a> in action. The background broker at <code>/ctx/http</code> starts the request on write instead: reading its handle returns the status, and <code>response/wait</code> parks until the response is ready.</p>
   </div>
 </section>
 
@@ -165,11 +174,13 @@ title: Implementations
         <tr><th>Path</th><th>Store</th></tr>
       </thead>
       <tbody>
-        <tr><td><code>/ctx/http</code></td><td>HTTP broker: queue requests, read responses</td></tr>
-        <tr><td><code>/ctx/http_sync</code></td><td>Synchronous HTTP: blocks until response arrives</td></tr>
-        <tr><td><code>/ctx/sys</code></td><td>OS primitives: env, time, random, process, filesystem</td></tr>
+        <tr><td><code>/ctx/repl</code></td><td>REPL documentation</td></tr>
+        <tr><td><code>/ctx/http</code></td><td>HTTP broker: requests start on background threads; read the handle for status, <code>response/wait</code> for the response</td></tr>
+        <tr><td><code>/ctx/http_sync</code></td><td>Synchronous HTTP broker: reading a handle executes the request and blocks until the response arrives</td></tr>
+        <tr><td><code>/ctx/sys</code></td><td>OS primitives: env, time, random, process, filesystem (unconfined filesystem access)</td></tr>
+        <tr><td><code>/ctx/registers</code></td><td>Registers: session-local named values</td></tr>
         <tr><td><code>/ctx/help</code></td><td>Documentation: aggregates docs from all mounted stores</td></tr>
-        <tr><td><code>/ctx/mounts</code></td><td>Mount configuration: read to list, write to add</td></tr>
+        <tr><td><code>/ctx/mounts</code></td><td>Mount configuration: read to list, write a config to mount, write <code>null</code> to unmount</td></tr>
       </tbody>
     </table>
   </div>
@@ -204,11 +215,11 @@ title: Implementations
   <h3 class="walkthrough-heading">Help</h3>
   <div class="concept-exchange">
     <span class="ex-prompt">></span> read /ctx/help<br>
-    <span class="ex-prompt">></span> read /ctx/help/commands<br>
-    <span class="ex-prompt">></span> read /ctx/help/stores
+    <span class="ex-prompt">></span> read /ctx/help/ctx/http<br>
+    <span class="ex-prompt">></span> read /ctx/help/ctx/repl/commands
   </div>
   <div class="concept-prose" style="margin-top: 0.75rem;">
-    <p class="concept-detail">The help store aggregates documentation from all mounted stores. Mount a new store that provides docs, and they appear in the help tree automatically. Vi mode is detected from your environment (<code>EDITOR=vim</code>, <code>~/.inputrc</code>, or <code>STRUCTFS_EDIT_MODE=vi</code>).</p>
+    <p class="concept-detail">The help store aggregates documentation from all mounted stores; topics are keyed by mount path. Mount a new store that provides docs, and they appear in the help tree automatically. Vi mode is detected from your environment (<code>EDITOR=vim</code>, <code>~/.inputrc</code>, or <code>STRUCTFS_EDIT_MODE=vi</code>).</p>
   </div>
 </section>
 

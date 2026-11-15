@@ -15,7 +15,8 @@ packages/
 ├── path-macro/       # Compile-time validated path! macro for StructFS
 ├── core-store/       # Core StructFS store traits - Record, Value, Path, Format
 ├── serde-store/      # Serde integration for typed StructFS access
-├── json_store/       # JSON-based store implementations for StructFS
+├── json_store/       # Durable stores: whole-file snapshots (`BackedStore`) and
+│                     # append-only JSONL logs (`LogStore`)
 ├── service/          # Async substrate: `handles` (outstanding/{id} handle
 │                     # stores, gates, cancellation, duplex streams; portable)
 │                     # and `Page`; with `runtime`, scoped service routing,
@@ -104,9 +105,7 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
 - **Append logs**: `LogStore` + `AppendBacking`/`JsonlFileBacking` in
   `json_store` — write to `append`, page with the `entries/from/{n}`
   cursor tail; `Durability::Synced` plus `recover` give explicit persistence
-  acknowledgement. The background HTTP broker (`BackgroundHttpBrokerStore`)
-  is a `HandleStore` instantiation.
-  The REPL mounts them (`{"type": "log", "path": ...}`), and mounts a
+  acknowledgement. The REPL mounts them (`{"type": "log", "path": ...}`), and mounts a
   whole `fw --record` directory read-only (`{"type": "recording"}`):
   session timeline at `session`, block transcripts at their keys
 - **PathPattern**: Component-wise Exact/Prefix/PrefixSuffix matching
@@ -125,8 +124,8 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   mount point always reads as present
 - **Broker pattern**: the sync HTTP broker (`HttpBrokerStore`) queues requests
   on write and executes on read; the background broker
-  (`BackgroundHttpBrokerStore`) starts them on write and parks on
-  `response/wait`
+  (`BackgroundHttpBrokerStore`, a sync facade over a `HandleStore`) starts
+  them on write and parks on `response/wait`
 - **Handle protocol** (`structfs_service::handles`, portable): generic
   `outstanding/{id}` scaffolding (`HandleStore` over a `HandleProtocol` whose
   async `open` gets a `HandleCx` and may return `Opened::Fault`), with
@@ -153,7 +152,9 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   for concurrent in-flight operations) and the erased `SharedReader`/
   `SharedWriter` client capabilities
 - **Persistence**: `Backing` trait + `BackedStore`/`JsonFileBacking` in
-  `json_store`
+  `json_store` (`Durability::Buffered` by default, `Synced` on request);
+  both file backings write StructFS Value JSON v1 and still read pre-0.5
+  plain JSON
 - **Docs protocol**: Stores can provide documentation at a `docs` path
 
 ## Development Commands
@@ -174,9 +175,9 @@ cargo test --workspace --all-features --locked
 # Run the REPL
 cargo run -p structfs-repl
 
-# Test coverage (requires cargo-llvm-cov)
+# Test coverage (requires cargo-llvm-cov; applies the gate's file exclusions)
 ./scripts/coverage.sh              # Summary with top 10 gaps
-./scripts/coverage.sh gaps         # All files below 95%
+./scripts/coverage.sh gaps         # Files below 95%, sorted by missed regions
 ./scripts/coverage.sh file src/foo.rs  # Uncovered lines in a file
 ./scripts/coverage.sh html         # HTML report in browser
 ```
@@ -244,6 +245,13 @@ tested by `scripts/check-featherweight-release.sh`. See `docs/releasing.md`.
    `MountConfig` in `repl/src/mounts.rs` (serde-tagged by `type`; add it
    to `MountConfig::TYPES` too) and build it in `CoreReplStoreFactory::create`
    in the same file
+3. Decide its confinement in `ConfinedReplStoreFactory` (same file), whose
+   `create` falls through to `CoreReplStoreFactory` for any type it does not
+   match — so a new type is unconfined until you decide: a type that opens
+   host paths gets an arm resolving its path with `self.confine(path)?`; a
+   network type joins the refusal list in `permits` (allowed only
+   `with_network`); a type holding no host resources (like `memory`) may
+   fall through. Add the row to the confinement table in its doc comment
 
 core-store's `MountStore<F: StoreFactory>` owns only the mechanism: the
 factory names its `Config` type, decodes it from the `Value` written to
@@ -279,8 +287,9 @@ write /ctx/http/outstanding/0 null           # Release (abandons the request)
 
 Both brokers are bounded by `BrokerLimits` (256 live handles, then
 `Overloaded`; 16 requests in flight). An `http` mount (`HttpClientStore`)
-stays below its base URL: absolute, `//host` and `..` paths are
-`InvalidArgument`, and a Null write sends `DELETE`.
+stays below its base URL: absolute URLs, `//host` and `..` paths are
+`InvalidArgument`, redirects out of the base are not followed
+(`RedirectPolicy::below`), and a Null write sends `DELETE`.
 
 ### The sys store
 
@@ -296,8 +305,9 @@ write /ctx/sys/fs/open {"path": "/tmp/file", "mode": "write"}  # File handles
 
 `SysStore::rooted(dir)` confines fs to `dir`, serves an empty `env`, and
 makes `proc/self/cwd` a read-only `"/"`; `SysStore::confined(fs, env)` picks
-the env (`EnvStore::allowlisted`). Embed it in the REPL with
-`ReplCore::with_context` and a factory whose `sys` mounts are rooted.
+the env (`EnvStore::allowlisted`). Rooting `sys` alone does not confine a
+REPL (`ctx/mounts` can still mount host paths and HTTP); for that use
+`ReplCore::with_context(StoreContext::confined(ConfinedReplStoreFactory::new(root)?))`.
 
 ### REPL Registers
 
@@ -308,17 +318,17 @@ Registers store command output for later use:
 write *@handle "Hello"           # Dereference to use as path
 read @handle                     # Read register contents
 write *@handle/close null        # Close the handle
-write @handle null               # Delete the register (null deletes)
 cd @handle                       # read/write/ls/cd resolve @reg alike
+write @handle null               # Delete the register (null deletes)
 ```
 
 (fs handles default to base64; `"encoding": "utf8"` makes the plain string
 write work. `commands::tests::claude_md_register_example_writes_a_file`
-runs this sequence.)
+runs the first four lines.)
 
 ## Testing
 
-Unit tests live alongside code in `#[cfg(test)]` modules. Current coverage: ~92% region coverage (the gate measures regions).
+Unit tests live alongside code in `#[cfg(test)]` modules. Current coverage: ~94% region coverage (the gate measures regions, with the exclusions below).
 
 ### Testing Infrastructure
 
@@ -338,8 +348,9 @@ let prompt = host.last_prompt();
 ```
 
 **BlockingHttpExecutor / MockExecutor** (`packages/http/src/executor.rs`):
-`BlockingHttpExecutor` is the public seam; `BlockingReqwestExecutor` is the
-real one. `executor::mock::MockExecutor` is crate-internal and returns canned
+`BlockingHttpExecutor` is the public seam of the blocking stores;
+`BlockingReqwestExecutor` is the real one (the async counterpart is
+`streaming::AsyncHttpExecutor`). `executor::mock::MockExecutor` is crate-internal and returns canned
 responses without network.
 ```rust
 let executor = MockExecutor::new()
@@ -355,9 +366,13 @@ or `HttpClientStore::with_executor`.
 
 ### Untestable Code
 
-Some files remain at 0% coverage by design:
+`scripts/quality_gates.sh` excludes these from the coverage gate, and
+`scripts/coverage.sh` applies the same `EXCLUDED_FILES` list (keep the two
+in sync):
 - `repl/src/host/terminal.rs` - Real terminal I/O (reedline integration)
 - `repl/src/lib.rs`, `repl/src/main.rs` - Entry points
+- `featherweight/guest` - wasm-only guest SDK (tested by
+  `scripts/check-featherweight-release.sh`)
 
 ## Files to Know
 

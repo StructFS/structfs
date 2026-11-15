@@ -146,7 +146,7 @@ title: Patterns
 
   <div class="concept-prose" style="margin-top: 1rem;">
     <p class="concept-detail">The rules: handle ids are minted by the store and never reused; a write to an existing handle path is a conflict, never an overwrite; writing <code>Null</code> releases the handle and cancels its work; and releasing fails any parked reads while leaving writes open, so a producer can always finish its teardown.</p>
-    <p class="concept-detail">A handle that streams serves <strong>atomic tail reads</strong> under a protocol-defined sub-path: one read returns <code>{"items": [...], "next": 3, "status": "open"}</code> — items, the next cursor, and the terminal status together. A consumer can never observe "stream closed" while items it hasn't seen still exist; the close-out race is structurally impossible.</p>
+    <p class="concept-detail">A handle that streams serves <strong>atomic tail reads</strong> under a protocol-defined sub-path: one read returns <code>{"items": [...], "next": 3, "done": false}</code> — items, the next cursor, and whether the stream is finished, together. A consumer can never observe "stream closed" while items it hasn't seen still exist; the close-out race is structurally impossible.</p>
   </div>
 
   <div class="pattern-principles">
@@ -160,7 +160,7 @@ title: Patterns
     </div>
     <div class="pattern-principle">
       <h3>Tails are atomic</h3>
-      <p>Items and terminal status arrive in one read. Pagination and completion share an envelope: <code>{items, next, status}</code>.</p>
+      <p>Items and completion arrive in one read. Pagination and completion share an envelope: <code>{items, next, done}</code>.</p>
     </div>
   </div>
 </section>
@@ -178,11 +178,11 @@ title: Patterns
     <br>
     <span class="ex-prompt">read</span> /ledger/len <span class="ex-result">→ 1</span><br>
     <span class="ex-prompt">read</span> /ledger/entries/from/0<br>
-    <span class="ex-result">→ {"items": [{"event": "deposit", "amount": 100}], "next": 1, "status": "open"}</span>
+    <span class="ex-result">→ {"items": [{"event": "deposit", "amount": 100}], "next": 1, "done": false}</span>
   </div>
 
   <div class="concept-prose" style="margin-top: 1rem;">
-    <p class="concept-detail">The tail read returns the same <code>{items, next, status}</code> envelope as a handle's stream, so a consumer pages with a cursor instead of re-reading the whole log. Store the <code>next</code> value, come back later, resume from it. A log has no terminal state, so <code>status</code> stays <code>"open"</code>; the same envelope over a finite stream ends with <code>"done"</code>.</p>
+    <p class="concept-detail">The tail read returns the same <code>{items, next, done}</code> envelope as a handle's stream, so a consumer pages with a cursor instead of re-reading the whole log. Store the <code>next</code> value, come back later, resume from it. A live log can always grow, so <code>done</code> stays <code>false</code>; the same envelope over a finite stream ends with <code>done: true</code>.</p>
     <p class="concept-detail">This is <a href="#pagination">pagination</a> aimed at time instead of space: the cursor survives across sessions, and appends between reads are exactly what the next page returns.</p>
   </div>
 </section>

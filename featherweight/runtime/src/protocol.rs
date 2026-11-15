@@ -29,19 +29,23 @@ impl RequestEnvelope {
     pub fn from_value(value: &Value) -> Result<Self, Error> {
         let map = match value {
             Value::Map(map) => map,
-            _ => return Err(Error::store("protocol", "request", "not a map")),
+            _ => return Err(Error::invalid_argument("protocol request: not a map")),
         };
         let op = match map.get("op") {
             Some(Value::String(op)) => op.clone(),
-            _ => return Err(Error::store("protocol", "request", "missing op")),
+            _ => return Err(Error::invalid_argument("protocol request: missing op")),
         };
         let path = match map.get("path") {
             Some(Value::String(path)) => Path::parse(path)?,
-            _ => return Err(Error::store("protocol", "request", "missing path")),
+            _ => return Err(Error::invalid_argument("protocol request: missing path")),
         };
         let respond_to = match map.get("respond_to") {
             Some(Value::String(path)) => Path::parse(path)?,
-            _ => return Err(Error::store("protocol", "request", "missing respond_to")),
+            _ => {
+                return Err(Error::invalid_argument(
+                    "protocol request: missing respond_to",
+                ))
+            }
         };
         let data = map.get("data").cloned().unwrap_or(Value::Null);
         Ok(Self {
@@ -77,7 +81,7 @@ impl EventEnvelope {
         let map = match value {
             Value::Null => return Ok(EventEnvelope::Shutdown),
             Value::Map(map) => map,
-            _ => return Err(Error::store("protocol", "event", "not a map")),
+            _ => return Err(Error::invalid_argument("protocol event: not a map")),
         };
         match map.get("op") {
             Some(Value::String(op)) if op == "read" || op == "write" => {
@@ -86,7 +90,11 @@ impl EventEnvelope {
             Some(Value::String(op)) if op == "signal" => Ok(EventEnvelope::Signal {
                 name: match map.get("signal") {
                     Some(Value::String(name)) => name.clone(),
-                    _ => return Err(Error::store("protocol", "event", "signal missing name")),
+                    _ => {
+                        return Err(Error::invalid_argument(
+                            "protocol event: signal missing name",
+                        ))
+                    }
                 },
                 data: map.get("data").cloned().unwrap_or(Value::Null),
             }),
@@ -597,6 +605,34 @@ pub(crate) mod tests {
         assert_eq!(envelope.path, path!("users/1"));
         assert_eq!(envelope.data, Value::Integer(5));
         assert_eq!(envelope.respond_to, path!("iso/server/responses/3"));
+    }
+
+    /// A malformed envelope is the sender's mistake, whatever the store
+    /// holds: `InvalidArgument`, never a stringly store error.
+    #[test]
+    fn malformed_envelopes_are_invalid_arguments() {
+        let map = |pairs: &[(&str, &str)]| {
+            Value::Map(
+                pairs
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), Value::from(*v)))
+                    .collect(),
+            )
+        };
+        let requests = [
+            Value::from(1i64),
+            map(&[("path", "a"), ("respond_to", "r")]),
+            map(&[("op", "read"), ("respond_to", "r")]),
+            map(&[("op", "read"), ("path", "a")]),
+        ];
+        for request in &requests {
+            let err = RequestEnvelope::from_value(request).unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+        }
+        for event in [Value::from(1i64), map(&[("op", "signal")])] {
+            let err = EventEnvelope::from_value(&event).unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+        }
     }
 
     #[test]

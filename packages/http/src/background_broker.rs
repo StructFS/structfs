@@ -2,14 +2,10 @@
 
 use std::time::Duration;
 
-use structfs_core_store::{
-    DetachedReader, DetachedWriter, Error, Path, PathComponent, Reader, Record, Writer,
-};
-use structfs_service::handles::{HandleConfig, HandleStore};
+use structfs_core_store::{DetachedReader, DetachedWriter, Error, Path, Reader, Record, Writer};
+use structfs_service::handles::{parse_handle_path, HandleConfig, HandleStore};
 
-use crate::broker_common::{
-    read_surface, BrokerKind, BrokerLimits, HandleMeta, RequestId, OUTSTANDING_PREFIX,
-};
+use crate::broker_common::{read_surface, BrokerKind, BrokerLimits, HandleMeta, RequestId};
 use crate::executor::{BlockingHttpExecutor, BlockingReqwestExecutor};
 use crate::handle_broker::{Execution, HttpBrokerProtocol, Pool};
 
@@ -185,13 +181,6 @@ impl<E: BlockingHttpExecutor + 'static> BackgroundHttpBrokerStore<E> {
             url: handle.request().path.clone(),
         })
     }
-
-    /// Whether a path addresses a handle: `outstanding/{numeric id}/...`.
-    fn is_handle_path(path: &Path) -> bool {
-        path.len() >= 2
-            && &path[0] == OUTSTANDING_PREFIX
-            && PathComponent::id_of(&path[1]).is_some()
-    }
 }
 
 impl<E: BlockingHttpExecutor + 'static> Reader for BackgroundHttpBrokerStore<E> {
@@ -218,7 +207,7 @@ impl<E: BlockingHttpExecutor + 'static> Writer for BackgroundHttpBrokerStore<E> 
         // Queue (root write), delete (Null to outstanding/{id}), the
         // no-overwrite conflict rule and NotFound for unknown handles are all
         // handle-store scaffolding, matching the sync broker.
-        if to.is_empty() || Self::is_handle_path(to) {
+        if to.is_empty() || parse_handle_path(to).is_some() {
             let mut store = self.store.clone();
             return self.block_on(store.write_detached(to, data));
         }

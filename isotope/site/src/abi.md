@@ -54,6 +54,7 @@ The typed error taxonomy crosses the boundary as the return status:
 | `-7` | invalid path |
 | `-8` | resource limit |
 | `-9` | other |
+| `-10` | invalid argument (malformed independent of store state) |
 
 Payloads travel in the block's manifest-declared serialization — JSON,
 CBOR, and FlexBuffers are supported as equals.
@@ -120,7 +121,8 @@ export function read(path: string): Uint8Array | null {
 The reference hosts of the core binding:
 
 - **featherweight** (wasmtime) — the native runtime
-- **the browser host** — ~120 lines of dependency-free JavaScript. The
+- **the browser host** — dependency-free TypeScript compiled to ES
+  modules, with no code shared with the native runtime. The
   same `kv.wasm` runs resident in a Web Worker, its mailbox read parked
   in `Atomics.wait`. [It's running on the featherweight
   site.]({{ sites.featherweight }}/demo/)

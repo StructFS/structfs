@@ -4,11 +4,41 @@
 //! byte-only `LLReader`/`LLWriter` interface — the shape a wasm or wire
 //! boundary speaks:
 //!
-//! ```rust,ignore
-//! let core_store = SomeCoreStore::new();
-//! let ll_store = CoreToLL::new(core_store, JsonCodec, Format::JSON);
-//! // Now use ll_store as an LLReader/LLWriter
+//! ```rust
+//! use structfs_core_store::{
+//!     path, Bytes, Codec, CoreToLL, Error, Format, LLReader, MemoryStore, Record, Value, Writer,
+//! };
+//!
+//! // A minimal JSON codec; `structfs-serde-store` ships complete ones.
+//! struct Json;
+//! impl Codec for Json {
+//!     fn decode(&self, bytes: &Bytes, format: &Format) -> Result<Value, Error> {
+//!         serde_json::from_slice(bytes).map_err(|e| Error::decode(format.clone(), e.to_string()))
+//!     }
+//!     fn encode(&self, value: &Value, format: &Format) -> Result<Bytes, Error> {
+//!         serde_json::to_vec(value)
+//!             .map(Bytes::from)
+//!             .map_err(|e| Error::encode(format.clone(), e.to_string()))
+//!     }
+//!     fn supports(&self, format: &Format) -> bool {
+//!         format == &Format::JSON
+//!     }
+//! }
+//!
+//! let mut store = MemoryStore::new();
+//! store.write(&path!("greeting"), Record::parsed(Value::from("hello"))).unwrap();
+//!
+//! // Read the Core store through the byte-only interface: the bridge
+//! // encodes each record with its codec into its format.
+//! let mut ll_store = CoreToLL::new(store, Json, Format::JSON);
+//! let bytes = ll_store.ll_read(&[b"greeting"]).unwrap().unwrap();
+//! assert_eq!(&bytes[..], br#""hello""#);
 //! ```
+//!
+//! Writes go the other way without decoding: `ll_write` hands the bytes to
+//! the wrapped store as a raw [`Record`] in the bridge's format, so the
+//! store must accept raw records of that format (`MemoryStore` does not; it
+//! takes only parsed values).
 //!
 //! Core errors crossing the bridge become `LLError::Protocol` with one of
 //! the [`protocol`] codes.

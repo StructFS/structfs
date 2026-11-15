@@ -1,9 +1,12 @@
 # Featherweight embedding release gate — September 12, 2026
 
-For the coordinated candidate use [the release procedure](releasing.md),
-[migration guide](migration-0.2.md) and [Isotope compatibility matrix](../isotope/RELEASE.md).
+> Dated record (2026-09-12), moved from `docs/` to `docs/history/`; not
+> maintained. Current procedure is in [the release procedure](../releasing.md).
+
+For the coordinated candidate use [the release procedure](../releasing.md),
+[migration guide](../migration-0.2.md) and [Isotope compatibility matrix](../../isotope/RELEASE.md).
 Historical counts below describe the earlier embedding gate. P0-A through P0-E
-are now implemented; see the [latest application report](design/2026-09-12-application-profiles-and-fixtures.md).
+are now implemented; see the [latest application report](../design/2026-09-12-application-profiles-and-fixtures.md).
 
 The next release can support external runtime adapters without private access.
 The independent `tests/embedding` crate is the acceptance fixture: it registers
@@ -110,26 +113,26 @@ belong outside the reserved prefix.
 
 ## Proposed application-substrate release scope
 
-The [value IR and application substrate design](design/2026-09-11-application-substrate-and-value-ir.md)
+The [value IR and application substrate design](../design/2026-09-11-application-substrate-and-value-ir.md)
 proposes additional contracts and priorities for Ox and Horns: direct Serde
 conversion, encoding fidelity, shared async routing, revisioned state and change
 observation, resource ownership, and three external application fixtures. These
 are proposed requirements, separate from the implemented gate results above.
 
 The value-layer portion is now implemented: see the
-[Value v1 implementation and migration report](specs/value-v1-implementation.md).
+[Value v1 implementation and migration report](../specs/value-v1-implementation.md).
 The archive gate includes its core/Serde conformance tests, independent Python
 canonical encoder, external application-state fixture, and guest codec feature
-build. The [shared async service layer](design/2026-09-11-shared-async-services.md)
+build. The [shared async service layer](../design/2026-09-11-shared-async-services.md)
 now implements P0-B routing, scoped clients, and common call admission.
 
-P0-C is implemented in [owned services](design/2026-09-11-owned-services.md):
+P0-C is implemented in [owned services](../design/2026-09-11-owned-services.md):
 owned registrations, provider supervision, bounded results/tails, and provider
 resources in Featherweight shutdown reports. Hosts must check `complete()` and
 retain the cleanup supervisor while any resources remain. Revisioned state and
 bounded observation are implemented as P0-D below.
 
-P0-D is implemented in [revisioned state](design/2026-09-12-revisioned-state.md).
+P0-D is implemented in [revisioned state](../design/2026-09-12-revisioned-state.md).
 The release gate now tests the packaged state provider/protocol, an external
 projection/effect fixture, an actual guest import, and the `state` guest SDK build.
 P0-E is implemented by the reactive-screen, streaming-gateway and

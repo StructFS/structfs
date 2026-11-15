@@ -53,6 +53,50 @@ impl std::fmt::Debug for AssemblyInstance {
     }
 }
 
+/// Dropping the last handle to an assembly requests an immediate shutdown
+/// of its blocks — nested assemblies and the assemblies its blocks spawned
+/// included — so no block runs on unowned (a native block left parked on the
+/// blocking pool would keep its Tokio runtime from ever dropping).
+///
+/// Drop does not wait: the blocks' registrations are released and their
+/// driver tasks are joined in the background under the runtime's cleanup
+/// supervisor (`Runtime::cleanup_supervisor`), so a driver that does not
+/// cooperate shows up in its reports. To wait for the blocks and get a
+/// [`ShutdownReport`](super::ShutdownReport), call
+/// [`AssemblyInstance::shutdown`] before dropping.
+impl Drop for AssemblyInstance {
+    fn drop(&mut self) {
+        let cells = self.all_cells();
+        for cell in &cells {
+            cell.request_shutdown(crate::block::ShutdownMode::Immediate);
+        }
+        for child in self.spawned_children() {
+            for cell in child.all_cells() {
+                cell.request_shutdown(crate::block::ShutdownMode::Immediate);
+            }
+        }
+        let started: Vec<tokio::task::JoinHandle<()>> = {
+            let mut blocks = self.ctx.lock_blocks();
+            cells
+                .iter()
+                .filter_map(|cell| blocks.remove(&cell.id))
+                .filter_map(|block| block.task.lock().unwrap_or_else(|e| e.into_inner()).take())
+                .collect()
+        };
+        if started.is_empty() {
+            return;
+        }
+        self.ctx
+            .supervise("a dropped assembly's tasks", |_cancel| async move {
+                for task in started {
+                    task.await
+                        .map_err(|e| Error::store("runtime", "drop", e.to_string()))?;
+                }
+                Ok(())
+            });
+    }
+}
+
 impl AssemblyInstance {
     /// The public block — the assembly's identity from outside.
     pub fn public_cell(&self) -> BlockView {

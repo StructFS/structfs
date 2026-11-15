@@ -30,8 +30,8 @@ permalink: /implementations/
   <h2 id="browser-host">The browser host</h2>
   <p>A second, independent host of the
   <a href="/spec/core-wasm-binding/">core-wasm binding</a>:
-  <a href="https://github.com/structfs/structfs/tree/main/featherweight/host/browser">~120
-  lines of dependency-free JavaScript</a> that runs the same guest
+  <a href="https://github.com/structfs/structfs/tree/main/featherweight/host/browser">dependency-free
+  TypeScript, compiled to ES modules</a>, that runs the same guest
   binaries wasmtime runs — in a browser or in Node, with a parked
   mailbox via <code>Atomics.wait</code>. Two hosts with no shared code
   executing identical artifacts is the binding's host-neutrality claim,

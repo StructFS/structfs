@@ -37,6 +37,7 @@ pub use gate::{CancelToken, Cancelled, Gate};
 #[cfg(feature = "runtime")]
 pub use store::JoinReport;
 pub use store::{
-    outstanding_listing, Caller, HandleConfig, HandleCx, HandleProtocol, HandleStore, Opened,
-    OwnerKey, Principal, DEFAULT_FAULTS, DEFAULT_HANDLES, DEFAULT_MAX_FAULTS, DEFAULT_MAX_HANDLES,
+    outstanding_listing, parse_handle_path, Caller, HandleConfig, HandleCx, HandleProtocol,
+    HandleStore, Opened, OwnerKey, Principal, DEFAULT_FAULTS, DEFAULT_HANDLES, DEFAULT_MAX_FAULTS,
+    DEFAULT_MAX_HANDLES,
 };

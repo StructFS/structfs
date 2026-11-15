@@ -31,6 +31,34 @@ pub fn outstanding_listing(ids: impl IntoIterator<Item = u64>, type_name: &str) 
     Value::Map([("items".to_string(), Value::Array(items))].into())
 }
 
+/// Split a handle path, `outstanding/{id}[/sub...]`, into the id and the
+/// path below the handle.
+///
+/// `None` for any other shape: the `outstanding` listing itself, another
+/// first component, or an id that is not the canonical decimal
+/// ([`PathComponent::id_of`]: `outstanding/05` is no handle). Every store
+/// that serves `outstanding/{id}` handles parses them with this.
+///
+/// ```
+/// use structfs_core_store::path;
+/// use structfs_service::handles::parse_handle_path;
+///
+/// assert_eq!(
+///     parse_handle_path(&path!("outstanding/5/response")),
+///     Some((5, path!("response")))
+/// );
+/// assert_eq!(parse_handle_path(&path!("outstanding/5")), Some((5, path!(""))));
+/// assert_eq!(parse_handle_path(&path!("outstanding/05")), None);
+/// assert_eq!(parse_handle_path(&path!("outstanding")), None);
+/// ```
+pub fn parse_handle_path(path: &Path) -> Option<(u64, Path)> {
+    if path.len() < 2 || &path[0] != OUTSTANDING {
+        return None;
+    }
+    let id = PathComponent::id_of(&path[1])?;
+    Some((id, path.slice(2, path.len())))
+}
+
 impl<P: HandleProtocol> HandleStore<P> {
     /// Read as `caller`: handles and faults of other principals are absent.
     ///
@@ -88,7 +116,7 @@ impl<P: HandleProtocol> HandleStore<P> {
                 Err(error) => ready(Err(error)),
             };
         }
-        let Some((id, sub)) = Self::parse_handle(to) else {
+        let Some((id, sub)) = parse_handle_path(to) else {
             return ready(Err(Error::not_found(to.clone())));
         };
         if sub.is_empty() {
@@ -140,16 +168,6 @@ impl<P: HandleProtocol> HandleStore<P> {
             self.inner.live_ids(principal),
             self.inner.protocol.handle_type(),
         )
-    }
-
-    /// Parse `outstanding/{id}[/sub...]`; `None` if the path has another
-    /// shape, including a non-canonical id spelling such as `05`.
-    fn parse_handle(path: &Path) -> Option<(u64, Path)> {
-        if path.len() < 2 || &path[0] != OUTSTANDING {
-            return None;
-        }
-        let id = PathComponent::id_of(&path[1])?;
-        Some((id, path.slice(2, path.len())))
     }
 }
 

@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use structfs_core_store::{Error, NoCodec, Path, PathComponent, Reader, Record, Value, Writer};
+use structfs_core_store::{Error, NoCodec, Path, Reader, Record, Value, Writer};
 use structfs_serde_store::{from_value, to_value};
+use structfs_service::handles::parse_handle_path;
 
 use crate::broker_common::{
     outstanding_path, read_surface, BrokerKind, BrokerLimits, CachedFailure, HandleMeta, RequestId,
-    OUTSTANDING_PREFIX,
 };
 use crate::executor::{BlockingHttpExecutor, BlockingReqwestExecutor};
 use crate::types::{HttpRequest, HttpResponse};
@@ -164,18 +164,6 @@ impl<E: BlockingHttpExecutor> HttpBrokerStore<E> {
         self.handles.len()
     }
 
-    /// Split `outstanding/{id}/...` into the id and the path below it.
-    ///
-    /// `None` for anything that is not a handle path, including the
-    /// `outstanding` listing itself.
-    fn parse_handle_path(path: &Path) -> Option<(RequestId, Path)> {
-        if path.len() < 2 || &path[0] != OUTSTANDING_PREFIX {
-            return None;
-        }
-        let id = PathComponent::id_of(&path[1])?;
-        Some((id, path.slice(2, path.len())))
-    }
-
     /// Execute the handle's request unless it already has an outcome.
     fn ensure_executed(&mut self, id: RequestId) {
         let Some(handle) = self.handles.get(&id) else {
@@ -206,7 +194,7 @@ impl<E: BlockingHttpExecutor> Reader for HttpBrokerStore<E> {
         }
 
         // `read_surface` leaves exactly the `outstanding/{id}/...` paths.
-        let Some((request_id, sub)) = Self::parse_handle_path(from) else {
+        let Some((request_id, sub)) = parse_handle_path(from) else {
             return Ok(None);
         };
 
@@ -266,7 +254,7 @@ impl<E: BlockingHttpExecutor> Writer for HttpBrokerStore<E> {
         // at or below a handle that does not exist is NotFound; a non-Null
         // overwrite of a live handle is Conflict; a write below a live
         // handle is InvalidArgument (handles have no writable sub-paths).
-        if let Some((request_id, sub)) = Self::parse_handle_path(to) {
+        if let Some((request_id, sub)) = parse_handle_path(to) {
             if value == Value::Null && sub.is_empty() {
                 self.handles.remove(&request_id);
                 return Ok(to.clone());

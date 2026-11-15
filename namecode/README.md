@@ -53,7 +53,8 @@ string is already an encoding, and `encode_forced` when you need a
 ## CLI
 
 ```bash
-cargo install namecode
+cargo install --path namecode   # 0.2.0, from a checkout of this repository
+# (`cargo install namecode` installs the published 0.1.1, which has no --strict)
 
 namecode encode "hello world"
 # _N_helloworld__fa0b
