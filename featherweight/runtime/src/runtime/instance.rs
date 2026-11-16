@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use structfs_core_store::{Error, Path, Value};
 
-use super::instantiate::KeyClaim;
 use super::{take_tasks, RtCtx};
 use crate::block::{BlockCell, BlockView};
 
@@ -21,9 +20,6 @@ pub struct AssemblyInstance {
     pub(super) cells: BTreeMap<String, Arc<BlockCell>>,
     pub(super) public: Arc<BlockCell>,
     pub(super) children: Vec<Arc<AssemblyInstance>>,
-    /// Transcript-key claims made for this subtree, so a failed parent
-    /// instantiation can release them.
-    pub(super) claims: Vec<KeyClaim>,
     /// Assemblies this assembly's blocks spawned through `iso/proc`, so
     /// one shutdown deadline covers them too.
     pub(super) spawned: SpawnedChildren,

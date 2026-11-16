@@ -150,6 +150,15 @@ change observable behaviour.
   `transcript::read_log` and `read_log_sync` (drain an append log's
   `entries/from/{n}` pages); the `component-model` feature and the
   `#[doc(hidden)]` `adapter` hooks (`store_limits`, `DEFAULT_MEMORY_LIMIT`).
+- featherweight-runtime: nested assemblies may declare imports. The parent
+  binds each with a wire on the nesting block (`svc:/logger -> $logger`, or
+  `-> sibling`, another nested assembly included), in any declaration order
+  and through cycles; an unbound import, or a wire on a nested block that
+  names no declared import, fails instantiation (spec 02, *Binding a Nested
+  Assembly's Imports*). Previously such a definition was refused, and wires
+  on a nested block were silently ignored. A nested block's non-default
+  `config`, `env`, `args`, `stdio` or `spawn`, also ignored before, is now
+  refused.
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),

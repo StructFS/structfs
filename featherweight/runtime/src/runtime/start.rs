@@ -144,12 +144,16 @@ impl RtCtx {
         }
         let identity = self.turnstile.as_ref().map(|_| sim_key.clone());
         let run = run_block(self.clone(), block.clone(), iso, transcript, session);
-        // The handle is stored in the same critical section that spawns the
-        // task, so shutdown can never observe a started block without it.
-        *block.task.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+        // The task is spawned while the task mutex is held (the guard is
+        // bound first: an assignment evaluates its right-hand side before
+        // its place), so shutdown can never observe a started block
+        // without its handle.
+        let mut task = block.task.lock().unwrap_or_else(|e| e.into_inner());
+        *task = Some(
             self.handle
                 .spawn(crate::turnstile::scope_block(identity, run)),
         );
+        drop(task);
         // A concurrent deregistration (a dropped instance, a rolled-back
         // instantiation) may have removed the block between our lookup and
         // the store above, and so taken no handle. Whoever takes the handle

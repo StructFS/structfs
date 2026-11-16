@@ -17,7 +17,9 @@ runtime: blocks are pico-processes whose entire world is
   caller's parked operation.
 - **Assemblies** compose blocks with capability wiring; nested assembly
   definitions instantiate recursively, the public block starts eagerly,
-  everything else lazily on first access.
+  everything else lazily on first access. A nested assembly's declared
+  imports are bound by wires on its block (`svc:/logger -> $logger`, or
+  `-> sibling`), in any declaration order, cycles included.
 - **Metering** governs guest execution: an optional per-run fuel cap, and
   engine-wide epoch interruption, so immediate shutdown can stop a
   spinning guest while parked store reads stay untouched.

@@ -106,7 +106,8 @@ subcommand: `--record DIR`, `--replay DIR`, `--seek DIR [--at SEQ]`
   bidirectional path rewriting, read-only `/config` injection, per-block
   `env`/`args`/`stdio`, imports, fail-fast/isolate failure policies, and
   nested assembly definitions (an assembly is a block — the fractal
-  property)
+  property), whose imports the parent binds with wires on the nesting
+  block (`svc:/logger -> $logger` or `-> sibling`)
 - **Management as a store**: `Runtime::management_store()` deploys,
   observes, and shuts down assemblies through the same spawn protocol —
   no separate management API

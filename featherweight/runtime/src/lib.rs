@@ -24,6 +24,8 @@
 //!   blocks with capability wiring; nested assembly definitions
 //!   instantiate recursively (the fractal property), the public block
 //!   starts eagerly, and everything else starts lazily on first access.
+//!   Wires on a nested assembly's block bind its declared imports
+//!   (`svc:/logger -> $logger`, or `-> sibling`).
 //!
 //! ## Example
 //!

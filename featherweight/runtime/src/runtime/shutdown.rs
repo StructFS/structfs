@@ -70,9 +70,9 @@ impl AssemblyInstance {
     /// depth). A stopped block keeps the mode it stopped under.
     pub(super) fn request_shutdown_mode(&self, mode: ShutdownMode) {
         for cell in self.all_cells() {
-            if !cell.state().is_terminal() {
-                cell.request_shutdown(mode);
-            }
+            // Checked and requested under one lock: a block finishing in
+            // between keeps the mode it stopped under.
+            cell.request_shutdown_unless_terminal(mode);
         }
         for child in self.spawned_children() {
             child.request_shutdown_mode(mode);
@@ -482,6 +482,40 @@ mod tests {
             finish(rt, runtime);
         }
 
+        /// Nested assemblies whose imports are bound to each other (a
+        /// cycle through grant stores) stop and deregister with their
+        /// parent's drop.
+        #[test]
+        fn dropping_stops_nested_assemblies_with_bound_imports() {
+            let (rt, runtime, counts) = fixture();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("child.yaml"),
+                "assembly: child\nblocks:\n  p: builtin:parker\npublic: p\n\
+                 imports:\n  peer: the other child\nwiring:\n  - \"p:/peer -> $peer\"\n",
+            )
+            .unwrap();
+            let def = AssemblyDef::from_str(
+                r#"{"assembly": "parent", "blocks": {"a": "child.yaml", "b": "child.yaml"},
+                    "public": "a", "wiring": ["a:/peer -> b", "b:/peer -> a"]}"#,
+            )
+            .unwrap();
+            let assembly = runtime
+                .instantiate(&def, HashMap::new(), dir.path())
+                .unwrap();
+            runtime
+                .inner
+                .ctx
+                .ensure_started(&assembly.cells["b"])
+                .unwrap();
+            assert!(eventually(|| counts.started.load(Ordering::SeqCst) == 2));
+            assert_eq!(runtime.registered_blocks(), 2);
+            drop(assembly);
+            assert_eq!(runtime.registered_blocks(), 0);
+            assert!(eventually(|| counts.stopped.load(Ordering::SeqCst) == 2));
+            finish(rt, runtime);
+        }
+
         /// Assemblies spawned through `iso/proc` — grandchildren included —
         /// stop with the spawner's drop.
         #[test]
@@ -563,8 +597,18 @@ mod tests {
             let b = runtime.instantiate(&b_def, imports, ".".as_ref()).unwrap();
             assert!(eventually(|| b.public.state().is_terminal()));
             // The finished block's task releases its registration reference
-            // as it ends; let it.
-            std::thread::sleep(Duration::from_millis(100));
+            // (and its namespace, which shares the wiring holding A) as it
+            // ends. Wait until B's registration is the only holder, so the
+            // drop below is what drops A.
+            let only_the_registry_holds_b = || {
+                let blocks = runtime.inner.ctx.lock_blocks();
+                let block = blocks.get(&b.public.id).expect("B is registered");
+                Arc::strong_count(block) == 1 && Arc::strong_count(&block.wiring) == 1
+            };
+            assert!(
+                eventually(only_the_registry_holds_b),
+                "B's finished task never released its registration"
+            );
 
             let (done, dropped) = std::sync::mpsc::channel();
             std::thread::spawn(move || {

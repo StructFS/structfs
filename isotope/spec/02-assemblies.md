@@ -245,6 +245,53 @@ wiring:
 The `$logger` and `$metrics` references refer to services that the parent
 Assembly must provide when instantiating this Assembly.
 
+##### Binding a Nested Assembly's Imports
+
+When the Block is itself a nested Assembly, the parent provides its imports
+with ordinary wiring on that Block. A wire `<block>:/<import> -> <target>`
+binds the nested Assembly's import `<import>` to `<target>`, which is anything
+a wire may name: a sibling Block (another nested Assembly included, served by
+its public Block) or one of the parent's own imports (`$name`).
+
+```yaml
+assembly: backend
+
+imports:
+  logger: "Logging service"
+
+blocks:
+  service: ./my-service.yaml     # declares imports: logger, metrics
+  metrics: ./metrics-block.wasm
+
+public: service
+
+wiring:
+  service:/logger -> $logger      # pass the parent's own import through
+  service:/metrics -> metrics     # bind to a sibling Block
+```
+
+The target sees paths relative to its own root, exactly as with any wire:
+when `my-service`'s `api` Block reads `/services/logger/recent` (wired to
+`$logger`), `backend`'s logger import sees `/recent`.
+
+Rules:
+
+- On a nested Assembly's Block, every wire binds an import: its prefix is a
+  single component naming an import the nested Assembly declares. A
+  multi-component prefix, or one naming an undeclared import, fails
+  instantiation (the error names the Block and the import).
+- Every import the nested Assembly declares must be bound; an unbound import
+  fails instantiation, naming the parent Block and the import.
+- Bindings may form cycles (`a:/peer -> b`, `b:/peer -> a`, where `a` and `b`
+  are nested Assemblies), and declaration order does not matter: all of the
+  parent's Blocks exist before any binding resolves. A bound sibling Block
+  starts lazily, on first use, like any wired Block.
+- Imports pass through any depth: a nested Assembly binds its own nested
+  Assemblies' imports to its imports with `-> $name`.
+- A nested Assembly's Block takes no `config`, `env`, `args`, `stdio` or
+  `spawn` (setting one to a non-default value fails instantiation): the
+  nested Assembly's own definition configures its Blocks.
+
 ## Lifecycle
 
 ### Startup
