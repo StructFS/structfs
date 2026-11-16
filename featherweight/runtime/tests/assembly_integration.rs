@@ -2,6 +2,7 @@
 //! failure policies, the fractal property, and the shell.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -252,6 +253,32 @@ async fn nested_assembly_is_a_block() {
     assembly.shutdown(Duration::from_secs(2)).await;
 }
 
+/// How many runs of a counted block started and ended (however they ended).
+#[derive(Default)]
+struct Runs {
+    started: AtomicUsize,
+    stopped: AtomicUsize,
+}
+
+struct CountStop(Arc<Runs>);
+
+impl Drop for CountStop {
+    fn drop(&mut self) {
+        self.0.stopped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Counts its run, then serves nothing until shutdown.
+struct Counted(Arc<Runs>);
+
+impl NativeBlock for Counted {
+    fn run(&mut self, ns: &mut featherweight_runtime::Namespace) -> Result<(), Error> {
+        let _stopped = CountStop(self.0.clone());
+        self.0.started.fetch_add(1, Ordering::SeqCst);
+        native::serve_only_requests(ns, |_, _| protocol::ok_absent())
+    }
+}
+
 /// A failed instantiation leaves no registration behind: blocks created
 /// before the failure — nested assemblies and already-started blocks
 /// included — are shut down and deregistered.
@@ -302,12 +329,26 @@ async fn a_failed_instantiation_leaves_nothing_registered() {
                 ),
             )
         });
-    let runtime = Runtime::new(config().with_transcripts(
+    // The nested child's public block counts its runs.
+    std::fs::write(
+        dir.path().join("counted.json"),
+        r#"{"assembly": "counted", "blocks": {"c": "builtin:counted", "echo": "builtin:echo"},
+            "public": "c"}"#,
+    )
+    .unwrap();
+    let runs = Arc::new(Runs::default());
+    let mut config = config().with_transcripts(
         featherweight_runtime::transcript::TranscriptMode::Record(provider),
-    ));
+    );
+    let counted = runs.clone();
+    config.register_builtin(
+        "counted",
+        Arc::new(move || Box::new(Counted(counted.clone())) as Box<dyn NativeBlock>),
+    );
+    let runtime = Runtime::new(config);
     let def = AssemblyDef::from_str(
         r#"{"assembly": "unrecordable",
-            "blocks": {"a_child": "child.json", "b": "builtin:kv"},
+            "blocks": {"a_child": "counted.json", "b": "builtin:kv"},
             "public": "b"}"#,
     )
     .unwrap();
@@ -316,13 +357,16 @@ async fn a_failed_instantiation_leaves_nothing_registered() {
         .unwrap_err();
     assert!(err.to_string().contains("transcript store"), "{err}");
     assert_eq!(runtime.registered_blocks(), 0);
-    // The nested child's public block had started: its driver task is
-    // joined under the cleanup supervisor, visibly, rather than abandoned.
+    // The nested child's public block had started; the rollback stopped
+    // it and joined its driver task under the cleanup supervisor (so once
+    // the supervisor's joins finish, the run has both started and ended),
+    // with no failed or unfinished cleanup.
     let reports = runtime
         .cleanup_supervisor()
         .join(Duration::from_secs(5))
         .await;
-    assert!(!reports.is_empty());
+    assert_eq!(runs.started.load(Ordering::SeqCst), 1);
+    assert_eq!(runs.stopped.load(Ordering::SeqCst), 1);
     assert!(
         reports
             .iter()

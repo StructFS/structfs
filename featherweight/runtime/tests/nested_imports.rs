@@ -4,6 +4,7 @@
 //! or to one of the parent's own imports.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -46,6 +47,32 @@ impl NativeBlock for Gateway {
                 _ => protocol::error_to_response(&Error::store("gateway", "serve", "unknown op")),
             }
         })
+    }
+}
+
+/// How many runs of a counted block started and ended (however they ended).
+#[derive(Default)]
+struct Runs {
+    started: AtomicUsize,
+    stopped: AtomicUsize,
+}
+
+struct CountStop(Arc<Runs>);
+
+impl Drop for CountStop {
+    fn drop(&mut self) {
+        self.0.stopped.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A [`Gateway`] that counts its runs.
+struct CountedGateway(Arc<Runs>);
+
+impl NativeBlock for CountedGateway {
+    fn run(&mut self, ns: &mut featherweight_runtime::Namespace) -> Result<(), Error> {
+        let _stopped = CountStop(self.0.clone());
+        self.0.started.fetch_add(1, Ordering::SeqCst);
+        Gateway.run(ns)
     }
 }
 
@@ -421,9 +448,12 @@ async fn a_failure_after_binding_rolls_back_the_whole_tree() {
         featherweight_runtime::transcript::TranscriptMode::Record(provider),
     );
     register_builtins(&mut config);
+    // The nested publics are gateways that count their runs.
+    let runs = Arc::new(Runs::default());
+    let counted = runs.clone();
     config.register_builtin(
         "gateway",
-        Arc::new(|| Box::new(Gateway) as Box<dyn NativeBlock>),
+        Arc::new(move || Box::new(CountedGateway(counted.clone())) as Box<dyn NativeBlock>),
     );
     let runtime = Runtime::new(config);
     let parent = def(r#"{"assembly": "parent",
@@ -438,9 +468,12 @@ async fn a_failure_after_binding_rolls_back_the_whole_tree() {
         .cleanup_supervisor()
         .join(Duration::from_secs(5))
         .await;
-    // The nested publics had started: their tasks were joined under the
-    // supervisor.
-    assert!(!reports.is_empty());
+    // Both nested publics (a's and b's gateways) had started; the rollback
+    // stopped them and joined their driver tasks under the cleanup
+    // supervisor (so once its joins finish, both runs have ended), with no
+    // failed or unfinished cleanup.
+    assert_eq!(runs.started.load(Ordering::SeqCst), 2);
+    assert_eq!(runs.stopped.load(Ordering::SeqCst), 2);
     assert!(
         reports
             .iter()

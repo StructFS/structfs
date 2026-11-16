@@ -1574,6 +1574,8 @@ async fn simulation_pins_nested_assemblies_with_bound_imports() {
     assert_eq!(timeline_a, timeline_b, "same seed, same tree-wide run");
     assert_eq!(transcripts_a, transcripts_b, "same seed, same transcripts");
     assert_eq!((a_1, b_1), (a_2, b_2));
+    let (timeline_c, _, _, _) = run(7).await;
+    assert_ne!(timeline_a, timeline_c, "a different seed, another schedule");
     // Every block of both nested relays is on the one timeline and has a
     // transcript, under its tree-scoped key.
     for key in ["loop/a/courier", "loop/a/kv", "loop/b/courier", "loop/b/kv"] {
