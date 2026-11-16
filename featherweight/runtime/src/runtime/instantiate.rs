@@ -88,12 +88,22 @@ impl Prepared {
 /// name), and every import the child declares is bound.
 fn check_bindings(def: &AssemblyDef, block: &str, child: &AssemblyDef) -> Result<()> {
     // `BlockDef` does not record presence, so "set" means non-default: an
-    // explicit `spawn: false`, `stdio: "null"` or empty `env`/`args` is
-    // indistinguishable from absence (and as harmless). A `config` entry is
-    // recorded only when written, so any one is refused.
+    // explicit `spawn: false`, `stdio: "null"`, `serialization:
+    // application/json` or empty `env`/`args` is indistinguishable from
+    // absence (and as harmless). `config` and `failure` entries are
+    // recorded only when written, so any one is refused. A parent's
+    // failure policy cannot simply move to the child's public cell: a
+    // policy acts on the failed block's siblings, and the public cell's
+    // siblings are the child's blocks, not the parent's.
     let block_def = &def.blocks[block];
     for (field, set) in [
         ("config", def.config.contains_key(block)),
+        ("failure", def.failure.contains_key(block)),
+        (
+            "serialization",
+            block_def.serialization != "application/json",
+        ),
+        ("hash", block_def.hash.is_some()),
         ("env", !block_def.env.is_empty()),
         ("args", !block_def.args.is_empty()),
         ("stdio", block_def.stdio != "null"),
@@ -469,8 +479,35 @@ impl RuntimeInner {
                 ))
             })
         };
-        let siblings: Vec<Arc<BlockCell>> = cells.values().cloned().collect();
+        // Bind each nested assembly's imports: `block:/import -> target`
+        // hands the child a store routed to the target, exactly as wiring
+        // would — a sibling block (started lazily on first use) or one of
+        // this level's own imports. `prepare` checked every wire names a
+        // declared import and every import is bound. Children register
+        // first, the order a depth-first walk gives.
+        let mut bound = Vec::new();
+        for (name, _) in &prepared.children {
+            let mut child_imports = HashMap::new();
+            for wire in def.wiring.iter().filter(|w| &w.block == name) {
+                let store = match &wire.target {
+                    WireTarget::Block(target) => {
+                        HostStore(HostInner::Grant(Arc::new(GrantStore::new(
+                            self.ctx.clone(),
+                            Target::Block(cells[target].clone()),
+                            path!(""),
+                        ))))
+                    }
+                    WireTarget::Import(name) => import(name)?,
+                };
+                child_imports.insert(wire.prefix[0].to_string(), store);
+            }
+            bound.push(child_imports);
+        }
+        for ((_, child), child_imports) in prepared.children.iter_mut().zip(bound) {
+            self.register(child, &child_imports, base_dir)?;
+        }
 
+        let siblings: Vec<Arc<BlockCell>> = cells.values().cloned().collect();
         for (name, driver) in std::mem::take(&mut prepared.drivers) {
             let cell = cells[&name].clone();
             let block_def = &def.blocks[&name];
@@ -507,33 +544,6 @@ impl RuntimeInner {
                     task: Mutex::new(None),
                 }),
             );
-        }
-
-        // Bind each nested assembly's imports: `block:/import -> target`
-        // hands the child a store routed to the target, exactly as wiring
-        // would — a sibling block (started lazily on first use) or one of
-        // this level's own imports. `prepare` checked every wire names a
-        // declared import and every import is bound.
-        let mut bound = Vec::new();
-        for (name, _) in &prepared.children {
-            let mut child_imports = HashMap::new();
-            for wire in def.wiring.iter().filter(|w| &w.block == name) {
-                let store = match &wire.target {
-                    WireTarget::Block(target) => {
-                        HostStore(HostInner::Grant(Arc::new(GrantStore::new(
-                            self.ctx.clone(),
-                            Target::Block(cells[target].clone()),
-                            path!(""),
-                        ))))
-                    }
-                    WireTarget::Import(name) => import(name)?,
-                };
-                child_imports.insert(wire.prefix[0].to_string(), store);
-            }
-            bound.push(child_imports);
-        }
-        for ((_, child), child_imports) in prepared.children.iter_mut().zip(bound) {
-            self.register(child, &child_imports, base_dir)?;
         }
         Ok(())
     }

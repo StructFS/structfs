@@ -288,9 +288,13 @@ Rules:
   starts lazily, on first use, like any wired Block.
 - Imports pass through any depth: a nested Assembly binds its own nested
   Assemblies' imports to its imports with `-> $name`.
-- A nested Assembly's Block takes no `config`, `env`, `args`, `stdio` or
-  `spawn` (setting one to a non-default value fails instantiation): the
-  nested Assembly's own definition configures its Blocks.
+- A nested Assembly's Block takes no `config`, `failure`, `serialization`,
+  `hash`, `env`, `args`, `stdio` or `spawn` (setting one to a non-default
+  value, or writing any `config` or `failure` entry for it, fails
+  instantiation): the nested Assembly's own definition configures its
+  Blocks. A parent's failure policy is not applied to the nested public
+  Block, since a policy acts on the failed Block's siblings, which for that
+  Block are the nested Assembly's Blocks.
 
 ## Lifecycle
 

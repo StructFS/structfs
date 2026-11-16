@@ -344,16 +344,16 @@ impl BlockCell {
 
     /// Request shutdown unless the block is already terminal, checked and
     /// set under one lock, so a block that stops concurrently keeps the
-    /// mode it stopped under. Returns whether the request was made.
-    pub(crate) fn request_shutdown_unless_terminal(&self, mode: ShutdownMode) -> bool {
-        self.request_shutdown_if(mode, true)
+    /// mode it stopped under.
+    pub(crate) fn request_shutdown_unless_terminal(&self, mode: ShutdownMode) {
+        self.request_shutdown_if(mode, true);
     }
 
-    fn request_shutdown_if(&self, mode: ShutdownMode, unless_terminal: bool) -> bool {
+    fn request_shutdown_if(&self, mode: ShutdownMode, unless_terminal: bool) {
         {
             let mut cell = self.lock();
             if unless_terminal && cell.state.is_terminal() {
-                return false;
+                return;
             }
             cell.shutdown.requested = true;
             cell.shutdown.mode = Some(mode);
@@ -375,7 +375,6 @@ impl BlockCell {
         if mode == ShutdownMode::Immediate {
             self.cancel.cancel();
         }
-        true
     }
 
     /// Whether shutdown has been requested.

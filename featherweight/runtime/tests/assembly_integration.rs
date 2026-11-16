@@ -265,18 +265,25 @@ async fn a_failed_instantiation_leaves_nothing_registered() {
     )
     .unwrap();
 
-    // The nested child ("a_child") registers, then "z" fails to resolve.
+    // Registration fails partway: the nested child ("a_child", registered
+    // first) and "b" register, then "z"'s wire — edited in code to an
+    // undeclared import, which the parser would have refused — does not
+    // resolve.
     let runtime = runtime();
-    let def = AssemblyDef::from_str(
+    let mut def = AssemblyDef::from_str(
         r#"{"assembly": "broken",
-            "blocks": {"a_child": "child.json", "b": "builtin:kv", "z": "builtin:missing"},
-            "public": "b"}"#,
+            "blocks": {"a_child": "child.json", "b": "builtin:kv", "z": "builtin:kv"},
+            "public": "b", "wiring": ["z:/services/x -> b"]}"#,
     )
     .unwrap();
+    def.wiring[0].target = featherweight_runtime::WireTarget::Import("ghost".to_string());
     let err = runtime
         .instantiate(&def, HashMap::new(), dir.path())
         .unwrap_err();
-    assert!(err.to_string().contains("unknown builtin"), "{err}");
+    assert!(
+        err.to_string().contains("undeclared import '$ghost'"),
+        "{err}"
+    );
     assert_eq!(runtime.registered_blocks(), 0);
 
     // Every block registers and the nested child's public block starts;

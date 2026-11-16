@@ -157,8 +157,8 @@ change observable behaviour.
   names no declared import, fails instantiation (spec 02, *Binding a Nested
   Assembly's Imports*). Previously such a definition was refused, and wires
   on a nested block were silently ignored. A nested block's non-default
-  `config`, `env`, `args`, `stdio` or `spawn`, also ignored before, is now
-  refused.
+  `config`, `failure`, `serialization`, `hash`, `env`, `args`, `stdio` or
+  `spawn`, also ignored before, is now refused.
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),

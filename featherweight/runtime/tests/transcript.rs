@@ -1460,6 +1460,135 @@ async fn simulation_pins_two_nested_assemblies_bridged_by_couriers() {
     assert_ne!(timeline_a, timeline_c, "a different seed, another schedule");
 }
 
+/// Nested assemblies whose imports the parent binds — to each other (a
+/// cycle) and to the parent's own import — run as one seeded tree: every
+/// block's transcript and the session timeline are a function of the seed.
+///
+/// Each `relay` holds a kv (its public block) and a courier that
+/// read-modify-writes its peer relay's counter through the `peer` import,
+/// logs what it saw into its own kv, and finally reports through the
+/// `done` import, which the parent passes through from the host.
+#[tokio::test(flavor = "multi_thread")]
+async fn simulation_pins_nested_assemblies_with_bound_imports() {
+    struct Courier;
+    impl NativeBlock for Courier {
+        fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+            let id = match ns.read(&path!("iso/self/id"))? {
+                Some(record) => match record.as_value() {
+                    Some(Value::String(id)) => id.clone(),
+                    _ => String::new(),
+                },
+                None => String::new(),
+            };
+            let tag: String = id
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            for i in 0..4 {
+                let seen = rmw(ns, &path!("peer/counter"))?;
+                let log = structfs_core_store::Path::parse(&format!("mine/seen_{i}")).unwrap();
+                ns.write(&log, Record::parsed(Value::Integer(seen)))?;
+            }
+            let done = structfs_core_store::Path::parse(&format!("done/{tag}")).unwrap();
+            ns.write(&done, Record::parsed(Value::Bool(true)))?;
+            Ok(())
+        }
+    }
+
+    type Transcripts = std::collections::BTreeMap<String, Vec<Value>>;
+
+    async fn run(seed: u64) -> (Timeline, Transcripts, Option<Value>, Option<Value>) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("relay.yaml"),
+            "assembly: relay\nblocks:\n  kv: builtin:kv\n  courier: builtin:courier\n\
+             public: kv\nimports:\n  peer: the other relay\n  done: where couriers report\n\
+             wiring:\n  - \"courier:/mine -> kv\"\n  - \"courier:/peer -> $peer\"\n\
+             \x20 - \"courier:/done -> $done\"\n",
+        )
+        .unwrap();
+        let session = session_store();
+        let (transcripts, provider) = shared_transcripts();
+        let mut config = config()
+            .with_determinism(Determinism::Simulation { seed })
+            .with_session_log(session.clone())
+            .with_transcripts(TranscriptMode::Record(provider));
+        register_builtins(&mut config);
+        let runtime = runtime_with(
+            config,
+            "courier",
+            Arc::new(|| Box::new(Courier) as Box<dyn NativeBlock>),
+        );
+        let def = AssemblyDef::from_str(
+            r#"{"assembly": "loop",
+                "blocks": {"a": "relay.yaml", "b": "relay.yaml"},
+                "public": "a", "imports": {"done": "the host's ledger"},
+                "wiring": ["a:/peer -> b", "b:/peer -> a",
+                           "a:/done -> $done", "b:/done -> $done"]}"#,
+        )
+        .unwrap();
+        let imports = HashMap::from([(
+            "done".to_string(),
+            host_store(structfs_core_store::MemoryStore::new()),
+        )]);
+        let assembly = runtime.instantiate(&def, imports, dir.path()).unwrap();
+        // Both couriers are inside the nested assemblies, out of the
+        // host's reach: wait for both reports to reach the timeline.
+        let timeline = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let timeline = timeline_of(&session).await;
+                let reports = timeline
+                    .iter()
+                    .filter(|(_, op, path)| op == "write" && path.starts_with("done/"))
+                    .count();
+                if reports == 2 {
+                    return timeline;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the couriers did not finish");
+        // Snapshot every transcript before any host-driven read.
+        let stores: Vec<(String, HostStore)> = transcripts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(key, store)| (key.clone(), store.clone()))
+            .collect();
+        let mut logs = Transcripts::new();
+        for (key, store) in stores {
+            let log = featherweight_runtime::transcript::read_log(&store)
+                .await
+                .unwrap();
+            logs.insert(key, log);
+        }
+        let counter_a = assembly.read_block("a", path!("counter")).await.unwrap();
+        let counter_b = assembly.read_block("b", path!("counter")).await.unwrap();
+        assembly.shutdown(Duration::from_secs(2)).await;
+        (timeline, logs, counter_a, counter_b)
+    }
+
+    let (timeline_a, transcripts_a, a_1, b_1) = run(42).await;
+    let (timeline_b, transcripts_b, a_2, b_2) = run(42).await;
+    assert_eq!(timeline_a, timeline_b, "same seed, same tree-wide run");
+    assert_eq!(transcripts_a, transcripts_b, "same seed, same transcripts");
+    assert_eq!((a_1, b_1), (a_2, b_2));
+    // Every block of both nested relays is on the one timeline and has a
+    // transcript, under its tree-scoped key.
+    for key in ["loop/a/courier", "loop/a/kv", "loop/b/courier", "loop/b/kv"] {
+        assert!(
+            timeline_a.iter().any(|(block, _, _)| block == key),
+            "missing {key} in {timeline_a:?}"
+        );
+        assert!(
+            transcripts_a.get(key).is_some_and(|log| !log.is_empty()),
+            "no transcript for {key}: {:?}",
+            transcripts_a.keys()
+        );
+    }
+}
+
 // === Seed sweep × wasm: the Antithesis rig on real guests ===
 
 /// A racy core-binding (spec 11) guest in wat: append the id `mark`

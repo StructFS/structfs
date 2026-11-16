@@ -37,8 +37,10 @@ impl NativeBlock for Gateway {
                     Ok(None) => protocol::ok_absent(),
                     Err(e) => protocol::error_to_response(&e),
                 },
+                // Answer with the inner write's result, in this block's
+                // namespace, so callers can check how it was rebased.
                 "write" => match ns.write(&target, Record::parsed(request.data.clone())) {
-                    Ok(_) => protocol::ok_path(path),
+                    Ok(result) => protocol::ok_path(&result),
                     Err(e) => protocol::error_to_response(&e),
                 },
                 _ => protocol::error_to_response(&Error::store("gateway", "serve", "unknown op")),
@@ -252,8 +254,11 @@ async fn imports_pass_through_two_levels_of_nesting() {
     assert_eq!(runtime.registered_blocks(), 0);
 }
 
-/// Misbound imports fail the instantiation, naming the block, and leave
-/// nothing registered (an earlier nested sibling, `a_ok`, was prepared).
+/// Misbound imports fail the instantiation in its first phase, naming the
+/// block, after the nested sibling `a_ok` has been prepared (keys claimed,
+/// cells created) but before anything registers; nothing stays
+/// registered. (`a_binding_error_releases_its_key_claims` covers the
+/// released keys.)
 #[tokio::test(flavor = "multi_thread")]
 async fn misbound_nested_imports_are_refused_and_roll_back() {
     let dir = dir_with(&[("proxy.json", PROXY_CHILD), ("kv.json", KV_CHILD)]);
@@ -325,6 +330,33 @@ async fn a_nested_block_refuses_config() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_nested_block_refuses_failure() {
+    assert_nested_field_refused(
+        r#""kv.json""#,
+        r#", "failure": {"front": "isolate"}"#,
+        "failure",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_block_refuses_serialization() {
+    assert_nested_field_refused(
+        r#"{"artifact": "kv.json", "serialization": "application/cbor"}"#,
+        "",
+        "serialization",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_block_refuses_hash() {
+    assert_nested_field_refused(
+        r#"{"artifact": "kv.json", "hash": "sha256/abc"}"#,
+        "",
+        "hash",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_nested_block_refuses_env() {
     assert_nested_field_refused(
         r#"{"artifact": "kv.json", "env": {"HOME": "/x"}}"#,
@@ -356,7 +388,8 @@ async fn a_nested_block_accepts_default_fields() {
     let runtime = runtime();
     let parent = def(r#"{"assembly": "parent",
         "blocks": {"front": {"artifact": "kv.json", "env": {}, "args": [],
-                             "stdio": "null", "spawn": false}},
+                             "stdio": "null", "spawn": false,
+                             "serialization": "application/json"}},
         "public": "front"}"#);
     let assembly = runtime
         .instantiate(&parent, HashMap::new(), dir.path())
@@ -405,6 +438,9 @@ async fn a_failure_after_binding_rolls_back_the_whole_tree() {
         .cleanup_supervisor()
         .join(Duration::from_secs(5))
         .await;
+    // The nested publics had started: their tasks were joined under the
+    // supervisor.
+    assert!(!reports.is_empty());
     assert!(
         reports
             .iter()
@@ -413,23 +449,46 @@ async fn a_failure_after_binding_rolls_back_the_whole_tree() {
     );
 }
 
-/// Writes through a nested import land in the target, never in a path
-/// outside the slice the wire names.
+/// Write results through a nested import come back in the writing block's
+/// namespace: the target answers relative to its root (`a/b`), and the
+/// child's gateway sees it rebased under its wire (`services/kv/a/b`) —
+/// for a sibling block, a parent's import, and an import passed through
+/// two levels alike.
 #[tokio::test(flavor = "multi_thread")]
 async fn nested_import_results_come_back_relative() {
-    let dir = dir_with(&[("proxy.json", PROXY_CHILD)]);
+    let dir = dir_with(&[
+        ("proxy.json", PROXY_CHILD),
+        (
+            "middle.json",
+            r#"{"assembly": "middle", "blocks": {"inner": "proxy.json"},
+                "public": "inner", "imports": {"kv": "passed to inner"},
+                "wiring": ["inner:/kv -> $kv"]}"#,
+        ),
+    ]);
     let runtime = runtime();
     let parent = def(r#"{"assembly": "parent",
-        "blocks": {"front": "proxy.json", "store": "builtin:kv"},
-        "public": "front", "wiring": ["front:/kv -> store"]}"#);
-    let assembly = runtime
-        .instantiate(&parent, HashMap::new(), dir.path())
-        .unwrap();
+        "blocks": {"front": "proxy.json", "deep": "middle.json", "host": "proxy.json",
+                   "store": "builtin:kv"},
+        "public": "front", "imports": {"data": "the host's store"},
+        "wiring": ["front:/kv -> store", "deep:/kv -> store", "host:/kv -> $data"]}"#);
+    let imports = HashMap::from([(
+        "data".to_string(),
+        featherweight_runtime::host_store(MemoryStore::new()),
+    )]);
+    let assembly = runtime.instantiate(&parent, imports, dir.path()).unwrap();
     let written: Path = assembly
         .write(path!("a/b"), Value::from(1i64))
         .await
         .unwrap();
-    assert_eq!(written, path!("a/b"));
+    assert_eq!(written, path!("services/kv/a/b"));
+    for block in ["deep", "host"] {
+        let written = assembly
+            .write_block(block, path!("a/b"), Value::from(2i64))
+            .await
+            .unwrap();
+        assert_eq!(written, path!("services/kv/a/b"), "{block}");
+    }
+    // The target saw only its own relative path.
     assert_eq!(
         assembly
             .read_block("store", path!("services"))
@@ -437,5 +496,49 @@ async fn nested_import_results_come_back_relative() {
             .unwrap(),
         None
     );
+    assert_eq!(
+        assembly.read_block("store", path!("a/b")).await.unwrap(),
+        Some(Value::Integer(2))
+    );
+    assert!(assembly.shutdown(Duration::from_secs(2)).await.complete());
+}
+
+/// A binding error releases the transcript-key claims the failed attempt
+/// made (here, by the nested sibling `a_ok` prepared before it), so a
+/// retry of the same definition, fixed, gets the keys a first success
+/// would have had — no `#2`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binding_error_releases_its_key_claims() {
+    let dir = dir_with(&[("proxy.json", PROXY_CHILD), ("kv.json", KV_CHILD)]);
+    let runtime = runtime();
+    let source = |wiring: &str| {
+        def(&format!(
+            r#"{{"assembly": "parent",
+                "blocks": {{"a_ok": "kv.json", "front": "proxy.json", "store": "builtin:kv"}},
+                "public": "front", "wiring": {wiring}}}"#
+        ))
+    };
+    let error = runtime
+        .instantiate(&source("[]"), HashMap::new(), dir.path())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("requires import '$kv'"),
+        "{error}"
+    );
+
+    let assembly = runtime
+        .instantiate(
+            &source(r#"["front:/kv -> store"]"#),
+            HashMap::new(),
+            dir.path(),
+        )
+        .unwrap();
+    for (block, key) in [
+        ("a_ok", "block:parent/a_ok/kv"),
+        ("front", "block:parent/front/gw"),
+        ("store", "block:parent/store"),
+    ] {
+        assert_eq!(assembly.cell(block).unwrap().id().as_str(), key);
+    }
     assert!(assembly.shutdown(Duration::from_secs(2)).await.complete());
 }
