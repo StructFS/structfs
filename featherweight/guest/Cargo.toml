@@ -24,6 +24,14 @@ state = ["value-codecs", "dep:structfs-state"]
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+# A single-threaded kernel: a TCP line server, the console and a timer
+# multiplexed on one wasm thread through watches and the mailbox. Built for
+# wasm32 by featherweight's `kernel` tests.
+[[example]]
+name = "kernel"
+crate-type = ["cdylib"]
+required-features = ["value-codecs"]
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

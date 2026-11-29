@@ -54,6 +54,32 @@ pub mod sdk {
         Codec(structfs_serde_store::Error),
     }
 
+    #[cfg(feature = "value-codecs")]
+    impl ValueError {
+        /// The host's spec 11 status ([`status`]) when the host refused the
+        /// operation; `None` for a local protocol or codec failure.
+        pub fn host_status(&self) -> Option<i32> {
+            match self {
+                ValueError::Host(error) => Some(error.status),
+                _ => None,
+            }
+        }
+    }
+
+    #[cfg(feature = "value-codecs")]
+    impl std::fmt::Display for ValueError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ValueError::Host(error) => error.fmt(f),
+                ValueError::Protocol(message) => write!(f, "protocol: {message}"),
+                ValueError::Codec(error) => write!(f, "codec: {error}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "value-codecs")]
+    impl std::error::Error for ValueError {}
+
     /// Side-effect-free capability discovery; declarations do not grant authority.
     #[cfg(feature = "state")]
     pub fn profiles(
@@ -330,6 +356,9 @@ mod reference {
         }
     }
 }
+
+#[cfg(feature = "value-codecs")]
+pub mod mailbox;
 
 /// Typed revisioned-state client for the guest ABI.
 #[cfg(feature = "state")]

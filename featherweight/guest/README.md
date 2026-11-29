@@ -74,6 +74,35 @@ cargo build -p featherweight-guest --features reference-guest \
 Do not enable `reference-guest` in a crate that defines its own `manifest`
 or `run`: both would export the same symbols.
 
+## Single-threaded event loops
+
+`value-codecs` also adds the `mailbox` module, the primitives of a block
+that multiplexes many sources on one thread (spec 09's unified mailbox and
+watches, spec 15's readiness): `mailbox::arm(path, tag, codec)` arms a
+one-shot watch on a blocking, non-consuming path (`tcp/ready/wait`,
+`iso/console/ready`, `iso/time/after/{ms}`) and returns its
+`iso/watches/{id}` (`mailbox::cancel` cancels it);
+`mailbox::next_event(codec)` parks on `iso/server/requests` and decodes the
+event (`Event::Ready`, `Request`, `Timer`, `Signal`, `Shutdown`);
+`mailbox::read_bytes` and `write_bytes` move Bytes without parking
+(`rx/{max}` answers `None` for nothing yet, empty at EOF);
+`mailbox::respond` and `respond_error(request, status, ..)` answer a
+request, the error as the spec 07 type of an `sdk::status` code
+(`mailbox::wire_type`: `PERMISSION_DENIED` travels as `forbidden`).
+`ValueError::host_status()` gives a failure's status. The codec must carry
+bytes: declare tagged Value JSON, CBOR or FlexBuffers, not plain JSON.
+
+The `kernel` example is the worked loop: a TCP line server, the console
+(raw on a terminal, with its own line discipline) and a timer on one wasm
+thread, one watch each, parked only on the mailbox, with per-connection
+`interest` for backpressure. `featherweight`'s `tests/kernel.rs` builds it
+and runs it under the runtime and the `fw` binary:
+
+```bash
+cargo build -p featherweight-guest --example kernel --features value-codecs \
+    --target wasm32-unknown-unknown --release
+```
+
 The optional `state` feature adds `state::Client`, using the selected Value codec
 and the portable `structfs-state` protocol for batches, snapshots, and observation.
 State faults remain typed reply values. The host owns handles across guest traps;

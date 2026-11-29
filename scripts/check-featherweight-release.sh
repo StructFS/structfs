@@ -169,6 +169,7 @@ guest_build=(cargo build --locked --offline -p featherweight-guest --target wasm
 staged "${guest_build[@]}"
 staged "${guest_build[@]}" --features reference-guest
 staged "${guest_build[@]}" --no-default-features --features value-codecs
+staged "${guest_build[@]}" --features value-codecs --example kernel
 staged "${guest_build[@]}" --no-default-features --features state
 RUSTDOCFLAGS="-D warnings" staged cargo doc --locked --offline --no-deps --workspace --all-features
 
