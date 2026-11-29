@@ -71,7 +71,7 @@ expects them; new Blocks should prefer `/config`.
 ```
 
 Stdio is line/value-oriented at this layer (a byte-stream refinement is a
-runtime extension). Which Blocks get real stdio is a runtime/Assembly
+runtime extension; see *Byte Streams*). Which Blocks get real stdio is a runtime/Assembly
 decision; unattached Blocks read EOF and their writes go to the log.
 This closes the "terminal I/O is out-of-band" hole: an interactive Block
 does all its I/O through its namespace.
@@ -302,17 +302,28 @@ exactly those paths, by their descriptors, wherever they live. See
 
 ## Byte Streams
 
-Resolved by the byte-stream pattern (`docs/patterns/bytestream.md`):
-ranged reads at `at/{offset}/len/{n}` (matching `structfs-sys` file
-handles) with `read(2)` semantics — a parked read returns at least one
-byte or an empty result exactly at end-of-stream, offsets are
-caller-held cursors, and stale offsets clamp. This is the convention an
-`fd_read`/`fd_write` shim maps onto.
+Bytes travel by one of two conventions, chosen by what the resource is:
+
+- **Seekable resources** — files, and any history a reader may re-read —
+  follow the byte-stream pattern (`docs/patterns/bytestream.md`): ranged
+  reads at `at/{offset}/len/{n}` (matching `structfs-sys` file handles)
+  with `read(2)` semantics — a read returns at least one byte or an
+  empty result exactly at end-of-stream, offsets are caller-held cursors,
+  and stale offsets clamp. This is what an `fd_read`/`fd_write` shim maps
+  file descriptors onto.
+- **Consuming streams** — connections, pipes, consoles — follow the
+  duplex-stream pattern (`docs/patterns/duplex-stream.md`): `rx/{max}`
+  takes up to `max` bytes away (empty only at EOF), `tx` sends one whole
+  chunk, `ready/{read,write,both}` is readiness and `shutdown`
+  half-closes; there is no offset. `structfs.binary_stream` (spec 14) is
+  its parking form; the network profile (spec 15) its non-parking form,
+  which a `sock_*` shim maps onto with watches for readiness.
 
 ## Open Questions
 
 1. **Stdio as byte streams**: line orientation is a strawman; terminals
-   want raw mode eventually. The byte-stream pattern is the natural
+   want raw mode eventually. Stdio is a consuming stream, so the
+   duplex-stream convention (spec 14's console profile) is the natural
    refinement target.
 2. **Assembly-level delegation control**: whether a Block's definition
    should restrict *which* of its capabilities may be re-granted

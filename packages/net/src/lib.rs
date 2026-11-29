@@ -21,8 +21,8 @@
 //! tcp/listeners/{id}/accept        read Reference to tcp/conns/{c}, or absent (consuming)
 //! tcp/listeners/{id}/ready         parks until accept would succeed
 //! tcp/conns                        read {id -> Reference}
-//! tcp/conns/{id}                   read {state, local, remote, readable, room, options, reason?}
-//!                                  write null: close and release
+//! tcp/conns/{id}                   read {state, local?, remote, readable, room, options,
+//!                                        interest, reason?}; write null: close and release
 //! tcp/conns/{id}/rx/{max}          read Bytes <= max; empty = EOF; absent = nothing yet (consuming)
 //! tcp/conns/{id}/tx                write Bytes; Overloaded beyond room (no partial transfer)
 //! tcp/conns/{id}/shutdown          write null: half-close transmit
@@ -88,11 +88,11 @@
 //!
 //! | Error | When |
 //! | --- | --- |
-//! | `InvalidArgument` | malformed address, request, option key or value; a non-canonical read size |
-//! | `Conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection; overwriting a live handle |
+//! | `InvalidArgument` | malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; a datagram over [`MAX_DATAGRAM`] |
+//! | `Conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection, or a lost handle; overwriting a live handle |
 //! | `PermissionDenied` | refused by policy; writing a read-only path |
-//! | `ResourceLimit` | a handle budget ([`Limits`]) is exhausted |
-//! | `Overloaded` | a full buffer: `tx` larger than `room`, a `send` that would block |
+//! | `ResourceLimit` | a handle or lookup budget ([`Limits`]) is exhausted |
+//! | `Overloaded` | a full buffer: `tx` larger than `room` (or while connecting), a `send` that would block |
 //! | `NotFound` | a write beneath an unknown handle, or outside the profile |
 //!
 //! ## Decisions
@@ -115,11 +115,13 @@
 //!   actions that open handles, `returns`.
 //! - **`meta`** reads a map of template (`tcp/conns/{id}/rx/{max}`) →
 //!   descriptor `{readable, writable, blocking, consuming, class,
-//!   template, description}`. `meta/{concrete path}` reads that path's
+//!   template, description}` (actions add `accepts`, and `returns` when they
+//!   open a handle). `meta/{concrete path}` reads that path's
 //!   template's descriptor ([`read_meta`]); a path beneath a described node
 //!   that no template covers (`meta/tcp/conns/3/state`) reads inside the
 //!   node's descriptor. `class` names the path's characteristic operation:
-//!   `input` for reads of the world, `effect` for action paths — and a
+//!   `input` for reads of the world and every node (so a close, a Null
+//!   write to one, is recorded whole), `effect` for action paths — and a
 //!   runtime records by it. `template` lets a runtime cache one
 //!   descriptor for every id. The `ready` paths are watchable because they
 //!   say so (`blocking`, not `consuming`), not because of their name.
@@ -148,7 +150,9 @@
 //!   `Overloaded` (no room yet); `shutdown` while connecting is `Conflict`;
 //!   `shutdown` twice is a no-op.
 //! - **Policy refusals fail the write** (`PermissionDenied`); no handle is
-//!   opened. `failed` with reason `denied` is the host refusing (`EACCES`).
+//!   opened. `failed` with reason `denied` is the host refusing (`EACCES`),
+//!   or a [`Policy`] refusing the address a name resolved to (decided after
+//!   the handle was returned).
 //! - **UDP** queues at most [`Limits::datagram_queue`] datagrams per socket
 //!   and drops arrivals beyond it, and drops datagrams to unreachable or
 //!   unresolvable destinations, as UDP does. A datagram over

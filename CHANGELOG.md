@@ -14,7 +14,7 @@ and *state* under Changed).
 
 Entries are grouped by crate in the same order in every section: core-store,
 ll-store and the path crates, serde-store, json_store, service, state, http,
-sys, repl, the `structfs` facade, Featherweight (runtime, component, wasi,
+sys, net, repl, the `structfs` facade, Featherweight (runtime, component, wasi,
 guest, `fw`), the browser host, the Isotope spec and wire, namecode, and
 tooling. In *Changed*, **Breaking** marks changes that need caller edits or
 change observable behaviour.
@@ -94,6 +94,10 @@ change observable behaviour.
   `check_handle_conventions`). `handles::parse_handle_path` splits
   `outstanding/{id}[/sub]` (canonical ids only) for every store that serves
   handles; `HandleStore` and both HTTP brokers use it.
+- service `handles`: `DuplexStream::{try_read, try_write}` (never park),
+  `finish` (the graceful close a socket wants), `observe` with
+  `StreamObserver` (told of every change; a `Gate` is one), and the
+  `reset` readiness flag; reads copy slices.
 - state: `StateLimits::max_handles`/`with_max_handles` (global live-handle
   ceiling, default 256), `with_*` setters on `StateLimits` (incl.
   `max_faults`) and `ReadLimits`, and `new` constructors for request and
@@ -120,100 +124,56 @@ change observable behaviour.
   var, reads_process_environment}`, `ProcStore::rooted(env)`,
   `SysStore::confined(fs, env)`, `FsStore::with_max_results`.
 - net (new crate `structfs-net`): the `structfs.network` profile (Isotope
-  spec 15) — TCP and UDP as a granted store (`tcp/listen`, `tcp/connect`,
-  `tcp/listeners/{id}`, `tcp/conns/{id}/{rx/{max},tx,shutdown,ready/*,options/*}`,
-  `udp/bind`, `udp/sockets/{id}/{recv,send,ready/*}`, `resolve`,
-  `interfaces`, `docs`, `meta` with `class` and `template` per template,
-  and `read_meta` for stand-ins that serve only the descriptors); nothing parks
-  except `ready` paths. Providers `MemoryNetwork` (deterministic reference),
-  `Switch`/`SwitchEndpoint` (one network per assembly, endpoints by block
-  name), `Edge`/`EdgeConfig` (feature `edge`: host sockets through Tokio),
-  and the combinators `Policy` (links, outbound allowlist, publication,
-  listen rules), `Union` (links first, then the other side) and `Resume`
-  (stable handle ids across a seek handoff: connections read `reset`,
-  listeners and sockets re-bind or read `lost`); `conformance::check_network`
-  certifies any provider. Portable without `edge` (builds for wasm32). The
-  edge applies every option (`nodelay`, `keepalive`, `rcvbuf`, `sndbuf`,
-  `linger`) to the host socket through `socket2`. Resolution never parks
-  (`resolve/{name}` is absent while a lookup runs; `resolve/{name}/ready`
-  is watchable; the edge caches answers, bounded); `Policy` forwards
-  lookups only for names its allow rules admit. `is_local_host`: every
-  loopback and unspecified spelling stays on a `Union`'s first side and
-  never matches a `Policy` wildcard (`EdgeConfig::without_host_loopback`
-  refuses them at the edge). An unpublished UDP bind through a `Policy`
-  is an ephemeral inner socket answering only where it sent, so UDP
-  reaches the edge through a `Union`; edge sends take address literals.
-  `Switch::scoped_endpoint` (unique keys, names scoped per assembly; a
-  duplicate is `Conflict`); `Release` on every provider and combinator;
-  `EdgeConfig::with_close_drain` bounds a closed connection's flush;
-  `Policy::publish` refuses a guest port twice; `Resume` learns ports and
-  addresses from field and `ready` reads; `Union` mints listener and socket
-  ids per collection. The aggregate readiness lenses `tcp/ready` and
-  `udp/ready` (every handle with something to do, entries inline; a
-  connection by its new `tcp/conns/{id}/interest`: `read`, `write`, `both`,
-  `none`) and their watchable `*/ready/wait`, on every provider and
-  combinator, at a cost following what changed (a per-view ready set);
-  `Limits::datagram_bytes`; `Policy::ephemeral_ports` with
-  `EphemeralPorts`/`PortLease` (`SwitchEndpoint::ephemeral_ports` reserves
-  the port on the switch) and `Policy::limits`; `parse_ip` (the legacy
-  IPv4 forms a resolver accepts, which `is_local_host` now also treats as
-  local). A `Policy` resolves the names it admits itself and checks the
-  address found (a loopback result needs a rule naming a local host),
-  holding a `connecting` handle while a lookup runs, budgeted by
-  `Limits::conns` and the new `Limits::lookups`;
-  `Policy::publish_udp_allowlisted` limits a published socket's replies
-  to the allowlist (by default it replies to recent sources).
-- net: authority and state as stores. `PolicyConfig` (serde: `links`,
-  `allow`, `connect`, `publish`, `publish_udp` with `replies: any |
-  allowlisted`, `expose`, `allow_unpublished`, `guest_addr`, `limits`;
-  unknown fields refused) with `Policy::from_config`/`Policy::config`;
-  `Limits` is serde too. Declared needs, least privilege:
-  `Policy::declare_connect` (a destination must match the host's `allow`
-  and the declaration: the effective allowlist is their intersection) and
-  `Policy::expose` (only declared ports publish). Every provider serves
-  `policy`, read-only (`PermissionDenied` at and beneath it), declared in
-  `meta` as a non-blocking `input`: the guest's effective policy in its own
-  terms — link names, the effective allowlist, guest ports with
-  `published`, UDP `replies`, `allow_unpublished`, never a host address or
-  port; engines serve their links only, a `Union` merges both sides',
-  `Resume` passes it through; `conformance::check_policy` certifies it, and
-  `check_nothing_parks` now also checks that a connect answers on its first
-  poll (what `Policy` relies on; documented on `Policy`).
-  `SwitchEndpoint::link(name, peer)`: another name for a peer of the
-  endpoint's scope, never leaving the switch. Host-side observation:
-  `Observe` (every provider and combinator; weakly, `observe_weakly`) and
-  `Observer`, a read-only store of named views (`endpoints/{name}` →
-  `{tcp: {listeners, conns}, udp: {sockets}, totals}`: each handle under
-  its guest id with the guest's addresses, the host's under `host`,
-  `interest`, and `rx_bytes`/`tx_bytes` — datagram counts for sockets,
-  `accepted` for listeners — kept for closed handles in the totals), with
-  `meta` descriptors of class `observation` (`Class::Observation`) and
-  read consistency (a catch-all `endpoints/{name}/...` template describes
-  everything beneath a view); counters saturate and never lose a byte to
-  a concurrent close (a retired handle's later moves land in the totals),
-  closed policy-held connections count as closed, and listing names
-  checks liveness without observing (`WeakObservation::{observe,
-  is_alive}`). A switch's names stay on the switch:
-  `SwitchEndpoint::reserve` (and every link) makes a name the switch's
-  live or not — while no endpoint answers, `resolve/{name}` reads
-  `{addrs: []}` and a connect fails `refused`, so a `Union` never hands it
-  to its other side's resolver — and `Policy::reserve` /
-  `PolicyConfig::reserved` refuses such names outright;
-  `check_endpoint_name` is the switch's name rule. A `Policy` reads only
-  `links` from its inner provider's `policy`; a provider with no authority
-  serves `allow_unpublished: true` (so a union over a switch does); a
-  declared `expose` bounds pass-through listens; `from_config(c).config()`
-  round-trips exactly.
-- repl: the `network` mount's edge fields are a `PolicyConfig`'s (the old
-  spelling still parses; `publish_udp`, `links` and `allow_unpublished`
-  are new, `Publication` is `structfs_net::Publication`), and every network
-  mount serves `observe`, the host's `Observer` of its own view (endpoint
-  `self`).
-  `conformance::Target::with_refused_port` and
-  `check_aggregate_readiness`. service: `DuplexStream::observe` and
-  `StreamObserver`; `DuplexStream` reads copy slices instead of draining
-  byte by byte. `featherweight/tests/net_bench.rs`: an ignored echo
-  benchmark through the whole stack.
+  spec 15), TCP and UDP as a granted store. Handle paths come back from
+  `tcp/listen`, `tcp/connect` and `udp/bind` (`tcp/listeners/{id}`,
+  `tcp/conns/{id}` with `rx/{max}`, `tx`, `shutdown`, `ready/*`,
+  `options/*` and `interest`, `udp/sockets/{id}` with `recv`, `send`,
+  `ready/*`); `interfaces`, `resolve`, `policy`, `docs` and `meta` complete
+  it (`TEMPLATES`, `template_of`, `read_meta`; every descriptor carries
+  `class` and `template`). Nothing parks except readiness:
+  `resolve/{name}` is absent while a lookup runs and
+  `resolve/{name}/ready` is watchable; the aggregate lenses `tcp/ready`
+  and `udp/ready` list every handle with something to do (a connection
+  by its `interest`: `read`, `write`, `both`, `none`), and their
+  watchable `*/ready/wait` parks once for all of them, at a cost
+  following what changed. `Limits` (serde) bounds every table, buffer
+  and queue (`ResourceLimit` beyond); `is_local_host` and `parse_ip`
+  recognise every loopback and unspecified spelling a resolver accepts.
+  Portable without the `edge` feature (builds for wasm32).
+- net: providers and combinators, all `DetachedStore`s implementing
+  `Release` and `Observe`. `MemoryNetwork` (the deterministic reference);
+  `Switch` (one network for an assembly: `scoped_endpoint` keys are
+  unique and scoped per assembly instance, `SwitchEndpoint::link` names
+  a peer, `reserve` keeps a name the switch's while no endpoint answers,
+  `ephemeral_ports` lends ports as `PortLease`s, `check_endpoint_name` is
+  the name rule); `Edge`/`EdgeConfig` (feature `edge`: host sockets
+  through Tokio, every option applied through `socket2`, lookups cached
+  and bounded, `without_host_loopback`, `with_close_drain`); `Policy`
+  (links, an outbound allowlist, TCP and UDP publication
+  (`publish_udp_allowlisted` limits a server socket's replies), listen
+  rules, declared needs `declare_connect`/`expose`, `reserve`,
+  `guest_addr`, `ephemeral_ports`, `limits`; it resolves the names it
+  admits and checks the address found, holds a `connecting` handle while
+  a lookup runs, and budgets connections and lookups; an unpublished UDP
+  bind is an ephemeral socket answering only where it sent); `Union`
+  (links and local hosts on the first side, then the other) and `Resume`
+  (stable ids across a seek handoff: connections read `reset`, listeners
+  and sockets re-bind or read `lost`). `conformance::check_network`
+  certifies any provider (`check_policy`, `check_aggregate_readiness`,
+  `Target::with_refused_port` among its parts).
+- net: authority and state as values. `PolicyConfig` (serde, unknown
+  fields refused: `links`, `allow`, `connect`, `publish`, `publish_udp`
+  with `replies: any | allowlisted`, `expose`, `allow_unpublished`,
+  `guest_addr`, `limits`, `reserved`) with `Policy::from_config` and
+  `Policy::config`, which round-trip exactly; declared `connect` and
+  `expose` narrow the grant, never widen it. Every provider serves the
+  guest's effective policy at `policy`, read-only, in the guest's terms
+  (never a host address or port). The host reads live handles, both
+  address views, `interest` and byte counters of views registered by
+  name through an `Observer` (`Observation`, `WeakObservation`; class
+  `observation`, never in a guest namespace), whose totals count every
+  byte once, closes included. `featherweight/tests/net_bench.rs` is an
+  ignored echo benchmark through the whole stack.
 - repl: `mounts` and `ls` commands; `{"type":"local"}` (persisted JSON file)
   and `{"type":"http"}` (`HttpClientStore`) mounts; nested register writes
   (`write @reg/child v`); `EditMode`, chosen by flag > `STRUCTFS_EDIT_MODE` >
@@ -228,19 +188,21 @@ change observable behaviour.
 - repl: the `{"type": "network"}` mount (`NetworkStore`, `NetworkConfig`):
   the `structfs.network` profile over an in-memory `MemoryNetwork`
   (optional `interfaces`, `names`), or with `"edge": true` over host
-  TCP/UDP behind a `Policy` of `allow` patterns and `publish` rules
-  (`{"guest": PORT, "host": "ADDR:PORT"}`), its socket tasks on a runtime
-  the mount owns. Unknown fields are refused. A sync facade drives each
-  detached operation on the calling thread; an in-memory `ready` read that
-  is not ready at once is `Conflict` (nothing could wake it), an edge one
-  blocks the command for at most `wait_ms` (default 30000), then fails
-  `DeadlineExceeded`. Its `docs` join the help index. Unmounting releases
-  the view, then waits at most 1 s in all for the socket tasks to finish
-  (connections drain) before stopping them (without waiting when dropped
-  inside an async context),
-  so a published host port can be bound again at once. The edge keeps
-  host loopback reachable: wildcards never match a loopback name or
-  literal, but a name resolving to loopback is matched as a name.
+  TCP/UDP behind a `Policy` whose fields are a `PolicyConfig`'s (`allow`,
+  `publish` with `structfs_net::Publication`, `publish_udp`, `links`,
+  `allow_unpublished`), its socket tasks on a runtime the mount owns.
+  Unknown fields are refused. Every network mount also serves `observe`,
+  the host's `Observer` of its own view (endpoint `self`). A sync facade
+  drives each detached operation on the calling thread; an in-memory
+  `ready` read that is not ready at once is `Conflict` (nothing could
+  wake it), an edge one blocks the command for at most `wait_ms` (default
+  30000), then fails `DeadlineExceeded`. Its `docs` join the help index.
+  Unmounting releases the view, then waits at most 1 s in all for the
+  socket tasks to finish (connections drain) before stopping them
+  (without waiting when dropped inside an async context), so a published
+  host port can be bound again at once. The edge keeps the host's
+  loopback reachable to a rule naming it; a wildcard never admits a
+  loopback host, nor a name that resolves to one.
   `ConfinedReplStoreFactory` refuses the edge variant unless
   `with_network`; the in-memory one holds no host resources.
 - repl: `*@reg` dereferences a register holding a Reference: captured
@@ -250,7 +212,8 @@ change observable behaviour.
   redirect at or beneath it (read out of a captured listing, `@t read
   @l/odd`) stays root-relative, as does a hand-written one. Which entries
   were overlay links is judged by the mounts when the listing was
-  captured, through copies and reads out of registers. Copying a register (`write @b @a`) keeps its origin
+  captured, through copies and reads out of registers. Copying a
+  register (`write @b @a`) keeps its origin
   (`StoreContext::{set_register_from, write_from, dereference}`). String
   registers are unchanged.
 - structfs facade: the portable `service` feature (handles and `Page`)
@@ -303,9 +266,8 @@ change observable behaviour.
   replay events come from the transcript. A target that reads absent
   fails the watch `not_found`; the reservation covers a bounded error
   envelope (`{type, message, retryable}`, message truncated to 256 bytes).
-  `SeekResume::stopped` releases an instanced resumable mount when its
-  block stops. Every `iso/meta` descriptor
-  gains `consuming`, and `timers` now reads as `readable`.
+  Every `iso/meta` descriptor gains `consuming`, and `timers` now reads as
+  `readable`.
 - featherweight-runtime: instanced imports (`instanced_host_store`,
   `ImportInstancer`): each block wired to the import — through nested
   assemblies' bindings too — gets its own store, made for it by block name
@@ -314,11 +276,12 @@ change observable behaviour.
   `Replayed`): a seek's prefix may write into one — the provider is shown
   every replayed operation beneath it, payloads included, and reconciles at
   the handoff — where any other peer write still refuses the seek (spec 12,
-  *Seek*). A seek's handoff re-arms every timer and watch its prefix left
-  armed (neither fired, its event read, nor cancelled) under the ids the
-  block holds, after resumable mounts reconcile, and numbers new ones past
-  the prefix's; previously they were silently lost, and new ids restarted
-  at 0.
+  *Seek*); `SeekResume::stopped` releases an instanced resumable mount
+  when its block stops. A seek's handoff re-arms every timer and watch its
+  prefix left armed (neither fired, its event read, nor cancelled) under
+  the ids the block holds, after resumable mounts reconcile, and numbers
+  new ones past the prefix's; previously they were silently lost, and new
+  ids restarted at 0.
 - featherweight-runtime: determinism classes are load-bearing (spec 12,
   *Classes Declared by Stores*). A transcribed block's operations on a
   host store opted in with `HostStore::with_meta_lens` are recorded by
@@ -352,48 +315,40 @@ change observable behaviour.
   `MemFiles::with_max_file_size`; `errno::FBIG` (22), `errno::NOSPC` (51)
   and `errno::OVERFLOW` (61); `OpenFlags::with_{read,write,create,truncate,append}`.
 - featherweight-guest: `sdk::status` constants.
-- fw: the network. An assembly that imports `$net` (`net: ...` under
-  `imports`, wired as `web:/services/network -> $net`) gets one switch for
-  its blocks, each block's view `Resume(Union(switch endpoint, Policy(Edge)))`
-  (`featherweight::network::NetworkGrant`); `-p/--publish
-  [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` (ADDR defaults to 127.0.0.1, BLOCK to
-  the public block) and `--allow-connect [BLOCK=]HOST:PORT` set each block's
-  policy; with neither, blocks reach only each other. `--replay` mounts the
-  network unmounted (no sockets, no published ports; only the profile's
-  `meta` descriptors are served); `$net` providers are opted in as
-  serving a meta lens; `--record-effects` keeps effect payloads on the
-  transcripts; `--seek` hands off
-  with spec 15's rule. `--memory-limit BYTES` (K/M/G suffixes) raises the
-  per-store linear-memory ceiling of both wasm bindings from 64 MiB. Each
-  block's switch endpoint is keyed by its path and scoped to its assembly
-  instance (same-named nested blocks stay apart); `BLOCK=` names a path
-  from the top assembly (`svc/web=`) validated against the blocks that
-  receive `$net` (`network::networked_blocks`), unqualified `-p` is the
-  top public block's alone, and a guest port published twice, overlapping
-  host addresses or a loopback `--allow-connect` are usage errors. The
-  edge never reaches host loopback, every `local` reads with the block's
-  own name, and a networked block that stops releases its view (its
-  published ports free at once). `NetworkGrant::import` takes the top
-  assembly's name and `check` its base directory.
-- fw: assembly-declared network needs. A block may declare
-  `network: {expose: [ports], connect: [host:port patterns], links: {name:
-  peer}}` (`BlockDef::network` in the runtime, kept as a value;
-  `featherweight::network::BlockNeeds` parses it strictly): a `-p` for a
-  guest port the block does not expose is a usage error, a connect leaves
-  the host only when both `--allow-connect` and the declared `connect`
-  admit it, and a link names a peer of the same assembly on the same
-  network with no grant. Each block's policy is a `PolicyConfig`
-  (`NetworkGrant::policy_config`); `NetworkGrant::new` and
-  `NetworkGrant::observer()` (the host's `structfs_net::Observer` of every
-  block view the import made, by block path). **Breaking**:
-  `NetworkGrant::import(runtime, &def, base_dir)` takes the definition,
-  checks the grant and returns `Result`; `NetworkGrant` gained a private
-  field (build it with `new`). Every block name of a block's assembly and
-  its links stay on the switch while their blocks are down (refused,
-  never the host's DNS), and its edge policy refuses them too
-  (`network::NetworkedBlock`); a block the grant was not checked for
-  gets no network (fail closed); link names follow the switch's name
-  rules at check time.
+- fw: the network (`featherweight::network`, spec 15). An assembly that
+  imports `$net` (`net: ...` under `imports`, wired as
+  `web:/services/network -> $net`) gets one switch for its blocks, each
+  block's view `Resume(Union(switch endpoint, Policy(Edge)))`, keyed by
+  the block's path and scoped to its assembly instance (same-named nested
+  blocks stay apart). `-p/--publish [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT`
+  (ADDR defaults to 127.0.0.1, BLOCK to the top public block) and
+  `--allow-connect [BLOCK=]HOST:PORT` set each block's policy; with
+  neither, blocks reach only each other. `BLOCK=` is a path from the top
+  assembly (`svc/web=`) and must name a block that receives `$net`
+  (`network::networked_blocks`); a guest port published twice,
+  overlapping host addresses and a loopback `--allow-connect` are usage
+  errors. A block may declare `network: {expose, connect, links}`
+  (`BlockDef::network` in the runtime, kept as a value; `BlockNeeds`
+  parses it strictly): `-p` of an unexposed port is a usage error, a
+  connect leaves the host only when both `--allow-connect` and the
+  declared `connect` admit it, and a link names a peer of the same
+  assembly with no grant. Every block and link name of a networked
+  assembly stays the switch's while its block is down (refused, never the
+  host's DNS) and is refused by the edge policy (`NetworkedBlock`); such
+  names follow the switch's name rule. A block the grant was not checked
+  for gets no network. The edge never reaches host loopback, every
+  `local` reads with the block's own name, and a networked block that
+  stops releases its view (its published ports free at once).
+  `NetworkGrant::new(publish, allow)`, `check`, `policy_config` (each
+  block's `PolicyConfig`), `import(runtime, &def, base_dir)` (checks,
+  then returns the instanced `HostStore`) and `observer()` (the host's
+  `structfs_net::Observer` of every block view, by block path).
+  `--replay` mounts the network unmounted (`network::unmounted`: no
+  sockets, no published ports, only the profile's `meta` descriptors);
+  `$net` providers are opted in as serving a meta lens; `--record-effects`
+  keeps effect payloads on the transcripts; `--seek` hands off with spec
+  15's rule. `--memory-limit BYTES` (K/M/G suffixes) raises the per-store
+  linear-memory ceiling of both wasm bindings from 64 MiB.
 - browser host: `block-store.ts` (`createBlockStore`, the store
   construction the worker uses), `preambleProfile`, `canonicalText`.
 - browser host: `iso/watches` on `iso/time/after/{ms}` (the only target a
@@ -406,11 +361,17 @@ change observable behaviour.
   reads back, refuses and cancels watches. No network: the host runs one
   block with nothing wired (README).
 - Isotope spec: chapter 15, the network profile (paths, rules, states,
-  errors, providers and composition, determinism classes, the seek rule);
-  spec 12's seek admits resumable mounts; spec 13 points at it instead of
-  prescribing no network manager; spec 05 starts blocks granted an
-  instanced provider eagerly; `docs/patterns/meta.md` documents the
-  descriptor `class` field.
+  errors, descriptors, providers and composition, Featherweight's grant,
+  determinism classes, the seek rule); spec 12's *Classes Declared by
+  Stores* (classes read from descriptors, pinned in the transcript) and
+  its seek admits resumable mounts; spec 09's watches are declared by
+  descriptors, and its *Byte Streams* names the two conventions —
+  seekable (`docs/patterns/bytestream.md`) and consuming
+  (`docs/patterns/duplex-stream.md`, spec 14's `binary_stream`, spec 15's
+  connections); spec 13 points at the profile instead of prescribing no
+  network manager; spec 05 starts blocks granted an instanced provider
+  eagerly; `docs/patterns/meta.md` documents the descriptor `consuming`,
+  `template` and `class` fields and the meta-lens opt-in.
 - namecode: `encode_forced`, `is_encoded`, `DecodeError::NonCanonical`; CLI
   `decode --strict` (the library's `decode` behaviour), accepted in any
   position, with `--` ending options.

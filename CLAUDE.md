@@ -140,49 +140,44 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   parking (`Gate`), and cancellation that fails reads but not writes
   (`CancelToken`); certified by `handles::conformance`. State's outstanding
   handles are a `HandleStore`
-- **Network profile** (`structfs-net`, facade `network`/`network-edge`):
-  `tcp/listen`, `tcp/connect` and `udp/bind` writes return handle paths
-  (`tcp/listeners/{id}`, `tcp/conns/{id}`, `udp/sockets/{id}`; listings are
-  id → `Reference`); nothing parks except `ready` paths (`accept`,
-  `rx/{max}`, `recv` answer absent instead), and `tx` is the whole chunk or
-  `Overloaded`. Every provider is a `DetachedStore` over `DuplexStream`
-  connections: `MemoryNetwork` (reference), `Switch::endpoint(name)` (an
-  assembly's blocks), `Edge` (host sockets), and the `Policy<N>` (links,
-  allowlist, publication) and `Union<A, B>` combinators, plus `Resume<N>`
-  (guest ids across a seek handoff: conns read `reset`, listeners re-bind
-  or read `lost`); `structfs_net::conformance::check_network` certifies
-  them. `meta` serves `{readable, writable, blocking, consuming, class,
-  template, description}` per path template (isotope/spec/15). The aggregate lens `tcp/ready`
-  (`udp/ready`) lists every handle with something to do, a connection by
-  its `tcp/conns/{id}/interest` (`read`/`write`/`both`/`none`); one watch
-  on `tcp/ready/wait` serves a whole server. `Policy` resolves names
-  itself and checks the address reached. A policy is a serde
-  `PolicyConfig` (`Policy::from_config`/`config`; the guest's declared
-  `connect`/`expose` narrow the host's `allow`/`publish`), and every
-  provider serves the guest's effective policy read-only at `policy`. The
-  host's `Observer` (class `observation`, never in a guest namespace)
-  reads live handles and byte counters of views registered by name
-  (`Observe`, held weakly)
-- **fw's network grant** (`featherweight::network`): an assembly that
-  imports `$net` and wires `web:/services/network -> $net` gets an
-  *instanced* import (`instanced_host_store`: one store per wired block,
-  which then starts eagerly) — `Resume(Union(switch.endpoint(block),
-  Policy(Edge)))`, one `Switch` per run. `-p/--publish
+- **Network profile** (`structfs-net`, facade `network`/`network-edge`;
+  isotope/spec/15; `structfs_net::TEMPLATES` is the path list): `tcp/listen`,
+  `tcp/connect`, `udp/bind` return handle paths (`tcp/listeners/{id}`,
+  `tcp/conns/{id}`, `udp/sockets/{id}`; listings id → `Reference`).
+  Nothing parks except `ready` paths (`accept`, `rx/{max}`, `recv` answer
+  absent; `tx` is the whole chunk or `Overloaded`); the aggregate lenses
+  `tcp/ready`/`udp/ready` list every handle with something to do (a
+  connection by its `interest`), and one watch on `tcp/ready/wait` serves
+  a server. Providers (`DetachedStore`s over `DuplexStream`):
+  `MemoryNetwork` (reference), `Switch` endpoints, `Edge` (host sockets),
+  combinators `Policy<N>` (authority as a serde `PolicyConfig`; resolves
+  names itself and checks the address found), `Union<A, B>` and
+  `Resume<N>` (seek handoff); `conformance::check_network` certifies
+  them. Every provider serves the guest's effective policy read-only at
+  `policy`; the host's `Observer` (class `observation`) reads live handles
+  and byte counters, never in a guest namespace
+- **Watches and classes** (featherweight-runtime, specs 09/12): a store
+  declares per path, in its `meta` descriptors, whether a read parks
+  (`blocking`), takes something away (`consuming`) and its determinism
+  `class` (`input`/`effect`/`observation`), naming the `template` it
+  covers. `iso/watches` arms only on `blocking` and non-`consuming`
+  paths; transcripts record by `class`. Only host stores opted in with
+  `HostStore::with_meta_lens` (and other blocks) are asked; learned
+  descriptors are pinned into the transcript (at most 256 per mount), and
+  a replay classifies from those pins alone
+- **fw's network grant** (`featherweight::network`): `$net` is an
+  *instanced* import (one view per wired block, which starts eagerly):
+  `Resume(Union(switch endpoint, Policy(Edge)))`, one `Switch` per run,
+  endpoints scoped per assembly instance. `-p/--publish
   [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` and `--allow-connect
-  [BLOCK=]HOST:PORT` build each block's policy; `--replay` mounts
-  `network::unmounted()`; `--memory-limit BYTES` raises both wasm
-  bindings' 64 MiB ceiling. Seek tolerates prefix writes into a
-  `resumable_host_store` (runtime `SeekResume` hook) and re-arms the
-  prefix's watches and timers at the handoff. Endpoints are
-  `Switch::scoped_endpoint(scope, block)` (unique, names scoped per
-  assembly); `BLOCK` is a path from the top assembly; loopback is always
-  the block's own (`is_local_host`); a stopped block's view is released
-  (`Release`, via `SeekResume::stopped`). A block may declare
-  `network: {expose, connect, links}` in the assembly (`BlockNeeds`): `-p`
-  of an unexposed port is a usage error, connects need both the grant and
-  the declaration, links name peers with no grant.
-  `NetworkGrant::observer()` (and the REPL mount's `observe`) is the
-  host's view
+  [BLOCK=]HOST:PORT` (`BLOCK` a path from the top assembly) build each
+  block's policy, narrowed by its declared `network: {expose, connect,
+  links}` (`BlockNeeds`); block and link names stay the switch's; loopback
+  is always the block's own. `--replay` mounts `network::unmounted()`,
+  `--record-effects` keeps effect payloads, `--seek` hands off through the
+  resumable mount (conns `reset`, listeners re-bound or `lost`, watches
+  re-armed); `--memory-limit BYTES` raises both wasm bindings' 64 MiB
+  ceiling. A stopped block's view is released
 - **Page envelope**: `structfs_service::Page<T, C>` (`items`/`next`/`done`)
   for every paged read — `OwnedTail`, state snapshots and changes
 - **Isotope runtime** (`featherweight/`): blocks serve stores via the
@@ -286,8 +281,9 @@ tested by `scripts/check-featherweight-release.sh`. See `docs/releasing.md`.
    Beyond these, `ctx/mounts` mounts the `network` type (the
    `structfs.network` profile, `repl/src/network_store.rs`): in-memory
    by default, or `"edge": true` for host TCP/UDP behind a `Policy`
-   (`allow`, `publish`), which `ConfinedReplStoreFactory` refuses unless
-   `with_network`
+   (`PolicyConfig` fields: `allow`, `publish`, ...), which
+   `ConfinedReplStoreFactory` refuses unless `with_network`; every network
+   mount serves its host-side `observe`
 
 ## Common Patterns
 

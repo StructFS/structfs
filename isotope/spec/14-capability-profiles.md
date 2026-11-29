@@ -92,6 +92,13 @@ must not strand the final readable chunk. Oversized writes fail before transfer;
 pending-write cancellation transfers no bytes. Provider ownership cleans up both
 ends independently of guest final writes. Readiness does not reserve data or space.
 
+This is the consuming-stream convention (`docs/patterns/duplex-stream.md`): bytes
+read are gone and there is no offset. A seekable resource (a file) uses the ranged
+`at/{offset}/len/{n}` convention instead (`docs/patterns/bytestream.md`). The
+network profile's connections (spec 15) share these paths in a non-parking form:
+`rx/{max}` answers absent and `tx` is `Overloaded` rather than parking, the root
+reads the connection's state, and Null to it closes gracefully.
+
 ## Interactive: `structfs.interactive`
 
 A host grants one exclusive presentation surface per session. Display labels are

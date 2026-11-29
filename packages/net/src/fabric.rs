@@ -661,10 +661,9 @@ impl Switch {
     /// path, `""` for the top). Its key — `{scope}/{name}`, or `name` at the
     /// top — is unique: asking for a live key again is `Conflict`, never a
     /// shared host. Blocks reach each other by local name only within one
-    /// scope, so two assemblies may each have a `web`. A name with `:`,
-    /// `/`, brackets or whitespace, or a loopback or wildcard spelling, is
-    /// `InvalidArgument`. The key is free again once the view (every clone)
-    /// is dropped.
+    /// scope, so two assemblies may each have a `web`. A name
+    /// [`check_endpoint_name`] refuses is `InvalidArgument`. The key is free
+    /// again once the view (every clone) is dropped.
     pub fn scoped_endpoint(&self, scope: &str, name: &str) -> Result<SwitchEndpoint, Error> {
         check_endpoint_name(name)?;
         let key = if scope.is_empty() {
@@ -713,8 +712,10 @@ impl Switch {
 }
 
 /// Whether `name` can name a switch endpoint (or a link): a host name with
-/// no `:`, `/`, brackets or whitespace, and no loopback or wildcard
-/// spelling ([`Switch::scoped_endpoint`], [`SwitchEndpoint::link`]).
+/// no `:`, `/`, `@`, brackets, whitespace or `*`, and neither a loopback or
+/// unspecified spelling nor an address literal in any spelling a resolver
+/// accepts ([`parse_ip`](crate::parse_ip)) ([`Switch::scoped_endpoint`],
+/// [`SwitchEndpoint::link`], [`SwitchEndpoint::reserve`]).
 ///
 /// # Errors
 ///

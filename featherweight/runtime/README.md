@@ -325,7 +325,7 @@ watches; an arm past the budget is `Overloaded`, and an armed watch's event is
 never dropped.
 
 `iso/watches` turns a parking, non-consuming read into one mailbox event:
-`write iso/watches {"path": "services/net/tcp/conns/3/ready/read", "tag": t}`
+`write iso/watches {"path": "services/network/tcp/conns/3/ready/read", "tag": t}`
 answers `iso/watches/{id}`, and when that read returns the block's mailbox
 delivers `{"op": "ready", "tag": t, "path": ...}` (with `error` — the spec 07
 error map's `{type, message, retryable}`, the message at most 256 bytes — if it

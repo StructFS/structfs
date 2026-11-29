@@ -80,8 +80,9 @@ in the shell: spawn(2) is a write to `iso/proc`, wait(2) is a blocking
 read of the returned handle, and kill(2) is a Null write to it.
 
 `fw --help` lists the orthogonal run flags, accepted before or after the
-subcommand: `--record DIR`, `--replay DIR`, `--seek DIR [--at SEQ]`
-(transcripts), `--seed N` or `--sim N` (determinism), and `--session FILE`
+subcommand: `--record DIR [--record-effects]`, `--replay DIR`, `--seek DIR
+[--at SEQ]` (transcripts; `--record-effects` keeps effect payloads for
+inspection), `--seed N` or `--sim N` (determinism), and `--session FILE`
 (the forensic session log), plus the grants below and `--memory-limit
 BYTES` (each wasm block's linear-memory ceiling, 64 MiB by default; `512M`,
 `4G` accepted).
@@ -144,9 +145,9 @@ still refuses `other.example:443`. Every block name and link name of a
 networked assembly is reserved at the edge: it always means a peer on the
 switch, so a block named `github.com` makes `github.com` unreachable over
 the edge for that assembly (refused while the block is down — it fails
-closed, never reaching the host's DNS). A block or link may not be named
-`*`-anything, a loopback name, or an address literal in any spelling
-(`10.0.0.5`, `10.0.5`): a usage error. A block reads its effective policy at
+closed, never reaching the host's DNS). A block or link name containing
+`*`, a loopback name, or an address literal in any spelling (`10.0.0.5`,
+`10.0.5`) is a usage error. A block reads its effective policy at
 `services/network/policy` (link names, allowed patterns, its ports and
 whether they are published — never a host address). The host sees what
 blocks do with the network through `NetworkGrant::observer()`, a read-only
@@ -186,8 +187,8 @@ the REPL's network mount serves the same at `observe`.
   alike); filesystem/network access is granted by wiring, never ambient
 - **The network** (`structfs-net`, spec 15): `$net` as an instanced
   import — a per-assembly switch plus the host edge under a per-block
-  policy; recorded like any store, replayed with nothing mounted, and
-  carried across a seek handoff by a resumable mount
+  policy; recorded by the classes its descriptors declare, replayed with
+  nothing mounted, and carried across a seek handoff by a resumable mount
 - **Wasm blocks**: the core runtime speaks exactly one wasm binding —
   the **core-wasm binding** (spec 11): two imports in the `structfs`
   module, no bindgen or component tooling, plain `cargo build --target

@@ -113,7 +113,7 @@ register named `docs` is refused.
 | `log` | `path` | A JSONL append log; page with `entries/from/{n}` |
 | `recording` | `path` | A recorded `fw` run's directory, read-only |
 | `network` | `interfaces`, `names` | The `structfs.network` profile over an in-memory network (`structfs-net`'s `MemoryNetwork`) |
-| `network` | `"edge": true`, `allow`, `publish`, `wait_ms` | The profile over host TCP/UDP, behind a `Policy`: `allow` lists outbound `host:port` patterns, `publish` maps `{"guest": PORT, "host": "ADDR:PORT"}`, `wait_ms` bounds a blocking `ready` read |
+| `network` | `"edge": true`, `allow`, `publish`, `publish_udp`, `links`, `allow_unpublished`, `wait_ms` | The profile over host TCP/UDP, behind a `Policy` whose fields are a `PolicyConfig`'s: `allow` lists outbound `host:port` patterns, `publish` maps `{"guest": PORT, "host": "ADDR:PORT"}` (`publish_udp` adds `replies`), `wait_ms` bounds a blocking `ready` read |
 | `sys`, `repl`, `registers` | | The built-in stores |
 
 The help store at `/ctx/help` is built in and indexes every mount's docs;
@@ -132,16 +132,18 @@ is not ready at once is `Conflict` rather than a REPL that waits forever.
 On the edge a `ready` read blocks the command until the host socket is
 ready, for at most `wait_ms` (default 30000), then fails
 `DeadlineExceeded`. The policy refuses everything it is not told:
-connects only to `allow` patterns, listens only on `publish`ed guest
-ports. Rules match the host as the connect names it: a wildcard never
-matches a loopback or unspecified name or literal (`localhost`,
-`127.0.0.1`, `::1`; allow `127.0.0.1:8080` explicitly), but a name that
-*resolves* to loopback is matched as a name, so `allow: ["*:443"]` lets
-`localtest.me:443` reach the host's `127.0.0.1:443`. The REPL edge keeps
-the host's loopback reachable (the REPL user is the host); an edge mount,
-and so `with_network(true)` in a confined REPL, grants that too.
-Unmounting closes every handle, waits at most 1 s in all for connections
-to drain and the socket tasks to stop, and returns with host ports free.
+connects only to `allow` patterns (and `links`), listens only on
+`publish`ed guest ports unless `allow_unpublished`. A wildcard never admits
+a loopback or unspecified host (`localhost`, `127.0.0.1`, `::1`, however
+spelt), and the policy checks the address a name resolves to, so a name
+that resolves to loopback is refused too. A rule naming a local host
+(`127.0.0.1:8080`) admits it: the REPL edge keeps the host's loopback
+reachable (the REPL user is the host), so an edge mount, and so
+`with_network(true)` in a confined REPL, can grant it. Every network mount
+also serves `observe`, the host's read-only view of its own handles and
+byte counters (`observe/endpoints/self`). Unmounting closes every handle,
+waits at most 1 s in all for connections to drain and the socket tasks to
+stop, and returns with host ports free.
 
 ```bash
 > write /ctx/mounts/net {"type": "network"}

@@ -5,7 +5,7 @@
 //!
 //! ```yaml
 //! imports:
-//!   net: "structfs.network (isotope/spec/15)"
+//!   net: "structfs.network"
 //! wiring:
 //!   - "web:/services/network -> $net"
 //!   - "db:/services/network -> $net"

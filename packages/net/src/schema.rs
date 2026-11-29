@@ -675,9 +675,10 @@ pub(crate) fn pending_of(entry: Option<&Value>) -> u64 {
 /// optional).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
-    /// Data the world supplies: accept, rx, recv, resolve, interfaces, state.
+    /// Data the world supplies: accept, rx, recv, resolve, interfaces,
+    /// policy, every node (closing one is a Null write to it, recorded whole).
     Input,
-    /// An action on the world: tx, send, shutdown, close, listen, connect, bind.
+    /// An action on the world: listen, connect, bind, tx, send, shutdown.
     Effect,
     /// Looking without touching, outside any recording: the host's
     /// [`Observer`](crate::Observer). No path of the profile is one.
@@ -848,7 +849,8 @@ pub const TEMPLATES: &[Template] = &[
     node(
         "tcp/conns/{id}",
         true,
-        "Connection: {state, local, remote, readable, room, options, reason?}; write null to close",
+        "Connection: {state, local?, remote, readable, room, options, interest, reason?}; \
+         write null to close",
     ),
     consuming(
         "tcp/conns/{id}/rx/{max}",
@@ -888,7 +890,7 @@ pub const TEMPLATES: &[Template] = &[
         "tcp/conns/{id}/interest",
         true,
         "What tcp/ready lists the connection for: read, write, both or none \
-         (accepted: read; connecting: both)",
+         (accepted: read; connecting: write until first used, then read)",
     ),
     node("udp", false, "UDP: bind, sockets, ready"),
     action(
@@ -949,7 +951,8 @@ pub const TEMPLATES: &[Template] = &[
     node(
         "meta",
         false,
-        "Path descriptors: {readable, writable, blocking, consuming, class, template}",
+        "Path descriptors: {readable, writable, blocking, consuming, class, template, \
+         description}; actions add accepts (and returns)",
     ),
 ];
 
@@ -1083,19 +1086,34 @@ pub(crate) fn docs() -> Value {
     let errors = map([
         (
             "InvalidArgument",
-            Value::from("malformed address, request, option key or value"),
+            Value::from(
+                "malformed address, request, option key or value; a zero or non-canonical \
+                 read size",
+            ),
         ),
         (
             "Conflict",
-            Value::from("port taken; write after close or shutdown; connection failed or reset"),
+            Value::from(
+                "port taken; write after close or shutdown; I/O on a failed or reset \
+                 connection, or a lost handle",
+            ),
         ),
-        ("PermissionDenied", Value::from("refused by policy")),
-        ("ResourceLimit", Value::from("handle budget exhausted")),
+        (
+            "PermissionDenied",
+            Value::from("refused by policy; writing a read-only path"),
+        ),
+        (
+            "ResourceLimit",
+            Value::from("handle or lookup budget exhausted"),
+        ),
         (
             "Overloaded",
-            Value::from("full buffer: tx larger than room, send would block"),
+            Value::from("full buffer: tx larger than room (or while connecting), send would block"),
         ),
-        ("NotFound", Value::from("a write below an unknown handle")),
+        (
+            "NotFound",
+            Value::from("a write below an unknown handle, or outside the profile"),
+        ),
     ]);
     let states = map([
         (
@@ -1113,9 +1131,11 @@ pub(crate) fn docs() -> Value {
         (
             "reset",
             Value::from(
-                "the receive side was torn down and data lost: a peer reset, or a seek handoff",
+                "the receive side was torn down and data lost: a peer reset, a listener \
+                 closed with the connection pending, or a seek handoff",
             ),
         ),
+        ("listening", Value::from("a listener accepting")),
         (
             "lost",
             Value::from("a listener or socket that could not be re-bound after a seek handoff"),

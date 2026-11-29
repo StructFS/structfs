@@ -157,11 +157,13 @@ descriptor. A runtime that consults descriptors per operation caches on
 it — Featherweight keeps one descriptor per mount and template (at most
 256), matching later paths against the cached templates with each
 placeholder standing for any one component and the most specific
-template winning, so `resolve/{name}` serves every name and overlapping
-templates never depend on lookup order. A descriptor without `template`
-is cached for its own path only. While a Block is recorded, each cached
-descriptor is also pinned into the transcript, and a replay classifies
-by those pins alone (Isotope spec 12).
+template winning (the most literal components; the earliest cached among
+equals), so `resolve/{name}` serves every name and overlapping templates
+never depend on lookup order. A descriptor without `template` is cached
+for its own path only. Past 256 templates a descriptor is not cached, is
+not used to classify, and cannot back a watch (`ResourceLimit`). While a
+Block is recorded, each cached descriptor is also pinned into the
+transcript, and a replay classifies by those pins alone (Isotope spec 12).
 
 ## The `class` Attribute
 
@@ -169,15 +171,16 @@ A descriptor may name the path's **determinism class** (Isotope spec 12):
 what its characteristic operation means to a recording.
 
 ```json
-{"readable": true, "writable": false, "blocking": false, "consuming": true, "class": "input"}
+{"readable": true, "writable": false, "blocking": false, "consuming": true, "class": "input", "template": "tcp/conns/{id}/rx/{max}"}
 ```
 
 - `input`: the operation reads the world — the answer is what a replay
   must supply (`accept`, `rx/{max}`, `recv`, `resolve`, a node's state).
 - `effect`: the operation acts on the world — its acknowledgement is
   recorded and replayed, its payload optional, and it is never
-  re-executed on replay (`listen`, `connect`, `tx`, `send`, `shutdown`,
-  close).
+  re-executed on replay (`listen`, `connect`, `bind`, `tx`, `send`,
+  `shutdown`). Closing a handle is a Null write to its `input` node,
+  recorded whole (it carries no payload).
 - `observation`: looking without touching; outside the recording (the
   network's host-side `structfs_net::Observer` declares it, and is never
   mounted in a Block's namespace — see spec 12 for the proof obligation).

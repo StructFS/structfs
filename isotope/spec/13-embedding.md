@@ -127,9 +127,11 @@ entropy values. Deterministic providers are explicit grants.
 | Console | `stdin`, `stdout`, `stderr` submounts implement the binary-stream profile; providers restrict directions |
 | Telemetry | write `log/{level}`: `{msg: String, fields: Map}`; bounded delivery must reject overload explicitly |
 
-Network providers expose granted connection handles implementing the stream
-profile. Listener creation, port publication and outbound routing are the
-[network profile](15-network.md) (`structfs.network`): a granted store, not a
+Network connections are consuming byte streams with the binary-stream paths
+(`rx/{max}`, `tx`, `shutdown`, `ready/*`) in a non-parking form: `rx` answers
+absent and `tx` refuses rather than parking, and readiness is the `ready`
+paths. Connections, listener creation, port publication and outbound routing
+are the [network profile](15-network.md) (`structfs.network`): a granted store, not a
 runtime manager, with an in-memory reference network, a per-Assembly switch,
 a host edge, and policy and union combinators that compose them. Publication
 and the outbound allowlist are host authority, given to the provider by the
@@ -141,8 +143,10 @@ retain their own schemas.
 `ready/read`, `ready/write` and `ready/both` park for advisory readiness; Null to
 `shutdown` half-closes transmit; Null to the root releases both directions. Every
 buffer has a capacity, oversized chunks fail and full buffers park writers.
-Dropping pending futures transfers no bytes. See the duplex-stream pattern in
-StructFS documentation for ownership and teardown rules.
+Dropping pending futures transfers no bytes. See the duplex-stream pattern
+(`docs/patterns/duplex-stream.md`) for ownership and teardown rules; a seekable
+resource such as a file uses the ranged byte-stream pattern
+(`docs/patterns/bytestream.md`) instead.
 
 ## Budgets and observations
 

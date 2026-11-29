@@ -36,15 +36,14 @@
 //!   blocks the REPL command until the host socket is ready, for at most
 //!   `wait_ms` (30 s by default); then it fails `DeadlineExceeded`.
 //!
-//! **Loopback on the edge.** Policy rules match the host as the connect
-//! names it. A wildcard (`*:443`) never matches a loopback or unspecified
-//! name or literal (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`); allow one
-//! explicitly (`127.0.0.1:8080`). But a *name* that resolves to loopback is
-//! matched as the name: with `allow: ["*:443"]`, `connect {to:
-//! "localtest.me:443"}` reaches the host's `127.0.0.1:443`. This edge keeps
-//! the host's loopback reachable (the REPL user is the host), so an edge
-//! mount — and `ConfinedReplStoreFactory::with_network(true)`, which allows
-//! one — grants that too.
+//! **Loopback on the edge.** A wildcard (`*:443`) never admits a loopback
+//! or unspecified host (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`, however
+//! spelt), and the policy checks the address a name resolves to, so a name
+//! that resolves to loopback is refused too (the connect fails `denied`).
+//! A rule naming a local host (`127.0.0.1:8080`) admits it: unlike `fw`'s,
+//! this edge keeps the host's loopback reachable (the REPL user is the
+//! host), so an edge mount — and `ConfinedReplStoreFactory::with_network(true)`,
+//! which allows one — can grant it.
 //!
 //! The providers are [`DetachedStore`]s; this store drives each operation
 //! to completion on the calling thread (`structfs_net::block_on` parks the

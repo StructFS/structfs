@@ -17,7 +17,7 @@ write tcp/conns/0 null                    # close (the peer drains, then EOF)
 write udp/bind {port: 53}                 -> udp/sockets/0
 read  udp/sockets/0/recv                  -> {from, bytes}, or absent
 write udp/sockets/0/send {to, bytes}
-read  meta/tcp/conns/0/ready/read         -> {readable, writable, blocking, consuming, class, ...}
+read  meta/tcp/conns/0/ready/read         -> {readable, writable, blocking, consuming, class, template, ...}
 read  tcp/ready                           -> {conns: {id -> {state, readable, room}},
                                               listeners: {id -> {state, pending}}}
 read  tcp/ready/wait                      # parks until tcp/ready lists something
@@ -30,6 +30,9 @@ freely. Every provider is a `DetachedStore`, and `ready` reads hold no lock
 while parked. The aggregate lenses `tcp/ready` and `udp/ready` are the
 `epoll_wait` of the profile: one read lists every handle with something to
 do, and one park on (or runtime watch of) `tcp/ready/wait` serves them all.
+A connection is a consuming byte stream (`docs/patterns/duplex-stream.md`) in
+its non-parking form: no offsets, and `rx` answers absent rather than
+parking.
 
 ## Providers
 
@@ -39,23 +42,28 @@ do, and one park on (or runtime watch of) `tcp/ready/wait` serves them all.
 | `Switch` / `SwitchEndpoint` | One network for an assembly's blocks: each endpoint listens on its own ports, others reach it as `{name}:{port}` |
 | `Edge` (feature `edge`) | Host TCP/UDP through Tokio, terminated at the host |
 | `Policy<N>` | Links (name table), outbound allowlist, publication map, listen rules, guest address view |
-| `Union<A, B>` | Links first, then the edge: connect and send by resolution, listen and bind on both, listings unioned |
+| `Union<A, B>` | Links first, then the other side: connect and send to `A` for local hosts and names `A` resolves, listen and bind on both, listings unioned |
 | `Resume<N>` | Owns the guest's handle ids so they survive a seek handoff: fed the replayed prefix, it re-binds listeners and sockets (`state: lost` where refused) and answers connections as `state: reset` |
 
 All serve the same interface, so they compose:
 `Union::new(switch.endpoint("web")?, Policy::new(edge).publish(80, "127.0.0.1:8080")?)`.
 Featherweight's `fw` grants each block
-`Resume::new(Union::new(switch.endpoint(block)?, Policy::new(Edge::new(rt))))`
-as its `$net` import (Isotope spec 15).
+`Resume::new(Union::new(endpoint, Policy::from_config(edge, &config)?))` as
+its `$net` import — its switch endpoint, and an edge that refuses the host's
+loopback (`EdgeConfig::without_host_loopback`) behind the block's policy
+(Isotope spec 15).
 
 ## Authority and state as stores
 
 A policy is a value: `PolicyConfig` (serde) holds the host's grant —
 `links`, `allow`, `publish`, `publish_udp`, `allow_unpublished`,
-`guest_addr`, `limits` — and the guest's declared needs, `connect` and
-`expose`; `Policy::from_config` builds from it and `Policy::config`
-reports it. With a declaration, a destination must be admitted by both
-the grant and the declaration, and only exposed ports publish.
+`guest_addr`, `limits`, `reserved` (names another provider owns, refused
+outright) — and the guest's declared needs, `connect` and `expose`;
+`Policy::from_config` builds from it and `Policy::config` reports it. With
+a declaration, a destination must be admitted by both the grant and the
+declaration, and only exposed ports publish. A policy resolves the names it
+admits itself and checks the address found, so a wildcard rule never
+reaches loopback, however a name resolves.
 
 The guest reads its effective policy, read-only, at `policy`: link names,
 the effective allowlist, its guest ports (`published` or not), UDP

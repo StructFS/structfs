@@ -83,9 +83,10 @@ non-consuming path of the Block's namespace and returns `watches/{id}`;
 when a read of `path` (made through the Block's own namespace) returns, a
 `{"op": "ready", "tag", "path"}` event arrives on `/iso/server/requests`.
 A target is watchable when its own `meta` descriptor says `blocking: true`
-and `consuming: false` (`iso/time/after/{ms}` here; a wired store's
-readiness paths, by convention `ready` and `ready/{interest}`, through its
-meta lens); anything else is `invalid_argument`. Arming reserves one mailbox event
+and `consuming: false` (`iso/time/after/{ms}` here, and the `proc` waits
+where `proc` is granted; a wired store's readiness paths, by convention
+`ready` and `ready/{interest}`, through its meta lens); an unwired target
+is `forbidden` and anything else `invalid_argument`. Arming reserves one mailbox event
 (`unavailable` when the budget is exhausted). `write("/iso/watches/{id}",
 null)` cancels. Full semantics in spec 09, *Watches*.
 
