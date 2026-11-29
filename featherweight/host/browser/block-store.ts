@@ -73,7 +73,32 @@ export interface BlockStoreConfig {
   /// The block's configuration, served read-only at `config` (spec 02),
   /// as an assembly's `config` entry for the block is natively.
   config?: Record<string, unknown>;
+  /// A replay's (or a seek prefix's) recorded console output — the
+  /// payloads of `iso/console/tx`/`err` and `iso/stdio/stdout`/`stderr`
+  /// writes a recording kept (`recordEffects`) — as it is replayed.
+  onReplayedOutput?: (stream: "tx" | "err", bytes: Uint8Array) => void;
+  /// A seek reached its horizon (after the live world reconciled).
+  onLive?: () => void;
 }
+
+/// The stream an output write's path is, if it is one.
+const OUTPUT_PATHS: Record<string, "tx" | "err"> = {
+  "iso/console/tx": "tx",
+  "iso/console/err": "err",
+  "iso/stdio/stdout": "tx",
+  "iso/stdio/stderr": "err",
+};
+
+/// A recorded output payload as bytes: Bytes, a string's UTF-8, or (from
+/// plain spec 12 lines) an array of byte values.
+const payloadBytes = (payload: unknown): Uint8Array | undefined => {
+  if (payload instanceof Uint8Array) return payload;
+  if (typeof payload === "string") return new TextEncoder().encode(payload);
+  if (Array.isArray(payload) && payload.every((b) => Number.isInteger(b) && b >= 0 && b < 256)) {
+    return Uint8Array.from(payload as number[]);
+  }
+  return undefined;
+};
 
 /// Where a block's configuration is served.
 export const CONFIG_MOUNT = "config";
@@ -168,6 +193,14 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   if (entries !== undefined) {
     const replayOptions: ReplayOptions = { lens };
     if (config.shuttingDown !== undefined) replayOptions.shuttingDown = config.shuttingDown;
+    const replayedOutput = config.onReplayedOutput;
+    if (replayedOutput !== undefined) {
+      replayOptions.onEffect = (path, payload) => {
+        const stream = OUTPUT_PATHS[path];
+        const bytes = stream === undefined ? undefined : payloadBytes(payload);
+        if (stream !== undefined && bytes !== undefined) replayedOutput(stream, bytes);
+      };
+    }
     if (seek !== undefined) {
       // A seek: the network is resumable (spec 12, *Seek*). The prefix's
       // operations beneath it are shown to the view, and at the horizon
@@ -197,6 +230,7 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
         // live console), set live — and the run's end restores it.
         if (arms.consoleMode !== undefined) iso.setTtyMode(arms.consoleMode);
         iso.rearm(arms.watches);
+        config.onLive?.();
       };
     }
     built.replaying = new ReplayingStore(entries, replayOptions);

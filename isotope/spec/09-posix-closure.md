@@ -227,7 +227,11 @@ terminal raw and reads bytes as typed.
   (a write resolves once the 64 KiB queue took it), types one-shot EOFs
   or ends the input, announces resizes, is told every mode the Block
   applies, and reads the output as a stream — taking bytes only as it
-  reads, so `tx/room` is what the page has not read. A Block's worker,
+  reads, so `tx/room` is the queue's free space, 64 KiB minus what the
+  page has not read. A page that closes its terminal has the Block's
+  output discarded, so `tx` keeps its room. A page has no terminal
+  driver, so cooked mode has no line discipline unless the page runs one
+  (the host ships an optional one). A Block's worker,
   parked in `Atomics.wait`, reaches the console through
   SharedArrayBuffer rings; its console watches fire into the mailbox as
   here. One console serves one Block at a time (the shared raw holds

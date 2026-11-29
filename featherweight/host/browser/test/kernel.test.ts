@@ -109,7 +109,27 @@ test("the kernel serves the network and the page's console on one parked thread"
   assert.equal(replayed.transcriptRemaining(), 0);
 });
 
-test("a page that stops reading the console never parks the kernel", { skip: kernel === undefined }, async (t) => {
+test("a page that closes its terminal mid-run: the kernel's output is discarded, it serves on and stops gracefully", { skip: kernel === undefined }, async (t) => {
+  const network = new BrowserNetwork();
+  const console = new BrowserConsole({ tty: { rows: 24, cols: 80 } });
+  const host = await start(t, { console, network: { network, grant: published } });
+  const reader = console.output.getReader();
+  let shown = "";
+  while (!shown.includes("kernel: listening on 7000")) {
+    const { value } = await reader.read();
+    shown += decoder.decode(value?.bytes);
+  }
+  // The page goes away: everything after is discarded, so the kernel's
+  // output never backs up.
+  await reader.cancel();
+  await console.write("stats\r".repeat(2000));
+  await exchange(network, "PING\n", "PONG\n");
+  // A graceful shutdown: the kernel closes up and completes it.
+  assert.equal(await host.shutdown(), 0);
+  assert.equal(console.mode, "cooked");
+});
+
+test("a page that stops reading the console never parks the kernel",{ skip: kernel === undefined }, async (t) => {
   const network = new BrowserNetwork();
   // Nobody reads `output`: the kernel's console output backs up into its
   // own queue (tx answers overloaded, it waits on tx/ready) — and it

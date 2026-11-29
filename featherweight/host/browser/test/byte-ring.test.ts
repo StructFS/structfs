@@ -144,3 +144,34 @@ test("tagged Value JSON round-trips every kind, canonically", () => {
   assert.deepEqual(fromBase64("AA=="), bytes(0));
   assert.equal(fromBase64("AA"), undefined);
 });
+
+test("base64 decodes canonical text only, in linear time", () => {
+  assert.deepEqual(fromBase64(""), bytes());
+  assert.deepEqual(fromBase64("AAEC"), bytes(0, 1, 2));
+  assert.deepEqual(fromBase64("AAE="), bytes(0, 1));
+  assert.deepEqual(fromBase64("/w=="), bytes(255));
+  // Nonzero pad bits: not what any bytes encode to.
+  assert.equal(fromBase64("AB=="), undefined);
+  assert.equal(fromBase64("AAF="), undefined);
+  // `=` anywhere but the last one or two characters, or three of them.
+  assert.equal(fromBase64("A=AA"), undefined);
+  assert.equal(fromBase64("AA=A"), undefined);
+  assert.equal(fromBase64("AA==AAAA"), undefined);
+  assert.equal(fromBase64("A==="), undefined);
+  assert.equal(fromBase64("===="), undefined);
+  // Not the alphabet: URL-safe letters, whitespace, non-ASCII.
+  assert.equal(fromBase64("-_8="), undefined);
+  assert.equal(fromBase64("AA A"), undefined);
+  assert.equal(fromBase64("AAé="), undefined);
+  assert.equal(fromBase64("AAĀ="), undefined);
+  // Round trips, every length mod 3, and a large payload quickly.
+  for (let n = 0; n < 40; n += 1) {
+    const data = Uint8Array.from({ length: n }, (_, i) => (i * 37 + n) & 0xff);
+    const text = Buffer.from(data).toString("base64");
+    assert.deepEqual(fromBase64(text), data, text);
+  }
+  const big = new Uint8Array(4 << 20).fill(0x2e);
+  const started = performance.now();
+  assert.equal(fromBase64(Buffer.from(big).toString("base64"))?.length, big.length);
+  assert.ok(performance.now() - started < 2000, "linear time");
+});

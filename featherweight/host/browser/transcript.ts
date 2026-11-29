@@ -399,6 +399,9 @@ export interface ReplayOptions {
   /// that runs out is the recorded run's end — the operation is cancelled,
   /// nothing diverged (spec 12).
   shuttingDown?: () => boolean;
+  /// Told each acknowledged write the replay answers whose payload the
+  /// recording kept (`recordEffects`): the effect, for a viewer to show.
+  onEffect?: (path: string, payload: unknown) => void;
 }
 
 /// Answer every operation from the transcript. The inner store does
@@ -413,6 +416,7 @@ export class ReplayingStore implements HostStore {
   private cursor = 0;
   private diverged: string | undefined;
   private readonly shuttingDown: (() => boolean) | undefined;
+  private readonly onEffect: ReplayOptions["onEffect"];
   private readonly entries: readonly TranscriptEntry[];
   /// Each operation's line index in the transcript, as natively: class
   /// records occupy lines too, so indexes reported and linked are lines.
@@ -446,6 +450,7 @@ export class ReplayingStore implements HostStore {
     this.witness = options.witness;
     this.onHandoff = options.onHandoff;
     this.shuttingDown = options.shuttingDown;
+    this.onEffect = options.onEffect;
     if (this.live !== undefined) {
       // A seek's prefix must be reconstructible: an effect into a
       // non-iso target was suppressed during replay, and a live world
@@ -599,7 +604,11 @@ export class ReplayingStore implements HostStore {
       );
     }
     const { answer } = entry;
-    if (typeof answer === "object" && "wrote" in answer) return answer.wrote;
+    if (typeof answer === "object" && "wrote" in answer) {
+      // An effect the recording kept: shown to whoever watches the replay.
+      if (entry.payload !== undefined) this.onEffect?.(path, entry.payload.parsed);
+      return answer.wrote;
+    }
     if (typeof answer === "object" && "failed" in answer) {
       throw toStoreError(answer.failed);
     }

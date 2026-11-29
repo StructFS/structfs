@@ -40,7 +40,7 @@ either host: the seeded probe's recording here is byte-identical to
 | `net-resume.ts` | `ResumeView`: the guest's handle ids across a seek handoff (the crate's `Resume`) |
 | `net-worker.ts` | The network in a worker of its own (`serveNetwork`) and the page's handle on it (`RemoteNetwork`) |
 | `byte-ring.ts` | A bounded SPSC byte ring over SharedArrayBuffer: a parked consumer, a never-blocking producer |
-| `console.ts` | The console (spec 09): `BrowserConsole`, the page's terminal (input, one-shot EOF, resize, mode, output stream), and the guest's side (`GuestConsole`; `NullConsole` when none is attached) |
+| `console.ts` | The console (spec 09): `BrowserConsole`, the page's terminal (input, one-shot EOF, resize, mode, output stream, replayed output), `CookedLine` (an optional cooked line discipline), and the guest's side (`GuestConsole`; `NullConsole` when none is attached) |
 | `session.ts` | The session log (spec 12): an arrival-order forensic timeline across every block the page runs; `tap()` wraps any store transparently |
 | `channel.ts` | One-slot SharedArrayBuffer channel — a parked mailbox read via `Atomics.wait` |
 | `worker.ts` / `worker-host.ts` | Resident-server mode: the guest's synchronous `run()` lives in a worker, parked between requests; `record`/`replay`/`seek` options wrap its store. Requests to a guest that exited or failed reject with `overloaded` ("store temporarily unavailable"), never hang |
@@ -311,56 +311,94 @@ zaqaru-shaped kernel holding its terminal raw — runs unchanged here. The
 page is the terminal (an xterm.js, say):
 
 ```ts
-import { BrowserConsole } from "./console.ts";
+import { BrowserConsole, CookedLine } from "./console.ts";
 
 const terminal = new BrowserConsole({
   tty: { rows: 24, cols: 80 },            // omit for a pipe: no tty, no raw
   onMode: (mode) => xterm.options.convertEol = mode === "cooked",
 });
 const block = await WorkerHost.start({ createWorker, wasm, block: "kernel", console: terminal });
-xterm.onData((data) => void terminal.write(data));   // resolves once queued
+// Cooked mode has no host line discipline here: CookedLine is one (echo,
+// erase, Enter sends the line, Ctrl-D is EOF); raw keystrokes pass through.
+const line = new CookedLine(terminal, (echo) => xterm.write(echo));
+xterm.onData((data) => line.input(data));
 xterm.onResize(({ rows, cols }) => terminal.resize(rows, cols));
-for await (const { stream, bytes } of terminal.output) xterm.write(bytes);
+// Read the next chunk only once xterm has rendered this one: the block's
+// output then waits for the terminal, as a host's waits for a slow tty.
+for await (const { bytes } of terminal.output) {
+  await new Promise<void>((done) => xterm.write(bytes, done));
+}
 ```
 
 - **Input**: `write(bytes | string)` resolves once the block's 64 KiB
   input queue took all of it (a full queue backs input up into the page,
-  as the native pump stops reading stdin); `eof()` is a terminal's
-  one-shot EOF (one read answers it, input continues after); `end()` ends
-  input for good, as a pipe's end. They reach the block in the order they
-  were asked for. `iso/stdio/stdin` lines and `iso/console/rx/{max}` bytes
-  read the one queue.
+  as the native pump stops reading stdin) and rejects if the block stops
+  (or the console closes) first; `eof()` is a terminal's one-shot EOF
+  (one read answers it, input continues after); `end()` ends input for
+  good, as a pipe's end. They reach the block in the order they were
+  asked for. `iso/stdio/stdin` lines and `iso/console/rx/{max}` bytes read
+  the one queue.
+- **No line discipline**: natively, a terminal in cooked mode echoes,
+  edits and sends whole lines; a page has no terminal driver, so whatever
+  it writes reaches the block as written, cooked or raw. `CookedLine`
+  is that discipline, for a page that wants one: printable characters
+  echoed and kept, Backspace (DEL or BS) and Ctrl-U erase, Enter (CR or
+  LF) echoes `\r\n` and sends the line with `\n`, Ctrl-D sends a partial
+  line as it stands or, on an empty line, is `eof()`, Ctrl-C discards the
+  line (there are no signals); in raw mode keystrokes pass through as
+  typed.
 - **Output**: `output` is a ReadableStream of `{stream: "tx" | "err",
-  bytes}`, pulled only as it is read: `tx` is whole or `overloaded`,
-  `tx/room` is the 64 KiB the page has not read, `tx/ready` (watchable)
-  waits for the page to read. Standard error is delivered behind the
-  stdout written before it, while at most 64 KiB of it waits; past that
-  it comes out at once, ahead. `iso/stdio/stdout` lines go through the
-  same queue (parking for room). `close()` ends the stream once it is
-  read (and attaches the console to no further block).
+  bytes, replayed?}`, pulled only as it is read: `tx` is whole or
+  `overloaded`, and `tx/room` is the queue's free space — 64 KiB minus
+  what the page has not read yet; `tx/ready` (watchable) waits for the
+  page to read. Standard error is delivered behind the stdout written
+  before it, while at most 64 KiB of it waits; past that it comes out at
+  once, ahead, and past another 64 KiB of that unread it is counted
+  (`droppedErrBytes`) and dropped. `iso/stdio/stdout` lines go through the
+  same queue (parking for room, never cancelled); `iso/stdio/stderr`, and
+  `iso/log/{level}` lines (`[level] block: text`, `\r\n` while raw, as
+  natively; `onLog` is told too), take stderr's lane.
+- **A closed terminal**: cancelling `output` discards the block's output
+  from then on — `tx` always has room, a stdout line never stays parked —
+  as natively a failed terminal write is not the block's concern.
+  `close()` ends the stream once what is queued is read (then discards
+  likewise), abandons input not yet taken, and attaches the console to no
+  further block.
 - **The terminal**: `resize(rows, cols)` takes the next revision (the same
   size is no change); `onMode` is told every mode the block applies —
   every `tty/mode` write, never skipped — and `"cooked"` when a block that
   held it raw stops; `mode` and `size` read the state.
 - **Crossing**: the block's worker parks in `Atomics.wait`, so input,
   output and stderr cross in `byte-ring.ts` rings beside a control block
-  (one-shot EOF marks, size, revision, mode); every page event bumps one
-  epoch word the guest's waits (`ready`, `tty/size/changed/{rev}`,
-  `tx/ready`, a stdin line) park on, so none is lost. A block with
-  console watches armed says so, and the page then nudges its mailbox
+  (one-shot EOF marks, size and revision under a sequence lock, mode);
+  every page event bumps one epoch word, after the state it changes, that
+  the guest's waits (`ready`, `tty/size/changed/{rev}`, `tx/ready`, a
+  stdin line, a parked stdout line) park on, so none is lost; the guest
+  bumps an output epoch the page waits on (one waiter at a time). A block
+  with console watches armed says so, and the page then nudges its mailbox
   (one nudge in flight), so the watch fires as natively.
 - **One block at a time**: a second `WorkerHost.start` with the same
-  console is refused until the first stops. `shutdown()` ends a console
-  wait the block is parked in (`cancelled`, as an immediate shutdown does
-  natively).
+  console is refused until the first stops. `shutdown()` is graceful, as
+  natively: the block finishes what it is doing; `shutdown({immediate:
+  true})` also ends a console wait it is parked in (`cancelled`, "console
+  wait interrupted by shutdown") — never a parked stdout line.
 - **Without a console** a block reads EOF, `{tty: false, mode:
   "cooked"}`; `cooked` is accepted, `raw` and `size/changed/{rev}` are
   `conflict`; `tx`/`err` go to `onStdio` (always room).
 - **Transcripts**: `rx`, `ready`, `tty` and `tx/room` are inputs, `tx` and
   `err` effects; a whole-run replay never touches the console; a seek
   applies the prefix's last `tty/mode` to the live console at the handoff
-  and re-arms its console watches. Bytes need a byte-capable codec, and a
-  recording that keeps them needs `transcriptFormat: "value-json"`.
+  (one it cannot take — raw without a terminal — is logged as a warning,
+  as natively) and re-arms its console watches. Bytes need a byte-capable
+  codec, and a recording that keeps them needs `transcriptFormat:
+  "value-json"`.
+- **Replayed output** (a time-travel terminal): a run recorded with
+  `recordEffects: true` keeps its `tx`/`err` (and `stdio/stdout`/`stderr`)
+  payloads; replaying it with `console` given — a whole run, or a seek's
+  prefix — delivers them on `output` as chunks flagged `replayed: true`,
+  ahead of any live output (up to `REPLAY_BUFFER`, 16 MiB, unread; past
+  that `droppedReplayedBytes` counts them). The console is not attached
+  for a whole-run replay, only shown its output.
 
 `console-probe.wat` (generated from featherweight-runtime's
 `tests/console.rs`, which records `console-rust-recorded.jsonl` against a

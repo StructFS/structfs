@@ -13,6 +13,7 @@ import { ByteRing } from "../byte-ring.ts";
 import {
   BrowserConsole,
   CONSOLE_BUFFER,
+  CookedLine,
   GuestConsole,
   type ConsoleChunk,
   type GuestConsoleMessage,
@@ -33,7 +34,7 @@ const pair = (options: ConstructorParameters<typeof BrowserConsole>[0] = {}) => 
   const init = page.attach(() => nudges.push(1));
   const guest = new GuestConsole(init, (message: GuestConsoleMessage) => {
     if (message.type === "console-mode") page.applyMode(message.mode);
-    else page.receiveErr(message.bytes);
+    else if (message.type === "console-err") page.receiveErr(message.bytes);
   });
   return { page, guest, init, nudges };
 };
@@ -282,6 +283,288 @@ test("without a console: EOF, no terminal, a resize watch fires with the refusal
   assert.deepEqual(iso.read("iso/server/requests"), { op: "ready", path: "iso/console/ready", tag: "c" });
 });
 
+// ── Under load: a guest in a worker of its own ───────────────────────
+
+/// A guest in console-worker.ts: its last message (the result), and its
+/// first (`ready`, where the mode sends one).
+const inWorker = (
+  t: { after: (f: () => Promise<void>) => void },
+  data: Record<string, unknown>,
+): Promise<Record<string, unknown>> & { ready: Promise<void> } => {
+  const worker = new Worker(new URL("./console-worker.ts", import.meta.url), { workerData: data });
+  t.after(async () => {
+    await worker.terminate();
+  });
+  let ready = (): void => {};
+  const started = new Promise<void>((resolve) => {
+    ready = resolve;
+  });
+  const result = new Promise<Record<string, unknown>>((resolve, reject) => {
+    worker.on("message", (message: Record<string, unknown>) => {
+      if (message["ready"] === true) ready();
+      else resolve(message);
+    });
+    worker.on("error", reject);
+  });
+  return Object.assign(result, { ready: started });
+};
+
+// A lost wakeup (room announced before it is free) parks the guest for
+// good: the test then fails on its timeout.
+test("a guest writing through tx/ready and parked lines, woken only by the page reading, completes", { timeout: 30_000 }, async (t) => {
+  const page = new BrowserConsole();
+  const init = page.attach(() => {});
+  const total = 1 << 20;
+  const done = inWorker(t, { init, mode: "flood", total });
+  // The page reads as an xterm would: a chunk at a time, yielding between.
+  let got = 0;
+  let wrong = 0;
+  const reader = page.output.getReader();
+  while (got < 2 * total) {
+    const { value } = await reader.read();
+    if (value === undefined) break;
+    for (const byte of value.bytes) {
+      if (byte !== got % 251) wrong += 1;
+      got += 1;
+    }
+    if (got % 7 === 0) await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.deepEqual(await done, { done: true });
+  assert.equal(got, 2 * total);
+  assert.equal(wrong, 0, "every byte in order");
+  reader.releaseLock();
+});
+
+test("the size is never read torn", async (t) => {
+  const page = new BrowserConsole({ tty: { rows: 1000, cols: 1000 } });
+  const init = page.attach(() => {});
+  const stop = new SharedArrayBuffer(4);
+  const result = inWorker(t, { init, mode: "tty", samples: 100_000, stop });
+  await result.ready;
+  // Resizing as fast as the page can, while the guest samples.
+  for (let k = 1; k < 3_000_000; k += 1) page.resize(k, k);
+  Atomics.store(new Int32Array(stop), 0, 1);
+  assert.deepEqual(await result, { torn: 0 });
+});
+
+test("a one-shot EOF typed after its line never reads ahead of it", async (t) => {
+  const page = new BrowserConsole({ tty: { rows: 1, cols: 1 } });
+  const init = page.attach(() => {});
+  const rounds = 5000;
+  const result = inWorker(t, { init, mode: "lines", count: 2 * rounds });
+  // Typed as fast as the page can, racing the guest's reads (the pump
+  // waits only once 256 EOFs are unread).
+  for (let i = 0; i < rounds; i += 1) {
+    void page.write("abc");
+    page.eof();
+  }
+  const { lines } = (await result) as { lines: (string | null)[] };
+  assert.deepEqual(lines, Array.from({ length: 2 * rounds }, (_, i) => (i % 2 === 0 ? "abc" : null)));
+});
+
+test("input that lands between the guest's loads is never misread as an EOF", () => {
+  // The interleaving forced: the guest loads the byte count (nothing yet),
+  // then the page types `abc` and a one-shot EOF, then the guest looks for
+  // marks. Natively the queue is read under one lock: `abc`, then EOF.
+  const { page, guest } = pair({ tty: { rows: 1, cols: 1 } });
+  const input = (guest as unknown as { input: ByteRing }).input;
+  const available = input.available.bind(input);
+  let typed = false;
+  input.available = () => {
+    const n = available();
+    if (!typed) {
+      typed = true;
+      void page.write("abc");
+      page.eof();
+    }
+    return n;
+  };
+  assert.equal(guest.tryLine(), "abc");
+  assert.equal(guest.tryLine(), null);
+  assert.equal(guest.tryLine(), undefined);
+});
+
+test("a parked stdout line is never cancelled; room for it, from the page reading, is what wakes it", async (t) => {
+  const page = new BrowserConsole();
+  const init = page.attach(() => {});
+  const result = inWorker(t, { init, mode: "parked" });
+  await result.ready;
+  page.cancelWaits();
+  let settled = false;
+  void result.then(() => {
+    settled = true;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(settled, false, "still parked for room, not cancelled");
+  const reader = page.output.getReader();
+  await reader.read();
+  assert.deepEqual(await result, { done: true });
+  const { value } = await reader.read();
+  assert.equal(text(value?.bytes), "after\n");
+  reader.releaseLock();
+});
+
+test("waiting for output keeps one waiter, however many reads wait", async () => {
+  const atomics = Atomics as unknown as {
+    waitAsync: (array: Int32Array, index: number, value: number) => { async: boolean; value: Promise<string> | string };
+  };
+  const original = atomics.waitAsync;
+  let outstanding = 0;
+  let most = 0;
+  atomics.waitAsync = (array, index, value) => {
+    const result = original(array, index, value);
+    if (result.async) {
+      outstanding += 1;
+      most = Math.max(most, outstanding);
+      void (result.value as Promise<string>).then(() => {
+        outstanding -= 1;
+      });
+    }
+    return result;
+  };
+  try {
+    const { page, guest } = pair();
+    const reader = page.output.getReader();
+    for (let i = 0; i < 500; i += 1) {
+      const read = reader.read();
+      await new Promise((resolve) => setImmediate(resolve));
+      guest.write(new Uint8Array([i & 0xff]));
+      const { value } = await read;
+      assert.equal(value?.bytes[0], i & 0xff);
+    }
+    assert.ok(most <= 2, `at most ${most} waiters at once`);
+    reader.releaseLock();
+  } finally {
+    atomics.waitAsync = original;
+  }
+});
+
+test("a closed terminal: cancelling output discards it, so tx always has room", async () => {
+  const { page, guest } = pair();
+  guest.write(new Uint8Array(CONSOLE_BUFFER));
+  assert.equal(guest.room(), 0);
+  await page.output.cancel();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(guest.room(), CONSOLE_BUFFER, "what waited was discarded");
+  for (let i = 0; i < 10; i += 1) {
+    guest.write(new Uint8Array(CONSOLE_BUFFER));
+    guest.writeErr(new Uint8Array([1, 2, 3]));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(guest.room(), CONSOLE_BUFFER);
+  }
+  assert.ok(page.droppedErrBytes > 0);
+  // Late stderr past the lane is dropped too, never enqueued on a closed
+  // stream.
+  page.receiveErr(new Uint8Array(10));
+});
+
+test("close() ends the output once drained; later output is discarded; pending input rejects", async () => {
+  const { page, guest } = pair();
+  guest.write(new TextEncoder().encode("last"));
+  const blocked = page.write(new Uint8Array(CONSOLE_BUFFER + 1));
+  page.close();
+  await assert.rejects(blocked, /closed/);
+  const chunks: string[] = [];
+  for await (const chunk of page.output) chunks.push(text(chunk.bytes) ?? "");
+  assert.deepEqual(chunks, ["last"]);
+  guest.write(new Uint8Array(CONSOLE_BUFFER));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(guest.room(), CONSOLE_BUFFER);
+});
+
+test("a block that stops rejects input it never took", async () => {
+  const { page } = pair();
+  const blocked = page.write(new Uint8Array(CONSOLE_BUFFER + 5));
+  page.detach();
+  await assert.rejects(blocked, /stopped before taking the input/);
+  // The console takes the next block's input as usual, behind what the
+  // queue already held (as a host console's queue outlives a block).
+  const next = new GuestConsole(page.attach(() => {}), () => {});
+  const written = page.write("next");
+  assert.equal(next.tryRead(CONSOLE_BUFFER)?.length, CONSOLE_BUFFER);
+  await written;
+  assert.equal(text(next.tryRead(16)), "next");
+});
+
+test("with nobody reading, stderr past both lanes is counted and dropped, not queued without bound", () => {
+  const { page, guest } = pair();
+  guest.write(new Uint8Array([1]));
+  for (let i = 0; i < 64; i += 1) guest.writeErr(new Uint8Array(4096));
+  assert.ok(page.droppedErrBytes >= 64 * 4096 - 2 * CONSOLE_BUFFER, `${page.droppedErrBytes}`);
+  assert.ok(page.droppedErrBytes > 0);
+});
+
+test("pending drains the mailbox without parking, and never carries the shutdown", () => {
+  const mailbox: unknown[] = [{ op: "read", path: "a" }, { $console: true }, { op: "read", path: "b" }, null];
+  const iso = new IsoStore({ mailbox: () => mailbox.shift() });
+  iso.write("iso/watches", { path: "iso/console/ready", tag: "c" });
+  assert.deepEqual(iso.read("iso/server/requests/pending"), [
+    { op: "ready", path: "iso/console/ready", tag: "c" },
+    { op: "read", path: "a" },
+    { op: "read", path: "b" },
+  ]);
+  // The null it took is the next parked read's answer — and stays it.
+  assert.deepEqual(iso.read("iso/server/requests/pending"), []);
+  assert.equal(iso.read("iso/server/requests"), null);
+  assert.equal(iso.read("iso/server/requests"), null);
+  // Batch mode: the queued requests, never the drained queue's null.
+  const batch = new IsoStore();
+  batch.enqueue("read", "x");
+  assert.equal((batch.read("iso/server/requests/pending") as unknown[]).length, 1);
+  assert.deepEqual(batch.read("iso/server/requests/pending"), []);
+  assert.equal(batch.read("iso/server/requests"), null);
+});
+
+test("log lines go onto an attached console's stderr, \\r\\n while raw", async () => {
+  const { page, guest } = pair({ tty: { rows: 1, cols: 1 } });
+  const logged: unknown[] = [];
+  const iso = new IsoStore({ console: guest, block: "k", onLog: (level, value) => logged.push([level, value]) });
+  iso.write("iso/console/tx", "out\n");
+  iso.write("iso/log/info", "cooked line");
+  iso.write("iso/console/tty/mode", "raw");
+  iso.write("iso/log/warn", { msg: "raw line" });
+  iso.write("iso/log/error", { code: 7 });
+  // A seek's raw mode the live console cannot take is reported.
+  const pipe = pair();
+  const piped = new IsoStore({ console: pipe.guest, block: "p", onLog: (level, value) => logged.push([level, value]) });
+  piped.setTtyMode("raw");
+  assert.deepEqual(logged, [
+    ["info", "cooked line"],
+    ["warn", { msg: "raw line" }],
+    ["error", { code: 7 }],
+    ["warn", "a seek's terminal mode was not re-established: console/tty/mode: not a terminal, so it has no raw mode"],
+  ]);
+  const reader = page.output.getReader();
+  assert.deepEqual(await drain(reader, 4), [
+    "out\n",
+    "<[info] k: cooked line\n>",
+    "<[warn] k: raw line\r\n>",
+    '<[error] k: {"code":7}\r\n>',
+  ]);
+  reader.releaseLock();
+});
+
+test("CookedLine is a host terminal's cooked discipline: echo, erase, lines, EOF", async () => {
+  const { page, guest } = pair({ tty: { rows: 1, cols: 1 } });
+  const echoed: string[] = [];
+  const line = new CookedLine(page, (text) => echoed.push(text));
+  line.input("ab\x7fc\r");
+  line.input("zz\x15ok\x04");
+  line.input("\x04");
+  line.input("gone\x03");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(guest.tryLine(), "ac");
+  assert.equal(text(guest.tryRead(16)), "ok");
+  assert.equal(text(guest.tryRead(16)), "", "Ctrl-D on an empty line: EOF");
+  assert.equal(guest.tryRead(16), undefined, "Ctrl-C discarded the line");
+  assert.equal(echoed.join(""), "ab\b \bc\r\nzz\b \b\b \bokgone^C\r\n");
+  // Raw: as typed, no echo.
+  page.applyMode("raw");
+  line.input("\r\x03");
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(text(guest.tryRead(16)), "\r\x03");
+});
+
 // ── The cross-host probe ─────────────────────────────────────────────
 
 const fixture = async (name: string): Promise<string> =>
@@ -383,6 +666,42 @@ for (const name of ["console-rust-recorded.jsonl", "console-js-recorded.jsonl"])
     assert.deepEqual(modes, ["raw", "cooked"]);
   });
 }
+
+test("a replay shows the output its recording kept, flagged replayed; a seek's comes before live output", async (t) => {
+  const recorded = await start(t, {
+    console: probeConsole(),
+    record: true,
+    recordEffects: true,
+    transcriptFormat: "value-json",
+  });
+  assert.equal(await recorded.finished(), 0);
+  const jsonl = recorded.transcript() ?? "";
+  const shown = async (console: BrowserConsole): Promise<string[]> => {
+    console.close();
+    const out: string[] = [];
+    for await (const chunk of console.output) {
+      out.push(`${chunk.replayed === true ? "replayed " : ""}${chunk.stream}:${JSON.stringify(Array.from(chunk.bytes))}`);
+    }
+    return out;
+  };
+  const written = ["replayed tx:[104,105,13,10]", "replayed tx:[0,255,10]", "replayed err:[111,111,112,115,10]"];
+
+  // A whole-run replay: the console is never attached, but it is shown.
+  const viewer = new BrowserConsole({ tty: { rows: 1, cols: 1 } });
+  const replayed = await start(t, { replay: jsonl, console: viewer });
+  assert.equal(await replayed.finished(), 0);
+  assert.deepEqual(await shown(viewer), written);
+
+  // A seek past the output (to the op after `err`): the prefix's output,
+  // then the live run's (none follows here); the live console is raw from
+  // the handoff on, cooked once the run ends.
+  const modes: TtyMode[] = [];
+  const live = probeConsole(modes);
+  const sought = await start(t, { replay: jsonl, seek: 31, console: live });
+  assert.equal(await sought.finished(), 0);
+  assert.deepEqual(modes, ["raw", "cooked"]);
+  assert.deepEqual(await shown(live), written);
+});
 
 test("a diverged replay fails the run, whatever the guest returned", async (t) => {
   // The recording without its last two lines: the probe asks on past its

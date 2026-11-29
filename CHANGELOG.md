@@ -563,18 +563,28 @@ change observable behaviour.
   block's 64 KiB input queue took the bytes), `eof()` (a one-shot EOF),
   `end()`, `resize(rows, cols)` (the next revision), `onMode` (every raw
   or cooked the block applies, cooked again when it stops), and `output`, a
-  ReadableStream of `{stream: "tx" | "err", bytes}` read with backpressure
-  (`tx` whole or `overloaded`, `tx/room` what the page has not read,
-  `tx/ready` watchable; stderr behind the stdout before it, up to 64 KiB).
+  ReadableStream of `{stream: "tx" | "err", bytes, replayed?}` read with
+  backpressure (`tx` whole or `overloaded`, `tx/room` the queue's free
+  space — 64 KiB minus what the page has not read — `tx/ready` watchable;
+  stderr behind the stdout before it, up to 64 KiB, then ahead, then
+  counted and dropped). Cancelling `output` (or `close()` once drained)
+  closes the terminal: later output is discarded, so `tx` keeps its room
+  and no stdout line stays parked; pending `write()`s reject when the
+  block stops or the console closes. A replay (or a seek's prefix) of a
+  run recorded with `recordEffects` shows its recorded output, flagged
+  `replayed`, ahead of live output. `CookedLine` is an optional cooked
+  line discipline (echo, erase, Enter sends the line, Ctrl-D is EOF): a
+  page has no terminal driver.
   Input and output cross in SharedArrayBuffers (`byte-ring.ts` rings, which
   gain `peek`, `written`/`taken` and `waitData`, plus a control block of
-  marks, size and mode); console watches fire into the mailbox, the page
-  nudging it. `WorkerHost.start({console})` attaches one (one block at a
+  marks, size under a sequence lock, and mode); console watches fire into
+  the mailbox, the page nudging it. `WorkerHost.start({console})` attaches one (one block at a
   time; a whole-run replay never touches it); without one a block reads
   EOF, `{tty: false, mode: "cooked"}`, raw refused `conflict`.
   `iso/stdio` reads and writes through an attached console; `read iso`
   lists `console` only where attached, as natively. A seek re-applies the
-  prefix's last mode and re-arms its console watches. Also:
+  prefix's last mode (logging a warning where the live console cannot take
+  it) and re-arms its console watches. Also:
   `iso/server/requests/pending` (a non-parking drain, never carrying the
   shutdown), `WorkerHost.start({config})` (read-only at `config`), a
   linear-time canonical base64 decoder, and `console/tx`/`console/err` as
@@ -588,11 +598,6 @@ change observable behaviour.
   unchanged in the browser host (`test/kernel.test.ts`; built by
   `scripts/browser_host_test.sh`): console, network and timer on one
   parked thread, recorded and replayed.
-- browser host: a replay divergence fails the run (spec 12): every later
-  operation fails with the first divergence (the native messages, `replay
-  diverged: …`), `WorkerHost.finished()`/`shutdown()` reject with
-  `DivergedRun` whatever the guest returned, and `divergence()` holds it;
-  a transcript that runs out after `shutdown()` answers `cancelled`.
 - Isotope spec: chapter 15, the network profile (paths, rules, states,
   errors, descriptors, providers and composition, Featherweight's grant,
   determinism classes, the seek rule); spec 12's *Classes Declared by
@@ -1163,6 +1168,19 @@ change observable behaviour.
   messages; records and replays the native error labels; and a seek
   fast-forwards the virtual clock past `time/after/{ms}` spans in the
   worker.
+- **Breaking —** a replay divergence fails the run (spec 12):
+  `WorkerHost.finished()` and `shutdown()` reject with `DivergedRun`
+  (was: resolved with whatever exit code the guest returned), and
+  `divergence()` holds it. Every operation after the first divergence
+  fails with that same error, with the native messages (`replay diverged:
+  …`, running out included); `ReplayingStore.divergence()` exposes it. A
+  transcript that runs out after `shutdown()` was asked answers
+  `cancelled` instead.
+- **Breaking —** `iso/log/{level}` lines go onto an attached console's
+  stderr (`[level] block: text`, `\r\n` while raw), behind earlier stdout,
+  as the native log sink writes them; `onLog` is still told.
+- `WorkerHost.shutdown()` is graceful; `shutdown({immediate: true})` also
+  ends a console wait the block is parked in.
 
 #### Isotope spec and wire
 

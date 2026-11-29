@@ -143,6 +143,10 @@ onMessage(async (init) => {
     if (init.format !== undefined) config.format = init.format;
     if (init.console !== undefined) config.console = new GuestConsole(init.console, post);
     if (init.config !== undefined) config.config = init.config;
+    // A replay's recorded output reaches the page's console (when the
+    // recording kept it), and a seek says when live output follows.
+    config.onReplayedOutput = (stream, bytes) => post({ type: "console-replayed", stream, bytes });
+    config.onLive = () => post({ type: "console-live" });
     if (init.shutdown !== undefined) {
       const word = new Int32Array(init.shutdown);
       config.shuttingDown = () => Atomics.load(word, 0) !== 0;

@@ -28,6 +28,7 @@ import { AFTER_TOO_LONG, MAX_AFTER_MS, SeededSources } from "./determinism.ts";
 import { MAX_TEMPLATES, unwatchable, type MetaLens } from "./meta-lens.ts";
 import { watchError } from "./net-grant.ts";
 import {
+  canonicalText,
   RawJson,
   status,
   StoreError,
@@ -555,15 +556,36 @@ export class IsoStore implements HostStore {
   }
 
   /// A seek's handoff: the terminal mode the prefix last set, applied to
-  /// the live console (a replay never touched it) — refused quietly where
-  /// the live console cannot take it (raw without a terminal).
+  /// the live console (a replay never touched it). One the live console
+  /// cannot take (raw without a terminal) is reported as a warning, not
+  /// fatal — as natively.
   setTtyMode(mode: TtyMode): void {
     try {
       this.console.setMode(mode);
-    } catch {
-      // As natively: a seek's mode that cannot be re-established is
-      // reported (here: dropped), not fatal.
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      this.log("warn", `a seek's terminal mode was not re-established: ${why}`);
     }
+  }
+
+  /// A log line (`iso/log/{level}`, or the host's own): to `onLog`, and —
+  /// where a console is attached — onto its standard error behind the
+  /// stdout written before it, as the native log sink writes the host's,
+  /// `[level] block: text`, ending `\r\n` while the terminal is raw.
+  private log(level: string, value: unknown): void {
+    this.onLog?.(level, value);
+    if (!this.console.attached) return;
+    let text: string;
+    if (typeof value === "string") text = value;
+    else if (
+      value !== null &&
+      typeof value === "object" &&
+      typeof (value as Record<string, unknown>)["msg"] === "string"
+    ) {
+      text = (value as Record<string, string>)["msg"] ?? "";
+    } else text = canonicalText(value);
+    const end = this.console.isTty() && this.console.mode() === "raw" ? "\r\n" : "\n";
+    this.console.writeErr(encoder.encode(`[${level}] ${this.block}: ${text}${end}`));
   }
 
   /// Tell the console whether a watch waits on it: the page then nudges
@@ -988,7 +1010,7 @@ export class IsoStore implements HostStore {
     }
     const log = path.match(/^iso\/log\/([^/]+)$/);
     if (log !== null && log[1] !== undefined && LOG_LEVELS.has(log[1])) {
-      this.onLog?.(log[1], value);
+      this.log(log[1], value);
       return path;
     }
     const cancel = path.match(/^iso\/watches\/([^/]+)$/);

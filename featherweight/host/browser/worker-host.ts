@@ -160,6 +160,8 @@ export class WorkerHost {
   private net: { handle: (request: NetRequest) => void; release: () => void } | undefined;
   /// The page's console, while attached.
   private console: BrowserConsole | undefined;
+  /// The console a replay's recorded output is shown on.
+  private viewer: BrowserConsole | undefined;
   /// Set once shutdown is requested (a replay that runs out after it
   /// answers `cancelled`).
   private shutdownWord = new Int32Array(new SharedArrayBuffer(4));
@@ -184,7 +186,11 @@ export class WorkerHost {
         return Promise.reject(error instanceof Error ? error : new Error(String(error)));
       }
       host.console = options.console;
+      // A seek: what the prefix wrote (if recorded) comes first.
+      if (options.replay !== undefined) options.console.expectReplay();
     }
+    // A replay's recorded output is shown on the console, attached or not.
+    host.viewer = options.console;
     const block = options.block ?? options.determinism?.block;
     let netRing: SharedArrayBuffer | undefined;
     let netClaim: SharedArrayBuffer | undefined;
@@ -275,6 +281,12 @@ export class WorkerHost {
             break;
           case "console-err":
             host.console?.receiveErr(message.bytes);
+            break;
+          case "console-replayed":
+            host.viewer?.receiveReplayed(message.stream, message.bytes);
+            break;
+          case "console-live":
+            host.console?.replayEnded();
             break;
           case "exit": {
             const exit: Exit = { code: message.code };
@@ -387,15 +399,18 @@ export class WorkerHost {
     });
   }
 
-  /// Request shutdown (the null mailbox event; a console wait the block is
-  /// parked in answers `cancelled`); resolves with the guest's exit code.
-  /// A replay that diverged rejects with the divergence (`DivergedRun`):
-  /// the run failed, whatever the guest returned.
-  async shutdown(): Promise<number> {
+  /// Request shutdown (the null mailbox event); resolves with the guest's
+  /// exit code. Graceful by default, as natively: the block finishes what
+  /// it is doing. `immediate` also ends a console wait it is parked in
+  /// (`cancelled`, "console wait interrupted by shutdown") — never a stdout
+  /// line parked for room, which natively is not cancelled either. A replay
+  /// that diverged rejects with the divergence (`DivergedRun`): the run
+  /// failed, whatever the guest returned.
+  async shutdown(options: { immediate?: boolean } = {}): Promise<number> {
     if (!this.closed) {
       Atomics.store(this.shutdownWord, 0, 1);
       this.sender.send(null);
-      this.console?.cancelWaits();
+      if (options.immediate === true) this.console?.cancelWaits();
     }
     return this.verdict(await this.exited);
   }
