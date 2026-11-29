@@ -140,7 +140,13 @@ blocks:
 ```
 
 With that, `-p 8080:81` is a usage error, and `--allow-connect '*:443'`
-still refuses `other.example:443`. A block reads its effective policy at
+still refuses `other.example:443`. Every block name and link name of a
+networked assembly is reserved at the edge: it always means a peer on the
+switch, so a block named `github.com` makes `github.com` unreachable over
+the edge for that assembly (refused while the block is down — it fails
+closed, never reaching the host's DNS). A block or link may not be named
+`*`-anything, a loopback name, or an address literal in any spelling
+(`10.0.0.5`, `10.0.5`): a usage error. A block reads its effective policy at
 `services/network/policy` (link names, allowed patterns, its ports and
 whether they are published — never a host address). The host sees what
 blocks do with the network through `NetworkGrant::observer()`, a read-only

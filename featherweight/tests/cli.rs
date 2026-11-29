@@ -282,6 +282,8 @@ fn publishing_an_unexposed_port_is_a_usage_error() {
         ("bad-port", r#"{"expose":[0]}"#),
         ("bad-pattern", r#"{"connect":["nope"]}"#),
         ("bad-link", r#"{"links":{"db":"ghost"}}"#),
+        ("ip-link", r#"{"links":{"10.0.0.5":"main"}}"#),
+        ("star-link", r#"{"links":{"*":"main"}}"#),
     ] {
         std::fs::write(
             dir.path().join(format!("{name}.json")),
@@ -300,6 +302,17 @@ fn publishing_an_unexposed_port_is_a_usage_error() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    // A block of a networked assembly named as an address is a usage error.
+    std::fs::write(
+        dir.path().join("ip-block.json"),
+        r#"{"assembly":"ip","blocks":{"main":"guest.wasm","10.0.5":"guest.wasm"},
+            "public":"main","imports":{"net":"n"},
+            "wiring":["main:/services/network -> $net"]}"#,
+    )
+    .unwrap();
+    let output = run(dir.path(), &["run", "ip-block.json"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("block '10.0.5'"));
 }
 
 /// `fw run` exits with the public block's exit code.

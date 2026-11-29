@@ -322,6 +322,17 @@ A Block the grant was not checked for — one not among the Blocks the
 Assembly wires to `$net` — gets no network at all, never the grant
 undeclared.
 
+**Every Block name and link name of a networked Assembly is reserved at
+the edge**, for that Assembly's Blocks: it names a peer on the switch,
+live or not, and never a host. So a Block named `github.com` makes
+`github.com` unreachable over the edge for its Assembly, whatever
+`--allow-connect` says — it fails closed (`refused` while the Block is
+down, `forbidden` at the edge policy). Names must be ones a switch can
+hold: no loopback or unspecified spelling, no `*`, and no address
+literal in any spelling a resolver accepts (`10.0.0.5`, `10.0.5`,
+`167772165`); a networked Assembly with such a Block or link name is a
+usage error.
+
 Unknown fields are usage errors (`x-` extensions excepted). The Block
 reads the result at `policy`.
 

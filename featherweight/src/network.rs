@@ -499,6 +499,16 @@ pub fn networked(
         if depth > 32 {
             return Err(format!("assemblies nest too deeply at '{prefix}'"));
         }
+        // Every block name of a networked assembly is a name on its switch
+        // (and reserved at the edge): it must be one the switch can hold.
+        for name in def.blocks.keys() {
+            structfs_net::check_endpoint_name(name).map_err(|e| {
+                format!(
+                    "assembly '{}': block '{name}' cannot be named so on a network: {e}",
+                    def.name
+                )
+            })?;
+        }
         // The hosts of this assembly on this network: blocks (not nested
         // assemblies) wired to the import.
         let hosts: BTreeSet<&str> = def

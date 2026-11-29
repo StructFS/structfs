@@ -726,6 +726,19 @@ pub fn check_endpoint_name(name: &str) -> Result<(), Error> {
             "'{name}' cannot name a switch endpoint"
         )));
     }
+    // A pattern character would read as a rule beside `allow`; an address
+    // literal (in any spelling a resolver accepts) would split one address
+    // between the switch and the other side of a union.
+    if name.contains('*') {
+        return Err(Error::invalid_argument(format!(
+            "'{name}' cannot name a switch endpoint: '*' is a pattern, not a name"
+        )));
+    }
+    if crate::schema::parse_ip(name).is_some() {
+        return Err(Error::invalid_argument(format!(
+            "'{name}' cannot name a switch endpoint: it is an address"
+        )));
+    }
     Ok(())
 }
 
@@ -1257,9 +1270,18 @@ mod tests {
             ("a:b", "postgres"),
             ("x", "localhost"),
             ("x", ""),
+            // Patterns and address literals, every spelling.
+            ("*", "postgres"),
+            ("*.example", "postgres"),
+            ("10.0.0.5", "postgres"),
+            ("10.0.5", "postgres"),
+            ("167772165", "postgres"),
+            ("0x0a.0.0.5", "postgres"),
+            ("x", "10.0.0.5"),
         ] {
             assert!(web.link(name, peer).is_err(), "{name} -> {peer}");
         }
+        assert!(check_endpoint_name("db.example").is_ok());
         assert!(web.reserve(["ok", "a:b"]).is_err());
         // Writes beneath `policy` are refused.
         assert!(matches!(

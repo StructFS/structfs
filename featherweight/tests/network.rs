@@ -1172,26 +1172,45 @@ async fn an_ungranted_block_has_no_network() {
     );
 }
 
-/// A block the network cannot name fails the instantiation, naming the
-/// import and the block.
+/// A block the network cannot name — a loopback name, an address literal
+/// in any spelling, a pattern — is refused when the grant is checked,
+/// before anything runs, naming the block; so is a non-networked block of
+/// a networked assembly (every block name is the switch's).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_block_the_switch_cannot_name_fails_instantiation() {
-    let text = r#"{"assembly": "named", "blocks": {"localhost": "builtin:echo"},
-            "public": "localhost", "imports": {"net": "the network"},
-            "wiring": ["localhost:/services/network -> $net"]}"#;
-    let def = AssemblyDef::from_str(text).unwrap();
-    let Err(error) = runtime(&Seen::default(), TranscriptMode::Off).instantiate(
-        &def,
-        net_import(&grant(&[]), text),
-        &std::env::temp_dir(),
-    ) else {
-        panic!("instantiated a block the switch cannot name");
-    };
-    let message = error.to_string();
-    assert!(
-        message.contains("$net") && message.contains("'localhost'"),
-        "{message}"
-    );
+async fn a_block_the_switch_cannot_name_is_refused_at_check() {
+    for (name, wired) in [
+        ("localhost", true),
+        ("10.0.0.5", true),
+        ("10.0.5", true),
+        ("2130706433", true),
+        ("*.example", true),
+        ("10.0.0.6", false),
+    ] {
+        let text = format!(
+            r#"{{"assembly": "named", "blocks": {{"{name}": "builtin:echo", "web": "builtin:echo"}},
+                "public": "web", "imports": {{"net": "the network"}},
+                "wiring": ["{}:/services/network -> $net"]}}"#,
+            if wired { name } else { "web" }
+        );
+        let def = AssemblyDef::from_str(&text).unwrap();
+        let error = grant(&[])
+            .import(
+                tokio::runtime::Handle::current(),
+                &def,
+                &std::env::temp_dir(),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{name}: accepted"));
+        assert!(
+            error.contains(&format!("block '{name}'")),
+            "{name}: {error}"
+        );
+    }
+    // The switch itself refuses such names too.
+    let switch = structfs_net::Switch::new();
+    for name in ["localhost", "10.0.0.5", "10.0.5", "*", "*.example"] {
+        assert!(switch.endpoint(name).is_err(), "{name}");
+    }
 }
 
 /// Fail closed: an import checked for one assembly gives a block it was
