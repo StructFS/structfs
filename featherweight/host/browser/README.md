@@ -36,6 +36,7 @@ either host: the seeded probe's recording here is byte-identical to
 | `net-schema.ts` | Generated from structfs-net: templates, descriptors, docs, default limits |
 | `net-grant.ts` | `BrowserNetwork` (one switch for the page's blocks, each block's granted view, the page edge) and `NetServer` (serves a worker) |
 | `net-client.ts` | The worker's network store: operations posted to the network's thread, answers read from a ring, the park bounded |
+| `namecode.ts` | Namecode and StructFS key addressing (`PathComponent::encode`/`key_of`), ported and pinned to the crate |
 | `net-resume.ts` | `ResumeView`: the guest's handle ids across a seek handoff (the crate's `Resume`) |
 | `net-worker.ts` | The network in a worker of its own (`serveNetwork`) and the page's handle on it (`RemoteNetwork`) |
 | `byte-ring.ts` | A bounded SPSC byte ring over SharedArrayBuffer: a parked consumer, a never-blocking producer |
@@ -178,9 +179,17 @@ overridden by the network's `limits` and then each grant's (fields of
   Publications compare as parsed addresses (`localhost` is `127.0.0.1`, a
   mapped IPv6 address its IPv4, a wildcard claims its port on every
   address), as `fw` checks them. `allow_unpublished` lets unpublished
-  listens through to the page too (at any address, on the guest's port;
-  a declared `expose` still bounds them). `allow` must be empty: there is
-  no outbound edge (no sockets, no fetch fallback).
+  listens through to the page too, bound as the edge binds them: at the
+  listen's own address (every address when it names none; an address the
+  page does not hold, or a name, is refused as natively), on the guest's
+  port, and refused `conflict` when another block's publication or
+  pass-through already holds an overlapping address; a declared `expose`
+  still bounds them. A grant's `reserved` names are its own block's (as a
+  `PolicyConfig`'s are its policy's); block names and the roster are
+  every block's. `limits` are `structfs_net::Limits` fields as natively
+  deserialized (non-negative integers, zero accepted as natively; an
+  unknown field refused). `allow` must be empty: there is no outbound
+  edge (no sockets, no fetch fallback).
 - **The page edge** (`connect`) is the publication direction: the page
   connects to a published host address, the block accepts (`remote` the
   page client's `127.0.0.1:{port}`, `local` `{block}:{port}`, as `fw`'s
@@ -217,13 +226,36 @@ overridden by the network's `limits` and then each grant's (fields of
   and at the horizon connections read `reset` (I/O `conflict`, `ready`
   at once), listeners and sockets are re-bound with their requests at the
   ports the block saw, under the ids it holds (`lost` where refused), and
-  the prefix's watches are re-armed.
+  the prefix's watches are re-armed. A seek of block X takes X's place on
+  the switch: with a live X still running on the same network its view is
+  refused (`conflict`, "the switch already has an endpoint 'X'") — stop
+  the live X first, or seek on a network of its own.
+- **Remote page connections** cross from the network worker as
+  transferred WHATWG streams where the platform transfers them (Chromium,
+  Firefox, Node; Safari, as of this writing, does not), otherwise over a
+  MessagePort, one chunk per pull and an acknowledgement per write, so
+  backpressure holds either way. `close()` and `reset()` reach the
+  network worker's end directly, whoever holds the streams' locks; bytes
+  still in flight on `writable` when `close()` is called may be dropped —
+  close `writable` first to deliver everything. If the network worker
+  dies, every pending call is refused and every block's channel is closed
+  (its guest reads `unavailable`).
+- **Names** are addressed as natively: a key that is not a plain path
+  component is reached at its Namecode spelling (`namecode.ts`, a port of
+  the `namecode` crate and `PathComponent::encode`/`key_of`, pinned by
+  `namecode-parity.json`) — `meta`'s template keys, `docs/paths`, and
+  names like `db.internal` in `resolve/{name}`.
+- **The bounded park** is configurable: `network.answerMs` on
+  `WorkerHost.start` (30 s by default). A timeout answers `overloaded`
+  for that operation alone; its late answer, matched by sequence number,
+  is discarded. Only a closed channel makes every later operation
+  unavailable.
 - **Bytes need a byte-capable codec**: `rx` answers Bytes, which plain
   JSON cannot carry (a codec `unsupported_value`, as natively); a
   networked guest declares `application/vnd.structfs.value+json;version=1`
   (`value-json.ts`), as `net-probe.wat` does.
-- Not here: a host edge or outbound connections to the page, UDP to the
-  page, and Namecode-spelled names (`_N_…` components address nothing).
+- Not here: a host edge or outbound connections to the page, and UDP to
+  the page.
 
 `test/fixtures/net-parity.jsonl` is a 290-operation script run against
 the crate's `Switch` and `MemoryNetwork`, and `net-scenarios.jsonl` a

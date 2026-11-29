@@ -1,4 +1,4 @@
-{"header":{"fw":{"blocks":[{"expose":[80,81],"links":{"store":"cache"},"name":"api","publish":[80]},{"name":"cache"}],"limits":{"accepted":512,"backlog":32,"buffer_bytes":67108864,"connecting":32,"conns":2,"datagram_bytes":1048576,"datagram_queue":256,"draining":16,"lingering":4,"listeners":64,"lookups":32,"sockets":64,"stream_capacity":65536},"roster":["api","cache","later"]},"limits":{"accepted":3,"backlog":2,"buffer_bytes":600000,"connecting":2,"conns":4,"datagram_bytes":64,"datagram_queue":2,"draining":64,"lingering":16,"listeners":3,"lookups":64,"sockets":2,"stream_capacity":16},"memories":[{"limits":{"accepted":1024,"backlog":128,"buffer_bytes":1048576,"connecting":64,"conns":1024,"datagram_bytes":1,"datagram_queue":256,"draining":64,"lingering":16,"listeners":64,"lookups":64,"sockets":20000,"stream_capacity":65536},"name":"eph"},{"limits":{"accepted":1024,"backlog":1,"buffer_bytes":300,"connecting":64,"conns":1024,"datagram_bytes":100,"datagram_queue":256,"draining":64,"lingering":16,"listeners":64,"lookups":64,"sockets":64,"stream_capacity":16},"name":"buf"}],"switch":[{"name":"a"},{"name":"b"}]},
+{"header":{"fw":{"blocks":[{"expose":[80,81],"links":{"store":"cache"},"name":"api","publish":[80]},{"name":"cache"},{"allow_unpublished":true,"name":"open"},{"allow_unpublished":true,"name":"open2"}],"limits":{"accepted":512,"backlog":32,"buffer_bytes":67108864,"connecting":32,"conns":2,"datagram_bytes":1048576,"datagram_queue":256,"draining":16,"lingering":4,"listeners":64,"lookups":32,"sockets":64,"stream_capacity":65536},"roster":["api","cache","later","open","open2"]},"limits":{"accepted":3,"backlog":2,"buffer_bytes":600000,"connecting":2,"conns":4,"datagram_bytes":64,"datagram_queue":2,"draining":64,"lingering":16,"listeners":3,"lookups":64,"sockets":2,"stream_capacity":16},"memories":[{"limits":{"accepted":1024,"backlog":128,"buffer_bytes":1048576,"connecting":64,"conns":1024,"datagram_bytes":1,"datagram_queue":256,"draining":64,"lingering":16,"listeners":64,"lookups":64,"sockets":20000,"stream_capacity":65536},"name":"eph"},{"limits":{"accepted":1024,"backlog":1,"buffer_bytes":300,"connecting":64,"conns":1024,"datagram_bytes":100,"datagram_queue":256,"draining":64,"lingering":16,"listeners":64,"lookups":64,"sockets":64,"stream_capacity":16},"name":"buf"}],"switch":[{"name":"a"},{"name":"b"}]},
 "steps":[
 {"data":"{\"port\": 1}","op":"write","path":"tcp/listen","view":"a"},
 {"id":"w1","op":"wait","path":"tcp/listeners/0/ready","view":"a"},
@@ -98,5 +98,24 @@
 {"op":"read","path":"tcp/conns/2/rx/100","view":"api"},
 {"data":"\"back\"","op":"write","path":"tcp/conns/2/tx","view":"api"},
 {"data":"null","op":"write","path":"tcp/conns/2","view":"api"},
-{"op":"read","path":"tcp/conns","view":"api"}
+{"op":"read","path":"tcp/conns","view":"api"},
+{"data":"{\"port\": 47913}","op":"write","path":"tcp/listen","view":"open"},
+{"op":"read","path":"tcp/listeners/0/published","view":"open"},
+{"data":"{\"port\": 47914, \"addr\": \"127.0.0.1\"}","op":"write","path":"tcp/listen","view":"open"},
+{"op":"read","path":"tcp/listeners/1/local","view":"open"},
+{"data":"{\"port\": 47915, \"addr\": \"open\"}","op":"write","path":"tcp/listen","view":"open"},
+{"op":"read","path":"tcp/listeners","view":"open"},
+{"op":"read","path":"policy","view":"open"},
+{"data":"{\"port\": 47913}","kind_only":true,"op":"write","path":"tcp/listen","view":"open2"},
+{"op":"read","path":"tcp/listeners","view":"open2"},
+{"guest":47913,"id":"h3","op":"host-connect","view":"open"},
+{"id":"w10","op":"wait","path":"tcp/listeners/0/ready","view":"open"},
+{"id":"w10","op":"await"},
+{"op":"read","path":"tcp/listeners/0/accept","view":"open"},
+{"op":"read","path":"tcp/conns/0/local","view":"open"},
+{"guest":47914,"id":"h4","op":"host-connect","view":"open"},
+{"id":"w11","op":"wait","path":"tcp/listeners/1/ready","view":"open"},
+{"id":"w11","op":"await"},
+{"op":"read","path":"tcp/listeners/1/accept","view":"open"},
+{"op":"read","path":"tcp/conns/1/local","view":"open"}
 ]}

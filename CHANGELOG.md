@@ -449,7 +449,15 @@ change observable behaviour.
   streams' cancel and close end cleanly, with `whenListening` and a
   FinalizationRegistry backstop; a whole-run replay creates no view.
   `byte-ring.ts` wakes its consumer on an epoch word (a `close` cannot be
-  missed) and requires power-of-two capacities. Pinned by
+  missed) and requires power-of-two capacities. Keys are addressed as
+  natively (`namecode.ts`, pinned by `namecode-parity.json`); pass-through
+  listens bind as an edge would (conflicts refused, addresses honoured);
+  a grant's `reserved` is its block's; remote page connections end through
+  the network worker (streams locked or not), fall back to a MessagePort
+  where streams cannot transfer, and a dead network worker refuses pending
+  calls and closes every block's channel; the channel's answers carry
+  sequence numbers, so a timeout fails one operation only
+  (`network.answerMs`). Pinned by
   `net-parity.jsonl` (a 290-operation script run against the crate),
   `net-scenarios.jsonl` (parked waits, teardown, exhaustion, and views
   built as `fw` builds them), the networked `net-probe.wat`'s native

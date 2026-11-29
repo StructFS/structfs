@@ -55,6 +55,9 @@ export interface WorkerInit {
   /// lives in one (net-worker.ts); otherwise requests go via the main
   /// thread.
   netPort?: { postMessage(message: unknown): void };
+  /// How long a network answer (or its `parked` notice) may take before
+  /// that operation alone answers `overloaded` (net-client.ts; 30 s).
+  netAnswerMs?: number;
   /// With `record`: keep effect payloads; the recorded line format.
   recordEffects?: boolean;
   format?: LineFormat;
@@ -129,7 +132,7 @@ onMessage(async (init) => {
       const port = init.netPort;
       const send = (request: NetRequest): void =>
         port === undefined ? post({ type: "net", request }) : port.postMessage(request);
-      const client = new NetClient(new ByteRing(init.net), send);
+      const client = new NetClient(new ByteRing(init.net), send, init.netAnswerMs);
       config.network = {
         store: client,
         watch: (id, path, at) => send({ type: "watch", id, path, at }),

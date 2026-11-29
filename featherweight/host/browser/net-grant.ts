@@ -234,8 +234,64 @@ export class GrantedView implements NetView {
     return this.endpoint.wait(path, signal);
   }
 
+  /// The host addresses this view's page-reachable listeners hold now
+  /// (what an edge would have bound for them), by guest port.
+  claims(): Map<number, ReturnType<typeof hostAddress>> {
+    const out = new Map<number, ReturnType<typeof hostAddress>>();
+    for (const [port, address] of this.bound) {
+      if (this.endpoint.listening(port)) out.set(port, address);
+    }
+    return out;
+  }
+
+  /// What the page reaches a listen on guest `port` at, when it does:
+  /// the publication's host address, or — passed through — the listen's
+  /// own address (every address when it names none), as an edge binds it.
+  private hostBinding(port: number, addr: StoreValue): ReturnType<typeof hostAddress> | undefined {
+    const published = this.published.get(port);
+    if (published !== undefined) return published;
+    if (!this.reachable(port)) return undefined;
+    if (addr === undefined) return { host: "0.0.0.0", port, wildcard: true };
+    const text = typeof addr === "string" && addr.toLowerCase() === "localhost" ? "127.0.0.1" : addr;
+    const ip = typeof text === "string" ? canonicalIp(text) : undefined;
+    if (ip === undefined) throw invalid(`'${String(addr)}' is not a local address literal`);
+    // The page is the host: it holds loopback and the unspecified
+    // addresses, nothing else.
+    if (!ip.wildcard && ip.text !== "127.0.0.1" && ip.text !== "::1") {
+      throw invalid(`'${String(addr)}' is not an address of this host`);
+    }
+    return { host: ip.text, port, wildcard: ip.wildcard };
+  }
+
+  /// The listens page-reachable here and the host addresses they hold.
+  private readonly bound = new Map<number, ReturnType<typeof hostAddress>>();
+  /// Every other view's claims (set by the network).
+  others: () => ReturnType<typeof hostAddress>[] = () => [];
+
   write(path: string, value: StoreValue): string {
     const parts = path === "" ? [] : path.split("/");
+    if (parts.length === 2 && parts[0] === "tcp" && parts[1] === "listen") {
+      // The switch opens first (its refusals come first); then, for a
+      // port the page reaches, the host binding — refused, and the switch
+      // listener closed again, when another block holds an overlapping
+      // address (as an edge's bind fails `Address already in use`).
+      const opened = this.endpoint.write(path, value);
+      const request = value as Record<string, StoreValue>;
+      const port = typeof request["port"] === "number" ? request["port"] : 0;
+      try {
+        const binding = port === 0 ? undefined : this.hostBinding(port, request["addr"]);
+        if (binding !== undefined) {
+          if (this.others().some((other) => overlaps(other, binding))) {
+            throw new StoreError(status.CONFLICT, "Address already in use");
+          }
+          this.bound.set(port, binding);
+        }
+      } catch (error) {
+        this.endpoint.write(opened, null);
+        throw error;
+      }
+      return opened;
+    }
     if (parts.length === 2 && parts[0] === "tcp" && parts[1] === "connect") {
       // Parse as the store would (its refusals come first), then route.
       const to = destination(value, "connect");
@@ -301,7 +357,10 @@ export interface PageConnection {
   /// The block's side, `{block}:{port}`; the page's, `127.0.0.1:{port}`.
   readonly local: string;
   readonly remote: string;
+  /// End both directions gracefully (the block drains, then reads EOF).
   close(): void;
+  /// End both directions at once: the block's side reads `reset`.
+  reset(): void;
 }
 
 /// Resets connections the page dropped without closing.
@@ -378,14 +437,17 @@ export class BrowserNetwork {
     const endpoint = this.switch.endpoint(block, "", new BufferBudget(limits.buffer_bytes), limits);
     const granted = new GrantedView(endpoint, published, grant.expose, grant.allow_unpublished ?? false);
     endpoint.publishing((port) => granted.reachable(port));
+    granted.others = () =>
+      [...this.views.values()].filter((v) => v.granted !== granted).flatMap((v) => [...v.granted.claims().values()]);
     for (const [name, peer] of Object.entries(grant.links ?? {})) endpoint.link(name, peer);
-    // Every name of the scope is the switch's, live or not, on every
-    // endpoint — and this block's name on every other's.
+    // Every block name of the scope (and the roster's) is the switch's,
+    // live or not, on every endpoint — this block's on every other's. A
+    // grant's own `reserved` names are this block's alone (as a
+    // `PolicyConfig`'s are its policy's).
     for (const name of grant.reserved ?? []) checkEndpointName(name);
     this.names.add(block);
-    for (const name of grant.reserved ?? []) this.names.add(name);
-    endpoint.reserve([...this.names]);
-    for (const other of this.views.values()) other.granted.endpoint.reserve([...this.names]);
+    endpoint.reserve([...this.names, ...(grant.reserved ?? [])]);
+    for (const other of this.views.values()) other.granted.endpoint.reserve([block]);
     const view = new ResumeView(granted);
     this.views.set(block, { granted, view });
     return view;
@@ -400,17 +462,18 @@ export class BrowserNetwork {
 
   /// The view (and its guest port) a host address reaches, if any.
   private route(to: ReturnType<typeof hostAddress>): { granted: GrantedView; guest: number } | undefined {
+    const reaches = (bound: ReturnType<typeof hostAddress>): boolean =>
+      bound.port === to.port && (bound.host === to.host || bound.wildcard);
     for (const { granted } of this.views.values()) {
       for (const [guest, published] of granted.published) {
-        if (overlaps(published, to) && (published.host === to.host || published.wildcard)) {
-          return { granted, guest };
-        }
+        if (reaches(published)) return { granted, guest };
       }
     }
-    // Pass-through listens answer on every host address, at their port.
+    // Pass-through listens answer at the address they bound (every host
+    // address when they named none), on their port.
     for (const { granted } of this.views.values()) {
-      if (granted.allowUnpublished && granted.reachable(to.port) && granted.endpoint.listening(to.port)) {
-        return { granted, guest: to.port };
+      for (const [guest, bound] of granted.claims()) {
+        if (!granted.published.has(guest) && reaches(bound)) return { granted, guest };
       }
     }
     return undefined;
@@ -434,26 +497,16 @@ export class BrowserNetwork {
     throw new StoreError(status.CONFLICT, `connection refused: ${endpointText(host)}`);
   }
 
-  /// Resolves once a connect to `to` would reach a listener; rejects
-  /// (`invalid_argument`) when no grant publishes `to`, and (`cancelled`)
-  /// when `signal` aborts.
+  /// Resolves once a connect to `to` would reach a listener — waiting for
+  /// the block (and its grant) to exist, too; rejects (`cancelled`) when
+  /// `signal` aborts.
   whenListening(to: number | string, signal?: AbortSignal): Promise<void> {
     const host = hostAddress(typeof to === "number" ? `127.0.0.1:${to}` : to);
-    const listening = (): boolean | undefined => {
-      const routed = this.route(host);
-      if (routed !== undefined) return routed.granted.endpoint.listening(routed.guest);
-      const granted = [...this.views.values()].some(({ granted }) =>
-        [...granted.published.values()].some((p) => overlaps(p, host)) || granted.allowUnpublished,
-      );
-      return granted ? false : undefined;
-    };
     return new Promise((resolve, reject) => {
       const check = (): boolean => {
-        const now = listening();
-        if (now === true) resolve();
-        else if (now === undefined) {
-          reject(invalid(`no grant publishes ${endpointText(host)}`));
-        } else return false;
+        const routed = this.route(host);
+        if (routed === undefined || !routed.granted.endpoint.listening(routed.guest)) return false;
+        resolve();
         return true;
       };
       if (check()) return;
@@ -486,6 +539,15 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
       });
     });
   let ended = false;
+  // The backstop's token: every stream callback and `close` hold it, so
+  // it is collectable only once the connection object and both streams
+  // are — never while any of them is still in use.
+  const token = { ended: false };
+  const end = (): void => {
+    ended = true;
+    token.ended = true;
+    abandoned?.unregister(token);
+  };
   const readable = new ReadableStream<Uint8Array>({
     async pull(controller) {
       for (;;) {
@@ -495,7 +557,7 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
         } catch {
           // The page's own close ends its reads; anything else tore the
           // receive side down from the block's end.
-          if (ended) controller.close();
+          if (ended || token.ended) controller.close();
           else controller.error(new Error("connection reset"));
           return;
         }
@@ -510,11 +572,12 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
     },
     cancel() {
       // Stop receiving; transmit stays open.
-      duplex.shutdownRead();
+      if (!token.ended) duplex.shutdownRead();
     },
   });
   const writable = new WritableStream<Uint8Array>({
     async write(chunk) {
+      if (token.ended) throw new Error("the connection was closed");
       let at = 0;
       while (at < chunk.length) {
         const ready = duplex.readiness();
@@ -530,10 +593,10 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
       }
     },
     close() {
-      duplex.shutdownWrite();
+      if (!token.ended) duplex.shutdownWrite();
     },
     abort() {
-      ended = true;
+      end();
       duplex.close();
     },
   });
@@ -543,12 +606,15 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
     local,
     remote,
     close: () => {
-      ended = true;
+      end();
       duplex.finish();
-      abandoned?.unregister(connection);
+    },
+    reset: () => {
+      end();
+      duplex.close();
     },
   };
-  abandoned?.register(connection, duplex, connection);
+  abandoned?.register(token, duplex, token);
   return connection;
 }
 
@@ -556,9 +622,9 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
 
 /// What a block's worker asks of its view.
 export type NetRequest =
-  | { type: "net"; op: "read"; path: string }
-  | { type: "net"; op: "write"; path: string; data: string }
-  | { type: "net"; op: "resume" }
+  | { type: "net"; seq: number; op: "read"; path: string }
+  | { type: "net"; seq: number; op: "write"; path: string; data: string }
+  | { type: "net"; seq: number; op: "resume" }
   | { type: "replayed"; op: "read"; path: string; found?: string }
   | { type: "replayed"; op: "write"; path: string; data: string; written?: string }
   | { type: "watch"; id: number; path: string; at: string }
@@ -582,16 +648,17 @@ export function watchError(error: unknown, at: string): Record<string, unknown> 
   return { message, retryable: row?.retryable ?? false, type: row?.wire ?? "store_error" };
 }
 
-/// An answer as the channel frames it (tagged Value JSON, length-prefixed).
-function frame(answer: StoreValue): Uint8Array {
-  const body = encodeValueJsonBytes(answer);
+/// An answer as the channel frames it (tagged Value JSON, length-prefixed),
+/// tagged with its operation's sequence number.
+function frame(answer: Record<string, StoreValue>, seq: number): Uint8Array {
+  const body = encodeValueJsonBytes({ ...answer, seq });
   const out = new Uint8Array(4 + body.length);
   new DataView(out.buffer).setUint32(0, body.length, true);
   out.set(body, 4);
   return out;
 }
 
-const errorAnswer = (error: unknown): StoreValue => {
+const errorAnswer = (error: unknown): Record<string, StoreValue> => {
   const message = error instanceof Error ? error.message : String(error);
   const code = error instanceof StoreError ? error.code : status.OTHER;
   const detail = error instanceof StoreError ? { ...error.detail } : {};
@@ -600,7 +667,7 @@ const errorAnswer = (error: unknown): StoreValue => {
 
 /// The frame a parked read sends first, so the worker knows the wait is
 /// the profile's (unbounded) and not a lost server.
-const PARKED_FRAME = frame({ parked: true });
+const parkedFrame = (seq: number): Uint8Array => frame({ parked: true }, seq);
 
 /// Serves one block's worker from its view: each operation answered into
 /// `ring` (in order: the worker asks one at a time), watches fired into
@@ -625,7 +692,7 @@ export class NetServer {
     if (this.closed) return;
     switch (request.type) {
       case "net":
-        this.queue = this.queue.then(() => this.answer(request)).catch(() => this.fail());
+        this.queue = this.queue.then(() => this.answer(request)).catch(() => this.fail(request.seq));
         return;
       case "replayed":
         this.replayed(request);
@@ -656,17 +723,18 @@ export class NetServer {
 
   /// Send `bytes` (waiting for room); an answer too large for the ring is
   /// refused as a resource limit instead.
-  private async send(bytes: Uint8Array): Promise<void> {
+  private async send(bytes: Uint8Array, seq: number): Promise<void> {
     let out = bytes;
     if (out.length > this.ring.capacity) {
-      out = frame(errorAnswer(new StoreError(status.RESOURCE_LIMIT, "answer exceeds the network channel")));
+      out = frame(errorAnswer(new StoreError(status.RESOURCE_LIMIT, "answer exceeds the network channel")), seq);
     }
     await this.ring.waitRoom(out.length);
     if (!this.ring.closed()) this.ring.writeAll(out);
   }
 
   private async answer(request: Extract<NetRequest, { type: "net" }>): Promise<void> {
-    let answer: StoreValue;
+    let answer: Record<string, StoreValue>;
+    const { seq } = request;
     try {
       if (request.op === "resume") {
         if (this.view instanceof ResumeView) this.view.resume();
@@ -675,7 +743,7 @@ export class NetServer {
         const now = this.view.now(request.path);
         let value: StoreValue | undefined;
         if ("parked" in now) {
-          await this.send(PARKED_FRAME);
+          await this.send(parkedFrame(seq), seq);
           value = await this.view.wait(request.path);
         } else {
           value = now.value;
@@ -689,17 +757,17 @@ export class NetServer {
     }
     let bytes: Uint8Array;
     try {
-      bytes = frame(answer);
+      bytes = frame(answer, seq);
     } catch (error) {
-      bytes = frame(errorAnswer(error));
+      bytes = frame(errorAnswer(error), seq);
     }
-    await this.send(bytes);
+    await this.send(bytes, seq);
   }
 
   /// Something failed outside any answer: the worker must not wait on.
-  private fail(): void {
+  private fail(seq: number): void {
     try {
-      this.ring.writeAll(frame(errorAnswer(new StoreError(status.OVERLOADED, "store temporarily unavailable"))));
+      this.ring.writeAll(frame(errorAnswer(new StoreError(status.OVERLOADED, "store temporarily unavailable")), seq));
     } catch {
       this.ring.close();
     }

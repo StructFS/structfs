@@ -18,6 +18,7 @@
 // to the network — the Gate of the Rust crate, single-threaded, so a
 // check and its registration can never be split by a change.
 
+import { keyOf as namecodeKeyOf } from "./namecode.ts";
 import {
   DESCRIPTOR_FIELDS,
   DOCS,
@@ -80,12 +81,9 @@ export function idOf(text: string): number | bigint | undefined {
   return n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n;
 }
 
-/// The key a component addresses (`PathComponent::key_of`): itself when
-/// plain. A Namecode spelling (`_N_…`) is not decoded by this host, so it
-/// addresses nothing here.
-export function keyOf(component: string): string | undefined {
-  return component.startsWith("_N_") ? undefined : component;
-}
+/// The key a component addresses (`PathComponent::key_of`, namecode.ts):
+/// itself when plain, its Namecode decoding when that is its one address.
+export const keyOf = namecodeKeyOf;
 
 /// `Value::get` along `rest`: map keys by `keyOf`, array indexes by their
 /// canonical decimal; `undefined` when absent.

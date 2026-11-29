@@ -30,8 +30,11 @@ export class NetClient implements HostStore {
   private readonly ring: ByteRing;
   private readonly post: (request: NetRequest) => void;
   private readonly answerMs: number;
-  /// Set once the channel failed: every later operation is unavailable.
+  /// Set once the channel closed: every later operation is unavailable.
   private broken = false;
+  /// The sequence number of the operation in flight: frames of earlier
+  /// ones (late answers to operations that timed out) are discarded.
+  private seq = 0;
 
   constructor(ring: ByteRing, post: (request: NetRequest) => void, answerMs = ANSWER_MS) {
     this.ring = ring;
@@ -39,43 +42,75 @@ export class NetClient implements HostStore {
     this.answerMs = answerMs;
   }
 
-  /// One frame, within `timeoutMs` (unbounded when undefined).
-  private frame(timeoutMs?: number): Record<string, unknown> {
-    const head = this.ring.readExactly(4, timeoutMs);
-    if (head.length < 4) throw this.fail();
-    const length = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, true);
-    const body = this.ring.readExactly(length, timeoutMs);
-    if (body.length < length) throw this.fail();
-    return decodeValueJsonBytes(body) as Record<string, unknown>;
+  /// Read up to `n` bytes by `deadline`; fewer when it passed. Bytes a
+  /// frame began with are never left half-read: a frame's remainder is
+  /// always waited for (the server writes whole frames).
+  private bytes(n: number, deadline: number | undefined): Uint8Array {
+    const left = deadline === undefined ? undefined : Math.max(0, deadline - performance.now());
+    const got = this.ring.readExactly(n, left);
+    if (got.length === n || got.length === 0) return got;
+    // Mid-frame: the rest is already on its way.
+    const rest = this.ring.readExactly(n - got.length);
+    const out = new Uint8Array(n);
+    out.set(got);
+    out.set(rest, got.length);
+    return out;
   }
 
+  /// The next frame of the operation in flight, by `deadline`
+  /// (unbounded when undefined): `undefined` when it passed. Frames of
+  /// earlier operations are discarded.
+  private frame(deadline: number | undefined): Record<string, unknown> | undefined {
+    for (;;) {
+      const head = this.bytes(4, deadline);
+      if (head.length === 0) {
+        if (this.ring.closed() && this.ring.available() === 0) throw this.fail();
+        return undefined;
+      }
+      if (head.length < 4) throw this.fail();
+      const length = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, true);
+      const body = this.ring.readExactly(length);
+      if (body.length < length) throw this.fail();
+      const frame = decodeValueJsonBytes(body) as Record<string, unknown>;
+      if (frame["seq"] === this.seq) return frame;
+    }
+  }
+
+  /// The channel closed: this and every later operation is unavailable.
   private fail(): StoreError {
     this.broken = true;
     return unavailable();
   }
 
-  /// The next answer: bounded, unless the server parked the read.
+  /// The next answer: bounded, unless the server parked the read. A
+  /// timeout answers `overloaded` for this operation alone (its late
+  /// answer is discarded when it comes).
   private answer(): StoreValue | undefined {
-    let answer = this.frame(this.answerMs);
-    if (answer["parked"] === true) answer = this.frame();
+    let answer = this.frame(performance.now() + this.answerMs);
+    if (answer === undefined) throw unavailable();
+    if (answer["parked"] === true) answer = this.frame(undefined);
+    if (answer === undefined) throw unavailable();
     if ("ok" in answer) return answer["ok"] as StoreValue;
     if ("absent" in answer) return undefined;
     const error = answer["error"] as { code: number; message: string; detail: ErrorDetail };
     throw new StoreError(error.code as StoreError["code"], error.message, error.detail);
   }
 
-  private ask(request: NetRequest): StoreValue | undefined {
+  private ask(
+    request: { op: "read"; path: string } | { op: "write"; path: string; data: string } | { op: "resume" },
+  ): StoreValue | undefined {
     if (this.broken) throw unavailable();
-    this.post(request);
+    this.seq += 1;
+    this.post({ type: "net", seq: this.seq, ...request });
     return this.answer();
   }
 
   read(path: string): StoreValue | undefined {
-    return this.ask({ type: "net", op: "read", path });
+    return this.ask({ op: "read", path });
   }
 
   write(path: string, value: StoreValue): string {
-    return this.ask({ type: "net", op: "write", path, data: encodeValueJson(value) }) as string;
+    return this.ask({ op: "write", path, data: encodeValueJson(value) }) as string;
   }
 
   /// A seek's replayed operation beneath the mount, shown to the view.
@@ -94,6 +129,6 @@ export class NetClient implements HostStore {
   /// The seek's horizon: the view reconciles before the first live
   /// operation.
   resume(): void {
-    this.ask({ type: "net", op: "resume" });
+    this.ask({ op: "resume" });
   }
 }

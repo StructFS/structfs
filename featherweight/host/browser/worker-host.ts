@@ -69,7 +69,7 @@ export interface WorkerHostOptions {
   /// worker (`RemoteNetwork`, net-worker.ts) — and what this block is
   /// granted. The block's view is named for `block` and released when the
   /// block stops; a whole-run `replay` creates none.
-  network?: { network: BrowserNetwork | RemoteNetwork; grant?: NetworkGrant };
+  network?: { network: BrowserNetwork | RemoteNetwork; grant?: NetworkGrant; answerMs?: number };
   /// With `record`: keep effect payloads (`fw --record-effects`); the
   /// recorded line format (`spec12` by default, or `value-json`).
   recordEffects?: boolean;
@@ -273,6 +273,9 @@ export class WorkerHost {
     };
     if (block !== undefined) init.block = block;
     if (netRing !== undefined) init.net = netRing;
+    if (netRing !== undefined && options.network?.answerMs !== undefined) {
+      init.netAnswerMs = options.network.answerMs;
+    }
     if (options.recordEffects !== undefined) init.recordEffects = options.recordEffects;
     if (options.transcriptFormat !== undefined) init.format = options.transcriptFormat;
     if (options.record !== undefined) init.record = options.record;

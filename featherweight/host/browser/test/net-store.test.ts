@@ -91,7 +91,13 @@ interface ScenarioHeader {
   fw: {
     limits: Partial<Limits>;
     roster: string[];
-    blocks: { name: string; publish?: number[]; expose?: number[]; links?: Record<string, string> }[];
+    blocks: {
+      name: string;
+      publish?: number[];
+      expose?: number[];
+      links?: Record<string, string>;
+      allow_unpublished?: boolean;
+    }[];
   };
   memories: { name: string; limits: Partial<Limits> }[];
 }
@@ -105,6 +111,7 @@ interface Step {
   field?: string;
   guest?: number;
   repeat?: number;
+  kind_only?: boolean;
 }
 
 /// The host address the page reaches a published guest port at, here.
@@ -129,6 +136,7 @@ test("the port answers the crate's scenarios: waits, teardown, exhaustion, fw's 
     };
     if (block.expose !== undefined) grant.expose = block.expose;
     if (block.links !== undefined) grant.links = block.links;
+    if (block.allow_unpublished !== undefined) grant.allow_unpublished = block.allow_unpublished;
     views.set(block.name, fw.view(block.name, grant));
   }
   for (const { name, limits } of header.memories) views.set(name, new MemoryNetwork(limits));
@@ -154,6 +162,11 @@ test("the port answers the crate's scenarios: waits, teardown, exhaustion, fw's 
           } catch (error) {
             answer = failed(error);
           }
+        }
+        // Kind alone: the native message is the host OS's.
+        const refusal = answer as { failed?: { kind: string } };
+        if (step.kind_only === true && refusal.failed !== undefined) {
+          answer = { failed: { kind: refusal.failed.kind } };
         }
         break;
       }
@@ -192,7 +205,14 @@ test("the port answers the crate's scenarios: waits, teardown, exhaustion, fw's 
         break;
       case "host-connect":
         try {
-          pages.set(step.id ?? "", fw.connect(pageAddress(step.guest === 80 ? 80 : 9999)));
+          const passThrough = header.fw.blocks.some((b) => b.name === step.view && b.allow_unpublished === true);
+          const to =
+            step.guest === 80 && step.view === "api"
+              ? pageAddress(80)
+              : passThrough
+                ? `127.0.0.1:${step.guest ?? 0}`
+                : pageAddress(9999);
+          pages.set(step.id ?? "", fw.connect(to));
           answer = "connected";
         } catch {
           answer = "refused";

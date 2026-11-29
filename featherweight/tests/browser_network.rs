@@ -745,10 +745,14 @@ enum Step {
     HostConnect(&'static str, &'static str, u16),
     /// The host client sends text.
     HostSend(&'static str, &'static str),
+    /// An operation whose refusal is recorded by kind alone (its message
+    /// is the host OS's: `Address already in use (os error …)`).
+    KindOnly(Op),
 }
 
 use Step::{
-    Await, AwaitField, Drop as DropView, HostConnect, HostSend, Op as Do, Release, Repeat, Wait,
+    Await, AwaitField, Drop as DropView, HostConnect, HostSend, KindOnly, Op as Do, Release,
+    Repeat, Wait,
 };
 
 /// The limits of `fw`'s grant, as the scenario's `fw` views have them: its
@@ -895,6 +899,35 @@ const STEPS: &[Step] = &[
     Do(w("api", "tcp/conns/2/tx", r#""back""#)),
     Do(w("api", "tcp/conns/2", "null")),
     Do(r("api", "tcp/conns")),
+    // Pass-through listens (allow_unpublished): bound on the host as the
+    // edge binds them — at their address, refused when another holds it.
+    Do(w("open", "tcp/listen", r#"{"port": 47913}"#)),
+    Do(r("open", "tcp/listeners/0/published")),
+    Do(w(
+        "open",
+        "tcp/listen",
+        r#"{"port": 47914, "addr": "127.0.0.1"}"#,
+    )),
+    Do(r("open", "tcp/listeners/1/local")),
+    Do(w(
+        "open",
+        "tcp/listen",
+        r#"{"port": 47915, "addr": "open"}"#,
+    )),
+    Do(r("open", "tcp/listeners")),
+    Do(r("open", "policy")),
+    KindOnly(w("open2", "tcp/listen", r#"{"port": 47913}"#)),
+    Do(r("open2", "tcp/listeners")),
+    HostConnect("h3", "open", 47913),
+    Wait("w10", "open", "tcp/listeners/0/ready"),
+    Await("w10"),
+    Do(r("open", "tcp/listeners/0/accept")),
+    Do(r("open", "tcp/conns/0/local")),
+    HostConnect("h4", "open", 47914),
+    Wait("w11", "open", "tcp/listeners/1/ready"),
+    Await("w11"),
+    Do(r("open", "tcp/listeners/1/accept")),
+    Do(r("open", "tcp/conns/1/local")),
 ];
 
 fn step_json(step: &Step) -> serde_json::Value {
@@ -910,6 +943,11 @@ fn step_json(step: &Step) -> serde_json::Value {
         Repeat(n, o) => {
             let mut entry = op(o);
             entry["repeat"] = serde_json::Value::from(*n);
+            entry
+        }
+        KindOnly(o) => {
+            let mut entry = op(o);
+            entry["kind_only"] = serde_json::Value::Bool(true);
             entry
         }
         Wait(id, view, path) => {
@@ -932,10 +970,12 @@ fn scenario_header() -> serde_json::Value {
         "switch": [{"name": "a"}, {"name": "b"}],
         "fw": {
             "limits": serde_json::to_value(fw_limits()).unwrap(),
-            "roster": ["api", "cache", "later"],
+            "roster": ROSTER,
             "blocks": [
                 {"name": "api", "publish": [80], "expose": [80, 81], "links": {"store": "cache"}},
                 {"name": "cache"},
+                {"name": "open", "allow_unpublished": true},
+                {"name": "open2", "allow_unpublished": true},
             ],
         },
         "memories": [
@@ -992,6 +1032,14 @@ impl AnyView {
     }
 }
 
+/// The scenario's `fw` roster: every block name of its assembly.
+const ROSTER: [&str; 5] = ["api", "cache", "later", "open", "open2"];
+
+/// The `fw` blocks whose unpublished listens pass through to the host
+/// (`allow_unpublished`); their listens bind real host ports, so the
+/// scenario's are high ones, assumed free.
+const PASS_THROUGH: [&str; 2] = ["open", "open2"];
+
 /// `fw`'s view of block `name` (featherweight/src/network.rs `import`):
 /// its host publications at `published` (guest → host address).
 fn fw_view(switch: &Switch, name: &str, published: &[(u16, String)]) -> FwView {
@@ -999,7 +1047,7 @@ fn fw_view(switch: &Switch, name: &str, published: &[(u16, String)]) -> FwView {
     let limits = fw_limits();
     let budget = structfs_net::BufferBudget::new(limits.buffer_bytes);
     let endpoint = switch.budgeted_endpoint("", name, budget.clone()).unwrap();
-    let roster = ["api", "cache", "later"];
+    let roster = ROSTER;
     if name == "api" {
         endpoint.link("store", "cache").unwrap();
     }
@@ -1019,6 +1067,9 @@ fn fw_view(switch: &Switch, name: &str, published: &[(u16, String)]) -> FwView {
     }
     if name == "api" {
         config = config.expose(80).expose(81);
+    }
+    if PASS_THROUGH.contains(&name) {
+        config = config.allow_unpublished(true);
     }
     for reserved in roster {
         config = config.reserve(reserved);
@@ -1064,6 +1115,8 @@ async fn scenario_answers() -> String {
             AnyView::Fw(fw_view(&fw_switch, "api", &[(80, api_host.clone())])),
         ),
         ("cache", AnyView::Fw(fw_view(&fw_switch, "cache", &[]))),
+        ("open", AnyView::Fw(fw_view(&fw_switch, "open", &[]))),
+        ("open2", AnyView::Fw(fw_view(&fw_switch, "open2", &[]))),
         (
             "eph",
             AnyView::Memory(MemoryNetwork::with_limits(eph_limits())),
@@ -1090,7 +1143,9 @@ async fn scenario_answers() -> String {
         let mut line = step_json(step);
         line.as_object_mut().unwrap().remove("data");
         let answer = match step {
-            Do((name, op, path, data)) | Repeat(_, (name, op, path, data)) => {
+            Do((name, op, path, data))
+            | Repeat(_, (name, op, path, data))
+            | KindOnly((name, op, path, data)) => {
                 let times = if let Repeat(n, _) = step { *n } else { 1 };
                 let view = &views[name];
                 let at = Path::parse(path).unwrap();
@@ -1120,6 +1175,9 @@ async fn scenario_answers() -> String {
                             Ok(Err(error)) => failed(&error),
                         }
                     };
+                }
+                if let (KindOnly(_), Some(kind)) = (step, answer.pointer("/failed/kind").cloned()) {
+                    answer = serde_json::json!({"failed": {"kind": kind}});
                 }
                 answer
             }
@@ -1162,9 +1220,14 @@ async fn scenario_answers() -> String {
                 views.remove(name);
                 serde_json::Value::from("done")
             }
-            HostConnect(id, _, guest) => {
-                let to = if *guest == 80 {
+            HostConnect(id, name, guest) => {
+                // A published port at its host address; a pass-through
+                // listen at its own port; anything else at a port nothing
+                // holds.
+                let to = if *guest == 80 && *name == "api" {
                     api_host.clone()
+                } else if PASS_THROUGH.contains(name) {
+                    format!("127.0.0.1:{guest}")
                 } else {
                     format!("127.0.0.1:{}", free_port())
                 };
@@ -1210,6 +1273,134 @@ async fn the_network_scenarios_are_current() {
     );
 }
 
+// ── Key addressing: Namecode ─────────────────────────────────────────
+
+/// Strings whose addresses the browser host's Namecode port must agree on.
+const NAMECODE_CORPUS: &[&str] = &[
+    "",
+    "_",
+    "foo",
+    "foo bar",
+    "hello world",
+    "my-account",
+    "_N_foo",
+    "_N_helloworld__fa0b",
+    "café",
+    "a/b",
+    "tcp/conns/{id}",
+    "123",
+    "0",
+    "x__y",
+    "a___",
+    "日本語",
+    "💡idea",
+    "db.internal",
+    "Ünïcode ✓",
+    "__init__",
+    "a_",
+    "-",
+    "a  b",
+    "\u{0}",
+    "tab\there",
+];
+
+/// Components that may or may not address a key.
+const NAMECODE_COMPONENTS: &[&str] = &[
+    "plain",
+    "_N_plain",
+    "_N___",
+    "_N_helloworld__FA0B",
+    "_N_a-b",
+    "_N_",
+    "_N_helloworld__fa0b",
+];
+
+/// `namecode-parity.json`: the corpus's addresses (`PathComponent::encode`),
+/// what components address (`PathComponent::key_of`), and reads through
+/// encoded keys on a MemoryNetwork — every `meta` and `docs/paths` key
+/// read back at its address (read consistency over the encoded keys),
+/// and names that need Namecode resolved.
+fn namecode_fixture() -> String {
+    use structfs_core_store::PathComponent;
+    let corpus: Vec<serde_json::Value> = NAMECODE_CORPUS
+        .iter()
+        .map(|s| serde_json::json!([s, PathComponent::encode(s).as_str()]))
+        .collect();
+    let components: Vec<serde_json::Value> = NAMECODE_COMPONENTS
+        .iter()
+        .chain(
+            NAMECODE_CORPUS
+                .iter()
+                .map(|s| {
+                    Box::leak(
+                        PathComponent::encode(s)
+                            .as_str()
+                            .to_string()
+                            .into_boxed_str(),
+                    ) as &str
+                })
+                .collect::<Vec<_>>()
+                .iter(),
+        )
+        .map(|c| serde_json::json!([c, PathComponent::key_of(c).map(|k| k.to_string())]))
+        .collect();
+    let mut net = MemoryNetwork::new()
+        .with_name("db.internal", ["10.0.0.9"])
+        .with_name("Ünïcode ✓", ["10.0.0.10"]);
+    let mut paths: Vec<String> = Vec::new();
+    for listing in ["meta", "docs/paths"] {
+        if let Some(Value::Map(keys)) = read_now(&mut net, listing) {
+            for (key, value) in keys {
+                let at = format!("{listing}/{}", PathComponent::encode(&key).as_str());
+                // Read consistency: the key reads back at its address.
+                assert_eq!(read_now(&mut net, &at), Some(value), "{at}");
+                paths.push(at);
+            }
+        }
+    }
+    for name in ["db.internal", "Ünïcode ✓", "DB.INTERNAL", "nowhere.example"] {
+        let at = PathComponent::encode(name);
+        paths.push(format!("resolve/{}", at.as_str()));
+        paths.push(format!("resolve/{}/ready", at.as_str()));
+    }
+    paths.push(format!(
+        "meta/{}/blocking",
+        PathComponent::encode("tcp/ready/wait").as_str()
+    ));
+    paths.push("meta/_N_plain".to_string());
+    paths.push("resolve".to_string());
+    let reads: Vec<serde_json::Value> = paths
+        .iter()
+        .map(|path| {
+            let answer = match read_now(&mut net, path) {
+                Some(value) => found(&value),
+                None => serde_json::Value::from("absent"),
+            };
+            serde_json::json!([path, answer])
+        })
+        .collect();
+    let lines =
+        |items: &[serde_json::Value]| items.iter().map(canonical).collect::<Vec<_>>().join(",\n");
+    format!(
+        "{{\"corpus\":[\n{}\n],\n\"components\":[\n{}\n],\n\"reads\":[\n{}\n]}}\n",
+        lines(&corpus),
+        lines(&components),
+        lines(&reads)
+    )
+}
+
+#[test]
+fn the_namecode_fixture_is_current() {
+    if !fixtures_present() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(native_fixture("namecode-parity.json")).ok(),
+        Some(namecode_fixture()),
+        "namecode-parity.json is stale: regenerate it (see this file's docs)"
+    );
+}
+
 /// Regenerates the schema module, the parity and scenario fixtures and
 /// the native recording of the networked probe (see this file's docs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1220,6 +1411,7 @@ async fn regenerate() {
     publish("net-parity.jsonl", parity_answers().as_bytes());
     publish("net-scenarios-ops.json", scenario_ops_json().as_bytes());
     publish("net-scenarios.jsonl", scenario_answers().await.as_bytes());
+    publish("namecode-parity.json", namecode_fixture().as_bytes());
     regenerate_probe().await;
 }
 
