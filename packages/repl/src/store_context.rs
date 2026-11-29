@@ -207,6 +207,12 @@ pub struct StoreContext<F: StoreFactory = CoreReplStoreFactory> {
     help_state: Option<HelpStoreHandle>,
     /// Problems met while setting up, for the caller to report.
     warnings: Vec<String>,
+    /// For registers captured from a read: the mount point of the store
+    /// the value came from, keyed by the register's store component. A
+    /// Reference is relative to the root of the store that minted it, so
+    /// dereferencing one rebases it here. Any other write to the register
+    /// forgets the entry.
+    register_bases: BTreeMap<String, Path>,
 }
 
 impl StoreContext<CoreReplStoreFactory> {
@@ -224,6 +230,12 @@ const REGISTERS: [&str; 2] = ["ctx", "registers"];
 
 fn registers_root() -> Path {
     path!("ctx/registers")
+}
+
+/// The register a store path is in (its component under `ctx/registers`).
+fn register_key(path: &Path) -> Option<String> {
+    let root = registers_root();
+    (path.len() > root.len() && path.has_prefix(&root)).then(|| path[root.len()].to_string())
 }
 
 /// Check if a path string refers to a register (starts with @)
@@ -332,6 +344,7 @@ impl<F: StoreFactory> StoreContext<F> {
             current_path: path!(""),
             help_state: None,
             warnings: Vec::new(),
+            register_bases: BTreeMap::new(),
         }
     }
 
@@ -467,6 +480,71 @@ impl<F: StoreFactory> StoreContext<F> {
         self.read_register(&format!("@{name}"))
     }
 
+    /// Store `value`, read from `source`, in a register, remembering the
+    /// mount point of the store that served `source` so a Reference in it
+    /// dereferences correctly ([`dereference`](Self::dereference)).
+    pub fn set_register_from(
+        &mut self,
+        name: &str,
+        value: Value,
+        source: &Path,
+    ) -> Result<(), ContextError> {
+        let base = self.minting_root(source);
+        self.set_register(name, value)?;
+        if let Some(key) = register_key(&register_store_path(&format!("@{name}"))?) {
+            self.register_bases.insert(key, base);
+        }
+        Ok(())
+    }
+
+    /// The path a register's value names, as `*@name` uses it: a string is
+    /// the path itself; a Reference (`{path, type?}`) is its path rebased
+    /// on the mount point of the store it was read from (the root when the
+    /// register was not captured from a read). `None` for anything else.
+    pub fn dereference(&self, name: &str, value: &Value) -> Option<String> {
+        if let Value::String(s) = value {
+            return Some(s.clone());
+        }
+        let reference = Reference::from_value(value)?;
+        let target = Path::parse(&reference.path).ok()?;
+        let base = register_store_path(&format!("@{name}"))
+            .ok()
+            .as_ref()
+            .and_then(register_key)
+            .and_then(|key| self.register_bases.get(&key).cloned())
+            .unwrap_or_else(|| path!(""));
+        Some(format!("/{}", base.join(&target)))
+    }
+
+    /// The mount point of the store that serves `path`: the longest
+    /// mounted prefix, after following a docs redirect (`ctx/help/x` reads
+    /// the docs of the store at `x`). A register's own base when `path` is
+    /// in a captured register; the root when no mount covers it (the
+    /// overlay's own listings are root-relative).
+    fn minting_root(&self, path: &Path) -> Path {
+        if let Some(key) = register_key(path) {
+            return self
+                .register_bases
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| path!(""));
+        }
+        let mut path = path.clone();
+        for (from, to, _) in self.store.list_redirects() {
+            if path.has_prefix(&from) {
+                path = to.join(&path.slice(from.len(), path.len()));
+                break;
+            }
+        }
+        self.store
+            .list_mounts()
+            .into_iter()
+            .filter_map(|(name, _)| Path::parse(&name).ok())
+            .filter(|mount| path.has_prefix(mount))
+            .max_by_key(Path::len)
+            .unwrap_or_else(|| path!(""))
+    }
+
     /// List all register names.
     ///
     /// Reads from `/ctx/registers/`, a map keyed by register name.
@@ -547,6 +625,12 @@ impl<F: StoreFactory> StoreContext<F> {
         // decodes), before the write changes which names exist.
         let mount_name = self.store.mount_name_of(path)?;
         let written = self.store.write(path, Record::parsed(value))?;
+        // A register rewritten any other way no longer holds what was read.
+        if path == &registers_root() {
+            self.register_bases.clear();
+        } else if let Some(key) = register_key(path) {
+            self.register_bases.remove(&key);
+        }
         if let Some(name) = mount_name {
             if unmounting {
                 self.unindex_mount(&name);
@@ -1448,12 +1532,62 @@ mod tests {
     }
 
     #[test]
+    fn a_captured_reference_dereferences_from_the_store_it_was_read_from() {
+        let mut ctx = StoreContext::new();
+        ctx.mount("data/odd", MountConfig::Memory).unwrap();
+        let link = Reference::new("x/y").to_value();
+        // Read beneath a mount: rebased on the longest mounted prefix.
+        ctx.set_register_from("r", link.clone(), &path!("data/odd/a/b"))
+            .unwrap();
+        assert_eq!(
+            ctx.dereference("r", &link).as_deref(),
+            Some("/data/odd/x/y")
+        );
+        // Read through a docs redirect: the store the redirect reaches.
+        let spelled = path!("ctx/help").child(PathComponent::encode("ctx/sys"));
+        ctx.set_register_from("h", link.clone(), &spelled).unwrap();
+        assert_eq!(ctx.dereference("h", &link).as_deref(), Some("/ctx/sys/x/y"));
+        // Copied from another register: that register's base.
+        ctx.set_register_from("copy", link.clone(), &path!("ctx/registers/r"))
+            .unwrap();
+        assert_eq!(
+            ctx.dereference("copy", &link).as_deref(),
+            Some("/data/odd/x/y")
+        );
+        // Rewritten any other way: root-relative again.
+        ctx.write_register("@r", link.clone()).unwrap();
+        assert_eq!(ctx.dereference("r", &link).as_deref(), Some("/x/y"));
+        ctx.write(&path!("ctx/registers/copy"), link.clone())
+            .unwrap();
+        assert_eq!(ctx.dereference("copy", &link).as_deref(), Some("/x/y"));
+        // Strings pass through; anything else names no path.
+        assert_eq!(
+            ctx.dereference("s", &Value::from("/a")).as_deref(),
+            Some("/a")
+        );
+        assert_eq!(ctx.dereference("n", &Value::Integer(1)), None);
+    }
+
+    #[test]
     fn mounted_help_and_registers_read_back_every_listed_key() {
         use structfs_core_store::conformance::{check_read_consistency_with, ReadConsistency};
 
         let mut ctx = StoreContext::new();
         ctx.set_register("alpha", Value::Integer(1)).unwrap();
         ctx.mount("data/odd", MountConfig::Memory).unwrap();
+        // A network with a listener and a connection open.
+        ctx.mount("net", MountConfig::Network(crate::NetworkConfig::memory()))
+            .unwrap();
+        let open = |field: &str, value: Value| {
+            Value::Map(std::iter::once((field.to_string(), value)).collect())
+        };
+        ctx.write(&path!("net/tcp/listen"), open("port", Value::Integer(7)))
+            .unwrap();
+        ctx.write(
+            &path!("net/tcp/connect"),
+            open("to", Value::from("127.0.0.1:7")),
+        )
+        .unwrap();
         // (walk root, the minting store's mount point, depth). References
         // are relative to the store that minted them, so each walk resolves
         // links from its store's mount point; every link on these walks is
@@ -1481,6 +1615,8 @@ mod tests {
             ("ctx/sys/env", "ctx/sys/env", 2),
             ("ctx/sys/proc", "ctx/sys/proc", 4),
             ("ctx/sys/docs", "ctx/sys/docs", 6),
+            // The network's References are relative to its mount.
+            ("net", "net", 6),
         ];
         for (root, base, depth) in walks {
             let options = ReadConsistency::new(depth).with_link_base(Path::parse(base).unwrap());

@@ -85,6 +85,9 @@ fn execute_with_capture<F: StoreFactory>(
     input: &str,
     ctx: &mut StoreContext<F>,
 ) -> CommandResult {
+    // A read's path, so a Reference it returns is dereferenced relative to
+    // the store that minted it. Resolving reads nothing that changes.
+    let source = read_source(input, ctx);
     let result = execute_command(input, ctx);
 
     match result {
@@ -118,7 +121,11 @@ fn execute_with_capture<F: StoreFactory>(
                 ));
             }
 
-            if let Err(e) = ctx.set_register(register_name, value.clone()) {
+            let stored = match &source {
+                Some(source) => ctx.set_register_from(register_name, value, source),
+                None => ctx.set_register(register_name, value),
+            };
+            if let Err(e) = stored {
                 return CommandResult::Error(format!("Failed to store @{}: {}", register_name, e));
             }
 
@@ -147,6 +154,19 @@ fn execute_with_capture<F: StoreFactory>(
         }
         other => other,
     }
+}
+
+/// The path a `read` command reads, if `input` is one.
+fn read_source<F: StoreFactory>(input: &str, ctx: &mut StoreContext<F>) -> Option<Path> {
+    let mut parts = input.splitn(2, char::is_whitespace);
+    let spec = command_table::lookup(parts.next()?)?;
+    if spec.name != "read" {
+        return None;
+    }
+    let args = parts.next().unwrap_or("").trim();
+    resolve_arg_path(if args.is_empty() { "." } else { args }, ctx)
+        .ok()
+        .map(|arg| arg.path)
 }
 
 pub(crate) fn strip_ansi_codes(s: &str) -> String {
@@ -200,15 +220,13 @@ fn resolve_dereference<F: StoreFactory>(
             .map_err(|e| format!("Failed to read register '{}': {}", register_name, e))?
             .ok_or_else(|| format!("Register '{}' does not exist", register_name))?;
 
-        let deref_value = match value {
-            Value::String(s) => s,
-            _ => {
-                return Err(format!(
-                    "Register '{}' does not contain a path string",
-                    register_name
-                ))
-            }
-        };
+        // A path string, or a Reference rebased on the store it came from.
+        let deref_value = ctx.dereference(register_name, &value).ok_or_else(|| {
+            format!(
+                "Register '{}' does not contain a path string or a Reference",
+                register_name
+            )
+        })?;
 
         result.push_str(&deref_value);
         remaining = &after_star_at[name_end..];

@@ -5,9 +5,9 @@
 //! write /ctx/mounts/net {"type": "network"}
 //! write /net/tcp/listen {"port": 7}                  -> /net/tcp/listeners/0
 //! write /net/tcp/connect {"to": "127.0.0.1:7"}       -> /net/tcp/conns/0
-//! read  /net/tcp/listeners/0/accept                  -> {path: "tcp/conns/1"}
+//! @s read /net/tcp/listeners/0/accept                -> {path: "tcp/conns/1"}
 //! write /net/tcp/conns/0/tx "hello"
-//! read  /net/tcp/conns/1/rx/64                       -> bytes
+//! read  *@s/rx/64                                    -> bytes (on tcp/conns/1)
 //! write /net/tcp/conns/0 null                        # close
 //! ```
 //!
@@ -23,25 +23,36 @@
 //!   that refuses everything but its `allow` (outbound `host:port`
 //!   patterns) and `publish` (guest TCP port → host `addr:port`) rules — the
 //!   policy surface `fw`'s `--allow-connect` and `--publish` use. Its socket
-//!   tasks run on a small Tokio runtime the mount owns. A `ready` read parks
-//!   the REPL command until the host socket is ready (there is no timeout;
-//!   that is the point of `ready`). Policy wildcards never match the host's
-//!   loopback: reach a local service with an explicit rule such as
-//!   `127.0.0.1:8080`.
+//!   tasks run on a small Tokio runtime the mount owns. A `ready` read
+//!   blocks the REPL command until the host socket is ready, for at most
+//!   `wait_ms` (30 s by default); then it fails `DeadlineExceeded`.
+//!
+//! **Loopback on the edge.** Policy rules match the host as the connect
+//! names it. A wildcard (`*:443`) never matches a loopback or unspecified
+//! name or literal (`localhost`, `127.0.0.1`, `::1`, `0.0.0.0`); allow one
+//! explicitly (`127.0.0.1:8080`). But a *name* that resolves to loopback is
+//! matched as the name: with `allow: ["*:443"]`, `connect {to:
+//! "localtest.me:443"}` reaches the host's `127.0.0.1:443`. This edge keeps
+//! the host's loopback reachable (the REPL user is the host), so an edge
+//! mount — and `ConfinedReplStoreFactory::with_network(true)`, which allows
+//! one — grants that too.
 //!
 //! The providers are [`DetachedStore`]s; this store drives each operation
-//! to completion on the calling thread (`structfs_net::block_on`, which
-//! parks the thread, never an executor's worker). Like the background HTTP
-//! broker, an edge mount must not be created or dropped inside a Tokio
-//! runtime. Unmounting releases the view: its listeners, connections and
-//! sockets close and host ports are freed.
+//! to completion on the calling thread (`structfs_net::block_on` parks the
+//! thread). So, like the background HTTP broker, it must not be driven —
+//! nor an edge mount dropped — from inside an async executor: `block_on`
+//! would park one of its workers. Unmounting releases the view: its
+//! listeners, connections and sockets close, connections get a bounded
+//! chance to drain ([`UNMOUNT_DRAIN`]), and the socket tasks are shut down,
+//! so host ports are free when the unmount returns.
 
 use std::collections::BTreeMap;
 use std::task::Poll;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use structfs_core_store::{DetachedStore, Error, Path, Reader, Record, Writer};
-use structfs_net::{block_on, poll_once, Edge, MemoryNetwork, Policy, Release};
+use structfs_net::{block_on, poll_once, Edge, EdgeConfig, MemoryNetwork, Policy, Release};
 
 /// The fields of a `{"type": "network"}` mount. Unknown fields are
 /// refused, so a misspelt policy rule is an error rather than ignored.
@@ -67,7 +78,19 @@ pub struct NetworkConfig {
     /// address.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publish: Vec<Publication>,
+    /// Edge only: how long one operation (in practice a `ready` read) may
+    /// block the REPL before it fails `DeadlineExceeded`, in milliseconds
+    /// (positive; [`DEFAULT_WAIT_MS`] when absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_ms: Option<u64>,
 }
+
+/// How long an edge operation blocks the REPL by default: 30 seconds.
+pub const DEFAULT_WAIT_MS: u64 = 30_000;
+
+/// How long unmounting an edge waits for its released connections to
+/// drain and its socket tasks to stop.
+pub const UNMOUNT_DRAIN: Duration = Duration::from_secs(1);
 
 /// A published port: a listen on guest TCP port `guest` opens on the host
 /// at `host` (`addr:port`, port nonzero).
@@ -131,6 +154,13 @@ impl NetworkConfig {
         self.names.insert(name.into(), addrs);
         self
     }
+
+    /// Bound how long an edge operation blocks (edge only).
+    #[must_use]
+    pub fn wait_ms(mut self, wait_ms: u64) -> Self {
+        self.wait_ms = Some(wait_ms);
+        self
+    }
 }
 
 /// A provider view the store drives: the profile plus [`Release`].
@@ -142,9 +172,12 @@ enum Driver {
     /// Everything completes on its first poll; a pending `ready` could
     /// only be woken by a later command, so it is refused.
     Inline,
-    /// Socket tasks run on this runtime; operations park the calling
-    /// thread until they complete. `Some` until drop.
-    Edge(Option<tokio::runtime::Runtime>),
+    /// Socket tasks run on this runtime (`Some` until drop); operations
+    /// park the calling thread until they complete or `wait` passes.
+    Edge {
+        runtime: Option<tokio::runtime::Runtime>,
+        wait: Duration,
+    },
 }
 
 /// A network provider mounted in the REPL; see the module docs.
@@ -160,12 +193,8 @@ impl NetworkStore {
     ///
     /// `InvalidArgument` for a malformed rule or address, or fields that do
     /// not belong to the chosen provider (policy rules on the in-memory
-    /// network, interfaces or names on the edge); `Store` when the edge's
-    /// runtime cannot start.
-    ///
-    /// # Panics
-    ///
-    /// Building an edge panics inside a Tokio runtime; see the module docs.
+    /// network, interfaces, names or `wait_ms` on the in-memory one), or a
+    /// zero `wait_ms`; `Store` when the edge's runtime cannot start.
     pub fn new(config: &NetworkConfig) -> Result<Self, Error> {
         if config.edge {
             Self::edge(config)
@@ -175,9 +204,9 @@ impl NetworkStore {
     }
 
     fn memory(config: &NetworkConfig) -> Result<Self, Error> {
-        if !config.allow.is_empty() || !config.publish.is_empty() {
+        if !config.allow.is_empty() || !config.publish.is_empty() || config.wait_ms.is_some() {
             return Err(Error::invalid_argument(
-                "allow and publish are policy rules for the host edge; \
+                "allow, publish and wait_ms configure the host edge; \
                  add \"edge\": true (the in-memory network reaches only itself)",
             ));
         }
@@ -201,13 +230,23 @@ impl NetworkStore {
                  the edge serves the host's",
             ));
         }
+        let wait = match config.wait_ms.unwrap_or(DEFAULT_WAIT_MS) {
+            0 => return Err(Error::invalid_argument("wait_ms must be positive")),
+            ms => Duration::from_millis(ms),
+        };
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("structfs-repl-network")
             .enable_all()
             .build()
             .map_err(|e| Error::store("network", "mount", e.to_string()))?;
-        let mut policy = Policy::new(Edge::new(runtime.handle().clone()));
+        // A closed connection drains for at most as long as an unmount
+        // waits for it.
+        let edge = Edge::with_config(
+            runtime.handle().clone(),
+            EdgeConfig::default().with_close_drain(UNMOUNT_DRAIN),
+        );
+        let mut policy = Policy::new(edge);
         for pattern in &config.allow {
             policy = policy.allow(pattern)?;
         }
@@ -216,7 +255,10 @@ impl NetworkStore {
         }
         Ok(Self {
             view: Box::new(policy),
-            driver: Driver::Edge(Some(runtime)),
+            driver: Driver::Edge {
+                runtime: Some(runtime),
+                wait,
+            },
         })
     }
 
@@ -226,8 +268,21 @@ impl NetworkStore {
         future: structfs_core_store::DetachedFuture<T>,
         path: &Path,
     ) -> Result<T, Error> {
-        match self.driver {
-            Driver::Edge(_) => block_on(future),
+        match &self.driver {
+            Driver::Edge { runtime, wait } => {
+                let runtime = runtime.as_ref().expect("the runtime lives until drop");
+                // The timer is the runtime's; entering its context lets the
+                // calling thread create one, and the runtime's worker drives
+                // it, so the thread itself only parks.
+                let _context = runtime.enter();
+                let bounded = tokio::time::timeout(*wait, future);
+                block_on(bounded).unwrap_or_else(|_| {
+                    Err(Error::deadline_exceeded(format!(
+                        "'{path}' did not complete within {} ms (the mount's wait_ms)",
+                        wait.as_millis()
+                    )))
+                })
+            }
             Driver::Inline => match poll_once(future) {
                 Poll::Ready(result) => result,
                 Poll::Pending => Err(Error::conflict(format!(
@@ -255,12 +310,18 @@ impl Writer for NetworkStore {
 
 impl Drop for NetworkStore {
     fn drop(&mut self) {
-        // Close every handle (freeing host ports), then stop the socket
-        // tasks without waiting for them.
+        // Close every handle, give the socket tasks a bounded chance to
+        // finish (listeners close at once; connections drain), then shut
+        // the rest down, so host ports are free once the unmount returns.
         self.view.release();
-        if let Driver::Edge(runtime) = &mut self.driver {
+        if let Driver::Edge { runtime, .. } = &mut self.driver {
             if let Some(runtime) = runtime.take() {
-                runtime.shutdown_background();
+                let deadline = std::time::Instant::now() + UNMOUNT_DRAIN;
+                let metrics = runtime.metrics();
+                while metrics.num_alive_tasks() > 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                runtime.shutdown_timeout(UNMOUNT_DRAIN);
             }
         }
     }
@@ -404,5 +465,105 @@ mod tests {
             Some(Value::Bytes(b"pong".to_vec()))
         );
         write(&mut net, &conn, Value::Null).unwrap();
+    }
+
+    fn free_port() -> u16 {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    }
+
+    #[test]
+    fn a_wait_ms_is_edge_only_and_positive() {
+        for config in [
+            NetworkConfig::memory().wait_ms(10),
+            NetworkConfig::edge().wait_ms(0),
+        ] {
+            let err = NetworkStore::new(&config).err().expect("refused");
+            assert!(
+                matches!(err, Error::InvalidArgument { .. }),
+                "{config:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_edge_ready_read_gives_up_after_wait_ms() {
+        let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = host.local_addr().unwrap().port();
+        let config = NetworkConfig::edge()
+            .allow(format!("127.0.0.1:{port}"))
+            .wait_ms(100);
+        let mut net = NetworkStore::new(&config).unwrap();
+        let conn = write(
+            &mut net,
+            &path!("tcp/connect"),
+            map(&[("to", Value::from(format!("127.0.0.1:{port}")))]),
+        )
+        .unwrap();
+        read(&mut net, &conn.join(&path!("ready/write"))).unwrap();
+        // The host never writes: the read fails instead of hanging.
+        let started = std::time::Instant::now();
+        let err = net.read(&conn.join(&path!("ready/read"))).unwrap_err();
+        assert!(matches!(err, Error::DeadlineExceeded { .. }), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // Non-parking paths still answer.
+        assert_eq!(read(&mut net, &conn.join(&path!("rx/4"))), None);
+    }
+
+    #[test]
+    fn an_explicit_rule_admits_a_name_resolving_to_loopback() {
+        let host = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = host.local_addr().unwrap().port();
+        let to = format!("localhost:{port}");
+        let mut net = NetworkStore::new(&NetworkConfig::edge().allow(to.clone())).unwrap();
+        let conn = write(
+            &mut net,
+            &path!("tcp/connect"),
+            map(&[("to", Value::from(to))]),
+        )
+        .unwrap();
+        read(&mut net, &conn.join(&path!("ready/write"))).unwrap();
+        write(&mut net, &conn.join(&path!("tx")), Value::from("x")).unwrap();
+        let (mut accepted, _) = host.accept().unwrap();
+        let mut buf = [0u8; 1];
+        std::io::Read::read_exact(&mut accepted, &mut buf).unwrap();
+        assert_eq!(&buf, b"x");
+        // A wildcard does not match the loopback name itself.
+        let mut wild = NetworkStore::new(&NetworkConfig::edge().allow("*:*")).unwrap();
+        let refused = write(
+            &mut wild,
+            &path!("tcp/connect"),
+            map(&[("to", Value::from(format!("localhost:{port}")))]),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(refused, Error::PermissionDenied { .. }),
+            "{refused}"
+        );
+    }
+
+    #[test]
+    fn unmounting_frees_a_published_port_for_an_immediate_remount() {
+        let port = free_port();
+        let config = NetworkConfig::edge()
+            .allow(format!("127.0.0.1:{port}"))
+            .publish(80, format!("127.0.0.1:{port}"));
+        let listen = map(&[("port", Value::Integer(80))]);
+        let mut net = NetworkStore::new(&config).unwrap();
+        let listener = write(&mut net, &path!("tcp/listen"), listen.clone()).unwrap();
+        // A live connection through it, to be released with the view.
+        let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        read(&mut net, &listener.join(&path!("ready"))).unwrap();
+        assert!(read(&mut net, &listener.join(&path!("accept"))).is_some());
+        let started = std::time::Instant::now();
+        drop(net);
+        assert!(
+            started.elapsed() <= UNMOUNT_DRAIN * 3,
+            "{:?}",
+            started.elapsed()
+        );
+
+        let mut again = NetworkStore::new(&config).unwrap();
+        write(&mut again, &path!("tcp/listen"), listen).unwrap();
     }
 }

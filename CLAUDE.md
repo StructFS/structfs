@@ -364,6 +364,11 @@ write @handle null               # Delete the register (null deletes)
 write work. `commands::tests::claude_md_register_example_writes_a_file`
 runs the first four lines.)
 
+`*@reg` also dereferences a register holding a Reference (`{"path": ...}`,
+as `accept` returns): captured from a read, its path is rebased on the
+mount point of the store it was read from (`StoreContext::dereference`);
+otherwise it is root-relative.
+
 ## Testing
 
 Unit tests live alongside code in `#[cfg(test)]` modules. Current coverage: ~94% region coverage (the gate measures regions, with the exclusions below).

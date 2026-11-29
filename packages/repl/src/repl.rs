@@ -299,11 +299,14 @@ mod tests {
             "read @c",
             "read @a",
             "write *@c/tx \"hello\"",
-            // The accepted connection is tcp/conns/1 (ids count up per view).
-            "read /net/tcp/conns/1/rx/64",
+            // `@a` holds the Reference accept answered (`tcp/conns/1`,
+            // relative to the network); `*@a` rebases it on `/net`.
+            "read *@a/rx/64",
             "write *@c null",
-            "read /net/tcp/conns/1/rx/64",
-            "read /net/tcp/conns/1/state",
+            "read *@a/rx/64",
+            "read *@a/state",
+            "ls /net",
+            "read /net",
             // The network's docs are a help topic.
             "read /ctx/help/net/title",
             "help net",
@@ -324,6 +327,41 @@ mod tests {
         assert!(text.contains("peer_closed"), "{text}");
         assert!(text.contains("structfs.network"), "{text}");
         assert!(text.contains("tcp/listen"), "{text}");
+        // `ls` names the profile's sections; `read` links them.
+        for section in ["interfaces", "resolve", "tcp", "udp", "docs", "meta"] {
+            assert!(text.contains(&format!("  {section}")), "{section}: {text}");
+        }
+        assert!(text.contains("\"path\": \"tcp\""), "{text}");
+    }
+
+    #[test]
+    fn a_hand_written_reference_dereferences_from_the_root() {
+        let mut core = ReplCore::new();
+        let mut host = TestHost::new();
+        host.queue_inputs([
+            "write /ctx/mounts/data {\"type\": \"memory\"}",
+            "write /data/x 1",
+            // Not captured from a read: the Reference is root-relative.
+            "write @r {\"path\": \"data/x\"}",
+            "read *@r",
+            // A string register still names a path as written.
+            "write @s \"/data/x\"",
+            "read *@s",
+            // Neither a string nor a Reference.
+            "write @n 5",
+            "read *@n",
+            "exit",
+        ]);
+        assert_eq!(core.run(&mut host).unwrap(), ExitReason::UserExit);
+        let errors = host.errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("Reference"), "{errors:?}");
+        let normal = host.output_with_style(crate::io::OutputStyle::Normal);
+        let ones = normal
+            .iter()
+            .filter(|line| crate::commands::strip_ansi_codes(line).trim() == "1")
+            .count();
+        assert_eq!(ones, 2, "{normal:?}");
     }
 
     #[test]

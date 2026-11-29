@@ -167,9 +167,19 @@ change observable behaviour.
   the mount owns. Unknown fields are refused. A sync facade drives each
   detached operation on the calling thread; an in-memory `ready` read that
   is not ready at once is `Conflict` (nothing could wake it), an edge one
-  blocks the command. Its `docs` join the help index. Unmounting releases
-  the view. `ConfinedReplStoreFactory` refuses the edge variant unless
+  blocks the command for at most `wait_ms` (default 30000), then fails
+  `DeadlineExceeded`. Its `docs` join the help index. Unmounting releases
+  the view, drains connections for at most 1 s and stops the socket tasks,
+  so a published host port can be bound again at once. The edge keeps
+  host loopback reachable: wildcards never match a loopback name or
+  literal, but a name resolving to loopback is matched as a name.
+  `ConfinedReplStoreFactory` refuses the edge variant unless
   `with_network`; the in-memory one holds no host resources.
+- repl: `*@reg` dereferences a register holding a Reference: captured
+  from a read, its `path` is rebased on the mount point of the store it
+  was read from (following docs redirects); otherwise it is root-relative
+  (`StoreContext::{set_register_from, dereference}`). String registers
+  are unchanged.
 - structfs facade: the portable `service` feature (handles and `Page`)
   beside the native `service-runtime`, and the portable `net` feature (HTTP
   schema, no reqwest); `network` (`structfs-net`, portable) and

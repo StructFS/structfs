@@ -58,7 +58,8 @@ Review changelog, migration guide, spec matrix, packaged README links and ignore
 tests. The four ignored `featherweight-runtime` tests regenerate committed fixtures
 (three) or print scheduling diagnostics (one); the two ignored `structfs-http`
 redirect tests bind loopback sockets and are run by hand (`--ignored`) where that is
-permitted; no gate runs them. The `structfs-net` edge tests and `featherweight`'s
+permitted; no gate runs them. The `structfs-net` edge tests, `structfs-repl`'s
+edge `network` mount tests (`network_store`) and `featherweight`'s
 network tests are not ignored: they bind 127.0.0.1 on ephemeral ports in every
 gate, so a sandbox that forbids loopback sockets fails them. Ignored documentation snippets are illustrative and are not executed
 acceptance tests. The 10,000-session capacity harness is an explicit additional

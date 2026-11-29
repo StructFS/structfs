@@ -113,7 +113,7 @@ register named `docs` is refused.
 | `log` | `path` | A JSONL append log; page with `entries/from/{n}` |
 | `recording` | `path` | A recorded `fw` run's directory, read-only |
 | `network` | `interfaces`, `names` | The `structfs.network` profile over an in-memory network (`structfs-net`'s `MemoryNetwork`) |
-| `network` | `"edge": true`, `allow`, `publish` | The profile over host TCP/UDP, behind a `Policy`: `allow` lists outbound `host:port` patterns, `publish` maps `{"guest": PORT, "host": "ADDR:PORT"}` |
+| `network` | `"edge": true`, `allow`, `publish`, `wait_ms` | The profile over host TCP/UDP, behind a `Policy`: `allow` lists outbound `host:port` patterns, `publish` maps `{"guest": PORT, "host": "ADDR:PORT"}`, `wait_ms` bounds a blocking `ready` read |
 | `sys`, `repl`, `registers` | | The built-in stores |
 
 The help store at `/ctx/help` is built in and indexes every mount's docs;
@@ -130,10 +130,18 @@ A `network` mount serves TCP and UDP as paths (Isotope spec 15; `help
 in-memory network everything moves as commands run, so a `ready` read that
 is not ready at once is `Conflict` rather than a REPL that waits forever.
 On the edge a `ready` read blocks the command until the host socket is
-ready. The policy refuses everything it is not told: connects only to
-`allow` patterns (wildcards never match loopback; allow `127.0.0.1:8080`
-explicitly), listens only on `publish`ed guest ports. Unmounting closes
-every handle and frees host ports.
+ready, for at most `wait_ms` (default 30000), then fails
+`DeadlineExceeded`. The policy refuses everything it is not told:
+connects only to `allow` patterns, listens only on `publish`ed guest
+ports. Rules match the host as the connect names it: a wildcard never
+matches a loopback or unspecified name or literal (`localhost`,
+`127.0.0.1`, `::1`; allow `127.0.0.1:8080` explicitly), but a name that
+*resolves* to loopback is matched as a name, so `allow: ["*:443"]` lets
+`localtest.me:443` reach the host's `127.0.0.1:443`. The REPL edge keeps
+the host's loopback reachable (the REPL user is the host); an edge mount,
+and so `with_network(true)` in a confined REPL, grants that too.
+Unmounting closes every handle, gives connections a bounded drain
+(1 s), and returns with host ports free.
 
 ```bash
 > write /ctx/mounts/net {"type": "network"}
@@ -141,10 +149,16 @@ every handle and frees host ports.
 > @c write /net/tcp/connect {"to": "127.0.0.1:7"}
 > @s read *@l/accept                 # {"path": "tcp/conns/1"}
 > write *@c/tx "hello"
-> read /net/tcp/conns/1/rx/64        # the bytes "hello"
+> read *@s/rx/64                     # the bytes "hello"
 > write *@c null                     # close; the peer reads EOF next
-> write /ctx/mounts/web {"type": "network", "edge": true, "allow": ["example.com:80"]}
+> write /ctx/mounts/web {"type": "network", "edge": true, "allow": ["example.com:80"], "wait_ms": 5000}
 ```
+
+`*@s` dereferences the Reference `accept` returned. A Reference is
+relative to the store that minted it, so a register captured from a read
+remembers the mount it was read from and `*@reg` rebases the Reference's
+`path` there (`/net/tcp/conns/1`); a Reference written into a register by
+hand is relative to the root. String registers name the path as written.
 
 ## Examples
 
