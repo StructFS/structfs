@@ -27,8 +27,16 @@ either host: the seeded probe's recording here is byte-identical to
 | `hash.ts` | FNV-1a 64 and splitmix64 — the digest and entropy primitives both hosts share |
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. Unknown paths within `iso/` are absent; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |
 | `determinism.ts` | Seeded time and entropy (spec 12), bit-identical to the native runtime — the committed seeded fixture holds both hosts to one derivation |
-| `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format; `preambleProfile` sizes a seek's fast-forward |
-| `block-store.ts` | `createBlockStore`: composes a block's boundary — its `IsoStore`, transcript wrapper, session tap — and fast-forwards seeded sources past a seek's replayed prefix |
+| `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (plain spec 12 lines, or `fw --record`'s tagged lines); class records, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
+| `block-store.ts` | `createBlockStore`: composes a block's boundary — its namespace (`IsoStore`, granted mounts), meta lens, transcript wrapper, session tap — and fast-forwards seeded sources past a seek's replayed prefix |
+| `namespace.ts` | A block's namespace: `/iso` and its granted mounts; anything else unwired |
+| `meta-lens.ts` | Descriptors read from a mount's `meta` and pinned (the native meta lens): watchability and determinism classes, class records |
+| `value-json.ts` | StructFS Value JSON v1, the tagged profile (`C1`, byte-identical to the native encoder): a guest serialization, the network channel's, `fw --record`'s line format |
+| `net-store.ts` | The network profile (spec 15): a port of structfs-net's engine, handle cells, `MemoryNetwork`, `Switch` |
+| `net-schema.ts` | Generated from structfs-net: templates, descriptors, docs, default limits |
+| `net-grant.ts` | `BrowserNetwork` (one switch for the page's blocks, each block's granted view, the page edge) and `NetServer` (serves a worker) |
+| `net-client.ts` | The worker's network store: operations posted to the main thread, answers read from a ring |
+| `byte-ring.ts` | A bounded SPSC byte ring over SharedArrayBuffer: a parked consumer, a never-blocking producer |
 | `session.ts` | The session log (spec 12): an arrival-order forensic timeline across every block the page runs; `tap()` wraps any store transparently |
 | `channel.ts` | One-slot SharedArrayBuffer channel — a parked mailbox read via `Atomics.wait` |
 | `worker.ts` / `worker-host.ts` | Resident-server mode: the guest's synchronous `run()` lives in a worker, parked between requests; `record`/`replay`/`seek` options wrap its store. Requests to a guest that exited or failed reject with `overloaded` ("store temporarily unavailable"), never hang |
@@ -66,28 +74,25 @@ either host: the seeded probe's recording here is byte-identical to
   minus `server/requests/pending`, `server/cancelled/{token}`,
   `self/last_error`, `timers`, `timers/{id}` and `proc`, which this host
   does not have (`timers` reads as an empty listing; arming one is refused
-  as not writable).
+  as not writable). `capabilities` lists the granted mounts
+  (`["services/network"]` with the network, `[]` without).
 - `iso/watches` (spec 09) is served as natively — arm with `{path, tag}`
   (`iso/watches/{id}`), list and read back `{path, tag}`, cancel with Null
   (idempotent, canonical ids only), one-shot `{"op":"ready", path, tag}`
-  events from `iso/server/requests`, the same refusal messages — for the
-  one kind of target this host can wait on, `iso/time/after/{ms}`
-  (wall-clock, seeded or not, as natively). As natively, an `iso/` target
-  is watchable when this host's own `iso/meta` descriptor for it says
-  `blocking` and not `consuming`; others are `invalid_argument` naming
-  the reason. The mailbox delivers a watch
-  whose deadline has passed before any request, and otherwise parks no
-  longer than the next deadline (a custom `mailbox` is passed the
-  timeout; the worker's channel waits with it). This host wires no
-  mounts, so every target outside `iso/` is unwired (`permission_denied`)
-  at arm time and no watch can fail later; nor does it keep an event
-  budget, so an arm is never `unavailable`.
-- No network. The network profile (spec 15) is a granted store; this
-  host runs one block with nothing wired into its namespace (no
-  assemblies, no imports, no wiring), so there is nothing to grant it
-  through and no second block to switch to. A host edge is impossible in
-  a browser (no sockets), and a Switch needs multi-block assemblies with
-  import wiring, which this host does not run.
+  events from `iso/server/requests`, the same refusal messages. Targets:
+  `iso/time/after/{ms}` (wall-clock, seeded or not, as natively), and,
+  with the network granted, its watchable paths. A target is watchable
+  when its descriptor says `blocking` and not `consuming` — this host's
+  own `iso/meta` for `iso/`, the mount's `meta` lens (read and pinned,
+  `meta-lens.ts`) beneath a mount; others are `invalid_argument` naming
+  the reason, unmounted paths `permission_denied`. A network watch waits
+  on the main thread and fires into the mailbox channel; a cancel that
+  comes first wins; a wait that fails delivers the spec 07 error map
+  (`{type, message, retryable}`) as natively. The mailbox delivers a
+  timed watch whose deadline has passed before any request, and otherwise
+  parks no longer than the next deadline. No event budget is kept, so an
+  arm is never `unavailable`.
+- The network (spec 15): see *The network* below.
 - A malformed write payload is a codec error whose message names the
   failure class exactly as the native codec does — `Syntax`,
   `DuplicateKey` (a repeated object key, which `JSON.parse` would accept),
@@ -111,6 +116,71 @@ and every host-independent section listing (all but `meta` and
 payloads, and float renderings. Each host
 runs the op list through its own boundary decoder and surface and must
 reproduce the transcript byte for byte.
+
+## The network
+
+A guest that uses `services/network` natively runs unchanged here. The
+page owns one `BrowserNetwork`; each resident block is granted a view of
+it:
+
+```ts
+import { BrowserNetwork } from "./net-grant.ts";
+
+const network = new BrowserNetwork();
+const web = await WorkerHost.start({
+  createWorker, wasm, block: "web",
+  network: { network, grant: { publish: [{ guest: 80, host: "127.0.0.1:8080" }] } },
+});
+// The page is the host: connect to the published address; the block
+// accepts on its listener for port 80.
+const conn = network.connect(8080);   // {readable, writable, local, remote, close}
+```
+
+- **The store** (`net-store.ts`) is a port of structfs-net's engine,
+  handle cells and in-process fabric: the same paths, values, error kinds
+  and messages, descriptors (`net-schema.ts`, generated from the crate),
+  budgets and default `Limits`. Every block of the page shares one
+  `Switch`: a block reaches another by name (`db:5432`) and by its links,
+  and itself over loopback.
+- **The grant** (`NetworkGrant`, the `structfs_net::PolicyConfig` JSON
+  shape: `publish`, `expose`, `links`, `reserved`) behaves as `fw`'s
+  `Union(switch endpoint, Policy(Edge))` with no outbound rules: what the
+  switch names stays on it; any other destination is the policy's, which
+  admits none — `forbidden` "policy refuses a connection to …", and
+  "policy refuses resolving '…'" for a lookup. `policy` reads as the
+  native union merges it; a listener on a published port reads
+  `published: true`. `allow` must be empty: there is no outbound edge (no
+  sockets, no fetch fallback).
+- **The page edge** (`BrowserNetwork.connect`) is the publication
+  direction: the page connects to a published host address, the block
+  accepts (`remote` the page client's `127.0.0.1:{port}`, `local`
+  `{block}:{port}`), and the page reads and writes WHATWG streams —
+  standard, transferable (to a service worker, as zaqaru's virtual iframe
+  needs), with backpressure: a `write` resolves only once the block's
+  receive buffer took the bytes. Closing `writable` half-closes; the
+  block's close is `readable`'s end.
+- **The channel.** The guest's worker is parked in `Atomics.wait` and so
+  can process no `postMessage`; the network lives on the main thread with
+  the page. Each operation is posted to the main thread (`net-client.ts`)
+  and answered, as tagged Value JSON framed in a `byte-ring.ts` ring, by
+  `NetServer`; the worker parks on the ring, so a `ready` read parks
+  exactly as long as natively and nothing else parks. Watch firings go
+  into the mailbox channel. A stopped block's view is released.
+- **Bytes need a byte-capable codec**: `rx` answers Bytes, which plain
+  JSON cannot carry (a codec `unsupported_value`, as natively); a
+  networked guest declares `application/vnd.structfs.value+json;version=1`
+  (`value-json.ts`), as `net-probe.wat` does.
+- Not here: a host edge or outbound connections to the page, UDP to the
+  page, Namecode-spelled names (`_N_…` components address nothing), and
+  `Resume` (a seek past a network write is refused, as before).
+
+`test/fixtures/net-parity.jsonl` is a 290-operation script run against
+the crate's `Switch` and `MemoryNetwork`; `test/net-store.test.ts` runs it
+against the port and must reproduce it byte for byte.
+`net-probe.wat`, a networked guest, is recorded natively under `fw`'s own
+grant (`net-rust-recorded.jsonl`, tagged lines) and replayed here — and
+recorded here in the same format byte-identically — while this host's
+recording (`net-js-recorded.jsonl`) replays natively.
 
 ## Two drive modes
 
@@ -140,6 +210,12 @@ const jsonl = recording.jsonl();          // the native format
 const replay = new ReplayingStore(fromJsonl(jsonl));
 (await instantiate(wasm, replay)).run();  // the world never consulted
 ```
+
+Operations beneath a granted mount are classified by its descriptors as
+natively (spec 12): each descriptor learned is pinned and written as a
+class record just before the operation it served; `recordEffects: true`
+keeps `effect` writes' payloads; `transcriptFormat: "value-json"` writes
+`fw --record`'s tagged lines, and `fromJsonl` reads either form.
 
 Resident mode takes `record: true` / `replay: jsonl` on
 `WorkerHost.start`, plus `session: log, block: name` to witness every
@@ -172,7 +248,11 @@ To regenerate the cross-host fixtures after changing the probe or the
 wire format, run on the native side, in order,
 `cargo test -p featherweight-runtime --test transcript -- --ignored --exact regenerate_rust_fixture`
 and `... --exact regenerate_seeded_fixture`, then `node test/record-fixture.ts`
-here (it writes `js-recorded.jsonl` and `iso-parity.jsonl`). Each writes
+here (it writes `js-recorded.jsonl`, `iso-parity.jsonl` and
+`net-js-recorded.jsonl`). The network's schema module, parity script and
+native probe recording are regenerated by
+`cargo test -p featherweight --test browser_network -- --ignored regenerate`
+(run it before `record-fixture.ts`). Each writes
 both fixture directories, which must stay byte-identical
 (the native `the_cross_host_fixtures_are_mirrored` test checks). The error
 table is regenerated with

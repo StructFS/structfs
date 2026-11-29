@@ -17,9 +17,14 @@
 // few lines below bridge the two message APIs.
 
 import { createBlockStore, type BlockStoreConfig } from "./block-store.ts";
+import { ByteRing } from "./byte-ring.ts";
 import { ChannelReceiver } from "./channel.ts";
+import { NetClient } from "./net-client.ts";
+import type { NetRequest } from "./net-grant.ts";
+import type { LineFormat } from "./transcript.ts";
 import { type SessionEvent } from "./session.ts";
 import { instantiate } from "./structfs-host.ts";
+import { VALUE_JSON } from "./value-json.ts";
 
 export interface WorkerInit {
   wasm: BufferSource;
@@ -43,10 +48,17 @@ export interface WorkerInit {
   /// from `seed` and `block` — the same stream the native runtime
   /// derives for that pair.
   determinism?: { seed: number; block: string };
+  /// The network profile is granted: the ring its answers arrive on
+  /// (net-client.ts); operations go to the main thread as `net` messages.
+  net?: SharedArrayBuffer;
+  /// With `record`: keep effect payloads; the recorded line format.
+  recordEffects?: boolean;
+  format?: LineFormat;
 }
 
 export type WorkerMessage =
   | { type: "ready"; manifest: unknown }
+  | { type: "net"; request: NetRequest }
   | { type: "taken" }
   | { type: "response"; id: number; value: unknown }
   | { type: "stdio"; stream: string; text: string }
@@ -105,14 +117,24 @@ onMessage(async (init) => {
     if (init.seek !== undefined) config.seek = init.seek;
     if (init.session !== undefined) config.session = init.session;
     if (init.determinism !== undefined) config.determinism = init.determinism;
+    if (init.recordEffects !== undefined) config.recordEffects = init.recordEffects;
+    if (init.format !== undefined) config.format = init.format;
+    if (init.net !== undefined) {
+      const send = (request: NetRequest): void => post({ type: "net", request });
+      config.network = {
+        store: new NetClient(new ByteRing(init.net), send),
+        watch: (id, path, at) => send({ type: "watch", id, path, at }),
+        unwatch: (id) => send({ type: "unwatch", id }),
+      };
+    }
     const { iso, store, recording, replaying } = createBlockStore(config);
 
     const guest = await instantiate(wasm, store);
     const manifest = guest.manifest();
     const serialization = manifest.serialization ?? "application/json";
-    if (serialization !== "application/json") {
+    if (serialization !== "application/json" && serialization !== VALUE_JSON) {
       throw new Error(
-        `this host speaks application/json; the guest declares ${serialization}`,
+        `this host speaks application/json and ${VALUE_JSON}; the guest declares ${serialization}`,
       );
     }
     post({ type: "ready", manifest });

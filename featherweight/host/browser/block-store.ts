@@ -6,6 +6,8 @@
 
 import { SeededSources } from "./determinism.ts";
 import { IsoStore, type IsoStoreOptions } from "./iso-store.ts";
+import { MetaLens, type Mount } from "./meta-lens.ts";
+import { Namespace } from "./namespace.ts";
 import { tapStore, type SessionEvent } from "./session.ts";
 import { type HostStore } from "./structfs-host.ts";
 import {
@@ -13,6 +15,8 @@ import {
   preambleProfile,
   RecordingStore,
   ReplayingStore,
+  type LineFormat,
+  type RecordingOptions,
 } from "./transcript.ts";
 
 export interface BlockStoreConfig {
@@ -38,11 +42,31 @@ export interface BlockStoreConfig {
   onResponse?: IsoStoreOptions["onResponse"];
   onStdio?: IsoStoreOptions["onStdio"];
   onLog?: IsoStoreOptions["onLog"];
+  /// The network profile (spec 15), granted at `services/network`: the
+  /// store serving it, and how a watch on one of its paths is waited on
+  /// (`watch(id, rest, at)`, `rest` beneath the mount) and cancelled.
+  network?: {
+    store: HostStore;
+    watch(id: number, rest: string, at: string): void;
+    unwatch(id: number): void;
+  };
+  /// Keep `effect` writes' payloads on the transcript (with `record`).
+  recordEffects?: boolean;
+  /// The recorded line format (with `record`): `spec12` (default) or
+  /// `value-json`, `fw --record`'s own.
+  format?: LineFormat;
 }
 
+/// Where the network profile is granted (spec 15's suggested mount).
+export const NETWORK_MOUNT = "services/network";
+
 export interface BlockStore {
-  /// The live /iso surface (what a seek hands off to).
+  /// The live /iso surface.
   iso: IsoStore;
+  /// The block's live namespace (what a seek hands off to).
+  namespace: HostStore;
+  /// The namespace's meta lens.
+  lens: MetaLens;
   /// The store the guest is instantiated over.
   store: HostStore;
   recording?: RecordingStore;
@@ -79,20 +103,35 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   if (config.onResponse !== undefined) options.onResponse = config.onResponse;
   if (config.onStdio !== undefined) options.onStdio = config.onStdio;
   if (config.onLog !== undefined) options.onLog = config.onLog;
+  const network = config.network;
+  const mounts: Mount[] = network === undefined ? [] : [{ prefix: NETWORK_MOUNT, store: network.store }];
+  const lens = new MetaLens(mounts, entries === undefined && record === true ? "recording" : "live");
+  if (network !== undefined) {
+    options.capabilities = [NETWORK_MOUNT];
+    options.watchRoute = {
+      lens,
+      arm: (id, at) => network.watch(id, at.slice(NETWORK_MOUNT.length + 1), at),
+      cancel: (id) => network.unwatch(id),
+    };
+  }
   const iso = new IsoStore(options);
+  const namespace = new Namespace(iso, mounts);
 
-  const built: BlockStore = { iso, store: iso };
+  const built: BlockStore = { iso, namespace, lens, store: namespace };
   if (entries !== undefined) {
     const replayOptions =
       seek === undefined
         ? {}
         : seek === true
-          ? { live: iso as HostStore }
-          : { until: seek, live: iso as HostStore };
+          ? { live: namespace as HostStore }
+          : { until: seek, live: namespace as HostStore };
     built.replaying = new ReplayingStore(entries, replayOptions);
     built.store = built.replaying;
   } else if (record === true) {
-    built.recording = new RecordingStore(iso);
+    const recording: RecordingOptions = { lens };
+    if (config.recordEffects !== undefined) recording.recordEffects = config.recordEffects;
+    if (config.format !== undefined) recording.format = config.format;
+    built.recording = new RecordingStore(namespace, recording);
     built.store = built.recording;
   }
   if (session !== undefined) {

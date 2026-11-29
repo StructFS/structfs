@@ -30,6 +30,8 @@ import {
   statusOfLabel as statusOf,
 } from "./errors.ts";
 import { fnv1a64Hex } from "./hash.ts";
+import { isoClass, type Class, type ClassRecord, type MetaLens } from "./meta-lens.ts";
+import { decodeValueJson, encodeValueJson, isTaggedLine } from "./value-json.ts";
 import { MAX_AFTER_MS } from "./determinism.ts";
 import {
   canonicalText,
@@ -72,6 +74,30 @@ export interface TranscriptEntry {
   path: string;
   answer: TranscriptAnswer;
   wrote?: string;
+  /// For an `effect` write recorded with effect payloads kept: the
+  /// payload, for inspection (replay never reads it).
+  payload?: { parsed: unknown };
+}
+
+/// A line of a transcript: an operation, or a class record (a descriptor
+/// pinned for a mount, meta-lens.ts) — not an operation, but a line.
+export type TranscriptLine = TranscriptEntry | ClassRecord;
+
+/// How recorded lines are written: plain spec 12 interchange lines (the
+/// committed fixtures' form) or tagged Value JSON lines (`fw --record`'s
+/// own form, lossless for byte strings).
+export type LineFormat = "spec12" | "value-json";
+
+/// Options for [`RecordingStore`].
+export interface RecordingOptions {
+  /// The namespace's meta lens: operations beneath a mount are classified
+  /// by its descriptors, and each pin it learns becomes a class record
+  /// ahead of the operation it served — as natively.
+  lens?: MetaLens;
+  /// Keep `effect` writes' payloads (`fw --record-effects`).
+  recordEffects?: boolean;
+  /// The line format (`spec12` by default).
+  format?: LineFormat;
 }
 
 /// The kind label of any thrown error: a StoreError's own kind when it
@@ -130,8 +156,10 @@ export function digestOf(value: StoreValue): string | undefined {
 /// any map inside a found value — with RawJson spliced verbatim. A
 /// recording made here is byte-identical to one the native host makes
 /// of the same answers.
-export function toJsonl(entries: readonly TranscriptEntry[]): string {
-  return entries.map((entry) => canonicalText(entry)).join("\n");
+export function toJsonl(entries: readonly TranscriptLine[], format: LineFormat = "spec12"): string {
+  return entries
+    .map((entry) => (format === "value-json" ? encodeValueJson(entry) : canonicalText(entry)))
+    .join("\n");
 }
 
 /// Parse JSONL entries, preserving what JSON.parse would lose: a float
@@ -143,6 +171,19 @@ export function fromJsonl(text: string): TranscriptEntry[] {
   for (const [index, line] of text.split("\n").entries()) {
     if (line.trim() === "") continue;
     let entry: TranscriptEntry;
+    if (isTaggedLine(line)) {
+      // `fw --record`'s own form: a tagged Value document per line, byte
+      // strings and number kinds exact.
+      try {
+        entry = decodeValueJson(line) as TranscriptEntry;
+      } catch (error) {
+        throw new Error(
+          `transcript line ${index + 1} is not a tagged entry: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      entries.push(entry);
+      continue;
+    }
     try {
       entry = JSON.parse(line, function (_key, value: unknown, context?: { source?: string }) {
         if (typeof value !== "number" || context?.source === undefined) {
@@ -167,11 +208,19 @@ export function fromJsonl(text: string): TranscriptEntry[] {
 /// Execute live, keeping every boundary answer — refusals included.
 /// A store wrapper: same interface in, transcript out.
 export class RecordingStore implements HostStore {
+  /// Every line: operations, and the class records before them (which,
+  /// as `fromJsonl` reads them, are lines with `op: "class"`).
   readonly entries: TranscriptEntry[] = [];
   private readonly inner: HostStore;
+  private readonly lens: MetaLens | undefined;
+  private readonly recordEffects: boolean;
+  private readonly format: LineFormat;
 
-  constructor(inner: HostStore) {
+  constructor(inner: HostStore, options: RecordingOptions = {}) {
     this.inner = inner;
+    this.lens = options.lens;
+    this.recordEffects = options.recordEffects ?? false;
+    this.format = options.format ?? "spec12";
   }
 
   /// The index the next operation will occupy — what a session-log
@@ -181,12 +230,34 @@ export class RecordingStore implements HostStore {
   }
 
   jsonl(): string {
-    return this.entries.length === 0 ? "" : `${toJsonl(this.entries)}\n`;
+    return this.entries.length === 0 ? "" : `${toJsonl(this.entries, this.format)}\n`;
+  }
+
+  /// The class governing an operation on `path` (spec 12): the `/iso`
+  /// defaults, or a mount's pinned descriptor — learned now, before the
+  /// operation, as natively.
+  private classify(path: string): Class | undefined {
+    if (this.lens !== undefined) return this.lens.classOf(path);
+    return path === "iso" || path.startsWith("iso/") ? isoClass(path.split("/").slice(1)) : undefined;
+  }
+
+  /// Write the pins learned since the last operation (its own, and an
+  /// arm's watchability check's) ahead of its entry.
+  private flushPins(): void {
+    if (this.lens === undefined) return;
+    const pins: TranscriptLine[] = this.lens.takePending();
+    this.entries.push(...(pins as TranscriptEntry[]));
   }
 
   read(path: string): StoreValue | undefined {
+    if (this.classify(path) === "observation") {
+      // Outside the recording: served live, recorded or replayed.
+      this.flushPins();
+      return this.inner.read(path);
+    }
     try {
       const value = this.inner.read(path);
+      this.flushPins();
       this.entries.push({
         op: "read",
         path,
@@ -197,6 +268,7 @@ export class RecordingStore implements HostStore {
       });
       return value;
     } catch (error) {
+      this.flushPins();
       this.entries.push({
         op: "read",
         path,
@@ -207,25 +279,25 @@ export class RecordingStore implements HostStore {
   }
 
   write(path: string, value: StoreValue): string {
+    const cls = this.classify(path);
+    if (cls === "observation") {
+      this.flushPins();
+      return this.inner.write(path, value);
+    }
     const wrote = digestOf(value);
+    const keep = (entry: TranscriptEntry): TranscriptEntry => {
+      if (wrote !== undefined) entry.wrote = wrote;
+      if (cls === "effect" && this.recordEffects) entry.payload = { parsed: value };
+      return entry;
+    };
     try {
       const resultPath = this.inner.write(path, value);
-      const entry: TranscriptEntry = {
-        op: "write",
-        path,
-        answer: { wrote: resultPath },
-      };
-      if (wrote !== undefined) entry.wrote = wrote;
-      this.entries.push(entry);
+      this.flushPins();
+      this.entries.push(keep({ op: "write", path, answer: { wrote: resultPath } }));
       return resultPath;
     } catch (error) {
-      const entry: TranscriptEntry = {
-        op: "write",
-        path,
-        answer: { failed: toTranscriptError(error) },
-      };
-      if (wrote !== undefined) entry.wrote = wrote;
-      this.entries.push(entry);
+      this.flushPins();
+      this.entries.push(keep({ op: "write", path, answer: { failed: toTranscriptError(error) } }));
       throw error;
     }
   }

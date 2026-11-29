@@ -8,7 +8,10 @@
 // -4, wire `unavailable`), "store temporarily unavailable". No request
 // promise is ever left pending.
 
+import { ByteRing, createRing } from "./byte-ring.ts";
 import { ChannelSender, createChannel } from "./channel.ts";
+import { NetServer, type BrowserNetwork, type NetworkGrant } from "./net-grant.ts";
+import type { LineFormat } from "./transcript.ts";
 import type { SessionLog } from "./session.ts";
 import { status, StoreError } from "./structfs-host.ts";
 import type { WorkerInit, WorkerMessage } from "./worker.ts";
@@ -59,6 +62,15 @@ export interface WorkerHostOptions {
   /// Deterministic time and entropy (spec 12), derived from the seed
   /// and the block name — mix freely with everything else.
   determinism?: { seed: number; block: string };
+  /// Grant the network profile at `services/network` (spec 15): the
+  /// page's network (one switch shared by every block the page runs) and
+  /// what this block is granted. The block's view is named for `block`
+  /// and released when the block stops.
+  network?: { network: BrowserNetwork; grant?: NetworkGrant };
+  /// With `record`: keep effect payloads (`fw --record-effects`); the
+  /// recorded line format (`spec12` by default, or `value-json`).
+  recordEffects?: boolean;
+  transcriptFormat?: LineFormat;
 }
 
 export type ResponseEnvelope =
@@ -124,6 +136,8 @@ export class WorkerHost {
   /// Set once the guest can answer nothing more: exited, crashed, or
   /// its worker failed.
   private closed = false;
+  /// The block's network view, served to its worker (when granted).
+  private net: { server: NetServer; release: () => void } | undefined;
 
   /// Start a guest as a resident server. Resolves once the guest's
   /// manifest crossed: the block is parked on its mailbox, serving.
@@ -133,6 +147,17 @@ export class WorkerHost {
     host.sender = new ChannelSender(sab);
     host.waiters = new Map();
     host.nextId = 0;
+    const block = options.block ?? options.determinism?.block;
+    let netRing: SharedArrayBuffer | undefined;
+    if (options.network !== undefined) {
+      const name = block ?? "block";
+      const view = options.network.network.view(name, options.network.grant ?? {});
+      netRing = createRing();
+      host.net = {
+        server: new NetServer(view, new ByteRing(netRing), (event) => host.sender.send(event)),
+        release: () => options.network?.network.drop(name),
+      };
+    }
     host.worker = options.createWorker();
 
     let started: {
@@ -155,6 +180,9 @@ export class WorkerHost {
             break;
           case "taken":
             host.sender.pump();
+            break;
+          case "net":
+            host.net?.server.handle(message.request);
             break;
           case "response": {
             const waiter = host.waiters.get(message.id);
@@ -210,8 +238,10 @@ export class WorkerHost {
       args: options.args ?? [],
       env: options.env ?? {},
     };
-    const block = options.block ?? options.determinism?.block;
     if (block !== undefined) init.block = block;
+    if (netRing !== undefined) init.net = netRing;
+    if (options.recordEffects !== undefined) init.recordEffects = options.recordEffects;
+    if (options.transcriptFormat !== undefined) init.format = options.transcriptFormat;
     if (options.record !== undefined) init.record = options.record;
     if (options.replay !== undefined) init.replay = options.replay;
     if (options.seek !== undefined) init.seek = options.seek;
@@ -227,6 +257,10 @@ export class WorkerHost {
   private close(): void {
     if (this.closed) return;
     this.closed = true;
+    // A stopped block's view is released: its listeners close, its
+    // published ports are free again, its watches end unfired.
+    this.net?.server.close();
+    this.net?.release();
     for (const waiter of this.waiters.values()) waiter.reject(unavailable());
     this.waiters.clear();
   }
@@ -254,6 +288,14 @@ export class WorkerHost {
   /// guest's exit code.
   async shutdown(): Promise<number> {
     if (!this.closed) this.sender.send(null);
+    const exit = await this.exited;
+    this.worker.terminate?.();
+    return exit.code;
+  }
+
+  /// Wait for the guest to exit on its own (no shutdown is requested);
+  /// resolves with its exit code.
+  async finished(): Promise<number> {
     const exit = await this.exited;
     this.worker.terminate?.();
     return exit.code;

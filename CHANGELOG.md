@@ -416,8 +416,31 @@ change observable behaviour.
   deadline (`IsoStoreOptions.mailbox` takes an optional timeout,
   `ChannelReceiver.receive(timeoutMs)`). `consuming` on every `iso/meta`
   descriptor, matching the native surface; the parity fixture arms,
-  reads back, refuses and cancels watches. No network: the host runs one
-  block with nothing wired (README).
+  reads back, refuses and cancels watches.
+- browser host: the network profile. `net-store.ts` ports structfs-net's
+  engine, cells, `MemoryNetwork`, `Switch` and `SwitchEndpoint`
+  (`net-schema.ts`, generated from the crate, holds the templates,
+  descriptors, docs and default limits); `net-grant.ts`'s
+  `BrowserNetwork` gives every block the page runs a view of one switch,
+  behaving as `fw`'s `Union(endpoint, Policy(Edge))` with no outbound
+  rules (non-switch destinations `forbidden`, the merged `policy`), and a
+  page edge — `connect(hostAddress)` reaches a block's listener on a port
+  its grant (`NetworkGrant`, the `PolicyConfig` shape: `publish`,
+  `expose`, `links`, `reserved`) publishes, as a duplex of WHATWG streams.
+  `WorkerHost.start({network})` grants `services/network`; the worker
+  reaches its view through `net-client.ts`, answers framed in a
+  `byte-ring.ts` SharedArrayBuffer ring (reusable SPSC byte ring). Watches
+  on a granted store's watchable paths (descriptor `blocking` and not
+  `consuming`, read and pinned through `meta-lens.ts`) fire into the
+  mailbox. Transcripts classify by the native rules: class records are
+  pinned before the operation they served, `recordEffects` keeps effect
+  payloads, `transcriptFormat: "value-json"` writes `fw --record`'s tagged
+  lines (and `fromJsonl` reads them). Guests may declare
+  `application/vnd.structfs.value+json;version=1` (`value-json.ts`).
+  Pinned by `net-parity.jsonl` (a 290-operation script run against the
+  crate), the networked `net-probe.wat`'s native recording (replayed here,
+  and reproduced byte for byte) and its browser recording (replayed
+  natively) — featherweight/tests/browser_network.rs.
 - Isotope spec: chapter 15, the network profile (paths, rules, states,
   errors, descriptors, providers and composition, Featherweight's grant,
   determinism classes, the seek rule); spec 12's *Classes Declared by

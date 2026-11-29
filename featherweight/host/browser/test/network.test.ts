@@ -1,0 +1,298 @@
+// The network profile end to end in this host: a block's granted view
+// (policy, refusals, publication), the page edge, the worker channel and
+// watches on network paths, and the cross-host transcripts of the
+// networked probe (fixtures/net-probe.wat) — recorded natively under
+// `fw`'s own grant and replayed here, recorded here byte-identically to
+// the native recording, and replayed with no network at all.
+
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { Worker } from "node:worker_threads";
+
+import { createBlockStore } from "../block-store.ts";
+import { ByteRing, createRing } from "../byte-ring.ts";
+import { BrowserNetwork, NetServer, watchError } from "../net-grant.ts";
+import { status, StoreError } from "../structfs-host.ts";
+import { decodeValueJsonBytes } from "../value-json.ts";
+import { WorkerHost, type WorkerHostOptions } from "../worker-host.ts";
+
+const fixture = (name: string): Promise<Buffer> => readFile(new URL(`./fixtures/${name}`, import.meta.url));
+
+const map = (o: Record<string, unknown>): unknown => o;
+
+test("a block reads its policy as the native union merges it", () => {
+  const network = new BrowserNetwork();
+  const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }], expose: [80, 81] });
+  // What `fw` serves a block with no links, rules or publications (the
+  // native recording's answer): the same shape, with the ports.
+  assert.deepEqual(web.read("policy"), {
+    allow: [],
+    allow_unpublished: true,
+    links: {},
+    tcp: { "80": { published: true }, "81": { published: false } },
+    udp: {},
+  });
+  assert.equal(web.read("policy/tcp/80/published"), true);
+  assert.throws(() => web.write("policy", {}), /read-only/);
+  const bare = network.view("bare");
+  assert.deepEqual(bare.read("policy"), {
+    allow: [],
+    allow_unpublished: true,
+    links: {},
+    tcp: {},
+    udp: {},
+  });
+});
+
+test("what the switch does not name is the policy's, which admits nothing", () => {
+  const network = new BrowserNetwork();
+  const web = network.view("web", { links: { database: "db" } });
+  network.view("db");
+  const refused = (f: () => unknown, message: string): void => {
+    assert.throws(f, (error: unknown) => {
+      assert.ok(error instanceof StoreError);
+      assert.equal(error.code, status.PERMISSION_DENIED);
+      assert.equal(error.message, message);
+      return true;
+    });
+  };
+  refused(() => web.write("tcp/connect", map({ to: "example.com:443" })), "policy refuses a connection to example.com:443");
+  refused(() => web.write("tcp/connect", map({ to: { host: "10.0.0.1", port: 5 } })), "policy refuses a connection to 10.0.0.1:5");
+  refused(() => web.read("resolve/elsewhere"), "policy refuses resolving 'elsewhere'");
+  refused(() => web.read("resolve/elsewhere/ready"), "policy refuses resolving 'elsewhere'");
+  // The store's own refusals come first.
+  assert.throws(() => web.write("tcp/connect", map({ to: "example.com:0" })), /cannot connect to port 0/);
+  // Peers, links, loopback and reserved names stay on the switch.
+  assert.equal(web.write("tcp/connect", map({ to: "db:5" })), "tcp/conns/0");
+  assert.equal(web.write("tcp/connect", map({ to: "database:5" })), "tcp/conns/1");
+  assert.equal(web.write("tcp/connect", map({ to: "localhost:5" })), "tcp/conns/2");
+  assert.deepEqual(web.read("resolve/database"), { addrs: ["db"] });
+  assert.deepEqual(web.read("policy/links"), { database: true });
+  web.write("udp/bind", map({ port: 0 }));
+  refused(
+    () => web.write("udp/sockets/0/send", map({ to: "example.com:53", bytes: "x" })),
+    "policy refuses a connection to example.com:53",
+  );
+  assert.equal(web.write("udp/sockets/0/send", map({ to: "db:53", bytes: "x" })), "udp/sockets/0/send");
+});
+
+test("grants are checked as fw checks them", () => {
+  const network = new BrowserNetwork();
+  assert.throws(() => network.view("a", { allow: ["*:443"] } as never), /no outbound edge/);
+  assert.throws(() => network.view("a", { nope: 1 } as never), /no field 'nope'/);
+  assert.throws(() => network.view("a", { publish: [{ guest: 80, host: "127.0.0.1:0" }] }), /nonzero port/);
+  assert.throws(() => network.view("a", { publish: [{ guest: 80, host: "x:1" }], expose: [81] }), /not exposed/);
+  network.view("a", { publish: [{ guest: 80, host: "localhost:8080" }] });
+  assert.throws(() => network.view("b", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] }), /published already/);
+  assert.throws(() => network.view("a"), /already has an endpoint/);
+  network.drop("a");
+  network.view("a");
+  assert.throws(() => network.view("10.0.0.1"), /it is an address/);
+});
+
+test("the page reaches a published listener; the block accepts, both stream", async () => {
+  const network = new BrowserNetwork({ stream_capacity: 8 });
+  const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] });
+  assert.throws(() => network.connect(8080), /connection refused/);
+  assert.equal(web.write("tcp/listen", map({ port: 80 })), "tcp/listeners/0");
+  assert.equal(web.read("tcp/listeners/0/published"), true);
+  assert.throws(() => network.connect(9090), /connection refused/);
+  const accepted = web.wait("tcp/listeners/0/ready");
+  const page = network.connect("localhost:8080");
+  await accepted;
+  assert.deepEqual(web.read("tcp/listeners/0/accept"), { path: "tcp/conns/0", type: { name: "connection" } });
+  assert.equal(web.read("tcp/conns/0/local"), "web:80");
+  assert.equal(web.read("tcp/conns/0/remote"), page.remote);
+  assert.equal(page.local, "web:80");
+
+  // Page → block: more than the stream holds crosses with backpressure.
+  const writer = page.writable.getWriter();
+  const sent = writer.write(new TextEncoder().encode("hello, block!"));
+  let got = "";
+  while (got.length < 13) {
+    await web.wait("tcp/conns/0/ready/read");
+    got += new TextDecoder().decode(web.read("tcp/conns/0/rx/100") as Uint8Array);
+  }
+  await sent;
+  assert.equal(got, "hello, block!");
+  await writer.close();
+  await web.wait("tcp/conns/0/ready/read");
+  assert.deepEqual(web.read("tcp/conns/0/rx/100"), new Uint8Array(0));
+
+  // Block → page, then the block's close is the page's EOF.
+  web.write("tcp/conns/0/tx", "bye");
+  const reader = page.readable.getReader();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), "bye");
+  web.write("tcp/conns/0", null);
+  assert.equal((await reader.read()).done, true);
+
+  // A stopped block's published port refuses again.
+  network.drop("web");
+  assert.throws(() => network.connect(8080), /connection refused/);
+});
+
+test("the channel frames answers; watches fire once, unless cancelled", async () => {
+  const network = new BrowserNetwork();
+  const view = network.view("web");
+  const ring = new ByteRing(createRing(4096));
+  const events: unknown[] = [];
+  const server = new NetServer(view, ring, (event) => events.push(event));
+  const answer = async (): Promise<unknown> => {
+    while (ring.available() < 4) await new Promise((r) => setTimeout(r, 1));
+    const head = ring.tryRead(4) as Uint8Array;
+    const length = new DataView(head.buffer).getUint32(0, true);
+    return decodeValueJsonBytes(ring.tryRead(length) as Uint8Array);
+  };
+  server.handle({ type: "net", op: "write", path: "tcp/listen", data: '["structfs-value",1,["map",[["port",["int","7"]]]]]' });
+  assert.deepEqual(await answer(), { ok: "tcp/listeners/0" });
+  server.handle({ type: "net", op: "read", path: "tcp/listeners/9" });
+  assert.deepEqual(await answer(), { absent: true });
+  server.handle({ type: "net", op: "write", path: "nope", data: '["structfs-value",1,["null"]]' });
+  assert.deepEqual(await answer(), {
+    error: { code: status.NOT_FOUND, detail: { kind: "not_found", path: "nope" }, message: "" },
+  });
+
+  server.handle({ type: "watch", id: 0, path: "tcp/listeners/0/ready", at: "services/network/tcp/listeners/0/ready" });
+  server.handle({ type: "watch", id: 1, path: "tcp/ready/wait", at: "services/network/tcp/ready/wait" });
+  server.handle({ type: "unwatch", id: 1 });
+  server.handle({ type: "watch", id: 2, path: "tcp/listeners/0/ready", at: "services/network/tcp/listeners/0/ready" });
+  // A parked read answers when it would.
+  server.handle({ type: "net", op: "read", path: "tcp/listeners/0/ready" });
+  network.view("peer").write("tcp/connect", map({ to: "web:7" }));
+  assert.equal((await answer() as { ok: Record<string, unknown> }).ok["pending"], 1);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(events, [{ $watch: 0 }, { $watch: 2 }]);
+  // A watch whose handle closes reports why, as the spec 07 error map.
+  view.read("tcp/listeners/0/accept");
+  server.handle({ type: "watch", id: 3, path: "tcp/listeners/0/ready", at: "services/network/tcp/listeners/0/ready" });
+  view.write("tcp/listeners/0", null);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(events[2], {
+    $watch: 3,
+    error: { message: "operation cancelled", retryable: false, type: "cancelled" },
+  });
+  assert.deepEqual(watchError(new StoreError(status.NOT_FOUND, ""), "services/network/x"), {
+    message: "not found: services/network/x",
+    retryable: false,
+    type: "not_found",
+  });
+  server.close();
+});
+
+test("a watch on a network path is judged by its descriptor, and pinned", () => {
+  const view = new BrowserNetwork().view("web");
+  const armed: [number, string, string][] = [];
+  const cancelled: number[] = [];
+  const block = createBlockStore({
+    record: true,
+    network: {
+      store: view,
+      watch: (id, rest, at) => armed.push([id, rest, at]),
+      unwatch: (id) => cancelled.push(id),
+    },
+  });
+  const arm = (path: string): string =>
+    block.store.write("iso/watches", { path: `services/network/${path}`, tag: path });
+  assert.equal(arm("tcp/ready/wait"), "iso/watches/0");
+  // Consuming, and (checked first, as natively) not blocking.
+  assert.throws(() => arm("tcp/listeners/0/accept"), /not watchable: its meta does not declare it blocking/);
+  assert.throws(() => arm("tcp/ready"), /not watchable: its meta does not declare it blocking/);
+  assert.throws(() => arm("nope"), /not watchable: the target declares no meta/);
+  assert.throws(
+    () => block.store.write("iso/watches", { path: "services/other/x", tag: 1 }),
+    /path is not wired into this namespace: services\/other\/x/,
+  );
+  assert.deepEqual(armed, [[0, "tcp/ready/wait", "services/network/tcp/ready/wait"]]);
+  assert.deepEqual(block.store.read("iso/watches"), { "0": { path: "services/network/tcp/ready/wait", tag: "tcp/ready/wait" } });
+  assert.deepEqual(block.store.read("iso/capabilities"), ["services/network"]);
+  block.store.write("iso/watches/0", null);
+  assert.deepEqual(cancelled, [0]);
+  // The arm's pins went on the transcript just before it, as natively.
+  const lines = (block.recording?.jsonl() ?? "").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>);
+  assert.deepEqual(lines[0], {
+    class: "input",
+    op: "class",
+    path: "services/network",
+    template: "tcp/ready/wait",
+    watch: true,
+  });
+  assert.equal(lines[1]?.["path"], "iso/watches");
+  assert.deepEqual(lines[2], {
+    class: "input",
+    op: "class",
+    path: "services/network",
+    template: "tcp/listeners/{id}/accept",
+  });
+});
+
+const probe = await fixture("net-probe.wasm");
+
+const start = (t: { after: (f: () => Promise<void>) => void }, options: Partial<WorkerHostOptions>): Promise<WorkerHost> =>
+  WorkerHost.start({
+    createWorker: () => {
+      const worker = new Worker(new URL("../worker.ts", import.meta.url));
+      t.after(async () => {
+        await worker.terminate();
+      });
+      return worker;
+    },
+    wasm: probe,
+    block: "probe",
+    ...options,
+  });
+
+/// The probe exits on its own once done (no shutdown is sent: the
+/// mailbox must deliver the watch); its exit code names the first
+/// operation that answered otherwise.
+const finish = async (host: WorkerHost): Promise<number> => host.finished();
+
+test("the networked probe runs in a worker, parked on a network watch", async (t) => {
+  const network = new BrowserNetwork();
+  const host = await start(t, { network: { network } });
+  assert.equal(await finish(host), 0);
+  // Its view was released with it: the name is free again.
+  network.view("probe");
+});
+
+test("recorded here, the probe's transcript is the native recording, byte for byte", async (t) => {
+  const host = await start(t, {
+    network: { network: new BrowserNetwork() },
+    record: true,
+    transcriptFormat: "value-json",
+  });
+  assert.equal(await finish(host), 0);
+  assert.equal(host.transcript(), (await fixture("net-rust-recorded.jsonl")).toString("utf8"));
+});
+
+test("recorded here in the spec 12 form, it is the committed browser recording", async (t) => {
+  const host = await start(t, { network: { network: new BrowserNetwork() }, record: true });
+  assert.equal(await finish(host), 0);
+  assert.equal(host.transcript(), (await fixture("net-js-recorded.jsonl")).toString("utf8"));
+});
+
+for (const name of ["net-rust-recorded.jsonl", "net-js-recorded.jsonl"]) {
+  test(`${name} replays with no network mounted`, async (t) => {
+    const host = await start(t, { replay: (await fixture(name)).toString("utf8") });
+    assert.equal(await finish(host), 0);
+    assert.equal(host.transcriptRemaining(), 0);
+  });
+}
+
+test("effect payloads are kept on request, for inspection only", async (t) => {
+  const host = await start(t, {
+    network: { network: new BrowserNetwork() },
+    record: true,
+    recordEffects: true,
+  });
+  assert.equal(await finish(host), 0);
+  const lines = (host.transcript() ?? "").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>);
+  const payload = (path: string): unknown => lines.find((l) => l["path"] === path)?.["payload"];
+  assert.deepEqual(payload("services/network/tcp/conns/0/tx"), { parsed: "ping" });
+  assert.deepEqual(payload("services/network/tcp/listen"), { parsed: { port: 7 } });
+  // An input write (a close) and a read keep none.
+  assert.equal(payload("services/network/tcp/conns/1"), undefined);
+  assert.equal(payload("services/network/tcp/ready"), undefined);
+  const replay = await start(t, { replay: host.transcript() ?? "" });
+  assert.equal(await finish(replay), 0);
+});
