@@ -205,6 +205,7 @@ The system paths carry these classes:
 | `/iso/shutdown/requested`, `/iso/shutdown/mode` | `input` |
 | `/iso/server/requests`, `…/requests/pending`, `/iso/server/cancelled` | `input` * |
 | `/iso/stdio/stdin` | `input` |
+| `/iso/timers`, `/iso/watches` (arm and cancel acknowledgements, listings) | `input` † |
 | `/iso/stdio/stdout`, `/iso/stdio/stderr` | `effect` |
 | `/iso/log` | `effect` |
 | `/iso/shutdown/complete` | `effect` |
@@ -215,6 +216,22 @@ The system paths carry these classes:
 acts on it — but see *The Server Protocol Split* below for the
 debugger-driven exception.
 
+† Arming a timer or a watch is a write whose acknowledgement (the
+`timers/{id}` or `watches/{id}` path, or the refusal — an exhausted event
+budget, an unwatchable or unwired target) the Block branches on; the event
+it arms later arrives as a mailbox input like any other. A watch's own
+background read of its target is **not** separately recorded: its result
+*is* the `ready` event, recorded as the answer to the
+`/iso/server/requests` read that delivered it. On replay the arm is
+answered from the transcript and the event is delivered from it, so a
+replayed watch never reads its target — watches fire from the transcript,
+not from live reads. Under a deterministic scheduler both are refused
+(`conflict`): their events would arrive from waits no turn governs, so
+their arrival order would be the host's rather than the seed's. A
+seeded run without the scheduler runs them live; a watch on
+`iso/time/after/{ms}`, like a timer, waits wall-clock time and never
+advances the virtual clock.
+
 A Response is an `effect`: its payload leaves the Block for the caller,
 and its acknowledgement is recorded like any write's. On replay the
 transcript answers the write and no Response is delivered — the recorded
@@ -222,7 +239,10 @@ caller is not there to receive it.
 
 Wired services (`02-assemblies.md`) — the Assembly's `/config` grant
 included — are `input` for the reads a Block issues against them and
-`effect` for the writes, per the rules above.
+`effect` for the writes, per the rules above. A granted store may say
+more per path with a `class` field in its `meta` descriptors (the network
+profile does, spec 15); a runtime that records every operation, as the
+reference does, transcribes them identically either way.
 
 The reference runtime records every boundary operation of a transcribed
 Block on its transcript, the Server Protocol included: it implements no
@@ -433,7 +453,13 @@ reconstruction. Replay suppresses effects, so a prefix that wrote into
 a wired peer describes state the live world does not hold — a Block
 handed off past such a write wakes believing in a world that never
 happened. A runtime must refuse that seek up front, naming the entry,
-rather than deliver a confused Block. A prefix whose effects stay
+rather than deliver a confused Block — unless the peer is a **resumable
+mount**: a provider that is shown every operation the prefix made beneath
+it (payloads included, since the replaying Block writes them again) and,
+at the handoff and before the Block's first live operation, reconciles
+the live world with what the Block believes. The network is one (spec 15:
+open connections read `reset`, listeners re-bind where policy allows or
+read `lost`). A prefix whose effects stay
 inside `/iso` is safe; virtual providers (seeded entropy, the virtual
 clock) must be fast-forwarded past the prefix so a seeded continuation
 is the same run a straight execution would have been — every entropy
@@ -442,10 +468,44 @@ prefix consumed; and inputs that
 legitimately move on (the wall clock, a peer's answers to *later*
 reads) simply move on, exactly as a clock is allowed to jump.
 
-What a seek does not reconstruct: payload-carrying `/iso` metadata (a
-declared interface, armed timers), because payloads are deliberately
-not on the transcript; and suppressed effects into peers — lifting
-that limit is the coordinated restore below.
+Armed timers and watches are reconstructed. The replaying Block writes
+each arm's payload again and the transcript answers with the id it was
+given, and each event it reads from its mailbox names the timer (by tag)
+or watch (by tag and path) that fired. So the runtime knows, at the
+handoff, which timers and watches were armed in the prefix and neither
+fired (their event read) nor were cancelled. Before the Block's first
+live operation, and after resumable mounts reconcile, it re-arms each of
+them live under the id, path and tag the Block holds, and numbers new
+timers and watches past every id the prefix minted. A Block parked on its
+mailbox across the handoff therefore receives its wakeups without
+re-arming:
+
+- A re-armed watch reads its target live, against the reconciled world,
+  so one that is already ready fires at once — a network connection
+  reading `reset`, a listener reading `lost` (spec 15). A target the
+  live namespace refuses delivers its `ready` event at once with the
+  error.
+- A re-armed timer, or watch on `iso/time/after/{ms}`, waits its whole
+  span again from the handoff. The transcript holds no wall-clock times,
+  so the part of the span that elapsed before the seek is unknown; a
+  timer may fire late across a seek, never early.
+- An event that was delivered but not yet read at the horizon belongs to
+  a timer or watch the prefix never saw fire, so it is re-armed and
+  delivers again live; one that fired and was read stays gone.
+- Two armed watches with the same tag and path wait identically, so a
+  delivered event is taken to be the oldest's. Timers with the same tag
+  but different spans are indistinguishable in their events; a delivered
+  one is taken to be the shortest's, so the longer ones stay armed and
+  re-arming never brings a timer's event earlier than the straight run
+  could have delivered it (the ids the remaining timers hold may then be
+  swapped among twins).
+- Under a deterministic scheduler timers and watches are refused, so
+  there are none to re-arm.
+
+What a seek does not reconstruct: other payload-carrying `/iso` metadata
+(a declared interface), because payloads are deliberately not on the
+transcript; and suppressed effects into peers — lifting that limit is
+the coordinated restore below.
 
 ## Checkpoints
 

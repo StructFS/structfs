@@ -1,0 +1,834 @@
+//! Certify a `structfs.network` provider.
+//!
+//! [`check_network`] runs every check against a provider under test: the
+//! `server` (where listeners and sockets are opened) and a `client` (where
+//! connections start), which may be clones of one store. [`Target`] says how
+//! the client names the server. Each check panics with a description of the
+//! violation; await them from a test on any executor.
+//!
+//! The checks wait only through the profile's own `ready` paths, so they
+//! need no timers, and work against providers whose transport runs
+//! elsewhere (the host edge). They leave nothing open behind them.
+//!
+//! What is certified:
+//!
+//! - the skeleton, `docs` and `meta` (every descriptor well-formed; action
+//!   paths read as their descriptor; `ready` paths blocking and not
+//!   consuming; `accept`, `rx`, `recv` consuming and not blocking);
+//! - store conventions: listings are maps of canonical decimal id →
+//!   Reference, a null write closes a handle and is a no-op on an unknown
+//!   one, a live handle is not overwritten, a non-canonical id names
+//!   nothing, read-only paths refuse writes, and the whole tree is
+//!   read-consistent (`structfs_core_store::conformance::check_read_consistency`,
+//!   through [`BlockingReader`]);
+//! - nothing parks outside `ready`;
+//! - the connect state machine (`connecting` → `open`, `failed` with reason
+//!   `refused`), data in both directions, half-close and EOF, graceful
+//!   close;
+//! - the error taxonomy (`InvalidArgument`, `Conflict`, `Overloaded`,
+//!   `NotFound`, `PermissionDenied`);
+//! - the listener budget (`ResourceLimit`), when [`Target::listener_budget`]
+//!   is set;
+//! - UDP send, receive and reply.
+
+use std::task::Poll;
+
+use structfs_core_store::{
+    DetachedReader, DetachedStore, DetachedWriter, Error, NoCodec, Path, PathComponent, Reader,
+    Record, Reference, Value,
+};
+
+use crate::schema::{map, Endpoint, TEMPLATES};
+use crate::util::{block_on, poll_once};
+
+/// How a run reaches the provider under test.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct Target {
+    /// The host the client names to reach the server (`127.0.0.1`, `web`).
+    pub host: String,
+    /// The `addr` the server listens and binds on; `None` omits it.
+    pub addr: Option<String>,
+    /// The server's listener budget; `None` skips [`check_listener_budget`].
+    pub listener_budget: Option<usize>,
+}
+
+impl Target {
+    /// Reach the server as `host`, listening on every address.
+    pub fn new(host: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            addr: None,
+            listener_budget: None,
+        }
+    }
+
+    /// Listen and bind on `addr`.
+    #[must_use]
+    pub fn with_addr(mut self, addr: impl Into<String>) -> Self {
+        self.addr = Some(addr.into());
+        self
+    }
+
+    /// Check that the server refuses listener `budget + 1`.
+    #[must_use]
+    pub fn with_listener_budget(mut self, budget: usize) -> Self {
+        self.listener_budget = Some(budget);
+        self
+    }
+
+    fn open(&self, port: u16) -> Value {
+        let mut request = map([("port", Value::from(port as i64))]);
+        if let (Some(addr), Value::Map(fields)) = (&self.addr, &mut request) {
+            fields.insert("addr".into(), Value::from(addr.as_str()));
+        }
+        request
+    }
+
+    fn to(&self, port: u16) -> Value {
+        Value::from(Endpoint::new(self.host.clone(), port).to_string())
+    }
+}
+
+/// A sync [`Reader`] over a detached store, for the core read-consistency
+/// check. Each read is driven with [`block_on`]; every non-parking read of
+/// this crate's providers completes on its first poll.
+pub struct BlockingReader<S>(std::sync::Mutex<S>);
+
+impl<S> BlockingReader<S> {
+    /// Read `store` synchronously.
+    pub fn new(store: S) -> Self {
+        Self(std::sync::Mutex::new(store))
+    }
+}
+
+impl<S: DetachedReader> Reader for BlockingReader<S> {
+    fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        let store = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        block_on(store.read_detached(from))
+    }
+}
+
+/// Run every check (see the module docs).
+pub async fn check_network<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    check_skeleton(server).await;
+    check_skeleton(client).await;
+    check_connect_and_data(server, client, target).await;
+    check_half_close(server, client, target).await;
+    check_graceful_close(server, client, target).await;
+    check_refused(server, client, target).await;
+    check_errors(server, client, target).await;
+    check_nothing_parks(server, client, target).await;
+    check_udp(server, client, target).await;
+    check_listings_and_read_consistency(server, client, target).await;
+    if let Some(budget) = target.listener_budget {
+        check_listener_budget(server, target, budget).await;
+    }
+}
+
+// ── Helpers ─────────────────────────────────────────────────────────
+
+fn at(text: &str) -> Path {
+    Path::parse(text).unwrap_or_else(|e| panic!("bad path {text}: {e}"))
+}
+
+async fn try_read<S: DetachedReader + ?Sized>(
+    s: &mut S,
+    path: &str,
+) -> Result<Option<Value>, Error> {
+    match s.read_detached(&at(path)).await? {
+        Some(record) => record.into_value(&NoCodec).map(Some),
+        None => Ok(None),
+    }
+}
+
+async fn read<S: DetachedReader + ?Sized>(s: &mut S, path: &str) -> Option<Value> {
+    try_read(s, path)
+        .await
+        .unwrap_or_else(|e| panic!("read {path} failed: {e}"))
+}
+
+async fn write<S: DetachedWriter>(s: &mut S, path: &str, value: Value) -> Result<Path, Error> {
+    s.write_detached(&at(path), Record::parsed(value)).await
+}
+
+async fn must_write<S: DetachedWriter>(s: &mut S, path: &str, value: Value) -> Path {
+    write(s, path, value)
+        .await
+        .unwrap_or_else(|e| panic!("write {path} failed: {e}"))
+}
+
+fn assert_err(result: Result<impl std::fmt::Debug, Error>, expected: &str, what: &str) {
+    let ok = match &result {
+        Err(Error::InvalidArgument { .. }) => expected == "InvalidArgument",
+        Err(Error::Conflict { .. }) => expected == "Conflict",
+        Err(Error::PermissionDenied { .. }) => expected == "PermissionDenied",
+        Err(Error::ResourceLimit { .. }) => expected == "ResourceLimit",
+        Err(Error::Overloaded { .. }) => expected == "Overloaded",
+        Err(Error::NotFound { .. }) => expected == "NotFound",
+        _ => false,
+    };
+    assert!(ok, "{what} must fail {expected}, got {result:?}");
+}
+
+fn string(value: Option<Value>, what: &str) -> String {
+    match value {
+        Some(Value::String(s)) => s,
+        other => panic!("{what} must be a string, got {other:?}"),
+    }
+}
+
+async fn state<S: DetachedReader>(s: &mut S, conn: &Path) -> String {
+    string(read(s, &format!("{conn}/state")).await, "state")
+}
+
+/// Listen on a free port: the listener path and the port.
+async fn listen<S: DetachedStore>(server: &mut S, target: &Target) -> (Path, u16) {
+    let listener = must_write(server, "tcp/listen", target.open(0)).await;
+    let local = string(read(server, &format!("{listener}/local")).await, "local");
+    let port = Endpoint::parse(&local)
+        .unwrap_or_else(|e| panic!("listener local {local} must be host:port: {e}"))
+        .port;
+    assert_ne!(port, 0, "a port-0 listen must report the port it got");
+    (listener, port)
+}
+
+/// Await `ready/write` on a connection, then return its state.
+async fn settle<S: DetachedStore>(client: &mut S, conn: &Path) -> String {
+    read(client, &format!("{conn}/ready/write"))
+        .await
+        .unwrap_or_else(|| panic!("{conn}/ready/write must answer the node"));
+    state(client, conn).await
+}
+
+/// Accept the next connection, parking on `ready` first.
+async fn accept<S: DetachedStore>(server: &mut S, listener: &Path) -> Path {
+    read(server, &format!("{listener}/ready")).await;
+    let link = read(server, &format!("{listener}/accept"))
+        .await
+        .unwrap_or_else(|| panic!("{listener}/accept must yield after ready"));
+    let reference = Reference::from_value(&link)
+        .unwrap_or_else(|| panic!("accept must answer a Reference, got {link:?}"));
+    let conn = at(&reference.path);
+    assert!(
+        conn.len() == 3 && &conn[0] == "tcp" && &conn[1] == "conns",
+        "accept must link to tcp/conns/{{id}}, got {conn}"
+    );
+    conn
+}
+
+/// A listener and a connected pair: (listener, server conn, client conn).
+async fn established<S: DetachedStore, C: DetachedStore>(
+    server: &mut S,
+    client: &mut C,
+    target: &Target,
+) -> (Path, Path, Path) {
+    let (listener, port) = listen(server, target).await;
+    let conn = must_write(client, "tcp/connect", map([("to", target.to(port))])).await;
+    let first = state(client, &conn).await;
+    assert!(
+        first == "connecting" || first == "open",
+        "a new connection is connecting or open, got {first}"
+    );
+    assert_eq!(settle(client, &conn).await, "open", "connect must open");
+    let accepted = accept(server, &listener).await;
+    (listener, accepted, conn)
+}
+
+/// Receive exactly `n` bytes, parking on `ready/read` between reads.
+async fn recv_exact<S: DetachedStore>(s: &mut S, conn: &Path, n: usize) -> Vec<u8> {
+    let mut got = Vec::new();
+    while got.len() < n {
+        match read(s, &format!("{conn}/rx/{}", n - got.len())).await {
+            Some(Value::Bytes(bytes)) if bytes.is_empty() => {
+                panic!("EOF after {} of {n} bytes on {conn}", got.len())
+            }
+            Some(Value::Bytes(bytes)) => got.extend(bytes),
+            None => {
+                read(s, &format!("{conn}/ready/read")).await;
+            }
+            Some(other) => panic!("rx must answer Bytes, got {other:?}"),
+        }
+    }
+    got
+}
+
+/// Read until EOF, which must come with no further bytes.
+async fn expect_eof<S: DetachedStore>(s: &mut S, conn: &Path) {
+    loop {
+        match read(s, &format!("{conn}/rx/64")).await {
+            Some(Value::Bytes(bytes)) if bytes.is_empty() => return,
+            Some(other) => panic!("expected EOF on {conn}, got {other:?}"),
+            None => {
+                read(s, &format!("{conn}/ready/read")).await;
+            }
+        }
+    }
+}
+
+async fn close<S: DetachedWriter>(s: &mut S, handle: &Path) {
+    must_write(s, &handle.to_string(), Value::Null).await;
+}
+
+// ── Checks ──────────────────────────────────────────────────────────
+
+/// The root, `tcp`, `udp`, `docs` and `meta`.
+pub async fn check_skeleton<S: DetachedStore + Clone>(store: &S) {
+    let mut s = store.clone();
+    let Some(Value::Map(root)) = read(&mut s, "").await else {
+        panic!("the root must read as a map")
+    };
+    for section in ["interfaces", "resolve", "tcp", "udp", "docs", "meta"] {
+        assert!(root.contains_key(section), "the root must list {section}");
+    }
+    assert!(
+        matches!(read(&mut s, "docs/title").await, Some(Value::String(_))),
+        "docs must have a title"
+    );
+    let Some(Value::Map(meta)) = read(&mut s, "meta").await else {
+        panic!("meta must read as a map")
+    };
+    for template in TEMPLATES {
+        let Some(Value::Map(descriptor)) = meta.get(template.path) else {
+            panic!("meta must describe {}", template.path)
+        };
+        for flag in ["readable", "writable", "blocking", "consuming"] {
+            assert!(
+                matches!(descriptor.get(flag), Some(Value::Bool(_))),
+                "meta {} needs a boolean {flag}",
+                template.path
+            );
+        }
+        let class = descriptor.get("class");
+        assert!(
+            class == Some(&Value::from("input")) || class == Some(&Value::from("effect")),
+            "meta {} class must be input or effect, got {class:?}",
+            template.path
+        );
+        let is = |flag: &str| descriptor.get(flag) == Some(&Value::Bool(true));
+        if template.path.ends_with("/ready") || template.path.contains("/ready/") {
+            assert!(
+                is("blocking") && !is("consuming"),
+                "{} parks, non-consuming",
+                template.path
+            );
+        } else {
+            assert!(
+                !is("blocking"),
+                "only ready paths park, not {}",
+                template.path
+            );
+        }
+        if ["/accept", "/rx/{max}", "/recv"]
+            .iter()
+            .any(|s| template.path.ends_with(s))
+        {
+            assert!(is("consuming"), "{} consumes", template.path);
+        }
+    }
+    for action in ["tcp/listen", "tcp/connect", "udp/bind"] {
+        assert_eq!(
+            read(&mut s, action).await,
+            read(&mut s, &format!("meta/{action}")).await,
+            "{action} must read as its descriptor"
+        );
+    }
+}
+
+/// Connect, accept, move bytes both ways, close.
+pub async fn check_connect_and_data<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    let (mut s, mut c) = (server.clone(), client.clone());
+    let (listener, accepted, conn) = established(&mut s, &mut c, target).await;
+    assert_eq!(state(&mut s, &accepted).await, "open");
+    for field in ["local", "remote"] {
+        let address = string(read(&mut c, &format!("{conn}/{field}")).await, field);
+        assert!(
+            Endpoint::parse(&address).is_ok(),
+            "{field} {address} must be host:port"
+        );
+    }
+    assert_eq!(
+        read(&mut c, &format!("{conn}/tx")).await,
+        read(&mut c, &format!("meta/{conn}/tx")).await,
+        "tx must read as its descriptor"
+    );
+    must_write(
+        &mut c,
+        &format!("{conn}/tx"),
+        Value::Bytes(b"hello".to_vec()),
+    )
+    .await;
+    assert_eq!(recv_exact(&mut s, &accepted, 5).await, b"hello");
+    must_write(&mut s, &format!("{accepted}/tx"), Value::from("world")).await;
+    assert_eq!(recv_exact(&mut c, &conn, 5).await, b"world");
+    close(&mut c, &conn).await;
+    close(&mut s, &accepted).await;
+    close(&mut s, &listener).await;
+    assert!(
+        read(&mut c, &conn.to_string()).await.is_none(),
+        "{conn} closed"
+    );
+    assert!(read(&mut s, &listener.to_string()).await.is_none());
+    // Closing twice, or an unknown handle, is a no-op.
+    close(&mut c, &conn).await;
+    close(&mut s, &at("tcp/listeners/18446744073709551614")).await;
+}
+
+/// Half-close: the peer drains, reads EOF, and can still send back.
+pub async fn check_half_close<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    let (mut s, mut c) = (server.clone(), client.clone());
+    let (listener, accepted, conn) = established(&mut s, &mut c, target).await;
+    must_write(&mut s, &format!("{accepted}/tx"), Value::from("last")).await;
+    must_write(&mut s, &format!("{accepted}/shutdown"), Value::Null).await;
+    assert_eq!(state(&mut s, &accepted).await, "half_closed");
+    assert_err(
+        write(&mut s, &format!("{accepted}/tx"), Value::from("x")).await,
+        "Conflict",
+        "tx after shutdown",
+    );
+    assert_eq!(recv_exact(&mut c, &conn, 4).await, b"last");
+    expect_eof(&mut c, &conn).await;
+    assert_eq!(state(&mut c, &conn).await, "peer_closed");
+    must_write(&mut c, &format!("{conn}/tx"), Value::from("back")).await;
+    assert_eq!(recv_exact(&mut s, &accepted, 4).await, b"back");
+    must_write(&mut c, &format!("{conn}/shutdown"), Value::Null).await;
+    expect_eof(&mut s, &accepted).await;
+    assert_eq!(state(&mut s, &accepted).await, "closed");
+    assert_eq!(state(&mut c, &conn).await, "closed");
+    close(&mut c, &conn).await;
+    close(&mut s, &accepted).await;
+    close(&mut s, &listener).await;
+}
+
+/// A close delivers what was sent, then EOF.
+pub async fn check_graceful_close<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    let (mut s, mut c) = (server.clone(), client.clone());
+    let (listener, accepted, conn) = established(&mut s, &mut c, target).await;
+    must_write(&mut c, &format!("{conn}/tx"), Value::from("bye")).await;
+    close(&mut c, &conn).await;
+    assert_eq!(recv_exact(&mut s, &accepted, 3).await, b"bye");
+    expect_eof(&mut s, &accepted).await;
+    assert_eq!(state(&mut s, &accepted).await, "peer_closed");
+    close(&mut s, &accepted).await;
+    close(&mut s, &listener).await;
+}
+
+/// A connect to a closed port fails `refused`, and `ready/write` says so.
+pub async fn check_refused<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    let (mut s, mut c) = (server.clone(), client.clone());
+    let (listener, port) = listen(&mut s, target).await;
+    close(&mut s, &listener).await;
+    let conn = must_write(&mut c, "tcp/connect", map([("to", target.to(port))])).await;
+    assert_eq!(settle(&mut c, &conn).await, "failed");
+    assert_eq!(
+        read(&mut c, &format!("{conn}/reason")).await,
+        Some(Value::from("refused"))
+    );
+    assert_err(
+        write(&mut c, &format!("{conn}/tx"), Value::from("x")).await,
+        "Conflict",
+        "tx on a failed connection",
+    );
+    close(&mut c, &conn).await;
+}
+
+/// The error taxonomy.
+pub async fn check_errors<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    let (mut s, mut c) = (server.clone(), client.clone());
+    for bad in [
+        map([("port", Value::from(70_000i64))]),
+        map([("port", Value::from("80"))]),
+        map([("port", Value::from(0i64)), ("bogus", Value::Null)]),
+        map([("port", Value::from(0i64)), ("backlog", Value::from(0i64))]),
+        Value::from(80i64),
+    ] {
+        assert_err(
+            write(&mut s, "tcp/listen", bad.clone()).await,
+            "InvalidArgument",
+            &format!("listen {bad:?}"),
+        );
+    }
+    for bad in [
+        Value::from("nohost"),
+        Value::from(format!("{}:0", target.host)),
+        Value::from(5i64),
+        map([
+            ("host", Value::from(target.host.as_str())),
+            ("port", Value::from(99_999i64)),
+        ]),
+    ] {
+        assert_err(
+            write(&mut c, "tcp/connect", map([("to", bad.clone())])).await,
+            "InvalidArgument",
+            &format!("connect to {bad:?}"),
+        );
+    }
+    assert_err(
+        write(
+            &mut c,
+            "tcp/connect",
+            map([
+                ("to", target.to(1)),
+                ("options", map([("ttl", Value::from(1i64))])),
+            ]),
+        )
+        .await,
+        "InvalidArgument",
+        "an unknown connect option",
+    );
+
+    let (listener, port) = listen(&mut s, target).await;
+    assert_err(
+        write(&mut s, "tcp/listen", target.open(port)).await,
+        "Conflict",
+        "listening on a taken port",
+    );
+    let conn = must_write(&mut c, "tcp/connect", map([("to", target.to(port))])).await;
+    assert_eq!(settle(&mut c, &conn).await, "open");
+    let accepted = accept(&mut s, &listener).await;
+    let options = format!("{conn}/options");
+    assert_err(
+        write(&mut c, &format!("{options}/ttl"), Value::from(1i64)).await,
+        "InvalidArgument",
+        "an unknown option",
+    );
+    assert_err(
+        write(&mut c, &format!("{options}/nodelay"), Value::from("yes")).await,
+        "InvalidArgument",
+        "a bad option value",
+    );
+    must_write(&mut c, &format!("{options}/nodelay"), Value::Bool(true)).await;
+    assert_eq!(
+        read(&mut c, &format!("{options}/nodelay")).await,
+        Some(Value::Bool(true))
+    );
+
+    let room = match read(&mut c, &format!("{conn}/room")).await {
+        Some(Value::Integer(n)) if n > 0 => n as usize,
+        other => panic!("an open connection has positive room, got {other:?}"),
+    };
+    assert_err(
+        write(
+            &mut c,
+            &format!("{conn}/tx"),
+            Value::Bytes(vec![0; room + 1]),
+        )
+        .await,
+        "Overloaded",
+        "tx beyond room",
+    );
+    assert_err(
+        write(&mut c, &conn.to_string(), Value::from("clobber")).await,
+        "Conflict",
+        "overwriting a live connection",
+    );
+    assert_err(
+        write(&mut c, &format!("{conn}/shutdown"), Value::from(1i64)).await,
+        "InvalidArgument",
+        "a non-null shutdown",
+    );
+    for size in ["0", "05"] {
+        assert_err(
+            try_read(&mut c, &format!("{conn}/rx/{size}")).await,
+            "InvalidArgument",
+            &format!("rx/{size}"),
+        );
+    }
+    assert_err(
+        write(
+            &mut c,
+            "tcp/conns/18446744073709551614/tx",
+            Value::from("x"),
+        )
+        .await,
+        "NotFound",
+        "tx on an unknown connection",
+    );
+    assert_err(
+        write(&mut c, "interfaces", Value::Null).await,
+        "PermissionDenied",
+        "writing interfaces",
+    );
+    assert_err(
+        write(&mut c, "tcp/nowhere", Value::Null).await,
+        "NotFound",
+        "writing outside the profile",
+    );
+
+    // One spelling per id.
+    let alias = format!("tcp/conns/0{}", &conn[2]);
+    assert!(
+        read(&mut c, &alias).await.is_none(),
+        "{alias} must name nothing"
+    );
+    let _ = write(&mut c, &alias, Value::Null).await;
+    assert!(
+        read(&mut c, &conn.to_string()).await.is_some(),
+        "{alias} closed {conn}"
+    );
+
+    close(&mut c, &conn).await;
+    close(&mut s, &accepted).await;
+    close(&mut s, &listener).await;
+}
+
+/// Reads that are not `ready` answer on their first poll.
+pub async fn check_nothing_parks<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    let (mut s, mut c) = (server.clone(), client.clone());
+    let (listener, accepted, conn) = established(&mut s, &mut c, target).await;
+    let socket = must_write(&mut s, "udp/bind", target.open(0)).await;
+    let immediate = [
+        format!("{listener}/accept"),
+        format!("{accepted}/rx/16"),
+        format!("{socket}/recv"),
+        format!("{accepted}"),
+        "tcp/conns".to_string(),
+        "interfaces".to_string(),
+        "resolve".to_string(),
+    ];
+    for path in &immediate {
+        match poll_once(s.read_detached(&at(path))) {
+            Poll::Ready(Ok(value)) => {
+                if path.ends_with("accept") || path.ends_with("rx/16") || path.ends_with("recv") {
+                    assert!(
+                        value.is_none(),
+                        "{path} must be absent with nothing pending"
+                    );
+                }
+            }
+            Poll::Ready(Err(e)) => panic!("{path} failed: {e}"),
+            Poll::Pending => panic!("{path} parked; only ready paths may park"),
+        }
+    }
+    for path in [
+        format!("{accepted}/ready/read"),
+        format!("{listener}/ready"),
+        format!("{socket}/ready/read"),
+    ] {
+        assert!(
+            poll_once(s.read_detached(&at(&path))).is_pending(),
+            "{path} must park with nothing to report"
+        );
+    }
+    close(&mut c, &conn).await;
+    close(&mut s, &accepted).await;
+    close(&mut s, &listener).await;
+    close(&mut s, &socket).await;
+}
+
+/// Datagrams out and back.
+pub async fn check_udp<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    let (mut s, mut c) = (server.clone(), client.clone());
+    let socket = must_write(&mut s, "udp/bind", target.open(0)).await;
+    let local = string(read(&mut s, &format!("{socket}/local")).await, "local");
+    let port = Endpoint::parse(&local)
+        .expect("socket local is host:port")
+        .port;
+    let peer = must_write(&mut c, "udp/bind", target.open(0)).await;
+    let peer_local = string(read(&mut c, &format!("{peer}/local")).await, "local");
+    let peer_port = Endpoint::parse(&peer_local)
+        .expect("socket local is host:port")
+        .port;
+    assert_eq!(
+        read(&mut c, &format!("{peer}/send")).await,
+        read(&mut c, &format!("meta/{peer}/send")).await,
+        "send must read as its descriptor"
+    );
+    let send = format!("{peer}/send");
+    must_write(
+        &mut c,
+        &send,
+        map([("to", target.to(port)), ("bytes", Value::from("ping"))]),
+    )
+    .await;
+    read(&mut s, &format!("{socket}/ready/read")).await;
+    let Some(datagram) = read(&mut s, &format!("{socket}/recv")).await else {
+        panic!("recv must yield after ready/read")
+    };
+    assert_eq!(
+        datagram.get(&at("bytes")),
+        Some(&Value::Bytes(b"ping".to_vec()))
+    );
+    let from = string(datagram.get(&at("from")).cloned(), "from");
+    let from = Endpoint::parse(&from).expect("from is host:port");
+    assert_eq!(from.port, peer_port, "from names the sender's port");
+    assert!(
+        read(&mut s, &format!("{socket}/recv")).await.is_none(),
+        "recv consumed it"
+    );
+
+    read(&mut s, &format!("{socket}/ready/write")).await;
+    must_write(
+        &mut s,
+        &format!("{socket}/send"),
+        map([
+            ("to", Value::from(from.to_string())),
+            ("bytes", Value::from("pong")),
+        ]),
+    )
+    .await;
+    read(&mut c, &format!("{peer}/ready/read")).await;
+    let reply = read(&mut c, &format!("{peer}/recv"))
+        .await
+        .expect("the reply");
+    assert_eq!(
+        reply.get(&at("bytes")),
+        Some(&Value::Bytes(b"pong".to_vec()))
+    );
+
+    assert_err(
+        write(
+            &mut c,
+            &send,
+            map([
+                ("to", target.to(port)),
+                ("bytes", Value::Bytes(vec![0; 70_000])),
+            ]),
+        )
+        .await,
+        "InvalidArgument",
+        "an oversized datagram",
+    );
+    assert_err(
+        write(
+            &mut c,
+            &send,
+            map([("to", target.to(0)), ("bytes", Value::from("x"))]),
+        )
+        .await,
+        "InvalidArgument",
+        "a send to port 0",
+    );
+    close(&mut s, &socket).await;
+    close(&mut c, &peer).await;
+    assert!(read(&mut s, &socket.to_string()).await.is_none());
+}
+
+async fn check_listing<S: DetachedReader>(store: &mut S, collection: &str, handle: &Path) {
+    let Some(Value::Map(listing)) = read(store, collection).await else {
+        panic!("{collection} must read as a map")
+    };
+    for (id, link) in &listing {
+        assert!(
+            PathComponent::id_of(id).is_some(),
+            "{collection} key {id} must be a canonical id"
+        );
+        let reference = Reference::from_value(link).unwrap_or_else(|| {
+            panic!("{collection}/{id} must be listed as a Reference, got {link:?}")
+        });
+        assert_eq!(reference.path, format!("{collection}/{id}"));
+    }
+    assert!(
+        listing.contains_key(&handle[2]),
+        "{collection} must list the live handle {handle}"
+    );
+}
+
+/// Listings are maps of canonical id → Reference, and the tree is
+/// read-consistent with handles open.
+pub async fn check_listings_and_read_consistency<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    let (mut s, mut c) = (server.clone(), client.clone());
+    let (listener, accepted, conn) = established(&mut s, &mut c, target).await;
+    let socket = must_write(&mut s, "udp/bind", target.open(0)).await;
+    check_listing(&mut s, "tcp/listeners", &listener).await;
+    check_listing(&mut s, "tcp/conns", &accepted).await;
+    check_listing(&mut s, "udp/sockets", &socket).await;
+    check_listing(&mut c, "tcp/conns", &conn).await;
+    let (rs, rc) = (s.clone(), c.clone());
+    structfs_core_store::conformance::check_read_consistency(
+        &mut BlockingReader::new(rs),
+        &at(""),
+        8,
+    );
+    structfs_core_store::conformance::check_read_consistency(
+        &mut BlockingReader::new(rc),
+        &at(""),
+        8,
+    );
+    close(&mut c, &conn).await;
+    close(&mut s, &accepted).await;
+    close(&mut s, &listener).await;
+    close(&mut s, &socket).await;
+    let Some(Value::Map(after)) = read(&mut s, "tcp/listeners").await else {
+        panic!("tcp/listeners must read as a map")
+    };
+    assert!(
+        !after.contains_key(&listener[2]),
+        "a closed listener leaves the listing"
+    );
+}
+
+/// Listener `budget + 1` is `ResourceLimit`; closing one makes room.
+pub async fn check_listener_budget<S: DetachedStore + Clone>(
+    server: &S,
+    target: &Target,
+    budget: usize,
+) {
+    let mut s = server.clone();
+    let mut open = Vec::new();
+    let mut refused = None;
+    for _ in 0..=budget {
+        match write(&mut s, "tcp/listen", target.open(0)).await {
+            Ok(listener) => open.push(listener),
+            Err(e) => {
+                refused = Some(e);
+                break;
+            }
+        }
+    }
+    let Some(refused) = refused else {
+        panic!("listener {} must be refused", budget + 1)
+    };
+    assert_err(
+        Err::<(), _>(refused),
+        "ResourceLimit",
+        "listening beyond the budget",
+    );
+    assert!(
+        open.len() <= budget,
+        "the budget admitted {} listeners",
+        open.len()
+    );
+    let last = open.pop().expect("the budget admits at least one listener");
+    close(&mut s, &last).await;
+    open.push(must_write(&mut s, "tcp/listen", target.open(0)).await);
+    for listener in &open {
+        close(&mut s, listener).await;
+    }
+}

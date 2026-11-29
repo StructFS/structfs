@@ -20,6 +20,8 @@ structfs-sys = { workspace = true, optional = true }
 # Workspace entry disables `runtime`, so `service` alone stays portable.
 structfs-service = { workspace = true, optional = true }
 structfs-state = { workspace = true, features = ["runtime"], optional = true }
+# Portable without `edge`; `network-edge` adds the host sockets.
+structfs-net = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde = { workspace = true }
@@ -45,6 +47,11 @@ service = ["dep:structfs-service", "async"]
 service-runtime = ["service", "structfs-service/runtime"]
 # Revisioned state and capability profiles, with their native provider/host.
 state = ["dep:structfs-state", "service-runtime"]
+# Portable: the structfs.network profile (TCP/UDP as stores), its in-memory
+# and switch providers, Policy, Union and conformance.
+network = ["dep:structfs-net", "service"]
+# Native: the host edge (Tokio sockets).
+network-edge = ["network", "structfs-net/edge"]
 full = [
     "async",
     "typed",
@@ -56,6 +63,8 @@ full = [
     "service",
     "service-runtime",
     "state",
+    "network",
+    "network-edge",
 ]
 
 [[example]]

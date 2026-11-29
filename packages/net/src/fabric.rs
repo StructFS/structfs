@@ -1,0 +1,881 @@
+//! In-process networks: [`MemoryNetwork`], the reference provider, and
+//! [`Switch`], which links an assembly's blocks. Both are one `Fabric` — a
+//! set of hosts with ports — seen from one host; no sockets anywhere.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+use structfs_core_store::{DetachedFuture, Error, Value};
+use structfs_service::handles::DuplexStream;
+
+use crate::cells::{Conn, Datagram, Incoming, Listener, Reason, Sender, Socket};
+use crate::engine::{engine_store, Backend, Engine, Limits};
+use crate::schema::{
+    interface, is_local_host, BindRequest, ConnectRequest, Endpoint, ListenRequest, WILDCARD,
+};
+
+/// The first port handed out for port 0 and for connecting sides.
+pub const EPHEMERAL_PORTS: std::ops::RangeInclusive<u16> = 49_152..=65_535;
+
+/// The loopback interface every in-process host has.
+fn loopback() -> (String, Vec<String>) {
+    ("lo".into(), vec!["127.0.0.1".into(), "::1".into()])
+}
+
+struct Host {
+    interfaces: BTreeMap<String, Vec<String>>,
+    tcp: BTreeMap<u16, Weak<Listener>>,
+    udp: BTreeMap<u16, Weak<Socket>>,
+    next_ephemeral: u16,
+    /// A switch endpoint's scope (its assembly instance): hosts reach by
+    /// name, and by address, only hosts of the same scope.
+    scope: Option<String>,
+}
+
+impl Host {
+    fn new(interfaces: BTreeMap<String, Vec<String>>) -> Self {
+        Self {
+            interfaces,
+            tcp: BTreeMap::new(),
+            udp: BTreeMap::new(),
+            next_ephemeral: *EPHEMERAL_PORTS.start(),
+            scope: None,
+        }
+    }
+
+    /// Every address of every interface; the first non-loopback one first.
+    fn addrs(&self) -> Vec<String> {
+        let mut addrs: Vec<String> = self
+            .interfaces
+            .iter()
+            .filter(|(name, _)| name.as_str() != "lo")
+            .flat_map(|(_, addrs)| addrs.iter().cloned())
+            .collect();
+        addrs.extend(self.interfaces.get("lo").into_iter().flatten().cloned());
+        addrs
+    }
+
+    /// Whether `addr` reaches this host: its own addresses, and every
+    /// loopback or unspecified spelling (a host's loopback is its own).
+    fn owns(&self, addr: &str) -> bool {
+        is_local_host(addr) || self.addrs().iter().any(|a| a == addr)
+    }
+
+    /// The next ephemeral port, skipping ports in use.
+    fn ephemeral(&mut self, taken: impl Fn(&Self, u16) -> bool) -> Result<u16, Error> {
+        let span = EPHEMERAL_PORTS.len();
+        for _ in 0..span {
+            let port = self.next_ephemeral;
+            self.next_ephemeral = if port == *EPHEMERAL_PORTS.end() {
+                *EPHEMERAL_PORTS.start()
+            } else {
+                port + 1
+            };
+            if !taken(self, port) {
+                return Ok(port);
+            }
+        }
+        Err(Error::resource_limit("no free ephemeral port"))
+    }
+}
+
+fn tcp_taken(host: &Host, port: u16) -> bool {
+    host.tcp.get(&port).is_some_and(|l| l.strong_count() > 0)
+}
+
+fn udp_taken(host: &Host, port: u16) -> bool {
+    host.udp.get(&port).is_some_and(|s| s.strong_count() > 0)
+}
+
+#[derive(Default)]
+struct FabricState {
+    /// By unique key (a switch endpoint's full path).
+    hosts: BTreeMap<String, Host>,
+    /// Scripted names, global.
+    names: BTreeMap<String, Vec<String>>,
+    /// Switch endpoints by (scope, local name) → key.
+    scoped: BTreeMap<(String, String), String>,
+}
+
+/// Hosts with ports, linked in-process.
+#[derive(Default)]
+pub(crate) struct Fabric {
+    state: Mutex<FabricState>,
+}
+
+impl Fabric {
+    fn lock(&self) -> MutexGuard<'_, FabricState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl FabricState {
+    /// Which host `target` names from `from`, and the address it is reached
+    /// by: loopback and the host's own addresses reach itself, then the name
+    /// table, then any host owning the address.
+    fn locate(&self, from: &str, target: &str) -> Option<(String, String)> {
+        let here = self.hosts.get(from)?;
+        let lower = target.to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") {
+            return Some((from.into(), "127.0.0.1".into()));
+        }
+        if here.owns(target) {
+            return Some((from.into(), target.into()));
+        }
+        if let Some(scope) = &here.scope {
+            if let Some(key) = self.scoped.get(&(scope.clone(), target.to_string())) {
+                return Some((key.clone(), target.into()));
+            }
+        }
+        let addrs = self
+            .names
+            .get(target)
+            .cloned()
+            .unwrap_or_else(|| vec![target.into()]);
+        addrs.iter().find_map(|addr| {
+            if here.owns(addr) {
+                return Some((from.to_string(), addr.clone()));
+            }
+            self.hosts
+                .iter()
+                .find(|(_, host)| host.scope == here.scope && host.addrs().contains(addr))
+                .map(|(name, _)| (name.clone(), addr.clone()))
+        })
+    }
+
+    /// Check that `addr` is one `host` may bind.
+    fn bindable(&self, host: &str, addr: &Option<String>) -> Result<String, Error> {
+        let Some(addr) = addr else {
+            return Ok("0.0.0.0".into());
+        };
+        if WILDCARD.contains(&addr.as_str()) || self.hosts[host].owns(addr) {
+            return Ok(if addr == "localhost" {
+                "127.0.0.1".into()
+            } else {
+                addr.clone()
+            });
+        }
+        Err(Error::invalid_argument(format!(
+            "'{addr}' is not a local address"
+        )))
+    }
+}
+
+/// One host's view of a fabric.
+struct FabricBackend {
+    fabric: Arc<Fabric>,
+    host: String,
+}
+
+/// The address `host` speaks from when it reached a peer by `reached_by`:
+/// loopback answers loopback; otherwise the host's first address.
+fn host_addr(state: &FabricState, host: &str, reached_by: &str) -> String {
+    if is_local_host(reached_by) {
+        return reached_by.to_string();
+    }
+    state.hosts[host]
+        .addrs()
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "127.0.0.1".into())
+}
+
+impl Drop for FabricBackend {
+    /// The view is gone (its engine closed its handles): its host leaves
+    /// the fabric, freeing a switch endpoint's key and name.
+    fn drop(&mut self) {
+        let mut state = self.fabric.lock();
+        if let Some(host) = state.hosts.remove(&self.host) {
+            if let Some(scope) = host.scope {
+                state
+                    .scoped
+                    .retain(|(s, _), key| !(*s == scope && *key == self.host));
+            }
+        }
+    }
+}
+
+impl Backend for FabricBackend {
+    fn interfaces(&self) -> Value {
+        let state = self.fabric.lock();
+        Value::Map(
+            state.hosts[&self.host]
+                .interfaces
+                .iter()
+                .map(|(name, addrs)| {
+                    let mtu = if name == "lo" { 65_536 } else { 1_500 };
+                    (name.clone(), interface(addrs, mtu, true))
+                })
+                .collect(),
+        )
+    }
+
+    fn names(&self) -> BTreeMap<String, Vec<String>> {
+        let state = self.fabric.lock();
+        let mut names = state.names.clone();
+        // The endpoints of this host's own scope, by local name.
+        if let Some(scope) = state.hosts.get(&self.host).and_then(|h| h.scope.clone()) {
+            for (scope_of, name) in state.scoped.keys() {
+                if *scope_of == scope {
+                    names.insert(name.clone(), vec![name.clone()]);
+                }
+            }
+        }
+        names.insert("localhost".into(), vec!["127.0.0.1".into(), "::1".into()]);
+        names
+    }
+
+    fn resolve(&self, name: &str) -> Option<Vec<String>> {
+        self.names().remove(name).or_else(|| {
+            let state = self.fabric.lock();
+            let scope = state.hosts.get(&self.host).map(|h| h.scope.clone());
+            (is_local_host(name)
+                || state
+                    .hosts
+                    .values()
+                    .any(|host| Some(&host.scope) == scope.as_ref() && host.owns(name)))
+            .then(|| vec![name.to_string()])
+        })
+    }
+
+    fn listen(
+        &self,
+        request: &ListenRequest,
+        backlog: usize,
+        _: &Limits,
+    ) -> Result<Arc<Listener>, Error> {
+        let mut state = self.fabric.lock();
+        let addr = state.bindable(&self.host, &request.addr)?;
+        let host = state.hosts.get_mut(&self.host).expect("the view's host");
+        let port = match request.port {
+            0 => host.ephemeral(tcp_taken)?,
+            port if tcp_taken(host, port) => {
+                return Err(Error::conflict(format!("port {port} is taken")))
+            }
+            port => port,
+        };
+        let listener = Arc::new(Listener::new(
+            Endpoint::new(addr, port).to_string(),
+            false,
+            backlog,
+        ));
+        host.tcp.insert(port, Arc::downgrade(&listener));
+        let (fabric, name, weak) = (
+            Arc::downgrade(&self.fabric),
+            self.host.clone(),
+            Arc::downgrade(&listener),
+        );
+        listener.on_close(Box::new(move || {
+            let Some(fabric) = fabric.upgrade() else {
+                return;
+            };
+            let mut state = fabric.lock();
+            if let Some(host) = state.hosts.get_mut(&name) {
+                if host.tcp.get(&port).is_some_and(|l| l.ptr_eq(&weak)) {
+                    host.tcp.remove(&port);
+                }
+            }
+        }));
+        Ok(listener)
+    }
+
+    fn connect(&self, request: &ConnectRequest, conn: Arc<Conn>, limits: &Limits) {
+        let mut state = self.fabric.lock();
+        let Some((target, addr)) = state.locate(&self.host, &request.to.host) else {
+            return conn.fail(Reason::Unreachable);
+        };
+        let Some(listener) = state.hosts[&target]
+            .tcp
+            .get(&request.to.port)
+            .and_then(Weak::upgrade)
+        else {
+            return conn.fail(Reason::Refused);
+        };
+        let local_addr = if target == self.host {
+            addr.clone()
+        } else {
+            host_addr(&state, &self.host, &addr)
+        };
+        let Ok(port) = state
+            .hosts
+            .get_mut(&self.host)
+            .expect("the view's host")
+            .ephemeral(tcp_taken)
+        else {
+            return conn.fail(Reason::Unreachable);
+        };
+        drop(state);
+        let local = Endpoint::new(local_addr, port).to_string();
+        let remote = Endpoint::new(addr, request.to.port).to_string();
+        let (ours, theirs) = DuplexStream::pair(limits.stream_capacity).expect("positive capacity");
+        let offered = listener.offer(Incoming {
+            stream: theirs,
+            local: remote.clone(),
+            remote: local.clone(),
+            control: None,
+        });
+        match offered {
+            Ok(()) => conn.open(ours, local, Some(remote), None),
+            Err(_) => conn.fail(Reason::Refused),
+        }
+    }
+
+    fn bind(&self, request: &BindRequest, limits: &Limits) -> Result<Arc<Socket>, Error> {
+        let mut state = self.fabric.lock();
+        let addr = state.bindable(&self.host, &request.addr)?;
+        let host = state.hosts.get_mut(&self.host).expect("the view's host");
+        let port = match request.port {
+            0 => host.ephemeral(udp_taken)?,
+            port if udp_taken(host, port) => {
+                return Err(Error::conflict(format!("udp port {port} is taken")))
+            }
+            port => port,
+        };
+        let local = Endpoint::new(addr, port).to_string();
+        let sender = Arc::new(FabricSender {
+            fabric: Arc::downgrade(&self.fabric),
+            host: self.host.clone(),
+            port,
+        });
+        let socket = Arc::new(Socket::new(local, limits.datagram_queue, sender));
+        host.udp.insert(port, Arc::downgrade(&socket));
+        let (fabric, name, weak) = (
+            Arc::downgrade(&self.fabric),
+            self.host.clone(),
+            Arc::downgrade(&socket),
+        );
+        socket.on_close(Box::new(move || {
+            let Some(fabric) = fabric.upgrade() else {
+                return;
+            };
+            let mut state = fabric.lock();
+            if let Some(host) = state.hosts.get_mut(&name) {
+                if host.udp.get(&port).is_some_and(|s| s.ptr_eq(&weak)) {
+                    host.udp.remove(&port);
+                }
+            }
+        }));
+        Ok(socket)
+    }
+}
+
+struct FabricSender {
+    fabric: Weak<Fabric>,
+    host: String,
+    port: u16,
+}
+
+impl Sender for FabricSender {
+    fn send(&self, to: Endpoint, bytes: Vec<u8>) -> DetachedFuture<()> {
+        if let Some(fabric) = self.fabric.upgrade() {
+            let state = fabric.lock();
+            if let Some((target, addr)) = state.locate(&self.host, &to.host) {
+                let from_addr = if target == self.host {
+                    addr
+                } else {
+                    host_addr(&state, &self.host, &addr)
+                };
+                let socket = state.hosts[&target]
+                    .udp
+                    .get(&to.port)
+                    .and_then(Weak::upgrade);
+                drop(state);
+                if let Some(socket) = socket {
+                    socket.deliver(Datagram {
+                        from: Endpoint::new(from_addr, self.port).to_string(),
+                        bytes,
+                    });
+                }
+            }
+        }
+        Box::pin(async { Ok(()) })
+    }
+
+    fn writable(&self) -> DetachedFuture<()> {
+        // Delivery is immediate: there is always room to send.
+        Box::pin(async { Ok(()) })
+    }
+}
+
+// ── MemoryNetwork ───────────────────────────────────────────────────
+
+/// The in-process reference network: the `MemoryStore` of networks.
+///
+/// One host with a loopback interface (`lo`: `127.0.0.1`, `::1`) and any
+/// interfaces configured with [`with_interface`](Self::with_interface). Its
+/// listeners and connectors reach each other over every one of its
+/// addresses; a scripted name table ([`with_name`](Self::with_name)) maps
+/// names onto addresses (a name whose addresses are not this host's is
+/// unreachable). Deterministic: ports, ids and data movement depend only on
+/// the operations issued.
+///
+/// Clones share the network and its handle tables (one view).
+#[derive(Clone)]
+pub struct MemoryNetwork {
+    engine: Arc<Engine>,
+    fabric: Arc<Fabric>,
+}
+
+impl Default for MemoryNetwork {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MemoryNetwork {
+    /// A network with only loopback, and the default [`Limits`].
+    pub fn new() -> Self {
+        Self::with_limits(Limits::default())
+    }
+
+    /// A network with only loopback, bounded by `limits`.
+    pub fn with_limits(limits: Limits) -> Self {
+        let fabric = Arc::new(Fabric::default());
+        fabric
+            .lock()
+            .hosts
+            .insert("memory".into(), Host::new(BTreeMap::from([loopback()])));
+        let engine = Engine::new(
+            FabricBackend {
+                fabric: fabric.clone(),
+                host: "memory".into(),
+            },
+            limits,
+        );
+        Self { engine, fabric }
+    }
+
+    /// Add (or replace) an interface with these addresses.
+    #[must_use]
+    pub fn with_interface<S: Into<String>>(
+        self,
+        name: impl Into<String>,
+        addrs: impl IntoIterator<Item = S>,
+    ) -> Self {
+        let addrs = addrs.into_iter().map(Into::into).collect();
+        self.fabric
+            .lock()
+            .hosts
+            .get_mut("memory")
+            .expect("the memory host")
+            .interfaces
+            .insert(name.into(), addrs);
+        self
+    }
+
+    /// Script a name: `resolve/{name}` reads these addresses, and connects
+    /// and sends to the name reach them.
+    #[must_use]
+    pub fn with_name<S: Into<String>>(
+        self,
+        name: impl Into<String>,
+        addrs: impl IntoIterator<Item = S>,
+    ) -> Self {
+        let addrs = addrs.into_iter().map(Into::into).collect();
+        self.fabric.lock().names.insert(name.into(), addrs);
+        self
+    }
+}
+
+engine_store!(MemoryNetwork);
+
+// ── Switch ──────────────────────────────────────────────────────────
+
+/// A network shared by an assembly's blocks, with no sockets.
+///
+/// Each block gets an [`endpoint`](Self::endpoint) named for it: a full
+/// provider view whose listeners bind the endpoint's own ports. A connect
+/// from any endpoint to `{name}:{port}` pairs a [`DuplexStream`] with that
+/// endpoint's listener; datagrams to `{name}:{port}` reach its socket. An
+/// endpoint reaches itself over loopback too. `resolve/{name}` knows every
+/// endpoint.
+#[derive(Clone, Default)]
+pub struct Switch {
+    fabric: Arc<Fabric>,
+    limits: Limits,
+}
+
+impl Switch {
+    /// An empty switch; endpoints get the default [`Limits`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// An empty switch whose endpoints are each bounded by `limits`.
+    pub fn with_limits(limits: Limits) -> Self {
+        Self {
+            fabric: Arc::default(),
+            limits,
+        }
+    }
+
+    /// The view for the block `name` (a host name: `web`, `db`) in the
+    /// switch's top scope: [`scoped_endpoint("", name)`](Self::scoped_endpoint).
+    pub fn endpoint(&self, name: &str) -> Result<SwitchEndpoint, Error> {
+        self.scoped_endpoint("", name)
+    }
+
+    /// The view for the block `name` of the assembly instance `scope` (a
+    /// path, `""` for the top). Its key — `{scope}/{name}`, or `name` at the
+    /// top — is unique: asking for a live key again is `Conflict`, never a
+    /// shared host. Blocks reach each other by local name only within one
+    /// scope, so two assemblies may each have a `web`. A name with `:`,
+    /// `/`, brackets or whitespace, or a loopback or wildcard spelling, is
+    /// `InvalidArgument`. The key is free again once the view (every clone)
+    /// is dropped.
+    pub fn scoped_endpoint(&self, scope: &str, name: &str) -> Result<SwitchEndpoint, Error> {
+        crate::schema::check_host(name)?;
+        if name.contains(':') || is_local_host(name) || WILDCARD.contains(&name) {
+            return Err(Error::invalid_argument(format!(
+                "'{name}' cannot name a switch endpoint"
+            )));
+        }
+        let key = if scope.is_empty() {
+            name.to_string()
+        } else {
+            format!("{scope}/{name}")
+        };
+        {
+            let mut state = self.fabric.lock();
+            if state.hosts.contains_key(&key) {
+                return Err(Error::conflict(format!(
+                    "the switch already has an endpoint '{key}'"
+                )));
+            }
+            let mut host = Host::new(BTreeMap::from([
+                loopback(),
+                ("switch".to_string(), vec![name.to_string()]),
+            ]));
+            host.scope = Some(scope.to_string());
+            state.hosts.insert(key.clone(), host);
+            state
+                .scoped
+                .insert((scope.to_string(), name.to_string()), key.clone());
+        }
+        let engine = Engine::new(
+            FabricBackend {
+                fabric: self.fabric.clone(),
+                host: key,
+            },
+            self.limits.clone(),
+        );
+        Ok(SwitchEndpoint {
+            engine,
+            name: name.to_string(),
+        })
+    }
+
+    /// The endpoint keys, sorted.
+    pub fn endpoints(&self) -> Vec<String> {
+        self.fabric.lock().hosts.keys().cloned().collect()
+    }
+}
+
+/// One block's view of a [`Switch`]. Clones share the view.
+#[derive(Clone)]
+pub struct SwitchEndpoint {
+    engine: Arc<Engine>,
+    name: String,
+}
+
+impl SwitchEndpoint {
+    /// The endpoint's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
+engine_store!(SwitchEndpoint);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use structfs_core_store::{path, DetachedReader, DetachedWriter, Path, Record};
+
+    async fn write<S: DetachedWriter>(s: &mut S, p: &str, v: Value) -> Result<Path, Error> {
+        s.write_detached(&Path::parse(p).unwrap(), Record::parsed(v))
+            .await
+    }
+
+    async fn read<S: DetachedReader>(s: &mut S, p: &str) -> Option<Value> {
+        s.read_detached(&Path::parse(p).unwrap())
+            .await
+            .unwrap()
+            .map(|r| r.as_value().unwrap().clone())
+    }
+
+    fn listen(port: i64) -> Value {
+        crate::schema::map([("port", Value::from(port))])
+    }
+
+    fn connect(to: &str) -> Value {
+        crate::schema::map([("to", Value::from(to))])
+    }
+
+    async fn state<S: DetachedReader>(s: &mut S, conn: &Path) -> Value {
+        read(s, &format!("{conn}/state")).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn interfaces_and_names_are_configurable() {
+        let mut net = MemoryNetwork::new()
+            .with_interface("eth0", ["10.0.0.2"])
+            .with_name("db", ["10.0.0.2"])
+            .with_name("far", ["10.9.9.9"]);
+        assert_eq!(
+            read(&mut net, "interfaces/eth0/addrs/0").await,
+            Some(Value::from("10.0.0.2"))
+        );
+        assert_eq!(
+            read(&mut net, "interfaces/lo/mtu").await,
+            Some(Value::Integer(65_536))
+        );
+        assert_eq!(
+            read(&mut net, "resolve/db/addrs/0").await,
+            Some(Value::from("10.0.0.2"))
+        );
+        // An address is not a path component, so it is spelled encoded.
+        let spelled = structfs_core_store::PathComponent::encode("10.0.0.2");
+        assert!(read(&mut net, &format!("resolve/{spelled}"))
+            .await
+            .is_some());
+        assert_eq!(read(&mut net, "resolve/nowhere").await, None);
+        assert_eq!(
+            read(&mut net, "resolve/_N_plain").await,
+            None,
+            "a non-canonical spelling names nothing"
+        );
+
+        // `db` is this host: a listener on eth0 is reachable through it.
+        write(
+            &mut net,
+            "tcp/listen",
+            crate::schema::map([
+                ("port", Value::from(5432i64)),
+                ("addr", Value::from("10.0.0.2")),
+            ]),
+        )
+        .await
+        .unwrap();
+        let conn = write(&mut net, "tcp/connect", connect("db:5432"))
+            .await
+            .unwrap();
+        assert_eq!(state(&mut net, &conn).await, Value::from("open"));
+        assert_eq!(
+            read(&mut net, &format!("{conn}/remote")).await,
+            Some(Value::from("10.0.0.2:5432"))
+        );
+        let far = write(&mut net, "tcp/connect", connect("far:1"))
+            .await
+            .unwrap();
+        assert_eq!(state(&mut net, &far).await, Value::from("failed"));
+        assert_eq!(
+            read(&mut net, &format!("{far}/reason")).await,
+            Some(Value::from("unreachable"))
+        );
+        // Only local addresses bind.
+        let bad = write(
+            &mut net,
+            "tcp/listen",
+            crate::schema::map([
+                ("port", Value::from(1i64)),
+                ("addr", Value::from("10.9.9.9")),
+            ]),
+        )
+        .await;
+        assert!(matches!(bad, Err(Error::InvalidArgument { .. })));
+        let local = write(
+            &mut net,
+            "tcp/listen",
+            crate::schema::map([
+                ("port", Value::from(2i64)),
+                ("addr", Value::from("localhost")),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read(&mut net, &format!("{local}/local")).await,
+            Some(Value::from("127.0.0.1:2"))
+        );
+    }
+
+    #[tokio::test]
+    async fn ephemeral_ports_skip_taken_ones_and_closed_ports_free() {
+        let mut net = MemoryNetwork::new();
+        let fixed = write(&mut net, "tcp/listen", listen(49_152)).await.unwrap();
+        let auto = write(&mut net, "tcp/listen", listen(0)).await.unwrap();
+        assert_eq!(
+            read(&mut net, &format!("{auto}/local")).await,
+            Some(Value::from("0.0.0.0:49153"))
+        );
+        assert!(matches!(
+            write(&mut net, "tcp/listen", listen(49_152)).await,
+            Err(Error::Conflict { .. })
+        ));
+        write(&mut net, &fixed.to_string(), Value::Null)
+            .await
+            .unwrap();
+        write(&mut net, "tcp/listen", listen(49_152)).await.unwrap();
+
+        let mut host = Host::new(BTreeMap::from([loopback()]));
+        host.next_ephemeral = *EPHEMERAL_PORTS.end();
+        assert_eq!(host.ephemeral(|_, _| false).unwrap(), 65_535);
+        assert_eq!(host.next_ephemeral, 49_152, "wraps");
+        assert!(matches!(
+            host.ephemeral(|_, _| true),
+            Err(Error::ResourceLimit { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_full_backlog_refuses_and_dropping_a_view_frees_its_ports() {
+        let switch = Switch::new();
+        let mut web = switch.endpoint("web").unwrap();
+        let mut client = switch.endpoint("client").unwrap();
+        write(
+            &mut web,
+            "tcp/listen",
+            crate::schema::map([("port", Value::from(80i64)), ("backlog", Value::from(1i64))]),
+        )
+        .await
+        .unwrap();
+        let first = write(&mut client, "tcp/connect", connect("web:80"))
+            .await
+            .unwrap();
+        assert_eq!(state(&mut client, &first).await, Value::from("open"));
+        assert_eq!(
+            read(&mut client, &format!("{first}/local")).await,
+            Some(Value::from("client:49152"))
+        );
+        let second = write(&mut client, "tcp/connect", connect("web:80"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&mut client, &format!("{second}/reason")).await,
+            Some(Value::from("refused"))
+        );
+        // Datagrams carry the sender's switch address.
+        let sock = write(&mut web, "udp/bind", listen(53)).await.unwrap();
+        let out = write(&mut client, "udp/bind", listen(0)).await.unwrap();
+        write(
+            &mut client,
+            &format!("{out}/send"),
+            crate::schema::map([("to", Value::from("web:53")), ("bytes", Value::from("q"))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read(&mut web, &format!("{sock}/recv/from")).await,
+            None,
+            "recv is consumed whole, not navigated"
+        );
+        // Unknown destinations drop.
+        write(
+            &mut client,
+            &format!("{out}/send"),
+            crate::schema::map([
+                ("to", Value::from("nowhere:53")),
+                ("bytes", Value::from("q")),
+            ]),
+        )
+        .await
+        .unwrap();
+
+        drop(web);
+        let mut web = switch.endpoint("web").unwrap();
+        write(&mut web, "tcp/listen", listen(80)).await.unwrap();
+        write(&mut web, "udp/bind", listen(53)).await.unwrap();
+        assert_eq!(switch.endpoints(), vec!["client".to_string(), "web".into()]);
+        assert_eq!(web.name(), "web");
+        for bad in ["", "a:b", "localhost", "0.0.0.0", "a b"] {
+            assert!(switch.endpoint(bad).is_err(), "{bad}");
+        }
+        assert!(matches!(
+            write(&mut web, "udp/bind", listen(53)).await,
+            Err(Error::Conflict { .. })
+        ));
+        let _ = path!("");
+    }
+
+    /// Endpoint keys are unique; names resolve within one scope only, so
+    /// two assemblies' `web`s are two hosts; loopback aliases stay home.
+    #[tokio::test]
+    async fn scoped_endpoints_are_unique_and_names_stay_in_their_scope() {
+        let switch = Switch::new();
+        let mut a_web = switch.scoped_endpoint("a", "web").unwrap();
+        let mut a_db = switch.scoped_endpoint("a", "db").unwrap();
+        let mut b_web = switch.scoped_endpoint("a/b", "web").unwrap();
+        assert!(matches!(
+            switch.scoped_endpoint("a", "web"),
+            Err(Error::Conflict { .. })
+        ));
+        assert_eq!(switch.endpoints(), ["a/b/web", "a/db", "a/web"]);
+        write(&mut a_web, "tcp/listen", listen(80)).await.unwrap();
+        write(&mut b_web, "tcp/listen", listen(81)).await.unwrap();
+        // `db` reaches its own scope's `web` (on 80), not the nested one's.
+        let to_a = write(&mut a_db, "tcp/connect", connect("web:80"))
+            .await
+            .unwrap();
+        assert_eq!(state(&mut a_db, &to_a).await, Value::from("open"));
+        let to_b = write(&mut a_db, "tcp/connect", connect("web:81"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&mut a_db, &format!("{to_b}/reason")).await,
+            Some(Value::from("refused"))
+        );
+        assert!(read(&mut a_db, "resolve/web").await.is_some());
+        assert!(read(&mut b_web, "resolve/db").await.is_none());
+        let Some(Value::Map(names)) = read(&mut b_web, "resolve").await else {
+            panic!("resolve is a map")
+        };
+        assert!(names.contains_key("web") && !names.contains_key("db"));
+        // Every loopback spelling is the endpoint itself.
+        for alias in ["127.0.0.2:80", "0.0.0.0:80", "a.localhost:80"] {
+            let conn = write(&mut a_web, "tcp/connect", connect(alias))
+                .await
+                .unwrap();
+            assert_eq!(
+                state(&mut a_web, &conn).await,
+                Value::from("open"),
+                "{alias}"
+            );
+        }
+        // A dropped view frees its key.
+        drop(b_web);
+        switch.scoped_endpoint("a/b", "web").unwrap();
+    }
+
+    #[test]
+    fn a_dropped_fabric_leaves_closers_and_senders_inert() {
+        let fabric = Arc::new(Fabric::default());
+        fabric
+            .lock()
+            .hosts
+            .insert("h".into(), Host::new(BTreeMap::from([loopback()])));
+        let backend = FabricBackend {
+            fabric: fabric.clone(),
+            host: "h".into(),
+        };
+        let listener = backend
+            .listen(
+                &ListenRequest::from_value(&listen(1)).unwrap(),
+                1,
+                &Limits::default(),
+            )
+            .unwrap();
+        let socket = backend
+            .bind(
+                &BindRequest::from_value(&listen(1)).unwrap(),
+                &Limits::default(),
+            )
+            .unwrap();
+        drop(backend);
+        drop(fabric);
+        listener.close();
+        socket.close();
+        let sent = crate::util::block_on(socket.sender.send(Endpoint::new("h", 1), vec![1]));
+        assert!(sent.is_ok());
+    }
+}

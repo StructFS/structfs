@@ -26,6 +26,9 @@ packages/
 │                     # headless interactive sessions)
 ├── http/             # HTTP client stores for StructFS
 ├── sys/              # OS primitives exposed through StructFS paths
+├── net/              # The structfs.network profile: TCP/UDP as stores
+│                     # (MemoryNetwork, Switch, Policy, Union, conformance;
+│                     # host Edge with `edge`)
 ├── repl/             # Interactive REPL for StructFS (the `structfs` binary)
 └── structfs/         # Feature-selectable library facade over the crates above
 
@@ -132,10 +135,39 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   per-`Principal` confinement, per-principal and global handle/fault budgets,
   and random ids via `HandleConfig`; with `runtime`, the call context, ageing
   and owner-supervised cleanup (`close` + `join` registered with the owner).
-  Also bounded consuming byte streams (`DuplexStream`), lost-wakeup-proof
+  Also bounded consuming byte streams (`DuplexStream`; `try_read`/`try_write`
+  never park, `finish` is a graceful close), lost-wakeup-proof
   parking (`Gate`), and cancellation that fails reads but not writes
   (`CancelToken`); certified by `handles::conformance`. State's outstanding
   handles are a `HandleStore`
+- **Network profile** (`structfs-net`, facade `network`/`network-edge`):
+  `tcp/listen`, `tcp/connect` and `udp/bind` writes return handle paths
+  (`tcp/listeners/{id}`, `tcp/conns/{id}`, `udp/sockets/{id}`; listings are
+  id → `Reference`); nothing parks except `ready` paths (`accept`,
+  `rx/{max}`, `recv` answer absent instead), and `tx` is the whole chunk or
+  `Overloaded`. Every provider is a `DetachedStore` over `DuplexStream`
+  connections: `MemoryNetwork` (reference), `Switch::endpoint(name)` (an
+  assembly's blocks), `Edge` (host sockets), and the `Policy<N>` (links,
+  allowlist, publication) and `Union<A, B>` combinators, plus `Resume<N>`
+  (guest ids across a seek handoff: conns read `reset`, listeners re-bind
+  or read `lost`); `structfs_net::conformance::check_network` certifies
+  them. `meta` serves `{readable, writable, blocking, consuming, class}`
+  per path template (isotope/spec/15)
+- **fw's network grant** (`featherweight::network`): an assembly that
+  imports `$net` and wires `web:/services/network -> $net` gets an
+  *instanced* import (`instanced_host_store`: one store per wired block,
+  which then starts eagerly) — `Resume(Union(switch.endpoint(block),
+  Policy(Edge)))`, one `Switch` per run. `-p/--publish
+  [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` and `--allow-connect
+  [BLOCK=]HOST:PORT` build each block's policy; `--replay` mounts
+  `network::unmounted()`; `--memory-limit BYTES` raises both wasm
+  bindings' 64 MiB ceiling. Seek tolerates prefix writes into a
+  `resumable_host_store` (runtime `SeekResume` hook) and re-arms the
+  prefix's watches and timers at the handoff. Endpoints are
+  `Switch::scoped_endpoint(scope, block)` (unique, names scoped per
+  assembly); `BLOCK` is a path from the top assembly; loopback is always
+  the block's own (`is_local_host`); a stopped block's view is released
+  (`Release`, via `SeekResume::stopped`)
 - **Page envelope**: `structfs_service::Page<T, C>` (`items`/`next`/`done`)
   for every paged read — `OwnedTail`, state snapshots and changes
 - **Isotope runtime** (`featherweight/`): blocks serve stores via the

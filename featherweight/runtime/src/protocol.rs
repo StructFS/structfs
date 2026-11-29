@@ -70,6 +70,14 @@ pub enum EventEnvelope {
     Signal { name: String, data: Value },
     /// A timer the block registered has fired.
     Timer { tag: Value },
+    /// A watch the block armed at `iso/watches` fired: the watched path
+    /// became ready, or — with `error`, the spec 07 error map — its read
+    /// failed and the watch is gone.
+    Ready {
+        tag: Value,
+        path: Path,
+        error: Option<Value>,
+    },
     /// An event with an op this decoder doesn't know; per spec, ignore it.
     Unknown(Value),
 }
@@ -100,6 +108,18 @@ impl EventEnvelope {
             }),
             Some(Value::String(op)) if op == "timer" => Ok(EventEnvelope::Timer {
                 tag: map.get("tag").cloned().unwrap_or(Value::Null),
+            }),
+            Some(Value::String(op)) if op == "ready" => Ok(EventEnvelope::Ready {
+                tag: map.get("tag").cloned().unwrap_or(Value::Null),
+                path: match map.get("path") {
+                    Some(Value::String(path)) => Path::parse(path)?,
+                    _ => {
+                        return Err(Error::invalid_argument(
+                            "protocol event: ready missing path",
+                        ))
+                    }
+                },
+                error: map.get("error").cloned(),
             }),
             _ => Ok(EventEnvelope::Unknown(value.clone())),
         }
@@ -629,10 +649,23 @@ pub(crate) mod tests {
             let err = RequestEnvelope::from_value(request).unwrap_err();
             assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
         }
-        for event in [Value::from(1i64), map(&[("op", "signal")])] {
+        for event in [
+            Value::from(1i64),
+            map(&[("op", "signal")]),
+            map(&[("op", "ready"), ("tag", "t")]),
+        ] {
             let err = EventEnvelope::from_value(&event).unwrap_err();
             assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
         }
+        assert_eq!(
+            EventEnvelope::from_value(&map(&[("op", "ready"), ("tag", "t"), ("path", "a/ready")]))
+                .unwrap(),
+            EventEnvelope::Ready {
+                tag: Value::from("t"),
+                path: Path::parse("a/ready").unwrap(),
+                error: None,
+            }
+        );
     }
 
     #[test]

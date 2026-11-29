@@ -7,7 +7,7 @@
 //! to its store — holds the same `Arc<BlockCell>`. Embedders and native
 //! blocks see it only through the read-only [`BlockView`].
 //!
-//! The mailbox (requests, signals, timers, response correlation) lives in
+//! The mailbox (requests, signals, timers, watches, response correlation) lives in
 //! `mailbox`; the embedder-facing view in `view`.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -167,7 +167,8 @@ pub(crate) struct BlockCell {
     /// Cancelled on immediate shutdown: fails the block's parked reads.
     pub(crate) cancel: CancelToken,
     pub(crate) usage: crate::ExecutionMeter,
-    /// Signals and outstanding timers share this bounded instance budget.
+    /// Signals, outstanding timers and armed watches share this bounded
+    /// instance budget.
     pub(crate) events: Arc<crate::CallBudget>,
     /// Bounds responses retained before callers consume them.
     pub(crate) replies: Arc<crate::CallBudget>,

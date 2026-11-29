@@ -87,9 +87,11 @@ onMessage(async (init) => {
     const config: BlockStoreConfig = {
       args: init.args,
       env: init.env,
-      mailbox: () => {
-        const value = channel.receive();
-        post({ type: "taken" });
+      // Parks until a request arrives, or — with a watch armed — until
+      // its deadline (undefined: nothing arrived).
+      mailbox: (timeoutMs) => {
+        const value = channel.receive(timeoutMs);
+        if (value !== undefined) post({ type: "taken" });
         return value;
       },
       onResponse: (id, value) => post({ type: "response", id, value }),

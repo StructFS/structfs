@@ -119,6 +119,35 @@ change observable behaviour.
   `MAX_SLEEP`; `EnvStore::{isolated, from_vars, allowlisted, share, vars,
   var, reads_process_environment}`, `ProcStore::rooted(env)`,
   `SysStore::confined(fs, env)`, `FsStore::with_max_results`.
+- net (new crate `structfs-net`): the `structfs.network` profile (Isotope
+  spec 15) — TCP and UDP as a granted store (`tcp/listen`, `tcp/connect`,
+  `tcp/listeners/{id}`, `tcp/conns/{id}/{rx/{max},tx,shutdown,ready/*,options/*}`,
+  `udp/bind`, `udp/sockets/{id}/{recv,send,ready/*}`, `resolve`,
+  `interfaces`, `docs`, `meta` with `class` per template); nothing parks
+  except `ready` paths. Providers `MemoryNetwork` (deterministic reference),
+  `Switch`/`SwitchEndpoint` (one network per assembly, endpoints by block
+  name), `Edge`/`EdgeConfig` (feature `edge`: host sockets through Tokio),
+  and the combinators `Policy` (links, outbound allowlist, publication,
+  listen rules), `Union` (links first, then the other side) and `Resume`
+  (stable handle ids across a seek handoff: connections read `reset`,
+  listeners and sockets re-bind or read `lost`); `conformance::check_network`
+  certifies any provider. Portable without `edge` (builds for wasm32). The
+  edge applies every option (`nodelay`, `keepalive`, `rcvbuf`, `sndbuf`,
+  `linger`) to the host socket through `socket2`. Resolution never parks
+  (`resolve/{name}` is absent while a lookup runs; `resolve/{name}/ready`
+  is watchable; the edge caches answers, bounded); `Policy` forwards
+  lookups only for names its allow rules admit. `is_local_host`: every
+  loopback and unspecified spelling stays on a `Union`'s first side and
+  never matches a `Policy` wildcard (`EdgeConfig::without_host_loopback`
+  refuses them at the edge). An unpublished UDP bind through a `Policy`
+  is an ephemeral inner socket answering only where it sent, so UDP
+  reaches the edge through a `Union`; edge sends take address literals.
+  `Switch::scoped_endpoint` (unique keys, names scoped per assembly; a
+  duplicate is `Conflict`); `Release` on every provider and combinator;
+  `EdgeConfig::with_close_drain` bounds a closed connection's flush;
+  `Policy::publish` refuses a guest port twice; `Resume` learns ports and
+  addresses from field and `ready` reads; `Union` mints listener and socket
+  ids per collection.
 - repl: `mounts` and `ls` commands; `{"type":"local"}` (persisted JSON file)
   and `{"type":"http"}` (`HttpClientStore`) mounts; nested register writes
   (`write @reg/child v`); `EditMode`, chosen by flag > `STRUCTFS_EDIT_MODE` >
@@ -132,7 +161,8 @@ change observable behaviour.
   implemented outside the crate.
 - structfs facade: the portable `service` feature (handles and `Page`)
   beside the native `service-runtime`, and the portable `net` feature (HTTP
-  schema, no reqwest).
+  schema, no reqwest); `network` (`structfs-net`, portable) and
+  `network-edge` (with the host edge).
 - featherweight-runtime: frozen `RuntimeConfig` (`RuntimeConfig::new(handle)`,
   `with_*`, `register_*`, then `Runtime::new(config)`), including
   `with_core_engine` to share one engine across runtimes; read-only
@@ -159,6 +189,34 @@ change observable behaviour.
   on a nested block were silently ignored. A nested block's non-default
   `config`, `failure`, `serialization`, `hash`, `env`, `args`, `stdio` or
   `spawn`, also ignored before, is now refused.
+- featherweight-runtime: `iso/watches` (spec 09, *Watches*). `write
+  iso/watches {path, tag}` arms a one-shot watch on a `ready` /
+  `ready/{interest}` path (or `iso/time/after/{ms}`), read through the
+  block's own namespace; when the read returns the mailbox delivers
+  `{"op": "ready", tag, path}` (`BlockEvent::Ready`,
+  `protocol::EventEnvelope::Ready`), with `error` if it failed. Arming
+  reserves an event (`Overloaded` past the budget); `write
+  iso/watches/{id} null` cancels and refunds; shutdown and the end of the
+  run cancel. Refused under `Determinism::Simulation`, like timers; under
+  replay events come from the transcript. A target that reads absent
+  fails the watch `not_found`; the reservation covers a bounded error
+  envelope (`{type, message, retryable}`, message truncated to 256 bytes).
+  `SeekResume::stopped` releases an instanced resumable mount when its
+  block stops. Every `iso/meta` descriptor
+  gains `consuming`, and `timers` now reads as `readable`.
+- featherweight-runtime: instanced imports (`instanced_host_store`,
+  `ImportInstancer`): each block wired to the import — through nested
+  assemblies' bindings too — gets its own store, made for it by block name
+  and transcript key (once, however many prefixes the block wires it at),
+  and starts eagerly with its assembly (spec 05, *Lazy Startup*). Resumable mounts (`resumable_host_store`, `SeekResume`,
+  `Replayed`): a seek's prefix may write into one — the provider is shown
+  every replayed operation beneath it, payloads included, and reconciles at
+  the handoff — where any other peer write still refuses the seek (spec 12,
+  *Seek*). A seek's handoff re-arms every timer and watch its prefix left
+  armed (neither fired, its event read, nor cancelled) under the ids the
+  block holds, after resumable mounts reconcile, and numbers new ones past
+  the prefix's; previously they were silently lost, and new ids restarted
+  at 0.
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),
@@ -166,8 +224,43 @@ change observable behaviour.
   `MemFiles::with_max_file_size`; `errno::FBIG` (22), `errno::NOSPC` (51)
   and `errno::OVERFLOW` (61); `OpenFlags::with_{read,write,create,truncate,append}`.
 - featherweight-guest: `sdk::status` constants.
+- fw: the network. An assembly that imports `$net` (`net: ...` under
+  `imports`, wired as `web:/services/network -> $net`) gets one switch for
+  its blocks, each block's view `Resume(Union(switch endpoint, Policy(Edge)))`
+  (`featherweight::network::NetworkGrant`); `-p/--publish
+  [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` (ADDR defaults to 127.0.0.1, BLOCK to
+  the public block) and `--allow-connect [BLOCK=]HOST:PORT` set each block's
+  policy; with neither, blocks reach only each other. `--replay` mounts the
+  network unmounted (no sockets, no published ports); `--seek` hands off
+  with spec 15's rule. `--memory-limit BYTES` (K/M/G suffixes) raises the
+  per-store linear-memory ceiling of both wasm bindings from 64 MiB. Each
+  block's switch endpoint is keyed by its path and scoped to its assembly
+  instance (same-named nested blocks stay apart); `BLOCK=` names a path
+  from the top assembly (`svc/web=`) validated against the blocks that
+  receive `$net` (`network::networked_blocks`), unqualified `-p` is the
+  top public block's alone, and a guest port published twice, overlapping
+  host addresses or a loopback `--allow-connect` are usage errors. The
+  edge never reaches host loopback, every `local` reads with the block's
+  own name, and a networked block that stops releases its view (its
+  published ports free at once). `NetworkGrant::import` takes the top
+  assembly's name and `check` its base directory.
 - browser host: `block-store.ts` (`createBlockStore`, the store
   construction the worker uses), `preambleProfile`, `canonicalText`.
+- browser host: `iso/watches` on `iso/time/after/{ms}` (the only target a
+  host with nothing wired can wait on; other `ready` paths are unwired),
+  with the native arm, listing, readback, cancel, one-shot `ready` events
+  and refusal messages; the mailbox parks no longer than the next watch's
+  deadline (`IsoStoreOptions.mailbox` takes an optional timeout,
+  `ChannelReceiver.receive(timeoutMs)`). `consuming` on every `iso/meta`
+  descriptor, matching the native surface; the parity fixture arms,
+  reads back, refuses and cancels watches. No network: the host runs one
+  block with nothing wired (README).
+- Isotope spec: chapter 15, the network profile (paths, rules, states,
+  errors, providers and composition, determinism classes, the seek rule);
+  spec 12's seek admits resumable mounts; spec 13 points at it instead of
+  prescribing no network manager; spec 05 starts blocks granted an
+  instanced provider eagerly; `docs/patterns/meta.md` documents the
+  descriptor `class` field.
 - namecode: `encode_forced`, `is_encoded`, `DecodeError::NonCanonical`; CLI
   `decode --strict` (the library's `decode` behaviour), accepted in any
   position, with `--` ending options.

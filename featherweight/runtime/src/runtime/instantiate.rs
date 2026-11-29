@@ -58,6 +58,9 @@ struct Prepared {
     /// order.
     children: Vec<(String, Prepared)>,
     public: Arc<BlockCell>,
+    /// This level's blocks wired to an instanced import: they start with
+    /// the assembly (filled in by `register`).
+    eager: Vec<Arc<BlockCell>>,
     provider_owner: structfs_service::Owner,
     spawned: super::SpawnedChildren,
 }
@@ -453,6 +456,7 @@ impl RuntimeInner {
             keys,
             children,
             public,
+            eager: Vec::new(),
             provider_owner,
             spawned: Arc::default(),
         })
@@ -518,12 +522,42 @@ impl RuntimeInner {
                 let store = ReadOnly::new(MemoryStore::with_root(config.clone()));
                 entries.push((path!("config"), Target::Store(host_store(store))));
             }
+            let mut eager = false;
+            // One instance per import per block: a block wired to an
+            // instanced import at two prefixes holds one view at both.
+            let mut instances: HashMap<&str, HostStore> = HashMap::new();
+            let mut owned: Vec<HostStore> = Vec::new();
             for wire in def.wiring.iter().filter(|w| w.block == name) {
                 let target = match &wire.target {
                     WireTarget::Block(target_name) => Target::Block(cells[target_name].clone()),
-                    WireTarget::Import(name) => Target::Store(import(name)?),
+                    WireTarget::Import(import_name) => {
+                        if let Some(store) = instances.get(import_name.as_str()) {
+                            Target::Store(store.clone())
+                        } else {
+                            // An instanced import makes this block its own
+                            // instance, and the block starts eagerly.
+                            let (store, instanced) = import(import_name)?
+                                .instance_for(&name, &prepared.keys[&name])
+                                .map_err(|e| {
+                                    RuntimeError::assembly(format!(
+                                        "import '${import_name}' for block '{name}' of \
+                                         assembly '{}': {e}",
+                                        def.name
+                                    ))
+                                })?;
+                            eager |= instanced;
+                            if instanced {
+                                owned.push(store.clone());
+                            }
+                            instances.insert(import_name, store.clone());
+                            Target::Store(store)
+                        }
+                    }
                 };
                 entries.push((wire.prefix.clone(), target));
+            }
+            if eager {
+                prepared.eager.push(cell.clone());
             }
 
             self.ctx.lock_blocks().insert(
@@ -531,7 +565,7 @@ impl RuntimeInner {
                 Arc::new(BlockRuntime {
                     cell,
                     driver,
-                    wiring: Arc::new(WiringTable::new(entries)),
+                    wiring: Arc::new(WiringTable::new(entries).owning(owned)),
                     provider_owner: prepared.provider_owner.handle(),
                     siblings: siblings.clone(),
                     env: Arc::new(block_def.env.clone()),
@@ -552,13 +586,19 @@ impl RuntimeInner {
     /// the same deterministic order a depth-first walk of the definition
     /// gives.
     ///
-    /// The public block starts eagerly; everything else is lazy — except
+    /// The public block starts eagerly, and so does every block wired to an
+    /// instanced import; everything else is lazy — except
     /// under simulation, where every block starts at once: autonomous
     /// blocks are what concurrency means, and the seeded schedule needs
     /// them all in the runnable set from the top.
     fn start(self: &Arc<Self>, prepared: &Prepared) -> Result<()> {
         for (_, child) in &prepared.children {
             self.start(child)?;
+        }
+        // Blocks bound to an instanced import (a network) may be reached
+        // through it, which lazy startup cannot see: they start first.
+        for cell in &prepared.eager {
+            self.ctx.ensure_started(cell)?;
         }
         self.ctx.ensure_started(&prepared.public)?;
         if self.ctx.turnstile().is_some() {

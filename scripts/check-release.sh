@@ -22,8 +22,11 @@ RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-state --no-default-features --n
 RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-http --no-default-features --no-deps --locked --offline
 RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-http --no-default-features --features streaming --no-deps --locked --offline
 RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-http --no-deps --locked --offline
+RUSTDOCFLAGS='-D warnings' cargo doc -p structfs-net --no-default-features --no-deps --locked --offline
+# The network profile's portable core must build without the host edge.
+cargo check -p structfs-net --no-default-features --locked --offline --target wasm32-unknown-unknown
 # Avoid workspace feature unification hiding missing feature dependencies.
-for feature in '' async typed persist net net-blocking net-streaming os service service-runtime state full; do
+for feature in '' async typed persist net net-blocking net-streaming os service service-runtime state network network-edge full; do
     if [[ -z "$feature" ]]; then
         cargo check -p structfs --no-default-features --locked --offline
     else

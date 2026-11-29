@@ -102,6 +102,9 @@ The Isotope specification defines:
 10. **The WASI Tower** — The Block ABI, and WASI as shims above it (see `10-wasi-tower.md`)
 11. **The Core-Wasm Binding** — The SDK binding: the Block ABI on plain wasm modules (see `11-core-wasm-binding.md`)
 12. **Determinism and Replay** — Determinism classes, transcripts (record/replay), virtual providers, checkpoints; two orthogonal optional features (see `12-determinism.md`)
+13. **Embedding** — Hosting, admission, capability discovery and service schemas (see `13-embedding.md`)
+14. **Application Capability Profiles** — State, operations, streams, interactive sessions, configuration (see `14-capability-profiles.md`)
+15. **The Network Profile** — TCP and UDP as a granted store: providers, composition, seek handoff (see `15-network.md`)
 
 ## Non-Goals
 

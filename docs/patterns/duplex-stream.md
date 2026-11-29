@@ -19,8 +19,21 @@ of a pending operation transfers nothing. A successful operation is not undone b
 later cancellation. Queue capacity bounds retained data, not buffers owned by
 callers waiting to write; hosts must also bound concurrent operations and handles.
 
-Readiness is advisory and reports readable/writable bytes, EOF, write-closed and
-closed flags (the `closed` key was named `released` before 0.5). A readiness wait takes read/write interests and a cancellation
+`finish()` is the graceful close a socket `close` wants: transmit ends as with
+`shutdown_write()` (the peer still drains what was queued, then reads EOF),
+receive is torn down, and dropping the finished endpoint no longer discards the
+peer's unread bytes.
+
+`try_read(max)` and `try_write(bytes)` never park: `try_read` answers `None`
+when nothing has arrived yet (and empty bytes exactly at EOF); `try_write`
+moves the whole chunk or, when it exceeds the room available now, nothing
+(`Overloaded`).
+
+Readiness is advisory and reports readable/writable bytes (`readable_bytes`,
+`writable_bytes`: what a read returns and a write accepts now), EOF,
+write-closed, closed and reset flags (the `closed` key was named `released`
+before 0.5; `reset` means this end's receive was torn down and its queued bytes
+discarded, which a peer's `finish()` does not do). A readiness wait takes read/write interests and a cancellation
 token. Use `select!` to multiplex it with control events, and prefer cancellation
 when multiple branches are ready. There is no thread per connection.
 

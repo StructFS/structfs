@@ -24,8 +24,8 @@
 //!
 //! What simulation does not cover, by construction: host-driven
 //! operations (an embedder calling into the assembly is external
-//! input), blocking host stdio, `iso/timers` (refused under
-//! simulation), and `proc/outstanding/{id}/wait`. A simulated assembly
+//! input), blocking host stdio, `iso/timers` and `iso/watches` (refused
+//! under simulation), and `proc/outstanding/{id}/wait`. A simulated assembly
 //! should be self-driving.
 
 use std::collections::{BTreeMap, BTreeSet};

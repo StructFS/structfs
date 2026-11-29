@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { SeededSources } from "../determinism.ts";
-import { IsoStore } from "../iso-store.ts";
+import { IsoStore, sleepSync } from "../iso-store.ts";
 import { RawJson, status, StoreError } from "../structfs-host.ts";
 
 const refused = (code: number, message: string) => (error: unknown) =>
@@ -74,6 +74,94 @@ test("non-iso paths are unwired; unknown iso paths are absent", () => {
   );
   assert.equal(iso.read("iso/nonexistent"), undefined);
   assert.equal(iso.read("iso/time/never"), undefined);
+});
+
+test("a time/after watch fires once, in deadline order, from the batch mailbox", () => {
+  const iso = new IsoStore();
+  assert.equal(
+    iso.write("iso/watches", { path: "iso/time/after/40", tag: "late" }),
+    "iso/watches/0",
+  );
+  assert.equal(
+    iso.write("iso/watches", { path: "iso/time/after/10", tag: "early" }),
+    "iso/watches/1",
+  );
+  iso.write("iso/watches", { path: "iso/time/after/5", tag: "cancelled" });
+  iso.write("iso/watches/2", null);
+  const queued = iso.enqueue("read", "x");
+  // A queued request comes first: nothing is due yet.
+  assert.equal(
+    (iso.read("iso/server/requests") as { respond_to: string }).respond_to,
+    `iso/server/responses/${queued}`,
+  );
+  const start = performance.now();
+  assert.deepEqual(iso.read("iso/server/requests"), {
+    op: "ready",
+    path: "iso/time/after/10",
+    tag: "early",
+  });
+  assert.ok(performance.now() - start >= 5, "parked for the deadline");
+  assert.deepEqual(iso.read("iso/watches"), {
+    "0": { path: "iso/time/after/40", tag: "late" },
+  });
+  assert.deepEqual(iso.read("iso/server/requests"), {
+    op: "ready",
+    path: "iso/time/after/40",
+    tag: "late",
+  });
+  assert.ok(performance.now() - start >= 35);
+  // One-shot: gone, and the drained batch mailbox shuts down.
+  assert.deepEqual(iso.read("iso/watches"), {});
+  assert.equal(iso.read("iso/watches/0"), undefined);
+  assert.equal(iso.read("iso/server/requests"), null);
+});
+
+test("a custom mailbox waits no longer than the next watch", () => {
+  const timeouts: (number | undefined)[] = [];
+  let request: unknown = undefined;
+  const iso = new IsoStore({
+    mailbox: (timeoutMs) => {
+      timeouts.push(timeoutMs);
+      if (request !== undefined) return request;
+      if (timeoutMs !== undefined) sleepSync(timeoutMs);
+      return undefined;
+    },
+  });
+  iso.write("iso/watches", { path: "iso/time/after/20", tag: 7 });
+  assert.deepEqual(iso.read("iso/server/requests"), {
+    op: "ready",
+    path: "iso/time/after/20",
+    tag: 7,
+  });
+  assert.ok(timeouts.length >= 1 && timeouts.every((t) => t !== undefined && t <= 20));
+  // With nothing armed the mailbox parks without a timeout.
+  request = { op: "read" };
+  timeouts.length = 0;
+  assert.deepEqual(iso.read("iso/server/requests"), { op: "read" });
+  assert.deepEqual(timeouts, [undefined]);
+});
+
+test("watch refusals match the native surface", () => {
+  const iso = new IsoStore();
+  const invalid = (message: string) => refused(status.INVALID_ARGUMENT, message);
+  assert.throws(() => iso.write("iso/watches", "x"), invalid("watches: expected {path, tag}"));
+  assert.throws(() => iso.write("iso/watches", [1]), invalid("watches: expected {path, tag}"));
+  assert.throws(() => iso.write("iso/watches", { tag: 1 }), invalid("watches: missing path"));
+  assert.throws(
+    () => iso.write("iso/watches", { path: "iso/time/after/1/x" }),
+    invalid(
+      "watches: iso/time/after/1/x is not watchable: a watch target ends in `ready` or " +
+        "`ready/{interest}`, or is iso/time/after/{ms}",
+    ),
+  );
+  assert.throws(
+    () => iso.write("iso/watches", { path: "a/ready/read" }),
+    refused(status.PERMISSION_DENIED, "path is not wired into this namespace: a/ready/read"),
+  );
+  assert.throws(() => iso.write("iso/watches/0", 1), invalid("watches accept only Null (cancel)"));
+  // Cancelling what is not armed, or a non-canonical id, is a no-op.
+  assert.equal(iso.write("iso/watches/01", null), "iso/watches/01");
+  assert.deepEqual(iso.read("iso/watches"), {});
 });
 
 /// Every one of `bits` bit positions takes both values across samples.

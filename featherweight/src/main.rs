@@ -7,6 +7,11 @@
 //!
 //! Recording, replay, seek, determinism, and the session log are
 //! orthogonal flags accepted before or after the subcommand.
+//!
+//! An assembly that imports `$net` gets the network
+//! (`featherweight::network`); `-p/--publish` and `--allow-connect` say
+//! what it may reach on the host, and `--memory-limit` raises the wasm
+//! linear-memory ceiling.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,9 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand};
+use featherweight::network::{self, ConnectRule, NetworkGrant, Publication};
 use featherweight_runtime::{
-    host_store, register_builtins, AssemblyDef, Determinism, Runtime, RuntimeConfig, SessionEntry,
-    TranscriptMode, TranscriptProvider,
+    host_store, register_builtins, AssemblyDef, CoreWasmEngine, Determinism, Runtime,
+    RuntimeConfig, SessionEntry, TranscriptMode, TranscriptProvider,
 };
 use structfs_json_store::{JsonlFileBacking, LogStore};
 
@@ -65,6 +71,38 @@ struct Cli {
     command: Command,
     #[command(flatten)]
     modes: Modes,
+    #[command(flatten)]
+    grants: Grants,
+}
+
+#[derive(Args)]
+struct Grants {
+    /// Publish a block's TCP port on the host, for an assembly that
+    /// imports $net. ADDR defaults to 127.0.0.1, BLOCK (a path from the top
+    /// assembly: web, svc/web) to the public block. Repeatable.
+    #[arg(
+        short = 'p',
+        long = "publish",
+        value_name = "[BLOCK=][ADDR:]HOST_PORT:GUEST_PORT",
+        global = true
+    )]
+    publish: Vec<Publication>,
+
+    /// Allow outbound host connections matching HOST:PORT (either part
+    /// `*`), for every block granted $net or only BLOCK. Repeatable; without
+    /// any, blocks reach only each other. The host's loopback is never
+    /// reachable.
+    #[arg(
+        long = "allow-connect",
+        value_name = "[BLOCK=]HOST:PORT",
+        global = true
+    )]
+    allow_connect: Vec<ConnectRule>,
+
+    /// Each wasm block's linear-memory ceiling (default 64 MiB): BYTES, or
+    /// with a K, M or G suffix (powers of 1024).
+    #[arg(long, value_name = "BYTES", value_parser = network::parse_bytes, global = true)]
+    memory_limit: Option<usize>,
 }
 
 #[derive(Subcommand)]
@@ -248,6 +286,13 @@ fn main() {
         }
     };
     let def = AssemblyDef::from_str(&source).unwrap_or_else(|e| failure(e));
+    let grant = NetworkGrant {
+        publish: cli.grants.publish.clone(),
+        allow: cli.grants.allow_connect.clone(),
+    };
+    grant
+        .check(&def, &base_dir)
+        .unwrap_or_else(|e| usage_error(e));
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -256,6 +301,16 @@ fn main() {
     let mut config = RuntimeConfig::new(rt.handle().clone())
         .with_transcripts(transcripts)
         .with_determinism(determinism);
+    // `$net`: the live network, or — when the transcript is the world —
+    // nothing at all (no switch, no host sockets, no published ports).
+    let mut imports = HashMap::new();
+    if def.imports.contains_key(network::IMPORT) {
+        let net = match modes.replay {
+            Some(_) => network::unmounted(),
+            None => grant.import(rt.handle().clone(), &def.name, &def.public),
+        };
+        imports.insert(network::IMPORT.to_string(), net);
+    }
     if let Some(file) = session_file {
         // A fresh log per run: a session is one run's timeline.
         let _ = std::fs::remove_file(&file);
@@ -267,12 +322,29 @@ fn main() {
     register_builtins(&mut config);
     // The WIT component binding is an adapter, not a core concern: the
     // CLI opts in so component artifacts run alongside core modules.
-    featherweight_component::register(&mut config);
+    match cli.grants.memory_limit {
+        None => featherweight_component::register(&mut config),
+        Some(bytes) => {
+            // Both bindings' engines, with the raised ceiling (engines start
+            // their epoch tickers on the runtime).
+            let _entered = rt.enter();
+            let core = CoreWasmEngine::with_limits(1, 10_000, bytes).unwrap_or_else(|e| failure(e));
+            config = config.with_core_engine(core);
+            let component = featherweight_component::ComponentEngine::with_limits(
+                featherweight_runtime::adapter::DEFAULT_EPOCH_INTERVAL,
+                bytes,
+            )
+            .unwrap_or_else(|e| failure(e));
+            config.register_loader(Arc::new(
+                featherweight_component::ComponentLoader::with_engine(component),
+            ));
+        }
+    }
     let runtime = Runtime::new(config);
 
     let (assembly, report) = rt.block_on(async {
         let assembly = runtime
-            .instantiate_async(&def, HashMap::new(), &base_dir)
+            .instantiate_async(&def, imports, &base_dir)
             .await
             .unwrap_or_else(|e| failure(e));
         assembly.wait_public_terminal().await;

@@ -42,6 +42,13 @@
 //! [`TranscriptMode::Off`] (the default) nothing here runs and no
 //! obligations apply.
 //!
+//! Mailbox events are answers like any other: a fired timer or watch is
+//! the recorded answer to a `read iso/server/requests`. A watch's own
+//! background read is not separately recorded — its result *is* the
+//! event — so under replay the arm write is acknowledged from the
+//! transcript and the `ready` event is delivered from it, with no live
+//! read at all.
+//!
 //! Transcripts are keyed by an assembly-scoped path — `demo/shell`,
 //! `demo/sub/inner` for a nested assembly's block, with `#2`, `#3`
 //! appended when one key recurs (the same definition spawned twice).
@@ -86,12 +93,16 @@ pub enum TranscriptMode {
     /// Sound only for a prefix whose effects stay inside `/iso`: an
     /// effect into a wired peer was suppressed during replay, so the
     /// live world would be missing state the block believes in — such
-    /// a seek is refused at start, naming the offending entry. Seeded
+    /// a seek is refused at start, naming the offending entry — unless the
+    /// peer is a resumable mount ([`crate::namespace::SeekResume`]), whose
+    /// provider is shown the prefix and reconciles at the handoff. Seeded
     /// determinism sources are fast-forwarded past the prefix, so a
     /// seeded seek continues exactly where a straight run would be.
-    /// Payload-carrying `/iso` metadata (a declared interface, armed
-    /// timers) is not reconstructed — payloads are deliberately not on
-    /// the transcript.
+    /// Timers and watches the prefix left armed (neither fired, their
+    /// event read, nor cancelled) are re-armed live at the handoff under
+    /// the ids the block holds. Other payload-carrying `/iso` metadata (a
+    /// declared interface) is not reconstructed — payloads are
+    /// deliberately not on the transcript.
     Seek {
         provider: Arc<TranscriptProvider>,
         to: Arc<SeekPoint>,
@@ -321,6 +332,17 @@ impl BlockTranscript {
         )
     }
 
+    /// Whether this is a seek's prefix, which hands off to live execution.
+    pub(crate) fn hands_off(&self) -> bool {
+        matches!(
+            self,
+            BlockTranscript::Replaying {
+                then_live: true,
+                ..
+            }
+        )
+    }
+
     /// Load a transcript prefix for seek-then-live: replay `to` entries
     /// (`None` = all of them), then hand off instead of failing.
     pub(crate) async fn seeking(log: HostStore, to: Option<u64>) -> Result<Self, Error> {
@@ -338,8 +360,10 @@ impl BlockTranscript {
         Ok(loaded)
     }
 
-    /// What the (possibly truncated) prefix consumed and touched.
-    pub(crate) fn preamble_profile(&self) -> PreambleProfile {
+    /// What the (possibly truncated) prefix consumed and touched. Writes
+    /// beneath a path `resumes` accepts (a resumable mount, whose provider
+    /// reconciles at the handoff) are not peer writes.
+    pub(crate) fn preamble_profile(&self, resumes: impl Fn(&Path) -> bool) -> PreambleProfile {
         let mut profile = PreambleProfile {
             entropy_words: 0,
             clock_ticks: 0,
@@ -378,7 +402,9 @@ impl BlockTranscript {
                         .min(crate::determinism::MAX_AFTER_MS);
                     profile.clock_ticks = profile.clock_ticks.saturating_add(ms);
                 }
-                ("write", [first, ..]) if *first != "iso" && profile.peer_write.is_none() => {
+                ("write", [first, ..])
+                    if *first != "iso" && profile.peer_write.is_none() && !resumes(&entry.path) =>
+                {
                     profile.peer_write = Some((index as u64, entry.path.clone()));
                 }
                 _ => {}
@@ -660,7 +686,7 @@ mod tests {
             cursor: 0,
             then_live: true,
         };
-        let profile = transcript.preamble_profile();
+        let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.
         assert_eq!(
             profile.clock_ticks,

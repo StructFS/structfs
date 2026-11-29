@@ -56,8 +56,9 @@ pub enum Determinism {
     /// seed too, so a whole assembly — racy topologies included — is
     /// one reproducible run, and iterating seeds explores schedules
     /// (Antithesis-style). Deadlocks are detected and shut down loudly.
-    /// `iso/timers` is refused under simulation; host-driven traffic
-    /// and blocking host stdio are outside the claim.
+    /// `iso/timers` and `iso/watches` are refused under simulation (their
+    /// events would arrive from tasks no turn governs); host-driven
+    /// traffic and blocking host stdio are outside the claim.
     Simulation { seed: u64 },
 }
 

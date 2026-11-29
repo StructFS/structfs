@@ -1,0 +1,277 @@
+//! Watches end to end (spec 09): a block arms `iso/watches` on a parking
+//! path of a wired store, the watch's read crosses the block's own
+//! namespace, and the one-shot `ready` event lands on the mailbox — live,
+//! recorded, and replayed from the transcript with the world absent.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use featherweight_runtime::{
+    async_host_store, host_store, AssemblyDef, BlockState, BlockView, HostStore, Namespace,
+    NativeBlock, Runtime, RuntimeConfig, TranscriptMode, TranscriptProvider,
+};
+use structfs_core_store::{
+    path, DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Reader, Record, Value,
+    Writer,
+};
+use structfs_json_store::{LogStore, MemoryAppendBacking};
+
+/// A store with one parking path: `ready` parks until `open` is written;
+/// `broken/ready` fails; anything else is absent.
+struct GateStore {
+    open: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl DetachedReader for GateStore {
+    fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
+        let parts: Vec<&str> = from.iter().collect();
+        match parts.as_slice() {
+            ["ready"] => {
+                let mut open = self.open.subscribe();
+                Box::pin(async move {
+                    open.wait_for(|open| *open)
+                        .await
+                        .map_err(|_| Error::cancelled("gate dropped"))?;
+                    Ok(Some(Record::parsed(Value::Bool(true))))
+                })
+            }
+            ["broken", "ready"] => Box::pin(async { Err(Error::conflict("the gate is broken")) }),
+            // A provider's oversized message: truncated to fit the event.
+            ["long", "ready"] => Box::pin(async { Err(Error::conflict("x".repeat(1000))) }),
+            _ => Box::pin(async { Ok(None) }),
+        }
+    }
+}
+
+impl DetachedWriter for GateStore {
+    fn write_detached(&mut self, to: &Path, _data: Record) -> DetachedFuture<Path> {
+        let to = to.clone();
+        let open = self.open.clone();
+        Box::pin(async move {
+            if to == path!("open") {
+                open.send_replace(true);
+                Ok(to)
+            } else {
+                Err(Error::permission_denied("only open is writable"))
+            }
+        })
+    }
+}
+
+fn gate() -> HostStore {
+    async_host_store(GateStore {
+        open: Arc::new(tokio::sync::watch::channel(false).0),
+    })
+}
+
+type Seen = Arc<Mutex<Vec<String>>>;
+
+/// Arms watches of every outcome, opens the gate, and notes what the
+/// mailbox delivers.
+struct Watcher {
+    seen: Seen,
+}
+
+impl Watcher {
+    fn note(&self, line: String) {
+        self.seen.lock().unwrap().push(line);
+    }
+
+    fn arm(&self, ns: &mut Namespace, at: &str, tag: &str) {
+        let request = Value::Map(
+            [
+                ("path".to_string(), Value::from(at)),
+                ("tag".to_string(), Value::from(tag)),
+            ]
+            .into(),
+        );
+        match ns.write(&path!("iso/watches"), Record::parsed(request)) {
+            Ok(armed) => self.note(format!("armed {tag}: {armed}")),
+            Err(error) => self.note(format!(
+                "refused {tag}: {}",
+                featherweight_runtime::ErrorKind::of(&error).label()
+            )),
+        }
+    }
+}
+
+impl NativeBlock for Watcher {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        self.arm(ns, "services/gate/ready", "gate");
+        self.arm(ns, "services/gate/broken/ready", "broken");
+        self.arm(ns, "services/gate/value", "unwatchable");
+        self.arm(ns, "services/elsewhere/ready", "ungranted");
+        // An absent target (an unknown handle) fails `not_found`.
+        self.arm(ns, "services/gate/absent/ready", "absent");
+        self.arm(ns, "services/gate/long/ready", "long");
+        // Armed, not fired: the gate is still shut.
+        let listed = ns.read(&path!("iso/watches"))?;
+        self.note(format!(
+            "listed: {:?}",
+            listed.and_then(|r| r.as_value().cloned())
+        ));
+        ns.write(&path!("services/gate/open"), Record::parsed(Value::Null))?;
+        let mut events = Vec::new();
+        for _ in 0..4 {
+            let event = ns
+                .read(&path!("iso/server/requests"))?
+                .and_then(|r| r.as_value().cloned());
+            events.push(format!("{event:?}"));
+        }
+        // The two watches race; their events are a set.
+        events.sort();
+        for event in events {
+            self.note(event);
+        }
+        let left = ns.read(&path!("iso/watches"))?;
+        self.note(format!(
+            "left: {:?}",
+            left.and_then(|r| r.as_value().cloned())
+        ));
+        Ok(())
+    }
+}
+
+fn runtime(seen: &Seen, mode: TranscriptMode) -> Runtime {
+    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current()).with_transcripts(mode);
+    let seen = seen.clone();
+    config.register_builtin(
+        "watcher",
+        Arc::new(move || Box::new(Watcher { seen: seen.clone() }) as Box<dyn NativeBlock>),
+    );
+    Runtime::new(config)
+}
+
+const WIRED: &str = r#"{
+    "assembly": "watching",
+    "blocks": {"watcher": "builtin:watcher"},
+    "public": "watcher",
+    "imports": {"gate": "A store with a parking ready path"},
+    "wiring": ["watcher:/services/gate -> $gate"]
+}"#;
+
+/// Replay needs no gate: the transcript is the world.
+const UNWIRED: &str = r#"{
+    "assembly": "watching",
+    "blocks": {"watcher": "builtin:watcher"},
+    "public": "watcher"
+}"#;
+
+async fn run(runtime: &Runtime, def: &str, imports: HashMap<String, HostStore>) -> BlockView {
+    let def = AssemblyDef::from_str(def).unwrap();
+    let assembly = runtime
+        .instantiate(&def, imports, &std::env::temp_dir())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), assembly.wait_public_terminal())
+        .await
+        .expect("the watcher finished");
+    assembly.shutdown(Duration::from_secs(2)).await;
+    assembly.public_cell()
+}
+
+fn transcripts() -> Arc<TranscriptProvider> {
+    let stores: Arc<Mutex<HashMap<String, HostStore>>> = Arc::default();
+    Arc::new(move |name: &str| {
+        Ok(stores
+            .lock()
+            .unwrap()
+            .entry(name.to_string())
+            .or_insert_with(|| host_store(LogStore::open(MemoryAppendBacking::new()).unwrap()))
+            .clone())
+    })
+}
+
+fn expected() -> Vec<String> {
+    let ready = |tag: &str, at: &str, error: &str| {
+        format!(
+            "Some(Map({{{error}\"op\": String(\"ready\"), \"path\": String(\"{at}\"), \"tag\": String(\"{tag}\")}}))"
+        )
+    };
+    let listed = "listed: Some(Map({\"0\": Map({\"path\": String(\"services/gate/ready\"), \
+                  \"tag\": String(\"gate\")})";
+    vec![
+        "armed gate: iso/watches/0".to_string(),
+        "armed broken: iso/watches/1".to_string(),
+        "refused unwatchable: invalid_argument".to_string(),
+        "refused ungranted: permission_denied".to_string(),
+        "armed absent: iso/watches/2".to_string(),
+        "armed long: iso/watches/3".to_string(),
+        listed.to_string(),
+        ready(
+            "absent",
+            "services/gate/absent/ready",
+            "\"error\": Map({\"message\": String(\"not found: services/gate/absent/ready\"), \
+             \"retryable\": Bool(false), \"type\": String(\"not_found\")}), ",
+        ),
+        ready(
+            "broken",
+            "services/gate/broken/ready",
+            "\"error\": Map({\"message\": String(\"the gate is broken\"), \"retryable\": Bool(false), \
+             \"type\": String(\"conflict\")}), ",
+        ),
+        ready(
+            "long",
+            "services/gate/long/ready",
+            &format!(
+                "\"error\": Map({{\"message\": String(\"{}\"), \"retryable\": Bool(false), \
+                 \"type\": String(\"conflict\")}}), ",
+                "x".repeat(256)
+            ),
+        ),
+        ready("gate", "services/gate/ready", ""),
+        "left: Some(Map({}))".to_string(),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_fires_through_the_namespace_and_replays_from_the_transcript() {
+    let provider = transcripts();
+
+    let recorded: Seen = Arc::default();
+    let imports = HashMap::from([("gate".to_string(), gate())]);
+    let cell = run(
+        &runtime(&recorded, TranscriptMode::Record(provider.clone())),
+        WIRED,
+        imports,
+    )
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let recorded = recorded.lock().unwrap().clone();
+    let expected = expected();
+    assert_eq!(recorded.len(), expected.len(), "{recorded:#?}");
+    for (ours, theirs) in recorded.iter().zip(&expected) {
+        // The listing may also show the broken watch if it had not
+        // fired yet; it always shows the gate's.
+        if theirs.starts_with("listed") {
+            assert!(ours.starts_with(theirs), "{ours}");
+        } else {
+            assert_eq!(ours, theirs);
+        }
+    }
+
+    // Replay: no gate, no wiring — the arms are acknowledged and the
+    // events delivered from the transcript, identically.
+    let replayed: Seen = Arc::default();
+    let cell = run(
+        &runtime(&replayed, TranscriptMode::Replay(provider)),
+        UNWIRED,
+        HashMap::new(),
+    )
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    assert_eq!(*replayed.lock().unwrap(), recorded);
+}
+
+/// Transcripts are a mode, not a mandate: an untranscribed run fires the
+/// same events.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_run_without_transcripts_fires_the_same_events() {
+    let seen: Seen = Arc::default();
+    let imports = HashMap::from([("gate".to_string(), gate())]);
+    let cell = run(&runtime(&seen, TranscriptMode::Off), WIRED, imports).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let seen = seen.lock().unwrap().clone();
+    // Past the racy listing.
+    assert_eq!(seen[7..], expected()[7..]);
+}

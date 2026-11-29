@@ -39,9 +39,11 @@ export interface IsoStoreOptions {
   /// The block's identity surface.
   args?: string[];
   env?: Record<string, string>;
-  /// Overrides the built-in queue; () => request value | null (null is
-  /// the shutdown signal).
-  mailbox?: () => unknown;
+  /// Overrides the built-in queue: (timeoutMs?) => request value | null
+  /// (null is the shutdown signal). With a timeout it may give up and
+  /// answer `undefined` (nothing arrived); without one it parks until
+  /// something does. Armed watches pass the time to their deadline.
+  mailbox?: (timeoutMs?: number) => unknown;
   /// Called for iso/server/responses/{id} writes.
   onResponse?: (id: number, value: unknown) => void;
   /// Called for stdout/stderr writes.
@@ -81,7 +83,7 @@ const SECTIONS = {
   server: "Server protocol: the event mailbox, responses",
   execution: "Instance budget and measured usage",
   capabilities: "Granted mount prefixes; listing grants no authority",
-  meta: "Path descriptors: readable/writable/blocking",
+  meta: "Path descriptors: readable/writable/blocking/consuming",
   self: "Block identity: id, state, args, interface",
   shutdown: "Lifecycle control: requested, mode, complete",
   time: "Time services: now, now_unix_ns, monotonic, zone, after/{ms}",
@@ -90,47 +92,79 @@ const SECTIONS = {
   env: "Environment variables",
   stdio: "Standard streams: stdin, stdout, stderr",
   timers: "Mailbox timers: write {ms, tag}",
+  watches:
+    "Mailbox watches: write {path, tag}; one ready event when path is ready",
 };
 const EXECUTION = { budget: "read: instance budget and measured usage" };
 
-/// `{readable, writable, blocking}` for one path.
-const descriptor = (readable: boolean, writable: boolean, blocking: boolean) => ({
+/// `{readable, writable, blocking, consuming}` for one path; consuming
+/// reads take something away (the mailbox, stdin).
+const descriptor = (
+  readable: boolean,
+  writable: boolean,
+  blocking: boolean,
+  consuming: boolean,
+) => ({
   readable,
   writable,
   blocking,
+  consuming,
 });
 
 /// This host's `iso/meta`: the paths it serves, described as the native
 /// runtime describes its own. A subset of the native lens — this host has
-/// no mailbox timers, no request cancellation (`server/cancelled/{token}`),
-/// no recorded `self/last_error`, and no `proc` — so the two differ by
-/// exactly those entries.
+/// no mailbox timers, no request cancellation
+/// (`server/cancelled/{token}`), no pending drain
+/// (`server/requests/pending`), no recorded `self/last_error`, and no
+/// `proc` — so the two differ by exactly those entries.
 const META = {
-  "server/requests": descriptor(true, false, true),
-  "stdio/stdin": descriptor(true, false, true),
-  "time/after/{ms}": descriptor(true, false, true),
-  "server/responses/{token}": descriptor(false, true, false),
-  "self/id": descriptor(true, false, false),
-  "shutdown/mode": descriptor(true, false, false),
-  "time/monotonic": descriptor(true, false, false),
-  "time/zone": descriptor(true, false, false),
-  "random/int": descriptor(true, false, false),
-  "random/bytes/{n}": descriptor(true, false, false),
-  "execution/budget": descriptor(true, false, false),
-  capabilities: descriptor(true, false, false),
-  "self/state": descriptor(true, false, false),
-  "self/args": descriptor(true, false, false),
-  "self/interface": descriptor(true, true, false),
-  "shutdown/requested": descriptor(true, false, false),
-  "shutdown/complete": descriptor(false, true, false),
-  "time/now": descriptor(true, false, false),
-  "time/now_unix_ns": descriptor(true, false, false),
-  "random/uuid": descriptor(true, false, false),
-  env: descriptor(true, false, false),
-  "stdio/stdout": descriptor(false, true, false),
-  "stdio/stderr": descriptor(false, true, false),
-  "log/{level}": descriptor(false, true, false),
+  "server/requests": descriptor(true, false, true, true),
+  "stdio/stdin": descriptor(true, false, true, true),
+  "time/after/{ms}": descriptor(true, false, true, false),
+  "server/responses/{token}": descriptor(false, true, false, false),
+  "self/id": descriptor(true, false, false, false),
+  "shutdown/mode": descriptor(true, false, false, false),
+  "time/monotonic": descriptor(true, false, false, false),
+  "time/zone": descriptor(true, false, false, false),
+  "random/int": descriptor(true, false, false, false),
+  "random/bytes/{n}": descriptor(true, false, false, false),
+  "execution/budget": descriptor(true, false, false, false),
+  capabilities: descriptor(true, false, false, false),
+  "self/state": descriptor(true, false, false, false),
+  "self/args": descriptor(true, false, false, false),
+  "self/interface": descriptor(true, true, false, false),
+  "shutdown/requested": descriptor(true, false, false, false),
+  "shutdown/complete": descriptor(false, true, false, false),
+  "time/now": descriptor(true, false, false, false),
+  "time/now_unix_ns": descriptor(true, false, false, false),
+  "random/uuid": descriptor(true, false, false, false),
+  env: descriptor(true, false, false, false),
+  "stdio/stdout": descriptor(false, true, false, false),
+  "stdio/stderr": descriptor(false, true, false, false),
+  "log/{level}": descriptor(false, true, false, false),
+  watches: descriptor(true, true, false, false),
+  "watches/{id}": descriptor(true, true, false, false),
 };
+
+/// One armed watch: what `iso/watches/{id}` reads as, and when it fires
+/// (a `performance.now()` deadline: wall-clock, as natively, even under
+/// seeded sources).
+interface ArmedWatch {
+  path: string;
+  tag: unknown;
+  deadline: number;
+}
+
+const notWatchable = (path: string): StoreError =>
+  new StoreError(
+    status.INVALID_ARGUMENT,
+    `watches: ${path} is not watchable: a watch target ends in \`ready\` or ` +
+      "`ready/{interest}`, or is iso/time/after/{ms}",
+  );
+
+/// The canonical decimal id `text` names, if any (`1`, never `01`).
+const idOf = (text: string): number | undefined =>
+  /^(0|[1-9]\d{0,14})$/.test(text) ? Number(text) : undefined;
 
 const SERVER = {
   requests: "read: next mailbox event (blocking)",
@@ -177,13 +211,15 @@ export class IsoStore implements HostStore {
   interface: unknown = undefined;
   shutdownComplete: unknown = undefined;
 
-  private readonly mailbox: (() => unknown) | undefined;
+  private readonly mailbox: IsoStoreOptions["mailbox"];
   private readonly onResponse: IsoStoreOptions["onResponse"];
   private readonly onStdio: IsoStoreOptions["onStdio"];
   private readonly onLog: IsoStoreOptions["onLog"];
   private readonly sources: SeededSources | undefined;
   private readonly queue: ServerEnvelope[] = [];
   private nextResponse = 0;
+  private readonly watches = new Map<number, ArmedWatch>();
+  private nextWatch = 0;
 
   constructor(options: IsoStoreOptions = {}) {
     this.block = options.block ?? "block";
@@ -215,8 +251,97 @@ export class IsoStore implements HostStore {
     return id;
   }
 
+  /// `write iso/watches {path, tag}` (spec 09): validated as natively.
+  /// This host wires no mounts, so the only target it can wait on is
+  /// `iso/time/after/{ms}`; a `ready` path anywhere else is unwired
+  /// (`permission_denied`, as the read would be). No event budget is
+  /// kept here, so an arm is never `unavailable`.
+  private armWatch(value: StoreValue): string {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      throw new StoreError(status.INVALID_ARGUMENT, "watches: expected {path, tag}");
+    }
+    const request = value as Record<string, unknown>;
+    const at = request["path"];
+    if (typeof at !== "string") {
+      throw new StoreError(status.INVALID_ARGUMENT, "watches: missing path");
+    }
+    const parts = at.split("/").filter((part) => part !== "");
+    const target = parts.join("/");
+    const last = parts.length - 1;
+    let ms: bigint;
+    if (parts.length === 4 && target.startsWith("iso/time/after/")) {
+      if (!/^\d+$/.test(parts[3] ?? "")) {
+        throw new StoreError(status.INVALID_ARGUMENT, "time/after: bad duration");
+      }
+      ms = BigInt(parts[3] ?? "0");
+      if (ms > MAX_AFTER_MS) {
+        throw new StoreError(status.INVALID_ARGUMENT, AFTER_TOO_LONG);
+      }
+    } else if (parts[0] === "iso") {
+      throw notWatchable(target);
+    } else if (parts[last] === "ready" || parts[last - 1] === "ready") {
+      throw unwired(target);
+    } else {
+      throw notWatchable(target);
+    }
+    const id = this.nextWatch++;
+    this.watches.set(id, {
+      path: target,
+      tag: request["tag"] ?? null,
+      deadline: performance.now() + Number(ms),
+    });
+    return `iso/watches/${id}`;
+  }
+
+  /// The armed watch due first, if any.
+  private nextDue(): [number, ArmedWatch] | undefined {
+    let first: [number, ArmedWatch] | undefined;
+    for (const entry of this.watches) {
+      if (first === undefined || entry[1].deadline < first[1].deadline) first = entry;
+    }
+    return first;
+  }
+
+  /// Fire watch `id`: one-shot, so it leaves the table as its event is
+  /// made.
+  private fire(id: number, watch: ArmedWatch): unknown {
+    this.watches.delete(id);
+    return { op: "ready", path: watch.path, tag: watch.tag };
+  }
+
+  /// The next mailbox event: a watch whose deadline has passed, else a
+  /// request (the custom mailbox, or the batch queue), parking no longer
+  /// than the next watch's deadline; with nothing armed and nothing
+  /// queued, the batch queue answers null (shutdown).
+  private nextEvent(): unknown {
+    for (;;) {
+      const due = this.nextDue();
+      const wait = due === undefined ? undefined : due[1].deadline - performance.now();
+      if (due !== undefined && wait !== undefined && wait <= 0) {
+        return this.fire(due[0], due[1]);
+      }
+      if (this.mailbox !== undefined) {
+        const event = this.mailbox(wait === undefined ? undefined : Math.ceil(wait));
+        if (event !== undefined) return event;
+        continue;
+      }
+      const queued = this.queue.shift();
+      if (queued !== undefined) return queued;
+      if (due === undefined) return null;
+      sleepSync(Math.ceil(wait ?? 0));
+    }
+  }
+
   read(path: string): StoreValue | undefined {
     if (!withinIso(path)) throw unwired(path);
+    const watch = path.match(/^iso\/watches\/([^/]+)(?:\/(path|tag))?$/);
+    if (watch !== null) {
+      const id = idOf(watch[1] ?? "");
+      const armed = id === undefined ? undefined : this.watches.get(id);
+      if (armed === undefined) return undefined;
+      const node = { path: armed.path, tag: armed.tag } as Record<string, unknown>;
+      return (watch[2] === undefined ? node : node[watch[2]]) as StoreValue;
+    }
     // Numeric arguments are arguments: a non-numeric one is malformed
     // regardless of state (the native surface's invalid_argument).
     const argument = path.match(/^iso\/(random\/bytes|time\/after)\/([^/]+)$/);
@@ -301,6 +426,14 @@ export class IsoStore implements HostStore {
       case "iso/timers":
         // This host arms no mailbox timers.
         return {};
+      case "iso/watches": {
+        // Armed watches by value: each entry reads back beneath it.
+        const listing: Record<string, unknown> = {};
+        for (const [id, armed] of this.watches) {
+          listing[String(id)] = { path: armed.path, tag: armed.tag };
+        }
+        return listing as StoreValue;
+      }
       case "iso/shutdown":
         // This host's shutdown is the mailbox's null; it is never
         // requested through the surface, so there is no mode either.
@@ -310,7 +443,7 @@ export class IsoStore implements HostStore {
       case "iso/server/requests":
         // The built-in queue serves batch mode: drain, then null — the
         // shutdown signal — so the guest exits cleanly when done.
-        return this.mailbox ? this.mailbox() : (this.queue.shift() ?? null);
+        return this.nextEvent() as StoreValue;
       case "iso/self": {
         // As natively: id, state, args, and the declared interface once
         // there is one (this host records no last_error).
@@ -389,7 +522,23 @@ export class IsoStore implements HostStore {
       this.onLog?.(log[1], value);
       return path;
     }
+    const cancel = path.match(/^iso\/watches\/([^/]+)$/);
+    if (cancel !== null) {
+      // Null cancels an armed watch (idempotent); only the canonical id
+      // names one.
+      if (value !== null) {
+        throw new StoreError(
+          status.INVALID_ARGUMENT,
+          "watches accept only Null (cancel)",
+        );
+      }
+      const id = idOf(cancel[1] ?? "");
+      if (id !== undefined) this.watches.delete(id);
+      return path;
+    }
     switch (path) {
+      case "iso/watches":
+        return this.armWatch(value);
       case "iso/self/interface":
         this.interface = value;
         return path;

@@ -1,0 +1,877 @@
+//! [`Resume`]: a guest's handle ids, kept meaningful across a seek handoff.
+//!
+//! A seek replays a block's recorded prefix and then hands it to a live
+//! world that never saw that prefix: the guest holds `tcp/conns/3` and
+//! `tcp/listeners/0`, and the live provider holds nothing. `Resume` sits
+//! between them. It translates every handle id the guest sees, so it can
+//! keep the prefix's ids alive after the handoff:
+//!
+//! - while the prefix replays, the embedder shows it each operation the
+//!   block made ([`observe_read`](Resume::observe_read),
+//!   [`observe_write`](Resume::observe_write)) — enough to know which
+//!   handles the block believes are open, and what it asked for;
+//! - at the handoff, [`resume`](Resume::resume) reconciles: every listener
+//!   and socket is re-bound on the live provider with its original request
+//!   (at the port the guest saw, when it saw one) and keeps its guest id;
+//!   one the provider refuses reads `state: lost`. Every connection reads
+//!   `state: reset` — a byte stream cannot be reconstructed;
+//! - afterwards, ids keep counting up from the prefix's, so a new handle
+//!   never reuses an id the guest still holds.
+//!
+//! A `reset` connection reads its last known node with `state: reset`,
+//! `readable` and `room` 0; its `ready` paths answer at once; `rx`, `tx`,
+//! `shutdown` and option writes are `Conflict` (I/O on a reset
+//! connection). A `lost` listener or socket reads `{state: lost, local,
+//! published: false, pending: 0}`; its `ready` paths answer at once and
+//! `accept`, `recv` and `send` are `Conflict`. A null write releases
+//! either, as for any handle.
+//!
+//! Without a seek `Resume` only renumbers: ids are its own, minted
+//! sequentially from 0 per collection, in the order the guest first sees
+//! each handle.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use structfs_core_store::{
+    DetachedFuture, DetachedReader, DetachedStore, DetachedWriter, Error, NoCodec, Path,
+    PathComponent, Record, Value,
+};
+
+use crate::schema::{
+    action_read, count, default_options, handle_of, map, BindRequest, ConnectRequest, Endpoint,
+    Kind, ListenRequest,
+};
+
+/// What a guest id names.
+#[derive(Clone, Debug)]
+enum Slot {
+    /// A live handle of the inner provider.
+    Live(u64),
+    /// Seen in a replayed prefix, not yet reconciled: the request that
+    /// opened it (listeners and sockets) and the last node the guest read.
+    Prior {
+        request: Option<Value>,
+        node: Option<Value>,
+    },
+    /// After a handoff: held by the guest, not by the live world. The node
+    /// it reads as (`state: reset` or `state: lost`).
+    Gone(Value),
+}
+
+#[derive(Default)]
+struct Ids {
+    slots: BTreeMap<u64, Slot>,
+    /// Inner id → guest id, for live handles.
+    guest_of: BTreeMap<u64, u64>,
+    next: u64,
+}
+
+impl Ids {
+    /// The guest id for inner handle `inner`, minting one on first sight.
+    fn guest(&mut self, inner: u64) -> u64 {
+        if let Some(guest) = self.guest_of.get(&inner) {
+            return *guest;
+        }
+        let guest = self.next;
+        self.next += 1;
+        self.guest_of.insert(inner, guest);
+        self.slots.insert(guest, Slot::Live(inner));
+        guest
+    }
+
+    fn release(&mut self, guest: u64) {
+        if let Some(Slot::Live(inner)) = self.slots.remove(&guest) {
+            self.guest_of.remove(&inner);
+        }
+    }
+
+    /// Note a handle the replayed prefix opened.
+    fn prior(&mut self, guest: u64, request: Option<Value>) {
+        self.slots.insert(
+            guest,
+            Slot::Prior {
+                request,
+                node: None,
+            },
+        );
+        self.next = self.next.max(guest.saturating_add(1));
+    }
+}
+
+#[derive(Default)]
+struct Table {
+    listeners: Ids,
+    conns: Ids,
+    sockets: Ids,
+}
+
+impl Table {
+    fn of(&mut self, kind: Kind) -> &mut Ids {
+        match kind {
+            Kind::Listener => &mut self.listeners,
+            Kind::Conn => &mut self.conns,
+            Kind::Socket => &mut self.sockets,
+        }
+    }
+}
+
+/// Stable handle ids across a seek handoff, over any provider `N` (see the
+/// module docs). Clones share one view.
+#[derive(Clone)]
+pub struct Resume<N> {
+    inner: N,
+    table: Arc<Mutex<Table>>,
+}
+
+impl<N> Resume<N> {
+    /// Translate `inner`'s handles.
+    pub fn new(inner: N) -> Self {
+        Self {
+            inner,
+            table: Arc::default(),
+        }
+    }
+
+    /// The wrapped provider.
+    pub fn inner(&self) -> &N {
+        &self.inner
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A replayed read the guest made: `found` is the answer it was given
+    /// (`None` for absent or an error). Accepted connections and the nodes
+    /// the guest saw are what matter.
+    pub fn observe_read(&self, path: &Path, found: Option<&Value>) {
+        let (Some((kind, Some(id), rest)), Some(found)) = (handle_of(path), found) else {
+            return;
+        };
+        let sub: Vec<&str> = rest.iter().collect();
+        let mut table = self.lock();
+        match (kind, sub.as_slice()) {
+            (Kind::Listener, ["accept"]) => {
+                if let Some(conn) = Kind::Conn.id_of_link(found) {
+                    table.conns.prior(conn, None);
+                }
+            }
+            // The node, or a `ready` read (which answers the node).
+            (_, []) | (_, ["ready", ..]) => {
+                if let Some(Slot::Prior { node, .. }) = table.of(kind).slots.get_mut(&id) {
+                    *node = Some(found.clone());
+                }
+            }
+            // One field of the node (`local`, `remote`, `state`, ...): what
+            // the guest saw of it, merged into what it saw of the node.
+            (_, [field]) if !matches!(*field, "accept" | "recv" | "tx" | "shutdown") => {
+                if let Some(Slot::Prior { node, .. }) = table.of(kind).slots.get_mut(&id) {
+                    let mut merged = match node.take() {
+                        Some(Value::Map(map)) => map,
+                        _ => BTreeMap::new(),
+                    };
+                    merged.insert((*field).to_string(), found.clone());
+                    *node = Some(Value::Map(merged));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A replayed write the guest made: the payload it wrote and, when the
+    /// write succeeded, the path it was answered.
+    pub fn observe_write(&self, path: &Path, request: &Value, written: Option<&Path>) {
+        let Some(written) = written else {
+            return;
+        };
+        let parts: Vec<&str> = path.iter().collect();
+        let opened = match parts.as_slice() {
+            ["tcp", "listen"] => Some(Kind::Listener),
+            ["tcp", "connect"] => Some(Kind::Conn),
+            ["udp", "bind"] => Some(Kind::Socket),
+            _ => None,
+        };
+        let mut table = self.lock();
+        if let Some(kind) = opened {
+            if let Some(id) = kind.id_of_path(written) {
+                table.of(kind).prior(id, Some(request.clone()));
+            }
+            return;
+        }
+        if let Some((kind, Some(id), rest)) = handle_of(path) {
+            if rest.is_empty() && request.is_null() {
+                table.of(kind).slots.remove(&id);
+            }
+        }
+    }
+}
+
+/// The node a handle the live world does not hold reads as.
+fn gone_node(kind: Kind, request: Option<&Value>, seen: Option<&Value>) -> Value {
+    let field = |key: &str| match seen {
+        Some(Value::Map(node)) => node.get(key).cloned(),
+        _ => None,
+    };
+    match kind {
+        Kind::Conn => {
+            let remote = field("remote").or_else(|| {
+                request
+                    .and_then(|r| ConnectRequest::from_value(r).ok())
+                    .map(|r| Value::from(r.to.to_string()))
+            });
+            let mut node = BTreeMap::from([
+                ("state".to_string(), Value::from("reset")),
+                ("readable".to_string(), count(0)),
+                ("room".to_string(), count(0)),
+                (
+                    "options".to_string(),
+                    field("options").unwrap_or_else(|| Value::Map(default_options())),
+                ),
+            ]);
+            for (key, value) in [("remote", remote), ("local", field("local"))] {
+                if let Some(value) = value {
+                    node.insert(key.to_string(), value);
+                }
+            }
+            Value::Map(node)
+        }
+        Kind::Listener | Kind::Socket => {
+            let local = field("local").unwrap_or_else(|| {
+                let (port, addr) = request_port(kind, request);
+                Value::from(Endpoint::new(addr.unwrap_or("0.0.0.0".into()), port).to_string())
+            });
+            let mut node = map([
+                ("state", Value::from("lost")),
+                ("local", local),
+                ("pending", count(0)),
+            ]);
+            if kind == Kind::Listener {
+                if let Value::Map(node) = &mut node {
+                    node.insert("published".into(), Value::Bool(false));
+                }
+            }
+            node
+        }
+    }
+}
+
+fn request_port(kind: Kind, request: Option<&Value>) -> (u16, Option<String>) {
+    let Some(request) = request else {
+        return (0, None);
+    };
+    match kind {
+        Kind::Listener => ListenRequest::from_value(request)
+            .map(|r| (r.port, r.addr))
+            .unwrap_or((0, None)),
+        _ => BindRequest::from_value(request)
+            .map(|r| (r.port, r.addr))
+            .unwrap_or((0, None)),
+    }
+}
+
+/// The request to re-bind with: the original, at the port the guest saw
+/// when it asked for any port.
+fn rebind_request(kind: Kind, request: &Value, seen: Option<&Value>) -> Option<Value> {
+    let seen_port = match seen {
+        Some(Value::Map(node)) => match node.get("local") {
+            Some(Value::String(local)) => Endpoint::parse(local).ok().map(|e| e.port),
+            _ => None,
+        },
+        _ => None,
+    };
+    match kind {
+        Kind::Listener => {
+            let mut request = ListenRequest::from_value(request).ok()?;
+            if request.port == 0 {
+                request.port = seen_port.unwrap_or(0);
+            }
+            Some(request.to_value())
+        }
+        _ => {
+            let mut request = BindRequest::from_value(request).ok()?;
+            if request.port == 0 {
+                request.port = seen_port.unwrap_or(0);
+            }
+            Some(request.to_value())
+        }
+    }
+}
+
+async fn read_value<S: DetachedReader>(s: &mut S, path: &Path) -> Result<Option<Value>, Error> {
+    Ok(match s.read_detached(path).await? {
+        Some(record) => Some(record.into_value(&NoCodec)?),
+        None => None,
+    })
+}
+
+impl<N: DetachedStore + Clone + Send + 'static> Resume<N> {
+    /// Reconcile the handles the replayed prefix opened with the live
+    /// provider (see the module docs). Run once, at the handoff; a second
+    /// run finds nothing to do.
+    pub fn resume(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut this = self.clone();
+        async move {
+            for kind in [Kind::Listener, Kind::Socket, Kind::Conn] {
+                let prior: Vec<(u64, Option<Value>, Option<Value>)> = {
+                    let mut table = this.lock();
+                    let ids = table.of(kind);
+                    let prior = ids
+                        .slots
+                        .iter()
+                        .filter_map(|(id, slot)| match slot {
+                            Slot::Prior { request, node } => {
+                                Some((*id, request.clone(), node.clone()))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    prior
+                };
+                for (guest, request, seen) in prior {
+                    let action = match kind {
+                        Kind::Listener => Some("tcp/listen"),
+                        Kind::Socket => Some("udp/bind"),
+                        Kind::Conn => None,
+                    };
+                    let rebound = match (action, &request) {
+                        (Some(action), Some(request)) => {
+                            match rebind_request(kind, request, seen.as_ref()) {
+                                Some(request) => this
+                                    .inner
+                                    .write_detached(
+                                        &Path::parse(action).expect("valid"),
+                                        Record::parsed(request),
+                                    )
+                                    .await
+                                    .ok()
+                                    .and_then(|path| kind.id_of_path(&path)),
+                                None => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let mut table = this.lock();
+                    let ids = table.of(kind);
+                    match rebound {
+                        Some(inner) => {
+                            ids.slots.insert(guest, Slot::Live(inner));
+                            ids.guest_of.insert(inner, guest);
+                        }
+                        None => {
+                            let node = gone_node(kind, request.as_ref(), seen.as_ref());
+                            ids.slots.insert(guest, Slot::Gone(node));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn slot(&self, kind: Kind, guest: u64) -> Option<Slot> {
+        self.lock().of(kind).slots.get(&guest).cloned()
+    }
+
+    async fn listing(&mut self, kind: Kind) -> Result<Value, Error> {
+        let inner = read_value(
+            &mut self.inner,
+            &Path::parse(kind.collection()).expect("valid"),
+        )
+        .await?;
+        let mut table = self.lock();
+        let ids = table.of(kind);
+        if let Some(Value::Map(inner)) = inner {
+            for id in inner.keys().filter_map(|id| PathComponent::id_of(id)) {
+                ids.guest(id);
+            }
+        }
+        let held: Vec<u64> = ids
+            .slots
+            .iter()
+            .filter(|(_, slot)| !matches!(slot, Slot::Prior { .. }))
+            .map(|(id, _)| *id)
+            .collect();
+        Ok(kind.listing(held))
+    }
+
+    async fn read(mut self, path: Path) -> Result<Option<Value>, Error> {
+        let Some((kind, id, rest)) = handle_of(&path) else {
+            return read_value(&mut self.inner, &path).await;
+        };
+        let Some(guest) = id else {
+            return self.listing(kind).await.map(Some);
+        };
+        let sub: Vec<&str> = rest.iter().collect();
+        match self.slot(kind, guest) {
+            Some(Slot::Live(inner)) => {
+                let answer = read_value(&mut self.inner, &kind.path(inner).join(&rest)).await?;
+                if kind == Kind::Listener && sub == ["accept"] {
+                    return Ok(answer
+                        .as_ref()
+                        .and_then(|link| Kind::Conn.id_of_link(link))
+                        .map(|conn| Kind::Conn.link(self.lock().conns.guest(conn))));
+                }
+                Ok(answer)
+            }
+            Some(Slot::Gone(node)) => {
+                let what = match kind {
+                    Kind::Conn => "the connection was reset",
+                    _ => "the handle was lost",
+                };
+                match (kind, sub.as_slice()) {
+                    (_, ["ready", ..]) => Ok(Some(node)),
+                    (Kind::Conn, ["rx", ..]) | (Kind::Listener, ["accept"]) => {
+                        Err(Error::conflict(what))
+                    }
+                    (Kind::Socket, ["recv"]) => Err(Error::conflict(what)),
+                    (Kind::Conn, ["tx", ..]) => {
+                        Ok(action_read("tcp/conns/{id}/tx", &rest.slice(1, rest.len())))
+                    }
+                    (Kind::Conn, ["shutdown", ..]) => Ok(action_read(
+                        "tcp/conns/{id}/shutdown",
+                        &rest.slice(1, rest.len()),
+                    )),
+                    (Kind::Socket, ["send", ..]) => Ok(action_read(
+                        "udp/sockets/{id}/send",
+                        &rest.slice(1, rest.len()),
+                    )),
+                    _ => Ok(node.get(&rest).cloned()),
+                }
+            }
+            Some(Slot::Prior { .. }) | None => Ok(None),
+        }
+    }
+
+    async fn write(mut self, path: Path, value: Value) -> Result<Path, Error> {
+        let parts: Vec<&str> = path.iter().collect();
+        let opens = match parts.as_slice() {
+            ["tcp", "listen"] => Some(Kind::Listener),
+            ["tcp", "connect"] => Some(Kind::Conn),
+            ["udp", "bind"] => Some(Kind::Socket),
+            _ => None,
+        };
+        if let Some(kind) = opens {
+            let written = self
+                .inner
+                .write_detached(&path, Record::parsed(value))
+                .await?;
+            return match kind.id_of_path(&written) {
+                Some(inner) => Ok(kind.path(self.lock().of(kind).guest(inner))),
+                None => Ok(written),
+            };
+        }
+        let Some((kind, Some(guest), rest)) = handle_of(&path) else {
+            return self
+                .inner
+                .write_detached(&path, Record::parsed(value))
+                .await;
+        };
+        match self.slot(kind, guest) {
+            Some(Slot::Live(inner)) => {
+                let close = rest.is_empty() && value.is_null();
+                self.inner
+                    .write_detached(&kind.path(inner).join(&rest), Record::parsed(value))
+                    .await?;
+                if close {
+                    self.lock().of(kind).release(guest);
+                }
+                Ok(path)
+            }
+            Some(Slot::Gone(_)) if rest.is_empty() && value.is_null() => {
+                self.lock().of(kind).slots.remove(&guest);
+                Ok(path)
+            }
+            Some(Slot::Gone(_)) if rest.is_empty() => Err(Error::conflict(format!(
+                "{path} is a live handle; write null to close it"
+            ))),
+            Some(Slot::Gone(_)) => Err(Error::conflict(match kind {
+                Kind::Conn => "the connection was reset",
+                _ => "the handle was lost",
+            })),
+            Some(Slot::Prior { .. }) | None if rest.is_empty() && value.is_null() => Ok(path),
+            Some(Slot::Prior { .. }) | None => Err(Error::not_found(path)),
+        }
+    }
+}
+
+impl<N: crate::Release> crate::Release for Resume<N> {
+    /// Release the inner view and forget every guest id (held, lost or
+    /// reset); new ids still count up past them.
+    fn release(&self) {
+        self.inner.release();
+        let mut table = self.lock();
+        for kind in [Kind::Listener, Kind::Conn, Kind::Socket] {
+            let ids = table.of(kind);
+            ids.slots.clear();
+            ids.guest_of.clear();
+        }
+    }
+}
+
+impl<N: DetachedStore + Clone + Send + 'static> DetachedReader for Resume<N> {
+    fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
+        let (this, path) = (self.clone(), from.clone());
+        Box::pin(async move { Ok(this.read(path).await?.map(Record::parsed)) })
+    }
+}
+
+impl<N: DetachedStore + Clone + Send + 'static> DetachedWriter for Resume<N> {
+    fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
+        let (this, path) = (self.clone(), to.clone());
+        Box::pin(async move {
+            let value = data.into_value(&NoCodec)?;
+            this.write(path, value).await
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{MemoryNetwork, Policy};
+
+    fn p(text: &str) -> Path {
+        Path::parse(text).unwrap()
+    }
+
+    async fn write<S: DetachedWriter>(s: &mut S, at: &str, v: Value) -> Result<Path, Error> {
+        s.write_detached(&p(at), Record::parsed(v)).await
+    }
+
+    async fn read<S: DetachedReader>(s: &mut S, at: &str) -> Result<Option<Value>, Error> {
+        read_value(s, &p(at)).await
+    }
+
+    fn port(n: i64) -> Value {
+        map([("port", Value::from(n))])
+    }
+
+    fn to(target: &str) -> Value {
+        map([("to", Value::from(target))])
+    }
+
+    /// The prefix a recorded run made: a listener on 80, a listener on a
+    /// port the provider chose, a connect, an accept, a socket, and a
+    /// connection it closed again.
+    fn replay_prefix<N>(resume: &Resume<N>) {
+        resume.observe_write(&p("tcp/listen"), &port(80), Some(&p("tcp/listeners/0")));
+        resume.observe_write(&p("tcp/listen"), &port(0), Some(&p("tcp/listeners/1")));
+        resume.observe_read(
+            &p("tcp/listeners/1"),
+            Some(&map([("local", Value::from("0.0.0.0:49200"))])),
+        );
+        resume.observe_write(
+            &p("tcp/connect"),
+            &to("127.0.0.1:80"),
+            Some(&p("tcp/conns/0")),
+        );
+        resume.observe_read(&p("tcp/listeners/0/accept"), Some(&Kind::Conn.link(1)));
+        resume.observe_read(
+            &p("tcp/conns/1"),
+            Some(&map([
+                ("remote", Value::from("127.0.0.1:49152")),
+                ("local", Value::from("127.0.0.1:80")),
+            ])),
+        );
+        resume.observe_write(
+            &p("tcp/connect"),
+            &to("127.0.0.1:80"),
+            Some(&p("tcp/conns/2")),
+        );
+        resume.observe_write(&p("tcp/conns/2"), &Value::Null, Some(&p("tcp/conns/2")));
+        resume.observe_write(&p("udp/bind"), &port(53), Some(&p("udp/sockets/4")));
+        // Failed writes and unrelated answers change nothing.
+        resume.observe_write(&p("tcp/listen"), &port(81), None);
+        resume.observe_write(
+            &p("tcp/conns/0/tx"),
+            &Value::from("x"),
+            Some(&p("tcp/conns/0/tx")),
+        );
+        resume.observe_read(&p("tcp/conns/0/rx/10"), Some(&Value::Bytes(vec![1])));
+        resume.observe_read(&p("resolve/web"), Some(&Value::Null));
+        resume.observe_read(&p("tcp/listeners/0/accept"), None);
+    }
+
+    #[tokio::test]
+    async fn handoff_rebinds_listeners_and_resets_connections() {
+        let mut resume = Resume::new(MemoryNetwork::new());
+        replay_prefix(&resume);
+        resume.resume().await;
+
+        // Listeners are live again, at their ports; the chosen port is kept.
+        for (listener, local) in [("0", "0.0.0.0:80"), ("1", "0.0.0.0:49200")] {
+            let node = read(&mut resume, &format!("tcp/listeners/{listener}"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(node.get(&p("state")), Some(&Value::from("listening")));
+            assert_eq!(node.get(&p("local")), Some(&Value::from(local)));
+        }
+        assert!(read(&mut resume, "udp/sockets/4/local")
+            .await
+            .unwrap()
+            .is_some());
+
+        // Connections read reset, with what the guest last saw of them.
+        let conn = read(&mut resume, "tcp/conns/1").await.unwrap().unwrap();
+        assert_eq!(conn.get(&p("state")), Some(&Value::from("reset")));
+        assert_eq!(conn.get(&p("local")), Some(&Value::from("127.0.0.1:80")));
+        let conn = read(&mut resume, "tcp/conns/0").await.unwrap().unwrap();
+        assert_eq!(conn.get(&p("remote")), Some(&Value::from("127.0.0.1:80")));
+        assert_eq!(conn.get(&p("readable")), Some(&Value::Integer(0)));
+        assert_eq!(
+            read(&mut resume, "tcp/conns/0/ready/read").await.unwrap(),
+            Some(conn.clone())
+        );
+        assert!(matches!(
+            read(&mut resume, "tcp/conns/0/rx/10").await,
+            Err(Error::Conflict { .. })
+        ));
+        for (at, v) in [
+            ("tcp/conns/0/tx", Value::from("x")),
+            ("tcp/conns/0/shutdown", Value::Null),
+            ("tcp/conns/0", Value::from(1i64)),
+        ] {
+            assert!(matches!(
+                write(&mut resume, at, v).await,
+                Err(Error::Conflict { .. })
+            ));
+        }
+        assert!(read(&mut resume, "tcp/conns/0/tx").await.unwrap().is_some());
+        assert!(read(&mut resume, "tcp/conns/0/shutdown")
+            .await
+            .unwrap()
+            .is_some());
+        // The closed connection stays closed.
+        assert!(read(&mut resume, "tcp/conns/2").await.unwrap().is_none());
+
+        // New handles never reuse a held id.
+        let fresh = write(&mut resume, "tcp/connect", to("127.0.0.1:80"))
+            .await
+            .unwrap();
+        assert_eq!(fresh, p("tcp/conns/3"));
+        read(&mut resume, "tcp/listeners/0/ready").await.unwrap();
+        let accepted = read(&mut resume, "tcp/listeners/0/accept")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(Kind::Conn.id_of_link(&accepted), Some(4));
+        let Some(Value::Map(conns)) = read(&mut resume, "tcp/conns").await.unwrap() else {
+            panic!("a listing");
+        };
+        assert_eq!(
+            conns.keys().cloned().collect::<Vec<_>>(),
+            ["0", "1", "3", "4"]
+        );
+
+        // Releasing a reset connection forgets it; unknown ids are no-ops.
+        write(&mut resume, "tcp/conns/0", Value::Null)
+            .await
+            .unwrap();
+        assert!(read(&mut resume, "tcp/conns/0").await.unwrap().is_none());
+        write(&mut resume, "tcp/conns/99", Value::Null)
+            .await
+            .unwrap();
+        assert!(matches!(
+            write(&mut resume, "tcp/conns/99/tx", Value::from("x")).await,
+            Err(Error::NotFound { .. })
+        ));
+        // A second resume has nothing left to do.
+        resume.resume().await;
+        assert!(read(&mut resume, "tcp/conns/1").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_listener_the_policy_refuses_is_lost() {
+        // Only port 53 (UDP) may be bound now; nothing may listen.
+        let live = Policy::new(MemoryNetwork::new())
+            .publish_udp(53, "127.0.0.1:5353")
+            .unwrap();
+        let mut resume = Resume::new(live);
+        replay_prefix(&resume);
+        resume.resume().await;
+        let node = read(&mut resume, "tcp/listeners/0").await.unwrap().unwrap();
+        assert_eq!(
+            node,
+            map([
+                ("state", Value::from("lost")),
+                ("local", Value::from("0.0.0.0:80")),
+                ("published", Value::Bool(false)),
+                ("pending", Value::Integer(0)),
+            ])
+        );
+        assert_eq!(
+            read(&mut resume, "tcp/listeners/1/local").await.unwrap(),
+            Some(Value::from("0.0.0.0:49200"))
+        );
+        assert_eq!(
+            read(&mut resume, "tcp/listeners/0/ready").await.unwrap(),
+            Some(node)
+        );
+        assert!(matches!(
+            read(&mut resume, "tcp/listeners/0/accept").await,
+            Err(Error::Conflict { .. })
+        ));
+        // The socket re-bound (published: the guest sees its own port), and
+        // the listing holds the lost listeners.
+        assert_eq!(
+            read(&mut resume, "udp/sockets/4/local").await.unwrap(),
+            Some(Value::from("0.0.0.0:53"))
+        );
+        let Some(Value::Map(listeners)) = read(&mut resume, "tcp/listeners").await.unwrap() else {
+            panic!("a listing");
+        };
+        assert_eq!(listeners.len(), 2);
+        write(&mut resume, "tcp/listeners/0", Value::Null)
+            .await
+            .unwrap();
+        assert!(read(&mut resume, "tcp/listeners/0")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    /// A port the guest learned from a field read (not the whole node) is
+    /// the one re-bound; a `ready` read's node counts too.
+    #[tokio::test]
+    async fn field_reads_teach_the_port_to_rebind() {
+        let mut resume = Resume::new(MemoryNetwork::new());
+        resume.observe_write(&p("tcp/listen"), &port(0), Some(&p("tcp/listeners/0")));
+        resume.observe_read(
+            &p("tcp/listeners/0/local"),
+            Some(&Value::from("0.0.0.0:50000")),
+        );
+        resume.observe_write(&p("udp/bind"), &port(0), Some(&p("udp/sockets/0")));
+        resume.observe_read(
+            &p("udp/sockets/0/ready/write"),
+            Some(&map([("local", Value::from("0.0.0.0:50001"))])),
+        );
+        resume.observe_write(
+            &p("tcp/connect"),
+            &to("10.0.0.1:1"),
+            Some(&p("tcp/conns/0")),
+        );
+        resume.observe_read(&p("tcp/conns/0/local"), Some(&Value::from("10.0.0.2:4")));
+        resume.observe_read(&p("tcp/conns/0/remote"), Some(&Value::from("10.0.0.1:1")));
+        resume.resume().await;
+        assert_eq!(
+            read(&mut resume, "tcp/listeners/0/local").await.unwrap(),
+            Some(Value::from("0.0.0.0:50000"))
+        );
+        assert_eq!(
+            read(&mut resume, "udp/sockets/0/local").await.unwrap(),
+            Some(Value::from("0.0.0.0:50001"))
+        );
+        assert_eq!(
+            read(&mut resume, "tcp/conns/0/local").await.unwrap(),
+            Some(Value::from("10.0.0.2:4"))
+        );
+    }
+
+    /// Release closes the inner view's handles and forgets every guest id;
+    /// new ids count on.
+    #[tokio::test]
+    async fn release_closes_everything_and_ids_count_on() {
+        use crate::Release;
+        let mut resume = Resume::new(crate::Union::new(
+            crate::Switch::new().endpoint("web").unwrap(),
+            Policy::new(MemoryNetwork::new()),
+        ));
+        replay_prefix(&resume);
+        resume.resume().await;
+        let listener = write(&mut resume, "tcp/listen", port(7)).await.unwrap();
+        let parked = {
+            let mut resume = resume.clone();
+            let at = format!("{listener}/ready");
+            tokio::spawn(async move { read(&mut resume, &at).await })
+        };
+        resume.release();
+        // The parked read ends (its listener is closed) rather than
+        // holding the view.
+        // (Failed if it had parked; absent if it arrived after the release.)
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("the parked ready read ended")
+            .unwrap();
+        assert!(!matches!(ended, Ok(Some(_))), "{ended:?}");
+        for collection in ["tcp/listeners", "tcp/conns", "udp/sockets"] {
+            assert_eq!(
+                read(&mut resume, collection).await.unwrap(),
+                Some(Value::map()),
+                "{collection}"
+            );
+        }
+        // The port is free again, and the next id is past every old one.
+        let again = write(&mut resume, "tcp/listen", port(7)).await.unwrap();
+        assert_eq!(again, p("tcp/listeners/3"));
+    }
+
+    #[tokio::test]
+    async fn lost_sockets_refuse_io() {
+        // Someone else holds port 53 now: the re-bind conflicts.
+        let mut live = MemoryNetwork::new();
+        write(&mut live, "udp/bind", port(53)).await.unwrap();
+        let mut resume = Resume::new(live);
+        resume.observe_write(&p("udp/bind"), &port(53), Some(&p("udp/sockets/0")));
+        resume.resume().await;
+        assert_eq!(
+            read(&mut resume, "udp/sockets/0/state").await.unwrap(),
+            Some(Value::from("lost"))
+        );
+        assert!(read(&mut resume, "udp/sockets/0/published")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            read(&mut resume, "udp/sockets/0/recv").await,
+            Err(Error::Conflict { .. })
+        ));
+        assert!(read(&mut resume, "udp/sockets/0/send")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(read(&mut resume, "udp/sockets/0/ready/read")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(read(&mut resume, "udp/sockets/0/nothing")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(matches!(
+            write(&mut resume, "udp/sockets/0/send", Value::Null).await,
+            Err(Error::Conflict { .. })
+        ));
+        // Without any request, a gone node still has a well-formed shape.
+        assert_eq!(
+            gone_node(Kind::Socket, None, None).get(&p("local")),
+            Some(&Value::from("0.0.0.0:0"))
+        );
+        assert!(rebind_request(Kind::Socket, &Value::Null, None).is_none());
+    }
+
+    #[tokio::test]
+    async fn without_a_seek_ids_are_renumbered_and_everything_passes_through() {
+        let mut resume = Resume::new(MemoryNetwork::new());
+        assert!(read(&mut resume, "tcp").await.unwrap().is_some());
+        let listener = write(&mut resume, "tcp/listen", port(7)).await.unwrap();
+        assert_eq!(listener, p("tcp/listeners/0"));
+        assert!(matches!(
+            write(&mut resume, "interfaces", Value::Null).await,
+            Err(Error::PermissionDenied { .. })
+        ));
+        write(&mut resume, "tcp/listeners/0", Value::Null)
+            .await
+            .unwrap();
+        assert!(read(&mut resume, "tcp/listeners/0")
+            .await
+            .unwrap()
+            .is_none());
+        let mut inner = resume.inner().clone();
+        assert_eq!(
+            read(&mut inner, "tcp/listeners").await.unwrap(),
+            Some(Value::map())
+        );
+    }
+}

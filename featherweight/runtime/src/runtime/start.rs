@@ -186,6 +186,7 @@ impl TranscriptSource {
         self,
         key: &str,
         sources: &crate::determinism::IsoSources,
+        wiring: &WiringTable,
     ) -> std::result::Result<BlockTranscript, String> {
         match self {
             TranscriptSource::Record(store) => Ok(BlockTranscript::recording(store)),
@@ -196,7 +197,8 @@ impl TranscriptSource {
                 let transcript = BlockTranscript::seeking(store, to)
                     .await
                     .map_err(|e| format!("seek transcript for block '{key}': {e}"))?;
-                let profile = transcript.preamble_profile();
+                let profile = transcript.preamble_profile(|at| wiring.resumable(at).is_some());
+
                 if let Some((index, at)) = &profile.peer_write {
                     return Err(format!(
                         "cannot seek block '{key}' past entry {index}: the prefix writes \
@@ -246,7 +248,11 @@ async fn drive(
     session: Option<SessionWitness>,
 ) -> std::result::Result<(), String> {
     let transcript = match transcript {
-        Some(source) => Some(source.open(&block.transcript_key, &iso.sources).await?),
+        Some(source) => Some(
+            source
+                .open(&block.transcript_key, &iso.sources, &block.wiring)
+                .await?,
+        ),
         None => None,
     };
     let mut namespace = Namespace::new(
@@ -323,6 +329,10 @@ impl Drop for RunGuard {
             .outcome
             .take()
             .unwrap_or_else(|| Err("driver task aborted or panicked".into()));
+        // What the block held in its own instances goes with its run (a
+        // stopped server frees its published host ports at once, not when
+        // the assembly is dropped).
+        self.block.wiring.stopped();
         finalize(&self.block, outcome);
     }
 }

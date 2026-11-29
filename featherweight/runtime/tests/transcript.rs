@@ -997,6 +997,205 @@ async fn a_seek_past_peer_effects_is_refused() {
     assert!(seen.lock().unwrap().is_empty(), "the probe must not run");
 }
 
+/// A resumable provider: an in-memory store that logs every replayed
+/// operation and every resume, and fails its resume when told to.
+#[derive(Clone, Default)]
+struct Resumable {
+    store: Arc<Mutex<structfs_core_store::MemoryStore>>,
+    log: Seen,
+    fail: bool,
+}
+
+impl structfs_core_store::DetachedReader for Resumable {
+    fn read_detached(
+        &mut self,
+        from: &structfs_core_store::Path,
+    ) -> structfs_core_store::DetachedFuture<Option<Record>> {
+        let answer = self.store.lock().unwrap().read(from);
+        Box::pin(async move { answer })
+    }
+}
+
+impl structfs_core_store::DetachedWriter for Resumable {
+    fn write_detached(
+        &mut self,
+        to: &structfs_core_store::Path,
+        data: Record,
+    ) -> structfs_core_store::DetachedFuture<structfs_core_store::Path> {
+        let answer = self.store.lock().unwrap().write(to, data);
+        Box::pin(async move { answer })
+    }
+}
+
+impl featherweight_runtime::SeekResume for Resumable {
+    fn replayed(&self, operation: featherweight_runtime::Replayed<'_>) {
+        let line = match operation {
+            featherweight_runtime::Replayed::Read { path, answer } => {
+                format!(
+                    "replayed read {path}: found {}",
+                    matches!(answer, Ok(Some(_)))
+                )
+            }
+            featherweight_runtime::Replayed::Write { path, data, answer } => format!(
+                "replayed write {path} {:?} -> {}",
+                data.as_value(),
+                answer.as_ref().map(ToString::to_string).unwrap_or_default()
+            ),
+            _ => "replayed something else".to_string(),
+        };
+        self.log.lock().unwrap().push(line);
+    }
+
+    fn resume(&self) -> structfs_core_store::DetachedFuture<()> {
+        self.log.lock().unwrap().push("resume".to_string());
+        let fail = self.fail;
+        Box::pin(async move {
+            if fail {
+                Err(Error::conflict("could not reconcile"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// Writes beneath both of its prefixes, reads one back, then reads the
+/// horizon and reads live through both.
+struct TwoPrefixes {
+    seen: Seen,
+}
+
+impl NativeBlock for TwoPrefixes {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        ns.write(&path!("one/x"), Record::parsed(Value::from(1i64)))?;
+        ns.write(&path!("two/y"), Record::parsed(Value::from(2i64)))?;
+        ns.read(&path!("one/y"))?;
+        ns.read(&path!("iso/random/uuid"))?;
+        for at in [path!("one/x"), path!("two/y")] {
+            let found = ns.read(&at)?.and_then(|r| r.as_value().cloned());
+            self.seen
+                .lock()
+                .unwrap()
+                .push(format!("live {at}: {found:?}"));
+        }
+        Ok(())
+    }
+}
+
+const TWO_PREFIXES: &str = r#"{
+    "assembly": "twice",
+    "blocks": {"twice": "builtin:twice"},
+    "public": "twice",
+    "imports": {"r": "a resumable provider"},
+    "wiring": ["twice:/one -> $r", "twice:/two -> $r"]
+}"#;
+
+/// One resumable mount wired at two prefixes is shown the prefix's
+/// operations beneath both, in their mount-relative terms, and resumes
+/// once — plain or instanced (one instance per block, shared by both
+/// prefixes). A resume that fails is logged and the block continues live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumable_mount_at_two_prefixes_resumes_once_and_failure_continues_live() {
+    for instanced in [false, true] {
+        let (_transcripts, provider) = shared_transcripts();
+        let seen: Seen = Arc::default();
+        let runtime = |seen: &Seen, mode: TranscriptMode| {
+            let seen = seen.clone();
+            runtime_with(
+                config().with_transcripts(mode),
+                "twice",
+                Arc::new(move || {
+                    Box::new(TwoPrefixes { seen: seen.clone() }) as Box<dyn NativeBlock>
+                }),
+            )
+        };
+        let import = |provider: Resumable| -> HashMap<String, HostStore> {
+            let store = if instanced {
+                let made = Arc::new(Mutex::new(0));
+                featherweight_runtime::instanced_host_store(move |block: &str, _key: &str| {
+                    *made.lock().unwrap() += 1;
+                    assert_eq!(*made.lock().unwrap(), 1, "one instance per block");
+                    assert_eq!(block, "twice");
+                    Ok(featherweight_runtime::resumable_host_store(
+                        provider.clone(),
+                        Arc::new(provider.clone()),
+                    ))
+                })
+            } else {
+                featherweight_runtime::resumable_host_store(
+                    provider.clone(),
+                    Arc::new(provider.clone()),
+                )
+            };
+            HashMap::from([("r".to_string(), store)])
+        };
+        let instantiate = |runtime: &Runtime, provider: Resumable| {
+            runtime
+                .instantiate(
+                    &AssemblyDef::from_str(TWO_PREFIXES).unwrap(),
+                    import(provider),
+                    &std::env::temp_dir(),
+                )
+                .unwrap()
+        };
+        let recorded = Resumable::default();
+        let assembly = instantiate(
+            &runtime(&seen, TranscriptMode::Record(provider.clone())),
+            recorded.clone(),
+        );
+        assembly.wait_public_terminal().await;
+        assembly.shutdown(Duration::from_secs(2)).await;
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [
+                "live one/x: Some(Integer(1))",
+                "live two/y: Some(Integer(2))"
+            ]
+        );
+        assert!(
+            recorded.log.lock().unwrap().is_empty(),
+            "recording shows nothing"
+        );
+
+        let sought: Seen = Arc::default();
+        let live = Resumable {
+            fail: true,
+            ..Resumable::default()
+        };
+        let assembly = instantiate(
+            &runtime(
+                &sought,
+                TranscriptMode::Seek {
+                    provider,
+                    to: Arc::new(|_| Some(4)),
+                },
+            ),
+            live.clone(),
+        );
+        assembly.wait_public_terminal().await;
+        assembly.shutdown(Duration::from_secs(2)).await;
+        let cell = assembly.public_cell();
+        assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+        assert_eq!(
+            *live.log.lock().unwrap(),
+            [
+                "replayed write x Some(Integer(1)) -> x",
+                "replayed write y Some(Integer(2)) -> y",
+                // One store at both prefixes: `one/y` is what `two/y` wrote.
+                "replayed read y: found true",
+                "resume",
+            ],
+            "instanced: {instanced}"
+        );
+        // The replay suppressed the writes and the failed resume restored
+        // nothing; the block ran on live regardless.
+        assert_eq!(
+            *sought.lock().unwrap(),
+            ["live one/x: None", "live two/y: None"]
+        );
+    }
+}
+
 /// Record the probe under seed 42 into `file`, in the spec 12
 /// interchange form — the seeded fixture run.
 async fn record_seeded_probe(file: std::path::PathBuf) {

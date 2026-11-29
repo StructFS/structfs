@@ -56,12 +56,15 @@ cannot wire paths under `/iso/`.
 ├── env/                # Environment variables (POSIX closure, see 09)
 ├── stdio/              # stdin/stdout/stderr (POSIX closure, see 09)
 ├── timers              # Mailbox timers (POSIX closure, see 09)
+├── watches             # Mailbox watches: one-shot `ready` events (see 09)
+├── meta                # Path descriptors {readable, writable, blocking,
+│                       #   consuming} (see 09)
 └── proc/               # Spawn/wait/kill, if granted (POSIX closure, see 09)
 ```
 
 The POSIX closure (`09-posix-closure.md`) specifies `env`, `self/args`,
-`stdio`, `time/now_unix_ns`, `time/after/{ms}`, `timers`, `proc`, and
-exit codes on `shutdown/complete`.
+`stdio`, `time/now_unix_ns`, `time/after/{ms}`, `timers`, `watches`,
+`meta`, `proc`, and exit codes on `shutdown/complete`.
 
 Every section listed by `read("/iso")` is itself readable as a map — none
 reads absent. Where reading a child has no effect, the listing holds the
@@ -69,7 +72,20 @@ children's values, each equal to what reading beneath the section returns
 (`self` → `{id, state, args, interface?, last_error?}`, `shutdown` →
 `{requested, mode?}`, `env` → the variables). Where reading a child would
 consume an input or park (`time`, `random`, `stdio`, `server`), the listing
-holds each child's description instead; `timers` lists the armed timer ids.
+holds each child's description instead; `timers` lists the armed timer ids,
+and `watches` the armed watches by value (`{id: {path, tag}}`, each equal to
+`read("/iso/watches/{id}")`).
+
+### `/iso/watches`
+
+`write("/iso/watches", {path, tag})` arms a one-shot watch on a parking,
+non-consuming path of the Block's namespace and returns `watches/{id}`;
+when a read of `path` (made through the Block's own namespace) returns, a
+`{"op": "ready", "tag", "path"}` event arrives on `/iso/server/requests`.
+Targets end in `ready` or `ready/{interest}`, or are `iso/time/after/{ms}`;
+anything else is `invalid_argument`. Arming reserves one mailbox event
+(`unavailable` when the budget is exhausted). `write("/iso/watches/{id}",
+null)` cancels. Full semantics in spec 09, *Watches*.
 
 ## Server Protocol Paths
 

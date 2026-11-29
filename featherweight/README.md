@@ -53,6 +53,7 @@ shutdown
 stdio
 time
 timers
+watches
 iso> write services/kv/greeting {"text": "hello isotope"}
 -> services/kv/greeting
 iso> read services/kv/greeting
@@ -81,7 +82,49 @@ read of the returned handle, and kill(2) is a Null write to it.
 `fw --help` lists the orthogonal run flags, accepted before or after the
 subcommand: `--record DIR`, `--replay DIR`, `--seek DIR [--at SEQ]`
 (transcripts), `--seed N` or `--sim N` (determinism), and `--session FILE`
-(the forensic session log).
+(the forensic session log), plus the grants below and `--memory-limit
+BYTES` (each wasm block's linear-memory ceiling, 64 MiB by default; `512M`,
+`4G` accepted).
+
+### The network
+
+An assembly that imports `$net` gets the network
+([spec 15](../isotope/spec/15-network.md)), wired into the blocks that may
+use it:
+
+```yaml
+imports:
+  net: "structfs.network"
+wiring:
+  - "web:/services/network -> $net"
+  - "db:/services/network -> $net"
+```
+
+The blocks share one switch, so `connect {"to": "db:5432"}` from `web`
+reaches `db`; blocks granted the network start with the assembly. What the
+host exposes is the command line's decision:
+
+```sh
+# web's port 80 at 127.0.0.1:8080; outbound HTTPS anywhere for every block
+fw run app.yaml -p 8080:80 --allow-connect '*:443'
+# block-qualified: db's 5432 on every host address
+fw run app.yaml -p db=0.0.0.0:5432:5432
+```
+
+`-p/--publish [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` defaults `ADDR` to
+`127.0.0.1` and `BLOCK` to the top assembly's public block; `--allow-connect
+[BLOCK=]HOST:PORT` takes `*` for either part. `BLOCK` is a path from the
+top assembly (`web`, or `svc/web` for a nested assembly's block), and must
+be one that receives `$net`; a guest port published twice for one block,
+overlapping host addresses (`127.0.0.1:8080` and `0.0.0.0:8080`), and a
+rule naming the host's loopback are usage errors. With neither flag,
+blocks reach only each other; a block's `127.0.0.1` (every loopback and
+unspecified spelling) is its own, never the host's. Blocks reach each
+other by name within their own assembly. A block not wired to `$net` has
+no network (`PermissionDenied`); a networked block that stops releases
+its listeners and published ports at once. `--replay` runs with the
+network unmounted; `--seek` hands off with open connections `reset`,
+listeners re-bound (or `lost`), and armed watches re-armed.
 
 ## What's implemented
 
@@ -97,7 +140,8 @@ subcommand: `--record DIR`, `--replay DIR`, `--seek DIR [--at SEQ]`
   `self/{id,state,args,interface,last_error}`, `env`,
   `stdio/{stdin,stdout,stderr}`, `shutdown/{requested,mode,complete}`
   (with exit codes), `time/{now,now_unix_ns,monotonic,zone,after/{ms}}`,
-  `timers`, `random/{uuid,int,bytes/{n}}`, `log/{level}`,
+  `timers`, `watches` (one-shot `ready` mailbox events for parking
+  reads), `random/{uuid,int,bytes/{n}}`, `log/{level}`,
   `server/requests[/pending]`, `server/responses/{token}`,
   `server/cancelled/{token}`, `capabilities`, `execution/budget`, `meta`
   (which describes every path above), and `proc` (spawn/wait/kill as the
@@ -113,6 +157,10 @@ subcommand: `--record DIR`, `--replay DIR`, `--seek DIR [--at SEQ]`
   no separate management API
 - **Capability discipline**: unwired paths are denied (reads and writes
   alike); filesystem/network access is granted by wiring, never ambient
+- **The network** (`structfs-net`, spec 15): `$net` as an instanced
+  import — a per-assembly switch plus the host edge under a per-block
+  policy; recorded like any store, replayed with nothing mounted, and
+  carried across a seek handoff by a resumable mount
 - **Wasm blocks**: the core runtime speaks exactly one wasm binding —
   the **core-wasm binding** (spec 11): two imports in the `structfs`
   module, no bindgen or component tooling, plain `cargo build --target

@@ -5,16 +5,17 @@
 //!
 //! Every block's namespace mounts this surface at `iso/`. It is Isotope's
 //! syscall interface: identity, lifecycle, time, randomness, logging,
-//! stdio, timers, process control (when granted), and the server-protocol
-//! mailbox — all served as reads and writes.
+//! stdio, timers, watches, process control (when granted), and the
+//! server-protocol mailbox — all served as reads and writes.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use structfs_core_store::{path, DetachedReader, DetachedWriter, Error, Path, Record, Value};
 
 use crate::block::{BlockCell, BlockEvent};
+use crate::namespace::WiringTable;
 use crate::spawn::ProcStore;
 use crate::stdio::Stdio;
 
@@ -64,8 +65,9 @@ pub(crate) struct IsoConfig {
 
 /// The per-block `/iso/` surface. Paths are relative to the `iso` mount.
 ///
-/// Registered timers belong to the surface: they are cancelled, and their
-/// event reservations refunded, when the block's run ends for any reason.
+/// Registered timers and armed watches belong to the surface: they are
+/// cancelled, and their event reservations refunded, when the block's run
+/// ends for any reason.
 pub struct IsoSurface {
     cell: Arc<BlockCell>,
     log: Arc<dyn LogSink>,
@@ -76,6 +78,12 @@ pub struct IsoSurface {
     handle: tokio::runtime::Handle,
     timers: Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>,
     next_timer: AtomicU64,
+    watches: Arc<Mutex<BTreeMap<u64, ArmedWatch>>>,
+    next_watch: AtomicU64,
+    /// How watches reach targets outside `iso/`: attached by the block's
+    /// [`crate::Namespace`] once it has built its routing. A surface with
+    /// none (a bare surface in tests) has nothing wired.
+    watch_route: OnceLock<WatchRoute>,
     sources: crate::determinism::IsoSources,
     capabilities: Vec<String>,
     calls: Arc<crate::CallBudget>,
@@ -92,10 +100,164 @@ impl Drop for IsoSurface {
         {
             task.abort();
         }
+        for (_, watch) in
+            std::mem::take(&mut *self.watches.lock().unwrap_or_else(|e| e.into_inner()))
+        {
+            watch.task.abort();
+        }
     }
 }
 
-const SECTIONS: [(&str, &str); 12] = [
+/// The block namespace's own routing, so a watch's read crosses exactly
+/// the mounts, grants and admission a direct read of the same path would.
+pub(crate) struct WatchRoute {
+    pub(crate) client: structfs_service::Client,
+    pub(crate) context: structfs_service::CallContext,
+    pub(crate) wiring: Arc<WiringTable>,
+}
+
+/// One armed watch: what `iso/watches/{id}` reads as, and the task whose
+/// read fires it. Aborting the task refunds the event reservation it owns.
+struct ArmedWatch {
+    path: Path,
+    tag: Value,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ArmedWatch {
+    fn to_value(&self) -> Value {
+        Value::Map(BTreeMap::from([
+            ("path".to_string(), Value::String(self.path.to_string())),
+            ("tag".to_string(), self.tag.clone()),
+        ]))
+    }
+}
+
+/// What a watch waits on.
+enum WatchTarget {
+    /// `iso/time/after/{ms}`: a wall-clock wait, exactly an `iso/timers`
+    /// timer.
+    After(u64),
+    /// A `ready` or `ready/{interest}` path, read through the namespace.
+    Routed(structfs_service::Client),
+}
+
+/// The longest message a failed watch's event carries, in bytes; a
+/// provider's longer message is truncated (at a character boundary) so
+/// the event fits the reservation taken when the watch was armed.
+const MAX_WATCH_ERROR_MESSAGE: usize = 256;
+/// The longest error `type` label a reservation covers (the taxonomy's
+/// labels are far shorter).
+const MAX_WATCH_ERROR_TYPE: usize = 32;
+
+/// The spec 07 error map for `error` as a failed watch reports it,
+/// bounded: `{type, message, retryable}` only, the message at most
+/// [`MAX_WATCH_ERROR_MESSAGE`] bytes — so it never outgrows
+/// [`error_envelope_bound`], which the watch's reservation covers.
+fn error_map(error: &Error) -> Value {
+    let Value::Map(mut map) = crate::protocol::error_to_response(error) else {
+        return Value::Null;
+    };
+    let Some(Value::Map(mut fields)) = map.remove("error") else {
+        return Value::Null;
+    };
+    let mut bounded = BTreeMap::new();
+    for key in ["type", "retryable"] {
+        if let Some(value) = fields.remove(key) {
+            bounded.insert(key.to_string(), value);
+        }
+    }
+    if let Some(Value::String(mut message)) = fields.remove("message") {
+        if message.len() > MAX_WATCH_ERROR_MESSAGE {
+            let mut end = MAX_WATCH_ERROR_MESSAGE;
+            while !message.is_char_boundary(end) {
+                end -= 1;
+            }
+            message.truncate(end);
+        }
+        bounded.insert("message".to_string(), Value::String(message));
+    }
+    Value::Map(bounded)
+}
+
+/// The largest error map [`error_map`] makes: what a watch reserves for.
+fn error_envelope_bound() -> Value {
+    Value::Map(BTreeMap::from([
+        (
+            "type".to_string(),
+            Value::String("x".repeat(MAX_WATCH_ERROR_TYPE)),
+        ),
+        (
+            "message".to_string(),
+            Value::String("x".repeat(MAX_WATCH_ERROR_MESSAGE)),
+        ),
+        ("retryable".to_string(), Value::Bool(false)),
+    ]))
+}
+
+/// Wait until `target` is ready. Its answer is discarded: the event says
+/// only that the path is ready (or why the wait failed).
+async fn wait_for(
+    target: WatchTarget,
+    at: Path,
+    execution: Option<crate::ExecutionScope>,
+) -> Result<(), Error> {
+    match target {
+        WatchTarget::After(ms) => {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            Ok(())
+        }
+        WatchTarget::Routed(client) => {
+            // As the namespace runs a direct read: under the instance
+            // execution scope, whose deadline fails it.
+            let read = client.read(&at);
+            // An absent target (an unknown or released handle) is no
+            // readiness: the watch fails `not_found`.
+            match match &execution {
+                Some(scope) => scope.run(read).await,
+                None => read.await,
+            }? {
+                Some(_) => Ok(()),
+                None => Err(Error::not_found(at)),
+            }
+        }
+    }
+}
+
+/// A watch's whole life: wait, then — unless it was cancelled first —
+/// leave the table and post its one event on the reservation taken when
+/// it was armed.
+async fn run_watch(
+    id: u64,
+    wait: impl std::future::Future<Output = Result<(), Error>>,
+    path: Path,
+    tag: Value,
+    watches: Arc<Mutex<BTreeMap<u64, ArmedWatch>>>,
+    cell: Arc<BlockCell>,
+    charge: crate::admission::CallCharge,
+) {
+    let outcome = tokio::select! {
+        outcome = wait => Some(outcome),
+        // Immediate shutdown: the watch ends unfired.
+        _ = cell.cancel.cancelled() => None,
+    };
+    // One-shot: the id is gone before the event exists (or before the
+    // reservation is refunded, unfired). A cancel that removed it first
+    // wins, and nothing is delivered.
+    let armed = watches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+        .is_some();
+    let Some(outcome) = outcome.filter(|_| armed) else {
+        return;
+    };
+    let error = outcome.err().map(|error| error_map(&error));
+    // Fails only when the block has stopped, and then nobody is reading.
+    let _ = cell.deliver_event(BlockEvent::Ready { tag, path, error }, charge);
+}
+
+const SECTIONS: [(&str, &str); 13] = [
     ("server", "Server protocol: the event mailbox, responses"),
     ("execution", "Instance budget and measured usage"),
     (
@@ -113,16 +275,36 @@ const SECTIONS: [(&str, &str); 12] = [
     ("env", "Environment variables"),
     ("stdio", "Standard streams: stdin, stdout, stderr"),
     ("timers", "Mailbox timers: write {ms, tag}"),
-    ("meta", "Path descriptors: readable/writable/blocking"),
+    (
+        "watches",
+        "Mailbox watches: write {path, tag}; one ready event when path is ready",
+    ),
+    (
+        "meta",
+        "Path descriptors: readable/writable/blocking/consuming",
+    ),
 ];
 
-/// One meta descriptor: `{readable, writable, blocking}`.
-fn descriptor(readable: bool, writable: bool, blocking: bool) -> Value {
+/// One meta descriptor: `{readable, writable, blocking, consuming}`.
+/// `consuming` means a read takes something away — a later read cannot
+/// see what this one returned (the mailbox, stdin). A path that is
+/// `blocking` and not `consuming` is what a watch can wait on.
+fn descriptor(readable: bool, writable: bool, blocking: bool, consuming: bool) -> Value {
     Value::Map(BTreeMap::from([
         ("readable".to_string(), Value::Bool(readable)),
         ("writable".to_string(), Value::Bool(writable)),
         ("blocking".to_string(), Value::Bool(blocking)),
+        ("consuming".to_string(), Value::Bool(consuming)),
     ]))
+}
+
+/// A watch on `path` is refused: its target is not one a watch can wait
+/// on without consuming it.
+fn not_watchable(path: &Path) -> Error {
+    Error::invalid_argument(format!(
+        "watches: {path} is not watchable: a watch target ends in `ready` or \
+         `ready/{{interest}}`, or is iso/time/after/{{ms}}"
+    ))
 }
 
 /// A numeric path argument: `Err` (invalid argument, `malformed`) unless
@@ -157,6 +339,9 @@ impl IsoSurface {
             handle: config.handle,
             timers: Mutex::new(HashMap::new()),
             next_timer: AtomicU64::new(0),
+            watches: Arc::default(),
+            next_watch: AtomicU64::new(0),
+            watch_route: OnceLock::new(),
             sources: config.sources,
             capabilities: config.capabilities,
             calls: config.calls,
@@ -209,81 +394,388 @@ impl IsoSurface {
     /// The meta lens: which paths exist, and — the part callers need to
     /// set deadlines sanely — which ones may legitimately park.
     fn meta(&self) -> Value {
-        let mut map = BTreeMap::from([
+        // (path, readable, writable, blocking, consuming). Consuming reads
+        // take something away: the mailbox event, the stdin line, the
+        // pending drain. Clock and entropy reads sample afresh; they take
+        // nothing another read would have seen.
+        let mut entries = vec![
             // Parking reads: the reason per-operation deadlines can't be
             // one global number.
-            ("server/requests".to_string(), descriptor(true, false, true)),
-            ("stdio/stdin".to_string(), descriptor(true, false, true)),
-            ("time/after/{ms}".to_string(), descriptor(true, false, true)),
+            ("server/requests", true, false, true, true),
+            ("stdio/stdin", true, false, true, true),
+            // Parks without consuming: a watch target.
+            ("time/after/{ms}", true, false, true, false),
             // Immediate surface.
-            (
-                "server/requests/pending".to_string(),
-                descriptor(true, false, false),
-            ),
-            (
-                "server/responses/{token}".to_string(),
-                descriptor(false, true, false),
-            ),
-            (
-                "server/cancelled/{token}".to_string(),
-                descriptor(true, false, false),
-            ),
-            ("self/id".to_string(), descriptor(true, false, false)),
-            (
-                "self/last_error".to_string(),
-                descriptor(true, false, false),
-            ),
-            ("shutdown/mode".to_string(), descriptor(true, false, false)),
-            ("time/monotonic".to_string(), descriptor(true, false, false)),
-            ("time/zone".to_string(), descriptor(true, false, false)),
-            ("random/int".to_string(), descriptor(true, false, false)),
-            (
-                "random/bytes/{n}".to_string(),
-                descriptor(true, false, false),
-            ),
-            ("timers/{id}".to_string(), descriptor(false, true, false)),
-            (
-                "execution/budget".to_string(),
-                descriptor(true, false, false),
-            ),
-            ("capabilities".to_string(), descriptor(true, false, false)),
-            ("self/state".to_string(), descriptor(true, false, false)),
-            ("self/args".to_string(), descriptor(true, false, false)),
-            ("self/interface".to_string(), descriptor(true, true, false)),
-            (
-                "shutdown/requested".to_string(),
-                descriptor(true, false, false),
-            ),
-            (
-                "shutdown/complete".to_string(),
-                descriptor(false, true, false),
-            ),
-            ("time/now".to_string(), descriptor(true, false, false)),
-            (
-                "time/now_unix_ns".to_string(),
-                descriptor(true, false, false),
-            ),
-            ("random/uuid".to_string(), descriptor(true, false, false)),
-            ("env".to_string(), descriptor(true, false, false)),
-            ("stdio/stdout".to_string(), descriptor(false, true, false)),
-            ("stdio/stderr".to_string(), descriptor(false, true, false)),
-            ("timers".to_string(), descriptor(false, true, false)),
-            ("log/{level}".to_string(), descriptor(false, true, false)),
-        ]);
+            ("server/requests/pending", true, false, false, true),
+            ("server/responses/{token}", false, true, false, false),
+            ("server/cancelled/{token}", true, false, false, false),
+            ("self/id", true, false, false, false),
+            ("self/last_error", true, false, false, false),
+            ("shutdown/mode", true, false, false, false),
+            ("time/monotonic", true, false, false, false),
+            ("time/zone", true, false, false, false),
+            ("random/int", true, false, false, false),
+            ("random/bytes/{n}", true, false, false, false),
+            ("timers/{id}", false, true, false, false),
+            ("watches/{id}", true, true, false, false),
+            ("execution/budget", true, false, false, false),
+            ("capabilities", true, false, false, false),
+            ("self/state", true, false, false, false),
+            ("self/args", true, false, false, false),
+            ("self/interface", true, true, false, false),
+            ("shutdown/requested", true, false, false, false),
+            ("shutdown/complete", false, true, false, false),
+            ("time/now", true, false, false, false),
+            ("time/now_unix_ns", true, false, false, false),
+            ("random/uuid", true, false, false, false),
+            ("env", true, false, false, false),
+            ("stdio/stdout", false, true, false, false),
+            ("stdio/stderr", false, true, false, false),
+            // Both list what is armed; writing arms one.
+            ("timers", true, true, false, false),
+            ("watches", true, true, false, false),
+            ("log/{level}", false, true, false, false),
+        ];
         if self.proc.is_some() {
-            map.insert("proc".to_string(), descriptor(true, true, false));
-            map.insert(
-                "proc/outstanding/{id}/wait".to_string(),
-                descriptor(true, false, true),
-            );
-            map.insert(
-                "proc/outstanding/{id}/store".to_string(),
-                descriptor(true, true, true),
-            );
+            entries.extend([
+                ("proc", true, true, false, false),
+                ("proc/outstanding/{id}/wait", true, false, true, false),
+                ("proc/outstanding/{id}/store", true, true, true, false),
+            ]);
         }
-        Value::Map(map)
+        Value::Map(
+            entries
+                .into_iter()
+                .map(|(at, readable, writable, blocking, consuming)| {
+                    (
+                        at.to_string(),
+                        descriptor(readable, writable, blocking, consuming),
+                    )
+                })
+                .collect(),
+        )
     }
 
+    /// Give watches the block namespace's routing. Set once, by the
+    /// namespace that mounts this surface.
+    pub(crate) fn attach_watch_route(&self, route: WatchRoute) {
+        let _ = self.watch_route.set(route);
+    }
+
+    /// Resolve a watch target, refusing — before anything is reserved —
+    /// what no watch can wait on (`InvalidArgument`) and what this
+    /// namespace does not route (`PermissionDenied`, as the read would be).
+    fn watch_target(&self, at: &Path) -> Result<WatchTarget, Error> {
+        let components: Vec<&str> = at.iter().collect();
+        match components.as_slice() {
+            ["iso", "time", "after", ms] => {
+                let ms = decimal_argument(ms, "time/after: bad duration")?
+                    .filter(|ms| *ms <= crate::determinism::MAX_AFTER_MS)
+                    .ok_or_else(crate::determinism::after_too_long)?;
+                Ok(WatchTarget::After(ms))
+            }
+            ["iso", ..] => Err(not_watchable(at)),
+            [.., "ready"] | [.., "ready", _] => {
+                let route = self
+                    .watch_route
+                    .get()
+                    .filter(|route| route.wiring.resolve(at).is_some())
+                    .ok_or_else(|| {
+                        Error::permission_denied(format!(
+                            "path is not wired into this namespace: {at}"
+                        ))
+                    })?;
+                Ok(WatchTarget::Routed(
+                    route.client.with_context(route.context.clone()),
+                ))
+            }
+            _ => Err(not_watchable(at)),
+        }
+    }
+
+    /// `write iso/watches {path, tag}`: reserve the event, then wait on
+    /// `path` in the background. The reservation is what makes delivery
+    /// infallible; an exhausted event budget refuses the arm (`Overloaded`).
+    fn arm_watch(&self, value: Value) -> Result<Path, Error> {
+        // As for timers: delivery would come from a task no turn governs,
+        // so its arrival order would be the host's, not the seed's.
+        if self.cell.simulated() {
+            return Err(Error::conflict(
+                "iso watches: watches are not supported under deterministic \
+                 simulation: their delivery order would be wall-clock, not seeded",
+            ));
+        }
+        let (at, tag) = watch_request(&value)?;
+        let target = self.watch_target(&at)?;
+        let charge = self.reserve_ready(&at, &tag)?;
+        let id = self.next_watch.fetch_add(1, Ordering::SeqCst);
+        self.start_watch(id, at, tag, target, charge);
+        Ok(path!("watches").join(&Path::from_components(vec![id.to_string()])))
+    }
+
+    /// Reserve the one event a watch on `at` tagged `tag` will deliver —
+    /// sized for the failure envelope, the larger of its two outcomes.
+    fn reserve_ready(&self, at: &Path, tag: &Value) -> Result<crate::admission::CallCharge, Error> {
+        self.cell.reserve_event(
+            &BlockEvent::Ready {
+                tag: tag.clone(),
+                path: at.clone(),
+                error: Some(error_envelope_bound()),
+            }
+            .to_value(),
+        )
+    }
+
+    /// Arm watch `id` on its reservation `charge`.
+    fn start_watch(
+        &self,
+        id: u64,
+        at: Path,
+        tag: Value,
+        target: WatchTarget,
+        charge: crate::admission::CallCharge,
+    ) {
+        // The table is held across the spawn: a watch whose target is
+        // already ready must find itself armed when it fires.
+        let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+        watches.retain(|_, watch| !watch.task.is_finished());
+        let task = self.handle.spawn(run_watch(
+            id,
+            wait_for(target, at.clone(), self.execution.clone()),
+            at.clone(),
+            tag.clone(),
+            self.watches.clone(),
+            self.cell.clone(),
+            charge,
+        ));
+        watches.insert(
+            id,
+            ArmedWatch {
+                path: at,
+                tag,
+                task,
+            },
+        );
+    }
+
+    /// Arm timer `id`: deliver `tag` after `ms` on its reservation `charge`.
+    fn start_timer(&self, id: u64, ms: u64, tag: Value, charge: crate::admission::CallCharge) {
+        let cell = self.cell.clone();
+        let task = self.handle.spawn(async move {
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {
+                    let _ = cell.deliver_event(BlockEvent::Timer { tag }, charge);
+                }
+                _ = cell.cancel.cancelled() => {}
+            }
+        });
+        let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+        timers.retain(|_, task| !task.is_finished());
+        timers.insert(id, task);
+    }
+
+    /// A seek's handoff (spec 12): re-arm every timer and watch the
+    /// replayed prefix left armed — armed, and neither fired (its event
+    /// read) nor cancelled by the handoff — with the ids, paths and tags
+    /// the block holds, against the live namespace; and number new ones
+    /// past every id the prefix minted.
+    ///
+    /// A watch's target is read live, so one that is already ready (a
+    /// `reset` connection, a `lost` listener) fires at once. A re-armed
+    /// timer, or watch on `iso/time/after/{ms}`, waits its whole span from
+    /// the handoff: the transcript holds no wall-clock times, so the part
+    /// that elapsed before the seek is unknown, and a timer never fires
+    /// early. A target the live namespace refuses delivers its `ready`
+    /// event at once with the error, as a failed read would.
+    pub(crate) fn rearm(&self, arms: PrefixArms) {
+        self.next_timer.fetch_max(arms.next_timer, Ordering::SeqCst);
+        self.next_watch.fetch_max(arms.next_watch, Ordering::SeqCst);
+        if self.cell.simulated() && !(arms.timers.is_empty() && arms.watches.is_empty()) {
+            tracing::warn!(block = %self.cell.name,
+                "a seek's armed timers and watches are not re-armed under deterministic simulation");
+            return;
+        }
+        for (id, (ms, tag)) in arms.timers {
+            match self.cell.reserve_event(&tag) {
+                Ok(charge) => self.start_timer(id, ms, tag, charge),
+                Err(error) => {
+                    tracing::warn!(block = %self.cell.name, id, %error, "a seek's timer was not re-armed")
+                }
+            }
+        }
+        for (id, (at, tag)) in arms.watches {
+            let charge = match self.reserve_ready(&at, &tag) {
+                Ok(charge) => charge,
+                Err(error) => {
+                    tracing::warn!(block = %self.cell.name, id, %error, "a seek's watch was not re-armed");
+                    continue;
+                }
+            };
+            match self.watch_target(&at) {
+                Ok(target) => self.start_watch(id, at, tag, target, charge),
+                Err(error) => {
+                    let error = Some(error_map(&error));
+                    let _ = self.cell.deliver_event(
+                        BlockEvent::Ready {
+                            tag,
+                            path: at,
+                            error,
+                        },
+                        charge,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// `{path, tag}`, as `iso/watches` takes it.
+fn watch_request(value: &Value) -> Result<(Path, Value), Error> {
+    let Value::Map(map) = value else {
+        return Err(Error::invalid_argument("watches: expected {path, tag}"));
+    };
+    let at = match map.get("path") {
+        Some(Value::String(at)) => Path::parse(at)
+            .map_err(|e| Error::invalid_argument(format!("watches: bad path: {e}")))?,
+        _ => return Err(Error::invalid_argument("watches: missing path")),
+    };
+    Ok((at, map.get("tag").cloned().unwrap_or(Value::Null)))
+}
+
+/// `{ms, tag}`, as `iso/timers` takes it.
+fn timer_request(value: &Value) -> Result<(u64, Value), Error> {
+    let Value::Map(map) = value else {
+        return Err(Error::invalid_argument("timers: expected {ms, tag}"));
+    };
+    let ms = match map.get("ms") {
+        Some(Value::Integer(ms)) if *ms >= 0 => *ms as u64,
+        Some(Value::Unsigned(ms)) => *ms,
+        _ => return Err(Error::invalid_argument("timers: missing ms")),
+    };
+    Ok((ms, map.get("tag").cloned().unwrap_or(Value::Null)))
+}
+
+/// What a seek's replayed prefix left armed at `iso/timers` and
+/// `iso/watches`, reconstructed from the operations the replaying block
+/// makes: an acknowledged arm (whose payload the block writes again) adds
+/// one, an acknowledged cancel removes it, and an event the block read
+/// from its mailbox removes an armed timer or watch it could be: for a
+/// watch the oldest with the same tag and path (twins wait identically),
+/// for a timer the shortest with the same tag (so what stays armed never
+/// fires early). What remains at the handoff is
+/// re-armed live ([`IsoSurface::rearm`]).
+#[derive(Default)]
+pub(crate) struct PrefixArms {
+    timers: BTreeMap<u64, (u64, Value)>,
+    watches: BTreeMap<u64, (Path, Value)>,
+    next_timer: u64,
+    next_watch: u64,
+}
+
+impl PrefixArms {
+    /// One replayed read and the transcript's answer.
+    pub(crate) fn observe_read(&mut self, at: &Path, answer: &Result<Option<Record>, Error>) {
+        let components: Vec<&str> = at.iter().collect();
+        let Ok(Some(record)) = answer else { return };
+        let Ok(value) = record.clone().into_value(&structfs_core_store::NoCodec) else {
+            return;
+        };
+        match (components.as_slice(), value) {
+            (["iso", "server", "requests"], event) => self.observe_event(&event),
+            (["iso", "server", "requests", "pending"], Value::Array(events)) => {
+                events.iter().for_each(|event| self.observe_event(event))
+            }
+            _ => {}
+        }
+    }
+
+    fn observe_event(&mut self, event: &Value) {
+        let field = |key: &str| match event {
+            Value::Map(map) => map.get(key).cloned(),
+            _ => None,
+        };
+        let tag = field("tag").unwrap_or(Value::Null);
+        let fired = match field("op") {
+            // Of the armed timers with this tag, the shortest is taken to
+            // have fired: keeping the longer ones means every re-armed
+            // timer's span (waited again in full) is at least the true
+            // remainder of some timer still armed, so none fires early.
+            Some(Value::String(op)) if op == "timer" => self
+                .timers
+                .iter()
+                .filter(|(_, (_, t))| *t == tag)
+                .min_by_key(|(id, (ms, _))| (*ms, **id))
+                .map(|(id, _)| *id),
+            Some(Value::String(op)) if op == "ready" => {
+                let Some(Value::String(at)) = field("path") else {
+                    return;
+                };
+                let Ok(at) = Path::parse(&at) else { return };
+                let id = self
+                    .watches
+                    .iter()
+                    .find(|(_, (p, t))| *p == at && *t == tag)
+                    .map(|(id, _)| *id);
+                if let Some(id) = id {
+                    self.watches.remove(&id);
+                }
+                return;
+            }
+            _ => None,
+        };
+        if let Some(id) = fired {
+            self.timers.remove(&id);
+        }
+    }
+
+    /// One replayed write, the payload the block wrote, and the
+    /// transcript's acknowledgement.
+    pub(crate) fn observe_write(&mut self, at: &Path, data: &Record, answer: &Result<Path, Error>) {
+        let Ok(acknowledged) = answer else { return };
+        let components: Vec<&str> = at.iter().collect();
+        let minted = || {
+            let ack: Vec<&str> = acknowledged.iter().collect();
+            match ack.as_slice() {
+                ["iso", _, id] => structfs_core_store::PathComponent::id_of(id),
+                _ => None,
+            }
+        };
+        let value = || data.clone().into_value(&structfs_core_store::NoCodec).ok();
+        match components.as_slice() {
+            ["iso", "timers"] => {
+                let (Some(id), Some(Ok((ms, tag)))) =
+                    (minted(), value().map(|v| timer_request(&v)))
+                else {
+                    return;
+                };
+                self.next_timer = self.next_timer.max(id.saturating_add(1));
+                self.timers.insert(id, (ms, tag));
+            }
+            ["iso", "watches"] => {
+                let (Some(id), Some(Ok((path, tag)))) =
+                    (minted(), value().map(|v| watch_request(&v)))
+                else {
+                    return;
+                };
+                self.next_watch = self.next_watch.max(id.saturating_add(1));
+                self.watches.insert(id, (path, tag));
+            }
+            ["iso", "timers", id] => {
+                if let Some(id) = structfs_core_store::PathComponent::id_of(id) {
+                    self.timers.remove(&id);
+                }
+            }
+            ["iso", "watches", id] => {
+                if let Some(id) = structfs_core_store::PathComponent::id_of(id) {
+                    self.watches.remove(&id);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl IsoSurface {
     /// Serve a read. May park (the mailbox, stdin, `time/after`, proc
     /// waits), so this is async; the namespace bridges it onto the
     /// block's thread.
@@ -447,6 +939,29 @@ impl IsoSurface {
                         .collect(),
                 ))
             }
+            // === watches ===
+            // Armed watches by value: each entry reads back beneath it.
+            (1, "watches") => {
+                let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+                watches.retain(|_, watch| !watch.task.is_finished());
+                Some(Value::Map(
+                    watches
+                        .iter()
+                        .map(|(id, watch)| (id.to_string(), watch.to_value()))
+                        .collect(),
+                ))
+            }
+            (_, "watches") => {
+                let watch = structfs_core_store::PathComponent::id_of(&path[1]).and_then(|id| {
+                    self.watches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&id)
+                        .filter(|watch| !watch.task.is_finished())
+                        .map(ArmedWatch::to_value)
+                });
+                watch.and_then(|node| node.get(&path.slice(2, path.len())).cloned())
+            }
             // === shutdown ===
             (2, "shutdown") if &path[1] == "requested" => {
                 Some(Value::Bool(self.cell.shutdown_requested()))
@@ -591,29 +1106,10 @@ impl IsoSurface {
                          be wall-clock, not seeded",
                     ));
                 }
-                let Value::Map(ref map) = value else {
-                    return Err(Error::invalid_argument("timers: expected {ms, tag}"));
-                };
-                let ms = match map.get("ms") {
-                    Some(Value::Integer(ms)) if *ms >= 0 => *ms as u64,
-                    Some(Value::Unsigned(ms)) => *ms,
-                    _ => return Err(Error::invalid_argument("timers: missing ms")),
-                };
-                let tag = map.get("tag").cloned().unwrap_or(Value::Null);
+                let (ms, tag) = timer_request(&value)?;
                 let charge = self.cell.reserve_event(&tag)?;
                 let id = self.next_timer.fetch_add(1, Ordering::SeqCst);
-                let cell = self.cell.clone();
-                let task = self.handle.spawn(async move {
-                    tokio::select! {
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {
-                            let _ = cell.deliver_event(BlockEvent::Timer { tag }, charge);
-                        }
-                        _ = cell.cancel.cancelled() => {}
-                    }
-                });
-                let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
-                timers.retain(|_, task| !task.is_finished());
-                timers.insert(id, task);
+                self.start_timer(id, ms, tag, charge);
                 Ok(path!("timers").join(&Path::from_components(vec![id.to_string()])))
             }
             ["timers", id] => {
@@ -631,6 +1127,25 @@ impl IsoSurface {
                         .remove(&id)
                     {
                         task.abort();
+                    }
+                }
+                Ok(path.clone())
+            }
+            ["watches"] => self.arm_watch(value),
+            ["watches", id] => {
+                // Null-write cancels an armed watch (idempotent) and
+                // refunds its reservation; a fired watch is already gone.
+                if !value.is_null() {
+                    return Err(Error::invalid_argument("watches accept only Null (cancel)"));
+                }
+                if let Some(id) = structfs_core_store::PathComponent::id_of(id) {
+                    let removed = self
+                        .watches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id);
+                    if let Some(watch) = removed {
+                        watch.task.abort();
                     }
                 }
                 Ok(path.clone())
@@ -1234,6 +1749,442 @@ mod tests {
         );
         // No spawn grant: no proc descriptors.
         assert!(!map.contains_key("proc"));
+        // Every descriptor says whether a read consumes; of the parking
+        // reads, only time/after is watchable (blocking, not consuming).
+        let flag = |at: &str, field: &str| {
+            map.get(at)
+                .and_then(|d| d.get(&Path::parse(field).unwrap()))
+                .cloned()
+        };
+        for at in map.keys() {
+            assert!(
+                matches!(flag(at, "consuming"), Some(Value::Bool(_))),
+                "{at}"
+            );
+        }
+        for consuming in ["server/requests", "server/requests/pending", "stdio/stdin"] {
+            assert_eq!(flag(consuming, "consuming"), Some(Value::Bool(true)));
+        }
+        assert_eq!(
+            flag("time/after/{ms}", "consuming"),
+            Some(Value::Bool(false))
+        );
+        for at in ["watches", "watches/{id}"] {
+            assert_eq!(flag(at, "readable"), Some(Value::Bool(true)), "{at}");
+            assert_eq!(flag(at, "writable"), Some(Value::Bool(true)), "{at}");
+        }
+    }
+
+    fn watch(at: &str, tag: &str) -> Value {
+        Value::Map(BTreeMap::from([
+            ("path".to_string(), Value::from(at)),
+            ("tag".to_string(), Value::from(tag)),
+        ]))
+    }
+
+    async fn refunded(cell: &BlockCell) {
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while cell.events.usage().calls != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the watch's reservation was refunded");
+    }
+
+    #[tokio::test]
+    async fn a_time_after_watch_fires_once_and_is_gone() {
+        let (cell, iso) = surface();
+        let armed = iso
+            .write(&path!("watches"), watch("iso/time/after/5", "tick"))
+            .await
+            .unwrap();
+        assert_eq!(armed, path!("watches/0"));
+        let event = cell.next_event().await.unwrap().unwrap();
+        assert_eq!(
+            event.to_value(),
+            Value::Map(BTreeMap::from([
+                ("op".to_string(), Value::from("ready")),
+                ("tag".to_string(), Value::from("tick")),
+                ("path".to_string(), Value::from("iso/time/after/5")),
+            ]))
+        );
+        // One-shot: the id is gone, and nothing else arrives.
+        assert_eq!(read_value(&iso, &armed).await, None);
+        assert_eq!(
+            read_value(&iso, &path!("watches")).await,
+            Some(Value::map())
+        );
+        assert_eq!(cell.events.usage().calls, 0);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(cell.pending_events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_armed_watch_reads_back_and_cancel_refunds_it() {
+        let (cell, iso) = surface();
+        let armed = iso
+            .write(&path!("watches"), watch("iso/time/after/60000", "late"))
+            .await
+            .unwrap();
+        assert_eq!(cell.events.usage().calls, 1);
+        let expected = Value::Map(BTreeMap::from([
+            ("path".to_string(), Value::from("iso/time/after/60000")),
+            ("tag".to_string(), Value::from("late")),
+        ]));
+        assert_eq!(read_value(&iso, &armed).await, Some(expected.clone()));
+        assert_eq!(
+            read_value(&iso, &armed.join(&path!("tag"))).await,
+            Some(Value::from("late"))
+        );
+        assert_eq!(
+            read_value(&iso, &path!("watches")).await,
+            Some(Value::Map(BTreeMap::from([("0".to_string(), expected)])))
+        );
+        // Only the canonical id names it.
+        iso.write(&path!("watches/00"), Value::Null).await.unwrap();
+        assert_eq!(cell.events.usage().calls, 1);
+        let err = iso.write(&armed, Value::from("x")).await.unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+        iso.write(&armed, Value::Null).await.unwrap();
+        // Idempotent.
+        iso.write(&armed, Value::Null).await.unwrap();
+        refunded(&cell).await;
+        assert_eq!(read_value(&iso, &armed).await, None);
+        assert!(cell.pending_events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_watch_never_fires() {
+        let (cell, iso) = surface();
+        let armed = iso
+            .write(&path!("watches"), watch("iso/time/after/30", "never"))
+            .await
+            .unwrap();
+        iso.write(&armed, Value::Null).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(cell.pending_events().is_empty());
+        assert_eq!(cell.events.usage().calls, 0);
+    }
+
+    #[tokio::test]
+    async fn an_exhausted_event_budget_refuses_the_arm_as_overloaded() {
+        let (cell, iso) = surface();
+        cell.events.set_limits(
+            crate::CallLimits::default()
+                .with_calls(1)
+                .with_calls_per_block(1),
+        );
+        iso.write(&path!("watches"), watch("iso/time/after/60000", "a"))
+            .await
+            .unwrap();
+        let err = iso
+            .write(&path!("watches"), watch("iso/time/after/60000", "b"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Overloaded { .. }), "{err}");
+        // The armed watch still holds its slot: delivery cannot be crowded out.
+        assert!(cell.deliver_signal("full", Value::Null).is_err());
+    }
+
+    #[tokio::test]
+    async fn unwatchable_targets_are_invalid_arguments() {
+        let (cell, iso) = surface();
+        for value in [
+            watch("services/kv/value", "t"),
+            watch("services/net/ready/read/more", "t"),
+            watch("iso/server/requests", "t"),
+            watch("iso/stdio/stdin", "t"),
+            watch("iso/proc/outstanding/0/ready", "t"),
+            watch("iso/time/after/soon", "t"),
+            watch("iso/time/after/99999999999999999999999", "t"),
+            watch("", "t"),
+            Value::Map(BTreeMap::from([("tag".to_string(), Value::from("t"))])),
+            Value::from("services/net/ready"),
+        ] {
+            let err = iso
+                .write(&path!("watches"), value.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument { .. }),
+                "{value:?}: {err}"
+            );
+        }
+        assert_eq!(cell.events.usage().calls, 0);
+    }
+
+    /// A surface with no routing has nothing wired: a well-formed target
+    /// is refused as the direct read would be, before anything is reserved.
+    #[tokio::test]
+    async fn unrouted_targets_are_permission_denied() {
+        let (cell, iso) = surface();
+        for at in ["services/net/ready", "services/net/conns/1/ready/read"] {
+            let err = iso
+                .write(&path!("watches"), watch(at, "t"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::PermissionDenied { .. }), "{at}: {err}");
+        }
+        assert_eq!(cell.events.usage().calls, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_watches() {
+        let (cell, iso) = surface();
+        let armed = iso
+            .write(&path!("watches"), watch("iso/time/after/60000", "t"))
+            .await
+            .unwrap();
+        cell.cancel.cancel();
+        refunded(&cell).await;
+        assert_eq!(read_value(&iso, &armed).await, None);
+        assert!(cell.pending_events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn watches_are_cancelled_when_the_surface_is_dropped() {
+        let (cell, iso) = surface();
+        iso.write(&path!("watches"), watch("iso/time/after/60000", "t"))
+            .await
+            .unwrap();
+        assert_eq!(cell.events.usage().calls, 1);
+        drop(iso);
+        refunded(&cell).await;
+    }
+
+    fn timer(ms: i64, tag: &str) -> Value {
+        Value::Map(BTreeMap::from([
+            ("ms".to_string(), Value::from(ms)),
+            ("tag".to_string(), Value::from(tag)),
+        ]))
+    }
+
+    fn event(op: &str, tag: &str, at: Option<&str>) -> Value {
+        let mut map = BTreeMap::from([
+            ("op".to_string(), Value::from(op)),
+            ("tag".to_string(), Value::from(tag)),
+        ]);
+        if let Some(at) = at {
+            map.insert("path".to_string(), Value::from(at));
+        }
+        Value::Map(map)
+    }
+
+    /// The prefix's arms, cancels and delivered events reduce to what was
+    /// left armed, and re-arming restores exactly that under the same ids.
+    #[tokio::test]
+    async fn a_prefix_leaves_armed_what_it_neither_saw_fire_nor_cancelled() {
+        let mut arms = PrefixArms::default();
+        let wrote = |arms: &mut PrefixArms, at: &str, data: Value, ack: Result<&str, Error>| {
+            arms.observe_write(
+                &Path::parse(at).unwrap(),
+                &Record::parsed(data),
+                &ack.map(|ack| Path::parse(ack).unwrap()),
+            );
+        };
+        let read = |arms: &mut PrefixArms, at: &str, answer: Option<Value>| {
+            arms.observe_read(&Path::parse(at).unwrap(), &Ok(answer.map(Record::parsed)));
+        };
+        let far = "iso/time/after/60000";
+        // Watches 0..=4 (two twins), timers 0..=2.
+        for (id, tag) in ["a", "twin", "twin", "gone", "kept"].iter().enumerate() {
+            wrote(
+                &mut arms,
+                "iso/watches",
+                watch(far, tag),
+                Ok(&format!("iso/watches/{id}")),
+            );
+        }
+        for (id, tag) in ["t", "t", "u"].iter().enumerate() {
+            wrote(
+                &mut arms,
+                "iso/timers",
+                timer(60000, tag),
+                Ok(&format!("iso/timers/{id}")),
+            );
+        }
+        // Refused arms and malformed acknowledgements arm nothing.
+        wrote(
+            &mut arms,
+            "iso/watches",
+            watch(far, "refused"),
+            Err(Error::overloaded("full")),
+        );
+        wrote(
+            &mut arms,
+            "iso/watches",
+            watch(far, "odd"),
+            Ok("iso/watches/07"),
+        );
+        wrote(
+            &mut arms,
+            "iso/timers",
+            Value::from("junk"),
+            Ok("iso/timers/9"),
+        );
+        // A cancel (only its canonical id names it), events read one at a
+        // time and in a pending drain; twins fire oldest first.
+        wrote(
+            &mut arms,
+            "iso/watches/03",
+            Value::Null,
+            Ok("iso/watches/03"),
+        );
+        wrote(&mut arms, "iso/watches/3", Value::Null, Ok("iso/watches/3"));
+        wrote(&mut arms, "iso/timers/2", Value::Null, Ok("iso/timers/2"));
+        read(
+            &mut arms,
+            "iso/server/requests",
+            Some(event("ready", "a", Some(far))),
+        );
+        read(
+            &mut arms,
+            "iso/server/requests/pending",
+            Some(Value::Array(vec![
+                event("ready", "twin", Some(far)),
+                event("timer", "t", None),
+                // Matches nothing armed: a different path, an unparsable
+                // one, an unknown op, a non-event.
+                event("ready", "kept", Some("iso/time/after/1")),
+                event("ready", "kept", Some("//")),
+                event("signal", "kept", None),
+                Value::from("noise"),
+            ])),
+        );
+        read(&mut arms, "iso/time/now", Some(Value::from("x")));
+        read(&mut arms, "iso/server/requests", None);
+        assert_eq!(arms.watches.keys().copied().collect::<Vec<_>>(), [2, 4]);
+        assert_eq!(arms.timers.keys().copied().collect::<Vec<_>>(), [1]);
+        assert_eq!((arms.next_watch, arms.next_timer), (5, 3));
+
+        let (cell, iso) = surface();
+        iso.rearm(arms);
+        assert_eq!(cell.events.usage().calls, 3);
+        let listing = read_value(&iso, &path!("watches")).await.unwrap();
+        assert_eq!(listing.get(&path!("2/tag")), Some(&Value::from("twin")));
+        assert_eq!(listing.get(&path!("4/tag")), Some(&Value::from("kept")));
+        assert!(read_value(&iso, &path!("timers/1")).await.is_none());
+        assert!(read_value(&iso, &path!("timers"))
+            .await
+            .unwrap()
+            .get(&path!("1"))
+            .is_some());
+        // New ids continue past every id the prefix minted.
+        assert_eq!(
+            iso.write(&path!("watches"), watch(far, "n")).await.unwrap(),
+            path!("watches/5")
+        );
+        assert_eq!(
+            iso.write(&path!("timers"), timer(60000, "n"))
+                .await
+                .unwrap(),
+            path!("timers/3")
+        );
+    }
+
+    /// Same-tagged timers: the delivered event is taken to be the shorter
+    /// one's, so the long one stays armed and is never re-armed short.
+    #[test]
+    fn a_fired_timer_is_the_shortest_of_its_tag() {
+        let mut arms = PrefixArms::default();
+        for (id, ms) in [(0, 60000), (1, 10)] {
+            arms.observe_write(
+                &path!("iso/timers"),
+                &Record::parsed(timer(ms, "deadline")),
+                &Ok(Path::parse(&format!("iso/timers/{id}")).unwrap()),
+            );
+        }
+        arms.observe_read(
+            &path!("iso/server/requests"),
+            &Ok(Some(Record::parsed(event("timer", "deadline", None)))),
+        );
+        assert_eq!(
+            arms.timers.into_iter().collect::<Vec<_>>(),
+            [(0, (60000, Value::from("deadline")))]
+        );
+    }
+
+    /// A re-armed watch whose target the live namespace refuses delivers
+    /// its event at once with the error; one the budget cannot hold is
+    /// dropped with a warning (the live mailbox started empty, so only a
+    /// smaller budget than the recorded run's can do that).
+    #[tokio::test]
+    async fn a_rearmed_watch_the_live_namespace_refuses_fires_its_error() {
+        let mut arms = PrefixArms::default();
+        arms.observe_write(
+            &path!("iso/watches"),
+            &Record::parsed(watch("services/net/ready", "gone")),
+            &Ok(path!("iso/watches/0")),
+        );
+        let (cell, iso) = surface();
+        iso.rearm(arms);
+        let event = cell.next_event().await.unwrap().unwrap().to_value();
+        assert_eq!(event.get(&path!("tag")), Some(&Value::from("gone")));
+        assert_eq!(
+            event.get(&path!("error/type")),
+            Some(&Value::from("forbidden"))
+        );
+
+        let mut arms = PrefixArms::default();
+        for (id, kind) in ["watches", "timers"].iter().enumerate() {
+            let data = if *kind == "watches" {
+                watch("iso/time/after/60000", "w")
+            } else {
+                timer(60000, "t")
+            };
+            arms.observe_write(
+                &Path::parse(&format!("iso/{kind}")).unwrap(),
+                &Record::parsed(data),
+                &Ok(Path::parse(&format!("iso/{kind}/{id}")).unwrap()),
+            );
+        }
+        let (cell, iso) = surface();
+        cell.events.set_limits(
+            crate::CallLimits::default()
+                .with_calls(0)
+                .with_calls_per_block(0),
+        );
+        iso.rearm(arms);
+        assert_eq!(
+            read_value(&iso, &path!("watches")).await,
+            Some(Value::map())
+        );
+        assert_eq!(read_value(&iso, &path!("timers")).await, Some(Value::map()));
+    }
+
+    #[tokio::test]
+    async fn simulated_watches_are_refused_as_conflict() {
+        let mut cell = BlockCell::new("test", FailurePolicy::FailFast);
+        cell.attach_simulation("test", crate::turnstile::Turnstile::new(7));
+        let cell = Arc::new(cell);
+        let iso = IsoSurface::new(IsoConfig {
+            cell: cell.clone(),
+            log: Arc::new(StderrLog),
+            stdio: Arc::new(NullStdio),
+            env: Arc::new(BTreeMap::new()),
+            args: Arc::new(Vec::new()),
+            proc: None,
+            handle: tokio::runtime::Handle::current(),
+            sources: crate::determinism::Determinism::Live.sources_for("test"),
+            capabilities: Vec::new(),
+            calls: crate::CallBudget::shared(Default::default()),
+            execution: None,
+        });
+        let err = iso
+            .write(&path!("watches"), watch("iso/time/after/1", "t"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict { .. }), "{err}");
+        // Nor does a seek re-arm any under simulation.
+        let mut arms = PrefixArms::default();
+        arms.observe_write(
+            &path!("iso/timers"),
+            &Record::parsed(timer(1, "t")),
+            &Ok(path!("iso/timers/0")),
+        );
+        iso.rearm(arms);
+        assert_eq!(cell.events.usage().calls, 0);
     }
 
     #[tokio::test]

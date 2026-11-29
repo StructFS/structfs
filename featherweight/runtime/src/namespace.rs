@@ -43,6 +43,102 @@ pub(crate) enum HostInner {
     Async(Arc<std::sync::Mutex<Box<dyn structfs_core_store::DetachedStore>>>),
     /// Delegation routes asynchronously, including grants of grants.
     Grant(Arc<GrantStore>),
+    /// A detached provider that carries a block across a seek handoff.
+    Resumable(DetachedHost, Arc<dyn SeekResume>),
+    /// An import made per block: instanced when it is wired, never called.
+    Instanced(Arc<ImportInstancer>),
+}
+
+type DetachedHost = Arc<std::sync::Mutex<Box<dyn structfs_core_store::DetachedStore>>>;
+
+/// Makes one block's instance of an instanced import, given the block's
+/// name in its assembly and its assembly-scoped transcript key.
+pub type ImportInstancer =
+    dyn Fn(&str, &str) -> std::result::Result<HostStore, Error> + Send + Sync;
+
+/// An import instanced per block ([`instanced_host_store`]): each block
+/// wired to it — in this assembly or, through import bindings, in a nested
+/// one — gets the store `instance(name, key)` makes for it, so a provider
+/// can give every block its own view (its own handles, its own name) of
+/// one shared resource. A block wired to it at several prefixes gets one
+/// instance, mounted at each. A block wired to an instanced import starts
+/// eagerly with its assembly: peers may reach it through the provider,
+/// which the runtime's lazy startup cannot see.
+///
+/// Spawn-time grants of such a mount hand the child a slice of the
+/// spawner's own instance.
+pub fn instanced_host_store(
+    instance: impl Fn(&str, &str) -> std::result::Result<HostStore, Error> + Send + Sync + 'static,
+) -> HostStore {
+    HostStore(HostInner::Instanced(Arc::new(instance)))
+}
+
+/// One operation a seek's replayed prefix made beneath a resumable mount,
+/// with the path relative to the mount and the answer the transcript gave
+/// (a write's acknowledgement relative to the mount too, as the provider
+/// answered it; an error only as its message).
+#[non_exhaustive]
+pub enum Replayed<'a> {
+    /// A read and its answer.
+    Read {
+        path: &'a Path,
+        answer: &'a std::result::Result<Option<Record>, Error>,
+    },
+    /// A write, the payload the block wrote, and its acknowledgement.
+    Write {
+        path: &'a Path,
+        data: &'a Record,
+        answer: &'a std::result::Result<Path, Error>,
+    },
+}
+
+/// A provider that can carry a block across a seek handoff
+/// ([spec 12](https://github.com/StructFS/structfs/blob/main/isotope/spec/12-determinism.md)).
+///
+/// A seek refuses a prefix that wrote into a wired peer: the live world
+/// would lack the effect. A resumable mount is the exception — its
+/// provider takes responsibility for the gap. While the prefix replays it
+/// is shown every operation the block made beneath the mount
+/// ([`replayed`](Self::replayed)), payloads included (the transcript holds
+/// only digests, but the replaying block writes them again); at the handoff,
+/// before the block's first live operation, [`resume`](Self::resume)
+/// reconciles the live provider with what the block believes. Under a
+/// whole-run replay neither is called.
+pub trait SeekResume: Send + Sync {
+    /// One replayed operation beneath the mount, in order.
+    fn replayed(&self, operation: Replayed<'_>);
+    /// The prefix is done: reconcile before the block runs live. An error
+    /// is logged; the block continues live either way.
+    fn resume(&self) -> structfs_core_store::DetachedFuture<()>;
+    /// The block this mount was instanced for ([`instanced_host_store`])
+    /// stopped: release what it holds (its listeners, its host ports),
+    /// whoever still holds the store. Called each time the block's run
+    /// ends — live, replayed or sought — and only for an instance made for
+    /// that block. A restarted block gets the same, emptied, store.
+    fn stopped(&self) {}
+}
+
+/// Mount a detached provider (as [`async_host_store`]) that resumes across
+/// seek handoffs through `resume`.
+pub fn resumable_host_store(
+    store: impl structfs_core_store::DetachedStore + 'static,
+    resume: Arc<dyn SeekResume>,
+) -> HostStore {
+    HostStore(HostInner::Resumable(
+        Arc::new(std::sync::Mutex::new(Box::new(store))),
+        resume,
+    ))
+}
+
+impl HostStore {
+    /// This import as `block` (keyed `key`) mounts it: an instanced import
+    /// makes the block's own instance, any other store is itself.
+    pub(crate) fn instance_for(&self, block: &str, key: &str) -> Result<(HostStore, bool), Error> {
+        match &self.0 {
+            HostInner::Instanced(instance) => Ok((instance(block, key)?, true)),
+            _ => Ok((self.clone(), false)),
+        }
+    }
 }
 
 impl HostStore {
@@ -89,7 +185,7 @@ async fn dispatch(
         })
         .await
         .map_err(|e| Error::store("host", "blocking", e.to_string()))?,
-        HostInner::Async(store) => match operation {
+        HostInner::Async(store) | HostInner::Resumable(store, _) => match operation {
             Operation::Read(p) => {
                 let future = store
                     .lock()
@@ -111,6 +207,9 @@ async fn dispatch(
             Operation::Write(p, d) => grant.client().write(&p, d).await.map(Response::Written),
             _ => Err(unsupported_operation()),
         },
+        HostInner::Instanced(_) => Err(Error::permission_denied(
+            "an instanced import serves only the blocks it is wired into",
+        )),
     }
 }
 
@@ -231,11 +330,32 @@ pub(crate) enum Target {
 /// Longest-prefix, component-wise wiring table.
 pub(crate) struct WiringTable {
     entries: structfs_service::RouteTable<Target>,
+    /// The instances this block was made of instanced imports: its own,
+    /// released when it stops.
+    owned: Vec<HostStore>,
 }
 impl WiringTable {
     pub(crate) fn new(entries: Vec<(Path, Target)>) -> Self {
         Self {
             entries: structfs_service::RouteTable::new(entries),
+            owned: Vec::new(),
+        }
+    }
+
+    /// The same table, owning `instances` (made for this block alone).
+    pub(crate) fn owning(mut self, instances: Vec<HostStore>) -> Self {
+        self.owned = instances;
+        self
+    }
+
+    /// The block stopped: tell every resumable instance it owned
+    /// ([`SeekResume::stopped`]), so the provider releases what the block
+    /// held — whoever still holds the store or a parked read on it.
+    pub(crate) fn stopped(&self) {
+        for store in &self.owned {
+            if let HostInner::Resumable(_, resume) = &store.0 {
+                resume.stopped();
+            }
         }
     }
     pub(crate) fn resolve<'t>(&'t self, path: &Path) -> Option<(&'t Target, Path, &'t Path)> {
@@ -243,6 +363,30 @@ impl WiringTable {
     }
     pub(crate) fn prefixes(&self) -> impl Iterator<Item = &Path> {
         self.entries.prefixes()
+    }
+
+    /// The resumable mount `path` routes to, the path beneath it, and the
+    /// mount's prefix.
+    pub(crate) fn resumable(&self, path: &Path) -> Option<(Arc<dyn SeekResume>, Path, Path)> {
+        match self.resolve(path)? {
+            (Target::Store(HostStore(HostInner::Resumable(_, resume))), rest, prefix) => {
+                Some((resume.clone(), rest, prefix.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Every resumable mount, once each.
+    fn resumes(&self) -> Vec<Arc<dyn SeekResume>> {
+        let mut found: Vec<Arc<dyn SeekResume>> = Vec::new();
+        for (_, target) in self.entries.entries() {
+            if let Target::Store(HostStore(HostInner::Resumable(_, resume))) = target {
+                if !found.iter().any(|seen| Arc::ptr_eq(seen, resume)) {
+                    found.push(resume.clone());
+                }
+            }
+        }
+        found
     }
 }
 
@@ -275,6 +419,17 @@ impl GrantStore {
     }
 }
 
+/// The call context every routed operation of a block carries: the
+/// instance execution scope's deadline and cancellation, if any.
+fn route_context(ctx: &RtCtx) -> structfs_service::CallContext {
+    let mut context = structfs_service::CallContext::default();
+    if let Some(scope) = ctx.execution_scope() {
+        context.deadline = Some(scope.deadline());
+        context.cancellation = scope.cancellation();
+    }
+    context
+}
+
 /// A block's namespace. Async operations suspend without owning a thread.
 ///
 /// The synchronous [`Reader`]/[`Writer`] facade exists for native blocks,
@@ -293,6 +448,9 @@ pub struct Namespace {
     /// operation's arrival order across the assembly. Observation-class:
     /// it answers nothing and never fails an operation.
     session: Option<SessionWitness>,
+    /// A seek's prefix: the timers and watches it leaves armed, re-armed
+    /// live at the handoff.
+    prefix_arms: Option<crate::iso::PrefixArms>,
 }
 
 impl Namespace {
@@ -319,6 +477,17 @@ impl Namespace {
         let routed = structfs_service::Router::shared(mounts)
             .expect("deduplicated wiring")
             .client();
+        // Watches read through this same routing (spec 09): a watch has
+        // exactly the authority a direct read of its path would.
+        iso.attach_watch_route(crate::iso::WatchRoute {
+            client: routed.clone(),
+            context: route_context(&ctx),
+            wiring: wiring.clone(),
+        });
+        let prefix_arms = transcript
+            .as_ref()
+            .is_some_and(BlockTranscript::hands_off)
+            .then(crate::iso::PrefixArms::default);
         Self {
             ctx,
             iso,
@@ -327,6 +496,7 @@ impl Namespace {
             cell,
             transcript,
             session,
+            prefix_arms,
         }
     }
 
@@ -356,12 +526,7 @@ impl Namespace {
     }
 
     fn route_context(&self) -> structfs_service::CallContext {
-        let mut context = structfs_service::CallContext::default();
-        if let Some(scope) = self.ctx.execution_scope() {
-            context.deadline = Some(scope.deadline());
-            context.cancellation = scope.cancellation();
-        }
-        context
+        route_context(&self.ctx)
     }
 
     fn root_listing(&self) -> Value {
@@ -438,27 +603,61 @@ impl Namespace {
     }
 
     /// A seek whose replay reached its horizon hands off here: the
-    /// transcript goes inert and every subsequent operation runs live.
-    fn hand_off_if_ready(&mut self) {
+    /// transcript goes inert, every resumable mount reconciles with what
+    /// the prefix did, and every subsequent operation runs live.
+    async fn hand_off_if_ready(&mut self) {
         if self
             .transcript
             .as_ref()
             .is_some_and(BlockTranscript::handoff_ready)
         {
             self.transcript = Some(BlockTranscript::HandedOff);
+            for resume in self.wiring.resumes() {
+                if let Err(error) = resume.resume().await {
+                    tracing::warn!(block = %self.cell.name, %error, "a mount failed to resume");
+                }
+            }
+            // After the mounts reconcile, so a re-armed watch reads the
+            // reconciled world (a reset connection is ready at once).
+            if let Some(arms) = self.prefix_arms.take() {
+                self.iso.rearm(arms);
+            }
             tracing::info!(block = %self.cell.name, "seek reached its horizon; continuing live");
         }
+    }
+
+    /// The resumable mount a seek's replayed operation on `path` is shown
+    /// to, and the path beneath it (a whole-run replay never hands off, so
+    /// shows nothing).
+    fn replay_witness(&self, path: &Path) -> Option<(Arc<dyn SeekResume>, Path, Path)> {
+        if !self
+            .transcript
+            .as_ref()
+            .is_some_and(BlockTranscript::hands_off)
+        {
+            return None;
+        }
+        self.wiring.resumable(path)
     }
 }
 
 #[async_trait::async_trait]
 impl structfs_core_store::AsyncReader for Namespace {
     async fn read_async(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        self.hand_off_if_ready();
+        self.hand_off_if_ready().await;
         let entry = self.transcript.as_ref().and_then(BlockTranscript::position);
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
                 let result = transcript.replay_read(from);
+                if let Some(arms) = &mut self.prefix_arms {
+                    arms.observe_read(from, &result);
+                }
+                if let Some((resume, path, _)) = self.replay_witness(from) {
+                    resume.replayed(Replayed::Read {
+                        path: &path,
+                        answer: &result,
+                    });
+                }
                 self.witness("read", from, crate::session::read_outcome(&result), entry)
                     .await;
                 return result;
@@ -488,11 +687,27 @@ impl structfs_core_store::AsyncWriter for Namespace {
             .transcript
             .as_ref()
             .and_then(|_| crate::transcript::digest(&data));
-        self.hand_off_if_ready();
+        self.hand_off_if_ready().await;
         let entry = self.transcript.as_ref().and_then(BlockTranscript::position);
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
                 let result = transcript.replay_write(to, wrote);
+                if let Some(arms) = &mut self.prefix_arms {
+                    arms.observe_write(to, &data, &result);
+                }
+                if let Some((resume, path, prefix)) = self.replay_witness(to) {
+                    // The acknowledgement in the mount's terms, as the
+                    // provider answered it.
+                    let answer = result
+                        .as_ref()
+                        .map(|at| at.strip_prefix(&prefix).unwrap_or_else(|| at.clone()))
+                        .map_err(|e| Error::store("transcript", "replayed", e.to_string()));
+                    resume.replayed(Replayed::Write {
+                        path: &path,
+                        data: &data,
+                        answer: &answer,
+                    });
+                }
                 self.witness("write", to, crate::session::write_outcome(&result), entry)
                     .await;
                 return result;

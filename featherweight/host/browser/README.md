@@ -55,7 +55,7 @@ either host: the seeded probe's recording here is byte-identical to
   iso/…"; anything outside `iso/` is `permission_denied` "path is not
   wired into this namespace: …" — the native messages. Unknown reads
   within `iso/` are absent.
-- `read iso` lists the same twelve sections, with the same descriptions,
+- `read iso` lists the same thirteen sections, with the same descriptions,
   as the native runtime (`proc` aside, which this host never grants), and
   every one reads as a map (or, for `capabilities`, an array) — values
   where reading has no effect, the native child descriptions otherwise.
@@ -63,8 +63,28 @@ either host: the seeded probe's recording here is byte-identical to
   `capabilities` is `[]` (this host wires no mounts); `execution/budget` is
   `{"scope":"instance"}` (no call/event/reply budgets, no fuel metering);
   and `meta` describes only the paths this host serves — the native lens
-  minus `server/cancelled/{token}`, `self/last_error`, `timers`,
-  `timers/{id}` and `proc`, which this host does not have.
+  minus `server/requests/pending`, `server/cancelled/{token}`,
+  `self/last_error`, `timers`, `timers/{id}` and `proc`, which this host
+  does not have (`timers` reads as an empty listing; arming one is refused
+  as not writable).
+- `iso/watches` (spec 09) is served as natively — arm with `{path, tag}`
+  (`iso/watches/{id}`), list and read back `{path, tag}`, cancel with Null
+  (idempotent, canonical ids only), one-shot `{"op":"ready", path, tag}`
+  events from `iso/server/requests`, the same refusal messages — for the
+  one kind of target this host can wait on, `iso/time/after/{ms}`
+  (wall-clock, seeded or not, as natively). The mailbox delivers a watch
+  whose deadline has passed before any request, and otherwise parks no
+  longer than the next deadline (a custom `mailbox` is passed the
+  timeout; the worker's channel waits with it). This host wires no
+  mounts, so every other `ready` target is unwired (`permission_denied`)
+  at arm time and no watch can fail later; nor does it keep an event
+  budget, so an arm is never `unavailable`.
+- No network. The network profile (spec 15) is a granted store; this
+  host runs one block with nothing wired into its namespace (no
+  assemblies, no imports, no wiring), so there is nothing to grant it
+  through and no second block to switch to. A host edge is impossible in
+  a browser (no sockets), and a Switch needs multi-block assemblies with
+  import wiring, which this host does not run.
 - A malformed write payload is a codec error whose message names the
   failure class exactly as the native codec does — `Syntax`,
   `DuplicateKey` (a repeated object key, which `JSON.parse` would accept),

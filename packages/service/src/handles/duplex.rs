@@ -89,23 +89,36 @@ impl Pipe {
     }
 }
 
+/// An advisory snapshot of one endpoint: the byte counts each direction can
+/// move now, and how each direction has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct StreamReadiness {
+    /// Bytes a read would return now (`rx/{max}` returns at most this many).
     pub readable_bytes: usize,
+    /// Bytes a write would accept now without parking; 0 once transmit is
+    /// closed.
     pub writable_bytes: usize,
+    /// The peer finished transmitting and every queued byte has been read.
     pub eof: bool,
+    /// This end's transmit is closed (by `shutdown_write`, `finish` or a close).
     pub write_closed: bool,
     /// Set once either end has been closed outright (rather than half-closed).
     pub closed: bool,
+    /// This end's receive was torn down by a close at either end: queued
+    /// bytes were discarded and no more will arrive. A peer that
+    /// [`finish`](DuplexStream::finish)es leaves it unset, so its last bytes
+    /// and EOF still arrive.
+    pub reset: bool,
 }
 /// An endpoint owns both half-streams. Share it with Arc; dropping the last
-/// owner closes the stream, discarding buffers and waking both ends. A
-/// cancelled operation transfers no bytes; a successful write transfers the
-/// entire chunk atomically.
+/// owner closes the stream, discarding buffers and waking both ends (unless
+/// the endpoint [`finish`](Self::finish)ed). A cancelled operation transfers
+/// no bytes; a successful write transfers the entire chunk atomically.
 pub struct DuplexStream {
     rx: Arc<Pipe>,
     tx: Arc<Pipe>,
+    finished: std::sync::atomic::AtomicBool,
 }
 impl DuplexStream {
     /// Two connected endpoints, each with `capacity_per_direction` bytes of
@@ -116,13 +129,12 @@ impl DuplexStream {
         }
         let a = Pipe::new(capacity_per_direction);
         let b = Pipe::new(capacity_per_direction);
-        Ok((
-            Self {
-                rx: a.clone(),
-                tx: b.clone(),
-            },
-            Self { rx: b, tx: a },
-        ))
+        let endpoint = |rx, tx| Self {
+            rx,
+            tx,
+            finished: std::sync::atomic::AtomicBool::new(false),
+        };
+        Ok((endpoint(a.clone(), b.clone()), endpoint(b, a)))
     }
     pub async fn read(&self, max: usize, cancel: &CancelToken) -> Result<Vec<u8>, Error> {
         self.rx.read(max, cancel).await
@@ -130,9 +142,63 @@ impl DuplexStream {
     pub async fn write(&self, bytes: &[u8], cancel: &CancelToken) -> Result<(), Error> {
         self.tx.write(bytes, cancel).await
     }
+    /// Read without parking: `Ok(None)` when nothing has arrived yet,
+    /// `Ok(Some(bytes))` with at most `max` bytes, and `Ok(Some(empty))`
+    /// exactly at EOF. A zero `max` is `InvalidArgument`; a torn-down
+    /// receive is `Cancelled`, as for [`read`](Self::read).
+    pub fn try_read(&self, max: usize) -> Result<Option<Vec<u8>>, Error> {
+        if max == 0 {
+            return Err(Error::invalid_argument("read size must be positive"));
+        }
+        let mut state = self.rx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.released {
+            return Err(Error::cancelled("stream released"));
+        }
+        if state.bytes.is_empty() && !state.closed {
+            return Ok(None);
+        }
+        let count = max.min(state.bytes.len());
+        let bytes = state.bytes.drain(..count).collect();
+        drop(state);
+        self.rx.gate.notify();
+        Ok(Some(bytes))
+    }
+    /// Write without parking: the whole chunk or nothing. A chunk larger
+    /// than the room available now (`writable_bytes`) is `Overloaded`, even
+    /// one larger than the capacity; a closed transmit is `Cancelled`, as for
+    /// [`write`](Self::write). An empty chunk is accepted and moves nothing.
+    pub fn try_write(&self, bytes: &[u8]) -> Result<(), Error> {
+        let mut state = self.tx.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Err(Error::cancelled("stream write side closed"));
+        }
+        let room = self.tx.capacity - state.bytes.len();
+        if bytes.len() > room {
+            return Err(Error::overloaded(format!(
+                "write of {} bytes exceeds the {room} bytes of room",
+                bytes.len()
+            )));
+        }
+        state.bytes.extend(bytes);
+        drop(state);
+        self.tx.gate.notify();
+        Ok(())
+    }
     /// Half-close: the peer drains queued bytes, then reads EOF. Receive stays open.
     pub fn shutdown_write(&self) {
         self.tx.close(false);
+    }
+    /// Graceful close, the counterpart of a socket `close`: transmit ends
+    /// like [`shutdown_write`](Self::shutdown_write), so the peer still
+    /// drains what was queued and then reads EOF, while receive is torn down
+    /// (its queue discarded, the peer's further writes failing). Dropping a
+    /// finished endpoint no longer discards the peer's unread bytes.
+    /// Idempotent.
+    pub fn finish(&self) {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.tx.close(false);
+        self.rx.close(true);
     }
     /// Request teardown: discard queues and fail all parked operations, at
     /// both ends. Non-blocking and idempotent; there is nothing left to join.
@@ -143,7 +209,7 @@ impl DuplexStream {
     /// Advisory snapshot; another consumer may change readiness before an operation.
     pub fn readiness(&self) -> StreamReadiness {
         // Never hold both mutexes: the peer observes these pipes in reverse order.
-        let (readable_bytes, eof, closed) = {
+        let (readable_bytes, eof, reset) = {
             let state = self.rx.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 state.bytes.len(),
@@ -155,7 +221,8 @@ impl DuplexStream {
         StreamReadiness {
             readable_bytes,
             eof,
-            closed: closed || state.released,
+            reset,
+            closed: reset || state.released,
             write_closed: state.closed,
             writable_bytes: if state.closed {
                 0
@@ -195,7 +262,11 @@ impl DuplexStream {
 }
 impl Drop for DuplexStream {
     fn drop(&mut self) {
-        self.close();
+        // A finished endpoint already ended both halves; closing again
+        // would discard the bytes it left for the peer to drain.
+        if !self.finished.load(std::sync::atomic::Ordering::SeqCst) {
+            self.close();
+        }
     }
 }
 
@@ -209,6 +280,7 @@ impl StreamReadiness {
             ("eof".into(), Value::Bool(self.eof)),
             ("write_closed".into(), Value::Bool(self.write_closed)),
             ("closed".into(), Value::Bool(self.closed)),
+            ("reset".into(), Value::Bool(self.reset)),
         ]))
     }
 }
@@ -365,6 +437,47 @@ mod tests {
         }
         let bytes = store.read_detached(&path!("rx/2")).await.unwrap().unwrap();
         assert_eq!(bytes.as_value(), Some(&Value::Bytes(b"ab".to_vec())));
+    }
+
+    #[test]
+    fn try_read_and_try_write_never_park() {
+        let (a, b) = DuplexStream::pair(4).unwrap();
+        assert_eq!(b.try_read(4).unwrap(), None, "nothing yet");
+        assert!(matches!(b.try_read(0), Err(Error::InvalidArgument { .. })));
+        a.try_write(b"").unwrap();
+        a.try_write(b"abc").unwrap();
+        assert_eq!(a.readiness().writable_bytes, 1);
+        // Larger than the room now, and larger than the capacity: both
+        // Overloaded, and nothing moves.
+        for chunk in [&b"de"[..], b"toolong"] {
+            assert!(matches!(a.try_write(chunk), Err(Error::Overloaded { .. })));
+        }
+        assert_eq!(b.readiness().readable_bytes, 3);
+        assert_eq!(b.try_read(2).unwrap().unwrap(), b"ab");
+        a.shutdown_write();
+        assert!(matches!(a.try_write(b"x"), Err(Error::Cancelled { .. })));
+        assert_eq!(b.try_read(4).unwrap().unwrap(), b"c");
+        assert_eq!(b.try_read(4).unwrap().unwrap(), b"", "EOF");
+        a.close();
+        assert!(b.readiness().reset);
+        assert!(matches!(b.try_read(1), Err(Error::Cancelled { .. })));
+    }
+
+    #[test]
+    fn finish_leaves_the_peer_its_bytes_and_eof() {
+        let (a, b) = DuplexStream::pair(8).unwrap();
+        a.try_write(b"bye").unwrap();
+        b.try_write(b"lost").unwrap();
+        a.finish();
+        a.finish();
+        drop(a);
+        let r = b.readiness();
+        assert!(!r.reset && r.closed && !r.eof && r.readable_bytes == 3);
+        assert_eq!(b.try_read(8).unwrap().unwrap(), b"bye");
+        assert!(b.readiness().eof);
+        assert_eq!(b.try_read(8).unwrap().unwrap(), b"");
+        // The finished end no longer receives.
+        assert!(matches!(b.try_write(b"x"), Err(Error::Cancelled { .. })));
     }
 
     #[tokio::test]

@@ -128,10 +128,14 @@ entropy values. Deterministic providers are explicit grants.
 | Telemetry | write `log/{level}`: `{msg: String, fields: Map}`; bounded delivery must reject overload explicitly |
 
 Network providers expose granted connection handles implementing the stream
-profile. Listener creation, port publication and outbound routing require an
-explicit provider contract and host authority; this release does not prescribe a
-universal network manager. Likewise, it does not prescribe database transactions
-or durable filesystem semantics. Their grants retain their own schemas.
+profile. Listener creation, port publication and outbound routing are the
+[network profile](15-network.md) (`structfs.network`): a granted store, not a
+runtime manager, with an in-memory reference network, a per-Assembly switch,
+a host edge, and policy and union combinators that compose them. Publication
+and the outbound allowlist are host authority, given to the provider by the
+embedder (Featherweight's `-p`/`--allow-connect`). This release does not
+prescribe database transactions or durable filesystem semantics; those grants
+retain their own schemas.
 
 `structfs_service::handles::DuplexStream` implements the consuming stream profile:
 `ready/read`, `ready/write` and `ready/both` park for advisory readiness; Null to
@@ -158,9 +162,9 @@ Policy updates retain charges; existing work is grandfathered and subsequent
 admissions must fit. Fuel/deadline/memory execution-policy mutation is not implied
 by admission-policy mutation.
 
-Signals and registered timers share a bounded per-instance event budget. Timers
-reserve capacity before sleeping and keep the reservation until expiry is consumed
-or the timer is cancelled. Caller traffic is governed by call admission. Replies retain a separate byte
+Signals, registered timers and armed watches share a bounded per-instance event
+budget. Timers and watches reserve capacity when armed and keep the reservation
+until their event is consumed or they are cancelled. Caller traffic is governed by call admission. Replies retain a separate byte
 charge until consumed; an oversized reply returns a typed overload error. Shutdown
 never requires an extra mailbox slot. Host-provided log sinks, provider queues and
 interpreter-internal queues remain separately bounded by their owners.
@@ -171,7 +175,9 @@ This release defines no resumable-execution or checkpoint interface. An
 ordinary suspended async import is not snapshot-safe; a future adapter
 extension would have to document its control schema, safe points, state
 version and artifact identity, and capture or explicitly reject provider state.
-Live sockets cannot be reconstructed from guest memory.
+Live sockets cannot be reconstructed from guest memory; a seek handoff instead
+resets the connections a replayed prefix opened and re-binds its listeners
+where policy allows (spec 15).
 
 Inspection is not automatically excluded from replay. An adapter may expose a
 separate host-only inspection surface whose operations cannot change guest-visible

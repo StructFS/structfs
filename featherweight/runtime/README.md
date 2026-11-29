@@ -9,7 +9,7 @@ runtime: blocks are pico-processes whose entire world is
   denied, reads and writes alike. Filesystem or network access is
   granted by wiring, never ambient.
 - **`/iso/`** is the syscall surface — identity, env, time, randomness,
-  stdio, logging, timers, shutdown, capability discovery and the instance
+  stdio, logging, timers, watches, shutdown, capability discovery and the instance
   budget — served as ordinary store paths and described by `iso/meta`.
 - **The server protocol** makes every block a store: operations routed
   to a block become `{op, path, data, respond_to}` requests read from
@@ -19,7 +19,12 @@ runtime: blocks are pico-processes whose entire world is
   definitions instantiate recursively, the public block starts eagerly,
   everything else lazily on first access. A nested assembly's declared
   imports are bound by wires on its block (`svc:/logger -> $logger`, or
-  `-> sibling`), in any declaration order, cycles included.
+  `-> sibling`), in any declaration order, cycles included. An import
+  may be instanced per block (`instanced_host_store`): each block wired
+  to it gets its own store, and starts with its assembly. A mount may be
+  resumable (`resumable_host_store` + `SeekResume`): a seek's prefix may
+  write into it, and its provider reconciles at the handoff (how `fw`
+  grants the network, spec 15).
 - **Metering** governs guest execution: an optional per-run fuel cap, and
   engine-wide epoch interruption, so immediate shutdown can stop a
   spinning guest while parked store reads stay untouched.
@@ -312,10 +317,26 @@ revisions and accounting read-only; `iso/capabilities` lists granted mount
 prefixes. Network, binary console and configuration providers should be wired
 outside `iso/`.
 
-Signals and registered timers share a per-block event budget
+Signals, registered timers and armed watches share a per-block event budget
 (`BlockView::event_budget`), defaulting to 256 events and 1 MiB logical
-payload. Timer reservations last until cancellation, event consumption, or the
-end of the block's run, which cancels its timers. Retained response payloads are
+payload. Timer and watch reservations last until cancellation, event
+consumption, or the end of the block's run, which cancels its timers and
+watches; an arm past the budget is `Overloaded`, and an armed watch's event is
+never dropped.
+
+`iso/watches` turns a parking, non-consuming read into one mailbox event:
+`write iso/watches {"path": "services/net/tcp/conns/3/ready/read", "tag": t}`
+answers `iso/watches/{id}`, and when that read returns the block's mailbox
+delivers `{"op": "ready", "tag": t, "path": ...}` (with `error` — the spec 07
+error map's `{type, message, retryable}`, the message at most 256 bytes — if it
+failed, or `not_found` if the target read absent). The reservation is sized
+for that bounded error. A seek's handoff re-arms the watches and timers its
+prefix left armed, under the same ids. The read goes through the block's own namespace, so a
+watch has exactly the authority a direct read would. Targets end in `ready` or
+`ready/{interest}`, or are `iso/time/after/{ms}` (a timer); anything else is
+`InvalidArgument`, and an unwired target `PermissionDenied`. `read iso/watches`
+lists the armed watches as `{id: {path, tag}}`; `write iso/watches/{id} null`
+cancels one and refunds its reservation. Retained response payloads are
 bounded until consumption; oversized responses become typed overload errors.
 `AssemblyInstance::signal` returns false when the event budget is full.
 

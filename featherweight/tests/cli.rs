@@ -160,6 +160,66 @@ fn flags_are_position_free_and_documented() {
     );
 }
 
+/// The network and memory flags: parsed strictly (usage errors exit 2),
+/// checked against the assembly, and accepted live, recording, replaying
+/// and seeking an assembly that imports `$net`.
+#[test]
+fn network_and_memory_flags_parse_and_apply() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    std::fs::write(
+        dir.path().join("netted.json"),
+        r#"{"assembly":"netted","blocks":{"main":"guest.wasm"},"public":"main",
+            "imports":{"net":"the network"},"wiring":["main:/services/network -> $net"]}"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["run", "netted.json", "-p", "80"],
+        vec!["run", "netted.json", "-p", "0:80"],
+        vec!["run", "netted.json", "--publish", "ghost=8080:80"],
+        vec!["run", "netted.json", "--allow-connect", "nope"],
+        vec!["run", "netted.json", "--memory-limit", "0"],
+        vec!["run", "netted.json", "--memory-limit", "lots"],
+        // No $net import: nothing to publish from.
+        vec!["run", "assembly.json", "-p", "8080:80"],
+        vec!["run", "assembly.json", "--allow-connect", "*:443"],
+    ] {
+        assert_eq!(run(dir.path(), &args).status.code(), Some(2), "{args:?}");
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+        .to_string();
+    let publish = format!("main=127.0.0.1:{port}:80");
+    std::fs::create_dir(dir.path().join("netrec")).unwrap();
+    for args in [
+        vec!["run", "assembly.json", "--memory-limit", "128M"],
+        vec![
+            "run",
+            "netted.json",
+            "-p",
+            &publish,
+            "--allow-connect",
+            "*:443",
+            "--memory-limit",
+            "1G",
+            "--record",
+            "netrec",
+        ],
+        vec!["run", "netted.json", "--replay", "netrec"],
+        vec!["run", "netted.json", "--seek", "netrec"],
+    ] {
+        success(run(dir.path(), &args));
+    }
+    let help = run(dir.path(), &["--help"]);
+    let text = String::from_utf8_lossy(&help.stdout);
+    for flag in ["--publish", "-p", "--allow-connect", "--memory-limit"] {
+        assert!(text.contains(flag), "{flag} missing from:\n{text}");
+    }
+}
+
 /// `fw run` exits with the public block's exit code.
 #[test]
 fn the_public_blocks_exit_code_is_the_process_exit_code() {
@@ -185,6 +245,45 @@ fn the_public_blocks_exit_code_is_the_process_exit_code() {
         run(dir.path(), &["run", "exit.json"]).status.code(),
         Some(3)
     );
+}
+
+/// `--memory-limit` raises the core-wasm ceiling: a block that grows its
+/// memory past the 64 MiB default (to 80 MiB) is refused without the flag
+/// and runs to completion with it.
+#[test]
+fn memory_limit_lets_a_block_grow_past_the_default() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("grow.wasm"),
+        r#"(module
+      (memory (export "memory") 1)
+      (data (i32.const 0) "{\"serialization\":\"application/json\"}")
+      (func (export "block_alloc") (param i32) (result i32) i32.const 4096)
+      (func (export "manifest") (param $p i32) (result i32)
+        local.get $p i32.const 0 i32.store
+        local.get $p i32.const 4 i32.add i32.const 36 i32.store i32.const 0)
+      (func (export "run") (result i32)
+        ;; 1279 more 64 KiB pages: 80 MiB in all (exit 7 should growth
+        ;; return -1 rather than trap).
+        (if (result i32) (i32.eq (memory.grow (i32.const 1279)) (i32.const -1))
+          (then i32.const 7)
+          (else i32.const 0))))"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("grow.json"),
+        r#"{"assembly":"grows","blocks":{"main":"grow.wasm"},"public":"main"}"#,
+    )
+    .unwrap();
+    let refused = run(dir.path(), &["run", "grow.json"]);
+    // The core binding traps growth past its ceiling: the block fails.
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("'grows' failed"));
+    let raised = run(dir.path(), &["run", "grow.json", "--memory-limit", "128M"]);
+    success(raised);
+    // Raised, but not far enough: still refused.
+    let short = run(dir.path(), &["run", "grow.json", "--memory-limit", "72M"]);
+    assert_ne!(short.status.code(), Some(0));
 }
 
 #[test]

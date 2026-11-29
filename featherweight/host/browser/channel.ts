@@ -65,10 +65,13 @@ export class ChannelReceiver {
     this.body = new Uint8Array(sab, HEADER_BYTES);
   }
 
-  receive(): unknown {
+  /// With `timeoutMs`, gives up after that long and answers `undefined`.
+  receive(timeoutMs?: number): unknown {
     // wait returns "not-equal" immediately if a message is already
     // there — no lost-wakeup window.
-    Atomics.wait(this.header, 0, 0);
+    if (Atomics.wait(this.header, 0, 0, timeoutMs) === "timed-out") {
+      return undefined;
+    }
     const bytes = this.body.slice(0, this.header[1] ?? 0);
     Atomics.store(this.header, 0, 0);
     return JSON.parse(decoder.decode(bytes));

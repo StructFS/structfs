@@ -84,6 +84,9 @@ Starting when:
 1. An operation is routed to it (someone reads/writes to its store)
 2. It's the public Block of a starting Assembly
 3. Another Block explicitly "pokes" it by writing to it
+4. Its namespace holds a per-Block instanced grant through which peers
+   reach it directly (the network, `15-network.md`): such a Block starts
+   with its Assembly, since no routed operation would ever start it
 
 This enables massive Assemblies where most Blocks are idle. Only the Blocks
 that receive traffic actually run.

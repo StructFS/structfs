@@ -1,5 +1,5 @@
-//! The block's unified mailbox: server-protocol requests, signals, and
-//! timers queued for the block, and the response correlation that resolves
+//! The block's unified mailbox: server-protocol requests, signals,
+//! timers, and fired watches queued for the block, and the response correlation that resolves
 //! each caller's parked operation.
 
 use std::collections::BTreeMap;
@@ -54,6 +54,14 @@ pub(crate) enum BlockEvent {
     Signal { name: String, data: Value },
     /// A delivery for a timer the block registered.
     Timer { tag: Value },
+    /// A watch the block armed at `iso/watches` fired: the watched read
+    /// returned (`error: None`) or failed (`error`: the spec 07 error map,
+    /// `{type, message, retryable, ...}`). One-shot either way.
+    Ready {
+        tag: Value,
+        path: Path,
+        error: Option<Value>,
+    },
 }
 
 impl BlockEvent {
@@ -70,6 +78,17 @@ impl BlockEvent {
                 ("op".to_string(), Value::from("timer")),
                 ("tag".to_string(), tag.clone()),
             ])),
+            BlockEvent::Ready { tag, path, error } => {
+                let mut map = BTreeMap::from([
+                    ("op".to_string(), Value::from("ready")),
+                    ("tag".to_string(), tag.clone()),
+                    ("path".to_string(), Value::String(path.to_string())),
+                ]);
+                if let Some(error) = error {
+                    map.insert("error".to_string(), error.clone());
+                }
+                Value::Map(map)
+            }
         }
     }
 }
@@ -593,5 +612,27 @@ mod tests {
         };
         assert_eq!(map.get("op"), Some(&Value::from("timer")));
         assert_eq!(map.get("tag"), Some(&Value::from("t")));
+        let ready = BlockEvent::Ready {
+            tag: Value::from("w"),
+            path: path!("services/net/ready"),
+            error: None,
+        };
+        assert_eq!(
+            ready.to_value(),
+            Value::Map(BTreeMap::from([
+                ("op".to_string(), Value::from("ready")),
+                ("tag".to_string(), Value::from("w")),
+                ("path".to_string(), Value::from("services/net/ready")),
+            ]))
+        );
+        let failed = BlockEvent::Ready {
+            tag: Value::Null,
+            path: path!("x/ready"),
+            error: Some(Value::from("e")),
+        };
+        let Value::Map(map) = failed.to_value() else {
+            panic!("expected map")
+        };
+        assert_eq!(map.get("error"), Some(&Value::from("e")));
     }
 }

@@ -1,0 +1,1299 @@
+//! The profile's vocabulary: addresses, requests, connection options, the
+//! path templates with their meta descriptors, the docs, and the skeleton
+//! nodes (root, `tcp`, `udp`) every provider serves identically.
+
+use std::collections::BTreeMap;
+use std::fmt;
+
+use structfs_core_store::{Error, Path, PathComponent, Reference, Value};
+
+// ── Addresses ───────────────────────────────────────────────────────
+
+/// A `host:port` pair as the profile spells it.
+///
+/// The host is a name (`web`, `localhost`) or an address literal; an IPv6
+/// literal is bracketed when written with its port (`[::1]:80`). The crate
+/// never interprets the host beyond that: providers decide what it names.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Endpoint {
+    /// The host part, without brackets.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+}
+
+impl Endpoint {
+    /// An endpoint from its parts.
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+        }
+    }
+
+    /// Parse `host:port` or `[v6]:port`. Malformed text (no port, an empty
+    /// or unbracketed-IPv6 host, a port that is not a canonical decimal in
+    /// `0..=65535`) is `InvalidArgument`.
+    pub fn parse(text: &str) -> Result<Self, Error> {
+        let invalid = || Error::invalid_argument(format!("malformed address '{text}'"));
+        let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+            let (host, port) = rest.split_once("]:").ok_or_else(invalid)?;
+            if !host.contains(':') {
+                return Err(invalid());
+            }
+            (host, port)
+        } else {
+            let (host, port) = text.rsplit_once(':').ok_or_else(invalid)?;
+            if host.contains(':') {
+                return Err(invalid());
+            }
+            (host, port)
+        };
+        check_host(host).map_err(|_| invalid())?;
+        let port = PathComponent::id_of(port)
+            .and_then(|port| u16::try_from(port).ok())
+            .ok_or_else(invalid)?;
+        Ok(Self::new(host, port))
+    }
+
+    /// An endpoint from a request value: the text form, or `{host, port}`.
+    pub fn from_value(value: &Value) -> Result<Self, Error> {
+        match value {
+            Value::String(text) => Self::parse(text),
+            Value::Map(_) => {
+                let fields = fields(value, &["host", "port"], "address")?;
+                let host = match fields.get("host") {
+                    Some(Value::String(host)) => host.clone(),
+                    _ => return Err(Error::invalid_argument("address host must be a string")),
+                };
+                check_host(&host)?;
+                let port = port_of(fields.get("port"), "address port")?
+                    .ok_or_else(|| Error::invalid_argument("address port is required"))?;
+                Ok(Self::new(host, port))
+            }
+            _ => Err(Error::invalid_argument(
+                "an address is \"host:port\" or {host, port}",
+            )),
+        }
+    }
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// A host is non-empty and holds no whitespace, `/`, brackets or `@`.
+pub(crate) fn check_host(host: &str) -> Result<(), Error> {
+    let bad = |c: char| c.is_whitespace() || matches!(c, '/' | '[' | ']' | '@');
+    if host.is_empty() || host.chars().any(bad) {
+        return Err(Error::invalid_argument(format!("malformed host '{host}'")));
+    }
+    Ok(())
+}
+
+/// The wildcard spellings every provider understands.
+pub(crate) const WILDCARD: [&str; 2] = ["0.0.0.0", "::"];
+
+/// Whether `host` names the local machine itself, whichever machine that
+/// is: `localhost` (and `*.localhost`), any loopback address (all of
+/// `127.0.0.0/8`, `::1`, and their IPv4-mapped forms) or an unspecified one
+/// (`0.0.0.0`, `::`, mapped too), brackets allowed.
+///
+/// These are a guest's own loopback: a [`Union`](crate::Union) keeps them on
+/// its first side (the switch), and a [`Policy`](crate::Policy)'s wildcard
+/// rules never match them, so they never reach a host edge by accident.
+pub fn is_local_host(host: &str) -> bool {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    let v4 = |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_unspecified();
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => v4(ip),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(v4)
+        }
+        Err(_) => false,
+    }
+}
+
+// ── Request parsing ─────────────────────────────────────────────────
+
+/// The map fields of a request, refusing any field not in `allowed`.
+pub(crate) fn fields<'a>(
+    value: &'a Value,
+    allowed: &[&str],
+    what: &str,
+) -> Result<&'a BTreeMap<String, Value>, Error> {
+    let Value::Map(map) = value else {
+        return Err(Error::invalid_argument(format!("{what} expects a map")));
+    };
+    if let Some(unknown) = map.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(Error::invalid_argument(format!(
+            "{what} has no field '{unknown}' (fields: {})",
+            allowed.join(", ")
+        )));
+    }
+    Ok(map)
+}
+
+/// A non-negative integer field, `None` when absent.
+pub(crate) fn unsigned_of(value: Option<&Value>, what: &str) -> Result<Option<u64>, Error> {
+    match value {
+        None => Ok(None),
+        Some(Value::Integer(n)) if *n >= 0 => Ok(Some(*n as u64)),
+        Some(Value::Unsigned(n)) => Ok(Some(*n)),
+        Some(_) => Err(Error::invalid_argument(format!(
+            "{what} must be a non-negative integer"
+        ))),
+    }
+}
+
+/// A port field in `0..=65535`, `None` when absent.
+pub(crate) fn port_of(value: Option<&Value>, what: &str) -> Result<Option<u16>, Error> {
+    unsigned_of(value, what)?
+        .map(|port| {
+            u16::try_from(port)
+                .map_err(|_| Error::invalid_argument(format!("{what} {port} is out of range")))
+        })
+        .transpose()
+}
+
+/// An optional host field.
+fn host_field(value: Option<&Value>, what: &str) -> Result<Option<String>, Error> {
+    match value {
+        None => Ok(None),
+        Some(Value::String(host)) => {
+            check_host(host)?;
+            Ok(Some(host.clone()))
+        }
+        Some(_) => Err(Error::invalid_argument(format!("{what} must be a string"))),
+    }
+}
+
+/// Bytes from a payload: `Bytes`, or a string's UTF-8.
+pub(crate) fn bytes_of(value: Value, what: &str) -> Result<Vec<u8>, Error> {
+    match value {
+        Value::Bytes(bytes) => Ok(bytes),
+        Value::String(text) => Ok(text.into_bytes()),
+        _ => Err(Error::invalid_argument(format!(
+            "{what} expects Bytes (or a string)"
+        ))),
+    }
+}
+
+/// `write tcp/listen {port, addr?, backlog?}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ListenRequest {
+    /// The port; 0 asks the provider for a free one.
+    pub port: u16,
+    /// The local address to listen on; absent is every address.
+    pub addr: Option<String>,
+    /// Pending connections held for `accept`; absent is the provider limit.
+    pub backlog: Option<usize>,
+}
+
+impl ListenRequest {
+    /// Parse a listen request. Unknown fields, a port outside `0..=65535`,
+    /// a malformed address and a zero backlog are `InvalidArgument`.
+    pub fn from_value(value: &Value) -> Result<Self, Error> {
+        let map = fields(value, &["port", "addr", "backlog"], "listen")?;
+        let port = port_of(map.get("port"), "listen port")?
+            .ok_or_else(|| Error::invalid_argument("listen needs a port"))?;
+        let addr = host_field(map.get("addr"), "listen addr")?;
+        let backlog = match unsigned_of(map.get("backlog"), "listen backlog")? {
+            Some(0) => return Err(Error::invalid_argument("listen backlog must be positive")),
+            Some(n) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+            None => None,
+        };
+        Ok(Self {
+            port,
+            addr,
+            backlog,
+        })
+    }
+
+    /// The request as a value (what a combinator forwards).
+    pub fn to_value(&self) -> Value {
+        let mut map = BTreeMap::from([("port".to_string(), Value::from(self.port as i64))]);
+        if let Some(addr) = &self.addr {
+            map.insert("addr".into(), Value::from(addr.as_str()));
+        }
+        if let Some(backlog) = self.backlog {
+            map.insert("backlog".into(), count(backlog));
+        }
+        Value::Map(map)
+    }
+}
+
+/// `write udp/bind {port, addr?}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BindRequest {
+    /// The port; 0 asks the provider for a free one.
+    pub port: u16,
+    /// The local address to bind; absent is every address.
+    pub addr: Option<String>,
+}
+
+impl BindRequest {
+    /// Parse a bind request (the rules of [`ListenRequest::from_value`]).
+    pub fn from_value(value: &Value) -> Result<Self, Error> {
+        let map = fields(value, &["port", "addr"], "bind")?;
+        let port = port_of(map.get("port"), "bind port")?
+            .ok_or_else(|| Error::invalid_argument("bind needs a port"))?;
+        let addr = host_field(map.get("addr"), "bind addr")?;
+        Ok(Self { port, addr })
+    }
+
+    /// The request as a value.
+    pub fn to_value(&self) -> Value {
+        let mut map = BTreeMap::from([("port".to_string(), Value::from(self.port as i64))]);
+        if let Some(addr) = &self.addr {
+            map.insert("addr".into(), Value::from(addr.as_str()));
+        }
+        Value::Map(map)
+    }
+}
+
+/// `write tcp/connect {to, options?}`.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct ConnectRequest {
+    /// Where to connect; port 0 is `InvalidArgument`.
+    pub to: Endpoint,
+    /// Connection options, validated (see [`OPTIONS`]).
+    pub options: BTreeMap<String, Value>,
+}
+
+impl ConnectRequest {
+    /// Parse a connect request.
+    pub fn from_value(value: &Value) -> Result<Self, Error> {
+        let map = fields(value, &["to", "options"], "connect")?;
+        let to = Endpoint::from_value(
+            map.get("to")
+                .ok_or_else(|| Error::invalid_argument("connect needs a 'to' address"))?,
+        )?;
+        if to.port == 0 {
+            return Err(Error::invalid_argument("cannot connect to port 0"));
+        }
+        let mut options = default_options();
+        match map.get("options") {
+            None => {}
+            Some(Value::Map(given)) => {
+                for (key, value) in given {
+                    options.insert(key.clone(), check_option(key, value)?);
+                }
+            }
+            Some(_) => return Err(Error::invalid_argument("connect options must be a map")),
+        }
+        Ok(Self { to, options })
+    }
+
+    /// The request as a value, with `to` in its text form.
+    pub fn to_value(&self) -> Value {
+        Value::Map(BTreeMap::from([
+            ("to".to_string(), Value::from(self.to.to_string())),
+            ("options".to_string(), Value::Map(self.options.clone())),
+        ]))
+    }
+}
+
+/// `write udp/sockets/{id}/send {to, bytes}`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SendRequest {
+    /// The destination; port 0 is `InvalidArgument`.
+    pub to: Endpoint,
+    /// The datagram, at most [`MAX_DATAGRAM`] bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// The largest datagram `send` accepts (the IPv4 UDP payload limit).
+pub const MAX_DATAGRAM: usize = 65_507;
+
+impl SendRequest {
+    /// Parse a send request; a datagram over [`MAX_DATAGRAM`] is
+    /// `InvalidArgument`.
+    pub fn from_value(value: Value) -> Result<Self, Error> {
+        fields(&value, &["to", "bytes"], "send")?;
+        let Value::Map(mut map) = value else {
+            unreachable!("fields checked the map")
+        };
+        let to = Endpoint::from_value(
+            &map.remove("to")
+                .ok_or_else(|| Error::invalid_argument("send needs a 'to' address"))?,
+        )?;
+        if to.port == 0 {
+            return Err(Error::invalid_argument("cannot send to port 0"));
+        }
+        let bytes = bytes_of(
+            map.remove("bytes")
+                .ok_or_else(|| Error::invalid_argument("send needs bytes"))?,
+            "send bytes",
+        )?;
+        if bytes.len() > MAX_DATAGRAM {
+            return Err(Error::invalid_argument(format!(
+                "a datagram is at most {MAX_DATAGRAM} bytes"
+            )));
+        }
+        Ok(Self { to, bytes })
+    }
+
+    /// The request as a value.
+    pub fn to_value(&self) -> Value {
+        Value::Map(BTreeMap::from([
+            ("to".to_string(), Value::from(self.to.to_string())),
+            ("bytes".to_string(), Value::Bytes(self.bytes.clone())),
+        ]))
+    }
+}
+
+// ── Connection options ──────────────────────────────────────────────
+
+/// The connection options: `(key, accepted values, default)`.
+///
+/// `nodelay` and `keepalive` are booleans, `rcvbuf` and `sndbuf` positive
+/// byte counts, `linger` Null (off) or a non-negative number of seconds. Any
+/// other key is `InvalidArgument`, as is a value of the wrong shape.
+pub const OPTIONS: [(&str, &str); 5] = [
+    ("nodelay", "boolean: disable Nagle's algorithm"),
+    ("keepalive", "boolean: send keepalive probes"),
+    ("rcvbuf", "positive integer: receive buffer bytes"),
+    ("sndbuf", "positive integer: send buffer bytes"),
+    (
+        "linger",
+        "null or non-negative integer: seconds close may linger",
+    ),
+];
+
+/// The options a connection starts with.
+pub(crate) fn default_options() -> BTreeMap<String, Value> {
+    BTreeMap::from([
+        ("nodelay".to_string(), Value::Bool(false)),
+        ("keepalive".to_string(), Value::Bool(false)),
+        ("rcvbuf".to_string(), Value::Integer(65_536)),
+        ("sndbuf".to_string(), Value::Integer(65_536)),
+        ("linger".to_string(), Value::Null),
+    ])
+}
+
+/// Validate one option, returning its normalized value.
+pub(crate) fn check_option(key: &str, value: &Value) -> Result<Value, Error> {
+    let bad = || Error::invalid_argument(format!("bad value for option '{key}': {value:?}"));
+    match key {
+        "nodelay" | "keepalive" => match value {
+            Value::Bool(_) => Ok(value.clone()),
+            _ => Err(bad()),
+        },
+        "rcvbuf" | "sndbuf" => match unsigned_of(Some(value), key) {
+            Ok(Some(n)) if n > 0 => Ok(Value::Integer(i64::try_from(n).map_err(|_| bad())?)),
+            _ => Err(bad()),
+        },
+        "linger" => match value {
+            Value::Null => Ok(Value::Null),
+            _ => match unsigned_of(Some(value), key) {
+                Ok(Some(n)) => Ok(Value::Integer(i64::try_from(n).map_err(|_| bad())?)),
+                _ => Err(bad()),
+            },
+        },
+        _ => Err(Error::invalid_argument(format!(
+            "unknown option '{key}' (options: nodelay, keepalive, rcvbuf, sndbuf, linger)"
+        ))),
+    }
+}
+
+// ── Value helpers ───────────────────────────────────────────────────
+
+/// A count as the profile serves it.
+pub(crate) fn count(n: usize) -> Value {
+    Value::Integer(i64::try_from(n).unwrap_or(i64::MAX))
+}
+
+/// A map from `(key, value)` pairs.
+pub(crate) fn map<const N: usize>(entries: [(&str, Value); N]) -> Value {
+    Value::Map(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_string(), value))
+            .collect(),
+    )
+}
+
+fn type_name(name: &str) -> Value {
+    map([("name", Value::from(name))])
+}
+
+/// A link to `path` typed `type_name`.
+pub(crate) fn link(path: impl Into<String>, type_name: &str) -> Value {
+    Reference::with_type(path, type_name).to_value()
+}
+
+/// The three handle collections and the type each lists its handles as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Listener,
+    Conn,
+    Socket,
+}
+
+impl Kind {
+    /// The collection path: `tcp/listeners`, `tcp/conns`, `udp/sockets`.
+    pub(crate) fn collection(self) -> &'static str {
+        match self {
+            Kind::Listener => "tcp/listeners",
+            Kind::Conn => "tcp/conns",
+            Kind::Socket => "udp/sockets",
+        }
+    }
+
+    fn type_name(self) -> &'static str {
+        match self {
+            Kind::Listener => "listener",
+            Kind::Conn => "connection",
+            Kind::Socket => "socket",
+        }
+    }
+
+    /// The handle path for `id`.
+    pub(crate) fn path(self, id: u64) -> Path {
+        Path::parse(&format!("{}/{id}", self.collection())).expect("handle paths are valid")
+    }
+
+    /// A link to handle `id`.
+    pub(crate) fn link(self, id: u64) -> Value {
+        link(format!("{}/{id}", self.collection()), self.type_name())
+    }
+
+    /// A collection listing: id → Reference.
+    pub(crate) fn listing(self, ids: impl IntoIterator<Item = u64>) -> Value {
+        Value::Map(
+            ids.into_iter()
+                .map(|id| (id.to_string(), self.link(id)))
+                .collect(),
+        )
+    }
+
+    /// The id a handle link (`tcp/conns/3`) names, if it is one of this kind.
+    pub(crate) fn id_of_link(self, value: &Value) -> Option<u64> {
+        let reference = Reference::from_value(value)?;
+        let id = reference
+            .path
+            .strip_prefix(self.collection())?
+            .strip_prefix('/')?;
+        PathComponent::id_of(id)
+    }
+
+    /// The id a write's result path (`tcp/conns/3`) names.
+    pub(crate) fn id_of_path(self, path: &Path) -> Option<u64> {
+        let collection = Path::parse(self.collection()).expect("collections are valid");
+        let rest = path.strip_prefix(&collection)?;
+        (rest.len() == 1)
+            .then(|| PathComponent::id_of(&rest[0]))
+            .flatten()
+    }
+}
+
+// ── Templates, meta descriptors and docs ────────────────────────────
+
+/// What a path's characteristic operation is, for recording: an `input` is
+/// read from the outside world (its value is what a replay must supply), an
+/// `effect` acts on it (its acknowledgement is recorded; the payload is
+/// optional).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Data the world supplies: accept, rx, recv, resolve, interfaces, state.
+    Input,
+    /// An action on the world: tx, send, shutdown, close, listen, connect, bind.
+    Effect,
+}
+
+impl Class {
+    /// The name the descriptor serves.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Class::Input => "input",
+            Class::Effect => "effect",
+        }
+    }
+}
+
+/// One path template of the profile and its descriptor.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Template {
+    /// The path, with `{id}`, `{max}`, `{name}` and `{key}` placeholders.
+    pub path: &'static str,
+    /// A read is served (an action path reads as its descriptor).
+    pub readable: bool,
+    /// A write is accepted.
+    pub writable: bool,
+    /// A read may park (only `ready` paths).
+    pub blocking: bool,
+    /// A read takes something away (accept, rx, recv).
+    pub consuming: bool,
+    /// Input or effect.
+    pub class: Class,
+    /// One line on what the path does.
+    pub description: &'static str,
+    /// For action paths: what a write accepts (field → description), or a
+    /// single `("", shape)` entry for a non-map payload.
+    pub accepts: &'static [(&'static str, &'static str)],
+    /// For actions that open a handle: the handle path returned.
+    pub returns: Option<&'static str>,
+}
+
+const fn node(path: &'static str, writable: bool, description: &'static str) -> Template {
+    Template {
+        path,
+        readable: true,
+        writable,
+        blocking: false,
+        consuming: false,
+        class: Class::Input,
+        description,
+        accepts: &[],
+        returns: None,
+    }
+}
+
+const fn consuming(path: &'static str, description: &'static str) -> Template {
+    Template {
+        consuming: true,
+        ..node(path, false, description)
+    }
+}
+
+const fn ready(path: &'static str, description: &'static str) -> Template {
+    Template {
+        blocking: true,
+        ..node(path, false, description)
+    }
+}
+
+const fn action(
+    path: &'static str,
+    description: &'static str,
+    accepts: &'static [(&'static str, &'static str)],
+    returns: Option<&'static str>,
+) -> Template {
+    Template {
+        path,
+        readable: true,
+        writable: true,
+        blocking: false,
+        consuming: false,
+        class: Class::Effect,
+        description,
+        accepts,
+        returns,
+    }
+}
+
+/// Every path of the profile.
+pub const TEMPLATES: &[Template] = &[
+    node(
+        "interfaces",
+        false,
+        "Interfaces: {name -> {addrs, mtu, up}}",
+    ),
+    node(
+        "resolve",
+        false,
+        "Statically known names: {name -> {addrs}}",
+    ),
+    node(
+        "resolve/{name}",
+        false,
+        "Resolve a name: {addrs}; absent when unknown or while a lookup is pending \
+         (reading starts one); never parks",
+    ),
+    ready(
+        "resolve/{name}/ready",
+        "Park until a lookup of name is done (then resolve/{name} answers)",
+    ),
+    node("tcp", false, "TCP: listen, connect, listeners, conns"),
+    action(
+        "tcp/listen",
+        "Listen: write {port, addr?, backlog?}, returns tcp/listeners/{id}",
+        &[
+            ("port", "integer 0..=65535, required; 0 picks a free port"),
+            (
+                "addr",
+                "string, optional: local address (default: every address)",
+            ),
+            (
+                "backlog",
+                "positive integer, optional: pending connections held",
+            ),
+        ],
+        Some("tcp/listeners/{id}"),
+    ),
+    action(
+        "tcp/connect",
+        "Connect (non-blocking): write {to, options?}, returns tcp/conns/{id}",
+        &[
+            ("to", "\"host:port\" or {host, port}, required"),
+            ("options", "map, optional: initial connection options"),
+        ],
+        Some("tcp/conns/{id}"),
+    ),
+    node("tcp/listeners", false, "Listeners: {id -> Reference}"),
+    node(
+        "tcp/listeners/{id}",
+        true,
+        "Listener: {state, local, published, pending}; write null to close",
+    ),
+    consuming(
+        "tcp/listeners/{id}/accept",
+        "Accept: a Reference to tcp/conns/{c}, or absent; never parks",
+    ),
+    ready(
+        "tcp/listeners/{id}/ready",
+        "Park until accept would succeed",
+    ),
+    node("tcp/conns", false, "Connections: {id -> Reference}"),
+    node(
+        "tcp/conns/{id}",
+        true,
+        "Connection: {state, local, remote, readable, room, options, reason?}; write null to close",
+    ),
+    consuming(
+        "tcp/conns/{id}/rx/{max}",
+        "Receive at most max bytes; empty is EOF, absent is nothing yet; never parks",
+    ),
+    action(
+        "tcp/conns/{id}/tx",
+        "Transmit: the whole chunk or nothing (Overloaded beyond room)",
+        &[("", "bytes (or a string's UTF-8)")],
+        None,
+    ),
+    action(
+        "tcp/conns/{id}/shutdown",
+        "Half-close transmit: write null",
+        &[("", "null")],
+        None,
+    ),
+    ready(
+        "tcp/conns/{id}/ready/read",
+        "Park until rx has bytes or EOF",
+    ),
+    ready(
+        "tcp/conns/{id}/ready/write",
+        "Park until tx has room (fires when a connect completes)",
+    ),
+    ready(
+        "tcp/conns/{id}/ready/both",
+        "Park until read or write is ready",
+    ),
+    node("tcp/conns/{id}/options", false, "Connection options"),
+    node(
+        "tcp/conns/{id}/options/{key}",
+        true,
+        "One option: nodelay, keepalive, rcvbuf, sndbuf, linger",
+    ),
+    node("udp", false, "UDP: bind, sockets"),
+    action(
+        "udp/bind",
+        "Bind: write {port, addr?}, returns udp/sockets/{id}",
+        &[
+            ("port", "integer 0..=65535, required; 0 picks a free port"),
+            (
+                "addr",
+                "string, optional: local address (default: every address)",
+            ),
+        ],
+        Some("udp/sockets/{id}"),
+    ),
+    node("udp/sockets", false, "Sockets: {id -> Reference}"),
+    node(
+        "udp/sockets/{id}",
+        true,
+        "Socket: {local, pending}; write null to close",
+    ),
+    consuming(
+        "udp/sockets/{id}/recv",
+        "Receive one datagram: {from, bytes}, or absent; never parks",
+    ),
+    action(
+        "udp/sockets/{id}/send",
+        "Send one datagram: write {to, bytes}",
+        &[
+            ("to", "\"host:port\" or {host, port}, required"),
+            ("bytes", "bytes (or a string's UTF-8), required"),
+        ],
+        None,
+    ),
+    ready(
+        "udp/sockets/{id}/ready/read",
+        "Park until recv has a datagram",
+    ),
+    ready("udp/sockets/{id}/ready/write", "Park until send has room"),
+    node("docs", false, "This documentation"),
+    node(
+        "meta",
+        false,
+        "Path descriptors: {readable, writable, blocking, consuming, class}",
+    ),
+];
+
+/// The keys a descriptor may hold.
+const DESCRIPTOR_FIELDS: [&str; 9] = [
+    "readable",
+    "writable",
+    "blocking",
+    "consuming",
+    "class",
+    "description",
+    "accepts",
+    "returns",
+    "type",
+];
+
+impl Template {
+    /// The descriptor a `meta` read serves for this template.
+    pub fn descriptor(&self) -> Value {
+        let mut map = BTreeMap::from([
+            ("readable".to_string(), Value::Bool(self.readable)),
+            ("writable".to_string(), Value::Bool(self.writable)),
+            ("blocking".to_string(), Value::Bool(self.blocking)),
+            ("consuming".to_string(), Value::Bool(self.consuming)),
+            ("class".to_string(), Value::from(self.class.as_str())),
+            ("description".to_string(), Value::from(self.description)),
+        ]);
+        if let [("", shape)] = self.accepts {
+            map.insert("accepts".into(), Value::from(*shape));
+        } else if !self.accepts.is_empty() {
+            map.insert(
+                "accepts".into(),
+                Value::Map(
+                    self.accepts
+                        .iter()
+                        .map(|(field, doc)| (field.to_string(), Value::from(*doc)))
+                        .collect(),
+                ),
+            );
+        }
+        if let Some(returns) = self.returns {
+            map.insert("returns".into(), Value::from(returns));
+            map.insert("type".into(), type_name("action"));
+        }
+        Value::Map(map)
+    }
+
+    /// Whether concrete components match this template. `{id}` and `{max}`
+    /// take canonical decimals, `{key}` the option names, and `{name}` any
+    /// component but a descriptor field name — so beneath `meta/resolve` the
+    /// descriptor's own fields read back (`meta/resolve/blocking`).
+    fn matches(&self, parts: &[&str]) -> bool {
+        let template: Vec<&str> = self.path.split('/').collect();
+        template.len() == parts.len()
+            && template.iter().zip(parts).all(|(t, p)| match *t {
+                "{id}" | "{max}" => PathComponent::id_of(p).is_some(),
+                "{key}" => OPTIONS.iter().any(|(key, _)| key == p),
+                "{name}" => !DESCRIPTOR_FIELDS.contains(p),
+                literal => literal == *p,
+            })
+    }
+}
+
+/// The template a concrete path matches, if any.
+pub fn template_of(path: &Path) -> Option<&'static Template> {
+    let parts: Vec<&str> = path.iter().collect();
+    TEMPLATES.iter().find(|t| t.matches(&parts))
+}
+
+/// The template for an exact template path (`tcp/conns/{id}`).
+fn template_named(name: &str) -> Option<&'static Template> {
+    TEMPLATES.iter().find(|t| t.path == name)
+}
+
+/// The descriptor of an action template, which is also what the action
+/// path reads as (beneath it, its fields).
+pub(crate) fn action_read(name: &str, rest: &Path) -> Option<Value> {
+    template_named(name)?.descriptor().get(rest).cloned()
+}
+
+/// Read `meta/{rest}`.
+///
+/// `meta` is a map of template → descriptor. Beneath it a concrete path
+/// reads its template's descriptor (`meta/tcp/conns/3/ready/read`), and so
+/// does a template key in its encoded spelling (how the map's keys are
+/// addressed). A path below a described node that no template covers reads
+/// inside the node's descriptor, the lens rule: so the map's keys read back.
+pub(crate) fn read_meta(rest: &Path) -> Option<Value> {
+    if rest.is_empty() {
+        return Some(Value::Map(
+            TEMPLATES
+                .iter()
+                .map(|t| (t.path.to_string(), t.descriptor()))
+                .collect(),
+        ));
+    }
+    for k in (1..=rest.len()).rev() {
+        if let Some(template) = template_of(&rest.slice(0, k)) {
+            return template
+                .descriptor()
+                .get(&rest.slice(k, rest.len()))
+                .cloned();
+        }
+    }
+    let key = PathComponent::key_of(&rest[0])?;
+    if key.contains('/') || key.contains('{') {
+        return template_named(&key)?
+            .descriptor()
+            .get(&rest.slice(1, rest.len()))
+            .cloned();
+    }
+    None
+}
+
+/// The documentation served at `docs`.
+pub(crate) fn docs() -> Value {
+    let paths = Value::Map(
+        TEMPLATES
+            .iter()
+            .map(|t| (t.path.to_string(), Value::from(t.description)))
+            .collect(),
+    );
+    let errors = map([
+        (
+            "InvalidArgument",
+            Value::from("malformed address, request, option key or value"),
+        ),
+        (
+            "Conflict",
+            Value::from("port taken; write after close or shutdown; connection failed or reset"),
+        ),
+        ("PermissionDenied", Value::from("refused by policy")),
+        ("ResourceLimit", Value::from("handle budget exhausted")),
+        (
+            "Overloaded",
+            Value::from("full buffer: tx larger than room, send would block"),
+        ),
+        ("NotFound", Value::from("a write below an unknown handle")),
+    ]);
+    let states = map([
+        (
+            "connecting",
+            Value::from("connect issued, not yet complete"),
+        ),
+        ("open", Value::from("established")),
+        ("half_closed", Value::from("this end shut down transmit")),
+        ("peer_closed", Value::from("EOF seen: the peer finished")),
+        ("closed", Value::from("both directions finished")),
+        (
+            "failed",
+            Value::from("connect failed; reason: refused, unreachable, timeout or denied"),
+        ),
+        (
+            "reset",
+            Value::from(
+                "the receive side was torn down and data lost: a peer reset, or a seek handoff",
+            ),
+        ),
+        (
+            "lost",
+            Value::from("a listener or socket that could not be re-bound after a seek handoff"),
+        ),
+    ]);
+    map([
+        ("title", Value::from("structfs.network")),
+        (
+            "description",
+            Value::from(
+                "TCP and UDP as paths. Writes to listen, connect and bind return handle paths; \
+                 nothing parks except ready paths, so a single-threaded caller multiplexes \
+                 by parking on (or watching) ready and then reading without parking.",
+            ),
+        ),
+        ("paths", paths),
+        ("errors", errors),
+        ("states", states),
+        (
+            "options",
+            Value::Map(
+                OPTIONS
+                    .iter()
+                    .map(|(key, doc)| (key.to_string(), Value::from(*doc)))
+                    .collect(),
+            ),
+        ),
+    ])
+}
+
+/// The root node: a link per section.
+pub(crate) fn root() -> Value {
+    map([
+        ("interfaces", link("interfaces", "interfaces")),
+        ("resolve", link("resolve", "names")),
+        ("tcp", link("tcp", "directory")),
+        ("udp", link("udp", "directory")),
+        ("docs", link("docs", "docs")),
+        ("meta", link("meta", "meta")),
+    ])
+}
+
+/// The `tcp` node.
+pub(crate) fn tcp() -> Value {
+    map([
+        ("listen", link("tcp/listen", "action")),
+        ("connect", link("tcp/connect", "action")),
+        ("listeners", link("tcp/listeners", "collection")),
+        ("conns", link("tcp/conns", "collection")),
+    ])
+}
+
+/// The `udp` node.
+pub(crate) fn udp() -> Value {
+    map([
+        ("bind", link("udp/bind", "action")),
+        ("sockets", link("udp/sockets", "collection")),
+    ])
+}
+
+/// Serve the paths every provider serves the same way: the root, `tcp`,
+/// `udp`, the action schemas, `docs`, `meta`, and absence for every path
+/// outside the profile. `None` for the provider's own paths: `interfaces`,
+/// `resolve` and the three handle collections.
+pub(crate) fn read_static(path: &Path) -> Option<Option<Value>> {
+    let parts: Vec<&str> = path.iter().collect();
+    let rest = |n: usize| path.slice(n, path.len());
+    Some(match parts.as_slice() {
+        [] => Some(root()),
+        ["docs", ..] => docs().get(&rest(1)).cloned(),
+        ["meta", ..] => read_meta(&rest(1)),
+        ["tcp"] => Some(tcp()),
+        ["udp"] => Some(udp()),
+        ["tcp", "listen", ..] => action_read("tcp/listen", &rest(2)),
+        ["tcp", "connect", ..] => action_read("tcp/connect", &rest(2)),
+        ["udp", "bind", ..] => action_read("udp/bind", &rest(2)),
+        ["interfaces", ..] | ["resolve", ..] => return None,
+        ["tcp", "listeners" | "conns", ..] | ["udp", "sockets", ..] => return None,
+        _ => None,
+    })
+}
+
+/// The interface map entry for a set of addresses.
+pub(crate) fn interface(addrs: &[String], mtu: u32, up: bool) -> Value {
+    map([
+        (
+            "addrs",
+            Value::Array(addrs.iter().map(|a| Value::from(a.as_str())).collect()),
+        ),
+        ("mtu", Value::Integer(mtu as i64)),
+        ("up", Value::Bool(up)),
+    ])
+}
+
+/// The `resolve/{name}` node.
+pub(crate) fn resolved(addrs: &[String]) -> Value {
+    map([(
+        "addrs",
+        Value::Array(addrs.iter().map(|a| Value::from(a.as_str())).collect()),
+    )])
+}
+
+/// Split a host-side handle path `{collection}/{id}/{rest...}`.
+pub(crate) fn handle_of(path: &Path) -> Option<(Kind, Option<u64>, Path)> {
+    let parts: Vec<&str> = path.iter().collect();
+    let kind = match parts.as_slice() {
+        ["tcp", "listeners", ..] => Kind::Listener,
+        ["tcp", "conns", ..] => Kind::Conn,
+        ["udp", "sockets", ..] => Kind::Socket,
+        _ => return None,
+    };
+    if parts.len() == 2 {
+        return Some((kind, None, path.slice(2, 2)));
+    }
+    let id = PathComponent::id_of(parts[2]);
+    // A non-canonical id names no handle: report it as an unknown id.
+    Some((
+        kind,
+        Some(id.unwrap_or(u64::MAX)),
+        path.slice(3, path.len()),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use structfs_core_store::path;
+
+    #[test]
+    fn endpoints_parse_and_print_one_way() {
+        for (text, host, port) in [
+            ("web:80", "web", 80),
+            ("127.0.0.1:0", "127.0.0.1", 0),
+            ("[::1]:443", "::1", 443),
+        ] {
+            let endpoint = Endpoint::parse(text).unwrap();
+            assert_eq!(endpoint, Endpoint::new(host, port));
+            assert_eq!(endpoint.to_string(), text);
+        }
+        for bad in [
+            "web",
+            ":80",
+            "web:",
+            "web:080",
+            "web:65536",
+            "::1:80",
+            "[web]:80",
+            "[::1]80",
+            "a b:1",
+            "web:-1",
+        ] {
+            assert!(
+                matches!(Endpoint::parse(bad), Err(Error::InvalidArgument { .. })),
+                "{bad}"
+            );
+        }
+        let value = map([("host", Value::from("web")), ("port", Value::from(80i64))]);
+        assert_eq!(
+            Endpoint::from_value(&value).unwrap(),
+            Endpoint::new("web", 80)
+        );
+        for bad in [
+            Value::from(5i64),
+            map([("host", Value::from(1i64)), ("port", Value::from(80i64))]),
+            map([("host", Value::from("web"))]),
+            map([("host", Value::from("web")), ("port", Value::from(-1i64))]),
+            map([
+                ("host", Value::from("web")),
+                ("port", Value::from(1i64)),
+                ("x", Value::Null),
+            ]),
+        ] {
+            assert!(Endpoint::from_value(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn requests_validate_and_roundtrip() {
+        let listen = ListenRequest::from_value(&map([
+            ("port", Value::Unsigned(80)),
+            ("addr", Value::from("127.0.0.1")),
+            ("backlog", Value::from(4i64)),
+        ]))
+        .unwrap();
+        assert_eq!(
+            ListenRequest::from_value(&listen.to_value()).unwrap(),
+            listen
+        );
+        for bad in [
+            map([]),
+            map([("port", Value::from(70_000i64))]),
+            map([("port", Value::from("80"))]),
+            map([("port", Value::from(1i64)), ("backlog", Value::from(0i64))]),
+            map([("port", Value::from(1i64)), ("addr", Value::from(1i64))]),
+            map([("port", Value::from(1i64)), ("addr", Value::from("a b"))]),
+            map([("port", Value::from(1i64)), ("nope", Value::Null)]),
+            Value::from("80"),
+        ] {
+            assert!(
+                matches!(
+                    ListenRequest::from_value(&bad),
+                    Err(Error::InvalidArgument { .. })
+                ),
+                "{bad:?}"
+            );
+        }
+        let bind = BindRequest::from_value(&map([
+            ("port", Value::from(0i64)),
+            ("addr", Value::from("::")),
+        ]))
+        .unwrap();
+        assert_eq!(BindRequest::from_value(&bind.to_value()).unwrap(), bind);
+        assert!(BindRequest::from_value(&map([])).is_err());
+
+        let connect = ConnectRequest::from_value(&map([
+            ("to", Value::from("web:80")),
+            (
+                "options",
+                map([
+                    ("nodelay", Value::Bool(true)),
+                    ("linger", Value::from(3i64)),
+                ]),
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(connect.options["nodelay"], Value::Bool(true));
+        assert_eq!(
+            ConnectRequest::from_value(&connect.to_value()).unwrap(),
+            connect
+        );
+        for bad in [
+            map([]),
+            map([("to", Value::from("web:0"))]),
+            map([("to", Value::from("web:1")), ("options", Value::from(1i64))]),
+            map([
+                ("to", Value::from("web:1")),
+                ("options", map([("ttl", Value::from(1i64))])),
+            ]),
+        ] {
+            assert!(ConnectRequest::from_value(&bad).is_err(), "{bad:?}");
+        }
+
+        let send = SendRequest::from_value(map([
+            ("to", Value::from("web:53")),
+            ("bytes", Value::from("hi")),
+        ]))
+        .unwrap();
+        assert_eq!(send.bytes, b"hi");
+        assert_eq!(SendRequest::from_value(send.to_value()).unwrap(), send);
+        for bad in [
+            map([("to", Value::from("web:53"))]),
+            map([("bytes", Value::from("hi"))]),
+            map([("to", Value::from("web:0")), ("bytes", Value::from("hi"))]),
+            map([("to", Value::from("web:1")), ("bytes", Value::from(1i64))]),
+            map([
+                ("to", Value::from("web:1")),
+                ("bytes", Value::Bytes(vec![0; MAX_DATAGRAM + 1])),
+            ]),
+        ] {
+            assert!(SendRequest::from_value(bad.clone()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn options_have_one_shape_each() {
+        for (key, good, bad) in [
+            ("nodelay", Value::Bool(true), Value::from(1i64)),
+            ("keepalive", Value::Bool(false), Value::Null),
+            ("rcvbuf", Value::Unsigned(1), Value::from(0i64)),
+            ("sndbuf", Value::from(9i64), Value::from(-1i64)),
+            ("linger", Value::Null, Value::from("x")),
+            ("linger", Value::from(0i64), Value::Bool(true)),
+        ] {
+            assert!(check_option(key, &good).is_ok(), "{key} {good:?}");
+            assert!(
+                matches!(check_option(key, &bad), Err(Error::InvalidArgument { .. })),
+                "{key} {bad:?}"
+            );
+        }
+        assert!(matches!(
+            check_option("ttl", &Value::from(1i64)),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert_eq!(default_options().len(), OPTIONS.len());
+    }
+
+    #[test]
+    fn concrete_paths_find_their_templates() {
+        for (concrete, template) in [
+            ("tcp/conns/3/ready/read", "tcp/conns/{id}/ready/read"),
+            ("tcp/conns/3/rx/16", "tcp/conns/{id}/rx/{max}"),
+            ("resolve/web", "resolve/{name}"),
+            (
+                "tcp/conns/0/options/nodelay",
+                "tcp/conns/{id}/options/{key}",
+            ),
+            ("udp/sockets/7", "udp/sockets/{id}"),
+        ] {
+            assert_eq!(
+                template_of(&Path::parse(concrete).unwrap()).unwrap().path,
+                template
+            );
+        }
+        for none in [
+            "tcp/conns/03",
+            "tcp/conns/x/tx",
+            "nope",
+            "tcp/conns/1/rx/a",
+            "tcp/conns/1/options/ttl",
+            "resolve/blocking",
+        ] {
+            assert!(template_of(&Path::parse(none).unwrap()).is_none(), "{none}");
+        }
+    }
+
+    #[test]
+    fn meta_serves_descriptors_by_concrete_path_and_by_key() {
+        let ready = read_meta(&path!("tcp/conns/3/ready/read")).unwrap();
+        assert_eq!(ready.get(&path!("blocking")), Some(&Value::Bool(true)));
+        assert_eq!(ready.get(&path!("consuming")), Some(&Value::Bool(false)));
+        let key = PathComponent::encode("tcp/conns/{id}/ready/read");
+        let by_key = read_meta(&Path::parse(key.as_str()).unwrap()).unwrap();
+        assert_eq!(by_key, ready);
+        assert_eq!(
+            read_meta(&path!("tcp/conns/3/readable")),
+            Some(Value::Bool(true)),
+            "below a node, the node's descriptor"
+        );
+        assert_eq!(read_meta(&path!("tcp/conns/3/rx")), None);
+        assert_eq!(read_meta(&path!("nope")), None);
+        assert_eq!(read_meta(&path!("_N_nope")), None);
+        let enc = PathComponent::encode("tcp/{nope}");
+        assert_eq!(read_meta(&Path::parse(enc.as_str()).unwrap()), None);
+        let Some(Value::Map(all)) = read_meta(&path!("")) else {
+            panic!("meta is a map")
+        };
+        assert_eq!(all.len(), TEMPLATES.len());
+        for template in TEMPLATES {
+            assert!(
+                !(template.blocking && template.consuming),
+                "{}",
+                template.path
+            );
+        }
+        // Action descriptors carry what they accept and return.
+        let listen = action_read("tcp/listen", &path!("")).unwrap();
+        assert_eq!(
+            listen.get(&path!("returns")),
+            Some(&Value::from("tcp/listeners/{id}"))
+        );
+        assert_eq!(
+            action_read("tcp/conns/{id}/tx", &path!("accepts")),
+            Some(Value::from("bytes (or a string's UTF-8)"))
+        );
+    }
+
+    #[test]
+    fn statics_cover_the_skeleton_and_leave_handles_to_providers() {
+        for p in ["", "tcp", "udp", "docs", "meta", "tcp/listen", "udp/bind"] {
+            assert!(
+                read_static(&Path::parse(p).unwrap()).unwrap().is_some(),
+                "{p}"
+            );
+        }
+        assert_eq!(read_static(&path!("tcp/nope")), Some(None));
+        assert_eq!(read_static(&path!("docs/nope")), Some(None));
+        for p in ["tcp/conns", "udp/sockets/1", "interfaces", "resolve/x"] {
+            assert!(read_static(&Path::parse(p).unwrap()).is_none(), "{p}");
+        }
+    }
+
+    #[test]
+    fn handle_paths_split_and_links_parse() {
+        assert_eq!(
+            handle_of(&path!("tcp/conns/3/rx/4")),
+            Some((Kind::Conn, Some(3), path!("rx/4")))
+        );
+        assert_eq!(
+            handle_of(&path!("udp/sockets")),
+            Some((Kind::Socket, None, path!("")))
+        );
+        assert_eq!(
+            handle_of(&path!("tcp/listeners/03")),
+            Some((Kind::Listener, Some(u64::MAX), path!("")))
+        );
+        assert_eq!(handle_of(&path!("tcp/listen")), None);
+        assert_eq!(Kind::Conn.id_of_link(&Kind::Conn.link(5)), Some(5));
+        assert_eq!(Kind::Conn.id_of_link(&Kind::Socket.link(5)), None);
+        assert_eq!(Kind::Conn.id_of_link(&Value::from("x")), None);
+        assert_eq!(Kind::Socket.id_of_path(&Kind::Socket.path(2)), Some(2));
+        assert_eq!(Kind::Socket.id_of_path(&path!("udp/sockets/2/x")), None);
+        assert_eq!(Kind::Socket.id_of_path(&path!("tcp/conns/2")), None);
+    }
+}

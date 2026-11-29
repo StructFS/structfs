@@ -28,7 +28,28 @@
 {"answer":{"found":{"parsed":{"debug":"write: a debug log line","error":"write: an error log line","info":"write: an info log line","warn":"write: a warning log line"}}},"op":"read","path":"iso/log"}
 {"answer":{"found":{"parsed":{"stderr":"write: text to standard error","stdin":"read: the next input line (blocking)","stdout":"write: text to standard output"}}},"op":"read","path":"iso/stdio"}
 {"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/timers"}
-{"answer":{"found":{"parsed":{"capabilities":"Granted mount prefixes; listing grants no authority","env":"Environment variables","execution":"Instance budget and measured usage","log":"Logging: debug, info, warn, error","meta":"Path descriptors: readable/writable/blocking","random":"Randomness: uuid, int, bytes/{n}","self":"Block identity: id, state, args, interface","server":"Server protocol: the event mailbox, responses","shutdown":"Lifecycle control: requested, mode, complete","stdio":"Standard streams: stdin, stdout, stderr","time":"Time services: now, now_unix_ns, monotonic, zone, after/{ms}","timers":"Mailbox timers: write {ms, tag}"}}},"op":"read","path":"iso"}
+{"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/watches"}
+{"answer":{"wrote":"iso/watches/0"},"op":"write","path":"iso/watches","wrote":"eb6e7ba0f739adda"}
+{"answer":{"found":{"parsed":{"0":{"path":"iso/time/after/60000","tag":"t"}}}},"op":"read","path":"iso/watches"}
+{"answer":{"found":{"parsed":{"path":"iso/time/after/60000","tag":"t"}}},"op":"read","path":"iso/watches/0"}
+{"answer":{"found":{"parsed":"t"}},"op":"read","path":"iso/watches/0/tag"}
+{"answer":"absent","op":"read","path":"iso/watches/00"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"watches accept only Null (cancel)"}},"op":"write","path":"iso/watches/0","wrote":"92a337913d030e9a"}
+{"answer":{"wrote":"iso/watches/0"},"op":"write","path":"iso/watches/0","wrote":"95ad956a0f463cb7"}
+{"answer":{"wrote":"iso/watches/0"},"op":"write","path":"iso/watches/0","wrote":"95ad956a0f463cb7"}
+{"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/watches"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"watches: expected {path, tag}"}},"op":"write","path":"iso/watches","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"watches: missing path"}},"op":"write","path":"iso/watches","wrote":"a622270bf55c88f5"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"watches: iso/stdio/stdin is not watchable: a watch target ends in `ready` or `ready/{interest}`, or is iso/time/after/{ms}"}},"op":"write","path":"iso/watches","wrote":"351581dbd6abfb7d"}
+{"answer":{"failed":{"kind":"permission_denied","message":"path is not wired into this namespace: services/net/ready"}},"op":"write","path":"iso/watches","wrote":"7e5425fefe672d15"}
+{"answer":{"failed":{"kind":"permission_denied","message":"path is not wired into this namespace: services/net/conns/1/ready/read"}},"op":"write","path":"iso/watches","wrote":"be507c26bf9c8ac0"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"watches: services/kv/value is not watchable: a watch target ends in `ready` or `ready/{interest}`, or is iso/time/after/{ms}"}},"op":"write","path":"iso/watches","wrote":"e10198de872bded1"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"time/after: bad duration"}},"op":"write","path":"iso/watches","wrote":"ec68a2345722f87b"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"time/after: duration exceeds 9223372036854 ms"}},"op":"write","path":"iso/watches","wrote":"888f9d93df1c63d5"}
+{"answer":{"wrote":"iso/watches/1"},"op":"write","path":"iso/watches","wrote":"354cf939f147a0fe"}
+{"answer":{"found":{"parsed":"iso/time/after/60001"}},"op":"read","path":"iso/watches/1/path"}
+{"answer":{"wrote":"iso/watches/1"},"op":"write","path":"iso/watches/1","wrote":"95ad956a0f463cb7"}
+{"answer":{"found":{"parsed":{"capabilities":"Granted mount prefixes; listing grants no authority","env":"Environment variables","execution":"Instance budget and measured usage","log":"Logging: debug, info, warn, error","meta":"Path descriptors: readable/writable/blocking/consuming","random":"Randomness: uuid, int, bytes/{n}","self":"Block identity: id, state, args, interface","server":"Server protocol: the event mailbox, responses","shutdown":"Lifecycle control: requested, mode, complete","stdio":"Standard streams: stdin, stdout, stderr","time":"Time services: now, now_unix_ns, monotonic, zone, after/{ms}","timers":"Mailbox timers: write {ms, tag}","watches":"Mailbox watches: write {path, tag}; one ready event when path is ready"}}},"op":"read","path":"iso"}
 {"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/capabilities"}
 {"answer":{"found":{"parsed":{"budget":"read: instance budget and measured usage"}}},"op":"read","path":"iso/execution"}
 {"answer":{"wrote":"iso/log/info"},"op":"write","path":"iso/log/info","wrote":"92a337913d030e9a"}

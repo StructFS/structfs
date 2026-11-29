@@ -27,6 +27,7 @@ operations:
 {"op": "write",  "path": "users/123", "data": {...}, "respond_to": "..."}
 {"op": "signal", "signal": "usr1", "data": {...}}
 {"op": "timer",  "tag": "flush"}
+{"op": "ready",  "tag": "conn-3", "path": "services/network/tcp/conns/3/ready/read"}
 ```
 
 - `read`/`write` events are Server Protocol requests (spec 07) and carry
@@ -34,6 +35,10 @@ operations:
 - `signal` events are runtime- or host-originated notifications. They
   have no `respond_to`; delivery is fire-and-forget.
 - `timer` events are deliveries for timers the Block registered (below).
+- `ready` events are deliveries for watches the Block armed (below): the
+  watched path became ready. A watch whose read failed delivers its
+  `ready` event with an `error` field — the protocol error map of spec 07
+  (`{type, message, retryable, ...}`) — so the Block learns the watch died.
 
 A Block that only serves requests ignores events with other ops. A Block
 that needs `poll` semantics has them for free: one blocking read yields
@@ -83,7 +88,62 @@ does all its I/O through its namespace.
 ```
 
 `time/after` is synchronous sleep; `timers` is asynchronous wakeup via
-the mailbox. Both are cancellable by shutdown.
+the mailbox. Both are cancellable by shutdown. A timer is exactly a watch
+on `iso/time/after/{ms}` (below); `timers` remains for compatibility.
+
+### Watches
+
+```
+/iso/watches            # Write {"path": P, "tag": T} -> watches/{id};
+                        #   a {"op":"ready","tag":T,"path":P} event is
+                        #   delivered to the mailbox when a read of P
+                        #   returns. Read: {id: {path, tag}} of the
+                        #   armed watches.
+/iso/watches/{id}       # Read: {path, tag}. Write Null: cancel.
+```
+
+A watch turns any parking, non-consuming read into one asynchronous
+mailbox event — the Block's `poll(2)` over every store it holds, without a
+`select` primitive and without a thread per wait. `P` is a path in the
+Block's own namespace, and the runtime reads it **through that
+namespace**: the same routing, the same grants, the same admission as a
+direct read, so a watch carries exactly the authority a read would.
+
+- **Targets.** A watch waits on a path whose `meta` descriptor (below)
+  would say `blocking: true, consuming: false`. Because a wired or
+  granted store's descriptors cannot be consulted cheaply at arm time,
+  the rule is by convention: `P`'s final component is `ready`, or its
+  last two are `ready/{interest}` (`ready/read`, `ready/write`, ...), or
+  `P` is `iso/time/after/{ms}`. Stores serve readiness at such paths —
+  reads that park until some other, non-parking operation would succeed,
+  and take nothing away. Any other `P` (including every other `iso/`
+  path) is `invalid_argument`; an unwired `P` is `forbidden`, as the read
+  would be. Both refusals happen at arm time.
+- **One-shot.** A watch fires at most once: when the read returns a
+  value its `ready` event is delivered and the id is gone. When the read
+  fails the event carries `error`; when it answers absent — the target
+  names nothing, an unknown or released handle — the event carries
+  `error` of type `not_found`. The read's value is discarded; the Block
+  reads the store itself to act.
+- **Reservation.** Arming reserves one event of the Block's mailbox
+  budget (shared with signals and timers), sized for the larger outcome:
+  an event whose `error` is `{type, message, retryable}` with a message
+  of at most 256 bytes — a provider's longer message is truncated, and
+  other error fields are dropped, so the event always fits. An
+  exhausted budget refuses the arm with `unavailable` (`Overloaded`); an
+  armed watch's delivery never fails or drops for lack of room.
+- **Cancellation.** `write watches/{id} null` cancels (idempotent) and
+  refunds the reservation; a cancel that races a firing watch may find
+  its event already delivered. Shutdown cancels every watch, and all of
+  a Block's watches end with its run, as timers do.
+- **Determinism.** The delivered event is a mailbox input, recorded like
+  any other (spec 12). The background read is not separately recorded —
+  its result is the event — so under replay watches fire from the
+  transcript, not from live reads. Like timers, watches are refused
+  under deterministic simulation (`conflict`): their events would arrive
+  from waits no scheduling turn governs. A watch on `iso/time/after/{ms}`
+  is a timer: it waits wall-clock time in every mode and never advances a
+  virtual clock.
 
 ### Process control
 
@@ -174,9 +234,9 @@ A WASI shim (implemented separately) maps host calls onto this surface:
 | `random_get` | `/iso/random/bytes/{n}` |
 | `fd_read(0)`, `fd_write(1|2)` | `/iso/stdio/*` |
 | `proc_exit(code)` | `/iso/shutdown/complete {"code": N}` |
-| `poll_oneoff` | the unified mailbox |
+| `poll_oneoff` | the unified mailbox, with `/iso/watches` for fd readiness |
 | preopens, `path_open`, `fd_*` | **wired** filesystem stores (mounts are preopens) |
-| `sock_*` | **wired** network stores |
+| `sock_*` | **wired** network stores (the network profile, spec 15) |
 
 ## Deliberate Rejections
 
@@ -191,11 +251,17 @@ A WASI shim (implemented separately) maps host calls onto this surface:
 ## Blocking Paths Are Declared
 
 `read /iso/meta` returns per-path descriptors
-`{readable, writable, blocking}`. The `blocking` attribute names the
-paths whose reads may legitimately park (`server/requests`,
+`{readable, writable, blocking, consuming}`. The `blocking` attribute
+names the paths whose reads may legitimately park (`server/requests`,
 `stdio/stdin`, `time/after/{ms}`, proc waits), so callers can set
 per-operation deadlines instead of one oversized global timeout — a
-wedged store should not be indistinguishable from a parked one. See
+wedged store should not be indistinguishable from a parked one. The
+`consuming` attribute names the paths whose reads take something away,
+so that a later read cannot see what this one returned: the mailbox
+(`server/requests` and its `pending` drain), `stdio/stdin`, and in
+granted stores things like a connection's `rx/{max}` or a listener's
+`accept`. Clock and entropy reads sample afresh and are not consuming. A
+path that is blocking and not consuming is what a watch can wait on. See
 `docs/patterns/meta.md`.
 
 ## Byte Streams

@@ -151,6 +151,21 @@ fn service_runtime_module() {
     let _: Option<structfs::service::CleanupSupervisor> = None;
 }
 
+#[cfg(feature = "network")]
+#[test]
+fn network_module() {
+    let _ = structfs::network::MemoryNetwork::new();
+    let _ = structfs::network::Switch::new().endpoint("web").unwrap();
+    let _: Option<structfs::network::Policy<structfs::network::MemoryNetwork>> = None;
+    let _ = structfs::network::conformance::Target::new("127.0.0.1");
+}
+
+#[cfg(feature = "network-edge")]
+#[test]
+fn network_edge_module() {
+    let _: Option<structfs::network::Edge> = None;
+}
+
 #[cfg(feature = "state")]
 #[test]
 fn state_module() {

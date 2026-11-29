@@ -108,6 +108,47 @@ set tight deadlines on immediate paths and long or infinite ones only
 where the store says parking is part of the contract. Featherweight's
 `/iso/meta` implements this shape.
 
+## The `consuming` Attribute
+
+A descriptor should also declare whether a read **takes something away**
+— whether a later read can no longer see what this one returned:
+
+```json
+{"readable": true, "writable": false, "blocking": true, "consuming": false}
+```
+
+The mailbox, stdin, a connection's received bytes and a listener's
+accepted connections are consuming; a clock, an entropy source or a
+readiness path is not (each read samples afresh). A path that is
+`blocking` and not `consuming` can be waited on without losing data,
+which is what an Isotope watch (`/iso/watches`, spec 09) requires: by
+convention such paths end in `ready` or `ready/{interest}`.
+
+## The `class` Attribute
+
+A descriptor may name the path's **determinism class** (Isotope spec 12):
+what its characteristic operation means to a recording.
+
+```json
+{"readable": true, "writable": false, "blocking": false, "consuming": true, "class": "input"}
+```
+
+- `input`: the operation reads the world — the answer is what a replay
+  must supply (`accept`, `rx/{max}`, `recv`, `resolve`, a node's state).
+- `effect`: the operation acts on the world — its acknowledgement is
+  recorded and replayed, its payload optional, and it is never
+  re-executed on replay (`listen`, `connect`, `tx`, `send`, `shutdown`,
+  close).
+- `observation`: looking without touching; outside the recording (no
+  store declares this today — see spec 12 for the proof obligation).
+
+The class describes the path, not a promise of the runtime: a runtime
+that records every boundary operation uniformly (Featherweight's does)
+records both `input` answers and `effect` acknowledgements and needs no
+per-path hook. The class is for tools and readers — and for any runtime
+that records selectively. `structfs-net` serves it on every template of
+the network profile (Isotope spec 15).
+
 ## Open Questions
 
 This pattern is exploratory. Some things we don't know yet:

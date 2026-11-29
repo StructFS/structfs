@@ -1,0 +1,194 @@
+//! # structfs-net: the `structfs.network` profile
+//!
+//! TCP and UDP as ordinary StructFS: stores, handles, References,
+//! combinators, a reference implementation and a conformance suite. Nothing
+//! here is a socket API. A provider is granted into a namespace (suggested
+//! mount: `services/network`); what it can reach is what was bound.
+//!
+//! ```text
+//! interfaces                       read {name -> {addrs, mtu, up}}
+//! resolve                          read {name -> {addrs}} (statically known names)
+//! resolve/{name}                   read {addrs}, absent when unknown or pending (never parks)
+//! resolve/{name}/ready             parks until a lookup of name is done
+//! tcp/listen                       write {port, addr?, backlog?} -> tcp/listeners/{id}
+//! tcp/connect                      write {to, options?}          -> tcp/conns/{id}
+//! tcp/listeners                    read {id -> Reference}
+//! tcp/listeners/{id}               read {state, local, published, pending}; write null: close
+//! tcp/listeners/{id}/accept        read Reference to tcp/conns/{c}, or absent (consuming)
+//! tcp/listeners/{id}/ready         parks until accept would succeed
+//! tcp/conns                        read {id -> Reference}
+//! tcp/conns/{id}                   read {state, local, remote, readable, room, options, reason?}
+//!                                  write null: close and release
+//! tcp/conns/{id}/rx/{max}          read Bytes <= max; empty = EOF; absent = nothing yet (consuming)
+//! tcp/conns/{id}/tx                write Bytes; Overloaded beyond room (no partial transfer)
+//! tcp/conns/{id}/shutdown          write null: half-close transmit
+//! tcp/conns/{id}/ready/{read,write,both}  parks for readiness
+//! tcp/conns/{id}/options/{key}     nodelay, keepalive, rcvbuf, sndbuf, linger
+//! udp/bind                         write {port, addr?} -> udp/sockets/{id}
+//! udp/sockets                      read {id -> Reference}
+//! udp/sockets/{id}                 read {local, pending}; write null: close
+//! udp/sockets/{id}/recv            read {from, bytes}, or absent (consuming)
+//! udp/sockets/{id}/send            write {to, bytes}
+//! udp/sockets/{id}/ready/{read,write}  parks for readiness
+//! docs, meta                       documentation; per-path descriptors
+//! ```
+//!
+//! **Nothing parks except `ready` paths**, so a single-threaded block
+//! multiplexes freely: park on (or arm a runtime watch on) a `ready` path,
+//! then read and write without parking. `ready` reads are non-consuming, and
+//! they hold no lock while parked: every provider is a
+//! [`DetachedStore`](structfs_core_store::DetachedStore).
+//!
+//! ## Providers
+//!
+//! Every provider serves the same interface, so they compose:
+//!
+//! - [`MemoryNetwork`]: the in-process, deterministic reference network
+//!   (loopback between its own listeners and connectors, configurable
+//!   interfaces, a scripted name table). Use it in tests everywhere.
+//! - [`Switch`]: one network for an assembly's blocks; each block's
+//!   [`Switch::endpoint`] listens on its own ports and reaches the others as
+//!   `{name}:{port}`. No sockets.
+//! - `Edge` (feature `edge`): host TCP/UDP through Tokio, terminated at the
+//!   host.
+//! - [`Policy`]: the `cs` of this profile — a name table of links, an
+//!   outbound allowlist, a publication map and listen rules, rewriting
+//!   addresses so the guest sees only its own view.
+//! - [`Union`]: links first, then the other side: connect and send route by
+//!   whether the first provider resolves the host; listen and bind open on
+//!   both; listings union both.
+//! - [`Resume`]: keeps a guest's handle ids meaningful across a seek
+//!   handoff — fed the replayed prefix, it re-binds the prefix's listeners
+//!   and sockets on the live provider (`state: lost` where refused) and
+//!   answers its connections as `state: reset`.
+//!
+//! [`conformance`] certifies any provider. Every provider and combinator
+//! implements [`Release`]: an embedder releases a guest's view when the
+//! guest stops, closing its handles (and freeing host ports) whoever still
+//! holds the view or a parked read on it.
+//!
+//! ## Error taxonomy
+//!
+//! | Error | When |
+//! | --- | --- |
+//! | `InvalidArgument` | malformed address, request, option key or value; a non-canonical read size |
+//! | `Conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection; overwriting a live handle |
+//! | `PermissionDenied` | refused by policy; writing a read-only path |
+//! | `ResourceLimit` | a handle budget ([`Limits`]) is exhausted |
+//! | `Overloaded` | a full buffer: `tx` larger than `room`, a `send` that would block |
+//! | `NotFound` | a write beneath an unknown handle, or outside the profile |
+//!
+//! ## Decisions
+//!
+//! Where the design brief was silent, this crate decided:
+//!
+//! - **Ids.** Each view (and each combinator that owns ids: [`Union`] for
+//!   listeners and sockets, [`Resume`]) mints canonical decimal ids per
+//!   collection, sequentially from 0, in bounded tables. A [`Union`]'s
+//!   connection ids interleave its sides' (`2i`, `2i + 1`). `HandleStore`'s
+//!   `outstanding/{id}` layout and `{items: [...]}` listing do not fit three
+//!   collections keyed by id, so the tables are the crate's own; confinement
+//!   is by view (each block gets its own endpoint), not by principal.
+//! - **Listings and directories are References.** The root, `tcp` and `udp`
+//!   list their children as References, and collections are maps of id →
+//!   Reference, so everything a node lists reads back
+//!   (`check_read_consistency`).
+//! - **Action paths read as their descriptor** (`read tcp/listen` ==
+//!   `read meta/tcp/listen`); the descriptor carries `accepts` and, for
+//!   actions that open handles, `returns`.
+//! - **`meta`** reads a map of template (`tcp/conns/{id}/rx/{max}`) →
+//!   descriptor `{readable, writable, blocking, consuming, class,
+//!   description}`. `meta/{concrete path}` reads that path's template's
+//!   descriptor; a path beneath a described node that no template covers
+//!   (`meta/tcp/conns/3/state`) reads inside the node's descriptor. `class`
+//!   names the path's characteristic operation: `input` for reads of the
+//!   world, `effect` for action paths.
+//! - **Listener nodes carry `state`** (`listening`, or `lost` — produced only
+//!   by [`Resume`], for a listener or socket that could not be re-bound
+//!   after a seek). `published` is a boolean: whether the listener is
+//!   reachable from outside its network.
+//! - **Seek handoff** is a combinator, not a provider obligation: no
+//!   provider can know ids it never issued, so [`Resume`] owns the guest's
+//!   ids and is fed the replayed prefix by the embedder. A reset
+//!   connection's I/O is `Conflict`; its and a lost handle's `ready` paths
+//!   answer at once, so a parked or watching guest learns of the loss.
+//! - **A connection's `local`** is absent until the connect completes.
+//!   `reason` appears only when `failed`.
+//! - **States.** `peer_closed` means EOF was seen (bytes queued before it
+//!   read as `open`); `closed` means both directions finished; `reset` means
+//!   the receive side was torn down and queued bytes discarded (a peer reset,
+//!   a listener closed with the connection still pending, or a seek
+//!   handoff); `lost` is a listener or socket that could not be re-bound
+//!   after a seek handoff.
+//! - **Close is graceful** ([`DuplexStream::finish`](structfs_service::handles::DuplexStream::finish)):
+//!   the peer drains what was sent, then reads EOF; the closing side's
+//!   receive is discarded.
+//! - **`tx`, `send` accept a string** as its UTF-8 bytes, besides Bytes.
+//!   An empty `tx` succeeds and moves nothing. `tx` while connecting is
+//!   `Overloaded` (no room yet); `shutdown` while connecting is `Conflict`;
+//!   `shutdown` twice is a no-op.
+//! - **Policy refusals fail the write** (`PermissionDenied`); no handle is
+//!   opened. `failed` with reason `denied` is the host refusing (`EACCES`).
+//! - **UDP** queues at most [`Limits::datagram_queue`] datagrams per socket
+//!   and drops arrivals beyond it, and drops datagrams to unreachable or
+//!   unresolvable destinations, as UDP does. A datagram over
+//!   [`MAX_DATAGRAM`] is `InvalidArgument`.
+//! - **Options** are validated and recorded on every provider; the edge
+//!   applies all of them to the host socket (the host may round buffer
+//!   sizes; a value it refuses fails the write).
+//! - **Writing a read-only path** of the profile is `PermissionDenied`; a
+//!   write outside the profile or beneath an unknown handle is `NotFound`;
+//!   a null write to an unknown handle is a no-op.
+//! - **Addresses** print as `host:port`, IPv6 hosts bracketed. A host is not
+//!   a path component in general, so `resolve/{name}` is addressed by
+//!   `PathComponent::encode(name)` (plain names like `web` pass through).
+//! - **Resolution never parks.** `resolve/{name}` answers what is known now;
+//!   for a name that needs a lookup (the edge's host resolver) it is absent
+//!   while the lookup runs (reading starts one), and the watchable
+//!   `resolve/{name}/ready` parks until it is done — answering the node, or
+//!   `{addrs: []}` for an unknown name. The edge caches answers, bounded.
+//! - **Local hosts** ([`is_local_host`]: `localhost`, all of `127.0.0.0/8`,
+//!   `::1`, unspecified addresses, IPv4-mapped forms) are a guest's own
+//!   loopback: a [`Union`] keeps them on its first side, a [`Policy`]'s
+//!   wildcard rules never match them, and an edge can refuse them outright
+//!   (`EdgeConfig::without_host_loopback`).
+//! - **UDP sends take address literals** (or names the provider knows
+//!   without a lookup); on the edge a DNS name is `InvalidArgument` — the
+//!   guest resolves first, as `sendto(2)` takes an address.
+//! - **In-process networks** bind per host, not per address: a port is
+//!   taken on every address once bound on one. Ephemeral ports count up from
+//!   49152.
+//! - **Runtime-free core.** The portable crate uses no executor, timers or
+//!   sockets; it parks only through `structfs_service::handles::Gate`, and
+//!   builds for `wasm32-unknown-unknown`.
+
+mod cells;
+mod engine;
+mod fabric;
+mod policy;
+mod resume;
+mod schema;
+mod union;
+mod util;
+
+pub mod conformance;
+
+#[cfg(feature = "edge")]
+mod edge;
+
+#[cfg(test)]
+mod certify;
+
+pub use engine::{Limits, Release};
+pub use fabric::{MemoryNetwork, Switch, SwitchEndpoint, EPHEMERAL_PORTS};
+pub use policy::Policy;
+pub use resume::Resume;
+pub use schema::{
+    is_local_host, template_of, BindRequest, Class, ConnectRequest, Endpoint, ListenRequest,
+    SendRequest, Template, MAX_DATAGRAM, OPTIONS, TEMPLATES,
+};
+pub use union::Union;
+pub use util::{block_on, poll_once};
+
+#[cfg(feature = "edge")]
+pub use edge::{Edge, EdgeConfig};

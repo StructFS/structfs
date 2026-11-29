@@ -137,7 +137,7 @@ staged() {
 tested_args=()
 for name in featherweight featherweight-runtime structfs-core-store \
     structfs-serde-store structfs-service structfs-json-store \
-    featherweight-guest structfs-state; do
+    featherweight-guest structfs-state structfs-net; do
     in_list "$name" "${packages[@]}" || fail "$name is not a publishable package"
     tested_args+=(-p "$name")
 done
@@ -164,6 +164,7 @@ staged cargo clippy --locked --offline "${consumer_args[@]}" --all-targets -- -D
 staged cargo test --locked --offline -p structfs-state --no-default-features
 staged cargo build --locked --offline -p structfs-state --no-default-features --target wasm32-unknown-unknown
 staged cargo build --locked --offline -p structfs-service --no-default-features --target wasm32-unknown-unknown
+staged cargo build --locked --offline -p structfs-net --no-default-features --target wasm32-unknown-unknown
 guest_build=(cargo build --locked --offline -p featherweight-guest --target wasm32-unknown-unknown)
 staged "${guest_build[@]}"
 staged "${guest_build[@]}" --features reference-guest

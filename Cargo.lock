@@ -671,6 +671,7 @@ dependencies = [
  "featherweight-runtime",
  "structfs-core-store",
  "structfs-json-store",
+ "structfs-net",
  "structfs-serde-store",
  "tempfile",
  "tokio",
@@ -2156,6 +2157,7 @@ dependencies = [
  "structfs-core-store",
  "structfs-http",
  "structfs-json-store",
+ "structfs-net",
  "structfs-serde-store",
  "structfs-service",
  "structfs-state",
@@ -2214,6 +2216,16 @@ version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "tokio",
+]
+
+[[package]]
+name = "structfs-net"
+version = "0.5.0"
+dependencies = [
+ "socket2",
+ "structfs-core-store",
+ "structfs-service",
  "tokio",
 ]
 

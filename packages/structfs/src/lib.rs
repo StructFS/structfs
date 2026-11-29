@@ -37,12 +37,12 @@
 //!   items appear only there: `structfs::typed::JsonCodec`, never
 //!   `structfs::JsonCodec`.
 //! - `typed`, `persist`, `net` and `os` list their items one by one, because
-//!   those crates also re-export core types for their own callers. `service`
-//!   and `state` re-export nothing from other crates, so each is aliased
-//!   whole (`structfs::service` *is* `structfs_service`, handles included at
-//!   `structfs::service::handles`; capability profiles are
-//!   `structfs::state::profiles`) without creating a second path to
-//!   anything.
+//!   those crates also re-export core types for their own callers.
+//!   `service`, `state` and `network` re-export nothing from other crates,
+//!   so each is aliased whole (`structfs::service` *is* `structfs_service`,
+//!   handles included at `structfs::service::handles`; capability profiles
+//!   are `structfs::state::profiles`; `structfs::network` is `structfs_net`)
+//!   without creating a second path to anything.
 //!
 //! Module names are chosen so that `use structfs::*;` never shadows a
 //! well-known crate: there is no `structfs::serde`, `structfs::http`,
@@ -80,12 +80,15 @@
 //! | `service` | `service` (`structfs-service`) | Portable: `service::handles` (handle stores, gates, cancellation, duplex streams) and `service::Page` | `async` |
 //! | `service-runtime` | `service` | Native: routing, call contexts, owners and supervisors, adapters, owned tails | `service` |
 //! | `state` | `state` (`structfs-state`) | Revisioned state, bounded observation and `state::profiles` (capability profiles, headless sessions), with the reference provider | `service-runtime` |
+//! | `network` | `network` (`structfs-net`) | Portable: the `structfs.network` profile (TCP/UDP as stores), `MemoryNetwork`, `Switch`, `Policy`, `Union`, `Resume`, `conformance` | `service` |
+//! | `network-edge` | `network` | Native: the host `Edge` over Tokio sockets | `network` |
 //! | `full` | all | Every feature above | |
 //!
-//! The core, `async`, `typed`, `net` and `service` are browser-shareable
-//! (checked for `wasm32-unknown-unknown`); `net-blocking`, `net-streaming`
-//! and `service-runtime` need native Tokio scheduling or a native HTTP
-//! client. See `docs/platforms.md` in the repository.
+//! The core, `async`, `typed`, `net`, `service` and `network` are
+//! browser-shareable (checked for `wasm32-unknown-unknown`); `net-blocking`,
+//! `net-streaming`, `service-runtime` and `network-edge` need native Tokio
+//! scheduling, host sockets or a native HTTP client. See `docs/platforms.md`
+//! in the repository.
 
 // ── Core vocabulary: always available ───────────────────────────────
 
@@ -228,3 +231,9 @@ pub use structfs_service as service;
 /// (`structfs-state`, with its reference provider and profile host).
 #[cfg(feature = "state")]
 pub use structfs_state as state;
+
+/// The `structfs.network` profile (`structfs-net`): TCP/UDP as stores, with
+/// `MemoryNetwork`, `Switch`, `Policy`, `Union` and `conformance`; the host
+/// `Edge` with `network-edge`.
+#[cfg(feature = "network")]
+pub use structfs_net as network;

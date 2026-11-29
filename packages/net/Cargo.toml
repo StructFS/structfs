@@ -1,0 +1,31 @@
+[package]
+name = "structfs-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The structfs.network profile: TCP/UDP as StructFS stores, with an in-memory reference network, a block switch, policy and union combinators, and a host edge"
+readme = "README.md"
+keywords = ["store", "network", "tcp", "udp", "isotope"]
+categories = ["network-programming", "asynchronous"]
+
+[features]
+default = []
+# Host TCP/UDP through Tokio sockets, terminated at the host (`Edge`).
+# Native only; without it the crate is portable (no runtime, no sockets) and
+# builds for wasm32-unknown-unknown.
+edge = ["dep:tokio", "dep:socket2"]
+
+[dependencies]
+structfs-core-store = { workspace = true, features = ["async"] }
+structfs-service.workspace = true
+# Socket options on the edge's host sockets (already in Tokio's graph).
+socket2 = { version = "0.6", optional = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }
+
+[package.metadata.docs.rs]
+all-features = true

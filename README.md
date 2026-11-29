@@ -105,6 +105,7 @@ cargo run -p structfs-repl
 | `structfs-json-store` | Durable snapshot (`BackedStore`) and append-log (`LogStore`) stores |
 | `structfs-http` | Portable HTTP schema; native client store and sync/background request brokers (`blocking`), async streaming executor (`streaming`) |
 | `structfs-sys` | OS primitives (environment, time, filesystem, process, random) |
+| `structfs-net` | The `structfs.network` profile: TCP/UDP as stores — in-memory reference network, block switch, `Policy`/`Union`/`Resume` combinators, conformance (portable); host edge through Tokio (`edge`) |
 | `structfs-repl` | Interactive REPL with the `structfs` binary |
 | `featherweight-runtime` | Strawman Isotope runtime: blocks, assemblies, namespaces, and the `/iso` store over StructFS |
 | `featherweight-component` | WIT component-model binding adapter: run wasm components as Isotope blocks |

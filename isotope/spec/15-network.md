@@ -1,0 +1,292 @@
+# The Network Profile: `structfs.network`
+
+TCP and UDP as an ordinary granted store. Nothing in this chapter is a
+socket API or a runtime branch: the network is a store a Block is granted
+(suggested mount `services/network`, never `iso/net`), handles are paths,
+listings are maps of References, and authority is exactly what was bound
+into the Block's namespace. The reference implementation is the
+`structfs-net` crate; Featherweight grants it as the `$net` import.
+
+## Paths
+
+Paths are relative to the mount. `{id}` is a canonical decimal (`3`,
+never `03`); a non-canonical id names nothing.
+
+| Path | Read | Write |
+|---|---|---|
+| `interfaces` | `{name: {addrs: [..], mtu, up}}` | — |
+| `resolve` | `{name: {addrs}}` of the statically known names | — |
+| `resolve/{name}` | `{addrs: [..]}`; absent when unknown, or while a lookup is pending (reading starts one) | — |
+| `resolve/{name}/ready` | parks until a lookup of `name` is done: the node, or `{addrs: []}` when unknown | — |
+| `tcp/listen` | its schema | `{port, addr?, backlog?}` → `tcp/listeners/{id}` |
+| `tcp/connect` | its schema | `{to: "host:port" \| {host, port}, options?}` → `tcp/conns/{id}` |
+| `tcp/listeners` | `{id: Reference}` | — |
+| `tcp/listeners/{id}` | `{state, local, published, pending}` | Null: close |
+| `tcp/listeners/{id}/accept` | a Reference to `tcp/conns/{c}`, or absent | — |
+| `tcp/listeners/{id}/ready` | parks until `accept` would succeed | — |
+| `tcp/conns` | `{id: Reference}` | — |
+| `tcp/conns/{id}` | `{state, local?, remote, readable, room, options, reason?}` | Null: close and release |
+| `tcp/conns/{id}/rx/{max}` | Bytes ≤ max; empty is EOF; absent is nothing yet | — |
+| `tcp/conns/{id}/tx` | its schema | Bytes (or a string's UTF-8) |
+| `tcp/conns/{id}/shutdown` | its schema | Null: half-close transmit |
+| `tcp/conns/{id}/ready/{read,write,both}` | parks for readiness | — |
+| `tcp/conns/{id}/options/{key}` | the option | its new value |
+| `udp/bind` | its schema | `{port, addr?}` → `udp/sockets/{id}` |
+| `udp/sockets` | `{id: Reference}` | — |
+| `udp/sockets/{id}` | `{local, pending}` | Null: close |
+| `udp/sockets/{id}/recv` | `{from, bytes}`, or absent | — |
+| `udp/sockets/{id}/send` | its schema | `{to, bytes}` |
+| `udp/sockets/{id}/ready/{read,write}` | parks for readiness | — |
+| `docs` | the profile's documentation (docs protocol) | — |
+| `meta`, `meta/{path}` | descriptors (below) | — |
+
+The root, `tcp` and `udp` list their children as References; every
+listing reads back (read consistency). Action paths read as their
+descriptor: `read tcp/listen` equals `read meta/tcp/listen`.
+
+## Rules
+
+- **Nothing parks except `ready`.** `accept`, `rx`, `recv`, `tx`, `send`,
+  `resolve/{name}` and every node read answer at once, so a
+  single-threaded Block multiplexes freely: park on a `ready` path — or
+  arm a watch on it (`/iso/watches`, spec 09) and park on the mailbox —
+  then read and write without parking. A name lookup is no exception:
+  `resolve/{name}` is absent while one runs, and `resolve/{name}/ready`
+  is its readiness. Answers may be cached, bounded.
+- **Datagrams go to addresses.** `send` takes an address literal, or a
+  name the provider knows without a lookup (its static names, a policy's
+  links); a host edge refuses a name that would need DNS as
+  `invalid_argument` — the Block resolves first, as `sendto(2)` takes an
+  address.
+- **Loopback is the Block's own.** `localhost`, every address of
+  `127.0.0.0/8`, `::1`, the unspecified addresses (`0.0.0.0`, `::`) and
+  their IPv4-mapped forms name the Block's own network, never a host's: a
+  union keeps them on the switch, and a policy's wildcard rule never
+  admits them.
+- **Connect is non-blocking.** The handle returns at once in state
+  `connecting`, which moves to `open` or to `failed` with `reason` one of
+  `refused`, `unreachable`, `timeout`, `denied` (the host refused, as
+  `EACCES`). `ready/write` fires when the connect completes either way.
+- **Counts are exact for one caller.** `readable` is the bytes `rx` would
+  return now; `room` the bytes `tx` accepts now. Readiness never reserves.
+  `tx` moves the whole chunk or nothing.
+- **Close is graceful.** The peer drains what was sent, then reads EOF;
+  the closing side's unread receive is discarded.
+- **Options** are `nodelay`, `keepalive`, `rcvbuf`, `sndbuf`, `linger`;
+  an unknown key is refused. Every provider validates and records them;
+  a host edge applies what its sockets can (the reference applies all
+  five to the host socket — `TCP_NODELAY`, `SO_KEEPALIVE`, `SO_RCVBUF`,
+  `SO_SNDBUF`, `SO_LINGER` — and the host may round buffer sizes).
+- **Datagrams** are bounded (65,507 bytes); a socket queues a bounded
+  number and drops arrivals beyond it, and datagrams to unreachable
+  destinations are dropped, as UDP does.
+
+### States
+
+| State | Meaning |
+|---|---|
+| `connecting` | connect issued, not complete |
+| `open` | established |
+| `half_closed` | this end shut down transmit |
+| `peer_closed` | EOF seen: the peer finished |
+| `closed` | both directions finished |
+| `failed` | the connect failed; see `reason` |
+| `reset` | the receive side was torn down and data lost: a peer reset, or a seek handoff |
+| `listening` | a listener accepting |
+| `lost` | a listener or socket that could not be re-bound after a seek handoff |
+
+### Errors
+
+| Error | When |
+|---|---|
+| `invalid_argument` | malformed address, request, option key or value; a non-canonical read size |
+| `conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection, or a lost handle; overwriting a live handle |
+| `forbidden` (`PermissionDenied`) | refused by policy; writing a read-only path |
+| `resource_limit` | a handle budget is exhausted |
+| `unavailable` (`Overloaded`) | a full buffer: `tx` beyond `room`, a `send` that would block |
+| `not_found` | a write beneath an unknown handle |
+
+A Block without the grant has no `services/network`: every operation
+there is `forbidden` at namespace routing, like any unwired path, and so
+is arming a watch on it.
+
+## Descriptors
+
+`meta` is a map of path template (`tcp/conns/{id}/rx/{max}`) →
+`{readable, writable, blocking, consuming, class, description}`;
+`meta/{concrete path}` reads the descriptor of its template. Only
+`ready` paths are `blocking`; `accept`, `rx/{max}` and `recv` are
+`consuming`; so every `ready` path is watchable. `class` is the path's
+determinism class (spec 12): `input` for reads of the world (`accept`,
+`rx`, `recv`, `resolve`, `interfaces`, every node and its state),
+`effect` for actions (`listen`, `connect`, `bind`, `tx`, `send`,
+`shutdown`, close). See `docs/patterns/meta.md`.
+
+## Providers and Composition
+
+Every provider serves the same interface, so they compose:
+
+- **Memory network** (`MemoryNetwork`): in-process and deterministic —
+  loopback between its own listeners and connectors, configurable
+  interfaces, a scripted name table. The reference for tests.
+- **Switch** (`Switch`): one network for an Assembly's Blocks, with no
+  sockets. Each Block's endpoint, named for it, listens on its own ports
+  and reaches the others as `{name}:{port}`.
+- **Edge** (`Edge`): host TCP and UDP, terminated at the host: each host
+  connection is pumped into a bounded duplex stream, so backpressure
+  reaches the remote peer. No packets, no netstack.
+- **Policy** (`Policy<N>`): authority over a provider, the profile's `cs`
+  — a name table of links (`db` → a host), an outbound allowlist of
+  `host:port` patterns (a wildcard host never matching loopback), a
+  publication map (guest port 80 → host `127.0.0.1:8080`: the guest sees
+  local port 80, the inner provider binds 8080; one host address per
+  guest port), and listen rules (an unpublished TCP port is refused
+  unless allowed). Lookups reach the inner provider only for names an
+  allow rule's host pattern admits — a lookup is itself traffic — and
+  others are `forbidden`. A UDP bind on an unpublished port opens an
+  ephemeral inner socket, shown to the guest at the port it asked for,
+  that accepts datagrams only from destinations it has sent to (as a NAT
+  keeps a client socket). Refusals are `forbidden`. Every `local` address
+  is the guest's own view; a `remote` is rewritten only for links, so an
+  inbound connection on a published port shows the real client's
+  address, as a published container port does.
+- **Union** (`Union<A, B>`): links first, then the other side. Connect,
+  send and a lookup's readiness go to `A` when the host is local
+  (loopback, above) or `A` resolves it, otherwise to `B`; listen and bind
+  open on both at one port (through a policy, an unpublished UDP port is
+  an ephemeral socket there), a side that refuses by policy left out;
+  listings union both. Listener and socket ids count per collection.
+- **Resume** (`Resume<N>`): owns the guest's handle ids so they survive a
+  seek handoff (below).
+
+Every provider can be **released**: its handles closed, host ports freed
+and parked `ready` reads failed, whoever still holds the view. A host
+releases a Block's view when the Block stops.
+
+A conformance suite (`structfs_net::conformance::check_network`)
+certifies any provider: store conventions and read consistency, nothing
+parking outside `ready`, the connect state machine, EOF and half-close,
+the error taxonomy, budgets, and UDP.
+
+### Featherweight's grant
+
+An Assembly asks for the network the way it asks for anything: it
+declares the import and wires it where it is wanted.
+
+```yaml
+imports:
+  net: "structfs.network"
+wiring:
+  - "web:/services/network -> $net"
+  - "db:/services/network -> $net"
+```
+
+`fw` provides `$net` as an *instanced* import: each Block wired to it
+gets its own view, `Resume(Union(switch.endpoint(<block>),
+Policy(Edge)))` — one view however many prefixes the Block wires it at —
+and the views of one run share one switch. So `connect {to: "db:5432"}`
+from `web` reaches `db`'s listener on 5432; anything the switch does not
+name goes to the host edge, where the Block's policy decides. A switch
+endpoint is keyed by the Block's full path, unique (a duplicate is an
+error, never a shared host); Blocks reach each other by local name only
+within their own Assembly instance, so a nested Assembly's `web` and the
+top one's are two hosts. The edge never reaches the host's loopback, and
+each Block's `local` addresses read with its own name. The policy comes
+from the command line, not the Assembly — what the host exposes is the
+host's decision:
+
+- `-p/--publish [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` publishes a guest
+  TCP port on the host (`ADDR` defaults to `127.0.0.1`, `BLOCK` to the
+  top Assembly's public Block). A listen on an unpublished port opens on
+  the switch alone.
+- `--allow-connect [BLOCK=]HOST:PORT` (either part `*`) admits outbound
+  host connections, datagrams and name lookups, for every granted Block
+  or one. With none, Blocks reach only each other. A rule naming the
+  host's loopback is refused.
+- `BLOCK` is a path from the top Assembly (`web`, `svc/web`) and must name
+  a Block that receives `$net` — directly or through nested Assemblies'
+  import bindings. A guest port published twice for one Block, and
+  publications whose host addresses overlap (the same port on the same
+  address, or on a wildcard address and any other), are usage errors.
+
+When a networked Block stops, its view is released — its listeners close
+and its published host ports are freed while the Assembly runs on.
+
+A Block wired to an instanced import starts with its Assembly rather
+than lazily (spec 05): peers reach it through the network, which lazy
+startup cannot see. Nested Assemblies bind `$net` through their parent's
+wiring like any import, joining the same switch; a spawn-time grant of
+`services/network` hands the child a slice of the spawner's own view.
+
+## Determinism
+
+The profile's paths carry the classes above. A runtime that records
+every boundary operation — the reference does — needs nothing more:
+`accept`, `rx`, `recv`, `resolve` and state reads are recorded as
+answers, `listen`, `connect`, `tx`, `send` and `shutdown` as
+acknowledgements with a payload digest, and a `ready` event delivered by
+a watch is a mailbox input. A replay is answered entirely from the
+transcript, so it runs **with no network mounted**: `fw --replay`
+provides `$net` unmounted — no switch, no host sockets, no published
+ports — and nothing leaves.
+
+The network is a live input: no seed governs what a peer sends or when.
+A seeded or simulated run reproduces a networked Block through its
+transcript, not through its sources; under deterministic simulation
+watches are refused (spec 09).
+
+### Seek
+
+A seek's prefix that wrote into the network is not refused: the network
+mount is **resumable**. While the prefix replays, the runtime shows the
+mount's provider every operation the Block made beneath it, payloads
+included (the replaying Block writes them again); at the handoff, before
+the Block's first live operation, the provider reconciles:
+
+- every connection the Block holds reads `state: reset` — a byte stream
+  cannot be reconstructed, and there is no reconnect: `rx`, `tx`,
+  `shutdown` and option writes are `conflict`, `ready` paths answer at
+  once, Null releases it;
+- every listener and socket is re-bound with its original request, at
+  the port the Block saw when it asked for any, and keeps its id — if
+  the live policy and host allow; otherwise it reads `state: lost`
+  (`accept`, `recv`, `send` are `conflict`; `ready` answers at once);
+- new handles are numbered past every id the Block holds.
+
+The reference provider is `Resume`, fed the prefix by the runtime's
+`SeekResume` hook (`resumable_host_store`). Watches armed in the prefix
+that had neither fired nor been cancelled are re-armed at the handoff,
+after the provider reconciles, under the ids the Block holds (spec 12),
+so a Block parked on the mailbox for a network `ready` event receives it
+without re-arming — at once for a `reset` connection or `lost` listener.
+
+### Hosts without a network
+
+The profile is a grant, so a host that wires nothing grants no network,
+and its Blocks see `services/network` refused as unwired. The browser
+host (`featherweight/host/browser`) is one: it runs a single Block with
+an empty namespace beyond `/iso` — no Assemblies, no imports, no wiring.
+A host edge is impossible there (a browser has no sockets), and a
+switch needs what the browser host does not run: several Blocks wired
+to one import. It does serve watches on `iso/time/after/{ms}`, so a
+Block written against this chapter's `ready`-and-mailbox pattern runs
+its timers unchanged.
+
+## Deliberately Out
+
+No `iso/net`; no `select` primitive (watches and the mailbox are the
+poll); no raw or packet sockets, no routing tables, no full BSD socket
+option surface; no reconnect on seek. Loopback and `AF_UNIX` inside a
+guest's own personality (an x86 interpreter, say) stay inside it; only
+`AF_INET`-style traffic crosses into the provider.
+
+## Lineage
+
+Plan 9's `/net`: a directory per protocol, `clone` as a write that
+returns a handle path, `cs` as the naming and policy translator, and
+authority as whatever is bound into the namespace — composed by bind and
+union. Fuchsia: one-shot asynchronous waits delivered to one port, with
+the packet slot reserved when the wait is registered so delivery cannot
+fail (Isotope's watches reserve a mailbox slot when armed); and Starnix,
+which keeps loopback and `AF_UNIX` inside its Linux personality and maps
+`AF_INET` onto the platform's provider.
