@@ -41,9 +41,12 @@ impl LogSink for StderrLog {
             },
             other => format!("{:?}", other),
         };
-        // While a block holds the terminal raw nothing returns the
-        // carriage, so the line ends `\r\n` itself.
-        let end = if crate::console::host_terminal_is_raw() {
+        // While a block holds the terminal raw — and stderr is that
+        // terminal — nothing returns the carriage, so the line ends `\r\n`
+        // itself.
+        let end = if crate::console::host_terminal_is_raw()
+            && std::io::IsTerminal::is_terminal(&std::io::stderr())
+        {
             "\r\n"
         } else {
             "\n"
@@ -2794,6 +2797,27 @@ mod tests {
             .unwrap();
         assert_eq!(stdio.mode(), Some(TtyMode::Raw));
         drop(second);
+        assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+    }
+
+    /// A host restore (fw's exit or fatal-panic path) cooks the terminal
+    /// but keeps the block's hold: the block's next raw write raises it
+    /// raw again — never applies cooked — and its run's end lowers it.
+    #[tokio::test]
+    async fn a_raw_write_after_a_host_restore_is_raw() {
+        let stdio = ScriptedStdio::terminal(24, 80);
+        let (_cell, iso) = console_surface(&stdio);
+        let mode = path!("console/tty/mode");
+        iso.write(&mode, Value::from("raw")).await.unwrap();
+        crate::console::restore_host_terminal();
+        stdio.cook_behind_the_console();
+        iso.write(&mode, Value::from("raw")).await.unwrap();
+        assert_eq!(stdio.mode(), Some(TtyMode::Raw));
+        assert_eq!(
+            read_value(&iso, &path!("console/tty/mode")).await,
+            Some(Value::from("raw"))
+        );
+        drop(iso);
         assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
     }
 

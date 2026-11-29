@@ -514,14 +514,6 @@ impl Console {
         tty.terminal.set_mode(state.mode())
     }
 
-    /// Forget every hold, applying nothing: the terminal was restored
-    /// outside the console ([`restore_host_terminal`]).
-    pub fn forget_holds(&self) {
-        if let Some(tty) = &self.tty {
-            lock(&tty.state).holders = 0;
-        }
-    }
-
     /// The terminal is now `size`: a different size takes the next
     /// revision and wakes what waits for a change. Ignored without one.
     pub fn resize(&self, size: TtySize) {
@@ -590,20 +582,28 @@ pub(crate) fn host_console() -> Arc<Console> {
 /// Read `source` into `console`, never holding more than the queue's room:
 /// while the queue is full, nothing is read. A source that is a terminal
 /// reads 0 for each EOF typed and then reads on, so each is a one-shot EOF
-/// (and the pump waits for it to be read before reading again); any other
-/// source's EOF, or a read error, ends the input.
+/// (and the pump waits for it to be read before reading again) — but two
+/// 0-byte reads with nothing between end the input for good: a terminal
+/// that hung up reads 0 forever, and a block that reads on past EOF must
+/// not spin on it. Any other source's EOF, or a read error (a hung-up
+/// terminal's `EIO`), ends the input.
 fn pump(console: &Console, source: &mut impl std::io::Read, terminal: bool) {
     let mut buf = vec![0u8; 4096];
+    let mut after_eof = false;
     // Ended by someone else: nothing more is wanted.
     while let Some(room) = console.wait_for_room() {
         let want = room.min(buf.len());
         match source.read(&mut buf[..want]) {
-            Ok(0) if terminal => {
+            Ok(0) if terminal && !after_eof => {
+                after_eof = true;
                 console.push_eof();
                 console.wait_for_eof_read();
             }
             Ok(0) => break,
-            Ok(n) => console.push(&buf[..n]),
+            Ok(n) => {
+                after_eof = false;
+                console.push(&buf[..n]);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -611,14 +611,13 @@ fn pump(console: &Console, source: &mut impl std::io::Read, terminal: bool) {
     console.finish();
 }
 
-/// Put the host terminal back in cooked mode if anything left it raw, and
-/// let the host console forget its holds. The `fw` CLI calls this on every
-/// exit path; blocks restore it themselves when their run ends.
+/// Put the host terminal back in cooked mode if anything left it raw. The
+/// `fw` CLI calls this on every exit path; blocks let go of their holds
+/// themselves when their run ends. The host console's holds are kept: a
+/// block still holding the terminal that writes `"raw"` again raises it
+/// again, and its run's end lowers it (applying cooked) harmlessly.
 pub fn restore_host_terminal() {
     host::restore();
-    if let Some(console) = HOST.get() {
-        console.forget_holds();
-    }
 }
 
 /// Whether a block holds the host terminal raw: then output the host
@@ -629,25 +628,48 @@ pub fn host_terminal_is_raw() -> bool {
         .is_some_and(|console| console.mode() == TtyMode::Raw)
 }
 
-/// Whether a panic on the thread named `thread` ends the process: only the
-/// main thread's. The runtime catches panics in blocks (tokio tasks, the
-/// blocking pool, wasm traps), and those blocks restore the terminal
-/// themselves when their runs end.
+/// Whether a panic on the thread named `thread` ends the process, for an
+/// embedder that — as `fw` does — drives its runtime from the main thread
+/// and runs blocks only on runtime worker threads (a multi-thread Tokio
+/// runtime and its blocking pool): then only the main thread's panic does.
+/// The runtime catches panics in blocks (tokio tasks, the blocking pool,
+/// wasm traps), and those blocks let go of the terminal when their runs
+/// end. An embedder that runs blocks on its main thread (a current-thread
+/// runtime) passes its own predicate.
 pub fn panic_ends_process(thread: Option<&str>) -> bool {
     thread == Some("main")
 }
 
-/// Install a panic hook that restores the host terminal before reporting a
-/// panic that ends the process ([`panic_ends_process`]), so the report
-/// lands in a cooked terminal; other panics are reported as before.
-pub fn restore_host_terminal_on_fatal_panic() {
-    let report = std::panic::take_hook();
+/// The previous panic hook, shared so it can be both called and put back.
+type PanicHook = Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// Install a hook that runs `restore` before reporting a panic on a thread
+/// `ends_process` names, then reports every panic as the previous hook
+/// did; the previous hook, to put back.
+fn install_restoring_hook(
+    ends_process: impl Fn(Option<&str>) -> bool + Send + Sync + 'static,
+    restore: impl Fn() + Send + Sync + 'static,
+) -> PanicHook {
+    let report: PanicHook = Arc::from(std::panic::take_hook());
+    let previous = report.clone();
     std::panic::set_hook(Box::new(move |info| {
-        if panic_ends_process(std::thread::current().name()) {
-            restore_host_terminal();
+        if ends_process(std::thread::current().name()) {
+            restore();
         }
         report(info);
     }));
+    previous
+}
+
+/// Install a panic hook that restores the host terminal before reporting a
+/// panic that `ends_process` says ends the process (by the panicking
+/// thread's name; `fw` passes [`panic_ends_process`]), so the report lands
+/// in a cooked terminal; other panics — ones a block's run catches — are
+/// reported as before, the terminal left to the blocks' holds.
+pub fn restore_host_terminal_on_fatal_panic(
+    ends_process: impl Fn(Option<&str>) -> bool + Send + Sync + 'static,
+) {
+    install_restoring_hook(ends_process, restore_host_terminal);
 }
 
 #[cfg(unix)]
@@ -822,7 +844,6 @@ mod tests {
         assert_eq!(console.mode(), TtyMode::Cooked);
         console.lower().unwrap();
         console.reassert().unwrap();
-        console.forget_holds();
         let err = console.raise().unwrap_err();
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
         // Without a terminal, a resize is ignored.
@@ -1075,11 +1096,11 @@ mod tests {
         // Letting go more than was held applies cooked again, harmlessly.
         console.lower().unwrap();
         assert_eq!(mode(), TtyMode::Cooked);
-        // Forgotten holds (a host restore) leave it cooked, then raisable.
+        // A hold outlives a host's restore: re-asserting it applies raw.
         console.raise().unwrap();
-        console.forget_holds();
-        assert_eq!(console.mode(), TtyMode::Cooked);
-        console.raise().unwrap();
+        *terminal.mode.lock().unwrap() = TtyMode::Cooked;
+        assert_eq!(console.mode(), TtyMode::Raw);
+        console.reassert().unwrap();
         assert_eq!(mode(), TtyMode::Raw);
     }
 
@@ -1090,17 +1111,74 @@ mod tests {
         assert!(!panic_ends_process(None));
     }
 
-    /// The hook restores nothing for a panic the caller catches.
+    /// The hook restores only for a panic on a thread the predicate names
+    /// fatal — never for one a block's run catches — and reports every
+    /// panic through the previous hook, which the test puts back.
     #[test]
-    fn the_panic_hook_passes_caught_panics_through() {
-        restore_host_terminal_on_fatal_panic();
-        let caught = std::thread::Builder::new()
-            .name("block".into())
-            .spawn(|| std::panic::catch_unwind(|| panic!("caught")).is_err())
-            .unwrap()
-            .join()
-            .unwrap();
-        assert!(caught);
+    fn the_panic_hook_restores_only_for_fatal_panics() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let restored = Arc::new(AtomicUsize::new(0));
+        let reported = Arc::new(AtomicUsize::new(0));
+        // A known previous hook, counting what it is shown from the
+        // test's own threads (other tests may panic meanwhile).
+        let original: PanicHook = Arc::from(std::panic::take_hook());
+        let counting = reported.clone();
+        let forward = original.clone();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current()
+                .name()
+                .is_some_and(|name| name.starts_with("hook-test-"))
+            {
+                counting.fetch_add(1, Ordering::SeqCst);
+            }
+            forward(info);
+        }));
+        let count = restored.clone();
+        let counting_hook = install_restoring_hook(
+            |name| name == Some("hook-test-fatal"),
+            move || {
+                count.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        let panic_on = |name: &str| {
+            std::thread::Builder::new()
+                .name(name.into())
+                .spawn(|| std::panic::catch_unwind(|| panic!("caught")).is_err())
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        assert!(panic_on("hook-test-block"));
+        assert_eq!(restored.load(Ordering::SeqCst), 0, "a caught panic");
+        assert!(panic_on("hook-test-fatal"));
+        assert_eq!(restored.load(Ordering::SeqCst), 1);
+        assert_eq!(reported.load(Ordering::SeqCst), 2, "both reported");
+        // Put the original hook back: no process-wide hook leaks.
+        drop(std::panic::take_hook());
+        drop(counting_hook);
+        std::panic::set_hook(Box::new(move |info| original(info)));
+        assert!(panic_on("hook-test-after"));
+        assert_eq!(restored.load(Ordering::SeqCst), 1);
+        assert_eq!(reported.load(Ordering::SeqCst), 2);
+    }
+
+    /// Two EOFs read with nothing between end a terminal's input for good
+    /// (a hung-up terminal reads 0 forever); what follows is never read.
+    #[test]
+    fn a_terminal_reading_eof_twice_running_has_hung_up() {
+        let console = Arc::new(Console::new(64, None));
+        let pumping = {
+            let console = console.clone();
+            std::thread::spawn(move || {
+                pump(&console, &mut Typed(vec![b"a", b"", b"", b"never"]), true)
+            })
+        };
+        assert_eq!(console.read_line_blocking().as_deref(), Some("a"));
+        assert_eq!(console.read_line_blocking(), None);
+        pumping.join().unwrap();
+        for _ in 0..3 {
+            assert_eq!(console.try_read(8), Some(Vec::new()));
+        }
     }
 
     #[test]

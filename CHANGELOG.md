@@ -378,17 +378,20 @@ change observable behaviour.
   raw mode and size through crossterm on unix — the size sampled on a
   `tty` read and polled every 250 ms only while a `size/changed/{rev}`
   read or watch waits (`Terminal::size`, `SIZE_POLL`); size revisions
-  count from 0 per live terminal. While a block holds the host terminal
-  raw, `StderrLog` ends its lines `\r\n`. `ScriptedStdio` gains
+  count from 0 per live terminal. `ScriptedStdio` gains
   `interactive`, `terminal(rows, cols)`, `push`, `push_eof`, `finish`,
   `resize`, `mode`, `cook_behind_the_console` and `output_bytes`.
   `read iso` lists `console` where a console is attached.
-  `restore_host_terminal` puts the host terminal back to cooked (and
-  forgets the host console's holds);
-  `restore_host_terminal_on_fatal_panic` installs a panic hook that
-  restores it only for a panic that ends the process (the main thread's,
-  `panic_ends_process`), never for one a block's run catches; `fw` uses
-  both.
+  `restore_host_terminal` puts the host terminal back to cooked (the
+  blocks' holds stand, so a later raw write raises it again);
+  `restore_host_terminal_on_fatal_panic(ends_process)` installs a panic
+  hook that restores it only for a panic the predicate says ends the
+  process, never for one a block's run catches — `fw` passes
+  `panic_ends_process` (the main thread's), as its blocks run only on
+  runtime workers. Two terminal EOFs read with nothing between (a
+  hung-up terminal), or a read error, end the host input for good.
+  `StderrLog` ends its lines `\r\n` while a block holds the host
+  terminal raw and stderr is a terminal.
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),

@@ -281,7 +281,11 @@ fn transcript_mode(modes: &Modes) -> TranscriptMode {
 fn main() {
     // A panic that ends the process reports into a cooked terminal; one a
     // block's run catches is left to that run, which restores its own.
-    featherweight_runtime::console::restore_host_terminal_on_fatal_panic();
+    // Blocks run only on the multi-thread runtime's workers and blocking
+    // pool, so only a main-thread panic ends the process.
+    featherweight_runtime::console::restore_host_terminal_on_fatal_panic(
+        featherweight_runtime::console::panic_ends_process,
+    );
     let cli = Cli::parse();
     let modes = &cli.modes;
 

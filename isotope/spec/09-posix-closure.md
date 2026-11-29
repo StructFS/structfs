@@ -118,7 +118,9 @@ terminal raw and reads bytes as typed.
   queue where it was typed, the next read — a byte read's empty answer or
   a line read's end of input — consumes it, and input typed afterwards
   reads after it. Bytes typed before it on the same line are a read (or
-  line) of their own.
+  line) of their own. Two EOFs with nothing between, or a read error,
+  end a terminal's input for good: a hung-up terminal reads EOF forever,
+  and a Block that reads on past EOF must not spin on it.
 - **Who has a terminal.** Only a Block granted the host terminal
   (`stdio: host`) has one: `tty` reads `tty: true` with its size. Every
   other Block reads `{tty: false, mode: "cooked"}` and an input at EOF
