@@ -108,23 +108,79 @@ pub(crate) const WILDCARD: [&str; 2] = ["0.0.0.0", "::"];
 /// These are a guest's own loopback: a [`Union`](crate::Union) keeps them on
 /// its first side (the switch), and a [`Policy`](crate::Policy)'s wildcard
 /// rules never match them, so they never reach a host edge by accident.
+///
+/// Every spelling a host resolver accepts counts: a trailing dot
+/// (`localhost.`, `127.0.0.1.`), the legacy IPv4 forms (`127.1`,
+/// `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`: see [`parse_ip`]), and
+/// IPv4-mapped and -compatible IPv6.
 pub fn is_local_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
+    let host = host.strip_suffix('.').unwrap_or(host);
     let lower = host.to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") {
         return true;
     }
+    parse_ip(host).is_some_and(is_local_ip)
+}
+
+/// Whether an address is loopback or unspecified, IPv4-mapped and
+/// -compatible IPv6 included.
+pub(crate) fn is_local_ip(ip: std::net::IpAddr) -> bool {
     let v4 = |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_unspecified();
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => v4(ip),
-        Ok(std::net::IpAddr::V6(ip)) => {
-            ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(v4)
+    match ip {
+        std::net::IpAddr::V4(ip) => v4(ip),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4().is_some_and(v4)
         }
-        Err(_) => false,
     }
+}
+
+/// Parse an address literal as a host resolver does: the standard forms
+/// (brackets and one trailing dot allowed), and the legacy IPv4 forms of
+/// `inet_aton` — one to four parts, each decimal, octal (`0` prefix) or
+/// hex (`0x`), the last filling the remaining bytes (`127.1` is
+/// `127.0.0.1`, `2130706433` is too). `None` for anything else (a name).
+pub fn parse_ip(host: &str) -> Option<std::net::IpAddr> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let number = |part: &str| -> Option<u64> {
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            return (!hex.is_empty())
+                .then(|| u64::from_str_radix(hex, 16).ok())
+                .flatten();
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return u64::from_str_radix(&part[1..], 8).ok();
+        }
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let values: Vec<u64> = parts.iter().map(|p| number(p)).collect::<Option<_>>()?;
+    let (last, head) = values.split_last()?;
+    if head.iter().any(|v| *v > 255) || *last >= 1u64 << (8 * (4 - head.len())) {
+        return None;
+    }
+    let address = head
+        .iter()
+        .enumerate()
+        .fold(*last, |acc, (i, v)| acc | (v << (8 * (3 - i))));
+    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+        address as u32,
+    )))
 }
 
 // ── Request parsing ─────────────────────────────────────────────────
@@ -441,7 +497,7 @@ pub(crate) fn link(path: impl Into<String>, type_name: &str) -> Value {
 }
 
 /// The three handle collections and the type each lists its handles as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Kind {
     Listener,
     Conn,
@@ -495,6 +551,16 @@ impl Kind {
         PathComponent::id_of(id)
     }
 
+    /// The section of the aggregate lens that lists this kind:
+    /// `tcp/ready/{conns,listeners}`, `udp/ready/sockets`.
+    pub(crate) fn section(self) -> &'static str {
+        match self {
+            Kind::Listener => "listeners",
+            Kind::Conn => "conns",
+            Kind::Socket => "sockets",
+        }
+    }
+
     /// The id a write's result path (`tcp/conns/3`) names.
     pub(crate) fn id_of_path(self, path: &Path) -> Option<u64> {
         let collection = Path::parse(self.collection()).expect("collections are valid");
@@ -502,6 +568,102 @@ impl Kind {
         (rest.len() == 1)
             .then(|| PathComponent::id_of(&rest[0]))
             .flatten()
+    }
+}
+
+// ── The aggregate readiness lenses ──────────────────────────────────
+
+/// One aggregate readiness lens: `tcp/ready` (connections and listeners)
+/// or `udp/ready` (sockets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lens {
+    Tcp,
+    Udp,
+}
+
+/// An aggregate lens: section (`conns`, ...) → id → entry.
+pub(crate) type Ready = BTreeMap<&'static str, BTreeMap<String, Value>>;
+
+impl Lens {
+    /// Split a lens path: the lens and the path beneath `ready`.
+    pub(crate) fn of(path: &Path) -> Option<(Self, Path)> {
+        let mut parts = path.iter();
+        let lens = match (parts.next(), parts.next()) {
+            (Some("tcp"), Some("ready")) => Self::Tcp,
+            (Some("udp"), Some("ready")) => Self::Udp,
+            _ => return None,
+        };
+        Some((lens, path.slice(2, path.len())))
+    }
+
+    /// Whether `rest` (beneath `ready`) is the lens's parking `wait`.
+    pub(crate) fn is_wait(rest: &Path) -> bool {
+        rest.len() == 1 && rest.iter().next() == Some("wait")
+    }
+
+    /// The lens path, `tcp/ready` or `udp/ready`.
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Lens::Tcp => "tcp/ready",
+            Lens::Udp => "udp/ready",
+        }
+    }
+
+    /// The kinds the lens lists.
+    pub(crate) fn kinds(self) -> &'static [Kind] {
+        match self {
+            Lens::Tcp => &[Kind::Conn, Kind::Listener],
+            Lens::Udp => &[Kind::Socket],
+        }
+    }
+
+    /// The lens with every section empty.
+    pub(crate) fn empty(self) -> Ready {
+        self.kinds()
+            .iter()
+            .map(|kind| (kind.section(), BTreeMap::new()))
+            .collect()
+    }
+
+    /// The lens from a value a provider answered (sections it lacks are
+    /// empty; anything malformed reads as nothing ready).
+    pub(crate) fn parse(self, value: Option<Value>) -> Ready {
+        let mut ready = self.empty();
+        if let Some(Value::Map(mut sections)) = value {
+            for (section, entries) in ready.iter_mut() {
+                if let Some(Value::Map(found)) = sections.remove(*section) {
+                    *entries = found;
+                }
+            }
+        }
+        ready
+    }
+}
+
+/// Whether nothing is ready.
+pub(crate) fn ready_is_empty(ready: &Ready) -> bool {
+    ready.values().all(BTreeMap::is_empty)
+}
+
+/// The lens as it is served.
+pub(crate) fn ready_value(ready: Ready) -> Value {
+    Value::Map(
+        ready
+            .into_iter()
+            .map(|(section, entries)| (section.to_string(), Value::Map(entries)))
+            .collect(),
+    )
+}
+
+/// The `pending` count of a lens or node entry (0 when absent).
+pub(crate) fn pending_of(entry: Option<&Value>) -> u64 {
+    match entry {
+        Some(Value::Map(map)) => match map.get("pending") {
+            Some(Value::Integer(n)) => (*n).max(0) as u64,
+            Some(Value::Unsigned(n)) => *n,
+            _ => 0,
+        },
+        _ => 0,
     }
 }
 
@@ -623,7 +785,11 @@ pub const TEMPLATES: &[Template] = &[
         "resolve/{name}/ready",
         "Park until a lookup of name is done (then resolve/{name} answers)",
     ),
-    node("tcp", false, "TCP: listen, connect, listeners, conns"),
+    node(
+        "tcp",
+        false,
+        "TCP: listen, connect, listeners, conns, ready",
+    ),
     action(
         "tcp/listen",
         "Listen: write {port, addr?, backlog?}, returns tcp/listeners/{id}",
@@ -648,6 +814,17 @@ pub const TEMPLATES: &[Template] = &[
             ("options", "map, optional: initial connection options"),
         ],
         Some("tcp/conns/{id}"),
+    ),
+    node(
+        "tcp/ready",
+        false,
+        "Ready handles, never parking: {conns: {id -> {state, readable, room}}, \
+         listeners: {id -> {state, pending}}} — each connection whose interest is met, \
+         each listener with an accept pending",
+    ),
+    ready(
+        "tcp/ready/wait",
+        "Park until tcp/ready lists something; answers it",
     ),
     node("tcp/listeners", false, "Listeners: {id -> Reference}"),
     node(
@@ -703,7 +880,13 @@ pub const TEMPLATES: &[Template] = &[
         true,
         "One option: nodelay, keepalive, rcvbuf, sndbuf, linger",
     ),
-    node("udp", false, "UDP: bind, sockets"),
+    node(
+        "tcp/conns/{id}/interest",
+        true,
+        "What tcp/ready lists the connection for: read, write, both or none \
+         (accepted: read; connecting: both)",
+    ),
+    node("udp", false, "UDP: bind, sockets, ready"),
     action(
         "udp/bind",
         "Bind: write {port, addr?}, returns udp/sockets/{id}",
@@ -715,6 +898,16 @@ pub const TEMPLATES: &[Template] = &[
             ),
         ],
         Some("udp/sockets/{id}"),
+    ),
+    node(
+        "udp/ready",
+        false,
+        "Ready sockets, never parking: {sockets: {id -> {pending}}} — each socket \
+         with a datagram to receive",
+    ),
+    ready(
+        "udp/ready/wait",
+        "Park until udp/ready lists something; answers it",
     ),
     node("udp/sockets", false, "Sockets: {id -> Reference}"),
     node(
@@ -923,7 +1116,9 @@ pub(crate) fn docs() -> Value {
             Value::from(
                 "TCP and UDP as paths. Writes to listen, connect and bind return handle paths; \
                  nothing parks except ready paths, so a single-threaded caller multiplexes \
-                 by parking on (or watching) ready and then reading without parking.",
+                 by parking on (or watching) ready and then reading without parking. \
+                 tcp/ready and udp/ready list every handle with something to do, so one \
+                 park on (or watch of) tcp/ready/wait or udp/ready/wait serves them all.",
             ),
         ),
         ("paths", paths),
@@ -960,6 +1155,7 @@ pub(crate) fn tcp() -> Value {
         ("connect", link("tcp/connect", "action")),
         ("listeners", link("tcp/listeners", "collection")),
         ("conns", link("tcp/conns", "collection")),
+        ("ready", link("tcp/ready", "readiness")),
     ])
 }
 
@@ -968,6 +1164,7 @@ pub(crate) fn udp() -> Value {
     map([
         ("bind", link("udp/bind", "action")),
         ("sockets", link("udp/sockets", "collection")),
+        ("ready", link("udp/ready", "readiness")),
     ])
 }
 
@@ -988,7 +1185,9 @@ pub(crate) fn read_static(path: &Path) -> Option<Option<Value>> {
         ["tcp", "connect", ..] => action_read("tcp/connect", &rest(2)),
         ["udp", "bind", ..] => action_read("udp/bind", &rest(2)),
         ["interfaces", ..] | ["resolve", ..] => return None,
-        ["tcp", "listeners" | "conns", ..] | ["udp", "sockets", ..] => return None,
+        ["tcp", "listeners" | "conns" | "ready", ..] | ["udp", "sockets" | "ready", ..] => {
+            return None
+        }
         _ => None,
     })
 }
@@ -1084,6 +1283,55 @@ mod tests {
             ]),
         ] {
             assert!(Endpoint::from_value(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Addresses parse as resolvers parse them, legacy IPv4 forms
+    /// included; local spellings are local however written.
+    #[test]
+    fn addresses_parse_in_every_spelling() {
+        for (text, ip) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.0.0.1.", "127.0.0.1"),
+            ("127.1", "127.0.0.1"),
+            ("127.0.1", "127.0.0.1"),
+            ("2130706433", "127.0.0.1"),
+            ("0x7f000001", "127.0.0.1"),
+            ("0x7F.0.0.1", "127.0.0.1"),
+            ("0177.0.0.1", "127.0.0.1"),
+            ("0", "0.0.0.0"),
+            ("10.0.0.1", "10.0.0.1"),
+            ("[::1]", "::1"),
+        ] {
+            assert_eq!(
+                parse_ip(text).map(|ip| ip.to_string()),
+                Some(ip.into()),
+                "{text}"
+            );
+        }
+        for name in [
+            "web",
+            "1.2.3.4.5",
+            "256.1.1.1",
+            "1.2.3.256",
+            "0x",
+            "09.1",
+            "",
+            "a.1",
+        ] {
+            assert_eq!(parse_ip(name), None, "{name}");
+        }
+        for local in [
+            "LOCALHOST.",
+            "127.1",
+            "[::127.0.0.1]",
+            "[::ffff:127.0.0.1]",
+            "0",
+        ] {
+            assert!(is_local_host(local), "{local}");
+        }
+        for remote in ["10.0.0.1", "example.com", "0.0.0.1"] {
+            assert!(!is_local_host(remote), "{remote}");
         }
     }
 
@@ -1255,9 +1503,13 @@ mod tests {
                 template.path
             );
             // Watchability is declared (blocking, not consuming), and it is
-            // exactly the readiness paths that declare it.
+            // exactly the readiness paths that declare it: per-handle
+            // `ready` paths and the aggregate lenses' `ready/wait`. The
+            // lenses `tcp/ready` and `udp/ready` themselves never park.
             let watchable = template.blocking && !template.consuming;
-            let ready = template.path.ends_with("/ready") || template.path.contains("/ready/");
+            let lens = matches!(template.path, "tcp/ready" | "udp/ready");
+            let ready =
+                !lens && (template.path.ends_with("/ready") || template.path.contains("/ready/"));
             assert_eq!(watchable, ready, "{}", template.path);
             // Each descriptor names its template, so a runtime can cache it
             // for every id.

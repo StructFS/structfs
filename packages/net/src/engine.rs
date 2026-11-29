@@ -3,14 +3,16 @@
 //! rules. A provider supplies only its transport, as a [`Backend`].
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use structfs_core_store::{DetachedFuture, Error, Path, PathComponent, Value};
 
-use crate::cells::{Conn, Listener, Socket};
+use crate::cells::{Conn, Interest, Listener, Mark, ReadySet, Socket};
 use crate::schema::{
-    action_read, bytes_of, check_option, handle_of, read_static, resolved, template_of,
-    BindRequest, ConnectRequest, Kind, ListenRequest, SendRequest,
+    action_read, bytes_of, check_option, handle_of, read_static, ready_is_empty, ready_value,
+    resolved, template_of, BindRequest, ConnectRequest, Kind, Lens, ListenRequest, Ready,
+    SendRequest,
 };
 
 /// Bounds on one provider view: handle budgets (exhausted: `ResourceLimit`)
@@ -30,6 +32,12 @@ pub struct Limits {
     pub stream_capacity: usize,
     /// Datagrams queued per socket; beyond it, arrivals are dropped.
     pub datagram_queue: usize,
+    /// Bytes of datagrams queued per socket; beyond it, arrivals are
+    /// dropped.
+    pub datagram_bytes: usize,
+    /// Name lookups a [`Policy`](crate::Policy) waits on at once for
+    /// connects (exhausted: `ResourceLimit`).
+    pub lookups: usize,
 }
 
 impl Default for Limits {
@@ -41,6 +49,8 @@ impl Default for Limits {
             backlog: 128,
             stream_capacity: 64 * 1024,
             datagram_queue: 256,
+            datagram_bytes: 1024 * 1024,
+            lookups: 64,
         }
     }
 }
@@ -80,6 +90,18 @@ impl Limits {
     #[must_use]
     pub fn with_datagram_queue(mut self, n: usize) -> Self {
         self.datagram_queue = n.max(1);
+        self
+    }
+    /// Set [`datagram_bytes`](Self::datagram_bytes) (at least 1).
+    #[must_use]
+    pub fn with_datagram_bytes(mut self, n: usize) -> Self {
+        self.datagram_bytes = n.max(1);
+        self
+    }
+    /// Set [`lookups`](Self::lookups).
+    #[must_use]
+    pub fn with_lookups(mut self, n: usize) -> Self {
+        self.lookups = n;
         self
     }
 }
@@ -167,6 +189,12 @@ pub(crate) struct Engine {
     backend: Box<dyn Backend>,
     limits: Limits,
     tables: Mutex<Tables>,
+    /// Marked by every handle of the view on any change: the aggregate
+    /// lenses examine its candidates, and `{tcp,udp}/ready/wait` parks on
+    /// its gate.
+    ready: Arc<ReadySet>,
+    /// Counts releases, so a parked aggregate wait fails on one.
+    releases: AtomicU64,
 }
 
 impl Drop for Engine {
@@ -185,6 +213,8 @@ impl Engine {
             backend: Box::new(backend),
             limits,
             tables: Mutex::new(Tables::default()),
+            ready: Arc::default(),
+            releases: AtomicU64::new(0),
         })
     }
 
@@ -206,6 +236,120 @@ impl Engine {
         listeners.values().for_each(|l| l.close());
         conns.values().for_each(|c| c.close());
         sockets.values().for_each(|s| s.close());
+        self.ready.clear();
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        self.ready.gate.notify();
+    }
+
+    /// How many handles the ready set holds as candidates.
+    #[cfg(test)]
+    pub fn candidates(&self) -> usize {
+        self.ready.candidates().len()
+    }
+
+    /// Examine the lens's candidates: drop those with nothing to do (they
+    /// return when they next change) and gone ones; the entries of the rest
+    /// when `build`, or as soon as one is found when not. Proportional to
+    /// what changed, not to the handles held.
+    fn scan(&self, lens: Lens, build: bool) -> (bool, Ready) {
+        let tables = self.lock();
+        let mut candidates = self.ready.candidates();
+        let mut ready = lens.empty();
+        let mut any = false;
+        let mut stale = Vec::new();
+        for &(kind, id) in candidates.iter() {
+            if !lens.kinds().contains(&kind) {
+                continue;
+            }
+            let (entry, met) = match kind {
+                Kind::Conn => match tables.conns.items.get(&id) {
+                    Some(conn) if build => {
+                        let entry = conn.entry();
+                        let met = entry.is_some();
+                        (entry, met)
+                    }
+                    Some(conn) => (None, conn.is_ready()),
+                    None => (None, false),
+                },
+                Kind::Listener => match tables.listeners.items.get(&id) {
+                    Some(listener) if build => {
+                        let entry = listener.entry();
+                        let met = entry.is_some();
+                        (entry, met)
+                    }
+                    Some(listener) => (None, listener.pending() > 0),
+                    None => (None, false),
+                },
+                Kind::Socket => match tables.sockets.items.get(&id) {
+                    Some(socket) if build => {
+                        let entry = socket.entry();
+                        let met = entry.is_some();
+                        (entry, met)
+                    }
+                    Some(socket) => (None, socket.pending() > 0),
+                    None => (None, false),
+                },
+            };
+            if !met {
+                stale.push((kind, id));
+                continue;
+            }
+            any = true;
+            match entry {
+                Some(entry) => {
+                    if let Some(section) = ready.get_mut(kind.section()) {
+                        section.insert(id.to_string(), entry);
+                    }
+                }
+                None => break,
+            }
+        }
+        for gone in stale {
+            candidates.remove(&gone);
+        }
+        (any, ready)
+    }
+
+    /// The aggregate lens: every handle of the lens's kinds with something
+    /// to do (see [`Conn::entry`], [`Listener::entry`], [`Socket::entry`]).
+    fn lens(&self, lens: Lens) -> Ready {
+        self.scan(lens, true).1
+    }
+
+    /// Whether the lens would list anything, without building it: the
+    /// check a parked wait re-runs on every change.
+    fn any_ready(&self, lens: Lens) -> bool {
+        self.scan(lens, false).0
+    }
+
+    /// Start observing a handle just entered in the tables: its mark is
+    /// told at once, so a change it saw before (a peer that connected or
+    /// sent between its registration and now) is examined too.
+    fn mark(&self, kind: Kind, id: u64) -> Arc<Mark> {
+        Mark::new(&self.ready, kind, id)
+    }
+
+    /// Park until the lens lists something, without holding the engine;
+    /// answer it. A release, or the view dropped, fails the park.
+    async fn wait(self: Arc<Self>, lens: Lens) -> Result<Option<Value>, Error> {
+        let (set, releases) = (self.ready.clone(), self.releases.load(Ordering::SeqCst));
+        let engine = Arc::downgrade(&self);
+        drop(self);
+        set.gate
+            .wait_until(|| {
+                let Some(engine) = engine.upgrade() else {
+                    return Some(Err(Error::cancelled("the network view was dropped")));
+                };
+                if engine.releases.load(Ordering::SeqCst) != releases {
+                    return Some(Err(Error::cancelled("the network view was released")));
+                }
+                if !engine.any_ready(lens) {
+                    return None;
+                }
+                let ready = engine.lens(lens);
+                (!ready_is_empty(&ready)).then(|| Ok(Some(ready_value(ready))))
+            })
+            .await
     }
 
     fn listener(&self, id: u64) -> Option<Arc<Listener>> {
@@ -238,7 +382,9 @@ impl Engine {
         let Some(incoming) = listener.take() else {
             return Ok(None);
         };
-        let id = tables.conns.insert(Conn::accepted(incoming));
+        let conn = Conn::accepted(incoming);
+        let id = tables.conns.insert(conn.clone());
+        conn.observe(self.mark(Kind::Conn, id));
         Ok(Some(Kind::Conn.link(id)))
     }
 
@@ -287,6 +433,12 @@ impl Engine {
                     .and_then(|addrs| resolved(&addrs).get(&rest(2)).cloned()));
             }
             _ => {}
+        }
+        if let Some((lens, rest)) = Lens::of(&path) {
+            if Lens::is_wait(&rest) {
+                return self.wait(lens).await;
+            }
+            return Ok(ready_value(self.lens(lens)).get(&rest).cloned());
         }
         let Some((kind, id, rest)) = handle_of(&path) else {
             return Ok(None);
@@ -381,7 +533,11 @@ impl Engine {
                 let mut tables = self.lock();
                 tables.listeners.room(self.limits.listeners, "listener")?;
                 let listener = self.backend.listen(&request, backlog, &self.limits)?;
-                return Ok(Kind::Listener.path(tables.listeners.insert(listener)));
+                // Registered (reachable) by the backend already: observed
+                // now, its mark examines whatever arrived meanwhile.
+                let id = tables.listeners.insert(listener.clone());
+                listener.observe(self.mark(Kind::Listener, id));
+                return Ok(Kind::Listener.path(id));
             }
             ["tcp", "connect"] => {
                 let request = ConnectRequest::from_value(&value)?;
@@ -391,6 +547,7 @@ impl Engine {
                     tables.conns.room(self.limits.conns, "connection")?;
                     tables.conns.insert(conn.clone())
                 };
+                conn.observe(self.mark(Kind::Conn, id));
                 self.backend.connect(&request, conn, &self.limits);
                 return Ok(Kind::Conn.path(id));
             }
@@ -399,7 +556,9 @@ impl Engine {
                 let mut tables = self.lock();
                 tables.sockets.room(self.limits.sockets, "socket")?;
                 let socket = self.backend.bind(&request, &self.limits)?;
-                return Ok(Kind::Socket.path(tables.sockets.insert(socket)));
+                let id = tables.sockets.insert(socket.clone());
+                socket.observe(self.mark(Kind::Socket, id));
+                return Ok(Kind::Socket.path(id));
             }
             _ => {}
         }
@@ -430,6 +589,7 @@ impl Engine {
                         let key = PathComponent::key_of(key).unwrap_or_default();
                         conn.set_option(&key, check_option(&key, &value)?)?
                     }
+                    ["interest"] => conn.set_interest(Interest::from_value(&value)?),
                     _ => return Err(self.refuse(&path)),
                 }
             }
@@ -570,6 +730,187 @@ mod tests {
         );
     }
 
+    /// A parked aggregate wait fails when the view is released (as parked
+    /// `ready` reads do) or dropped, rather than parking on forever; the
+    /// view stays usable after a release.
+    #[tokio::test]
+    async fn release_and_drop_fail_a_parked_aggregate_wait() {
+        use crate::{MemoryNetwork, Release};
+        use structfs_core_store::{DetachedReader, DetachedWriter, Record};
+
+        let mut net = MemoryNetwork::new();
+        // The started read holds no handle of the view.
+        let wait = |net: &MemoryNetwork, lens: &str| {
+            let at = Path::parse(&format!("{lens}/wait")).unwrap();
+            tokio::spawn(net.clone().read_detached(&at))
+        };
+        let parked = [wait(&net, "tcp/ready"), wait(&net, "udp/ready")];
+        tokio::task::yield_now().await;
+        assert!(parked.iter().all(|p| !p.is_finished()), "nothing is ready");
+        net.release();
+        for parked in parked {
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+                .await
+                .expect("the release ended the wait")
+                .unwrap();
+            assert!(matches!(ended, Err(Error::Cancelled { .. })), "{ended:?}");
+        }
+        // Still usable: a socket with a datagram is ready at once.
+        let socket = net
+            .write_detached(
+                &Path::parse("udp/bind").unwrap(),
+                Record::parsed(crate::schema::map([("port", Value::from(9i64))])),
+            )
+            .await
+            .unwrap();
+        net.write_detached(
+            &Path::parse(&format!("{socket}/send")).unwrap(),
+            Record::parsed(crate::schema::map([
+                ("to", Value::from("127.0.0.1:9")),
+                ("bytes", Value::from("x")),
+            ])),
+        )
+        .await
+        .unwrap();
+        assert!(net
+            .read_detached(&Path::parse("udp/ready/wait").unwrap())
+            .await
+            .unwrap()
+            .is_some());
+
+        // Dropping every handle of the view ends a parked wait too.
+        let quiet = MemoryNetwork::new();
+        let parked = wait(&quiet, "tcp/ready");
+        tokio::task::yield_now().await;
+        drop(quiet);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("the drop ended the wait")
+            .unwrap();
+        assert!(matches!(ended, Err(Error::Cancelled { .. })), "{ended:?}");
+    }
+
+    /// A backend whose handles are reachable before the engine observes
+    /// them: a peer connects (or sends) between registration and the
+    /// engine's observing, as an edge's accept or receive task can.
+    struct Eager;
+
+    impl Backend for Eager {
+        fn interfaces(&self) -> Value {
+            Value::map()
+        }
+        fn names(&self) -> BTreeMap<String, Vec<String>> {
+            BTreeMap::new()
+        }
+        fn resolve(&self, _: &str) -> Option<Vec<String>> {
+            None
+        }
+        fn listen(
+            &self,
+            _: &ListenRequest,
+            backlog: usize,
+            _: &Limits,
+        ) -> Result<Arc<Listener>, Error> {
+            let listener = Arc::new(Listener::new("eager:1".into(), false, backlog));
+            // The peer's end goes; the pending accept stays.
+            let (stream, _peer) = structfs_service::handles::DuplexStream::pair(4).unwrap();
+            let _ = listener.offer(crate::cells::Incoming {
+                stream,
+                local: "eager:1".into(),
+                remote: "peer:2".into(),
+                control: None,
+            });
+            Ok(listener)
+        }
+        fn connect(&self, _: &ConnectRequest, conn: Arc<Conn>, _: &Limits) {
+            conn.fail(crate::cells::Reason::Refused);
+        }
+        fn bind(&self, _: &BindRequest, limits: &Limits) -> Result<Arc<Socket>, Error> {
+            struct Mute;
+            impl crate::cells::Sender for Mute {
+                fn send(&self, _: crate::schema::Endpoint, _: Vec<u8>) -> DetachedFuture<()> {
+                    Box::pin(async { Ok(()) })
+                }
+                fn writable(&self) -> DetachedFuture<()> {
+                    Box::pin(async { Ok(()) })
+                }
+            }
+            let socket = Arc::new(Socket::new(
+                "eager:1".into(),
+                limits.datagram_queue,
+                limits.datagram_bytes,
+                Arc::new(Mute),
+            ));
+            socket.deliver(crate::cells::Datagram {
+                from: "peer:2".into(),
+                bytes: b"early".to_vec(),
+            });
+            Ok(socket)
+        }
+    }
+
+    struct EagerNet {
+        engine: Arc<Engine>,
+    }
+    engine_store!(EagerNet);
+
+    /// What arrives before the engine observes a new handle still wakes a
+    /// parked aggregate wait: the handle is marked when it is observed.
+    #[tokio::test]
+    async fn an_arrival_before_observing_wakes_a_parked_wait() {
+        use structfs_core_store::{DetachedReader, DetachedWriter, Record};
+        let mut net = EagerNet {
+            engine: Engine::new(Eager, Limits::default()),
+        };
+        for (lens, open, section) in [
+            ("tcp/ready/wait", "tcp/listen", "listeners"),
+            ("udp/ready/wait", "udp/bind", "sockets"),
+        ] {
+            let parked = tokio::spawn(net.read_detached(&Path::parse(lens).unwrap()));
+            tokio::task::yield_now().await;
+            assert!(!parked.is_finished(), "{lens} parks with nothing open");
+            let handle = net
+                .write_detached(
+                    &Path::parse(open).unwrap(),
+                    Record::parsed(crate::schema::map([("port", Value::from(1i64))])),
+                )
+                .await
+                .unwrap();
+            let ready = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+                .await
+                .expect("the early arrival woke the wait")
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let entry = ready
+                .as_value()
+                .unwrap()
+                .get(&Path::parse(&format!("{section}/{}", &handle[2])).unwrap())
+                .cloned();
+            assert!(entry.is_some(), "{lens}: {ready:?}");
+        }
+        // A connect failing before it is observed is listed too.
+        let conn = net
+            .write_detached(
+                &Path::parse("tcp/connect").unwrap(),
+                Record::parsed(crate::schema::map([("to", Value::from("peer:2"))])),
+            )
+            .await
+            .unwrap();
+        let state = net
+            .read_detached(&Path::parse(&format!("tcp/ready/conns/{}/state", &conn[2])).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            state.and_then(|r| r.as_value().cloned()),
+            Some(Value::from("failed"))
+        );
+        assert!(net
+            .read_detached(&Path::parse("interfaces").unwrap())
+            .await
+            .is_ok());
+    }
+
     #[tokio::test]
     async fn handle_writes_refuse_what_is_not_theirs() {
         use crate::schema::map;
@@ -626,6 +967,14 @@ mod tests {
                 .and_then(|r| r.as_value().cloned()),
             Some(Value::from("null"))
         );
+        // Beneath a lens, what it does not list is absent.
+        for absent in ["tcp/ready/nope", "udp/ready/sockets/9", "tcp/ready/wait/x"] {
+            let read = net
+                .read_detached(&Path::parse(absent).unwrap())
+                .await
+                .unwrap();
+            assert!(read.is_none(), "{absent}");
+        }
         // Unknown handles read as absent beneath their collections.
         for absent in [
             "tcp/listeners/9/ready",

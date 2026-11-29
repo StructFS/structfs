@@ -37,7 +37,9 @@
 //! assembly, so a nested `svc/web` and the top `web` are two hosts. The
 //! edge never reaches the host's loopback (every `127.0.0.0/8`, `::1` and
 //! unspecified spelling is the block's own, on the switch), and every
-//! `local` reads with the block's own name as its address. When a block
+//! `local` reads with the block's own name as its address — an outbound
+//! host connection's with a port from the block's switch endpoint's own
+//! ephemeral counter, never the host's. When a block
 //! stops, its view is released: its listeners close and its published
 //! host ports are freed while the assembly runs on.
 
@@ -247,7 +249,11 @@ impl NetworkGrant {
                 runtime.clone(),
                 EdgeConfig::default().without_host_loopback(),
             );
-            let mut edge = Policy::new(host).guest_addr(block)?;
+            // Outbound host connections show local ports from the
+            // endpoint's own counter: one port space for the block.
+            let mut edge = Policy::new(host)
+                .guest_addr(block)?
+                .ephemeral_ports(endpoint.ephemeral_ports());
             for publication in &grant.publish {
                 if publication.block.as_deref().unwrap_or(public.as_str()) == path {
                     edge = edge.publish(publication.guest, &publication.host)?;

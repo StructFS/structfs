@@ -772,6 +772,23 @@ editing-mode` now beats a vi-family `EDITOR`/`VISUAL`; an unrecognised
 `STRUCTFS_EDIT_MODE` is reported on stderr. Emacs-mode Ctrl-D exits on an
 empty line (0.4 cleared the line).
 
+## net (new in 0.5)
+
+`structfs-net` is new, so nothing migrates from 0.4; for code written
+against earlier 0.5 snapshots of it:
+
+| Before | After |
+|---|---|
+| `Policy<N>`, `Union<A, B>`, `Resume<N>` served any `DetachedStore + Clone` | their providers must also be `Sync` (an operation holds them weakly once started) |
+| a combinator's parked read kept its providers alive | it holds them strongly only until its first inner operation starts; dropping the view's last handle then closes its handles and fails the read `Cancelled` (an operation created while the view lives never fails for being polled late) |
+| `Policy` showed outbound `local` ports from a built-in counter | ports are rewritten only with `Policy::ephemeral_ports` |
+| a connecting connection's `interest` was `both` | `write` until first used, then `read` (unless set) |
+| `Policy` handed names to the inner provider | it resolves them (inner `resolve`), checks the address, and hands over the address; a connect whose lookup is pending returns an odd id the policy holds; inner connection `i` reads as `2i` |
+| `EphemeralPorts::next() -> Option<u16>` | `-> Option<PortLease>` (`lease.port()`; dropping frees a switch reservation) |
+| `DuplexStream::observe(&Arc<Gate>)` | `observe(&Arc<O>)` for any `O: StreamObserver` (a `Gate` is one) |
+| `Socket` datagram queues bounded by count | also by bytes: `Limits::datagram_bytes` (1 MiB) |
+| `Policy` connects were unbudgeted by the policy | counted against `Limits::conns` (opened and held) and `Limits::lookups` (64 concurrent): `ResourceLimit` beyond |
+
 ## Featherweight
 
 ### Runtime construction

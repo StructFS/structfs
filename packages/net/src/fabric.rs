@@ -17,6 +17,83 @@ use crate::schema::{
 /// The first port handed out for port 0 and for connecting sides.
 pub const EPHEMERAL_PORTS: std::ops::RangeInclusive<u16> = 49_152..=65_535;
 
+/// A source of guest-side ephemeral ports: what a [`Policy`](crate::Policy)
+/// shows as the `local` port of an outbound connection, in place of the
+/// host's. [`counter`](Self::counter) counts through [`EPHEMERAL_PORTS`]
+/// on its own; [`SwitchEndpoint::ephemeral_ports`] draws from the
+/// endpoint's own counter, so the guest sees one port space whichever side
+/// a connection leaves by, and reserves the port there while it is held.
+#[derive(Clone)]
+pub struct EphemeralPorts(Arc<dyn Fn() -> Option<PortLease> + Send + Sync>);
+
+/// A port taken from [`EphemeralPorts`], held for as long as the lease
+/// lives: a switch endpoint's port is reserved in its port table (no
+/// listener or connection of the endpoint takes it) until the lease drops.
+pub struct PortLease {
+    port: u16,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl PortLease {
+    /// The port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for PortLease {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl std::fmt::Debug for PortLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PortLease({})", self.port)
+    }
+}
+
+impl EphemeralPorts {
+    /// Ports counted up from the start of [`EPHEMERAL_PORTS`], wrapping;
+    /// nothing is reserved.
+    pub fn counter() -> Self {
+        let next = Mutex::new(*EPHEMERAL_PORTS.start());
+        Self(Arc::new(move || {
+            let mut next = next.lock().unwrap_or_else(|e| e.into_inner());
+            let port = *next;
+            *next = if port == *EPHEMERAL_PORTS.end() {
+                *EPHEMERAL_PORTS.start()
+            } else {
+                port + 1
+            };
+            Some(PortLease {
+                port,
+                release: None,
+            })
+        }))
+    }
+
+    /// The next port, `None` when the source has none to give (its switch
+    /// endpoint is gone, or every port is taken).
+    pub fn next(&self) -> Option<PortLease> {
+        (self.0)()
+    }
+}
+
+impl Default for EphemeralPorts {
+    fn default() -> Self {
+        Self::counter()
+    }
+}
+
+impl std::fmt::Debug for EphemeralPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EphemeralPorts")
+    }
+}
+
 /// The loopback interface every in-process host has.
 fn loopback() -> (String, Vec<String>) {
     ("lo".into(), vec!["127.0.0.1".into(), "::1".into()])
@@ -26,6 +103,12 @@ struct Host {
     interfaces: BTreeMap<String, Vec<String>>,
     tcp: BTreeMap<u16, Weak<Listener>>,
     udp: BTreeMap<u16, Weak<Socket>>,
+    /// TCP ports leased to connections that leave by another side
+    /// ([`SwitchEndpoint::ephemeral_ports`]).
+    reserved: std::collections::BTreeSet<u16>,
+    /// Which host this is among those its key has named: a lease frees
+    /// its port only on the host that granted it.
+    incarnation: u64,
     next_ephemeral: u16,
     /// A switch endpoint's scope (its assembly instance): hosts reach by
     /// name, and by address, only hosts of the same scope.
@@ -38,6 +121,8 @@ impl Host {
             interfaces,
             tcp: BTreeMap::new(),
             udp: BTreeMap::new(),
+            reserved: Default::default(),
+            incarnation: 0,
             next_ephemeral: *EPHEMERAL_PORTS.start(),
             scope: None,
         }
@@ -80,7 +165,7 @@ impl Host {
 }
 
 fn tcp_taken(host: &Host, port: u16) -> bool {
-    host.tcp.get(&port).is_some_and(|l| l.strong_count() > 0)
+    host.reserved.contains(&port) || host.tcp.get(&port).is_some_and(|l| l.strong_count() > 0)
 }
 
 fn udp_taken(host: &Host, port: u16) -> bool {
@@ -95,6 +180,8 @@ struct FabricState {
     names: BTreeMap<String, Vec<String>>,
     /// Switch endpoints by (scope, local name) → key.
     scoped: BTreeMap<(String, String), String>,
+    /// The last host incarnation handed out.
+    incarnations: u64,
 }
 
 /// Hosts with ports, linked in-process.
@@ -337,7 +424,12 @@ impl Backend for FabricBackend {
             host: self.host.clone(),
             port,
         });
-        let socket = Arc::new(Socket::new(local, limits.datagram_queue, sender));
+        let socket = Arc::new(Socket::new(
+            local,
+            limits.datagram_queue,
+            limits.datagram_bytes,
+            sender,
+        ));
         host.udp.insert(port, Arc::downgrade(&socket));
         let (fabric, name, weak) = (
             Arc::downgrade(&self.fabric),
@@ -547,6 +639,8 @@ impl Switch {
                 ("switch".to_string(), vec![name.to_string()]),
             ]));
             host.scope = Some(scope.to_string());
+            state.incarnations += 1;
+            host.incarnation = state.incarnations;
             state.hosts.insert(key.clone(), host);
             state
                 .scoped
@@ -555,13 +649,15 @@ impl Switch {
         let engine = Engine::new(
             FabricBackend {
                 fabric: self.fabric.clone(),
-                host: key,
+                host: key.clone(),
             },
             self.limits.clone(),
         );
         Ok(SwitchEndpoint {
             engine,
             name: name.to_string(),
+            fabric: Arc::downgrade(&self.fabric),
+            key,
         })
     }
 
@@ -576,12 +672,50 @@ impl Switch {
 pub struct SwitchEndpoint {
     engine: Arc<Engine>,
     name: String,
+    fabric: Weak<Fabric>,
+    key: String,
 }
 
 impl SwitchEndpoint {
     /// The endpoint's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Ports from this endpoint's own ephemeral counter (the one its
+    /// connections take theirs from, skipping its listeners' ports): give
+    /// them to the [`Policy`](crate::Policy) on the other side of a
+    /// [`Union`](crate::Union), and the block's outbound connections show
+    /// local ports of one space, whichever side they leave by. None once
+    /// the endpoint is gone.
+    pub fn ephemeral_ports(&self) -> EphemeralPorts {
+        let (fabric, key) = (self.fabric.clone(), self.key.clone());
+        EphemeralPorts(Arc::new(move || {
+            let shared = fabric.upgrade()?;
+            let mut state = shared.lock();
+            let host = state.hosts.get_mut(&key)?;
+            let port = host.ephemeral(tcp_taken).ok()?;
+            host.reserved.insert(port);
+            let incarnation = host.incarnation;
+            let (fabric, key) = (fabric.clone(), key.clone());
+            Some(PortLease {
+                port,
+                release: Some(Box::new(move || {
+                    if let Some(fabric) = fabric.upgrade() {
+                        // Only the host that granted it: a later endpoint
+                        // under the same key holds its own reservations.
+                        if let Some(host) = fabric
+                            .lock()
+                            .hosts
+                            .get_mut(&key)
+                            .filter(|host| host.incarnation == incarnation)
+                        {
+                            host.reserved.remove(&port);
+                        }
+                    }
+                })),
+            })
+        }))
     }
 }
 
@@ -845,6 +979,71 @@ mod tests {
         // A dropped view frees its key.
         drop(b_web);
         switch.scoped_endpoint("a/b", "web").unwrap();
+    }
+
+    /// A guest that never reads the aggregate lens (one that watches each
+    /// connection's own `ready`) does not grow the ready set: closed
+    /// handles leave it, and a release empties it.
+    #[tokio::test]
+    async fn closed_handles_leave_the_ready_set() {
+        let mut net = MemoryNetwork::new();
+        write(&mut net, "tcp/listen", listen(7)).await.unwrap();
+        for _ in 0..500 {
+            let conn = write(&mut net, "tcp/connect", connect("127.0.0.1:7"))
+                .await
+                .unwrap();
+            write(&mut net, &format!("{conn}/tx"), Value::from("x"))
+                .await
+                .unwrap();
+            let link = read(&mut net, "tcp/listeners/0/accept").await.unwrap();
+            let accepted = crate::schema::Kind::Conn
+                .id_of_link(&link)
+                .map(|id| crate::schema::Kind::Conn.path(id))
+                .unwrap();
+            write(&mut net, &conn.to_string(), Value::Null)
+                .await
+                .unwrap();
+            write(&mut net, &accepted.to_string(), Value::Null)
+                .await
+                .unwrap();
+        }
+        assert!(net.engine.candidates() <= 1, "{}", net.engine.candidates());
+        let socket = write(&mut net, "udp/bind", listen(9)).await.unwrap();
+        write(
+            &mut net,
+            &format!("{socket}/send"),
+            crate::schema::map([
+                ("to", Value::from("127.0.0.1:9")),
+                ("bytes", Value::from("q")),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert!(net.engine.candidates() >= 1);
+        crate::Release::release(&net);
+        assert_eq!(net.engine.candidates(), 0);
+    }
+
+    /// A lease frees its port on the endpoint that granted it, not on a
+    /// later endpoint under the same key holding the same port.
+    #[tokio::test]
+    async fn a_lease_frees_only_its_own_endpoints_port() {
+        let switch = Switch::new();
+        let first = switch.endpoint("web").unwrap();
+        let stale = first.ephemeral_ports().next().unwrap();
+        drop(first);
+        let mut second = switch.endpoint("web").unwrap();
+        let held = second.ephemeral_ports().next().unwrap();
+        assert_eq!(stale.port(), held.port(), "the same port, two hosts");
+        drop(stale);
+        assert!(matches!(
+            write(&mut second, "tcp/listen", listen(held.port() as i64)).await,
+            Err(Error::Conflict { .. })
+        ));
+        drop(held);
+        write(&mut second, "tcp/listen", listen(49_152))
+            .await
+            .unwrap();
     }
 
     #[test]

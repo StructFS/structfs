@@ -147,6 +147,79 @@ impl NativeBlock for EchoServer {
     }
 }
 
+/// Echo with one watch, on `tcp/ready/wait` (the aggregate lens), armed
+/// before it listens; serves what `tcp/ready` lists; ends after
+/// `config/conns` connections end.
+struct OneWatchEcho {
+    seen: Seen,
+}
+
+impl NativeBlock for OneWatchEcho {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        let port = read(ns, "config/port")?.unwrap_or(Value::from(7i64));
+        let conns = match read(ns, "config/conns")? {
+            Some(Value::Integer(n)) => n,
+            _ => 1,
+        };
+        // Armed first: whatever arrives as the listener opens wakes it.
+        arm(ns, &net("tcp/ready/wait"), "net")?;
+        let listener = write(ns, &net("tcp/listen"), map([("port", port)]))?.to_string();
+        let mut done = 0;
+        loop {
+            let Some(event) = read(ns, "iso/server/requests")? else {
+                break;
+            };
+            match EventEnvelope::from_value(&event)? {
+                EventEnvelope::Shutdown => break,
+                EventEnvelope::Request(request) => {
+                    write(ns, &request.respond_to.to_string(), ok_absent())?;
+                }
+                EventEnvelope::Ready { .. } => {
+                    let ready = read(ns, &net("tcp/ready"))?;
+                    let accepts = matches!(
+                        ready.as_ref().and_then(|r| r.get(&at("listeners"))),
+                        Some(Value::Map(listeners)) if !listeners.is_empty()
+                    );
+                    if accepts {
+                        while let Some(link) = read(ns, &format!("{listener}/accept"))? {
+                            let path = Reference::from_value(&link).expect("a link").path;
+                            self.seen.lock().unwrap().push(format!("accepted {path}"));
+                        }
+                    }
+                    let conns_ready = match ready.as_ref().and_then(|r| r.get(&at("conns"))) {
+                        Some(Value::Map(conns)) => conns.keys().cloned().collect(),
+                        _ => Vec::new(),
+                    };
+                    for id in conns_ready {
+                        let conn = net(&format!("tcp/conns/{id}"));
+                        match read(ns, &format!("{conn}/rx/65536"))? {
+                            Some(Value::Bytes(bytes)) if bytes.is_empty() => {
+                                write(ns, &conn, Value::Null)?;
+                                done += 1;
+                            }
+                            Some(Value::Bytes(bytes)) => {
+                                self.seen
+                                    .lock()
+                                    .unwrap()
+                                    .push(format!("echo {}", String::from_utf8_lossy(&bytes)));
+                                write(ns, &format!("{conn}/tx"), Value::Bytes(bytes))?;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if done == conns {
+                        break;
+                    }
+                    arm(ns, &net("tcp/ready/wait"), "net")?;
+                }
+                _ => {}
+            }
+        }
+        write(ns, "iso/shutdown/complete", Value::map())?;
+        Ok(())
+    }
+}
+
 /// Connects to `echo:7` over the switch (retrying until the server
 /// listens), sends `ping`, half-closes, and reads the echo to EOF.
 struct Client {
@@ -211,6 +284,7 @@ fn runtime_with(seen: &Seen, mode: TranscriptMode, effect_payloads: bool) -> Run
         "waiter",
         "namer",
         "prober",
+        "onewatch",
     ] {
         let seen = seen.clone();
         config.register_builtin(
@@ -227,6 +301,7 @@ fn runtime_with(seen: &Seen, mode: TranscriptMode, effect_payloads: bool) -> Run
                     "quitter" => Box::new(Quitter { seen }),
                     "waiter" => Box::new(Waiter { seen }),
                     "namer" => Box::new(Namer { seen }),
+                    "onewatch" => Box::new(OneWatchEcho { seen }),
                     _ => Box::new(Prober { seen }),
                 }
             }),
@@ -468,6 +543,33 @@ async fn blocks_reach_each_other_over_the_switch_by_name() {
     let def = r#"{
         "assembly": "pair",
         "blocks": {"client": "builtin:client", "echo": "builtin:echo"},
+        "public": "client",
+        "imports": {"net": "the network"},
+        "wiring": ["client:/services/network -> $net", "echo:/services/network -> $net"],
+        "config": {"echo": {"port": 7, "conns": 1}}
+    }"#;
+    run(
+        &runtime(&seen, TranscriptMode::Off),
+        def,
+        net_import(&grant(&[]), def),
+    )
+    .await;
+    let seen = seen.lock().unwrap().clone();
+    assert!(
+        seen.contains(&"client got ping from Some(String(\"echo:7\"))".to_string()),
+        "{seen:#?}"
+    );
+    assert!(seen.contains(&"echo ping".to_string()), "{seen:#?}");
+}
+
+/// One watch serves a server: an echo armed on `tcp/ready/wait` before it
+/// listens hears the client that retries until it is up, and its echo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_aggregate_watch_serves_a_retrying_client() {
+    let seen: Seen = Arc::default();
+    let def = r#"{
+        "assembly": "onewatch",
+        "blocks": {"client": "builtin:client", "echo": "builtin:onewatch"},
         "public": "client",
         "imports": {"net": "the network"},
         "wiring": ["client:/services/network -> $net", "echo:/services/network -> $net"],

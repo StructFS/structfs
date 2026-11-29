@@ -3,16 +3,164 @@
 //! and the datagram queue. Locks are held only for the duration of a check;
 //! every park goes through a [`Gate`], never with a lock held.
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use structfs_core_store::{DetachedFuture, Error, Value};
-use structfs_service::handles::{CancelToken, DuplexStream, Gate};
+use structfs_service::handles::{CancelToken, DuplexStream, Gate, StreamObserver, StreamReadiness};
 
-use crate::schema::{count, map, Endpoint};
+use crate::schema::{count, map, Endpoint, Kind};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A view's readiness bookkeeping, for the aggregate lenses: the handles
+/// that changed since they were last found to have nothing to do (the
+/// candidates), and the gate a parked `*/ready/wait` re-checks on. A lens
+/// examines only the candidates, so its cost follows what changed, not
+/// how many handles the view holds.
+#[derive(Default)]
+pub(crate) struct ReadySet {
+    pub gate: Gate,
+    candidates: Mutex<BTreeSet<(Kind, u64)>>,
+}
+
+impl ReadySet {
+    /// Handle `id` of `kind` changed: a candidate until examined.
+    pub fn mark(&self, kind: Kind, id: u64) {
+        lock(&self.candidates).insert((kind, id));
+        self.gate.notify();
+    }
+
+    /// The candidates, to examine (and prune) under the lock: a change
+    /// arriving meanwhile waits and re-marks after.
+    pub fn candidates(&self) -> MutexGuard<'_, BTreeSet<(Kind, u64)>> {
+        lock(&self.candidates)
+    }
+
+    /// Handle `id` of `kind` is closed: no longer a candidate.
+    pub fn forget(&self, kind: Kind, id: u64) {
+        lock(&self.candidates).remove(&(kind, id));
+    }
+
+    /// Every handle is closed (a release).
+    pub fn clear(&self) {
+        lock(&self.candidates).clear();
+    }
+}
+
+/// What a handle (and its stream) tells of every change: its own entry in
+/// its view's [`ReadySet`]. Held by the handle; the set weakly. Retired
+/// when the handle closes, so what a closed handle's stream still does
+/// (a peer's last writes, a parked read ending) marks nothing.
+pub(crate) struct Mark {
+    set: Weak<ReadySet>,
+    kind: Kind,
+    id: u64,
+    retired: std::sync::atomic::AtomicBool,
+}
+
+impl Mark {
+    pub fn new(set: &Arc<ReadySet>, kind: Kind, id: u64) -> Arc<Self> {
+        Arc::new(Self {
+            set: Arc::downgrade(set),
+            kind,
+            id,
+            retired: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The handle closed: mark nothing more, and leave the candidates.
+    fn retire(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(set) = self.set.upgrade() {
+            set.forget(self.kind, self.id);
+        }
+    }
+}
+
+impl StreamObserver for Mark {
+    fn changed(&self) {
+        if self.retired.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Some(set) = self.set.upgrade() {
+            set.mark(self.kind, self.id);
+        }
+    }
+}
+
+/// A handle's [`Mark`], once its view observes it.
+#[derive(Default)]
+struct Observer(OnceLock<Arc<Mark>>);
+
+impl Observer {
+    /// Set the mark (once) and tell it: whatever changed before it was
+    /// set is examined too.
+    fn set(&self, mark: Arc<Mark>) {
+        let _ = self.0.set(mark);
+        self.notify();
+    }
+
+    fn mark(&self) -> Option<&Arc<Mark>> {
+        self.0.get()
+    }
+
+    /// The handle closed (see [`Mark::retire`]).
+    fn retire(&self) {
+        if let Some(mark) = self.0.get() {
+            mark.retire();
+        }
+    }
+
+    fn notify(&self) {
+        if let Some(mark) = self.0.get() {
+            mark.changed();
+        }
+    }
+}
+
+/// What the aggregate lens reports a connection for (its `interest`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interest {
+    None,
+    Read,
+    Write,
+    Both,
+}
+
+impl Interest {
+    /// Parse an `interest` write: `read`, `write`, `both` or `none`.
+    pub fn from_value(value: &Value) -> Result<Self, Error> {
+        match value {
+            Value::String(s) if s == "read" => Ok(Self::Read),
+            Value::String(s) if s == "write" => Ok(Self::Write),
+            Value::String(s) if s == "both" => Ok(Self::Both),
+            Value::String(s) if s == "none" => Ok(Self::None),
+            _ => Err(Error::invalid_argument(format!(
+                "interest is read, write, both or none, not {value:?}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Both => "both",
+        }
+    }
+
+    fn read(self) -> bool {
+        matches!(self, Self::Read | Self::Both)
+    }
+
+    fn write(self) -> bool {
+        matches!(self, Self::Write | Self::Both)
+    }
 }
 
 /// A hook run once when a handle closes (unbinding a port, stopping a task).
@@ -46,7 +194,8 @@ pub(crate) struct Listener {
     pub published: bool,
     backlog: usize,
     queue: Mutex<Backlog>,
-    pub gate: Gate,
+    gate: Gate,
+    observer: Observer,
     cancel: CancelToken,
     closer: Mutex<Option<Closer>>,
 }
@@ -62,6 +211,7 @@ impl Listener {
                 closed: false,
             }),
             gate: Gate::new(),
+            observer: Observer::default(),
             cancel: CancelToken::new(),
             closer: Mutex::new(None),
         }
@@ -70,6 +220,28 @@ impl Listener {
     /// Run `closer` when the listener closes.
     pub fn on_close(&self, closer: Closer) {
         *lock(&self.closer) = Some(closer);
+    }
+
+    /// Notify `gate` of every change, as well as the listener's own.
+    pub fn observe(&self, mark: Arc<Mark>) {
+        self.observer.set(mark);
+    }
+
+    fn changed(&self) {
+        self.gate.notify();
+        self.observer.notify();
+    }
+
+    /// The aggregate lens entry: `{state, pending}` while an accept is
+    /// pending.
+    pub fn entry(&self) -> Option<Value> {
+        let pending = self.pending();
+        (pending > 0).then(|| {
+            map([
+                ("state", Value::from("listening")),
+                ("pending", count(pending)),
+            ])
+        })
     }
 
     /// Queue a connection for `accept`; handed back when the backlog is
@@ -81,7 +253,7 @@ impl Listener {
         }
         queue.pending.push_back(incoming);
         drop(queue);
-        self.gate.notify();
+        self.changed();
         Ok(())
     }
 
@@ -89,7 +261,7 @@ impl Listener {
     pub fn take(&self) -> Option<Incoming> {
         let taken = lock(&self.queue).pending.pop_front();
         if taken.is_some() {
-            self.gate.notify();
+            self.changed();
         }
         taken
     }
@@ -122,6 +294,7 @@ impl Listener {
     /// Close: refuse new connections, drop (reset) the pending ones, fail
     /// parked readiness, and run the closer. Idempotent.
     pub fn close(&self) {
+        self.observer.retire();
         let pending = {
             let mut queue = lock(&self.queue);
             queue.closed = true;
@@ -129,7 +302,7 @@ impl Listener {
         };
         drop(pending);
         self.cancel.cancel();
-        self.gate.notify();
+        self.changed();
         if let Some(closer) = lock(&self.closer).take() {
             closer();
         }
@@ -183,6 +356,20 @@ struct ConnState {
     closed: bool,
     options: BTreeMap<String, Value>,
     control: Option<Arc<dyn Control>>,
+    interest: Interest,
+    /// Whether the guest wrote the interest; until it does, a connecting
+    /// connection's is `write`, and `read` once it is first used.
+    explicit: bool,
+}
+
+impl ConnState {
+    /// The connection was used (`rx`, `tx`, `shutdown`): an implicit
+    /// connecting interest has served — its completion was seen.
+    fn used(&mut self) {
+        if !self.explicit && !matches!(self.phase, Phase::Connecting) {
+            self.interest = Interest::Read;
+        }
+    }
 }
 
 /// One TCP connection: the state machine `connecting` → `open` | `failed`,
@@ -190,11 +377,39 @@ struct ConnState {
 pub(crate) struct Conn {
     state: Mutex<ConnState>,
     gate: Gate,
+    observer: Observer,
     cancel: CancelToken,
 }
 
+/// The state an open connection's stream reads as.
+fn open_state(r: &StreamReadiness, shut: bool) -> &'static str {
+    if r.reset {
+        "reset"
+    } else if r.eof && shut {
+        "closed"
+    } else if r.eof {
+        "peer_closed"
+    } else if shut {
+        "half_closed"
+    } else {
+        "open"
+    }
+}
+
+/// A connection's aggregate lens entry.
+fn conn_entry(state: &str, readable: usize, room: usize) -> Value {
+    map([
+        ("state", Value::from(state)),
+        ("readable", count(readable)),
+        ("room", count(room)),
+    ])
+}
+
 impl Conn {
-    /// A connection whose connect is in progress.
+    /// A connection whose connect is in progress. Its interest is `write`
+    /// until it is first used once open (then `read`), unless the guest
+    /// sets one: the aggregate lens lists the connect's completion either
+    /// way, once.
     pub fn connecting(remote: String, options: BTreeMap<String, Value>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ConnState {
@@ -205,17 +420,102 @@ impl Conn {
                 closed: false,
                 options,
                 control: None,
+                interest: Interest::Write,
+                explicit: false,
             }),
             gate: Gate::new(),
+            observer: Observer::default(),
             cancel: CancelToken::new(),
         })
     }
 
-    /// An accepted connection.
+    /// An accepted connection; its interest is `read`.
     pub fn accepted(incoming: Incoming) -> Arc<Self> {
         let conn = Self::connecting(incoming.remote, crate::schema::default_options());
+        lock(&conn.state).interest = Interest::Read;
         conn.open(incoming.stream, incoming.local, None, incoming.control);
         conn
+    }
+
+    /// Tell `mark` of every change, the stream's included, as well as the
+    /// connection's own waiters.
+    pub fn observe(&self, mark: Arc<Mark>) {
+        // Set first: an `open` racing this sees the mark, or this sees the
+        // open stream (observing twice is a no-op).
+        self.observer.set(mark.clone());
+        if let Phase::Open(stream) = &lock(&self.state).phase {
+            stream.observe(&mark);
+        }
+    }
+
+    fn changed(&self) {
+        self.gate.notify();
+        self.observer.notify();
+    }
+
+    /// Set what the aggregate lens reports this connection for.
+    pub fn set_interest(&self, interest: Interest) {
+        {
+            let mut state = lock(&self.state);
+            state.interest = interest;
+            state.explicit = true;
+        }
+        self.changed();
+    }
+
+    /// Note a use; tell the view when it changed the interest.
+    fn use_it(&self) {
+        let changed = {
+            let mut state = lock(&self.state);
+            let before = state.interest;
+            state.used();
+            before != state.interest
+        };
+        if changed {
+            self.observer.notify();
+        }
+    }
+
+    /// The aggregate lens entry `{state, readable, room}`, when the
+    /// connection's interest is met — as its `ready/{read,write,both}`
+    /// would answer now: read for bytes, EOF or an end; write for room or
+    /// a closed transmit; either for a failure or a reset. A connection
+    /// still connecting, or with interest `none`, has none.
+    pub fn entry(&self) -> Option<Value> {
+        self.met()
+            .map(|(state, readable, room)| conn_entry(state, readable, room))
+    }
+
+    /// Whether the connection's interest is met (its [`entry`](Self::entry)
+    /// would be listed), without building it.
+    pub fn is_ready(&self) -> bool {
+        self.met().is_some()
+    }
+
+    /// `(state, readable, room)` when the interest is met.
+    fn met(&self) -> Option<(&'static str, usize, usize)> {
+        let state = lock(&self.state);
+        let (read, write) = (state.interest.read(), state.interest.write());
+        if !read && !write {
+            return None;
+        }
+        match &state.phase {
+            Phase::Connecting => None,
+            Phase::Failed(_) => Some(("failed", 0, 0)),
+            Phase::Open(stream) => {
+                let r = stream.readiness();
+                let met = r.closed
+                    || (read && (r.readable_bytes > 0 || r.eof))
+                    || (write && (r.writable_bytes > 0 || r.write_closed));
+                met.then(|| {
+                    (
+                        open_state(&r, state.shut),
+                        r.readable_bytes,
+                        r.writable_bytes,
+                    )
+                })
+            }
+        }
     }
 
     /// Complete a connect, at `local`, to `remote` when the transport knows
@@ -242,11 +542,14 @@ impl Conn {
                 let _ = control.set_option(key, value);
             }
         }
+        if let Some(mark) = self.observer.mark() {
+            stream.observe(mark);
+        }
         state.phase = Phase::Open(Arc::new(stream));
         state.local = Some(local);
         state.control = control;
         drop(state);
-        self.gate.notify();
+        self.changed();
     }
 
     /// Fail a connect in progress.
@@ -256,7 +559,7 @@ impl Conn {
             state.phase = Phase::Failed(reason);
         }
         drop(state);
-        self.gate.notify();
+        self.changed();
     }
 
     fn stream(&self) -> Result<Option<Arc<DuplexStream>>, Error> {
@@ -276,6 +579,7 @@ impl Conn {
         let mut node = BTreeMap::from([
             ("remote".to_string(), Value::from(state.remote.as_str())),
             ("options".to_string(), Value::Map(state.options.clone())),
+            ("interest".to_string(), Value::from(state.interest.as_str())),
         ]);
         if let Some(local) = &state.local {
             node.insert("local".into(), Value::from(local.as_str()));
@@ -288,18 +592,11 @@ impl Conn {
             }
             Phase::Open(stream) => {
                 let r = stream.readiness();
-                let name = if r.reset {
-                    "reset"
-                } else if r.eof && state.shut {
-                    "closed"
-                } else if r.eof {
-                    "peer_closed"
-                } else if state.shut {
-                    "half_closed"
-                } else {
-                    "open"
-                };
-                (name, r.readable_bytes, r.writable_bytes)
+                (
+                    open_state(&r, state.shut),
+                    r.readable_bytes,
+                    r.writable_bytes,
+                )
             }
         };
         node.insert("state".into(), Value::from(name));
@@ -313,6 +610,7 @@ impl Conn {
         if max == 0 {
             return Err(Error::invalid_argument("read size must be positive"));
         }
+        self.use_it();
         let Some(stream) = self.stream()? else {
             return Ok(None);
         };
@@ -323,6 +621,7 @@ impl Conn {
 
     /// `tx`: the whole chunk or nothing.
     pub fn tx(&self, bytes: &[u8]) -> Result<(), Error> {
+        self.use_it();
         if lock(&self.state).shut {
             return Err(Error::conflict("transmit after shutdown"));
         }
@@ -337,6 +636,7 @@ impl Conn {
 
     /// `shutdown`: half-close transmit. Idempotent once open.
     pub fn shutdown(&self) -> Result<(), Error> {
+        self.use_it();
         let Some(stream) = self.stream()? else {
             return Err(Error::conflict(
                 "cannot shut down a connection still connecting",
@@ -365,6 +665,7 @@ impl Conn {
     /// Close and release: transmit finishes gracefully (the peer drains,
     /// then reads EOF), receive is discarded, parked readiness fails.
     pub fn close(&self) {
+        self.observer.retire();
         let (stream, control) = {
             let mut state = lock(&self.state);
             state.closed = true;
@@ -379,7 +680,7 @@ impl Conn {
         }
         drop(control);
         self.cancel.cancel();
-        self.gate.notify();
+        self.changed();
     }
 
     /// Park until the connect completes, then for stream readiness.
@@ -422,6 +723,7 @@ pub(crate) trait Sender: Send + Sync {
 
 struct Inbox {
     datagrams: VecDeque<Datagram>,
+    bytes: usize,
     closed: bool,
 }
 
@@ -429,23 +731,35 @@ struct Inbox {
 pub(crate) struct Socket {
     pub local: String,
     capacity: usize,
+    byte_capacity: usize,
     inbox: Mutex<Inbox>,
     gate: Gate,
+    observer: Observer,
     cancel: CancelToken,
     pub sender: Arc<dyn Sender>,
     closer: Mutex<Option<Closer>>,
 }
 
 impl Socket {
-    pub fn new(local: String, capacity: usize, sender: Arc<dyn Sender>) -> Self {
+    /// A socket queueing at most `capacity` datagrams and `byte_capacity`
+    /// bytes of them ([`Limits`](crate::Limits)).
+    pub fn new(
+        local: String,
+        capacity: usize,
+        byte_capacity: usize,
+        sender: Arc<dyn Sender>,
+    ) -> Self {
         Self {
             local,
             capacity: capacity.max(1),
+            byte_capacity: byte_capacity.max(1),
             inbox: Mutex::new(Inbox {
                 datagrams: VecDeque::new(),
+                bytes: 0,
                 closed: false,
             }),
             gate: Gate::new(),
+            observer: Observer::default(),
             cancel: CancelToken::new(),
             sender,
             closer: Mutex::new(None),
@@ -456,24 +770,56 @@ impl Socket {
         *lock(&self.closer) = Some(closer);
     }
 
-    /// Queue a datagram; dropped (`false`) when the queue is full or closed.
+    /// Tell `mark` of every change, as well as the socket's own waiters.
+    pub fn observe(&self, mark: Arc<Mark>) {
+        self.observer.set(mark);
+    }
+
+    fn changed(&self) {
+        self.gate.notify();
+        self.observer.notify();
+    }
+
+    /// Queue a datagram; dropped (`false`) when the queue is full (by count
+    /// or bytes) or closed.
     pub fn deliver(&self, datagram: Datagram) -> bool {
         let mut inbox = lock(&self.inbox);
-        if inbox.closed || inbox.datagrams.len() >= self.capacity {
+        if inbox.closed
+            || inbox.datagrams.len() >= self.capacity
+            || inbox.bytes + datagram.bytes.len() > self.byte_capacity
+        {
             return false;
         }
+        inbox.bytes += datagram.bytes.len();
         inbox.datagrams.push_back(datagram);
         drop(inbox);
-        self.gate.notify();
+        self.changed();
         true
     }
 
     pub fn recv(&self) -> Option<Datagram> {
-        lock(&self.inbox).datagrams.pop_front()
+        let datagram = {
+            let mut inbox = lock(&self.inbox);
+            let datagram = inbox.datagrams.pop_front();
+            if let Some(datagram) = &datagram {
+                inbox.bytes -= datagram.bytes.len();
+            }
+            datagram
+        };
+        if datagram.is_some() {
+            self.observer.notify();
+        }
+        datagram
     }
 
     pub fn pending(&self) -> usize {
         lock(&self.inbox).datagrams.len()
+    }
+
+    /// The aggregate lens entry: `{pending}` while a datagram waits.
+    pub fn entry(&self) -> Option<Value> {
+        let pending = self.pending();
+        (pending > 0).then(|| map([("pending", count(pending))]))
     }
 
     pub async fn ready_read(&self) -> Result<(), Error> {
@@ -500,13 +846,15 @@ impl Socket {
     }
 
     pub fn close(&self) {
+        self.observer.retire();
         {
             let mut inbox = lock(&self.inbox);
             inbox.closed = true;
             inbox.datagrams.clear();
+            inbox.bytes = 0;
         }
         self.cancel.cancel();
-        self.gate.notify();
+        self.changed();
         if let Some(closer) = lock(&self.closer).take() {
             closer();
         }
@@ -629,6 +977,122 @@ mod tests {
         ));
     }
 
+    /// A connection's lens entry follows its interest, as its
+    /// `ready/{read,write,both}` would answer.
+    #[test]
+    fn lens_entries_follow_interest() {
+        for (text, interest) in [
+            ("read", Interest::Read),
+            ("write", Interest::Write),
+            ("both", Interest::Both),
+            ("none", Interest::None),
+        ] {
+            assert_eq!(Interest::from_value(&Value::from(text)).unwrap(), interest);
+            assert_eq!(interest.as_str(), text);
+        }
+        for bad in [Value::from("all"), Value::Null, Value::from(1i64)] {
+            assert!(matches!(
+                Interest::from_value(&bad),
+                Err(Error::InvalidArgument { .. })
+            ));
+        }
+        let set = Arc::new(ReadySet::default());
+        let conn = Conn::connecting("b:2".into(), crate::schema::default_options());
+        assert!(conn.entry().is_none(), "still connecting");
+        conn.observe(Mark::new(&set, Kind::Conn, 0));
+        set.candidates().clear();
+        let (ours, theirs) = DuplexStream::pair(4).unwrap();
+        conn.open(ours, "a:1".into(), None, None);
+        assert!(
+            set.candidates().contains(&(Kind::Conn, 0)),
+            "opening marks it"
+        );
+        let field = |entry: &Option<Value>, key: &str| {
+            entry
+                .as_ref()
+                .and_then(|e| e.get(&structfs_core_store::Path::parse(key).unwrap()))
+                .cloned()
+        };
+        // A connect's implicit interest is write: its completion is listed
+        // (room) until the connection is first used.
+        assert_eq!(field(&conn.entry(), "room"), Some(Value::Integer(4)));
+        assert_eq!(
+            conn.node().get(&structfs_core_store::path!("interest")),
+            Some(&Value::from("write"))
+        );
+        // The stream's changes mark it too.
+        set.candidates().clear();
+        theirs.try_write(b"!").unwrap();
+        assert!(
+            set.candidates().contains(&(Kind::Conn, 0)),
+            "an arrival marks it"
+        );
+        assert_eq!(conn.rx(1).unwrap().unwrap(), b"!");
+        assert_eq!(
+            conn.node().get(&structfs_core_store::path!("interest")),
+            Some(&Value::from("read")),
+            "once used, read"
+        );
+        assert!(conn.entry().is_none());
+        conn.set_interest(Interest::Read);
+        assert!(conn.entry().is_none() && !conn.is_ready());
+        theirs.try_write(b"hi").unwrap();
+        assert_eq!(field(&conn.entry(), "readable"), Some(Value::Integer(2)));
+        conn.set_interest(Interest::None);
+        assert!(conn.entry().is_none());
+        conn.set_interest(Interest::Write);
+        assert_eq!(field(&conn.entry(), "state"), Some(Value::from("open")));
+        assert_eq!(
+            conn.node().get(&structfs_core_store::path!("interest")),
+            Some(&Value::from("write"))
+        );
+        // A reset is listed whatever the interest (short of none).
+        conn.set_interest(Interest::Read);
+        assert!(conn.rx(8).unwrap().is_some());
+        drop(theirs);
+        assert_eq!(field(&conn.entry(), "state"), Some(Value::from("reset")));
+        // A failed connect is listed; an explicit interest stays.
+        let failed = Conn::connecting("b:2".into(), crate::schema::default_options());
+        failed.set_interest(Interest::Both);
+        failed.fail(Reason::Refused);
+        assert_eq!(field(&failed.entry(), "state"), Some(Value::from("failed")));
+        assert!(failed.rx(1).is_err());
+        assert_eq!(
+            failed.node().get(&structfs_core_store::path!("interest")),
+            Some(&Value::from("both"))
+        );
+
+        // Listeners and sockets: listed while something waits; a mark set
+        // late still sees what came before (it marks at once).
+        let listener = Listener::new("a:1".into(), false, 4);
+        assert!(listener.entry().is_none());
+        let (a, _keep) = DuplexStream::pair(4).unwrap();
+        assert!(listener.offer(incoming(a)).is_ok());
+        set.candidates().clear();
+        listener.observe(Mark::new(&set, Kind::Listener, 1));
+        assert!(set.candidates().contains(&(Kind::Listener, 1)));
+        assert_eq!(field(&listener.entry(), "pending"), Some(Value::Integer(1)));
+        let socket = Socket::new("a:1".into(), 4, 2, Arc::new(Quiet));
+        socket.observe(Mark::new(&set, Kind::Socket, 2));
+        assert!(socket.entry().is_none());
+        assert!(socket.deliver(Datagram {
+            from: "b:2".into(),
+            bytes: vec![1],
+        }));
+        assert!(
+            !socket.deliver(Datagram {
+                from: "b:2".into(),
+                bytes: vec![1, 2],
+            }),
+            "beyond the byte bound"
+        );
+        assert_eq!(field(&socket.entry(), "pending"), Some(Value::Integer(1)));
+        assert!(socket.recv().is_some() && socket.entry().is_none());
+        // A mark whose set is gone does nothing.
+        let orphan = Mark::new(&Arc::new(ReadySet::default()), Kind::Socket, 3);
+        orphan.changed();
+    }
+
     #[test]
     fn peers_see_eof_after_a_graceful_close() {
         let conn = Conn::connecting("b:2".into(), crate::schema::default_options());
@@ -692,7 +1156,7 @@ mod tests {
 
     #[test]
     fn a_socket_queues_boundedly_and_closes() {
-        let socket = Socket::new("a:1".into(), 1, Arc::new(Quiet));
+        let socket = Socket::new("a:1".into(), 1, 64, Arc::new(Quiet));
         let closed = Arc::new(AtomicUsize::new(0));
         let counter = closed.clone();
         socket.on_close(Box::new(move || {

@@ -32,7 +32,7 @@ mod store;
 
 pub mod conformance;
 
-pub use duplex::{DuplexStream, StreamReadiness, StreamStore};
+pub use duplex::{DuplexStream, StreamObserver, StreamReadiness, StreamStore};
 pub use gate::{CancelToken, Cancelled, Gate};
 #[cfg(feature = "runtime")]
 pub use store::JoinReport;
