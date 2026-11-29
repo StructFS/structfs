@@ -201,8 +201,9 @@ overridden by the network's `limits` and then each grant's (fields of
   `close()` ends both gracefully and ends a pending read cleanly; the
   block's close is `readable`'s end. **Always call `close()`** (or abort
   `writable`): a connection holds a backlog place and buffers until it
-  ends; an abandoned one is reset when collected (a FinalizationRegistry
-  backstop only). `whenListening(address, signal?)` resolves once a
+  ends; an abandoned one is reset when collected, even with a read
+  pending (a FinalizationRegistry backstop only: what the network keeps
+  reaches the page's handles weakly). `whenListening(address, signal?)` resolves once a
   connect would reach a listener (rejects for an address no grant
   publishes, or on abort).
 - **The channel.** The guest's worker is parked in `Atomics.wait` and so
@@ -235,7 +236,11 @@ overridden by the network's `limits` and then each grant's (fields of
   `write()` resolves exactly when a local one would. `close()` (a
   Promise, local and remote alike) comes in band after every write: every
   byte whose write resolved is delivered, the block reads EOF, receive
-  ends, and it resolves; `reset()` is immediate. Both work whoever holds
+  ends, and it resolves `"closed"`; `reset()` is immediate. Remotely,
+  close waits for the block to take every queued byte — a block that
+  stopped reading never does — so bound it: `close({deadlineMs})` or
+  `close({signal})` resets instead when that fires first, and resolves
+  `"reset"`. Both work whoever holds
   the streams' locks. Nothing depends on transferable streams, so every
   platform behaves alike. If the network worker dies, every pending call
   is refused, live connections' streams error, and every block's channel
@@ -246,15 +251,20 @@ overridden by the network's `limits` and then each grant's (fields of
   `namecode-parity.json`) — `meta`'s template keys, `docs/paths`, and
   names like `db.internal` in `resolve/{name}`.
 - **The bounded park is exactly once**: each operation is claimed
-  through a shared word — the server marks it running before it executes
-  anything, and a client whose answer has not come within
+  through one shared word holding `(seq << 2) | state` (seq wrapping at
+  2^30), so every compare-and-swap names its operation — a server late to
+  one can never claim the next. The server marks it running before it
+  executes anything, and a client whose answer has not come within
   `network.answerMs` (on `WorkerHost.start`, 30 s by default) marks it
   abandoned. An abandoned operation never runs and answers `overloaded`
   having done nothing (no duplicated `tx`, no orphan listener, no lost
   `rx`); one the server already started (a parked `ready` read) is waited
-  for however long it takes. Answers carry sequence numbers, so nothing
-  stale is read. Only a closed channel makes every later operation
-  unavailable.
+  for however long it takes. A server that fails after claiming one
+  answers `cancelled` "operation cancelled": it may have run, so its
+  outcome is unknown (as natively when a scope cancels in-flight work),
+  and it is not the retryable `overloaded`. Answers carry sequence
+  numbers, so nothing stale is read. Only a closed channel makes every
+  later operation unavailable.
 - **Bytes need a byte-capable codec**: `rx` answers Bytes, which plain
   JSON cannot carry (a codec `unsupported_value`, as natively); a
   networked guest declares `application/vnd.structfs.value+json;version=1`

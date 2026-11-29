@@ -8,11 +8,13 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { Worker } from "node:worker_threads";
 
 import { createBlockStore } from "../block-store.ts";
 import { ByteRing, createRing } from "../byte-ring.ts";
-import { CLAIM, createClaim, NetClient } from "../net-client.ts";
+import { CLAIM, claimOf, claimToRun, claimWord, createClaim, NetClient, SEQ_LIMIT } from "../net-client.ts";
 import { BrowserNetwork, NetServer, watchError, type NetRequest } from "../net-grant.ts";
 import { RemoteNetwork } from "../net-worker.ts";
 import { status, StoreError } from "../structfs-host.ts";
@@ -22,6 +24,10 @@ import { WorkerHost, type WorkerHostOptions } from "../worker-host.ts";
 const fixture = (name: string): Promise<Buffer> => readFile(new URL(`./fixtures/${name}`, import.meta.url));
 
 const map = (o: Record<string, unknown>): unknown => o;
+
+// The backstop tests collect garbage on demand.
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as () => void;
 
 test("a block reads its policy as the native union merges it", () => {
   const network = new BrowserNetwork();
@@ -426,7 +432,7 @@ test("a timed-out operation the server had not started never runs", async () => 
   const client = new NetClient(new ByteRing(ring), (r) => requests.push(r), claim, 20);
   // The server is busy: the client gives up first and answers overloaded.
   assert.throws(() => client.write("tcp/listen", { port: 7 }), /store temporarily unavailable/);
-  assert.equal(new Int32Array(claim)[1], CLAIM.ABANDONED);
+  assert.deepEqual(claimOf(new Int32Array(claim)[0] ?? 0), { seq: 1, state: CLAIM.ABANDONED });
   // When the request reaches the server, it is skipped: no listener, no answer.
   const server = new NetServer(view, new ByteRing(ring), () => {}, claim);
   server.handle(requests[0] as NetRequest);
@@ -449,8 +455,9 @@ test("a timed-out operation the server had started is waited for, and answered o
      const { ring, claim, body } = workerData;
      const word = new Int32Array(claim);
      parentPort.postMessage("ready");
-     while (Atomics.load(word, 1) !== 1) Atomics.wait(word, 1, 0, 1);
-     Atomics.compareExchange(word, 1, 1, 2);
+     // Operation 1 pending is (1 << 2) | 1; running, (1 << 2) | 2.
+     while (Atomics.load(word, 0) !== 5) Atomics.wait(word, 0, 0, 1);
+     Atomics.compareExchange(word, 0, 5, 6);
      setTimeout(() => {
        const out = new Uint8Array(4 + body.length);
        new DataView(out.buffer).setUint32(0, body.length, true);
@@ -462,8 +469,92 @@ test("a timed-out operation the server had started is waited for, and answered o
   await new Promise((resolve) => worker.once("message", resolve));
   const client = new NetClient(new ByteRing(ring), () => {}, claim, 50);
   assert.equal(client.write("tcp/listen", { port: 7 }), "done");
-  assert.equal(new Int32Array(claim)[1], CLAIM.RUNNING, "the client did not abandon a running operation");
+  assert.deepEqual(
+    claimOf(new Int32Array(claim)[0] ?? 0),
+    { seq: 1, state: CLAIM.RUNNING },
+    "the client did not abandon a running operation",
+  );
   await worker.terminate();
+});
+
+test("sequence numbers wrap at 2^30, every operation still claimed and answered", async () => {
+  // A real server on another thread (the client parks while it answers).
+  const ring = createRing(4096);
+  const claim = createClaim();
+  const module = (name: string): string => JSON.stringify(new URL(`../${name}`, import.meta.url).href);
+  const worker = new Worker(
+    `import { ByteRing } from ${module("byte-ring.ts")};
+     import { BrowserNetwork, NetServer } from ${module("net-grant.ts")};
+     import { parentPort, workerData } from "node:worker_threads";
+     const { ring, claim } = workerData;
+     const server = new NetServer(new BrowserNetwork().view("web"), new ByteRing(ring), () => {}, claim);
+     parentPort.on("message", (request) => server.handle(request));
+     parentPort.postMessage("ready");`,
+    { eval: true, workerData: { ring, claim } },
+  );
+  await new Promise((resolve) => worker.once("message", resolve));
+  const seqs: number[] = [];
+  const client = new NetClient(
+    new ByteRing(ring),
+    (request) => {
+      if (request.type === "net") seqs.push(request.seq);
+      worker.postMessage(request);
+    },
+    claim,
+    5000,
+    SEQ_LIMIT - 2,
+  );
+  for (let i = 0; i < 4; i += 1) assert.deepEqual(client.read("tcp/listeners"), {});
+  assert.deepEqual(seqs, [SEQ_LIMIT - 1, 0, 1, 2]);
+  assert.deepEqual(claimOf(new Int32Array(claim)[0] ?? 0), { seq: 2, state: CLAIM.RUNNING });
+  // The top sequence number packs into the word's sign bit, and back.
+  assert.deepEqual(claimOf(claimWord(SEQ_LIMIT - 1, CLAIM.ABANDONED)), { seq: SEQ_LIMIT - 1, state: CLAIM.ABANDONED });
+  await worker.terminate();
+});
+
+test("a stale server's claim never lands on the next operation", () => {
+  const claim = createClaim();
+  const word = new Int32Array(claim);
+  const stale: boolean[] = [];
+  const client = new NetClient(
+    new ByteRing(createRing(1024)),
+    (request) => {
+      // A server only now reaching operation 1, after operation 2 was
+      // posted: its claim fails, and leaves operation 2 pending.
+      if (request.type === "net" && request.seq === 2) {
+        stale.push(claimToRun(claim, 1));
+        assert.equal(word[0], claimWord(2, CLAIM.PENDING));
+      }
+    },
+    claim,
+    10,
+  );
+  // Operation 1 times out unstarted: abandoned.
+  assert.throws(() => client.read("x"), /store temporarily unavailable/);
+  assert.equal(word[0], claimWord(1, CLAIM.ABANDONED));
+  assert.throws(() => client.read("x"), /store temporarily unavailable/);
+  assert.deepEqual(stale, [false]);
+  assert.equal(word[0], claimWord(2, CLAIM.ABANDONED), "operation 2 was never claimed");
+  assert.equal(claimToRun(claim, 2), false, "nor can it be, once abandoned");
+});
+
+test("a server failing after its claim reports the outcome unknown: cancelled", async () => {
+  const ring = new ByteRing(createRing(4096));
+  const claim = createClaim();
+  Atomics.store(new Int32Array(claim), 0, claimWord(1, CLAIM.PENDING));
+  // Sending the answer fails: the operation ran, its answer is lost.
+  ring.waitRoom = () => Promise.reject(new Error("lost"));
+  const server = new NetServer(new BrowserNetwork().view("web"), ring, () => {}, claim);
+  server.handle({ type: "net", seq: 1, op: "write", path: "tcp/listen", data: '["structfs-value",1,["map",[["port",["int","7"]]]]]' });
+  while (ring.available() < 4) await new Promise((r) => setTimeout(r, 1));
+  const head = ring.tryRead(4) as Uint8Array;
+  const answer = decodeValueJsonBytes(ring.tryRead(new DataView(head.buffer).getUint32(0, true)) as Uint8Array) as {
+    error: { code: number; message: string };
+    seq: number;
+  };
+  assert.equal(answer.seq, 1);
+  assert.equal(answer.error.code, status.CANCELLED);
+  assert.equal(answer.error.message, "operation cancelled");
 });
 
 const probe = await fixture("net-probe.wasm");
@@ -602,8 +693,7 @@ async function driven(
   let seq = 0;
   const ask = async (request: Record<string, unknown>): Promise<unknown> => {
     seq += 1;
-    Atomics.store(word, 0, seq);
-    Atomics.store(word, 1, CLAIM.PENDING);
+    Atomics.store(word, 0, claimWord(seq, CLAIM.PENDING));
     port.postMessage({ type: "net", seq, ...request });
     for (;;) {
       if (reader.available() >= 4) {
@@ -639,6 +729,77 @@ test("a remote connection carries bytes both ways; reset is immediate", async (t
   page.reset();
   await ask({ op: "read", path: "tcp/conns/0/ready/read" });
   assert.equal((await ask({ op: "read", path: "tcp/conns/0/state" }) as { ok: string }).ok, "reset");
+  detach();
+});
+
+/// Collect garbage until `done()` holds (finalizers run after a turn).
+async function collectUntil(done: () => Promise<boolean> | boolean): Promise<boolean> {
+  for (let i = 0; i < 100; i += 1) {
+    if (await done()) return true;
+    gc();
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  return false;
+}
+
+test("a page connection dropped unended is reset once collected, here and across a worker", async (t) => {
+  // Here: dropped with a read pending (a stream pulls at once), which
+  // parks on the duplex the fabric keeps.
+  const network = new BrowserNetwork();
+  const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] });
+  web.write("tcp/listen", map({ port: 80 }));
+  const accepted = web.wait("tcp/listeners/0/ready");
+  (() => {
+    network.connect(8080);
+  })();
+  await accepted;
+  web.read("tcp/listeners/0/accept");
+  assert.ok(await collectUntil(() => web.read("tcp/conns/0/state") === "reset"), "the local backstop fired");
+
+  // Across a worker: the open port and its pending pull keep only the
+  // link, never the token.
+  const worker = new Worker(new URL("../net-worker.ts", import.meta.url), { workerData: "structfs-network" });
+  t.after(async () => {
+    await worker.terminate();
+  });
+  const remote = new RemoteNetwork(worker);
+  const { ask, detach } = await driven(remote, "srv", 83);
+  await ask({ op: "write", path: "tcp/listen", data: '["structfs-value",1,["map",[["port",["int","83"]]]]]' });
+  await (async () => {
+    await remote.connect(8083);
+  })();
+  await ask({ op: "read", path: "tcp/listeners/0/accept" });
+  const state = async (): Promise<boolean> =>
+    ((await ask({ op: "read", path: "tcp/conns/0/state" })) as { ok: string }).ok === "reset";
+  assert.ok(await collectUntil(state), "the remote backstop fired");
+  detach();
+});
+
+test("a remote close waits for the block to take its bytes, bounded by a deadline or a signal", async (t) => {
+  const worker = new Worker(new URL("../net-worker.ts", import.meta.url), { workerData: "structfs-network" });
+  t.after(async () => {
+    await worker.terminate();
+  });
+  const remote = new RemoteNetwork(worker, { limits: { stream_capacity: 8 } });
+  const { ask, detach } = await driven(remote, "srv", 84);
+  await ask({ op: "write", path: "tcp/listen", data: '["structfs-value",1,["map",[["port",["int","84"]]]]]' });
+  // Nothing queued: a close completes.
+  const quiet = await remote.connect(8084);
+  assert.equal(await quiet.close({ deadlineMs: 5000 }), "closed");
+  // More than the block's buffer, and the block never reads: the close
+  // cannot finish, and the deadline resets instead.
+  const stuck = await remote.connect(8084);
+  const writing = stuck.writable.getWriter().write(new Uint8Array(64)).catch(() => "failed");
+  assert.equal(await stuck.close({ deadlineMs: 50 }), "reset");
+  assert.equal(await writing, "failed");
+  assert.equal(await stuck.close(), "reset", "and stays so");
+  // An aborted signal resets at once.
+  const aborted = await remote.connect(8084);
+  assert.equal(await aborted.close({ signal: AbortSignal.abort() }), "reset");
+  await ask({ op: "read", path: "tcp/listeners/0/accept" });
+  await ask({ op: "read", path: "tcp/listeners/0/accept" });
+  await ask({ op: "read", path: "tcp/listeners/0/accept" });
+  assert.equal(((await ask({ op: "read", path: "tcp/conns/1/state" })) as { ok: string }).ok, "reset");
   detach();
 });
 

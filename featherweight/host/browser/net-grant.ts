@@ -364,10 +364,23 @@ export interface PageConnection {
   readonly remote: string;
   /// End both directions gracefully: writes stop, every write that
   /// resolved is delivered (the block drains it, then reads EOF), then
-  /// receive ends. Resolves once the network side has done so.
-  close(): Promise<void>;
+  /// receive ends. Resolves once the network side has done so: at once
+  /// here, where accepted bytes already sit in the block's buffer; across a
+  /// network worker (net-worker.ts), only once the block has taken every
+  /// queued byte — which a block that stopped reading never does. Give a
+  /// `signal` or `deadlineMs` to bound that: when it fires first, the
+  /// connection is reset instead, and the promise resolves `"reset"`.
+  close(options?: CloseOptions): Promise<"closed" | "reset">;
   /// End both directions at once: the block's side reads `reset`.
   reset(): void;
+}
+
+/// Bounds on a graceful `PageConnection.close`.
+export interface CloseOptions {
+  /// Reset instead, once aborted.
+  signal?: AbortSignal;
+  /// Reset instead, after this many milliseconds.
+  deadlineMs?: number;
 }
 
 /// Resets connections the page dropped without closing.
@@ -375,6 +388,24 @@ const abandoned =
   typeof FinalizationRegistry === "function"
     ? new FinalizationRegistry<Duplex>((duplex) => duplex.close())
     : undefined;
+
+/// `f`, reached only weakly: for a callback something long-lived (a port,
+/// a duplex's observers) must hold, while only the page's own handles keep
+/// `f` itself — so the backstop's token stays collectable. (Created in a
+/// scope of its own: a closure keeps its whole scope alive.)
+export function weakly<A extends unknown[]>(f: (...args: A) => void): (...args: A) => void {
+  if (typeof WeakRef !== "function") return f;
+  const ref = new WeakRef(f);
+  return (...args: A) => ref.deref()?.(...args);
+}
+
+/// A duplex's change gate for its page end, observed from a scope that
+/// holds nothing else (the duplex keeps its observer for life).
+function pageGate(duplex: Duplex): Changes {
+  const gate = new Changes();
+  duplex.observe(() => gate.notify());
+  return gate;
+}
 
 /// Options for a `BrowserNetwork`.
 export interface BrowserNetworkOptions {
@@ -536,20 +567,26 @@ export class BrowserNetwork {
 
 function pageConnection(duplex: Duplex, local: string, remote: string): PageConnection {
   // The page's end has its own gate: only its stream's changes wake it.
-  const gate = new Changes();
-  duplex.observe(() => gate.notify());
-  const changed = (): Promise<void> =>
-    new Promise((resolve) => {
-      const stop = gate.subscribe(() => {
-        stop();
-        resolve();
-      });
-    });
-  let ended = false;
+  // The duplex holds the gate, and the gate its waiters only weakly: what
+  // the fabric keeps never reaches the token below.
+  const gate = pageGate(duplex);
   // The backstop's token: every stream callback and `close` hold it, so
   // it is collectable only once the connection object and both streams
-  // are — never while any of them is still in use.
-  const token = { ended: false };
+  // are — never while any of them is still in use. It holds the pending
+  // waiters the gate reaches weakly.
+  const token = { ended: false, waiting: new Set<() => void>() };
+  const changed = (): Promise<void> =>
+    new Promise((resolve) => {
+      let stop = (): void => {};
+      const wake = (): void => {
+        token.waiting.delete(wake);
+        stop();
+        resolve();
+      };
+      token.waiting.add(wake);
+      stop = gate.subscribe(weakly(wake));
+    });
+  let ended = false;
   const end = (): void => {
     ended = true;
     token.ended = true;
@@ -615,7 +652,7 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
     close: () => {
       end();
       duplex.finish();
-      return Promise.resolve();
+      return Promise.resolve("closed");
     },
     reset: () => {
       end();
@@ -775,9 +812,13 @@ export class NetServer {
   }
 
   /// Something failed outside any answer: the worker must not wait on.
+  /// By then the operation was claimed, so it may have run: its outcome is
+  /// unknown, which is `cancelled` (as natively, when a scope cancels
+  /// in-flight work), never the retryable `overloaded` that promises
+  /// nothing happened.
   private fail(seq: number): void {
     try {
-      this.ring.writeAll(frame(errorAnswer(new StoreError(status.OVERLOADED, "store temporarily unavailable")), seq));
+      this.ring.writeAll(frame(errorAnswer(new StoreError(status.CANCELLED, "operation cancelled")), seq));
     } catch {
       this.ring.close();
     }

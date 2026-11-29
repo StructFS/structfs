@@ -1310,27 +1310,93 @@ async fn the_network_scenarios_are_current() {
     if !fixtures_present() {
         return;
     }
-    // A port picked free can be taken before it is bound: one retry.
-    let expected = std::fs::read_to_string(native_fixture("net-scenarios.jsonl")).ok();
-    if expected.as_deref() != Some(scenario_answers().await.as_str()) {
-        eprintln!("the scenarios differed once; retrying with other ports");
-    } else {
-        assert_eq!(
-            std::fs::read_to_string(native_fixture("net-scenarios-ops.json")).ok(),
-            Some(scenario_ops_json()),
-            "net-scenarios-ops.json is stale: regenerate it (see this file's docs)"
-        );
-        return;
-    }
     assert_eq!(
         std::fs::read_to_string(native_fixture("net-scenarios-ops.json")).ok(),
         Some(scenario_ops_json()),
         "net-scenarios-ops.json is stale: regenerate it (see this file's docs)"
     );
+    let expected = std::fs::read_to_string(native_fixture("net-scenarios.jsonl"))
+        .expect("net-scenarios.jsonl: regenerate it");
+    let got = scenario_answers().await;
+    let Some((line, want, have)) = first_difference(&expected, &got) else {
+        return;
+    };
+    // A port picked free can be taken before it is bound: that one
+    // mismatch earns a retry with other ports; any other fails at once.
+    assert!(
+        bind_raced(&want, &have),
+        "net-scenarios.jsonl is not what the crate answers (regenerate it); \
+         first difference at line {line}:\n  recorded: {want}\n  answered: {have}"
+    );
+    eprintln!("a scenario port was taken before it was bound; retrying with other ports");
+    let got = scenario_answers().await;
+    if let Some((line, want, have)) = first_difference(&expected, &got) {
+        panic!(
+            "net-scenarios.jsonl is not what the crate answers (regenerate it); \
+             first difference at line {line}:\n  recorded: {want}\n  answered: {have}"
+        );
+    }
+}
+
+/// The first line (1-based) where `want` and `got` differ, with both lines
+/// (empty past an end).
+fn first_difference(want: &str, got: &str) -> Option<(usize, String, String)> {
+    let (mut w, mut g) = (want.lines(), got.lines());
+    for line in 1.. {
+        match (w.next(), g.next()) {
+            (None, None) => return None,
+            (a, b) if a == b => continue,
+            (a, b) => {
+                let text = |l: Option<&str>| l.unwrap_or_default().to_string();
+                return Some((line, text(a), text(b)));
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// Whether a recorded success became a bind finding its host port in use
+/// (`Conflict`, "address in use") — the run's port race, not a change.
+fn bind_raced(want: &str, have: &str) -> bool {
+    let parse = |line: &str| serde_json::from_str::<serde_json::Value>(line).ok();
+    let (Some(want), Some(have)) = (parse(want), parse(have)) else {
+        return false;
+    };
+    let conflict = have.pointer("/answer/failed/kind").and_then(|k| k.as_str()) == Some("conflict");
+    let in_use = have
+        .pointer("/answer/failed/message")
+        .and_then(|m| m.as_str())
+        .is_none_or(|m| m.to_ascii_lowercase().contains("in use"));
+    want.get("op") == Some(&serde_json::Value::from("write"))
+        && want.pointer("/answer/wrote").is_some()
+        && want.get("path") == have.get("path")
+        && conflict
+        && in_use
+}
+
+#[test]
+fn only_a_bind_port_race_earns_a_scenario_retry() {
+    let wrote =
+        r#"{"answer":{"wrote":"tcp/listeners/0"},"op":"write","path":"tcp/listen","view":"a"}"#;
+    let in_use = r#"{"answer":{"failed":{"kind":"conflict","message":"Address already in use (os error 48)"}},"op":"write","path":"tcp/listen","view":"a"}"#;
+    let other = r#"{"answer":{"failed":{"kind":"conflict","message":"name taken"}},"op":"write","path":"tcp/listen","view":"a"}"#;
+    let refused =
+        r#"{"answer":{"failed":{"kind":"refused"}},"op":"write","path":"tcp/listen","view":"a"}"#;
+    assert!(bind_raced(wrote, in_use));
+    assert!(!bind_raced(wrote, other));
+    assert!(!bind_raced(wrote, refused));
+    assert!(
+        !bind_raced(in_use, wrote),
+        "a recorded failure is never the race"
+    );
+    assert_eq!(first_difference("a\nb\n", "a\nb\n"), None);
     assert_eq!(
-        std::fs::read_to_string(native_fixture("net-scenarios.jsonl")).ok(),
-        Some(scenario_answers().await),
-        "net-scenarios.jsonl is not what the crate answers: regenerate it"
+        first_difference("a\nb\n", "a\nc\n"),
+        Some((2, "b".into(), "c".into()))
+    );
+    assert_eq!(
+        first_difference("a\n", "a\nb\n"),
+        Some((2, String::new(), "b".into()))
     );
 }
 

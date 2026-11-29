@@ -456,11 +456,21 @@ change observable behaviour.
   the network worker (streams locked or not), fall back to a MessagePort
   where streams cannot transfer, and a dead network worker refuses pending
   calls and closes every block's channel; the channel's answers carry
-  sequence numbers and each operation is claimed through a shared word,
-  so a timeout (`network.answerMs`) fails only an operation the server
-  never started, which then never runs; remote page connections cross
+  sequence numbers and each operation is claimed through one shared word
+  holding `(seq << 2) | state` (seq wrapping at 2^30, so no transition can
+  land on another operation's state), so a timeout (`network.answerMs`)
+  fails only an operation the server never started, which then never
+  runs, and a server failing after its claim answers `cancelled` (outcome
+  unknown), never the retryable `overloaded`; `WorkerInit.netClaim` is
+  required with `net`; remote page connections cross
   one ordered MessagePort each, so a resolved write is delivered and
-  `close()` (now a Promise) ends in band. Pinned by
+  `close()` (now a Promise of `"closed"` or `"reset"`) ends in band —
+  remotely it waits for the block to take every queued byte, so it takes
+  a `signal` or `deadlineMs` that falls back to a reset. The collection
+  backstop now fires with a read pending, locally and remotely: what the
+  duplex or the open port keeps reaches the page's handles only weakly.
+  The scenario check retries only a bind that found its port in use,
+  and reports any other difference at once. Pinned by
   `net-parity.jsonl` (a 290-operation script run against the crate),
   `net-scenarios.jsonl` (parked waits, teardown, exhaustion, and views
   built as `fw` builds them), the networked `net-probe.wat`'s native

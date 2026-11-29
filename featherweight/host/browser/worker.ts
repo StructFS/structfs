@@ -19,7 +19,7 @@
 import { createBlockStore, type BlockStoreConfig } from "./block-store.ts";
 import { ByteRing } from "./byte-ring.ts";
 import { ChannelReceiver } from "./channel.ts";
-import { createClaim, NetClient } from "./net-client.ts";
+import { NetClient } from "./net-client.ts";
 import type { NetRequest } from "./net-grant.ts";
 import type { LineFormat } from "./transcript.ts";
 import { type SessionEvent } from "./session.ts";
@@ -58,7 +58,7 @@ export interface WorkerInit {
   /// How long a network answer (or its `parked` notice) may take before
   /// that operation alone answers `overloaded` (net-client.ts; 30 s).
   netAnswerMs?: number;
-  /// With `net`: the channel's claim word (net-client.ts).
+  /// With `net`, required: the channel's claim word (net-client.ts).
   netClaim?: SharedArrayBuffer;
   /// With `record`: keep effect payloads; the recorded line format.
   recordEffects?: boolean;
@@ -134,7 +134,10 @@ onMessage(async (init) => {
       const port = init.netPort;
       const send = (request: NetRequest): void =>
         port === undefined ? post({ type: "net", request }) : port.postMessage(request);
-      const client = new NetClient(new ByteRing(init.net), send, init.netClaim ?? createClaim(), init.netAnswerMs);
+      if (init.netClaim === undefined) {
+        throw new Error("a network channel needs its claim word (WorkerInit.netClaim)");
+      }
+      const client = new NetClient(new ByteRing(init.net), send, init.netClaim, init.netAnswerMs);
       config.network = {
         store: client,
         watch: (id, path, at) => send({ type: "watch", id, path, at }),

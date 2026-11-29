@@ -7,7 +7,9 @@
 // nothing else ever parks.
 //
 // Exactly once, honestly bounded. Each operation is *claimed* through a
-// shared word (`createClaim`): the client marks it pending; the server
+// shared word (`createClaim`) holding `(seq << 2) | state`, seq wrapping
+// at 2^30, so every compare-and-swap names its operation and a stale
+// server's claim fails against the next one: the client marks it pending; the server
 // marks it running before it executes anything (and skips it if it is not
 // pending); a client whose answer has not come within `answerMs` marks it
 // abandoned — if the server has not started it, it never will, and the
@@ -30,19 +32,35 @@ import { decodeValueJsonBytes, encodeValueJson } from "./value-json.ts";
 /// How long the server may take to start an operation, by default.
 export const ANSWER_MS = 30_000;
 
-/// The claim word's states (index 1; index 0 holds the operation's seq).
+/// The claim's states. One Int32 word holds `(seq << 2) | state`, so every
+/// transition names the operation it is for: a server's claim on a stale
+/// operation can never land on the next one's state.
 export const CLAIM = { IDLE: 0, PENDING: 1, RUNNING: 2, ABANDONED: 3 } as const;
+
+/// Sequence numbers wrap here (30 bits; with the 2 state bits, one word).
+export const SEQ_LIMIT = 2 ** 30;
+
+/// The claim word for operation `seq` in `state`.
+export const claimWord = (seq: number, state: number): number => ((seq << 2) | state) | 0;
+
+/// The operation and state a claim word holds.
+export const claimOf = (word: number): { seq: number; state: number } => ({
+  seq: (word >>> 2) & (SEQ_LIMIT - 1),
+  state: word & 3,
+});
 
 /// A channel's claim word, shared by its client and its server.
 export function createClaim(): SharedArrayBuffer {
-  return new SharedArrayBuffer(8);
+  return new SharedArrayBuffer(4);
 }
 
-/// The server's half: may operation `seq` run? (Marks it running when so.)
+/// The server's half: may operation `seq` run? (Marks it running when so,
+/// in one step: only if the word still says this very operation is
+/// pending.)
 export function claimToRun(claim: SharedArrayBuffer, seq: number): boolean {
   const word = new Int32Array(claim);
-  if (Atomics.load(word, 0) !== seq) return false;
-  return Atomics.compareExchange(word, 1, CLAIM.PENDING, CLAIM.RUNNING) === CLAIM.PENDING;
+  const pending = claimWord(seq, CLAIM.PENDING);
+  return Atomics.compareExchange(word, 0, pending, claimWord(seq, CLAIM.RUNNING)) === pending;
 }
 
 const unavailable = (): StoreError => new StoreError(status.OVERLOADED, "store temporarily unavailable");
@@ -57,11 +75,20 @@ export class NetClient implements HostStore {
   /// The sequence number of the operation in flight.
   private seq = 0;
 
-  constructor(ring: ByteRing, post: (request: NetRequest) => void, claim: SharedArrayBuffer, answerMs = ANSWER_MS) {
+  /// `firstSeq` is where the operations' numbers start (tests: near the
+  /// wrap).
+  constructor(
+    ring: ByteRing,
+    post: (request: NetRequest) => void,
+    claim: SharedArrayBuffer,
+    answerMs = ANSWER_MS,
+    firstSeq = 0,
+  ) {
     this.ring = ring;
     this.post = post;
     this.claim = new Int32Array(claim);
     this.answerMs = answerMs;
+    this.seq = firstSeq % SEQ_LIMIT;
   }
 
   /// The next frame of the operation in flight, by `deadline` (unbounded
@@ -101,9 +128,10 @@ export class NetClient implements HostStore {
   private answer(): StoreValue | undefined {
     let answer = this.frame(performance.now() + this.answerMs);
     if (answer === undefined) {
-      const was = Atomics.compareExchange(this.claim, 1, CLAIM.PENDING, CLAIM.ABANDONED);
+      const pending = claimWord(this.seq, CLAIM.PENDING);
+      const was = Atomics.compareExchange(this.claim, 0, pending, claimWord(this.seq, CLAIM.ABANDONED));
       // Not started, and now never will be: nothing happened.
-      if (was === CLAIM.PENDING) throw unavailable();
+      if (was === pending) throw unavailable();
       answer = this.frame(undefined);
     }
     if (answer === undefined) throw unavailable();
@@ -117,9 +145,8 @@ export class NetClient implements HostStore {
     request: { op: "read"; path: string } | { op: "write"; path: string; data: string } | { op: "resume" },
   ): StoreValue | undefined {
     if (this.broken) throw unavailable();
-    this.seq += 1;
-    Atomics.store(this.claim, 0, this.seq);
-    Atomics.store(this.claim, 1, CLAIM.PENDING);
+    this.seq = (this.seq + 1) % SEQ_LIMIT;
+    Atomics.store(this.claim, 0, claimWord(this.seq, CLAIM.PENDING));
     this.post({ type: "net", seq: this.seq, ...request });
     return this.answer();
   }

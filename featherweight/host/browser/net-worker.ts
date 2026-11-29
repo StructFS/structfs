@@ -33,7 +33,9 @@ import { ByteRing } from "./byte-ring.ts";
 import {
   BrowserNetwork,
   NetServer,
+  weakly,
   type BrowserNetworkOptions,
+  type CloseOptions,
   type NetRequest,
   type NetworkGrant,
   type PageConnection,
@@ -171,7 +173,7 @@ export function serveNetwork(scope: PortLike): void {
   const pending = new Map<number, AbortController>();
   /// Live page connections by call id; an entry leaves once its
   /// connection has ended both ways, or was reset.
-  const connections = new Map<number, PageConnection>();
+  const connections = new Map<number, { connection: PageConnection; port: { close(): void } }>();
   const reply = (message: Reply, transfer?: unknown[]): void => scope.postMessage(message, transfer);
   listen(scope, (data) => {
     const command = data as Command;
@@ -211,8 +213,8 @@ export function serveNetwork(scope: PortLike): void {
           reply({ type: "connected", call: command.call, error: failure(error) });
           return;
         }
-        connections.set(command.call, connection);
         const channel = new MessageChannel();
+        connections.set(command.call, { connection, port: channel.port1 });
         servePort(channel.port1 as unknown as PortLike, connection, () => {
           connections.delete(command.call);
           channel.port1.close();
@@ -225,8 +227,10 @@ export function serveNetwork(scope: PortLike): void {
       }
       case "reset": {
         // The page's backstop: a connection it dropped without ending.
-        connections.get(command.call)?.reset();
+        const live = connections.get(command.call);
         connections.delete(command.call);
+        live?.connection.reset();
+        live?.port.close();
         return;
       }
       case "whenListening": {
@@ -257,6 +261,35 @@ interface Pending {
   reject: (error: Error) => void;
 }
 
+/// What a connection's port answers.
+type Answer = { op: string; data?: Uint8Array; message?: string };
+
+/// A remote connection as its port and the worker's death see it. It never
+/// refers to the page's handles (its queues hold their resolvers weakly),
+/// so the page dropping them lets the backstop fire while the port is
+/// still open.
+interface Link {
+  readonly port: PortLike;
+  readonly reads: ((answer: Answer) => void)[];
+  readonly writes: ((answer: Answer) => void)[];
+  /// A close in progress: resolved by the `closed` acknowledgement.
+  closing: ((how: "closed" | "reset") => void) | undefined;
+  failed: Error | undefined;
+}
+
+/// The network worker is gone: every pending answer errors, a close in
+/// progress resolves `reset`, and the port closes.
+function fail(link: Link, error: Error): void {
+  link.failed = error;
+  for (const answer of [...link.reads.splice(0), ...link.writes.splice(0)]) {
+    answer({ op: "error", message: error.message });
+  }
+  const closing = link.closing;
+  link.closing = undefined;
+  closing?.("reset");
+  link.port.close?.();
+}
+
 /// The page's handle on a network worker.
 export class RemoteNetwork {
   private readonly worker: WorkerLike;
@@ -265,8 +298,8 @@ export class RemoteNetwork {
   private readonly calls = new Map<number, Pending>();
   /// Every attached block's ring, closed if the network worker dies.
   private readonly rings = new Map<number, SharedArrayBuffer>();
-  /// Every live page connection's failure hook, run if it dies.
-  private readonly live = new Set<(error: Error) => void>();
+  /// Every live page connection's link, by call id: failed if it dies.
+  private readonly live = new Map<number, Link>();
   private dead: Error | undefined;
   /// Resets connections the page dropped without ending them.
   private readonly abandoned: FinalizationRegistry<number> | undefined;
@@ -279,6 +312,7 @@ export class RemoteNetwork {
       typeof FinalizationRegistry === "function"
         ? new FinalizationRegistry((call) => {
             if (this.dead === undefined) this.worker.postMessage({ type: "reset", call } satisfies Command);
+            this.unlink(call);
           })
         : undefined;
     const onReply = (reply: Reply): void => {
@@ -312,7 +346,7 @@ export class RemoteNetwork {
     );
     for (const call of this.calls.values()) call.reject(this.dead);
     this.calls.clear();
-    for (const fail of this.live) fail(this.dead);
+    for (const link of this.live.values()) fail(link, this.dead);
     this.live.clear();
     for (const ring of this.rings.values()) new ByteRing(ring).close();
     this.rings.clear();
@@ -383,54 +417,39 @@ export class RemoteNetwork {
     );
     if (reply.error !== undefined) throw RemoteNetwork.error(reply.error);
     if (reply.port === undefined) throw new StoreError(status.OTHER, "no connection");
-    const port = reply.port;
-    type Answer = { op: string; data?: Uint8Array; message?: string };
-    const reads: ((answer: Answer) => void)[] = [];
-    const writes: ((answer: Answer) => void)[] = [];
-    let closing: (() => void) | undefined;
+    const link = this.link(call, reply.port);
+    const { port } = link;
     // The backstop's token: every stream callback and the connection's
-    // methods hold it.
-    const token = { call, ended: false, failed: undefined as Error | undefined };
-    const fail = (error: Error): void => {
-      token.failed = error;
-      for (const answer of [...reads.splice(0), ...writes.splice(0)]) {
-        answer({ op: "error", message: error.message });
-      }
-      closing?.();
-      port.close?.();
+    // methods hold it, and it holds every pending answer's resolver, which
+    // the link (reachable from the open port) reaches only weakly.
+    const token = {
+      ended: false,
+      waiting: new Set<(answer: Answer) => void>(),
+      closed: undefined as Promise<"closed" | "reset"> | undefined,
     };
-    this.live.add(fail);
     const settle = (): void => {
       token.ended = true;
       this.abandoned?.unregister(token);
     };
-    // The port closes once the connection is over (closed, reset, or the
-    // network worker gone), so nothing keeps it alive after.
-    const over = (): void => {
-      this.live.delete(fail);
-      port.close?.();
-    };
-    listen(port, (data) => {
-      const answer = data as Answer;
-      if (answer.op === "written" || answer.op === "write-error") writes.shift()?.(answer);
-      else if (answer.op === "closed") {
-        closing?.();
-        over();
-      } else reads.shift()?.(answer);
-    });
+    const over = (): void => this.unlink(call);
     const ask = (queue: ((answer: Answer) => void)[], message: unknown): Promise<Answer> => {
-      if (token.failed !== undefined) return Promise.resolve({ op: "error", message: token.failed.message });
+      if (link.failed !== undefined) return Promise.resolve({ op: "error", message: link.failed.message });
       return new Promise((resolve) => {
-        queue.push(resolve);
+        const answered = (answer: Answer): void => {
+          token.waiting.delete(answered);
+          resolve(answer);
+        };
+        token.waiting.add(answered);
+        queue.push(weakly(answered));
         port.postMessage(message);
       });
     };
     const readable = new ReadableStream<Uint8Array>({
       async pull(controller) {
-        const answer = await ask(reads, { op: "pull" });
+        const answer = await ask(link.reads, { op: "pull" });
         if (answer.op === "data") controller.enqueue(answer.data ?? new Uint8Array(0));
         else if (answer.op === "end") controller.close();
-        else controller.error(token.failed ?? new Error(answer.message ?? "connection reset"));
+        else controller.error(link.failed ?? new Error(answer.message ?? "connection reset"));
       },
       cancel() {
         if (!token.ended) port.postMessage({ op: "cancel" });
@@ -439,44 +458,92 @@ export class RemoteNetwork {
     const writable = new WritableStream<Uint8Array>({
       async write(chunk) {
         if (token.ended) throw new Error("the connection was closed");
-        const answer = await ask(writes, { op: "write", data: chunk });
+        const answer = await ask(link.writes, { op: "write", data: chunk });
         if (answer.op !== "written") {
-          throw token.failed ?? new Error(answer.message ?? "the block closed the connection");
+          throw link.failed ?? new Error(answer.message ?? "the block closed the connection");
         }
       },
       close() {
         if (!token.ended) port.postMessage({ op: "shutdown" });
       },
       abort() {
-        if (!token.ended) port.postMessage({ op: "reset" });
-        settle();
-        over();
+        reset();
       },
     });
+    // Reset, unless the connection is already over; a close in progress
+    // then resolves "reset".
+    const reset = (): void => {
+      if (!this.live.has(call)) return;
+      port.postMessage({ op: "reset" });
+      settle();
+      const closing = link.closing;
+      link.closing = undefined;
+      closing?.("reset");
+      over();
+    };
     this.abandoned?.register(token, call, token);
     return {
       readable,
       writable,
       local: reply.local ?? "",
       remote: reply.remote ?? "",
-      close: () => {
-        if (token.ended) return Promise.resolve();
+      close: (options?: CloseOptions) => {
+        if (token.ended) return token.closed ?? Promise.resolve("reset");
         // In band, after every write before it; resolves once the network
-        // side has finished both directions.
-        const closed = new Promise<void>((resolve) => {
-          closing = resolve;
+        // side has finished both directions — which waits for the block to
+        // take every queued byte, so a bound falls back to a reset.
+        const closed = new Promise<"closed" | "reset">((resolve) => {
+          link.closing = resolve;
         });
+        token.closed = closed;
         port.postMessage({ op: "close" });
         settle();
+        const { signal, deadlineMs } = options ?? {};
+        if (signal?.aborted === true) reset();
+        else if (signal !== undefined || deadlineMs !== undefined) {
+          const timer = deadlineMs === undefined ? undefined : setTimeout(reset, deadlineMs);
+          signal?.addEventListener("abort", reset, { once: true });
+          void closed.then(() => {
+            if (timer !== undefined) clearTimeout(timer);
+            signal?.removeEventListener("abort", reset);
+          });
+        }
         return closed;
       },
-      reset: () => {
-        if (token.ended) return;
-        port.postMessage({ op: "reset" });
-        settle();
-        over();
-      },
+      reset,
     };
+  }
+
+  /// A connection's link: its port's answers routed to the queues, the
+  /// worker's death failing it. Built in a scope of its own — the port's
+  /// listener keeps its scope alive, and must never reach the token.
+  private link(call: number, port: PortLike): Link {
+    const link: Link = { port, reads: [], writes: [], closing: undefined, failed: undefined };
+    this.live.set(call, link);
+    listen(port, (data) => {
+      const answer = data as Answer;
+      if (answer.op === "written" || answer.op === "write-error") link.writes.shift()?.(answer);
+      else if (answer.op === "closed") {
+        const closing = link.closing;
+        link.closing = undefined;
+        closing?.("closed");
+        this.unlink(call);
+      } else link.reads.shift()?.(answer);
+    });
+    return link;
+  }
+
+  /// The connection is over (closed, reset, collected, or the network
+  /// worker gone): its port closes, so nothing keeps it alive after.
+  private unlink(call: number): void {
+    const link = this.live.get(call);
+    this.live.delete(call);
+    if (link === undefined) return;
+    link.port.close?.();
+    // Nothing answers on a closed port: a pending read ends, as it does
+    // locally once the page ended the connection; a pending write fails.
+    for (const answer of link.reads.splice(0)) answer({ op: "end" });
+    for (const answer of link.writes.splice(0)) answer({ op: "write-error", message: "the connection was closed" });
   }
 
   /// `BrowserNetwork.whenListening`, across the worker.
