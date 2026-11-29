@@ -182,7 +182,9 @@ change observable behaviour.
   was read from (following docs redirects), resolved and frozen at
   capture; a link the overlay listed for an entry with a mount or
   redirect at or beneath it (read out of a captured listing, `@t read
-  @l/odd`) stays root-relative, as does a hand-written one. Copying a register (`write @b @a`) keeps its origin
+  @l/odd`) stays root-relative, as does a hand-written one. Which entries
+  were overlay links is judged by the mounts when the listing was
+  captured, through copies and reads out of registers. Copying a register (`write @b @a`) keeps its origin
   (`StoreContext::{set_register_from, write_from, dereference}`). String
   registers are unchanged.
 - structfs facade: the portable `service` feature (handles and `Page`)

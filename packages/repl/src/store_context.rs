@@ -228,6 +228,11 @@ struct RegisterSource {
     /// minted in a listing (an entry with a mount or redirect at or
     /// beneath it).
     base: Path,
+    /// The mount points and redirect sources strictly beneath `path` when
+    /// the value was read: the entries the overlay then listed as its own
+    /// links. Later reads inside the register decide by these, not by the
+    /// mounts of the moment.
+    routes: Vec<Path>,
 }
 
 impl StoreContext<CoreReplStoreFactory> {
@@ -527,44 +532,51 @@ impl<F: StoreFactory> StoreContext<F> {
         Ok(written)
     }
 
-    /// Where a value read at `read` came from, its base resolved now: the
-    /// path itself, based on its store's mount point; or, inside a
-    /// register, that register's source joined with the rest, keeping the
-    /// register's base — unless the rest lands on an entry with a mount or
-    /// redirect at or beneath it, which the overlay lists as a
-    /// root-relative link. `None` inside a register with no recorded
-    /// source.
+    /// Where a value read at `read` came from, resolved now: the path
+    /// itself, based on its store's mount point, with the routes beneath it
+    /// as they are now; or, inside a register, that register's source
+    /// joined with the rest, keeping the register's base — unless the rest
+    /// lands on an entry that had a route at or beneath it when the
+    /// register was captured, which the overlay listed as a root-relative
+    /// link. `None` inside a register with no recorded source.
     fn source_of(&self, read: &Path) -> Option<RegisterSource> {
         let Some(key) = register_key(read) else {
             return Some(RegisterSource {
                 path: read.clone(),
                 base: self.minting_root(read),
+                routes: self
+                    .routes()
+                    .filter(|route| route.has_prefix(read) && route != read)
+                    .collect(),
             });
         };
         let origin = self.register_sources.get(&key)?;
         let rest = read.slice(registers_root().len() + 1, read.len());
         let path = origin.path.join(&rest);
-        let base = if !rest.is_empty() && self.routes_beneath(&path) {
+        let beneath: Vec<Path> = origin
+            .routes
+            .iter()
+            .filter(|route| route.has_prefix(&path))
+            .cloned()
+            .collect();
+        let base = if !rest.is_empty() && !beneath.is_empty() {
             path!("")
         } else {
             origin.base.clone()
         };
-        Some(RegisterSource { path, base })
+        let routes = beneath.into_iter().filter(|route| route != &path).collect();
+        Some(RegisterSource { path, base, routes })
     }
 
-    /// Whether the mount overlay routes `path` or anything beneath it (a
-    /// mount point or a redirect's source), so a listing above shows `path`
-    /// as the overlay's own link.
-    fn routes_beneath(&self, path: &Path) -> bool {
-        self.store
-            .list_mounts()
-            .iter()
-            .any(|(name, _)| Path::parse(name).is_ok_and(|mount| mount.has_prefix(path)))
-            || self
-                .store
-                .list_redirects()
-                .iter()
-                .any(|(from, _, _)| from.has_prefix(path))
+    /// Every path the mount overlay routes: mount points and redirect
+    /// sources.
+    fn routes(&self) -> impl Iterator<Item = Path> {
+        let mounts = self.store.list_mounts();
+        let redirects = self.store.list_redirects();
+        mounts
+            .into_iter()
+            .filter_map(|(name, _)| Path::parse(&name).ok())
+            .chain(redirects.into_iter().map(|(from, _, _)| from))
     }
 
     /// The path a register's value names, as `*@name` uses it: a string is
@@ -1638,6 +1650,45 @@ mod tests {
             Some("/a")
         );
         assert_eq!(ctx.dereference("n", &Value::Integer(1)), None);
+    }
+
+    #[test]
+    fn overlay_links_are_judged_by_the_mounts_at_capture() {
+        let mut ctx = StoreContext::new();
+        ctx.mount("data/odd", MountConfig::Memory).unwrap();
+        ctx.mount("data", MountConfig::Memory).unwrap();
+        let listing = ctx.read(&path!("data")).unwrap().unwrap();
+        ctx.set_register_from("la", listing, &path!("data"))
+            .unwrap();
+        // Unmounted after capture: the listing still holds the overlay's
+        // root-relative link, and still means it.
+        ctx.unmount("data/odd").unwrap();
+        let read_at = path!("ctx/registers/la/odd");
+        let link = ctx.read(&read_at).unwrap().unwrap();
+        assert_eq!(link, Reference::new("data/odd").to_value());
+        ctx.set_register_from("ta", link.clone(), &read_at).unwrap();
+        assert_eq!(ctx.dereference("ta", &link).as_deref(), Some("/data/odd"));
+
+        // Mounted after capture: the store's own link stays the store's.
+        ctx.mount("net", MountConfig::Network(crate::NetworkConfig::memory()))
+            .unwrap();
+        let root = ctx.read(&path!("net")).unwrap().unwrap();
+        ctx.set_register_from("n", root, &path!("net")).unwrap();
+        ctx.mount("net/tcp", MountConfig::Memory).unwrap();
+        let read_at = path!("ctx/registers/n/tcp");
+        let link = ctx.read(&read_at).unwrap().unwrap();
+        ctx.set_register_from("nt", link.clone(), &read_at).unwrap();
+        assert_eq!(ctx.dereference("nt", &link).as_deref(), Some("/net/tcp"));
+        // Copies carry the frozen routes: `la`'s copy still knows `odd`
+        // was a mount when `la` was read.
+        let copy = ctx.read(&path!("ctx/registers/la")).unwrap().unwrap();
+        ctx.set_register_from("la2", copy, &path!("ctx/registers/la"))
+            .unwrap();
+        let read_at = path!("ctx/registers/la2/odd");
+        let link = ctx.read(&read_at).unwrap().unwrap();
+        ctx.set_register_from("ta2", link.clone(), &read_at)
+            .unwrap();
+        assert_eq!(ctx.dereference("ta2", &link).as_deref(), Some("/data/odd"));
     }
 
     #[test]
