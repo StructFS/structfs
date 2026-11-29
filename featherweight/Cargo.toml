@@ -32,5 +32,9 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 wasmtime = { version = "=48.0.1", default-features = false }
 
 [dev-dependencies]
+# The browser host's network fixtures (tests/browser_network.rs): canonical
+# JSON lines, and the networked probe guest assembled from its wat.
+serde_json = { workspace = true }
+wat = "1"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

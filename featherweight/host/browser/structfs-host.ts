@@ -7,6 +7,8 @@
 // dependencies, no tooling — the compiled module runs in a browser or
 // in Node as-is, against the same guest binaries wasmtime runs.
 
+import { decodeValueJsonBytes, encodeValueJsonBytes, VALUE_JSON } from "./value-json.ts";
+
 export const status = {
   OK: 0,
   ABSENT: 1,
@@ -217,13 +219,14 @@ export function codecError(
   operation: "decode" | "encode",
   kind: string,
   reason: string,
+  format = "application/json",
 ): StoreError {
   return new StoreError(
     kind === "resource_limit" ? status.RESOURCE_LIMIT : status.OTHER,
-    `${operation} failed for format application/json: ${reason}`,
+    `${operation} failed for format ${format}: ${reason}`,
     {
       kind: "codec",
-      codec: { kind, operation, format: "application/json", message: reason },
+      codec: { kind, operation, format, message: reason },
     },
   );
 }
@@ -335,7 +338,12 @@ const OUT_OF_RANGE = "OutOfRange";
 /// diagnostic envelope `{"codec":…,"message":…,"structfs_error":1}`
 /// (canonical key order, as the native host renders it).
 export function failurePayload(error: unknown): Uint8Array {
-  const message = error instanceof Error ? error.message : String(error);
+  let message = error instanceof Error ? error.message : String(error);
+  // A typed not-found carries its path, not a message (as natively): the
+  // guest reads the native rendering.
+  if (error instanceof StoreError && message === "" && error.detail.kind === "not_found") {
+    message = `not found: ${error.detail.path ?? ""}`;
+  }
   if (error instanceof StoreError && error.detail.codec !== undefined) {
     return encoder.encode(
       canonicalText({ structfs_error: 1, message, codec: error.detail.codec }),
@@ -400,6 +408,16 @@ export async function instantiate(
     return error instanceof StoreError ? error.code : status.OTHER;
   };
 
+  // The guest's declared serialization (spec 11), selected when its
+  // manifest is read — as the native loader selects the codec before the
+  // store bridge exists: plain JSON, or the tagged Value JSON profile
+  // (which carries byte strings, so a networked guest can read `rx`).
+  let tagged = false;
+  const answer = (value: StoreValue): Uint8Array =>
+    tagged ? encodeValueJsonBytes(value) : encoder.encode(wireText(value));
+  const payload = (data: Uint8Array): StoreValue =>
+    tagged ? decodeValueJsonBytes(data) : decodePayload(data);
+
   const imports: WebAssembly.Imports = {
     structfs: {
       read(pathPtr: number, pathLen: number, retPtr: number): number {
@@ -410,7 +428,7 @@ export async function instantiate(
             deliver(retPtr, new Uint8Array(0));
             return status.ABSENT;
           }
-          deliver(retPtr, encoder.encode(wireText(value)));
+          deliver(retPtr, answer(value));
           return status.OK;
         } catch (error) {
           return fail(retPtr, error);
@@ -427,7 +445,7 @@ export async function instantiate(
         const data = guestBytes(dataPtr, dataLen);
         try {
           const path = parsePath(raw);
-          const value = decodePayload(data);
+          const value = payload(data);
           const resultPath = store.write(path, value);
           deliver(retPtr, encoder.encode(resultPath));
           return status.OK;
@@ -451,7 +469,9 @@ export async function instantiate(
     const view = new DataView(exports.memory.buffer);
     const ptr = view.getUint32(retPtr, true);
     const len = view.getUint32(retPtr + 4, true);
-    return JSON.parse(decoder.decode(guestBytes(ptr, len))) as GuestManifest;
+    const parsed = JSON.parse(decoder.decode(guestBytes(ptr, len))) as GuestManifest;
+    tagged = parsed.serialization === VALUE_JSON;
+    return parsed;
   };
 
   /// The block's main; returns the guest's exit code.

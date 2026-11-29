@@ -27,8 +27,19 @@ either host: the seeded probe's recording here is byte-identical to
 | `hash.ts` | FNV-1a 64 and splitmix64 — the digest and entropy primitives both hosts share |
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. Unknown paths within `iso/` are absent; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |
 | `determinism.ts` | Seeded time and entropy (spec 12), bit-identical to the native runtime — the committed seeded fixture holds both hosts to one derivation |
-| `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format; `preambleProfile` sizes a seek's fast-forward |
-| `block-store.ts` | `createBlockStore`: composes a block's boundary — its `IsoStore`, transcript wrapper, session tap — and fast-forwards seeded sources past a seek's replayed prefix |
+| `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (plain spec 12 lines, or `fw --record`'s tagged lines); class records, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
+| `block-store.ts` | `createBlockStore`: composes a block's boundary — its namespace (`IsoStore`, granted mounts), meta lens, transcript wrapper, session tap — and fast-forwards seeded sources past a seek's replayed prefix |
+| `namespace.ts` | A block's namespace: `/iso` and its granted mounts; anything else unwired |
+| `meta-lens.ts` | Descriptors read from a mount's `meta` and pinned (the native meta lens): watchability and determinism classes, class records |
+| `value-json.ts` | StructFS Value JSON v1, the tagged profile (`C1`, byte-identical to the native encoder): a guest serialization, the network channel's, `fw --record`'s line format |
+| `net-store.ts` | The network profile (spec 15): a port of structfs-net's engine, handle cells, `MemoryNetwork`, `Switch` |
+| `net-schema.ts` | Generated from structfs-net: templates, descriptors, docs, default limits |
+| `net-grant.ts` | `BrowserNetwork` (one switch for the page's blocks, each block's granted view, the page edge) and `NetServer` (serves a worker) |
+| `net-client.ts` | The worker's network store: operations posted to the network's thread, answers read from a ring, the park bounded |
+| `namecode.ts` | Namecode and StructFS key addressing (`PathComponent::encode`/`key_of`), ported and pinned to the crate |
+| `net-resume.ts` | `ResumeView`: the guest's handle ids across a seek handoff (the crate's `Resume`) |
+| `net-worker.ts` | The network in a worker of its own (`serveNetwork`) and the page's handle on it (`RemoteNetwork`) |
+| `byte-ring.ts` | A bounded SPSC byte ring over SharedArrayBuffer: a parked consumer, a never-blocking producer |
 | `session.ts` | The session log (spec 12): an arrival-order forensic timeline across every block the page runs; `tap()` wraps any store transparently |
 | `channel.ts` | One-slot SharedArrayBuffer channel — a parked mailbox read via `Atomics.wait` |
 | `worker.ts` / `worker-host.ts` | Resident-server mode: the guest's synchronous `run()` lives in a worker, parked between requests; `record`/`replay`/`seek` options wrap its store. Requests to a guest that exited or failed reject with `overloaded` ("store temporarily unavailable"), never hang |
@@ -60,34 +71,31 @@ either host: the seeded probe's recording here is byte-identical to
   every one reads as a map (or, for `capabilities`, an array) — values
   where reading has no effect, the native child descriptions otherwise.
   Three answers are per-host data and differ from native by design:
-  `capabilities` is `[]` (this host wires no mounts); `execution/budget` is
-  `{"scope":"instance"}` (no call/event/reply budgets, no fuel metering);
-  and `meta` describes only the paths this host serves — the native lens
-  minus `server/requests/pending`, `server/cancelled/{token}`,
-  `self/last_error`, `timers`, `timers/{id}` and `proc`, which this host
-  does not have (`timers` reads as an empty listing; arming one is refused
-  as not writable).
+  `capabilities` lists only the mounts this host can grant
+  (`["services/network"]` with the network, `[]` without);
+  `execution/budget` is `{"scope":"instance"}` (no call/event/reply
+  budgets, no fuel metering); and `meta` describes only the paths this
+  host serves — the native lens minus `server/requests/pending`,
+  `server/cancelled/{token}`, `self/last_error`, `timers`, `timers/{id}`
+  and `proc`, which this host does not have (`timers` reads as an empty
+  listing; arming one is refused as not writable).
 - `iso/watches` (spec 09) is served as natively — arm with `{path, tag}`
   (`iso/watches/{id}`), list and read back `{path, tag}`, cancel with Null
   (idempotent, canonical ids only), one-shot `{"op":"ready", path, tag}`
-  events from `iso/server/requests`, the same refusal messages — for the
-  one kind of target this host can wait on, `iso/time/after/{ms}`
-  (wall-clock, seeded or not, as natively). As natively, an `iso/` target
-  is watchable when this host's own `iso/meta` descriptor for it says
-  `blocking` and not `consuming`; others are `invalid_argument` naming
-  the reason. The mailbox delivers a watch
-  whose deadline has passed before any request, and otherwise parks no
-  longer than the next deadline (a custom `mailbox` is passed the
-  timeout; the worker's channel waits with it). This host wires no
-  mounts, so every target outside `iso/` is unwired (`permission_denied`)
-  at arm time and no watch can fail later; nor does it keep an event
-  budget, so an arm is never `unavailable`.
-- No network. The network profile (spec 15) is a granted store; this
-  host runs one block with nothing wired into its namespace (no
-  assemblies, no imports, no wiring), so there is nothing to grant it
-  through and no second block to switch to. A host edge is impossible in
-  a browser (no sockets), and a Switch needs multi-block assemblies with
-  import wiring, which this host does not run.
+  events from `iso/server/requests`, the same refusal messages. Targets:
+  `iso/time/after/{ms}` (wall-clock, seeded or not, as natively), and,
+  with the network granted, its watchable paths. A target is watchable
+  when its descriptor says `blocking` and not `consuming` — this host's
+  own `iso/meta` for `iso/`, the mount's `meta` lens (read and pinned,
+  `meta-lens.ts`) beneath a mount; others are `invalid_argument` naming
+  the reason, unmounted paths `permission_denied`. A network watch waits
+  on the network's thread and fires into the mailbox channel; a cancel that
+  comes first wins; a wait that fails delivers the spec 07 error map
+  (`{type, message, retryable}`) as natively. The mailbox delivers a
+  timed watch whose deadline has passed before any request, and otherwise
+  parks no longer than the next deadline. No event budget is kept, so an
+  arm is never `unavailable`.
+- The network (spec 15): see *The network* below.
 - A malformed write payload is a codec error whose message names the
   failure class exactly as the native codec does — `Syntax`,
   `DuplicateKey` (a repeated object key, which `JSON.parse` would accept),
@@ -111,6 +119,177 @@ and every host-independent section listing (all but `meta` and
 payloads, and float renderings. Each host
 runs the op list through its own boundary decoder and surface and must
 reproduce the transcript byte for byte.
+
+## The network
+
+A guest that uses `services/network` natively runs unchanged here. The
+page owns one network; each resident block is granted a view of it.
+Run the network in a worker of its own — recommended: the page's own
+work (layout, an iframe's scripts) then never delays a guest's answers,
+and a guest's traffic never janks the page:
+
+```ts
+import { RemoteNetwork } from "./net-worker.ts";
+
+const network = new RemoteNetwork(
+  new Worker(new URL("./net-worker.ts", import.meta.url), { type: "module" }),
+  { roster: ["web", "db"] },              // every block name of the page
+);
+const web = await WorkerHost.start({
+  createWorker, wasm, block: "web",
+  network: { network, grant: { publish: [{ guest: 80, host: "127.0.0.1:8080" }] } },
+});
+// The page is the host: wait for the block to listen, then connect to
+// the published address; the block accepts on its listener for port 80.
+await network.whenListening(8080);
+const conn = await network.connect(8080); // {readable, writable, local, remote, close}
+// ... and always end it: await conn.close() (or conn.reset()).
+```
+
+For simplicity the network can also live on the main thread: pass a
+`BrowserNetwork` (net-grant.ts) instead — the same options, the same
+grant, `connect` and `whenListening` answered synchronously.
+
+One network is one switch **scope**: its blocks reach each other by
+name, as one `fw` assembly instance's do. Every name it has handed a
+view, and every name of its `roster`, is reserved on every endpoint, live
+or not — as `fw` reserves every block name of an assembly — so a connect
+to a peer not started yet (or stopped) fails `refused`, whatever the
+start order, and the name never reaches anything else. Each view is
+bounded by `fw`'s `block_limits()` (`net-schema.ts` `BLOCK_LIMITS`: 64
+listeners of backlog at most 32, 512 outbound and 512 accepted
+connections, 32 connecting, 64 sockets, 64 MiB of buffers, ...),
+overridden by the network's `limits` and then each grant's (fields of
+`structfs_net::Limits`; an unknown one is refused).
+
+- **The store** (`net-store.ts`) is a port of structfs-net's engine,
+  handle cells and in-process fabric: the same paths, values, error kinds
+  and messages, descriptors (`net-schema.ts`, generated from the crate),
+  budgets and default `Limits`. Every block of the page shares one
+  `Switch`: a block reaches another by name (`db:5432`) and by its links,
+  and itself over loopback.
+- **The grant** (`NetworkGrant`, the `structfs_net::PolicyConfig` JSON
+  shape: `publish`, `expose`, `links`, `reserved`, `allow_unpublished`,
+  `limits`) behaves as `fw`'s `Resume(Union(switch endpoint,
+  Policy(Edge)))` with no outbound rules: what the switch names stays on
+  it; any other destination is the policy's, which admits none —
+  `forbidden` "policy refuses a connection to …", and "policy refuses
+  resolving '…'" for a lookup. `policy` reads as the native union merges
+  it; a listener on a published port reads `published: true`.
+  Publications compare as parsed addresses (`localhost` is `127.0.0.1`, a
+  mapped IPv6 address its IPv4, a wildcard claims its port on every
+  address), as `fw` checks them. `allow_unpublished` lets unpublished
+  listens through to the page too, bound as the edge binds them: at the
+  listen's own address (every address when it names none; an address the
+  page does not hold, or a name, is refused as natively), on the guest's
+  port, and refused `conflict` when another block's publication or
+  pass-through already holds an overlapping address; a declared `expose`
+  still bounds them. A grant's `reserved` names are its own block's (as a
+  `PolicyConfig`'s are its policy's); block names and the roster are
+  every block's. `limits` are `structfs_net::Limits` fields as natively
+  deserialized (non-negative integers, zero accepted as natively; an
+  unknown field refused). `allow` must be empty: there is no outbound
+  edge (no sockets, no fetch fallback).
+- **The page edge** (`connect`) is the publication direction: the page
+  connects to a published host address, the block accepts (`remote` the
+  page client's `127.0.0.1:{port}`, `local` `{block}:{port}`, as `fw`'s
+  policy shows a host client), and the page reads and writes WHATWG
+  streams — standard, transferable (to a service worker, as zaqaru's
+  virtual iframe needs), with backpressure: a `write` resolves only once
+  the block's receive buffer took the bytes. Closing `writable`
+  half-closes; cancelling `readable` shuts the receive side only;
+  `close()` ends both gracefully and ends a pending read cleanly; the
+  block's close is `readable`'s end. **Always call `close()`** (or abort
+  `writable`): a connection holds a backlog place and buffers until it
+  ends. Pending I/O keeps a connection alive, as a fetch or a socket
+  does: a fire-and-forget `for await` reader (or a `pipeTo`, or
+  `new Response(readable)`) runs to EOF whatever else holds it. Only an
+  idle connection the page abandoned — nothing read or written pending;
+  `readable` pulls only when read — is reset when collected (a
+  FinalizationRegistry backstop only). `whenListening(address, signal?)` resolves once a
+  connect would reach a listener (rejects for an address no grant
+  publishes, or on abort).
+- **The channel.** The guest's worker is parked in `Atomics.wait` and so
+  can process no `postMessage`. Each operation is posted to the network's
+  thread (`net-client.ts`: through the main thread, or straight to a
+  network worker over a MessagePort) and answered, as tagged Value JSON
+  framed in a `byte-ring.ts` ring, by `NetServer`; the worker parks on the
+  ring, so a `ready` read parks exactly as long as natively and nothing
+  else parks. The park is bounded (below); a server that fails
+  frames an error, and a closed channel (the view released) reads
+  `overloaded` "store temporarily unavailable" — a guest never waits on a
+  lost server. Watch firings go into the mailbox channel. A stopped
+  block's view is released; a whole-run replay creates none.
+- **Waits are indexed** as the crate's are: a handle's `ready` read parks
+  on its handle's own gate, an aggregate `*/ready/wait` on its view's
+  ready set (which every handle's mark notifies), so a change re-checks
+  only the waits it can concern.
+- **Seek** is the native `Resume` (`net-resume.ts`): a seek's prefix may
+  hold network writes; the prefix's operations are shown to the view,
+  and at the horizon connections read `reset` (I/O `conflict`, `ready`
+  at once), listeners and sockets are re-bound with their requests at the
+  ports the block saw, under the ids it holds (`lost` where refused), and
+  the prefix's watches are re-armed. A seek of block X takes X's place on
+  the switch: with a live X still running on the same network its view is
+  refused (`conflict`, "the switch already has an endpoint 'X'") — stop
+  the live X first, or seek on a network of its own.
+- **Remote page connections** cross from the network worker over one
+  MessagePort each, in order: one chunk per pull, and a write
+  acknowledged once the block's receive buffer took it — so a remote
+  `write()` resolves exactly when a local one would. `close()` (a
+  Promise, local and remote alike) comes in band after every write: every
+  byte whose write resolved is delivered, the block reads EOF, receive
+  ends, and it resolves `"closed"`; `reset()` is immediate. Remotely,
+  close waits for the block to take every queued byte — a block that
+  stopped reading never does — so bound it: `close({deadlineMs})` or
+  `close({signal})` resets instead when that fires first, and resolves
+  `"reset"`. Both work whoever holds
+  the streams' locks. Nothing depends on transferable streams, so every
+  platform behaves alike. If the network worker dies, every pending call
+  is refused, live connections' streams error, and every block's channel
+  is closed (its guest reads `unavailable`).
+- **Names** are addressed as natively: a key that is not a plain path
+  component is reached at its Namecode spelling (`namecode.ts`, a port of
+  the `namecode` crate and `PathComponent::encode`/`key_of`, pinned by
+  `namecode-parity.json`) — `meta`'s template keys, `docs/paths`, and
+  names like `db.internal` in `resolve/{name}`.
+- **The bounded park is exactly once**: each operation is claimed
+  through one shared word holding `(seq << 2) | state` (seq wrapping at
+  2^30), so every compare-and-swap names its operation — a server late to
+  one can never claim the next. The server marks it running before it
+  executes anything, and a client whose answer has not come within
+  `network.answerMs` (on `WorkerHost.start`, 30 s by default) marks it
+  abandoned. An abandoned operation never runs and answers `overloaded`
+  having done nothing (no duplicated `tx`, no orphan listener, no lost
+  `rx`); one the server already started (a parked `ready` read) is waited
+  for however long it takes. A server that fails after claiming one
+  answers `cancelled` "operation cancelled": it may have run, so its
+  outcome is unknown (as natively when a scope cancels in-flight work),
+  and it is not the retryable `overloaded`. Answers carry sequence
+  numbers, so nothing stale is read. Only a closed channel makes every
+  later operation unavailable.
+- **Bytes need a byte-capable codec**: `rx` answers Bytes, which plain
+  JSON cannot carry (a codec `unsupported_value`, as natively); a
+  networked guest declares `application/vnd.structfs.value+json;version=1`
+  (`value-json.ts`), as `net-probe.wat` does.
+- Not here: a host edge or outbound connections to the page, and UDP to
+  the page.
+
+`test/fixtures/net-parity.jsonl` is a 290-operation script run against
+the crate's `Switch` and `MemoryNetwork`, and `net-scenarios.jsonl` a
+script of parked waits (wakeups, "listener closed", "the network view was
+released"), teardown (a listener closed with connections pending, an
+endpoint dropped mid-connection), ephemeral-port and buffer-budget
+exhaustion, and views built exactly as `fw` builds them (merged policy,
+publication, refusals against budgets, resolution, a host client accepted
+through a published port); `test/net-store.test.ts` runs both against the
+port and must reproduce them byte for byte. `net-probe.wat`, a networked
+guest, is recorded natively under `fw`'s own grant
+(`net-rust-recorded.jsonl`, tagged lines) and replayed here — and recorded
+here in the same format byte-identically — while this host's recording
+(`net-js-recorded.jsonl`) replays natively; both hosts seek either
+recording past its `tcp/listen` (and past its connect) and must exit the
+same way.
 
 ## Two drive modes
 
@@ -140,6 +319,12 @@ const jsonl = recording.jsonl();          // the native format
 const replay = new ReplayingStore(fromJsonl(jsonl));
 (await instantiate(wasm, replay)).run();  // the world never consulted
 ```
+
+Operations beneath a granted mount are classified by its descriptors as
+natively (spec 12): each descriptor learned is pinned and written as a
+class record just before the operation it served; `recordEffects: true`
+keeps `effect` writes' payloads; `transcriptFormat: "value-json"` writes
+`fw --record`'s tagged lines, and `fromJsonl` reads either form.
 
 Resident mode takes `record: true` / `replay: jsonl` on
 `WorkerHost.start`, plus `session: log, block: name` to witness every
@@ -172,7 +357,11 @@ To regenerate the cross-host fixtures after changing the probe or the
 wire format, run on the native side, in order,
 `cargo test -p featherweight-runtime --test transcript -- --ignored --exact regenerate_rust_fixture`
 and `... --exact regenerate_seeded_fixture`, then `node test/record-fixture.ts`
-here (it writes `js-recorded.jsonl` and `iso-parity.jsonl`). Each writes
+here (it writes `js-recorded.jsonl`, `iso-parity.jsonl` and
+`net-js-recorded.jsonl`). The network's schema module, parity script and
+native probe recording are regenerated by
+`cargo test -p featherweight --test browser_network -- --ignored regenerate`
+(run it before `record-fixture.ts`). Each writes
 both fixture directories, which must stay byte-identical
 (the native `the_cross_host_fixtures_are_mirrored` test checks). The error
 table is regenerated with

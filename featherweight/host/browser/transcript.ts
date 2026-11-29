@@ -30,6 +30,8 @@ import {
   statusOfLabel as statusOf,
 } from "./errors.ts";
 import { fnv1a64Hex } from "./hash.ts";
+import { isoClass, type Class, type ClassRecord, type MetaLens } from "./meta-lens.ts";
+import { decodeValueJson, encodeValueJson, isTaggedLine } from "./value-json.ts";
 import { MAX_AFTER_MS } from "./determinism.ts";
 import {
   canonicalText,
@@ -72,6 +74,30 @@ export interface TranscriptEntry {
   path: string;
   answer: TranscriptAnswer;
   wrote?: string;
+  /// For an `effect` write recorded with effect payloads kept: the
+  /// payload, for inspection (replay never reads it).
+  payload?: { parsed: unknown };
+}
+
+/// A line of a transcript: an operation, or a class record (a descriptor
+/// pinned for a mount, meta-lens.ts) — not an operation, but a line.
+export type TranscriptLine = TranscriptEntry | ClassRecord;
+
+/// How recorded lines are written: plain spec 12 interchange lines (the
+/// committed fixtures' form) or tagged Value JSON lines (`fw --record`'s
+/// own form, lossless for byte strings).
+export type LineFormat = "spec12" | "value-json";
+
+/// Options for [`RecordingStore`].
+export interface RecordingOptions {
+  /// The namespace's meta lens: operations beneath a mount are classified
+  /// by its descriptors, and each pin it learns becomes a class record
+  /// ahead of the operation it served — as natively.
+  lens?: MetaLens;
+  /// Keep `effect` writes' payloads (`fw --record-effects`).
+  recordEffects?: boolean;
+  /// The line format (`spec12` by default).
+  format?: LineFormat;
 }
 
 /// The kind label of any thrown error: a StoreError's own kind when it
@@ -130,8 +156,10 @@ export function digestOf(value: StoreValue): string | undefined {
 /// any map inside a found value — with RawJson spliced verbatim. A
 /// recording made here is byte-identical to one the native host makes
 /// of the same answers.
-export function toJsonl(entries: readonly TranscriptEntry[]): string {
-  return entries.map((entry) => canonicalText(entry)).join("\n");
+export function toJsonl(entries: readonly TranscriptLine[], format: LineFormat = "spec12"): string {
+  return entries
+    .map((entry) => (format === "value-json" ? encodeValueJson(entry) : canonicalText(entry)))
+    .join("\n");
 }
 
 /// Parse JSONL entries, preserving what JSON.parse would lose: a float
@@ -143,6 +171,19 @@ export function fromJsonl(text: string): TranscriptEntry[] {
   for (const [index, line] of text.split("\n").entries()) {
     if (line.trim() === "") continue;
     let entry: TranscriptEntry;
+    if (isTaggedLine(line)) {
+      // `fw --record`'s own form: a tagged Value document per line, byte
+      // strings and number kinds exact.
+      try {
+        entry = decodeValueJson(line) as TranscriptEntry;
+      } catch (error) {
+        throw new Error(
+          `transcript line ${index + 1} is not a tagged entry: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      entries.push(entry);
+      continue;
+    }
     try {
       entry = JSON.parse(line, function (_key, value: unknown, context?: { source?: string }) {
         if (typeof value !== "number" || context?.source === undefined) {
@@ -167,11 +208,19 @@ export function fromJsonl(text: string): TranscriptEntry[] {
 /// Execute live, keeping every boundary answer — refusals included.
 /// A store wrapper: same interface in, transcript out.
 export class RecordingStore implements HostStore {
+  /// Every line: operations, and the class records before them (which,
+  /// as `fromJsonl` reads them, are lines with `op: "class"`).
   readonly entries: TranscriptEntry[] = [];
   private readonly inner: HostStore;
+  private readonly lens: MetaLens | undefined;
+  private readonly recordEffects: boolean;
+  private readonly format: LineFormat;
 
-  constructor(inner: HostStore) {
+  constructor(inner: HostStore, options: RecordingOptions = {}) {
     this.inner = inner;
+    this.lens = options.lens;
+    this.recordEffects = options.recordEffects ?? false;
+    this.format = options.format ?? "spec12";
   }
 
   /// The index the next operation will occupy — what a session-log
@@ -181,12 +230,34 @@ export class RecordingStore implements HostStore {
   }
 
   jsonl(): string {
-    return this.entries.length === 0 ? "" : `${toJsonl(this.entries)}\n`;
+    return this.entries.length === 0 ? "" : `${toJsonl(this.entries, this.format)}\n`;
+  }
+
+  /// The class governing an operation on `path` (spec 12): the `/iso`
+  /// defaults, or a mount's pinned descriptor — learned now, before the
+  /// operation, as natively.
+  private classify(path: string): Class | undefined {
+    if (this.lens !== undefined) return this.lens.classOf(path);
+    return path === "iso" || path.startsWith("iso/") ? isoClass(path.split("/").slice(1)) : undefined;
+  }
+
+  /// Write the pins learned since the last operation (its own, and an
+  /// arm's watchability check's) ahead of its entry.
+  private flushPins(): void {
+    if (this.lens === undefined) return;
+    const pins: TranscriptLine[] = this.lens.takePending();
+    this.entries.push(...(pins as TranscriptEntry[]));
   }
 
   read(path: string): StoreValue | undefined {
+    if (this.classify(path) === "observation") {
+      // Outside the recording: served live, recorded or replayed.
+      this.flushPins();
+      return this.inner.read(path);
+    }
     try {
       const value = this.inner.read(path);
+      this.flushPins();
       this.entries.push({
         op: "read",
         path,
@@ -197,6 +268,7 @@ export class RecordingStore implements HostStore {
       });
       return value;
     } catch (error) {
+      this.flushPins();
       this.entries.push({
         op: "read",
         path,
@@ -207,25 +279,25 @@ export class RecordingStore implements HostStore {
   }
 
   write(path: string, value: StoreValue): string {
+    const cls = this.classify(path);
+    if (cls === "observation") {
+      this.flushPins();
+      return this.inner.write(path, value);
+    }
     const wrote = digestOf(value);
+    const keep = (entry: TranscriptEntry): TranscriptEntry => {
+      if (wrote !== undefined) entry.wrote = wrote;
+      if (cls === "effect" && this.recordEffects) entry.payload = { parsed: value };
+      return entry;
+    };
     try {
       const resultPath = this.inner.write(path, value);
-      const entry: TranscriptEntry = {
-        op: "write",
-        path,
-        answer: { wrote: resultPath },
-      };
-      if (wrote !== undefined) entry.wrote = wrote;
-      this.entries.push(entry);
+      this.flushPins();
+      this.entries.push(keep({ op: "write", path, answer: { wrote: resultPath } }));
       return resultPath;
     } catch (error) {
-      const entry: TranscriptEntry = {
-        op: "write",
-        path,
-        answer: { failed: toTranscriptError(error) },
-      };
-      if (wrote !== undefined) entry.wrote = wrote;
-      this.entries.push(entry);
+      this.flushPins();
+      this.entries.push(keep({ op: "write", path, answer: { failed: toTranscriptError(error) } }));
       throw error;
     }
   }
@@ -312,6 +384,17 @@ export function preambleProfile(
 export interface ReplayOptions {
   until?: number;
   live?: HostStore;
+  /// A seek: the paths of resumable mounts, whose writes the prefix may
+  /// hold (they are shown the prefix and reconcile at the handoff).
+  resumable?: (path: string) => boolean;
+  /// Told of every operation the replay answers (what a resumable mount
+  /// and the prefix's watches are shown).
+  witness?: (replayed: Replayed) => void;
+  /// Run once, before a seek's first live operation.
+  onHandoff?: () => void;
+  /// The namespace's meta lens: the transcript's class records are
+  /// adopted into it (up to the horizon).
+  lens?: MetaLens;
 }
 
 /// Answer every operation from the transcript. The inner store does
@@ -327,30 +410,42 @@ export class ReplayingStore implements HostStore {
   /// records occupy lines too, so indexes reported and linked are lines.
   private readonly lines: readonly number[];
   private readonly live: HostStore | undefined;
+  private readonly witness: ReplayOptions["witness"];
+  private readonly onHandoff: ReplayOptions["onHandoff"];
+  private handed = false;
 
   constructor(entries: readonly TranscriptEntry[], options: ReplayOptions = {}) {
     // Class records (`op: "class"`, spec 12) pin descriptors for wired
-    // mounts; this host wires none and classifies nothing, so it skips
-    // them. They are not operations (a seek's `until` counts operations),
-    // but they are lines of the log.
+    // mounts: they are adopted into the lens (so a seek's handoff judges
+    // re-armed watches by what was recorded) and skipped as operations (a
+    // seek's `until` counts operations), but they are lines of the log.
     const operations: TranscriptEntry[] = [];
     const lines: number[] = [];
+    const pins: ClassRecord[] = [];
     entries.forEach((entry, line) => {
       if ((entry.op as string) !== "class") {
         operations.push(entry);
         lines.push(line);
+      } else if (operations.length < (options.until ?? Infinity)) {
+        pins.push(entry as unknown as ClassRecord);
       }
     });
+    for (const pin of pins) options.lens?.adopt(pin);
     const until = options.until ?? operations.length;
     this.entries = operations.slice(0, until);
     this.lines = lines.slice(0, until);
     this.live = options.live;
+    this.witness = options.witness;
+    this.onHandoff = options.onHandoff;
     if (this.live !== undefined) {
       // A seek's prefix must be reconstructible: an effect into a
       // non-iso target was suppressed during replay, and a live world
-      // missing the block's own effects is refused up front.
+      // missing the block's own effects is refused up front — unless the
+      // target is a resumable mount, shown the prefix and reconciled at
+      // the handoff (spec 12, *Seek*; the network: net-resume.ts).
+      const resumable = options.resumable ?? (() => false);
       const peerWrite = this.entries.findIndex(
-        (entry) => entry.op === "write" && !entry.path.startsWith("iso/"),
+        (entry) => entry.op === "write" && !entry.path.startsWith("iso/") && !resumable(entry.path),
       );
       if (peerWrite >= 0) {
         throw new StoreError(
@@ -404,8 +499,30 @@ export class ReplayingStore implements HostStore {
     return entry;
   }
 
+  /// Before the first live operation of a seek: the hand-off hook runs
+  /// once (resumable mounts reconcile, the prefix's watches re-arm).
+  private liveStore(): HostStore {
+    if (!this.handed) {
+      this.handed = true;
+      this.onHandoff?.();
+    }
+    return this.live as HostStore;
+  }
+
   read(path: string): StoreValue | undefined {
-    if (this.handedOff()) return (this.live as HostStore).read(path);
+    if (this.handedOff()) return this.liveStore().read(path);
+    let found: StoreValue | undefined;
+    try {
+      found = this.replayRead(path);
+    } catch (error) {
+      this.witness?.({ op: "read", path });
+      throw error;
+    }
+    this.witness?.(found === undefined ? { op: "read", path } : { op: "read", path, found });
+    return found;
+  }
+
+  private replayRead(path: string): StoreValue | undefined {
     const { answer } = this.next("read", path);
     if (answer === "absent") return undefined;
     if ("found" in answer) {
@@ -428,7 +545,19 @@ export class ReplayingStore implements HostStore {
   }
 
   write(path: string, value: StoreValue): string {
-    if (this.handedOff()) return (this.live as HostStore).write(path, value);
+    if (this.handedOff()) return this.liveStore().write(path, value);
+    let written: string;
+    try {
+      written = this.replayWrite(path, value);
+    } catch (error) {
+      this.witness?.({ op: "write", path, data: value });
+      throw error;
+    }
+    this.witness?.({ op: "write", path, data: value, written });
+    return written;
+  }
+
+  private replayWrite(path: string, value: StoreValue): string {
     const entry = this.next("write", path);
     const actual = digestOf(value);
     if (entry.wrote !== undefined && actual !== undefined && entry.wrote !== actual) {
@@ -447,5 +576,49 @@ export class ReplayingStore implements HostStore {
       status.CONFLICT,
       `the transcript holds a read answer where the run wrote ${path}`,
     );
+  }
+}
+
+/// One operation a replay answered, as a seek's witness sees it: a read's
+/// answer (`found` absent for absent or a refusal), a write's payload and
+/// acknowledgement (`written` absent for a refusal).
+export type Replayed =
+  | { op: "read"; path: string; found?: StoreValue }
+  | { op: "write"; path: string; data: StoreValue; written?: string };
+
+/// The watches a seek's prefix left armed (the native `PrefixArms`):
+/// arms acknowledged, minus cancels, minus fired ready events (matched by
+/// path and tag).
+export class PrefixArms {
+  readonly watches = new Map<number, { path: string; tag: unknown }>();
+
+  observe(replayed: Replayed): void {
+    if (replayed.op === "write") {
+      if (replayed.written === undefined) return;
+      if (replayed.path === "iso/watches") {
+        const id = /^iso\/watches\/(0|[1-9]\d*)$/.exec(replayed.written)?.[1];
+        const data = replayed.data as Record<string, unknown> | null;
+        if (id !== undefined && data !== null && typeof data === "object" && typeof data["path"] === "string") {
+          this.watches.set(Number(id), {
+            path: data["path"].split("/").filter((p) => p !== "").join("/"),
+            tag: data["tag"] ?? null,
+          });
+        }
+      } else if (replayed.data === null) {
+        const id = /^iso\/watches\/(0|[1-9]\d*)$/.exec(replayed.path)?.[1];
+        if (id !== undefined) this.watches.delete(Number(id));
+      }
+      return;
+    }
+    if (replayed.path !== "iso/server/requests" || replayed.found === undefined) return;
+    const event = replayed.found as Record<string, unknown> | null;
+    if (event === null || typeof event !== "object" || event["op"] !== "ready") return;
+    const tag = canonicalText(event["tag"] ?? null);
+    for (const [id, armed] of this.watches) {
+      if (armed.path === event["path"] && canonicalText(armed.tag) === tag) {
+        this.watches.delete(id);
+        return;
+      }
+    }
   }
 }

@@ -550,16 +550,34 @@ holds (spec 12), so a Block parked on its mailbox for a network `ready`
 event receives it without re-arming — at once for a `reset` connection
 or `lost` listener.
 
-### Hosts without a network
+### The browser host
 
 The profile is a grant, so a host that wires nothing grants no network,
 and its Blocks see `services/network` refused as unwired. The browser
-host (`featherweight/host/browser`) is one: it runs a single Block with
-an empty namespace beyond `/iso`. A host edge is impossible there (a
-browser has no sockets), and a switch needs several Blocks wired to one
-import. It does serve watches on `iso/time/after/{ms}`, so a Block
-written against this chapter's `ready`-and-mailbox pattern runs its
-timers unchanged.
+host (`featherweight/host/browser`) grants it on request: a page's
+Blocks (one per worker) share one switch — a port of the reference
+`Switch`, its templates and descriptors generated from `structfs-net`,
+its answers held to the crate's by a committed parity script — and each
+Block's view behaves as `fw`'s grant with no `--allow-connect` —
+`Resume(Union(switch endpoint, Policy))`, bounded by `fw`'s block limits:
+what the switch names stays on it, anything else is refused by policy
+(`forbidden`), and `policy` reads as the union merges it. One page
+network is one Assembly instance's scope: every Block name it has
+granted (and every name of the roster it is given) is reserved on every
+endpoint, so a peer not running is `refused` whatever the start order.
+There is no host edge (a browser has no sockets); the page itself is the
+host of the publication direction: it connects to an address a Block's
+grant publishes and the Block accepts on its listener, the page reading
+and writing streams. A Block's worker, parked in `Atomics.wait`, reaches
+its view (on the main thread, or in a dedicated network worker) through
+a SharedArrayBuffer ring the network's thread answers into, so `ready`
+paths park exactly as here and nothing else does; watches on the
+profile's watchable paths fire into the mailbox. Transcripts classify
+and pin descriptors as this chapter's *Determinism* says, in either line
+format, so a networked Block recorded by `fw` replays in the browser and
+vice versa, and a seek hands off through the host's `Resume` as above.
+A networked core-wasm Block must declare a serialization that carries
+byte strings (the tagged Value JSON profile, or CBOR natively).
 
 ## Deliberately Out
 

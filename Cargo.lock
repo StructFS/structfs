@@ -669,6 +669,7 @@ dependencies = [
  "clap",
  "featherweight-component",
  "featherweight-runtime",
+ "serde_json",
  "structfs-core-store",
  "structfs-json-store",
  "structfs-net",
@@ -676,6 +677,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]

@@ -8,7 +8,12 @@
 // -4, wire `unavailable`), "store temporarily unavailable". No request
 // promise is ever left pending.
 
+import { ByteRing, createRing } from "./byte-ring.ts";
 import { ChannelSender, createChannel } from "./channel.ts";
+import { createClaim } from "./net-client.ts";
+import { BrowserNetwork, NetServer, type NetRequest, type NetworkGrant } from "./net-grant.ts";
+import type { RemoteNetwork } from "./net-worker.ts";
+import type { LineFormat } from "./transcript.ts";
 import type { SessionLog } from "./session.ts";
 import { status, StoreError } from "./structfs-host.ts";
 import type { WorkerInit, WorkerMessage } from "./worker.ts";
@@ -17,7 +22,7 @@ import type { WorkerInit, WorkerMessage } from "./worker.ts";
 /// satisfy, as this host uses it: messages, plus the worker-level
 /// failure events (Node `error`/`exit`, browser `error`).
 export interface WorkerLike {
-  postMessage(message: unknown): void;
+  postMessage(message: unknown, transfer?: readonly unknown[]): void;
   terminate?(): unknown;
   on?(event: string, handler: (value: unknown) => void): unknown;
   addEventListener?(
@@ -59,6 +64,17 @@ export interface WorkerHostOptions {
   /// Deterministic time and entropy (spec 12), derived from the seed
   /// and the block name — mix freely with everything else.
   determinism?: { seed: number; block: string };
+  /// Grant the network profile at `services/network` (spec 15): the
+  /// page's network (one switch shared by every block the page runs) —
+  /// on this thread (`BrowserNetwork`) or, recommended, in a network
+  /// worker (`RemoteNetwork`, net-worker.ts) — and what this block is
+  /// granted. The block's view is named for `block` and released when the
+  /// block stops; a whole-run `replay` creates none.
+  network?: { network: BrowserNetwork | RemoteNetwork; grant?: NetworkGrant; answerMs?: number };
+  /// With `record`: keep effect payloads (`fw --record-effects`); the
+  /// recorded line format (`spec12` by default, or `value-json`).
+  recordEffects?: boolean;
+  transcriptFormat?: LineFormat;
 }
 
 export type ResponseEnvelope =
@@ -124,6 +140,8 @@ export class WorkerHost {
   /// Set once the guest can answer nothing more: exited, crashed, or
   /// its worker failed.
   private closed = false;
+  /// The block's network view, served to its worker (when granted).
+  private net: { handle: (request: NetRequest) => void; release: () => void } | undefined;
 
   /// Start a guest as a resident server. Resolves once the guest's
   /// manifest crossed: the block is parked on its mailbox, serving.
@@ -133,6 +151,50 @@ export class WorkerHost {
     host.sender = new ChannelSender(sab);
     host.waiters = new Map();
     host.nextId = 0;
+    const block = options.block ?? options.determinism?.block;
+    let netRing: SharedArrayBuffer | undefined;
+    let netClaim: SharedArrayBuffer | undefined;
+    // A remote network (a network worker) is attached asynchronously,
+    // before the guest's worker is told to start.
+    let attaching: Promise<{ postMessage(message: unknown): void } | undefined> = Promise.resolve(undefined);
+    // A whole-run replay is answered entirely from the transcript: no view
+    // is created (nothing on the switch, no port published), as `fw
+    // --replay` mounts the network unmounted. A seek needs one, to hand
+    // off to.
+    const networked =
+      options.network !== undefined && !(options.replay !== undefined && options.seek === undefined);
+    if (networked && options.network !== undefined) {
+      const name = block ?? "block";
+      const grant = options.network.grant ?? {};
+      const network = options.network.network;
+      netRing = createRing();
+      netClaim = createClaim();
+      const ring = netRing;
+      const claim = netClaim;
+      if (network instanceof BrowserNetwork) {
+        const view = network.view(name, grant);
+        const server = new NetServer(view, new ByteRing(ring), (event) => host.sender.send(event), claim);
+        host.net = { handle: (request) => server.handle(request), release: () => {
+          server.close();
+          network.drop(name);
+        } };
+      } else {
+        let detach: (() => void) | undefined;
+        let released = false;
+        host.net = { handle: () => {}, release: () => {
+          released = true;
+          detach?.();
+          // The ring's end, for a guest parked on it (the remote server
+          // is gone): it reads unavailable.
+          new ByteRing(ring).close();
+        } };
+        attaching = network.attach(name, grant, ring, (event) => host.sender.send(event), claim).then((attached) => {
+          detach = attached.detach;
+          if (released) attached.detach();
+          return attached.port;
+        });
+      }
+    }
     host.worker = options.createWorker();
 
     let started: {
@@ -155,6 +217,9 @@ export class WorkerHost {
             break;
           case "taken":
             host.sender.pump();
+            break;
+          case "net":
+            host.net?.handle(message.request);
             break;
           case "response": {
             const waiter = host.waiters.get(message.id);
@@ -210,14 +275,33 @@ export class WorkerHost {
       args: options.args ?? [],
       env: options.env ?? {},
     };
-    const block = options.block ?? options.determinism?.block;
     if (block !== undefined) init.block = block;
+    if (netRing !== undefined) init.net = netRing;
+    if (netClaim !== undefined) init.netClaim = netClaim;
+    if (netRing !== undefined && options.network?.answerMs !== undefined) {
+      init.netAnswerMs = options.network.answerMs;
+    }
+    if (options.recordEffects !== undefined) init.recordEffects = options.recordEffects;
+    if (options.transcriptFormat !== undefined) init.format = options.transcriptFormat;
     if (options.record !== undefined) init.record = options.record;
     if (options.replay !== undefined) init.replay = options.replay;
     if (options.seek !== undefined) init.seek = options.seek;
     if (options.session !== undefined) init.session = options.block ?? "block";
     if (options.determinism !== undefined) init.determinism = options.determinism;
-    host.worker.postMessage(init);
+    attaching.then(
+      (port) => {
+        if (port === undefined) host.worker.postMessage(init);
+        else {
+          init.netPort = port;
+          host.worker.postMessage(init, [port]);
+        }
+      },
+      (error: unknown) => {
+        host.close();
+        started.reject(error instanceof Error ? error : new Error(String(error)));
+        host.resolveExit({ code: -1 });
+      },
+    );
     return ready;
   }
 
@@ -227,6 +311,9 @@ export class WorkerHost {
   private close(): void {
     if (this.closed) return;
     this.closed = true;
+    // A stopped block's view is released: its listeners close, its
+    // published ports are free again, its watches end unfired.
+    this.net?.release();
     for (const waiter of this.waiters.values()) waiter.reject(unavailable());
     this.waiters.clear();
   }
@@ -254,6 +341,14 @@ export class WorkerHost {
   /// guest's exit code.
   async shutdown(): Promise<number> {
     if (!this.closed) this.sender.send(null);
+    const exit = await this.exited;
+    this.worker.terminate?.();
+    return exit.code;
+  }
+
+  /// Wait for the guest to exit on its own (no shutdown is requested);
+  /// resolves with its exit code.
+  async finished(): Promise<number> {
     const exit = await this.exited;
     this.worker.terminate?.();
     return exit.code;

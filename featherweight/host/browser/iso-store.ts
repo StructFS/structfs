@@ -16,6 +16,7 @@
 // unwired namespace path would be.
 
 import { AFTER_TOO_LONG, MAX_AFTER_MS, SeededSources } from "./determinism.ts";
+import { MAX_TEMPLATES, unwatchable, type MetaLens } from "./meta-lens.ts";
 import {
   RawJson,
   status,
@@ -54,6 +55,24 @@ export interface IsoStoreOptions {
   /// of the world. Same seed and block key as the native runtime give
   /// the same run.
   sources?: SeededSources;
+  /// How watches reach targets outside `iso/` (a granted store's
+  /// watchable paths): the namespace's meta lens, and the waiter that
+  /// fires them into the mailbox. Without it every such target is
+  /// unwired.
+  watchRoute?: WatchRoute;
+  /// The granted mount prefixes `iso/capabilities` lists.
+  capabilities?: string[];
+}
+
+/// Watches on granted stores (spec 09): judged by the target's descriptor
+/// as the mount's meta lens reads it, waited on elsewhere; a firing
+/// arrives on the mailbox as `{"$watch": id, error?}`.
+export interface WatchRoute {
+  lens: MetaLens;
+  /// Wait on namespace path `at` for watch `id`.
+  arm(id: number, at: string): void;
+  /// Stop waiting for watch `id`.
+  cancel(id: number): void;
 }
 
 /// Park the calling thread for `ms` milliseconds. The /iso surface runs
@@ -152,7 +171,8 @@ const META = {
 interface ArmedWatch {
   path: string;
   tag: unknown;
-  deadline: number;
+  /// Absent for a watch on a granted store: it fires from the mailbox.
+  deadline?: number;
 }
 
 const notWatchable = (path: string, reason: string): StoreError =>
@@ -257,8 +277,12 @@ export class IsoStore implements HostStore {
   private nextResponse = 0;
   private readonly watches = new Map<number, ArmedWatch>();
   private nextWatch = 0;
+  private readonly watchRoute: WatchRoute | undefined;
+  private readonly capabilities: string[];
 
   constructor(options: IsoStoreOptions = {}) {
+    this.watchRoute = options.watchRoute;
+    this.capabilities = options.capabilities ?? [];
     this.block = options.block ?? "block";
     this.args = options.args ?? [];
     this.env = options.env ?? {};
@@ -308,7 +332,7 @@ export class IsoStore implements HostStore {
     if (parts.length === 0) {
       watchability(target, undefined);
     } else if (parts[0] !== "iso") {
-      throw unwired(target);
+      return this.armRouted(target, request["tag"] ?? null);
     }
     watchability(target, describeIso(parts.slice(1)));
     // The one blocking, non-consuming path this host serves.
@@ -328,13 +352,78 @@ export class IsoStore implements HostStore {
     return `iso/watches/${id}`;
   }
 
-  /// The armed watch due first, if any.
-  private nextDue(): [number, ArmedWatch] | undefined {
-    let first: [number, ArmedWatch] | undefined;
-    for (const entry of this.watches) {
-      if (first === undefined || entry[1].deadline < first[1].deadline) first = entry;
+  /// A watch on a granted store's path (spec 09), judged as natively: by
+  /// the descriptor the mount's meta lens reads (and pins) for it —
+  /// watchable exactly when `blocking` and not `consuming`. Unwired (as the
+  /// read would be) when nothing is mounted there.
+  private armRouted(target: string, tag: unknown): string {
+    const route = this.watchRoute;
+    const described = route?.lens.describe(target) ?? { kind: "unrouted" as const };
+    switch (described.kind) {
+      case "unrouted":
+        throw unwired(target);
+      case "no-lens":
+        throw notWatchable(target, "the mount declares no meta lens");
+      case "undescribed":
+        throw notWatchable(target, "the target declares no meta");
+      case "found": {
+        if (!described.pinned) {
+          throw new StoreError(
+            status.RESOURCE_LIMIT,
+            `watches: ${target}: its mount already pins ${MAX_TEMPLATES} descriptors`,
+          );
+        }
+        const reason = unwatchable(described.descriptor);
+        if (reason !== undefined) throw notWatchable(target, reason);
+      }
+    }
+    const id = this.nextWatch++;
+    this.watches.set(id, { path: target, tag });
+    route?.arm(id, target);
+    return `iso/watches/${id}`;
+  }
+
+  /// A seek's handoff: re-arm the watches its prefix left armed, under the
+  /// ids the block holds (spec 12, *Seek*) — a timer target for its full
+  /// span again, a granted store's judged by the pinned descriptors (one
+  /// no longer watchable is dropped). New ids count past them.
+  rearm(watches: ReadonlyMap<number, { path: string; tag: unknown }>): void {
+    for (const [id, { path, tag }] of watches) {
+      this.nextWatch = Math.max(this.nextWatch, id + 1);
+      const parts = path.split("/");
+      if (parts[0] === "iso") {
+        const ms = /^iso\/time\/after\/(\d+)$/.exec(path)?.[1];
+        if (ms === undefined || BigInt(ms) > MAX_AFTER_MS) continue;
+        this.watches.set(id, { path, tag, deadline: performance.now() + Number(ms) });
+        continue;
+      }
+      const described = this.watchRoute?.lens.describe(path);
+      if (described?.kind !== "found" || unwatchable(described.descriptor) !== undefined) continue;
+      this.watches.set(id, { path, tag });
+      this.watchRoute?.arm(id, path);
+    }
+  }
+
+  /// The armed timed watch due first, if any.
+  private nextDue(): [number, ArmedWatch & { deadline: number }] | undefined {
+    let first: [number, ArmedWatch & { deadline: number }] | undefined;
+    for (const [id, watch] of this.watches) {
+      const deadline = watch.deadline;
+      if (deadline === undefined) continue;
+      if (first === undefined || deadline < first[1].deadline) first = [id, { ...watch, deadline }];
     }
     return first;
+  }
+
+  /// A routed watch's firing, from the mailbox: its one event when it is
+  /// still armed (a cancel that came first wins: nothing is delivered).
+  private routedEvent(event: { $watch: number; error?: unknown }): unknown {
+    const watch = this.watches.get(event.$watch);
+    if (watch === undefined || watch.deadline !== undefined) return undefined;
+    this.watches.delete(event.$watch);
+    const ready: Record<string, unknown> = { op: "ready", path: watch.path, tag: watch.tag };
+    if (event.error !== undefined) ready["error"] = event.error;
+    return ready;
   }
 
   /// Fire watch `id`: one-shot, so it leaves the table as its event is
@@ -357,6 +446,11 @@ export class IsoStore implements HostStore {
       }
       if (this.mailbox !== undefined) {
         const event = this.mailbox(wait === undefined ? undefined : Math.ceil(wait));
+        if (event !== null && typeof event === "object" && "$watch" in event) {
+          const ready = this.routedEvent(event as { $watch: number; error?: unknown });
+          if (ready !== undefined) return ready;
+          continue;
+        }
         if (event !== undefined) return event;
         continue;
       }
@@ -446,8 +540,8 @@ export class IsoStore implements HostStore {
         // native view adds calls, events, replies, execution, units.)
         return { scope: "instance" };
       case "iso/capabilities":
-        // This host wires no mounts into the namespace.
-        return [];
+        // The granted mount prefixes (the network, when granted).
+        return [...this.capabilities];
       case "iso/meta":
         return structuredClone(META);
       case "iso/time":
@@ -568,7 +662,11 @@ export class IsoStore implements HostStore {
         );
       }
       const id = idOf(cancel[1] ?? "");
-      if (id !== undefined) this.watches.delete(id);
+      if (id !== undefined) {
+        const armed = this.watches.get(id);
+        this.watches.delete(id);
+        if (armed !== undefined && armed.deadline === undefined) this.watchRoute?.cancel(id);
+      }
       return path;
     }
     switch (path) {
