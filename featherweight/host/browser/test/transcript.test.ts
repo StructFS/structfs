@@ -120,16 +120,54 @@ test("class records are skipped but keep their lines (shared fixture)", async ()
   out.read("iso/time/now");
   out.read("iso/random/uuid");
   assert.equal(out.remaining(), 0);
-  for (let i = 0; i < 2; i += 1) {
+  // Running out is a divergence, and it is sticky: every later operation
+  // fails with the first one's message (spec 12), whatever it asks.
+  for (const path of ["iso/time/now", "iso/self/id"]) {
     assert.throws(
-      () => out.read("iso/time/now"),
+      () => out.read(path),
       (error: unknown) =>
         error instanceof StoreError &&
         error.message.startsWith(
-          "the transcript ran out after entry 2, at read iso/time/now",
+          "replay diverged: the transcript ran out after entry 2, at read iso/time/now",
         ),
     );
   }
+  assert.match(out.divergence() ?? "", /ran out after entry 2/);
+});
+
+test("a divergence fails the run: every later operation fails with it", () => {
+  const replay = new ReplayingStore([
+    { op: "read", path: "iso/time/now", answer: { found: { parsed: "t" } } },
+    { op: "read", path: "iso/self/id", answer: { found: { parsed: "block:b" } } },
+  ]);
+  assert.equal(replay.divergence(), undefined);
+  assert.throws(() => replay.read("iso/random/uuid"), /replay diverged at entry 0/);
+  // Asking the recorded question next does not recover the run.
+  assert.throws(() => replay.read("iso/self/id"), /replay diverged at entry 0/);
+  assert.match(replay.divergence() ?? "", /^replay diverged at entry 0/);
+});
+
+test("running out after a shutdown is cancelled, never sticky; before one it diverges", () => {
+  let shuttingDown = false;
+  const replay = new ReplayingStore(
+    [{ op: "read", path: "iso/self/id", answer: { found: { parsed: "block:b" } } }],
+    { shuttingDown: () => shuttingDown },
+  );
+  replay.read("iso/self/id");
+  shuttingDown = true;
+  for (let i = 0; i < 2; i += 1) {
+    assert.throws(
+      () => replay.read("iso/time/now"),
+      (error: unknown) =>
+        error instanceof StoreError &&
+        error.code === status.CANCELLED &&
+        error.message === "read iso/time/now: the replay's transcript ends at the shutdown",
+    );
+  }
+  assert.equal(replay.divergence(), undefined);
+  shuttingDown = false;
+  assert.throws(() => replay.read("iso/time/now"), /replay diverged: the transcript ran out/);
+  assert.notEqual(replay.divergence(), undefined);
 });
 
 test("the JSONL round trip preserves integers beyond 2^53", () => {

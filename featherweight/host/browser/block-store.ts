@@ -4,12 +4,13 @@
 // composition — the seek fast-forward in particular — is testable
 // without a worker or a guest.
 
+import type { ConsoleSide } from "./console.ts";
 import { SeededSources } from "./determinism.ts";
 import { IsoStore, type IsoStoreOptions } from "./iso-store.ts";
 import { MetaLens, type Mount } from "./meta-lens.ts";
 import { Namespace } from "./namespace.ts";
 import { tapStore, type SessionEvent } from "./session.ts";
-import { type HostStore } from "./structfs-host.ts";
+import { status, StoreError, type HostStore, type StoreValue } from "./structfs-host.ts";
 import {
   fromJsonl,
   preambleProfile,
@@ -63,6 +64,66 @@ export interface BlockStoreConfig {
   /// The recorded line format (with `record`): `spec12` (default) or
   /// `value-json`, `fw --record`'s own.
   format?: LineFormat;
+  /// The block's console (spec 09; console.ts): served at `iso/console`
+  /// and behind `iso/stdio`. A whole-run replay never touches it.
+  console?: ConsoleSide;
+  /// Whether the block's shutdown has been requested (a replay that runs
+  /// out then answers `cancelled`, not a divergence).
+  shuttingDown?: () => boolean;
+  /// The block's configuration, served read-only at `config` (spec 02),
+  /// as an assembly's `config` entry for the block is natively.
+  config?: Record<string, unknown>;
+  /// A replay's (or a seek prefix's) recorded console output — the
+  /// payloads of `iso/console/tx`/`err` and `iso/stdio/stdout`/`stderr`
+  /// writes a recording kept (`recordEffects`) — as it is replayed.
+  onReplayedOutput?: (stream: "tx" | "err", bytes: Uint8Array) => void;
+  /// A seek reached its horizon (after the live world reconciled).
+  onLive?: () => void;
+}
+
+/// The stream an output write's path is, if it is one.
+const OUTPUT_PATHS: Record<string, "tx" | "err"> = {
+  "iso/console/tx": "tx",
+  "iso/console/err": "err",
+  "iso/stdio/stdout": "tx",
+  "iso/stdio/stderr": "err",
+};
+
+/// A recorded output payload as bytes: Bytes, a string's UTF-8, or (from
+/// plain spec 12 lines) an array of byte values.
+const payloadBytes = (payload: unknown): Uint8Array | undefined => {
+  if (payload instanceof Uint8Array) return payload;
+  if (typeof payload === "string") return new TextEncoder().encode(payload);
+  if (Array.isArray(payload) && payload.every((b) => Number.isInteger(b) && b >= 0 && b < 256)) {
+    return Uint8Array.from(payload as number[]);
+  }
+  return undefined;
+};
+
+/// Where a block's configuration is served.
+export const CONFIG_MOUNT = "config";
+
+/// A block's configuration: a read-only tree (the native
+/// `ReadOnly<MemoryStore>`).
+class ConfigStore implements HostStore {
+  private readonly root: Record<string, unknown>;
+
+  constructor(root: Record<string, unknown>) {
+    this.root = structuredClone(root);
+  }
+
+  read(path: string): StoreValue | undefined {
+    let at: unknown = this.root;
+    for (const key of path === "" ? [] : path.split("/")) {
+      if (at === null || typeof at !== "object" || !Object.hasOwn(at, key)) return undefined;
+      at = (at as Record<string, unknown>)[key];
+    }
+    return structuredClone(at) as StoreValue;
+  }
+
+  write(path: string): string {
+    throw new StoreError(status.PERMISSION_DENIED, `store is read-only (write to ${path})`);
+  }
 }
 
 /// Where the network profile is granted (spec 15's suggested mount).
@@ -111,11 +172,14 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   if (config.onResponse !== undefined) options.onResponse = config.onResponse;
   if (config.onStdio !== undefined) options.onStdio = config.onStdio;
   if (config.onLog !== undefined) options.onLog = config.onLog;
+  if (config.console !== undefined) options.console = config.console;
   const network = config.network;
-  const mounts: Mount[] = network === undefined ? [] : [{ prefix: NETWORK_MOUNT, store: network.store }];
+  const mounts: Mount[] = [];
+  if (config.config !== undefined) mounts.push({ prefix: CONFIG_MOUNT, store: new ConfigStore(config.config) });
+  if (network !== undefined) mounts.push({ prefix: NETWORK_MOUNT, store: network.store });
   const lens = new MetaLens(mounts, entries === undefined && record === true ? "recording" : "live");
+  if (mounts.length > 0) options.capabilities = mounts.map((mount) => mount.prefix);
   if (network !== undefined) {
-    options.capabilities = [NETWORK_MOUNT];
     options.watchRoute = {
       lens,
       arm: (id, at) => network.watch(id, at.slice(NETWORK_MOUNT.length + 1), at),
@@ -128,6 +192,15 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   const built: BlockStore = { iso, namespace, lens, store: namespace };
   if (entries !== undefined) {
     const replayOptions: ReplayOptions = { lens };
+    if (config.shuttingDown !== undefined) replayOptions.shuttingDown = config.shuttingDown;
+    const replayedOutput = config.onReplayedOutput;
+    if (replayedOutput !== undefined) {
+      replayOptions.onEffect = (path, payload) => {
+        const stream = OUTPUT_PATHS[path];
+        const bytes = stream === undefined ? undefined : payloadBytes(payload);
+        if (stream !== undefined && bytes !== undefined) replayedOutput(stream, bytes);
+      };
+    }
     if (seek !== undefined) {
       // A seek: the network is resumable (spec 12, *Seek*). The prefix's
       // operations beneath it are shown to the view, and at the horizon
@@ -153,7 +226,11 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
       replayOptions.onHandoff = () => {
         network?.resume?.();
         lens.mode = "live";
+        // The terminal mode the prefix left (the replay never touched the
+        // live console), set live — and the run's end restores it.
+        if (arms.consoleMode !== undefined) iso.setTtyMode(arms.consoleMode);
         iso.rearm(arms.watches);
+        config.onLive?.();
       };
     }
     built.replaying = new ReplayingStore(entries, replayOptions);

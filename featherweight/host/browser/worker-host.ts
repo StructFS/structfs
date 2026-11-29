@@ -10,6 +10,7 @@
 
 import { ByteRing, createRing } from "./byte-ring.ts";
 import { ChannelSender, createChannel } from "./channel.ts";
+import type { BrowserConsole, ConsoleInit } from "./console.ts";
 import { createClaim } from "./net-client.ts";
 import { BrowserNetwork, NetServer, type NetRequest, type NetworkGrant } from "./net-grant.ts";
 import type { RemoteNetwork } from "./net-worker.ts";
@@ -75,6 +76,15 @@ export interface WorkerHostOptions {
   /// recorded line format (`spec12` by default, or `value-json`).
   recordEffects?: boolean;
   transcriptFormat?: LineFormat;
+  /// Attach the page's console (spec 09; console.ts): the block's
+  /// `iso/console` — and `iso/stdio` — read its input and write its output,
+  /// its terminal's mode and size. One block at a time; released when the
+  /// block stops (a mode it held raw is cooked again). A whole-run `replay`
+  /// never touches it.
+  console?: BrowserConsole;
+  /// The block's configuration, served read-only at `config` (an
+  /// assembly's `config` entry for the block, natively).
+  config?: Record<string, unknown>;
 }
 
 export type ResponseEnvelope =
@@ -120,7 +130,13 @@ interface Exit {
   code: number;
   transcript?: string;
   transcriptRemaining?: number;
+  /// A replay that left its transcript: the run failed with this.
+  divergence?: string;
 }
+
+/// A diverged replay's verdict (spec 12): the run failed, whatever the
+/// guest returned.
+export class DivergedRun extends Error {}
 
 interface Waiter {
   resolve: (value: unknown) => void;
@@ -142,6 +158,13 @@ export class WorkerHost {
   private closed = false;
   /// The block's network view, served to its worker (when granted).
   private net: { handle: (request: NetRequest) => void; release: () => void } | undefined;
+  /// The page's console, while attached.
+  private console: BrowserConsole | undefined;
+  /// The console a replay's recorded output is shown on.
+  private viewer: BrowserConsole | undefined;
+  /// Set once shutdown is requested (a replay that runs out after it
+  /// answers `cancelled`).
+  private shutdownWord = new Int32Array(new SharedArrayBuffer(4));
 
   /// Start a guest as a resident server. Resolves once the guest's
   /// manifest crossed: the block is parked on its mailbox, serving.
@@ -151,6 +174,23 @@ export class WorkerHost {
     host.sender = new ChannelSender(sab);
     host.waiters = new Map();
     host.nextId = 0;
+    // The console is the live world's, as the network is: a whole-run
+    // replay never touches it (a seek's continuation does). Attached first,
+    // so a console already in use refuses the start before anything else
+    // is created.
+    let consoleInit: ConsoleInit | undefined;
+    if (options.console !== undefined && !(options.replay !== undefined && options.seek === undefined)) {
+      try {
+        consoleInit = options.console.attach(() => host.sender.send({ $console: true }));
+      } catch (error) {
+        return Promise.reject(error instanceof Error ? error : new Error(String(error)));
+      }
+      host.console = options.console;
+      // A seek: what the prefix wrote (if recorded) comes first.
+      if (options.replay !== undefined) options.console.expectReplay();
+    }
+    // A replay's recorded output is shown on the console, attached or not.
+    host.viewer = options.console;
     const block = options.block ?? options.determinism?.block;
     let netRing: SharedArrayBuffer | undefined;
     let netClaim: SharedArrayBuffer | undefined;
@@ -236,6 +276,18 @@ export class WorkerHost {
           case "log":
             options.onLog?.(message.level, message.value);
             break;
+          case "console-mode":
+            host.console?.applyMode(message.mode);
+            break;
+          case "console-err":
+            host.console?.receiveErr(message.bytes);
+            break;
+          case "console-replayed":
+            host.viewer?.receiveReplayed(message.stream, message.bytes);
+            break;
+          case "console-live":
+            host.console?.replayEnded();
+            break;
           case "exit": {
             const exit: Exit = { code: message.code };
             if (message.transcript !== undefined) {
@@ -244,17 +296,22 @@ export class WorkerHost {
             if (message.transcriptRemaining !== undefined) {
               exit.transcriptRemaining = message.transcriptRemaining;
             }
+            if (message.divergence !== undefined) exit.divergence = message.divergence;
             host.exit = exit;
             host.close();
             started.reject(new Error(`guest exited with code ${exit.code}`));
             host.resolveExit(exit);
             break;
           }
-          case "error":
+          case "error": {
+            const exit: Exit = { code: -1 };
+            if (message.divergence !== undefined) exit.divergence = message.divergence;
+            host.exit = exit;
             host.close();
             started.reject(new Error(message.message));
-            host.resolveExit({ code: -1 });
+            host.resolveExit(exit);
             break;
+          }
         }
       },
       failed: (reason) => {
@@ -288,6 +345,9 @@ export class WorkerHost {
     if (options.seek !== undefined) init.seek = options.seek;
     if (options.session !== undefined) init.session = options.block ?? "block";
     if (options.determinism !== undefined) init.determinism = options.determinism;
+    if (consoleInit !== undefined) init.console = consoleInit;
+    if (options.config !== undefined) init.config = options.config;
+    init.shutdown = host.shutdownWord.buffer as SharedArrayBuffer;
     attaching.then(
       (port) => {
         if (port === undefined) host.worker.postMessage(init);
@@ -314,6 +374,8 @@ export class WorkerHost {
     // A stopped block's view is released: its listeners close, its
     // published ports are free again, its watches end unfired.
     this.net?.release();
+    // Its console is free again, and cooked if it held it raw.
+    this.console?.detach();
     for (const waiter of this.waiters.values()) waiter.reject(unavailable());
     this.waiters.clear();
   }
@@ -337,21 +399,38 @@ export class WorkerHost {
     });
   }
 
-  /// Request shutdown (the null mailbox event); resolves with the
-  /// guest's exit code.
-  async shutdown(): Promise<number> {
-    if (!this.closed) this.sender.send(null);
-    const exit = await this.exited;
-    this.worker.terminate?.();
-    return exit.code;
+  /// Request shutdown (the null mailbox event); resolves with the guest's
+  /// exit code. Graceful by default, as natively: the block finishes what
+  /// it is doing. `immediate` also ends a console wait it is parked in
+  /// (`cancelled`, "console wait interrupted by shutdown") — never a stdout
+  /// line parked for room, which natively is not cancelled either. A replay
+  /// that diverged rejects with the divergence (`DivergedRun`): the run
+  /// failed, whatever the guest returned.
+  async shutdown(options: { immediate?: boolean } = {}): Promise<number> {
+    if (!this.closed) {
+      Atomics.store(this.shutdownWord, 0, 1);
+      this.sender.send(null);
+      if (options.immediate === true) this.console?.cancelWaits();
+    }
+    return this.verdict(await this.exited);
   }
 
   /// Wait for the guest to exit on its own (no shutdown is requested);
-  /// resolves with its exit code.
+  /// resolves with its exit code, or rejects as `shutdown` does for a
+  /// diverged replay.
   async finished(): Promise<number> {
-    const exit = await this.exited;
+    return this.verdict(await this.exited);
+  }
+
+  private verdict(exit: Exit): number {
     this.worker.terminate?.();
+    if (exit.divergence !== undefined) throw new DivergedRun(exit.divergence);
     return exit.code;
+  }
+
+  /// A replayed run's divergence (spec 12), once it has ended.
+  divergence(): string | undefined {
+    return this.exit?.divergence;
   }
 
   /// The recorded run's transcript as JSONL — present after shutdown

@@ -16,9 +16,10 @@
 // Works both as a browser module worker and a Node worker_thread; the
 // few lines below bridge the two message APIs.
 
-import { createBlockStore, type BlockStoreConfig } from "./block-store.ts";
+import { createBlockStore, type BlockStore, type BlockStoreConfig } from "./block-store.ts";
 import { ByteRing } from "./byte-ring.ts";
 import { ChannelReceiver } from "./channel.ts";
+import { GuestConsole, type ConsoleInit, type GuestConsoleMessage } from "./console.ts";
 import { NetClient } from "./net-client.ts";
 import type { NetRequest } from "./net-grant.ts";
 import type { LineFormat } from "./transcript.ts";
@@ -63,6 +64,13 @@ export interface WorkerInit {
   /// With `record`: keep effect payloads; the recorded line format.
   recordEffects?: boolean;
   format?: LineFormat;
+  /// The page's console (console.ts), when one is attached.
+  console?: ConsoleInit;
+  /// The block's configuration, served read-only at `config`.
+  config?: Record<string, unknown>;
+  /// One Int32 word the host sets once shutdown is requested (a replay
+  /// that then runs out answers `cancelled`, not a divergence).
+  shutdown?: SharedArrayBuffer;
 }
 
 export type WorkerMessage =
@@ -73,14 +81,18 @@ export type WorkerMessage =
   | { type: "stdio"; stream: string; text: string }
   | { type: "session"; event: SessionEvent }
   | { type: "log"; level: string; value: unknown }
+  | GuestConsoleMessage
   | {
       type: "exit";
       code: number;
       shutdownComplete: unknown;
       transcript?: string;
       transcriptRemaining?: number;
+      /// A replay that left its transcript: the run failed with this,
+      /// whatever the guest returned (spec 12).
+      divergence?: string;
     }
-  | { type: "error"; message: string };
+  | { type: "error"; message: string; divergence?: string };
 
 const workerScope = typeof self !== "undefined" ? self : undefined;
 const nodePort = workerScope
@@ -100,6 +112,7 @@ const onMessage = (handler: (init: WorkerInit) => void): void => {
 
 onMessage(async (init) => {
   const { wasm, sab } = init;
+  let built: BlockStore | undefined;
   try {
     const channel = new ChannelReceiver(sab);
     // Under replay nothing parks: every answer — the mailbox included —
@@ -128,6 +141,16 @@ onMessage(async (init) => {
     if (init.determinism !== undefined) config.determinism = init.determinism;
     if (init.recordEffects !== undefined) config.recordEffects = init.recordEffects;
     if (init.format !== undefined) config.format = init.format;
+    if (init.console !== undefined) config.console = new GuestConsole(init.console, post);
+    if (init.config !== undefined) config.config = init.config;
+    // A replay's recorded output reaches the page's console (when the
+    // recording kept it), and a seek says when live output follows.
+    config.onReplayedOutput = (stream, bytes) => post({ type: "console-replayed", stream, bytes });
+    config.onLive = () => post({ type: "console-live" });
+    if (init.shutdown !== undefined) {
+      const word = new Int32Array(init.shutdown);
+      config.shuttingDown = () => Atomics.load(word, 0) !== 0;
+    }
     if (init.net !== undefined) {
       // Requests go straight to the network's thread when it has a port
       // of its own (a network worker), else through the main thread.
@@ -147,7 +170,8 @@ onMessage(async (init) => {
         resume: () => client.resume(),
       };
     }
-    const { iso, store, recording, replaying } = createBlockStore(config);
+    built = createBlockStore(config);
+    const { iso, store, recording, replaying } = built;
 
     const guest = await instantiate(wasm, store);
     const manifest = guest.manifest();
@@ -167,12 +191,19 @@ onMessage(async (init) => {
     if (recording !== undefined) exit.transcript = recording.jsonl();
     if (replaying !== undefined) {
       exit.transcriptRemaining = replaying.remaining();
+      const divergence = replaying.divergence();
+      if (divergence !== undefined) exit.divergence = divergence;
     }
     post(exit);
   } catch (error) {
-    post({
+    // A trap after a divergence is the divergence's doing: the run's
+    // verdict is the divergence.
+    const divergence = built?.replaying?.divergence();
+    const failed: WorkerMessage = {
       type: "error",
-      message: error instanceof Error ? error.message : String(error),
-    });
+      message: divergence ?? (error instanceof Error ? error.message : String(error)),
+    };
+    if (divergence !== undefined) failed.divergence = divergence;
+    post(failed);
   }
 });

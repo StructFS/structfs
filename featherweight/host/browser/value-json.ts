@@ -79,17 +79,42 @@ export function base64(bytes: Uint8Array): string {
 /// Decode canonical base64, or `undefined` for anything else (URL-safe
 /// letters, missing or extra padding, nonzero pad bits, whitespace).
 export function fromBase64(text: string): Uint8Array | undefined {
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(text) || text.length % 4 !== 0) return undefined;
-  let binary: string;
-  try {
-    binary = atob(text);
-  } catch {
-    return undefined;
+  const n = text.length;
+  if (n % 4 !== 0) return undefined;
+  // One pass, in linear time (a guest's 64 KiB writes cross here): `=`
+  // only as the last one or two characters, and the pad bits zero — so
+  // the text is exactly what `base64` would write for the bytes.
+  const pad = n > 0 && text.charCodeAt(n - 1) === 0x3d ? (text.charCodeAt(n - 2) === 0x3d ? 2 : 1) : 0;
+  const out = new Uint8Array((n / 4) * 3 - pad);
+  const digit = (i: number): number => {
+    const code = text.charCodeAt(i);
+    return code < 128 ? (BASE64_DIGITS[code] ?? -1) : -1;
+  };
+  let o = 0;
+  for (let i = 0; i < n; i += 4) {
+    const last = i + 4 === n;
+    const a = digit(i);
+    const b = digit(i + 1);
+    const c = last && pad === 2 ? 0 : digit(i + 2);
+    const d = last && pad >= 1 ? 0 : digit(i + 3);
+    if ((a | b | c | d) < 0) return undefined;
+    if (last && pad === 2 && (b & 0x0f) !== 0) return undefined;
+    if (last && pad === 1 && (c & 0x03) !== 0) return undefined;
+    const word = (a << 18) | (b << 12) | (c << 6) | d;
+    out[o++] = word >>> 16;
+    if (o < out.length) out[o++] = (word >>> 8) & 0xff;
+    if (o < out.length) out[o++] = word & 0xff;
   }
-  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
-  // Canonical only: re-encoding must give the text back (pad bits zero).
-  return base64(bytes) === text ? bytes : undefined;
+  return out;
 }
+
+/// Each base64 letter's value (-1: not one).
+const BASE64_DIGITS: Int8Array = (() => {
+  const digits = new Int8Array(128).fill(-1);
+  const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < letters.length; i += 1) digits[letters.charCodeAt(i)] = i;
+  return digits;
+})();
 
 /// The integer a RawJson stands for, when it is one.
 const rawInteger = (raw: RawJson): bigint | undefined =>

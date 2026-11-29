@@ -253,6 +253,7 @@ export class MetaLens {
 export function isoClass(rel: readonly string[]): Class | undefined {
   const [a, b] = rel;
   if (rel.length === 2 && a === "stdio" && (b === "stdout" || b === "stderr")) return "effect";
+  if (rel.length === 2 && a === "console" && (b === "tx" || b === "err")) return "effect";
   if (rel.length === 2 && a === "log") return "effect";
   if (rel.length === 2 && a === "shutdown" && b === "complete") return "effect";
   if (rel.length === 2 && a === "self" && b === "interface") return "effect";

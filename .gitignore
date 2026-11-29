@@ -30,6 +30,7 @@ node_modules/
 # Coverage artifacts
 *.profraw
 featherweight/host/browser/kv.wasm
+featherweight/host/browser/kernel.wasm
 
 # Agent tooling and standalone release-fixture build trees
 .pnpm-store/
