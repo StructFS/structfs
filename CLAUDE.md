@@ -162,9 +162,10 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `class` (`input`/`effect`/`observation`), naming the `template` it
   covers. `iso/watches` arms only on `blocking` and non-`consuming`
   paths; transcripts record by `class`. Only host stores opted in with
-  `HostStore::with_meta_lens` (and other blocks) are asked; learned
-  descriptors are pinned into the transcript (at most 256 per mount), and
-  a replay classifies from those pins alone
+  `HostStore::with_meta_lens` are asked for classes (peer blocks are
+  asked for watch descriptors only); learned host-store descriptors are
+  pinned into the transcript (at most 256 per mount), and a replay
+  classifies from those pins alone
 - **fw's network grant** (`featherweight::network`): `$net` is an
   *instanced* import (one view per wired block, which starts eagerly):
   `Resume(Union(switch endpoint, Policy(Edge)))`, one `Switch` per run,
@@ -173,7 +174,9 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   [BLOCK=]HOST:PORT` (`BLOCK` a path from the top assembly) build each
   block's policy, narrowed by its declared `network: {expose, connect,
   links}` (`BlockNeeds`); block and link names stay the switch's; loopback
-  is always the block's own. `--replay` mounts `network::unmounted()`,
+  is always the block's own; rules admit by `AddressClass` (wildcards
+  reach global addresses only), and each view is bounded by
+  `network::block_limits`. `--replay` mounts `network::unmounted()`,
   `--record-effects` keeps effect payloads, `--seek` hands off through the
   resumable mount (conns `reset`, listeners re-bound or `lost`, watches
   re-armed); `--memory-limit BYTES` raises both wasm bindings' 64 MiB
@@ -281,7 +284,8 @@ tested by `scripts/check-featherweight-release.sh`. See `docs/releasing.md`.
    Beyond these, `ctx/mounts` mounts the `network` type (the
    `structfs.network` profile, `repl/src/network_store.rs`): in-memory
    by default, or `"edge": true` for host TCP/UDP behind a `Policy`
-   (`PolicyConfig` fields: `allow`, `publish`, ...), which
+   (the `PolicyConfig` subset `allow`, `publish`, `publish_udp`, `links`,
+   `allow_unpublished`), which
    `ConfinedReplStoreFactory` refuses unless `with_network`; every network
    mount serves its host-side `observe`
 

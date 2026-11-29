@@ -78,8 +78,9 @@ struct Cli {
 #[derive(Args)]
 struct Grants {
     /// Publish a block's TCP port on the host, for an assembly that
-    /// imports $net. ADDR defaults to 127.0.0.1, BLOCK (a path from the top
-    /// assembly: web, svc/web) to the public block. Repeatable.
+    /// imports $net. ADDR (an IP literal; localhost is 127.0.0.1) defaults
+    /// to 127.0.0.1, BLOCK (a path from the top assembly: web, svc/web) to
+    /// the public block. Repeatable.
     #[arg(
         short = 'p',
         long = "publish",
@@ -89,9 +90,12 @@ struct Grants {
     publish: Vec<Publication>,
 
     /// Allow outbound host connections matching HOST:PORT (either part
-    /// `*`), for every block granted $net or only BLOCK. Repeatable; without
-    /// any, blocks reach only each other. The host's loopback is never
-    /// reachable.
+    /// `*`; HOST a name, `*.example.com`, an address or a CIDR network),
+    /// for every block granted $net or only BLOCK. Wildcards reach only
+    /// globally routable addresses; private ranges need a name, address or
+    /// network rule; link-local, metadata and multicast addresses a rule
+    /// naming the address. Repeatable; without any, blocks reach only each
+    /// other. The host's loopback is never reachable.
     #[arg(
         long = "allow-connect",
         value_name = "[BLOCK=]HOST:PORT",

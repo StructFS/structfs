@@ -386,6 +386,11 @@ impl Listener {
         lock(&self.queue).pending.len()
     }
 
+    /// The most connections it holds pending.
+    pub fn backlog(&self) -> usize {
+        self.backlog
+    }
+
     /// Park until the backlog has room; `false` once the listener closed.
     #[cfg_attr(not(feature = "edge"), allow(dead_code))]
     pub async fn room(&self) -> bool {
@@ -496,6 +501,8 @@ pub(crate) struct Conn {
     observer: Observer,
     cancel: CancelToken,
     traffic: Traffic,
+    /// Accepted from a listener, not connected out.
+    inbound: std::sync::atomic::AtomicBool,
 }
 
 /// The state an open connection's stream reads as.
@@ -544,7 +551,26 @@ impl Conn {
             observer: Observer::default(),
             cancel: CancelToken::new(),
             traffic: Traffic::default(),
+            inbound: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Whether it was accepted (inbound).
+    pub fn inbound(&self) -> bool {
+        self.inbound.load(Ordering::Relaxed)
+    }
+
+    /// Whether its connect is still in progress.
+    pub fn is_connecting(&self) -> bool {
+        let state = lock(&self.state);
+        !state.closed && matches!(state.phase, Phase::Connecting)
+    }
+
+    /// Fires when the connection is closed: a transport abandons a connect
+    /// in progress on it.
+    #[cfg_attr(not(feature = "edge"), allow(dead_code))]
+    pub fn closed(&self) -> CancelToken {
+        self.cancel.clone()
     }
 
     /// The node as the host observes it: with `host` and the byte
@@ -562,6 +588,7 @@ impl Conn {
     pub fn accepted(incoming: Incoming) -> Arc<Self> {
         let conn = Self::connecting(incoming.remote, crate::schema::default_options());
         lock(&conn.state).interest = Interest::Read;
+        conn.inbound.store(true, Ordering::Relaxed);
         conn.open(incoming.stream, incoming.local, None, incoming.control);
         conn
     }

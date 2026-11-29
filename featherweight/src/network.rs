@@ -50,6 +50,7 @@
 //! with the network through [`NetworkGrant::observer`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -61,12 +62,34 @@ use structfs_core_store::{
     DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record, Value,
 };
 use structfs_net::{
-    is_local_host, Edge, EdgeConfig, Endpoint, MemoryNetwork, Observer, Policy, PolicyConfig,
-    Release, Resume, Switch, Union,
+    is_local_host, Edge, EdgeConfig, Endpoint, Limits, LookupPool, MemoryNetwork, Observer, Policy,
+    PolicyConfig, Release, Resume, Switch, Union,
 };
 
 /// The import name `fw` provides the network as.
 pub const IMPORT: &str = "net";
+
+/// Host name lookups a run makes at once, across every block.
+pub const LOOKUPS: usize = 32;
+/// Of those, what one block may hold.
+pub const LOOKUPS_PER_BLOCK: usize = 8;
+
+/// The bounds on each block's network view, on its switch endpoint, its
+/// edge and its policy: 64 listeners of backlog at most 32, 512 outbound
+/// and 512 accepted connections (32 connecting at once), 64 sockets,
+/// 64 KiB per connection direction, 256 datagrams and 1 MiB queued per
+/// socket, 32 pending lookups, and 64 MiB of buffers in all (a
+/// connection's worst case is 128 KiB, a listener's backlog 4 MiB, a
+/// socket's queue 1 MiB).
+pub fn block_limits() -> Limits {
+    Limits::default()
+        .with_backlog(32)
+        .with_conns(512)
+        .with_accepted(512)
+        .with_connecting(32)
+        .with_lookups(32)
+        .with_buffer_bytes(64 << 20)
+}
 
 /// A `--publish` rule: `[BLOCK=][ADDR:]HOST_PORT:GUEST_PORT`. The guest's
 /// TCP port `guest` is reachable at host `host` (`ADDR` defaults to
@@ -108,7 +131,19 @@ impl FromStr for Publication {
         let host = if host.contains(':') {
             let endpoint = Endpoint::parse(host).map_err(|_| shape())?;
             nonzero_port(&endpoint.port.to_string(), "host port")?;
-            endpoint.to_string()
+            // ADDR is an address literal (`localhost` is 127.0.0.1), held
+            // canonically so overlaps compare addresses.
+            let addr = if endpoint.host.eq_ignore_ascii_case("localhost") {
+                IpAddr::from([127, 0, 0, 1])
+            } else {
+                endpoint.host.parse::<IpAddr>().map_err(|_| {
+                    format!(
+                        "'{text}': ADDR '{}' is not an IP address literal (or localhost)",
+                        endpoint.host
+                    )
+                })?
+            };
+            Endpoint::new(addr.to_string(), endpoint.port).to_string()
         } else {
             Endpoint::new("127.0.0.1", nonzero_port(host, "host port")?).to_string()
         };
@@ -136,9 +171,26 @@ impl FromStr for ConnectRule {
         Policy::new(MemoryNetwork::new())
             .allow(pattern)
             .map_err(|_| format!("'{text}' is not [BLOCK=]HOST:PORT (either part may be *)"))?;
-        // A guest's loopback is its own: the host's is never granted.
+        // A guest's loopback is its own: the host's is never granted (nor
+        // a network of it, which would admit nothing).
         let host = pattern.rsplit_once(':').map(|(host, _)| host).unwrap_or("");
-        if host != "*" && is_local_host(host) {
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(host);
+        let local = match host.split_once('/') {
+            // A network lying wholly in loopback or unspecified space.
+            Some((net, prefix)) => {
+                let prefix: u8 = prefix.parse().unwrap_or(0);
+                match net.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(v4)) if v4.octets()[0] == 127 => prefix >= 8,
+                    Ok(ip) if is_local_host(net) => prefix >= if ip.is_ipv4() { 32 } else { 128 },
+                    _ => false,
+                }
+            }
+            None => host != "*" && is_local_host(host),
+        };
+        if local {
             return Err(format!(
                 "'{text}': the host's loopback and unspecified addresses are never \
                  reachable from a guest (its own loopback stays on the switch)"
@@ -388,8 +440,29 @@ impl NetworkGrant {
         }
         config.connect = needs.connect.clone();
         config.expose = needs.expose.clone();
-        config.reserved = networked.owned_names().into_iter().collect();
+        // The block's own name is the switch's too, however spelled.
+        let mut reserved = networked.owned_names();
+        reserved.insert(block.to_string());
+        config.reserved = reserved.into_iter().collect();
         config
+    }
+
+    /// The literal addresses the block's `--allow-connect` rules name: the
+    /// host's own interface addresses among them stay reachable at the
+    /// edge (a rule naming the very address grants it).
+    fn literal_rules(&self, path: &str) -> Vec<IpAddr> {
+        self.allow
+            .iter()
+            .filter(|rule| rule.block.as_deref().is_none_or(|only| only == path))
+            .filter_map(|rule| {
+                let host = rule.pattern.rsplit_once(':')?.0;
+                let host = host
+                    .strip_prefix('[')
+                    .and_then(|h| h.strip_suffix(']'))
+                    .unwrap_or(host);
+                structfs_net::parse_ip(host)
+            })
+            .collect()
     }
 
     /// The `$net` import for the top assembly `def` (whose public block
@@ -415,7 +488,12 @@ impl NetworkGrant {
         } else {
             BTreeMap::new()
         };
-        let switch = Switch::new();
+        let switch = Switch::with_limits(block_limits());
+        // One lookup pool for every block of the run, fair between them.
+        let edge_config = EdgeConfig::default()
+            .without_host_loopback()
+            .with_limits(block_limits())
+            .with_lookup_pool(LookupPool::new(LOOKUPS, LOOKUPS_PER_BLOCK));
         let grant = self.clone();
         let def = def.clone();
         let top = format!("{}/", def.name);
@@ -440,17 +518,20 @@ impl NetworkGrant {
                 endpoint.link(name, peer)?;
             }
             endpoint.reserve(declared.peers.iter().map(String::as_str))?;
-            // The host's loopback is never the guest's; every `local` reads
-            // with the guest's own (switch) address.
-            let host = Edge::with_config(
-                runtime.clone(),
-                EdgeConfig::default().without_host_loopback(),
-            );
+            // The host's loopback (and its own addresses, but those a
+            // rule names) is never the guest's; every `local` reads with
+            // the guest's own (switch) address.
+            let config = grant
+                .literal_rules(path)
+                .into_iter()
+                .fold(edge_config.clone(), EdgeConfig::admit_host_addr);
+            let host = Edge::with_config(runtime.clone(), config);
             // Outbound host connections show local ports from the
             // endpoint's own counter: one port space for the block.
             let config = grant.policy_config(&def, path, block, &declared);
-            let edge =
-                Policy::from_config(host, &config)?.ephemeral_ports(endpoint.ephemeral_ports());
+            let edge = Policy::from_config(host, &config)?
+                .limits(block_limits())
+                .ephemeral_ports(endpoint.ephemeral_ports());
             let view = Resume::new(Union::new(endpoint, edge));
             grant.observer.register(path, &view);
             // Every provider serves the profile's meta lens: its
@@ -466,8 +547,18 @@ fn overlaps(a: &str, b: &str) -> bool {
     let (Ok(a), Ok(b)) = (Endpoint::parse(a), Endpoint::parse(b)) else {
         return a == b;
     };
-    let wildcard = |host: &str| matches!(host, "0.0.0.0" | "::");
-    a.port == b.port && (a.host == b.host || wildcard(&a.host) || wildcard(&b.host))
+    // Addresses as parsed (mapped IPv4 as IPv4): `localhost` was made
+    // `127.0.0.1` when the rule was read.
+    let addr = |host: &str| {
+        if host.eq_ignore_ascii_case("localhost") {
+            return Some(IpAddr::from([127, 0, 0, 1]));
+        }
+        host.parse::<IpAddr>().ok().map(|ip| ip.to_canonical())
+    };
+    let (Some(x), Some(y)) = (addr(&a.host), addr(&b.host)) else {
+        return a == b;
+    };
+    a.port == b.port && (x == y || x.is_unspecified() || y.is_unspecified())
 }
 
 /// The blocks of `def` that receive a `$net` instance, by path from it
@@ -765,9 +856,22 @@ mod tests {
             "8080:x",
             "a:b:80",
             "[::1]:0:80",
+            // ADDR is an address literal, never a name.
+            "web.example:8080:80",
+            "db:8080:80",
+            "127.1:8080:80",
         ] {
             assert!(bad.parse::<Publication>().is_err(), "{bad}");
         }
+        // `localhost` is the loopback literal.
+        assert_eq!(
+            "LocalHost:8080:80".parse::<Publication>().unwrap().host,
+            "127.0.0.1:8080"
+        );
+        assert_eq!(
+            "[0:0::1]:8080:80".parse::<Publication>().unwrap().host,
+            "[::1]:8080"
+        );
     }
 
     #[test]
@@ -795,9 +899,25 @@ mod tests {
             "[::]:80",
             "[::ffff:127.0.0.1]:80",
             "db=127.0.0.1:5432",
+            "127.0.0.0/8:*",
+            "127.1.0.0/16:80",
+            "[::1/128]:80",
         ] {
             let message = local.parse::<ConnectRule>().unwrap_err();
             assert!(message.contains("never reachable"), "{local}: {message}");
+        }
+        // Networks, label wildcards and addresses of every class are rules.
+        for rule in [
+            "10.0.0.0/8:5432",
+            "[fd00::/8]:*",
+            "0.0.0.0/0:443",
+            "*.example.com:443",
+            "169.254.169.254:80",
+        ] {
+            assert!(rule.parse::<ConnectRule>().is_ok(), "{rule}");
+        }
+        for bad in ["*.1.2.3.4:443", "10.0.0.1/8:1", "a*.example.com:1"] {
+            assert!(bad.parse::<ConnectRule>().is_err(), "{bad}");
         }
     }
 
@@ -871,6 +991,14 @@ mod tests {
             .contains("imports $net"));
         assert!(overlaps("[::]:1", "[::1]:1") && !overlaps("[::1]:1", "[::1]:2"));
         assert!(overlaps("x", "x") && !overlaps("x", "y"));
+        // Addresses compare parsed, however spelled.
+        assert!(overlaps("localhost:8080", "127.0.0.1:8080"));
+        assert!(overlaps("[::ffff:127.0.0.1]:8080", "127.0.0.1:8080"));
+        assert!(overlaps("[0:0::1]:1", "[::1]:1"));
+        let message = grant(&["localhost:8080:80", "db=127.0.0.1:8080:81"], &[])
+            .check(&def, here)
+            .unwrap_err();
+        assert!(message.contains("the same host port"), "{message}");
     }
 
     /// Declarations parse strictly; links name peers of the block's own
@@ -969,13 +1097,29 @@ mod tests {
                 .expose(80)
                 .reserve("db")
                 .reserve("off")
+                .reserve("web")
         );
-        // `db` declares nothing: the grant alone, its assembly's names
-        // refused at the edge.
+        // `db` declares nothing: the grant alone, its assembly's names —
+        // its own too — refused at the edge.
         let config = grant.policy_config(&def, "db", "db", &needs["db"]);
         assert_eq!(config.connect, None);
         assert_eq!(config.publish.len(), 1);
-        assert_eq!(config.reserved, ["off", "web"]);
+        assert_eq!(config.reserved, ["db", "off", "web"]);
+        // Literal rules' addresses stay reachable at the edge.
+        let literal = NetworkGrant::new(
+            Vec::new(),
+            vec![
+                "192.168.1.5:22".parse().unwrap(),
+                "db=[fe80::1]:80".parse().unwrap(),
+                "*:443".parse().unwrap(),
+                "10.0.0.0/8:*".parse().unwrap(),
+            ],
+        );
+        assert_eq!(
+            literal.literal_rules("web"),
+            ["192.168.1.5".parse::<IpAddr>().unwrap()]
+        );
+        assert_eq!(literal.literal_rules("db").len(), 2);
         // A link's name is reserved too.
         let linked = networked(&assembly(r#"{"links": {"database": "db"}}"#), here).unwrap();
         assert_eq!(

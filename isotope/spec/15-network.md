@@ -88,9 +88,10 @@ handle's node is the connection's state, and Null closes gracefully.
   a Block that cannot act on one (an echo with no room to send what it
   read) writes its `interest` — `epoll_ctl` as a write. An accepted
   connection's interest starts `read`; a connecting one's is `write`
-  until it is first used (`rx`, `tx`, `shutdown`), then `read`, unless
-  the Block set one — so a connect's completion is listed, once, either
-  way. A lens costs what changed, not what is held.
+  until it is first used once open (`rx`, `tx`, `shutdown` — a use while
+  it still connects leaves it `write`), then `read`, unless the Block set
+  one — so a connect's completion is listed, once, either way. A lens
+  costs what changed, not what is held.
 - **Connect is non-blocking.** The handle returns at once in state
   `connecting`, which moves to `open` or to `failed` with `reason` one of
   `refused`, `unreachable`, `timeout` or `denied` (the host refused, as
@@ -109,10 +110,15 @@ handle's node is the connection's state, and Null closes gracefully.
   unknown handle is a no-op.
 - **Options** are `nodelay` (boolean, default `false`), `keepalive`
   (boolean, `false`), `rcvbuf` and `sndbuf` (positive byte counts,
-  65536) and `linger` (Null for off, the default, or non-negative
-  seconds); any other key, or a value of the wrong shape, is
-  `invalid_argument`. Every provider validates and records them; a host
-  edge applies them to its socket (the host may round buffer sizes).
+  65536) and `linger` (Null for off, the default, or seconds in `0..=5`:
+  a lingering close holds a host thread, so a host edge closes such a
+  socket on a blocking thread, never a runtime worker); any other key, or
+  a value of the wrong shape or beyond its range, is `invalid_argument`.
+  Every provider validates and records them; a host edge applies them to
+  its socket (the host may round buffer sizes).
+- **Closing a connecting connection abandons the connect**: the host
+  attempt and its socket go at once, so a Block that connects and closes
+  in a loop holds nothing beyond its budgets.
 - **Datagrams** are at most 65,507 bytes (`invalid_argument` beyond). A
   socket queues a bounded number and bytes of them and drops arrivals
   beyond, and a datagram to an unreachable or unresolved destination is
@@ -127,7 +133,30 @@ handle's node is the connection's state, and Null closes gracefully.
   and octal parts) name the Block's own network, never a host's: a union
   keeps them on its first side, a policy's wildcard rule never admits
   them, and a name that resolves to one is checked as the address it
-  resolved to.
+  resolved to. A guest-facing host edge refuses the host's own interface
+  addresses as it refuses its loopback, unless a rule names the address.
+- **Addresses have classes**, and rules admit by them — on a literal and
+  on whatever a name resolves to, in every spelling a resolver accepts
+  (`2852039166` and `[::ffff:169.254.169.254]` are `169.254.169.254`; an
+  IPv6 address embedding IPv4 — mapped, compatible, NAT64, 6to4 — is the
+  class of what it embeds):
+
+  | Class | Ranges | Admitted by |
+  |---|---|---|
+  | global | unicast not below | any matching rule, wildcards included |
+  | private | `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7` | a rule naming the host, the address, or a network containing it |
+  | documentation | `192.0.2/24`, `198.51.100/24`, `203.0.113/24`, `198.18/15`, `2001:db8::/32`, `3fff::/20` | as private |
+  | link-local | `169.254/16`, `fe80::/10` | only a rule naming the address |
+  | metadata | `169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, `168.63.129.16` | only a rule naming the address |
+  | multicast, broadcast, reserved | `224/4`, `ff00::/8`; `255.255.255.255`; `0/8`, `240/4`, `192.0.0/24`, IPv6 outside `2000::/3` | only a rule naming the address |
+  | local | loopback, unspecified (above) | only a rule naming a local host |
+
+  A wildcard host (`*`) and a label wildcard (`*.example.com`: any name
+  beneath `example.com`, never `example.com` itself, never an address)
+  admit only global addresses; a name rule admits what its name resolves
+  to up to private; a CIDR rule (`10.0.0.0/8:5432`, `[fd00::/8]:*`; no
+  host bits set) admits the addresses in it up to private; an address
+  rule admits exactly its address, whatever its class.
 - **A Block reads its authority, never writes it.** `policy` is
   `{links: {name: true}, allow: ["host:port", ..], tcp: {port:
   {published}}, udp: {port: {published, replies}}, allow_unpublished}` —
@@ -162,7 +191,7 @@ handle's node is the connection's state, and Null closes gracefully.
 | `invalid_argument` | a malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; an oversized datagram |
 | `conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection, or on a lost handle; overwriting a live handle |
 | `forbidden` (`PermissionDenied`) | refused by policy (no handle is opened); writing a read-only path |
-| `resource_limit` | a handle or lookup budget is exhausted |
+| `resource_limit` | a handle, connecting, accepted, lookup or buffer budget is exhausted |
 | `unavailable` (`Overloaded`) | a full buffer: `tx` beyond `room` (or while connecting), a `send` that would block |
 | `not_found` | a write beneath an unknown handle, or outside the profile |
 
@@ -193,8 +222,9 @@ template covers reads inside the node's descriptor
   the world (`accept`, `rx`, `recv`, `resolve`, `interfaces`, `policy`,
   every node and its state), `effect` for the action paths (`listen`,
   `connect`, `bind`, `tx`, `send`, `shutdown`). Close — a Null write to a
-  node — is a write to an `input` node, recorded whole (it carries no
-  payload). The profile declares no `observation` path.
+  node — is a write to an `input` node, recorded as every `input` write
+  is: its acknowledgement and payload digest (spec 12; the payload is
+  Null). The profile declares no `observation` path.
 
 See `docs/patterns/meta.md`.
 
@@ -211,7 +241,9 @@ Every provider serves the same interface, so they compose:
   and reaches the others as `{name}:{port}` — and by its *links*, other
   names for its peers (`database` → `db`), which never leave the switch
   and so need no grant. The names a switch owns for an endpoint — its
-  links and the names reserved for it, live or not — stay the switch's:
+  own name, its links and the names reserved for it, live or not,
+  compared as a resolver compares them (without case or trailing dots:
+  `DB.` is `db`) — stay the switch's:
   while no endpoint answers to one, `resolve/{name}` reads `{addrs: []}`
   and a connect fails `refused`, so a union never hands the name to its
   other side (a host resolver, whose search domains could turn `db` into
@@ -223,18 +255,29 @@ Every provider serves the same interface, so they compose:
   connection is pumped into a bounded duplex stream, so backpressure
   reaches the remote peer. No packets, no netstack. An edge grants
   whatever the host can reach; a guest-facing one is always behind a
-  policy, and may refuse the host's loopback outright.
+  policy, and may refuse the host itself outright (loopback, unspecified
+  and its own interface addresses). Its name lookups run in a bounded
+  pool shared by the edges of a host and fair between them: each edge
+  holds at most its share of concurrent lookups, and freed slots go
+  round-robin, so one Block's lookup flood never starves another's. A
+  lookup that times out or fails is never remembered; a definitive "no
+  such name" stands only seconds.
 - **Policy** (`Policy<N>`): authority over a provider, the profile's `cs`.
   The whole policy is a value (`PolicyConfig`): what a host builds it
   from and what it reports.
   - *Links*: a name table (`db` → a host); a linked name is always
     admitted and reads back, in `remote`, as the name.
-  - *Allowlist*: `host:port` patterns, either part `*`; a wildcard host
-    never matches a local host. Anything else is `forbidden`.
+  - *Allowlist*: `host:port` patterns, either part `*`, the host a name,
+    a label wildcard, an address or a CIDR network, admitting by address
+    class (above); a wildcard host never matches a local host. Anything
+    else is `forbidden`. A declaration meets the grant under the classes
+    too: `*` met with an address or network admits only its global
+    addresses.
   - *Names*: the policy resolves a name it admits (or a link's target)
     through the inner provider's `resolve`, checks the rules again on the
-    address found — a loopback or unspecified result is admitted only by
-    a rule naming a local host, or a link to one — and hands the inner
+    address found by its class — a loopback or unspecified result is
+    admitted only by a rule naming a local host, or a link to one — and
+    hands the inner
     provider that address, so what it checked is what is reached. While
     the lookup runs the Block holds a `connecting` handle the policy
     keeps; a datagram to a name not yet resolved is dropped. A lookup is
@@ -265,8 +308,10 @@ Every provider serves the same interface, so they compose:
     `remote` is rewritten only to the name the guest connected to, so an
     inbound connection on a published port shows the real client.
   - *Budgets*: the connections a policy answers for and the lookups it
-    waits on at once are bounded (`resource_limit` beyond). A policy
-    relies on its inner provider's connect answering on its first poll.
+    waits on at once are bounded (`resource_limit` beyond), and so are
+    its own queues for ephemeral sockets, under the buffer budget. A
+    policy relies on its inner provider's connect answering on its first
+    poll.
 - **Union** (`Union<A, B>`): links first, then the other side. Connect,
   send and a lookup's readiness go to `A` when the host is local
   (loopback, above) or `A` resolves it, otherwise to `B`; listen and bind
@@ -281,9 +326,17 @@ releases a Block's view when the Block stops.
 
 **Limits.** Every handle table, buffer and queue is bounded; the
 reference defaults (`structfs_net::Limits`) are 64 listeners, 1024
-connections and 64 sockets per view, a backlog of at most 128, 64 KiB
-per connection direction, 256 datagrams and 1 MiB queued per socket, and
-64 concurrent policy lookups.
+outbound connections (64 of them connecting at once), 1024 accepted
+connections — a budget of their own, so peers outside cannot spend a
+Block's outbound one — and 64 sockets per view, a backlog of at most
+128, 64 KiB per connection direction, 256 datagrams and 1 MiB queued per
+socket, 64 pending lookups, and 256 MiB of buffers. The buffer budget
+counts each handle's worst case when it is created — a connection's two
+directions, a socket's queue, a listener's backlog of pending
+connections, a policy's queue per ephemeral socket — and refuses one
+that would pass it (`resource_limit`). The lookup budget counts every
+lookup however it starts: a `resolve/{name}` read, its `ready` (and so a
+watch armed on it), a connect or a datagram to a name.
 
 A conformance suite (`structfs_net::conformance::check_network`)
 certifies any provider: store conventions and read consistency, `policy`
@@ -327,18 +380,30 @@ Authority comes from the command line — what the host exposes is the
 host's decision:
 
 - `-p/--publish [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` publishes a guest
-  TCP port on the host (`ADDR` defaults to `127.0.0.1`, `BLOCK` to the
-  top Assembly's public Block; both ports nonzero). A listen on an
-  unpublished port opens on the switch alone.
-- `--allow-connect [BLOCK=]HOST:PORT` (either part `*`) admits outbound
-  host connections, datagrams and name lookups, for every networked
-  Block or one. With none, Blocks reach only each other. A rule naming
-  the host's loopback is a usage error.
+  TCP port on the host (`ADDR`, an IP address literal — `localhost` is
+  `127.0.0.1` — defaults to `127.0.0.1`, `BLOCK` to the top Assembly's
+  public Block; both ports nonzero). A listen on an unpublished port
+  opens on the switch alone.
+- `--allow-connect [BLOCK=]HOST:PORT` (either part `*`; `HOST` a name, a
+  `*.example.com` label wildcard, an address or a CIDR network) admits
+  outbound host connections, datagrams and name lookups, for every
+  networked Block or one, under the address classes (above). An address
+  rule also lets the edge reach that address when it is one of the
+  host's own. With none, Blocks reach only each other. A rule naming the
+  host's loopback (or a network wholly inside it) is a usage error.
 - `BLOCK` is a path from the top Assembly (`web`, `svc/web`) and must
   name a Block that receives `$net`. A guest port published twice for
   one Block, and publications whose host addresses overlap (the same
-  port on the same address, or on a wildcard address and any other), are
-  usage errors.
+  port on the same address, compared as parsed — `localhost:8080` and
+  `127.0.0.1:8080` overlap — or on a wildcard address and any other),
+  are usage errors.
+
+Each Block's view is bounded by `fw`'s own limits
+(`featherweight::network::block_limits`): 64 listeners of backlog at
+most 32, 512 outbound connections (32 connecting at once) and 512
+accepted ones, 64 sockets, 64 KiB per connection direction, 32 pending
+lookups and 64 MiB of buffers; a run makes at most 32 host lookups at
+once, 8 for any one Block.
 
 An Assembly may say what each Block *needs*, so the host grants no more
 than that. A declaration narrows; it never grants:
@@ -369,7 +434,8 @@ Unknown fields are usage errors (`x-` extensions excepted). The Block
 reads the result at `policy`.
 
 **Every Block name and link name of a networked Assembly is the
-switch's**, for that Assembly's Blocks: reserved on the switch and at the
+switch's** — a Block's own name included, in any case and with any
+trailing dots — for that Assembly's Blocks: reserved on the switch and at the
 edge policy, it names a peer, live or not, and never a host. So a Block
 named `github.com` makes `github.com` unreachable over the edge for its
 Assembly, whatever `--allow-connect` says — it fails closed (`refused`
@@ -405,7 +471,11 @@ records by them (spec 12, *Classes Declared by Stores*; `fw` opts its
 `listen`, `connect`, `bind`, `tx`, `send` and `shutdown` as
 acknowledgements with a payload digest, their payloads too under `fw
 --record-effects`; a `ready` event delivered by a watch is a mailbox
-input. Since the profile declares no `observation` path, a replay is
+input. So a recording keeps every byte a Block reads from the network,
+and grows without bound while traffic flows; no budget of this chapter
+bounds it. A host bounds it operationally: record into a size-limited
+filesystem or quota, keep recorded runs short, and record only what it
+means to replay. Since the profile declares no `observation` path, a replay is
 answered entirely from the transcript and runs **with no network
 mounted**: `fw --replay` provides `$net` unmounted — no switch, no host
 sockets, no published ports — serving only the profile's descriptors at

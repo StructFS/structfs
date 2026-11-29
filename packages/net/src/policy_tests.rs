@@ -357,8 +357,12 @@ fn wildcards_never_admit_local_hosts_and_publications_are_unique() {
         .outbound(&Endpoint::parse("[::1]:80").unwrap())
         .is_ok());
     assert!(rules
-        .outbound(&Endpoint::parse("10.0.0.1:1").unwrap())
+        .outbound(&Endpoint::parse("1.0.0.1:1").unwrap())
         .is_ok());
+    // A wildcard admits only globally routable addresses.
+    assert!(rules
+        .outbound(&Endpoint::parse("10.0.0.1:1").unwrap())
+        .is_err());
     assert!(rules.may_resolve("example.com"));
     assert!(Policy::new(())
         .publish(80, "127.0.0.1:8080")
@@ -383,10 +387,10 @@ fn wildcards_never_admit_local_hosts_and_publications_are_unique() {
 #[tokio::test]
 async fn names_resolving_to_loopback_are_checked_by_address() {
     let memory = MemoryNetwork::new()
-        .with_interface("eth0", ["192.0.2.1"])
+        .with_interface("eth0", ["1.2.3.4"])
         .with_name("rebound.example", ["127.0.0.1"])
-        .with_name("mixed.example", ["127.0.0.1", "192.0.2.1"])
-        .with_name("public.example", ["192.0.2.1"]);
+        .with_name("mixed.example", ["127.0.0.1", "1.2.3.4"])
+        .with_name("public.example", ["1.2.3.4"]);
     let mut server = memory.clone();
     write(
         &mut server,
@@ -422,7 +426,7 @@ async fn names_resolving_to_loopback_are_checked_by_address() {
     let inner_conn = format!("tcp/conns/{}", PathComponent::id_of(&mixed[2]).unwrap() / 2);
     assert_eq!(
         read(&mut server, &format!("{inner_conn}/remote")).await,
-        Some(Value::from("192.0.2.1:5432")),
+        Some(Value::from("1.2.3.4:5432")),
         "the inner provider was handed the address checked"
     );
     let public = write(&mut guest, "tcp/connect", to("public.example:5432"))
@@ -487,14 +491,14 @@ async fn names_resolving_to_loopback_are_checked_by_address() {
 #[tokio::test]
 async fn outbound_connections_show_a_guest_side_local_port() {
     use crate::Switch;
-    let far = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let far = MemoryNetwork::new().with_interface("eth0", ["1.2.3.4"]);
     let mut server = far.clone();
     write(
         &mut server,
         "tcp/listen",
         map([
             ("port", Value::from(443i64)),
-            ("addr", Value::from("192.0.2.1")),
+            ("addr", Value::from("1.2.3.4")),
         ]),
     )
     .await
@@ -512,12 +516,12 @@ async fn outbound_connections_show_a_guest_side_local_port() {
         .unwrap();
     }
     let mut guest = Policy::new(far)
-        .allow("192.0.2.1:443")
+        .allow("1.2.3.4:443")
         .unwrap()
         .guest_addr("web")
         .unwrap()
         .ephemeral_ports(endpoint.ephemeral_ports());
-    let conn = write(&mut guest, "tcp/connect", to("192.0.2.1:443"))
+    let conn = write(&mut guest, "tcp/connect", to("1.2.3.4:443"))
         .await
         .unwrap();
     assert_eq!(
@@ -552,7 +556,7 @@ async fn outbound_connections_show_a_guest_side_local_port() {
     // The host side has its own port, which the guest never sees.
     assert_eq!(
         read(&mut server, "tcp/conns/0/local").await,
-        Some(Value::from("192.0.2.1:49152"))
+        Some(Value::from("1.2.3.4:49152"))
     );
     write(&mut guest, &conn.to_string(), Value::Null)
         .await
@@ -571,13 +575,13 @@ async fn outbound_connections_show_a_guest_side_local_port() {
     .unwrap();
 
     // Without a port source, the host's port shows.
-    let mut plain = Policy::new(server.clone()).allow("192.0.2.1:443").unwrap();
-    let conn = write(&mut plain, "tcp/connect", to("192.0.2.1:443"))
+    let mut plain = Policy::new(server.clone()).allow("1.2.3.4:443").unwrap();
+    let conn = write(&mut plain, "tcp/connect", to("1.2.3.4:443"))
         .await
         .unwrap();
     assert_eq!(
         read(&mut plain, &format!("{conn}/local")).await,
-        Some(Value::from("192.0.2.1:49153"))
+        Some(Value::from("1.2.3.4:49153"))
     );
     // A source with no ports left leaves the host's.
     let orphan = {
@@ -589,15 +593,15 @@ async fn outbound_connections_show_a_guest_side_local_port() {
     };
     assert!(orphan.next().is_none());
     let mut orphaned = Policy::new(server)
-        .allow("192.0.2.1:443")
+        .allow("1.2.3.4:443")
         .unwrap()
         .ephemeral_ports(orphan);
-    let conn = write(&mut orphaned, "tcp/connect", to("192.0.2.1:443"))
+    let conn = write(&mut orphaned, "tcp/connect", to("1.2.3.4:443"))
         .await
         .unwrap();
     assert_eq!(
         read(&mut orphaned, &format!("{conn}/local")).await,
-        Some(Value::from("192.0.2.1:49154"))
+        Some(Value::from("1.2.3.4:49154"))
     );
     let lease = EphemeralPorts::default().next().unwrap();
     assert_eq!(lease.port(), 49152);
@@ -610,8 +614,8 @@ async fn outbound_connections_show_a_guest_side_local_port() {
 #[tokio::test]
 async fn datagrams_to_a_link_to_a_name_reach_its_address() {
     let memory = MemoryNetwork::new()
-        .with_interface("eth0", ["192.0.2.1"])
-        .with_name("db.internal", ["192.0.2.1"]);
+        .with_interface("eth0", ["1.2.3.4"])
+        .with_name("db.internal", ["1.2.3.4"]);
     let mut host = memory.clone();
     let server = write(&mut host, "udp/bind", map([("port", Value::from(53i64))]))
         .await
@@ -622,7 +626,7 @@ async fn datagrams_to_a_link_to_a_name_reach_its_address() {
         .unwrap();
     assert_eq!(
         read(&mut guest, "resolve/db/ready").await,
-        Some(resolved(&["192.0.2.1".to_string()]))
+        Some(resolved(&["1.2.3.4".to_string()]))
     );
     assert!(read(&mut guest, "resolve")
         .await
@@ -688,12 +692,12 @@ async fn datagrams_to_a_link_to_a_name_reach_its_address() {
 /// socket, drained, has nothing left to wake them with.
 #[tokio::test]
 async fn a_datagram_queued_by_a_read_wakes_parked_waits() {
-    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let memory = MemoryNetwork::new().with_interface("eth0", ["1.2.3.4"]);
     let mut server = memory.clone();
     let served = write(&mut server, "udp/bind", map([("port", Value::from(53i64))]))
         .await
         .unwrap();
-    let mut guest = Policy::new(memory).allow("192.0.2.1:53").unwrap();
+    let mut guest = Policy::new(memory).allow("1.2.3.4:53").unwrap();
     let client = write(&mut guest, "udp/bind", map([("port", Value::from(0i64))]))
         .await
         .unwrap();
@@ -701,7 +705,7 @@ async fn a_datagram_queued_by_a_read_wakes_parked_waits() {
         &mut guest,
         &format!("{client}/send"),
         map([
-            ("to", Value::from("192.0.2.1:53")),
+            ("to", Value::from("1.2.3.4:53")),
             ("bytes", Value::from("q")),
         ]),
     )
@@ -739,12 +743,12 @@ async fn a_datagram_queued_by_a_read_wakes_parked_waits() {
 /// takes at most a queue's worth from the inner socket.
 #[tokio::test]
 async fn filtered_queues_follow_the_limits() {
-    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let memory = MemoryNetwork::new().with_interface("eth0", ["1.2.3.4"]);
     let mut server = memory.clone();
     let served = write(&mut server, "udp/bind", map([("port", Value::from(53i64))]))
         .await
         .unwrap();
-    let mut guest = Policy::new(memory).allow("192.0.2.1:53").unwrap().limits(
+    let mut guest = Policy::new(memory).allow("1.2.3.4:53").unwrap().limits(
         Limits::default()
             .with_datagram_queue(2)
             .with_datagram_bytes(3),
@@ -756,7 +760,7 @@ async fn filtered_queues_follow_the_limits() {
         &mut guest,
         &format!("{client}/send"),
         map([
-            ("to", Value::from("192.0.2.1:53")),
+            ("to", Value::from("1.2.3.4:53")),
             ("bytes", Value::from("q")),
         ]),
     )
@@ -1082,7 +1086,7 @@ impl DetachedWriter for SlowNames {
 /// name resolves to a local address no rule admits.
 #[tokio::test]
 async fn held_connections_connect_when_their_lookup_is_done() {
-    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let memory = MemoryNetwork::new().with_interface("eth0", ["1.2.3.4"]);
     let mut server = memory.clone();
     write(
         &mut server,
@@ -1093,7 +1097,7 @@ async fn held_connections_connect_when_their_lookup_is_done() {
     .unwrap();
     let slow = SlowNames::new(
         memory,
-        &[("db.slow", "192.0.2.1"), ("rebound.slow", "127.0.0.1")],
+        &[("db.slow", "1.2.3.4"), ("rebound.slow", "127.0.0.1")],
     );
     let mut guest = Policy::new(slow.clone()).allow("*:5432").unwrap();
     let by_wait = write(&mut guest, "tcp/connect", to("db.slow:5432"))
@@ -1174,7 +1178,7 @@ async fn held_connections_connect_when_their_lookup_is_done() {
 /// connection's lookup must wake the parked wait when it completes.
 #[tokio::test]
 async fn a_connect_held_after_the_wait_parked_wakes_it() {
-    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let memory = MemoryNetwork::new().with_interface("eth0", ["1.2.3.4"]);
     let mut server = memory.clone();
     write(
         &mut server,
@@ -1183,7 +1187,7 @@ async fn a_connect_held_after_the_wait_parked_wakes_it() {
     )
     .await
     .unwrap();
-    let slow = SlowNames::new(memory, &[("db.slow", "192.0.2.1")]);
+    let slow = SlowNames::new(memory, &[("db.slow", "1.2.3.4")]);
     let switch = crate::Switch::new();
     let policy = Policy::new(slow.clone()).allow("*:5432").unwrap();
     for stack in ["policy", "resume", "union", "fw"] {
@@ -1282,12 +1286,12 @@ impl<T: DetachedReader + DetachedWriter> DetachedStoreClone for T {}
 /// wakes for a datagram a later read queued in the policy.
 #[tokio::test]
 async fn a_udp_wait_parked_before_any_socket_sees_the_policy_queue() {
-    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let memory = MemoryNetwork::new().with_interface("eth0", ["1.2.3.4"]);
     let mut server = memory.clone();
     let served = write(&mut server, "udp/bind", map([("port", Value::from(53i64))]))
         .await
         .unwrap();
-    let mut guest = Policy::new(memory).allow("192.0.2.1:53").unwrap();
+    let mut guest = Policy::new(memory).allow("1.2.3.4:53").unwrap();
     let parked = tokio::spawn(guest.clone().read_detached(&at("udp/ready/wait")));
     tokio::task::yield_now().await;
     let client = write(&mut guest, "udp/bind", map([("port", Value::from(0i64))]))
@@ -1297,7 +1301,7 @@ async fn a_udp_wait_parked_before_any_socket_sees_the_policy_queue() {
         &mut guest,
         &format!("{client}/send"),
         map([
-            ("to", Value::from("192.0.2.1:53")),
+            ("to", Value::from("1.2.3.4:53")),
             ("bytes", Value::from("q")),
         ]),
     )
@@ -1333,7 +1337,7 @@ async fn a_udp_wait_parked_before_any_socket_sees_the_policy_queue() {
 /// (`Limits::lookups`).
 #[tokio::test]
 async fn held_connections_and_lookups_are_budgeted() {
-    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let memory = MemoryNetwork::new().with_interface("eth0", ["1.2.3.4"]);
     let mut server = memory.clone();
     write(
         &mut server,
@@ -1342,7 +1346,7 @@ async fn held_connections_and_lookups_are_budgeted() {
     )
     .await
     .unwrap();
-    let slow = SlowNames::new(memory, &[("db.slow", "192.0.2.1")]);
+    let slow = SlowNames::new(memory, &[("db.slow", "1.2.3.4")]);
     let mut guest = Policy::new(slow)
         .allow("*:5432")
         .unwrap()
@@ -1357,15 +1361,15 @@ async fn held_connections_and_lookups_are_budgeted() {
         ),
         "one lookup at a time"
     );
-    write(&mut guest, "tcp/connect", to("192.0.2.1:5432"))
+    write(&mut guest, "tcp/connect", to("1.2.3.4:5432"))
         .await
         .unwrap();
-    write(&mut guest, "tcp/connect", to("192.0.2.1:5432"))
+    write(&mut guest, "tcp/connect", to("1.2.3.4:5432"))
         .await
         .unwrap();
     assert!(
         matches!(
-            write(&mut guest, "tcp/connect", to("192.0.2.1:5432")).await,
+            write(&mut guest, "tcp/connect", to("1.2.3.4:5432")).await,
             Err(Error::ResourceLimit { .. })
         ),
         "three connections at most"
@@ -1373,7 +1377,7 @@ async fn held_connections_and_lookups_are_budgeted() {
     write(&mut guest, &first.to_string(), Value::Null)
         .await
         .unwrap();
-    write(&mut guest, "tcp/connect", to("192.0.2.1:5432"))
+    write(&mut guest, "tcp/connect", to("1.2.3.4:5432"))
         .await
         .unwrap();
 }
@@ -1382,7 +1386,7 @@ async fn held_connections_and_lookups_are_budgeted() {
 /// slot goes back to resolving and a later advance connects it.
 #[tokio::test]
 async fn a_cancelled_advance_leaves_the_slot_to_advance_again() {
-    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let memory = MemoryNetwork::new().with_interface("eth0", ["1.2.3.4"]);
     let mut server = memory.clone();
     write(
         &mut server,
@@ -1391,7 +1395,7 @@ async fn a_cancelled_advance_leaves_the_slot_to_advance_again() {
     )
     .await
     .unwrap();
-    let mut slow = SlowNames::new(memory, &[("db.slow", "192.0.2.1")]);
+    let mut slow = SlowNames::new(memory, &[("db.slow", "1.2.3.4")]);
     let connects: Arc<(std::sync::atomic::AtomicBool, Gate)> = Arc::default();
     slow.connects = Some(connects.clone());
     let policy = Policy::new(slow).allow("*:5432").unwrap();
@@ -1405,7 +1409,7 @@ async fn a_cancelled_advance_leaves_the_slot_to_advance_again() {
     );
     let held = view.hold(Slot::Resolving(p));
     let k = PathComponent::id_of(&held[2]).unwrap() / 2;
-    let addrs = vec!["192.0.2.1".to_string()];
+    let addrs = vec!["1.2.3.4".to_string()];
     // The connect parks; the advance is dropped mid-way.
     assert!(poll_once(view.advance(k, Some(addrs.clone()))).is_pending());
     assert!(matches!(
@@ -1426,7 +1430,7 @@ async fn a_cancelled_advance_leaves_the_slot_to_advance_again() {
 /// admit.
 #[tokio::test]
 async fn allowlisted_publications_reply_only_where_the_rules_admit() {
-    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let memory = MemoryNetwork::new().with_interface("eth0", ["1.2.3.4"]);
     let mut outside = memory.clone();
     let stranger = write(&mut outside, "udp/bind", map([("port", Value::from(0i64))]))
         .await
@@ -1434,9 +1438,9 @@ async fn allowlisted_publications_reply_only_where_the_rules_admit() {
     for (strict, port) in [(false, 5353i64), (true, 5354)] {
         let base = Policy::new(memory.clone());
         let mut guest = if strict {
-            base.publish_udp_allowlisted(53, &format!("192.0.2.1:{port}"))
+            base.publish_udp_allowlisted(53, &format!("1.2.3.4:{port}"))
         } else {
-            base.publish_udp(53, &format!("192.0.2.1:{port}"))
+            base.publish_udp(53, &format!("1.2.3.4:{port}"))
         }
         .unwrap();
         let server = write(&mut guest, "udp/bind", map([("port", Value::from(53i64))]))
@@ -1446,7 +1450,7 @@ async fn allowlisted_publications_reply_only_where_the_rules_admit() {
             &mut outside,
             &format!("{stranger}/send"),
             map([
-                ("to", Value::from(format!("192.0.2.1:{port}"))),
+                ("to", Value::from(format!("1.2.3.4:{port}"))),
                 ("bytes", Value::from("q")),
             ]),
         )
@@ -1842,4 +1846,361 @@ async fn closed_held_connections_count_as_closed() {
         guest.observe().to_value().get(&at("totals/closed")),
         Some(&Value::Unsigned(1))
     );
+}
+
+/// The addresses of every class, as a network with a listener on port 80
+/// at each, and names resolving to them.
+fn classes_network() -> MemoryNetwork {
+    MemoryNetwork::new()
+        .with_interface(
+            "eth0",
+            [
+                "1.2.3.4",
+                "10.0.0.1",
+                "192.168.1.1",
+                "100.64.0.1",
+                "fd00::1",
+                "192.0.2.1",
+                "169.254.169.254",
+                "169.254.1.1",
+                "fe80::1",
+                "224.0.0.1",
+                "255.255.255.255",
+                "0.1.2.3",
+                "100.100.100.200",
+            ],
+        )
+        .with_name("public.example", ["1.2.3.4"])
+        .with_name("db.internal", ["10.0.0.1"])
+        .with_name("metadata.example", ["169.254.169.254"])
+        .with_name("mixed.example", ["169.254.169.254", "10.0.0.1", "1.2.3.4"])
+        .with_name("a.example.com", ["1.2.3.4"])
+        .with_name("b.a.example.com", ["1.2.3.4"])
+        .with_name("example.com", ["1.2.3.4"])
+        .with_name("private.example.com", ["10.0.0.1"])
+        .with_name("evil-example.com", ["1.2.3.4"])
+}
+
+async fn connects(policy: &mut Policy<MemoryNetwork>, target: &str) -> Result<Value, Error> {
+    let conn = write(policy, "tcp/connect", to(target)).await?;
+    Ok(read(policy, &format!("{conn}/state")).await.unwrap())
+}
+
+/// A wildcard admits only globally routable addresses (and names that
+/// resolve to them): never link-local, metadata, multicast, broadcast,
+/// reserved, documentation or private ones, in any spelling.
+#[tokio::test]
+async fn wildcards_admit_only_global_addresses() {
+    let net = classes_network();
+    let mut raw = net.clone();
+    write(&mut raw, "tcp/listen", map([("port", Value::from(80i64))]))
+        .await
+        .unwrap();
+    let mut policy = Policy::new(net).allow("*:80").unwrap();
+    for refused in [
+        "169.254.169.254:80",
+        "2852039166:80",
+        "0xa9fea9fe:80",
+        "[::ffff:169.254.169.254]:80",
+        "[::169.254.169.254]:80",
+        "[64:ff9b::a9fe:a9fe]:80",
+        "169.254.1.1:80",
+        "[fe80::1]:80",
+        "[fd00::1]:80",
+        "10.0.0.1:80",
+        "167772161:80",
+        "192.168.1.1:80",
+        "100.64.0.1:80",
+        "100.100.100.200:80",
+        "192.0.2.1:80",
+        "224.0.0.1:80",
+        "255.255.255.255:80",
+        "0.1.2.3:80",
+    ] {
+        assert!(
+            matches!(
+                connects(&mut policy, refused).await,
+                Err(Error::PermissionDenied { .. })
+            ),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        connects(&mut policy, "1.2.3.4:80").await.unwrap(),
+        Value::from("open")
+    );
+    assert_eq!(
+        connects(&mut policy, "public.example:80").await.unwrap(),
+        Value::from("open")
+    );
+    // A name resolving to a class the wildcard never admits is refused
+    // after resolution; one resolving to several reaches the global one.
+    for name in ["db.internal:80", "metadata.example:80"] {
+        assert!(
+            matches!(
+                write(&mut policy, "tcp/connect", to(name)).await,
+                Err(Error::PermissionDenied { .. })
+            ),
+            "{name}"
+        );
+    }
+    let mixed = write(&mut policy, "tcp/connect", to("mixed.example:80"))
+        .await
+        .unwrap();
+    let inner_conn = mixed[2].parse::<u64>().unwrap() / 2;
+    assert_eq!(
+        read(
+            &mut policy.inner().clone(),
+            &format!("tcp/conns/{inner_conn}/remote")
+        )
+        .await,
+        Some(Value::from("1.2.3.4:80"))
+    );
+}
+
+/// Private ranges are admitted by explicit rules — a CIDR, an address, a
+/// name — and the special classes only by a rule naming that very
+/// address.
+#[tokio::test]
+async fn explicit_rules_admit_by_class() {
+    let net = classes_network();
+    let mut raw = net.clone();
+    write(&mut raw, "tcp/listen", map([("port", Value::from(80i64))]))
+        .await
+        .unwrap();
+    let mut policy = Policy::new(net.clone())
+        .allow("10.0.0.0/8:80")
+        .unwrap()
+        .allow("[fd00::/8]:*")
+        .unwrap()
+        .allow("169.254.0.0/16:80")
+        .unwrap()
+        .allow("db.internal:80")
+        .unwrap();
+    for admitted in [
+        "10.0.0.1:80",
+        "167772161:80",
+        "[::ffff:10.0.0.1]:80",
+        "[fd00::1]:80",
+    ] {
+        assert_eq!(
+            connects(&mut policy, admitted).await.unwrap(),
+            Value::from("open"),
+            "{admitted}"
+        );
+    }
+    assert_eq!(
+        connects(&mut policy, "db.internal:80").await.unwrap(),
+        Value::from("open")
+    );
+    // A network never admits link-local or metadata addresses; no rule
+    // here names them.
+    for refused in [
+        "169.254.1.1:80",
+        "169.254.169.254:80",
+        "1.2.3.4:80",
+        "10.0.0.1:81",
+    ] {
+        assert!(
+            matches!(
+                connects(&mut policy, refused).await,
+                Err(Error::PermissionDenied { .. })
+            ),
+            "{refused}"
+        );
+    }
+    // A rule naming the address admits it, however the guest spells it.
+    let mut metadata = Policy::new(net.clone())
+        .allow("169.254.169.254:80")
+        .unwrap();
+    for spelled in [
+        "169.254.169.254:80",
+        "2852039166:80",
+        "[::ffff:169.254.169.254]:80",
+    ] {
+        assert_eq!(
+            connects(&mut metadata, spelled).await.unwrap(),
+            Value::from("open"),
+            "{spelled}"
+        );
+    }
+    for literal in [
+        "224.0.0.1:80",
+        "255.255.255.255:80",
+        "0.1.2.3:80",
+        "[fe80::1]:80",
+    ] {
+        let mut one = Policy::new(net.clone()).allow(literal).unwrap();
+        assert!(
+            write(&mut one, "tcp/connect", to(literal)).await.is_ok(),
+            "{literal}"
+        );
+    }
+    // A wildcard reaching a private address by name needs a rule for the
+    // address too.
+    let mut both = Policy::new(net)
+        .allow("*:80")
+        .unwrap()
+        .allow("10.0.0.0/8:80")
+        .unwrap();
+    assert_eq!(
+        connects(&mut both, "db.internal:80").await.unwrap(),
+        Value::from("open")
+    );
+}
+
+/// `*.example.com` admits names beneath it (never itself, a lookalike,
+/// or an address), and what they resolve to must be global.
+#[tokio::test]
+async fn label_wildcards_admit_subdomains() {
+    let net = classes_network();
+    let mut raw = net.clone();
+    write(&mut raw, "tcp/listen", map([("port", Value::from(443i64))]))
+        .await
+        .unwrap();
+    let mut policy = Policy::new(net).allow("*.example.com:443").unwrap();
+    for admitted in [
+        "a.example.com:443",
+        "b.a.example.com:443",
+        "A.Example.COM.:443",
+    ] {
+        assert_eq!(
+            connects(&mut policy, admitted).await.unwrap(),
+            Value::from("open"),
+            "{admitted}"
+        );
+    }
+    for refused in [
+        "example.com:443",
+        "evil-example.com:443",
+        "1.2.3.4:443",
+        "a.example.com:80",
+        "private.example.com:443",
+    ] {
+        assert!(
+            matches!(
+                connects(&mut policy, refused).await,
+                Err(Error::PermissionDenied { .. })
+            ),
+            "{refused}"
+        );
+    }
+    assert!(policy.rules.may_resolve("x.example.com"));
+    assert!(!policy.rules.may_resolve("example.com"));
+    for bad in [
+        "*.1.2.3.4:1",
+        "*.:1",
+        "*.*.example.com:1",
+        "a*b:1",
+        "*a.example.com:1",
+        "10.0.0.1/8:1",
+        "10.0.0.0/33:1",
+        "10.0.0.0/08:1",
+        "[fd00::/129]:1",
+        "10.0.0.0/x:1",
+    ] {
+        assert!(Pattern::parse(bad).is_err(), "{bad}");
+    }
+    for (written, text) in [
+        ("*.Example.COM.:443", "*.example.com:443"),
+        ("10.0.0.0/8:5432", "10.0.0.0/8:5432"),
+        ("[fd00::/8]:*", "[fd00::/8]:*"),
+        ("2852039166:80", "169.254.169.254:80"),
+    ] {
+        assert_eq!(Pattern::parse(written).unwrap().text(), text, "{written}");
+    }
+}
+
+/// A declaration meets the grant under the classes: a wildcard never
+/// lets a declared private address through; networks and label
+/// wildcards meet as the narrower.
+#[test]
+fn intersections_respect_address_classes() {
+    let meet = |a: &str, b: &str| {
+        Pattern::parse(a)
+            .unwrap()
+            .intersect(&Pattern::parse(b).unwrap())
+            .map(|p| p.text())
+    };
+    assert_eq!(meet("*:443", "10.0.0.5:443"), None);
+    assert_eq!(meet("*:443", "169.254.169.254:443"), None);
+    assert_eq!(meet("*:443", "1.2.3.4:443").as_deref(), Some("1.2.3.4:443"));
+    assert_eq!(
+        meet("10.0.0.0/8:*", "10.1.0.0/16:5432").as_deref(),
+        Some("10.1.0.0/16:5432")
+    );
+    assert_eq!(meet("10.0.0.0/8:*", "192.168.0.0/16:*"), None);
+    assert_eq!(
+        meet("10.0.0.0/8:*", "10.0.0.5:5432").as_deref(),
+        Some("10.0.0.5:5432")
+    );
+    assert_eq!(meet("169.254.0.0/16:*", "169.254.169.254:80"), None);
+    assert_eq!(
+        meet("*.example.com:*", "api.example.com:443").as_deref(),
+        Some("api.example.com:443")
+    );
+    assert_eq!(meet("*.example.com:*", "example.com:443"), None);
+    assert_eq!(
+        meet("*.example.com:*", "*.a.example.com:443").as_deref(),
+        Some("*.a.example.com:443")
+    );
+    assert_eq!(
+        meet("*:*", "*.example.com:443").as_deref(),
+        Some("*.example.com:443")
+    );
+    assert_eq!(meet("*.example.com:*", "1.2.3.4:443"), None);
+    // `*` met with a network or name admits only its global addresses.
+    let wild_net = Pattern::parse("*:*")
+        .unwrap()
+        .intersect(&Pattern::parse("10.0.0.0/8:*").unwrap())
+        .unwrap();
+    assert!(!wild_net.admits_ip("10.0.0.1".parse().unwrap(), "10.0.0.1"));
+    let wild_name = Pattern::parse("*:*")
+        .unwrap()
+        .intersect(&Pattern::parse("db.internal:*").unwrap())
+        .unwrap();
+    assert!(!wild_name.admits_ip("10.0.0.1".parse().unwrap(), "db.internal"));
+    assert!(wild_name.admits_ip("1.2.3.4".parse().unwrap(), "db.internal"));
+}
+
+/// A publication spelled `localhost` is the loopback literal: the guest
+/// sees its own port, never the host's; a name is refused.
+#[tokio::test]
+async fn publications_take_address_literals() {
+    let mut policy = Policy::new(MemoryNetwork::new())
+        .publish(80, "localhost:18089")
+        .unwrap()
+        .guest_addr("web")
+        .unwrap();
+    let listener = write(
+        &mut policy,
+        "tcp/listen",
+        map([("port", Value::from(80i64))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        read(&mut policy, &format!("{listener}/local")).await,
+        Some(Value::from("web:80"))
+    );
+    assert_eq!(policy.config().publish[0].host, "localhost:18089");
+    assert!(Policy::new(()).publish(80, "web.example:8080").is_err());
+    assert!(Policy::new(()).publish_udp(53, "db:53").is_err());
+}
+
+/// An ephemeral socket's policy-side queue counts against the buffer
+/// budget.
+#[tokio::test]
+async fn ephemeral_sockets_count_against_the_buffer_budget() {
+    let limits = Limits::default()
+        .with_datagram_bytes(1024)
+        .with_buffer_bytes(2048);
+    let mut guest = Policy::new(MemoryNetwork::new()).limits(limits);
+    let bind = map([("port", Value::from(0i64))]);
+    write(&mut guest, "udp/bind", bind.clone()).await.unwrap();
+    write(&mut guest, "udp/bind", bind.clone()).await.unwrap();
+    assert!(matches!(
+        write(&mut guest, "udp/bind", bind).await,
+        Err(Error::ResourceLimit { .. })
+    ));
 }

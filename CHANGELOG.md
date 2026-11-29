@@ -96,8 +96,10 @@ change observable behaviour.
   handles; `HandleStore` and both HTTP brokers use it.
 - service `handles`: `DuplexStream::{try_read, try_write}` (never park),
   `finish` (the graceful close a socket wants), `observe` with
-  `StreamObserver` (told of every change; a `Gate` is one), and the
-  `reset` readiness flag; reads copy slices.
+  `StreamObserver` (told of every change; a `Gate` is one), and
+  `StreamReadiness::reset` (a field of the now `#[non_exhaustive]`
+  readiness snapshot, and a `reset` key in its value; see *Changed*);
+  reads copy slices.
 - state: `StateLimits::max_handles`/`with_max_handles` (global live-handle
   ceiling, default 256), `with_*` setters on `StateLimits` (incl.
   `max_faults`) and `ReadLimits`, and `new` constructors for request and
@@ -174,6 +176,31 @@ change observable behaviour.
   `observation`, never in a guest namespace), whose totals count every
   byte once, closes included. `featherweight/tests/net_bench.rs` is an
   ignored echo benchmark through the whole stack.
+- net: address classes and hardened budgets. `AddressClass` classifies
+  every address (global, private, documentation, link-local, metadata,
+  multicast, broadcast, reserved, local; embedded IPv4 as what it
+  embeds), and a `Policy` admits by it, on literals and on what names
+  resolve to: `*` and the new `*.example.com` label wildcard (names
+  beneath it only) admit global addresses only; a name rule and the new
+  CIDR rules (`10.0.0.0/8:5432`, `[fd00::/8]:*`) private and
+  documentation ones too; link-local, cloud metadata, multicast,
+  broadcast and reserved addresses only a rule naming that address.
+  Declarations meet grants under the classes. `Limits` gains `accepted`
+  (inbound connections, budgeted apart from outbound `conns`),
+  `connecting` (connects in flight) and `buffer_bytes` (every handle's
+  worst-case buffers, refused at creation). An edge budgets every lookup
+  (`resolve/{name}`, its `ready`, datagrams and connects to names) against
+  `lookups`, runs them in a `LookupPool` shared and fair between edges
+  (`EdgeConfig::with_lookup_pool`; `LookupPool::shared` by default), and
+  never remembers a lookup that timed out or failed (a definitive
+  "no such name" for 5 seconds); closing a connection mid-connect drops
+  its host socket; `without_host_loopback` also refuses the host's own
+  interface addresses, but those admitted by `EdgeConfig::admit_host_addr`.
+  The `linger` option is capped at `MAX_LINGER` (5 seconds), and a
+  lingering socket is closed on a blocking thread. A switch compares
+  names as a resolver does (case, trailing dots) and owns each
+  endpoint's own name; a publication's host is an address literal
+  (`localhost` is `127.0.0.1`).
 - repl: `mounts` and `ls` commands; `{"type":"local"}` (persisted JSON file)
   and `{"type":"http"}` (`HttpClientStore`) mounts; nested register writes
   (`write @reg/child v`); `EditMode`, chosen by flag > `STRUCTFS_EDIT_MODE` >
@@ -349,6 +376,19 @@ change observable behaviour.
   keeps effect payloads on the transcripts; `--seek` hands off with spec
   15's rule. `--memory-limit BYTES` (K/M/G suffixes) raises the per-store
   linear-memory ceiling of both wasm bindings from 64 MiB.
+- fw: network hardening. `-p`'s `ADDR` is an IP address literal
+  (`localhost` is `127.0.0.1`), and overlapping publications compare
+  parsed addresses (`localhost:8080` and `127.0.0.1:8080` overlap).
+  `--allow-connect` takes `*.example.com` label wildcards and CIDR
+  networks, admitting by address class (spec 15); a network wholly in
+  loopback is a usage error, and a rule naming one of the host's own
+  addresses lets the edge reach it. A block's own name is reserved at
+  the edge in every spelling. Each block's view is bounded by
+  `network::block_limits` (backlog 32, 512 outbound and 512 accepted
+  connections, 32 connecting, 32 lookups, 64 MiB of buffers); a run's
+  lookups share one pool (`network::LOOKUPS`, 8 per block:
+  `LOOKUPS_PER_BLOCK`). Recordings keep every byte read from the network
+  and are unbounded; the README says how to bound them.
 - browser host: `block-store.ts` (`createBlockStore`, the store
   construction the worker uses), `preambleProfile`, `canonicalText`.
 - browser host: `iso/watches` on `iso/time/after/{ms}` (the only target a
@@ -585,7 +625,10 @@ change observable behaviour.
   unknown handle is `NotFound` (was `Conflict`). A released supervised
   handle reads `Ok(None)`.
 - **Breaking — streams.** `DuplexStream::release`→`close`;
-  `StreamReadiness` key `released`→`closed`. A `StreamStore` root reads the
+  `StreamReadiness` key `released`→`closed`; it gains a `reset` field (the
+  receive side was torn down and queued bytes lost) and is
+  `#[non_exhaustive]`, and its value — what a `StreamStore` read of the
+  readiness snapshot answers — carries a `reset` key. A `StreamStore` root reads the
   readiness snapshot and unknown paths read as absent (were `NotFound`);
   `rx/{max}` takes a canonical decimal. `DuplexStream::pair` returns
   `Result<(Self, Self), Error>` (zero capacity is `InvalidArgument`), and
@@ -610,8 +653,8 @@ change observable behaviour.
 - **Breaking —** `#[non_exhaustive]` on `CallContext` (build with
   `CallContext::default()`), `BudgetAdmission` (build with
   `BudgetAdmission::new`), `Operation`, `Response`, `CloseReport`,
-  `OwnerLimits`, `CallLimits` and the handle types (`HandleCx`, `Caller`,
-  `HandleConfig`, `Opened`, `JoinReport`).
+  `OwnerLimits`, `CallLimits`, the handle types (`HandleCx`, `Caller`,
+  `HandleConfig`, `Opened`, `JoinReport`) and `StreamReadiness`.
 
 #### state
 

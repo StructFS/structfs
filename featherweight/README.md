@@ -113,14 +113,38 @@ fw run app.yaml -p db=0.0.0.0:5432:5432
 ```
 
 `-p/--publish [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` defaults `ADDR` to
-`127.0.0.1` and `BLOCK` to the top assembly's public block; `--allow-connect
-[BLOCK=]HOST:PORT` takes `*` for either part. `BLOCK` is a path from the
+`127.0.0.1` and `BLOCK` to the top assembly's public block; `ADDR` is an
+IP address literal (`localhost` is taken as `127.0.0.1`), never a name.
+`--allow-connect [BLOCK=]HOST:PORT` takes `*` for either part; `HOST` is
+a name, `*.example.com` (any name beneath it, not `example.com` itself),
+an address, or a CIDR network (`10.0.0.0/8:5432`, `'[fd00::/8]:*'`).
+Rules admit by address class, after any name is resolved: `*` and
+`*.example.com` reach only globally routable addresses; private
+(`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`) and
+documentation ranges need a rule naming the host, the address or a
+network containing it; link-local, cloud metadata (`169.254.169.254`, ...),
+multicast, broadcast, reserved addresses and the host's own interface
+addresses only a rule naming that very address. `BLOCK` is a path from the
 top assembly (`web`, or `svc/web` for a nested assembly's block), and must
 be one that receives `$net`; a guest port published twice for one block,
-overlapping host addresses (`127.0.0.1:8080` and `0.0.0.0:8080`), and a
-rule naming the host's loopback are usage errors. With neither flag,
+overlapping host addresses (`127.0.0.1:8080` and `0.0.0.0:8080`, or
+`localhost:8080` and `127.0.0.1:8080`), and a rule naming the host's
+loopback are usage errors. With neither flag,
 blocks reach only each other; a block's `127.0.0.1` (every loopback and
-unspecified spelling) is its own, never the host's. Blocks reach each
+unspecified spelling) is its own, never the host's.
+
+Each block's network is bounded: 64 listeners of backlog at most 32, 512
+outbound connections (32 connecting at once) and 512 accepted ones,
+counted apart, 64 sockets, 64 KiB per connection direction, 32 pending
+name lookups, and 64 MiB of buffers in all (`featherweight::network::block_limits`);
+beyond any, the operation is `ResourceLimit`. A run makes at most 32 host
+lookups at once, 8 for any one block. `linger` is at most 5 seconds.
+
+`--record` keeps every byte a block reads from the network (`rx`, `recv`,
+`accept` answers) on its transcript, so a recording grows without bound
+for as long as traffic flows: bound it operationally — record into a
+size-limited filesystem or quota, keep runs short, or record only what
+you mean to replay. Blocks reach each
 other by name within their own assembly. A block not wired to `$net` has
 no network (`PermissionDenied`); a networked block that stops releases
 its listeners and published ports at once. `--replay` runs with the
@@ -145,9 +169,12 @@ still refuses `other.example:443`. Every block name and link name of a
 networked assembly is reserved at the edge: it always means a peer on the
 switch, so a block named `github.com` makes `github.com` unreachable over
 the edge for that assembly (refused while the block is down — it fails
-closed, never reaching the host's DNS). A block or link name containing
-`*`, a loopback name, or an address literal in any spelling (`10.0.0.5`,
-`10.0.5`) is a usage error. A block reads its effective policy at
+closed, never reaching the host's DNS); so is a block's own name, and
+names compare as a resolver compares them (`DB.` is `db`). A block or link
+name a switch cannot hold is a usage error: one with `:`, `/`, `@`,
+brackets, whitespace or `*`, a loopback or unspecified spelling, or an
+address literal in any spelling (`10.0.0.5`, `10.0.5`, `167772165`) —
+spec 15's full rule. A block reads its effective policy at
 `services/network/policy` (link names, allowed patterns, its ports and
 whether they are published — never a host address). The host sees what
 blocks do with the network through `NetworkGrant::observer()`, a read-only

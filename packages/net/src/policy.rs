@@ -2,6 +2,7 @@
 //! `cs` and of core-store's `Rooted`/`Masked` combinators.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
@@ -17,47 +18,125 @@ use crate::engine::Limits;
 use crate::fabric::{EphemeralPorts, PortLease};
 use crate::observe::{Observation, Observe, WeakObservation};
 use crate::schema::{
-    action_read, bytes_of, check_option, count, handle_of, is_local_host, is_local_ip, map,
-    merge_policy, parse_ip, policy_write, ready_is_empty, ready_value, resolved, template_of,
+    action_read, bytes_of, check_option, count, handle_of, is_local_host, map, merge_policy,
+    parse_ip, policy_write, ready_is_empty, ready_value, resolved, template_of, AddressClass,
     BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready, SendRequest, WILDCARD,
 };
 use crate::util::{any, first, poll_once, yield_now, Held, Pinned};
 
-/// An allowlist entry: `host:port`, either part `*`.
+/// The host part of an allowlist entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Pattern {
-    host: Option<String>,
-    port: Option<u16>,
+enum HostPattern {
+    /// `*`: any name but a local one, and any globally routable address.
+    Any,
+    /// `*.example.com`: any name strictly beneath `example.com` (held as a
+    /// [`host_key`]), never an address; what it resolves to must be
+    /// globally routable.
+    Beneath(String),
+    /// A name, as written.
+    Name(String),
+    /// An address literal (any spelling a resolver accepts).
+    Addr(IpAddr),
+    /// A CIDR network: `10.0.0.0/8`, `[fd00::/8]`.
+    Net(IpAddr, u8),
 }
 
-/// A host as compared: lowercase, without brackets or a trailing dot.
+/// An allowlist entry: `host:port`, either part `*`; the host a name, an
+/// address literal, a CIDR network, or a `*.` label wildcard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Pattern {
+    host: HostPattern,
+    port: Option<u16>,
+    /// Admits only globally routable addresses: the meet of a wildcard
+    /// with a name, an address or a network.
+    global_only: bool,
+}
+
+/// A host as compared: lowercase, without brackets or trailing dots.
 fn host_key(host: &str) -> String {
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+    host.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// Whether two hosts are the same: the same name, or the same address
-/// however spelled.
+/// however spelled (an IPv4-mapped address is its IPv4 one).
 fn same_host(a: &str, b: &str) -> bool {
-    host_key(a) == host_key(b) || matches!((parse_ip(a), parse_ip(b)), (Some(x), Some(y)) if x == y)
+    host_key(a) == host_key(b)
+        || matches!((parse_ip(a), parse_ip(b)), (Some(x), Some(y)) if x.to_canonical() == y.to_canonical())
+}
+
+/// Whether `ip` lies in the network `net/prefix` (mapped forms as IPv4).
+fn in_net(ip: IpAddr, net: IpAddr, prefix: u8) -> bool {
+    match (ip.to_canonical(), net) {
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            u32::from(ip) & mask == u32::from(net) & mask
+        }
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
+            let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+            u128::from(ip) & mask == u128::from(net) & mask
+        }
+        _ => false,
+    }
+}
+
+/// Parse `addr/prefix` strictly: a standard literal, a canonical prefix in
+/// range, no host bits set.
+fn parse_net(text: &str) -> Option<(IpAddr, u8)> {
+    let (addr, prefix) = text.split_once('/')?;
+    let addr: IpAddr = addr.parse().ok()?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    let prefix = PathComponent::id_of(prefix).filter(|p| *p <= max)? as u8;
+    let host_bits = match addr {
+        IpAddr::V4(a) => {
+            u32::from(a) & !u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0) != 0
+        }
+        IpAddr::V6(a) => {
+            u128::from(a) & !u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0) != 0
+        }
+    };
+    (!host_bits).then_some((addr, prefix))
 }
 
 impl Pattern {
     fn parse(text: &str) -> Result<Self, Error> {
         let invalid = || Error::invalid_argument(format!("malformed allow pattern '{text}'"));
-        let (host, port) = text.rsplit_once(':').ok_or_else(invalid)?;
+        let (host, port) = if let Some(bracketed) = text.strip_prefix('[') {
+            bracketed.split_once("]:").ok_or_else(invalid)?
+        } else {
+            text.rsplit_once(':').ok_or_else(invalid)?
+        };
         let host = match host {
-            "*" => None,
+            "*" => HostPattern::Any,
+            host if host.contains('/') => {
+                let (addr, prefix) = parse_net(host).ok_or_else(invalid)?;
+                HostPattern::Net(addr, prefix)
+            }
             host => {
-                let host = host
-                    .strip_prefix('[')
-                    .and_then(|h| h.strip_suffix(']'))
-                    .unwrap_or(host);
-                crate::schema::check_host(host).map_err(|_| invalid())?;
-                Some(host.to_string())
+                if let Some(suffix) = host.strip_prefix("*.") {
+                    crate::schema::check_host(suffix).map_err(|_| invalid())?;
+                    if suffix.contains('*')
+                        || suffix.contains(':')
+                        || parse_ip(suffix).is_some()
+                        || host_key(suffix).is_empty()
+                    {
+                        return Err(invalid());
+                    }
+                    HostPattern::Beneath(host_key(suffix))
+                } else {
+                    crate::schema::check_host(host).map_err(|_| invalid())?;
+                    if host.contains('*') {
+                        return Err(invalid());
+                    }
+                    match parse_ip(host) {
+                        Some(ip) => HostPattern::Addr(ip),
+                        None if host.contains(':') => return Err(invalid()),
+                        None => HostPattern::Name(host.to_string()),
+                    }
+                }
             }
         };
         let port = match port {
@@ -68,63 +147,162 @@ impl Pattern {
                     .ok_or_else(invalid)?,
             ),
         };
-        Ok(Self { host, port })
+        Ok(Self {
+            host,
+            port,
+            global_only: false,
+        })
     }
 
     fn matches_port(&self, port: u16) -> bool {
         self.port.is_none_or(|p| p == port)
     }
 
-    /// Whether the pattern admits `to`. A wildcard host never matches a
-    /// local host ([`is_local_host`], every spelling): only a rule naming
-    /// one does.
+    /// Whether the pattern admits `to` before any name is resolved: a
+    /// name by [`matches_name`](Self::matches_name), an address literal by
+    /// [`admits_ip`](Self::admits_ip).
     fn matches(&self, to: &Endpoint) -> bool {
-        self.matches_host(&to.host) && self.matches_port(to.port)
+        self.matches_port(to.port)
+            && match parse_ip(&to.host) {
+                Some(ip) => self.admits_ip(ip, &to.host),
+                None => self.matches_name(&to.host),
+            }
     }
 
-    fn matches_host(&self, host: &str) -> bool {
+    /// Whether the pattern admits the name `host` (not an address
+    /// literal). A wildcard never matches a local host ([`is_local_host`],
+    /// every spelling): only a rule naming one does.
+    fn matches_name(&self, host: &str) -> bool {
         match &self.host {
-            Some(pattern) => same_host(pattern, host),
-            None => !is_local_host(host),
+            HostPattern::Any => !is_local_host(host),
+            HostPattern::Beneath(suffix) => {
+                let key = host_key(host);
+                !is_local_host(host)
+                    && parse_ip(host).is_none()
+                    && key.len() > suffix.len() + 1
+                    && key.ends_with(suffix.as_str())
+                    && key.as_bytes()[key.len() - suffix.len() - 1] == b'.'
+            }
+            HostPattern::Name(name) => same_host(name, host),
+            HostPattern::Addr(_) | HostPattern::Net(..) => false,
         }
     }
 
-    /// Whether this is a rule naming a local host.
-    fn is_local_rule(&self) -> bool {
-        self.host.as_deref().is_some_and(is_local_host)
+    /// Whether the pattern admits the address `ip`, reached through
+    /// `target` (the name or literal the destination was routed to), by
+    /// its [`AddressClass`]: a wildcard admits global addresses only; a
+    /// name rule (for its own name) and a network global, private and
+    /// documentation ones; an address rule exactly its address, whatever
+    /// its class. A local address is admitted only by a rule naming a
+    /// local host — that address, or the local name it was reached by.
+    fn admits_ip(&self, ip: IpAddr, target: &str) -> bool {
+        let class = AddressClass::of(ip);
+        if self.global_only && class != AddressClass::Global {
+            return false;
+        }
+        match &self.host {
+            HostPattern::Any => class.wildcard_admits(),
+            HostPattern::Beneath(_) => class.wildcard_admits() && self.matches_name(target),
+            HostPattern::Name(name) => {
+                same_host(name, target)
+                    && (class.explicit_admits()
+                        || (class == AddressClass::Local && is_local_host(name)))
+            }
+            HostPattern::Addr(addr) => addr.to_canonical() == ip.to_canonical(),
+            HostPattern::Net(net, prefix) => in_net(ip, *net, *prefix) && class.explicit_admits(),
+        }
     }
 
     /// What both patterns admit, as one pattern (`None`: nothing). A
-    /// wildcard host meets a named one as the name — unless it is a local
-    /// host, which a wildcard never admits; two named hosts meet when they
-    /// are the same host however spelled.
+    /// wildcard meets a name, address or network as that, limited to
+    /// globally routable addresses (a wildcard never admits more); a
+    /// label wildcard meets a name beneath it as the name, and another
+    /// label wildcard as the narrower; two names meet when they are the
+    /// same host however spelled; an address meets a network containing
+    /// it as the address; nested networks meet as the narrower.
     fn intersect(&self, other: &Pattern) -> Option<Pattern> {
+        use HostPattern::{Addr, Any, Beneath, Name, Net};
+        let mut global_only = self.global_only || other.global_only;
         let host = match (&self.host, &other.host) {
-            (None, None) => None,
-            (None, Some(host)) | (Some(host), None) => {
-                if is_local_host(host) {
+            (Any, Any) => Any,
+            (Any, host) | (host, Any) => {
+                if let Name(name) = host {
+                    if is_local_host(name) {
+                        return None;
+                    }
+                }
+                global_only |= !matches!(host, Beneath(_));
+                host.clone()
+            }
+            (Beneath(a), Beneath(b)) => {
+                let beneath = |x: &str, y: &str| x.ends_with(&format!(".{y}"));
+                if a == b || beneath(a, b) {
+                    Beneath(a.clone())
+                } else if beneath(b, a) {
+                    Beneath(b.clone())
+                } else {
                     return None;
                 }
-                Some(host.clone())
             }
-            (Some(a), Some(b)) if same_host(a, b) => Some(a.clone()),
+            (wild @ Beneath(_), Name(name)) | (Name(name), wild @ Beneath(_)) => {
+                let wild = Pattern {
+                    host: wild.clone(),
+                    port: None,
+                    global_only: false,
+                };
+                if !wild.matches_name(name) {
+                    return None;
+                }
+                global_only = true;
+                Name(name.clone())
+            }
+            (Name(a), Name(b)) if same_host(a, b) => Name(a.clone()),
+            (Addr(a), Addr(b)) if a.to_canonical() == b.to_canonical() => Addr(*a),
+            (Addr(a), Net(net, prefix)) | (Net(net, prefix), Addr(a)) => {
+                if !in_net(*a, *net, *prefix) || !AddressClass::of(*a).explicit_admits() {
+                    return None;
+                }
+                Addr(*a)
+            }
+            (Net(a, p), Net(b, q)) => {
+                if p >= q && in_net(*a, *b, *q) {
+                    Net(*a, *p)
+                } else if q >= p && in_net(*b, *a, *p) {
+                    Net(*b, *q)
+                } else {
+                    return None;
+                }
+            }
             _ => return None,
         };
+        if let (true, Addr(a)) = (global_only, &host) {
+            if AddressClass::of(*a) != AddressClass::Global {
+                return None;
+            }
+        }
         let port = match (self.port, other.port) {
             (None, port) | (port, None) => port,
             (Some(a), Some(b)) if a == b => Some(a),
             _ => return None,
         };
-        Some(Pattern { host, port })
+        Some(Pattern {
+            host,
+            port,
+            global_only,
+        })
     }
 
     /// The pattern as written: `host:port`, either part `*`, an IPv6 host
     /// bracketed.
     fn text(&self) -> String {
         let host = match &self.host {
-            None => "*".to_string(),
-            Some(host) if host.contains(':') => format!("[{host}]"),
-            Some(host) => host.clone(),
+            HostPattern::Any => "*".to_string(),
+            HostPattern::Beneath(suffix) => format!("*.{suffix}"),
+            HostPattern::Name(name) => name.clone(),
+            HostPattern::Addr(IpAddr::V6(ip)) => format!("[{ip}]"),
+            HostPattern::Addr(ip) => ip.to_string(),
+            HostPattern::Net(IpAddr::V6(ip), p) => format!("[{ip}/{p}]"),
+            HostPattern::Net(ip, p) => format!("{ip}/{p}"),
         };
         let port = self.port.map_or("*".to_string(), |p| p.to_string());
         format!("{host}:{port}")
@@ -297,6 +475,8 @@ impl PolicyState {
 #[derive(Clone, Debug)]
 struct Route {
     target: Endpoint,
+    /// Whether it came through a link.
+    link: bool,
     local_link: bool,
 }
 
@@ -419,68 +599,98 @@ impl Rules {
         if let Some(target) = self.links.get(&to.host) {
             return Ok(Route {
                 target: Endpoint::new(target.clone(), to.port),
+                link: true,
                 local_link: is_local_host(target),
             });
         }
         if self.allow.iter().any(|pattern| pattern.matches(to)) {
             return Ok(Route {
                 target: to.clone(),
+                link: false,
                 local_link: false,
             });
         }
         Err(denied(format!("a connection to {to}")))
     }
 
-    /// Whether a destination routed by `route` may reach the local address
-    /// `addr` (port `port`): only through a link to a local host, or a rule
-    /// naming a local host — the target's name, or that address — never a
-    /// wildcard.
-    fn admits_local(&self, route: &Route, addr: &str, port: u16) -> bool {
-        route.local_link
-            || self.allow.iter().any(|pattern| {
-                pattern.is_local_rule()
-                    && pattern.matches_port(port)
-                    && pattern.host.as_deref().is_some_and(|host| {
-                        same_host(host, &route.target.host) || same_host(host, addr)
-                    })
-            })
+    /// Whether a destination routed by `route` may reach the address `ip`
+    /// it resolved to (or is): some allow rule admits it under its
+    /// [`AddressClass`] ([`Pattern::admits_ip`]); or the route is a link —
+    /// to that literal, to a local host (its local addresses), or to a
+    /// name (what an explicit rule would admit: global, private or
+    /// documentation addresses).
+    fn admits(&self, route: &Route, ip: IpAddr) -> bool {
+        let port = route.target.port;
+        if route.link {
+            let class = AddressClass::of(ip);
+            let admitted = match parse_ip(&route.target.host) {
+                Some(target) => target.to_canonical() == ip.to_canonical(),
+                None => {
+                    class.explicit_admits() || (class == AddressClass::Local && route.local_link)
+                }
+            };
+            if admitted {
+                return true;
+            }
+        }
+        self.allow
+            .iter()
+            .any(|pattern| pattern.matches_port(port) && pattern.admits_ip(ip, &route.target.host))
     }
 
     /// The address to hand the inner provider among what `route`'s target
     /// resolved to: the first admitted IPv4 one, else the first admitted,
     /// a literal in its canonical spelling. `None` when it resolved to
-    /// nothing; refused when everything it resolved to is a local address
-    /// the rules do not admit.
+    /// nothing; refused when everything it resolved to is an address the
+    /// rules do not admit (a local one, or one of a class no rule
+    /// covers).
     fn choose(&self, route: &Route, addrs: &[String]) -> Result<Option<String>, Error> {
-        let port = route.target.port;
-        let mut refused = false;
+        let mut refused = None;
         let mut admitted = Vec::new();
         for addr in addrs {
-            let (canonical, local, v4) = match parse_ip(addr) {
-                Some(ip) => (ip.to_string(), is_local_ip(ip), ip.is_ipv4()),
-                None => (addr.clone(), is_local_host(addr), false),
+            let (canonical, ok, v4) = match parse_ip(addr) {
+                Some(ip) => {
+                    let ok = self.admits(route, ip);
+                    if !ok {
+                        refused = Some(AddressClass::of(ip));
+                    }
+                    let ip = ip.to_canonical();
+                    (ip.to_string(), ok, ip.is_ipv4())
+                }
+                // A provider's own name for an address (an in-process
+                // network's): only its locality is known.
+                None => {
+                    let ok = !is_local_host(addr) || route.local_link;
+                    if !ok {
+                        refused = Some(AddressClass::Local);
+                    }
+                    (addr.clone(), ok, false)
+                }
             };
-            if local && !self.admits_local(route, &canonical, port) {
-                refused = true;
-                continue;
+            if ok {
+                admitted.push((canonical, v4));
             }
-            admitted.push((canonical, v4));
         }
         let chosen = admitted.iter().find(|(_, v4)| *v4).or(admitted.first());
-        match chosen {
-            Some((addr, _)) => Ok(Some(addr.clone())),
-            None if refused => Err(denied(format!(
-                "{}: it resolves to a local address",
-                route.target
+        match (chosen, refused) {
+            (Some((addr, _)), _) => Ok(Some(addr.clone())),
+            (None, Some(class)) => Err(denied(format!(
+                "{}: it resolves to a {} address no rule admits",
+                route.target,
+                class.as_str()
             ))),
-            None => Ok(None),
+            (None, None) => Ok(None),
         }
     }
 
     /// Whether the guest may look `name` up through the inner provider: a
     /// name some allow rule's host pattern admits (links resolve anyway).
     fn may_resolve(&self, name: &str) -> bool {
-        !self.is_reserved(name) && self.allow.iter().any(|pattern| pattern.matches_host(name))
+        !self.is_reserved(name)
+            && self.allow.iter().any(|pattern| match parse_ip(name) {
+                Some(ip) => pattern.admits_ip(ip, name),
+                None => pattern.matches_name(name),
+            })
     }
 
     /// Whether `name` is one another provider owns ([`Policy::reserve`]).
@@ -496,7 +706,7 @@ impl Rules {
         let guest = self.guest_addr.as_deref();
         let publication = published.iter().find(|(_, host)| {
             host.port == local.port
-                && (host.host == local.host || WILDCARD.contains(&host.host.as_str()))
+                && (same_host(&host.host, &local.host) || WILDCARD.contains(&host.host.as_str()))
         });
         match (publication, guest) {
             (Some((port, _)), guest) => {
@@ -570,9 +780,12 @@ impl Rules {
 ///   the connection's `remote` (and replies to datagrams sent to it) read
 ///   back as the name.
 /// - **Outbound allowlist** ([`allow`](Self::allow)): `host:port` patterns,
-///   either part `*`. Anything else is `PermissionDenied`, so a fresh policy
-///   allows only its links. A wildcard host never matches a local host
-///   ([`is_local_host`], however spelled): only a rule naming one does.
+///   either part `*`, the host a name, an address, a CIDR network or a
+///   `*.` label wildcard. Anything else is `PermissionDenied`, so a fresh
+///   policy allows only its links. Admission is by [`AddressClass`]: a
+///   wildcard admits only global addresses (never a local host, however
+///   spelled), a name or network private and documentation ones too, and
+///   the special classes only a rule naming that address.
 /// - **Names are resolved by the policy.** A connect or send to a name
 ///   (a link's target, or an admitted name) is looked up through the inner
 ///   provider's `resolve`, and the rules are checked again on the address
@@ -766,7 +979,9 @@ impl<N> Policy<N> {
     }
 
     /// Allow outbound connections and datagrams matching `pattern`
-    /// (`*:*`, `*:443`, `example.com:*`, `[::1]:80`).
+    /// (`*:*`, `*:443`, `example.com:*`, `*.example.com:443`,
+    /// `10.0.0.0/8:5432`, `[fd00::/8]:*`, `169.254.169.254:80`), under the
+    /// address classes ([`AddressClass`]).
     pub fn allow(mut self, pattern: &str) -> Result<Self, Error> {
         let parsed = Pattern::parse(pattern)?;
         let rules = self.rules();
@@ -922,11 +1137,27 @@ fn not_exposed(port: u16, exposed: &std::collections::BTreeSet<u16>) -> Error {
     ))
 }
 
+/// A publication's host address: an address literal (`localhost` is
+/// `127.0.0.1`), held in its canonical spelling, so the guest's view of
+/// the inner listener's `local` always finds it.
 fn publication(guest: u16, host: &str) -> Result<Endpoint, Error> {
-    let host = Endpoint::parse(host)?;
+    let mut host = Endpoint::parse(host)?;
     if guest == 0 || host.port == 0 {
         return Err(Error::invalid_argument("published ports must be nonzero"));
     }
+    host.host = if host_key(&host.host) == "localhost" {
+        "127.0.0.1".into()
+    } else {
+        host.host
+            .parse::<IpAddr>()
+            .map_err(|_| {
+                Error::invalid_argument(format!(
+                    "a publication's host '{}' is not an address literal",
+                    host.host
+                ))
+            })?
+            .to_string()
+    };
     Ok(host)
 }
 
@@ -1111,6 +1342,9 @@ impl<N: Observe> Observe for Policy<N> {
 enum Lookup {
     Done(Vec<String>),
     Pending,
+    /// The inner provider refused to start one: its lookup budget is
+    /// spent (`ResourceLimit`).
+    Refused(Error),
 }
 
 /// An advance's claim on slot `k` (marked `starting`): settled when the
@@ -1188,6 +1422,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             Poll::Ready(Ok(Some(record))) => {
                 Lookup::Done(addrs_of(record.into_value(&NoCodec).ok().as_ref()))
             }
+            Poll::Ready(Err(e @ Error::ResourceLimit { .. })) => Lookup::Refused(e),
             Poll::Ready(_) => Lookup::Done(Vec::new()),
             Poll::Pending => Lookup::Pending,
         }
@@ -1398,7 +1633,8 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             Some(addrs) => addrs,
             None => match self.probe(&p.request.to.host) {
                 Lookup::Done(addrs) => addrs,
-                Lookup::Pending => return,
+                // Tried again when the budget has room.
+                Lookup::Pending | Lookup::Refused(_) => return,
             },
         };
         let chosen = self.rules.choose(&p.route, &addrs);
@@ -1549,6 +1785,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 let p = self.resolving(request, route);
                 Ok(self.hold(Slot::Resolving(p)))
             }
+            Lookup::Refused(e) => Err(e),
         }
     }
 
@@ -2043,6 +2280,16 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                     // guest as the port it asked for, answering only
                     // where it sends.
                     None => {
+                        // The policy's own queue for it counts against
+                        // the view's buffer budget.
+                        let held = self.lock().sockets.len();
+                        let cost = self.limits.datagram_bytes;
+                        if held.saturating_add(1).saturating_mul(cost) > self.limits.buffer_bytes {
+                            return Err(Error::resource_limit(format!(
+                                "buffer budget of {} bytes exhausted",
+                                self.limits.buffer_bytes
+                            )));
+                        }
                         let guest_port = (request.port != 0).then_some(request.port);
                         let ephemeral = BindRequest {
                             port: 0,
@@ -2085,6 +2332,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                             Lookup::Done(addrs) => addrs,
                             // Still being looked up: dropped, as UDP drops.
                             Lookup::Pending => return Ok(path),
+                            Lookup::Refused(e) => return Err(e),
                         },
                     };
                     match self.rules.choose(&route, &addrs)? {

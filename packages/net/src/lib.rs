@@ -121,7 +121,8 @@
 //!   that no template covers (`meta/tcp/conns/3/state`) reads inside the
 //!   node's descriptor. `class` names the path's characteristic operation:
 //!   `input` for reads of the world and every node (so a close, a Null
-//!   write to one, is recorded whole), `effect` for action paths — and a
+//!   write to one, is recorded as an `input` write: its acknowledgement
+//!   and payload digest), `effect` for action paths — and a
 //!   runtime records by it. `template` lets a runtime cache one
 //!   descriptor for every id. The `ready` paths are watchable because they
 //!   say so (`blocking`, not `consuming`), not because of their name.
@@ -168,7 +169,18 @@
 //!   as the flow it received — server semantics, and a reflection path for
 //!   whoever can spoof a source; `Policy::publish_udp_allowlisted` limits
 //!   a publication's replies to the allowlist.
-//! - **Budgets.** A [`Policy`] counts the connections it answers for
+//! - **Budgets.** Every view bounds its outbound connections
+//!   ([`Limits::conns`]; [`Limits::connecting`] of them connecting at
+//!   once), its accepted ones apart ([`Limits::accepted`], so outside
+//!   peers cannot spend the outbound budget), and the worst-case bytes
+//!   its handles buffer ([`Limits::buffer_bytes`]: streams, datagram
+//!   queues, listener backlogs, a policy's own queues), refusing a handle
+//!   at creation with `ResourceLimit`. A host edge budgets every lookup,
+//!   whatever starts it ([`Limits::lookups`]), and runs them in a
+//!   `LookupPool` shared and fair between edges; a lookup that times out
+//!   or fails is never remembered, a definitive "no such name" only for
+//!   seconds. Closing a connection mid-connect abandons the host attempt.
+//!   A [`Policy`] counts the connections it answers for
 //!   (opened, or held while a lookup runs or after one failed) against
 //!   [`Limits::conns`] and its concurrent lookups against
 //!   [`Limits::lookups`]: beyond either, a connect is `ResourceLimit`. Its
@@ -196,13 +208,25 @@
 //!   `127.1`, `2130706433`, hex and octal parts: [`parse_ip`]) are a
 //!   guest's own loopback: a [`Union`] keeps them on its first side, a
 //!   [`Policy`]'s wildcard rules never match them, and an edge can refuse
-//!   them outright (`EdgeConfig::without_host_loopback`).
+//!   them — and the host's own interface addresses — outright
+//!   (`EdgeConfig::without_host_loopback`).
+//! - **Address classes** ([`AddressClass`]). A wildcard rule (`*`, or a
+//!   `*.example.com` label wildcard, which matches names only) admits
+//!   only globally routable unicast addresses, and names that resolve to
+//!   them. Private (RFC 1918, CGNAT, ULA) and documentation ranges need
+//!   an explicit rule — a name, an address, or a CIDR network
+//!   (`10.0.0.0/8:5432`, `[fd00::/8]:*`); link-local, cloud metadata,
+//!   multicast, broadcast and reserved addresses only a rule naming that
+//!   very address. The classes apply to what a name resolves to as to a
+//!   literal, in every spelling (`2852039166` is `169.254.169.254`).
+//! - **Linger** is capped at [`MAX_LINGER`] seconds, and an edge closes a
+//!   lingering socket on a blocking thread.
 //! - **A [`Policy`] resolves names itself.** A connect or send to a name
 //!   (an admitted one, or a link's target) is looked up through the inner
 //!   provider's `resolve` (its cache), and the rules are checked again on
-//!   the address found: loopback or unspecified is admitted only by a rule
-//!   naming a local host, or a link to one — never a wildcard, whatever a
-//!   name resolves to. The inner provider is handed that address (the
+//!   the address found, by its class: loopback or unspecified is admitted
+//!   only by a rule naming a local host, or a link to one — never a
+//!   wildcard, whatever a name resolves to. The inner provider is handed that address (the
 //!   first admitted IPv4 one, else the first), so what was checked is what
 //!   is reached (no rebinding between the check and the connect), and the
 //!   guest's `remote` (a datagram's `from`) reads with the name it used.
@@ -288,9 +312,11 @@
 //!   authoritative and it reads only `links` from its inner provider (what
 //!   it enforces already narrows the inner one's). A declared `expose`
 //!   bounds pass-through listens too (port 0 excepted).
-//! - **A switch's names stay on the switch.** An endpoint's links and the
-//!   names [`SwitchEndpoint::reserve`]d for it (`fw` reserves every block
-//!   name of the block's assembly) are the switch's live or not: while no
+//! - **A switch's names stay on the switch.** An endpoint's own name, its
+//!   links and the names [`SwitchEndpoint::reserve`]d for it (`fw`
+//!   reserves every block name of the block's assembly), compared as a
+//!   resolver compares them (without case or trailing dots), are the
+//!   switch's live or not: while no
 //!   endpoint answers to one, `resolve/{name}` reads `{addrs: []}` and a
 //!   connect fails `refused`, so a [`Union`] never hands it to its other
 //!   side's resolver; a [`Policy`] given the same names
@@ -342,11 +368,12 @@ pub use observe::{Observation, Observe, Observer, WeakObservation};
 pub use policy::Policy;
 pub use resume::Resume;
 pub use schema::{
-    is_local_host, parse_ip, read_meta, template_of, BindRequest, Class, ConnectRequest, Endpoint,
-    ListenRequest, SendRequest, Template, MAX_DATAGRAM, OPTIONS, TEMPLATES,
+    is_local_host, parse_ip, read_meta, template_of, AddressClass, BindRequest, Class,
+    ConnectRequest, Endpoint, ListenRequest, SendRequest, Template, MAX_DATAGRAM, MAX_LINGER,
+    OPTIONS, TEMPLATES,
 };
 pub use union::Union;
 pub use util::{block_on, poll_once};
 
 #[cfg(feature = "edge")]
-pub use edge::{Edge, EdgeConfig};
+pub use edge::{Edge, EdgeConfig, LookupPool};

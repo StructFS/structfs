@@ -65,6 +65,33 @@ declaration, and only exposed ports publish. A policy resolves the names it
 admits itself and checks the address found, so a wildcard rule never
 reaches loopback, however a name resolves.
 
+Admission is by address class (`AddressClass`), on literals and on what
+names resolve to, in every spelling a resolver accepts (`2852039166` is
+`169.254.169.254`):
+
+| Rule | Admits |
+| --- | --- |
+| `*:443`, `*.example.com:443` | globally routable unicast only (a label wildcard matches names beneath it, never itself or an address) |
+| `db.internal:5432`, `10.0.0.0/8:5432`, `[fd00::/8]:*` | global, private (RFC 1918, CGNAT `100.64/10`, ULA) and documentation addresses |
+| `169.254.169.254:80`, `[fe80::1]:80` | exactly that address, whatever its class (link-local, metadata, multicast, broadcast, reserved) |
+| `localhost:80`, `127.0.0.1:80` | the local host (a guest's own loopback: never via a wildcard) |
+
+A guest-facing edge (`EdgeConfig::without_host_loopback`) also refuses the
+host's own interface addresses, except those admitted by address
+(`EdgeConfig::admit_host_addr`).
+
+**Budgets.** `Limits` bounds each view: listeners, outbound connections
+(`conns`, `connecting` of them in flight), accepted connections apart
+(`accepted`), sockets, pending lookups (`lookups`, every entry point on an
+edge), and the worst-case bytes of buffers (`buffer_bytes`: two stream
+directions per connection, each socket's queue, each listener's backlog,
+a policy's own queues), each refused `ResourceLimit` when a handle is
+created. Edges run lookups in a `LookupPool` (by default one per process:
+32 at once, 8 per edge), fair between edges, and never remember a lookup
+that timed out. A connection closed while connecting abandons its host
+socket. `linger` is at most 5 seconds, and a lingering close runs on a
+blocking thread.
+
 The guest reads its effective policy, read-only, at `policy`: link names,
 the effective allowlist, its guest ports (`published` or not), UDP
 `replies` and `allow_unpublished` — never a host address or port. Every

@@ -27,8 +27,25 @@ use crate::schema::{
 pub struct Limits {
     /// Live listeners.
     pub listeners: usize,
-    /// Live connections, connecting, open or accepted.
+    /// Live outbound connections, connecting or open (a
+    /// [`Policy`](crate::Policy) counts the ones it holds while a lookup
+    /// runs too).
     pub conns: usize,
+    /// Live accepted (inbound) connections: a budget of their own, so
+    /// peers outside cannot spend the guest's outbound one. Beyond it, an
+    /// `accept` is `ResourceLimit` (the connection stays pending).
+    pub accepted: usize,
+    /// Outbound connections still connecting at once: a target that never
+    /// answers a SYN pins at most this many host sockets.
+    pub connecting: usize,
+    /// Bytes of buffers a view may hold, every handle's worst case: a
+    /// connection's two stream directions (`2 * stream_capacity`), a
+    /// socket's datagram queue (`datagram_bytes`), a listener's backlog
+    /// of pending connections (`backlog * 2 * stream_capacity`), and a
+    /// [`Policy`](crate::Policy)'s own queue for each ephemeral socket
+    /// (`datagram_bytes`). A handle that would pass it is refused
+    /// `ResourceLimit` when it is created.
+    pub buffer_bytes: usize,
     /// Live UDP sockets.
     pub sockets: usize,
     /// The largest backlog a listen may ask for (and the default).
@@ -40,8 +57,10 @@ pub struct Limits {
     /// Bytes of datagrams queued per socket; beyond it, arrivals are
     /// dropped.
     pub datagram_bytes: usize,
-    /// Name lookups a [`Policy`](crate::Policy) waits on at once for
-    /// connects (exhausted: `ResourceLimit`).
+    /// Name lookups a view has pending at once, whatever started them —
+    /// a `resolve/{name}` read, its `ready`, a connect, a datagram to a
+    /// name — on a host edge, and the connects a [`Policy`](crate::Policy)
+    /// holds while their lookups run (exhausted: `ResourceLimit`).
     pub lookups: usize,
 }
 
@@ -50,6 +69,9 @@ impl Default for Limits {
         Self {
             listeners: 64,
             conns: 1024,
+            accepted: 1024,
+            connecting: 64,
+            buffer_bytes: 256 << 20,
             sockets: 64,
             backlog: 128,
             stream_capacity: 64 * 1024,
@@ -71,6 +93,24 @@ impl Limits {
     #[must_use]
     pub fn with_conns(mut self, n: usize) -> Self {
         self.conns = n;
+        self
+    }
+    /// Set [`accepted`](Self::accepted).
+    #[must_use]
+    pub fn with_accepted(mut self, n: usize) -> Self {
+        self.accepted = n;
+        self
+    }
+    /// Set [`connecting`](Self::connecting).
+    #[must_use]
+    pub fn with_connecting(mut self, n: usize) -> Self {
+        self.connecting = n;
+        self
+    }
+    /// Set [`buffer_bytes`](Self::buffer_bytes).
+    #[must_use]
+    pub fn with_buffer_bytes(mut self, n: usize) -> Self {
+        self.buffer_bytes = n;
         self
     }
     /// Set [`sockets`](Self::sockets).
@@ -130,12 +170,15 @@ pub(crate) trait Backend: Send + Sync + 'static {
     /// The statically known names (`resolve`).
     fn names(&self) -> BTreeMap<String, Vec<String>>;
     /// Resolve one name without parking: `None` when unknown, or while a
-    /// lookup is pending (a backend that looks names up starts one).
-    fn resolve(&self, name: &str) -> Option<Vec<String>>;
+    /// lookup is pending (a backend that looks names up starts one; its
+    /// lookup budget spent, `ResourceLimit`).
+    fn resolve(&self, name: &str) -> Result<Option<Vec<String>>, Error>;
     /// Park until a lookup of `name` is done, starting one if none is
-    /// pending. Backends that know every name at once never park.
-    fn resolve_ready(&self, _name: &str) -> DetachedFuture<()> {
-        Box::pin(async { Ok(()) })
+    /// pending; the addresses it found when the backend says (`None`: ask
+    /// [`resolve`](Self::resolve)). Backends that know every name at once
+    /// never park.
+    fn resolve_ready(&self, _name: &str) -> DetachedFuture<Option<Vec<String>>> {
+        Box::pin(async { Ok(None) })
     }
     /// The link names the view's `policy` lists (a switch endpoint's
     /// links); a backend imposes nothing else.
@@ -149,8 +192,15 @@ pub(crate) trait Backend: Send + Sync + 'static {
         backlog: usize,
         limits: &Limits,
     ) -> Result<Arc<Listener>, Error>;
-    /// Start a connect; the backend drives `conn` to open or failed.
-    fn connect(&self, request: &ConnectRequest, conn: Arc<Conn>, limits: &Limits);
+    /// Start a connect; the backend drives `conn` to open or failed, and
+    /// abandons it (dropping any host socket) once `conn` is closed. An
+    /// error refuses the connect (no handle is opened).
+    fn connect(
+        &self,
+        request: &ConnectRequest,
+        conn: Arc<Conn>,
+        limits: &Limits,
+    ) -> Result<(), Error>;
     /// Bind a datagram socket.
     fn bind(&self, request: &BindRequest, limits: &Limits) -> Result<Arc<Socket>, Error>;
 }
@@ -431,12 +481,59 @@ impl Engine {
         }
     }
 
+    /// The buffer bytes the view's handles may hold (see
+    /// [`Limits::buffer_bytes`]).
+    fn buffered(&self, tables: &Tables) -> usize {
+        let stream = self.limits.stream_capacity.saturating_mul(2);
+        let listeners: usize = tables
+            .listeners
+            .items
+            .values()
+            .map(|l| l.backlog().saturating_mul(stream))
+            .fold(0, usize::saturating_add);
+        tables
+            .conns
+            .items
+            .len()
+            .saturating_mul(stream)
+            .saturating_add(
+                tables
+                    .sockets
+                    .items
+                    .len()
+                    .saturating_mul(self.limits.datagram_bytes),
+            )
+            .saturating_add(listeners)
+    }
+
+    /// Refuse a handle whose buffers (`cost` bytes) would pass the budget.
+    fn charge(&self, tables: &Tables, cost: usize) -> Result<(), Error> {
+        if self.buffered(tables).saturating_add(cost) > self.limits.buffer_bytes {
+            return Err(Error::resource_limit(format!(
+                "buffer budget of {} bytes exhausted",
+                self.limits.buffer_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    fn conn_cost(&self) -> usize {
+        self.limits.stream_capacity.saturating_mul(2)
+    }
+
     fn accept(&self, listener: &Listener) -> Result<Option<Value>, Error> {
         let mut tables = self.lock();
         if listener.pending() == 0 {
             return Ok(None);
         }
-        tables.conns.room(self.limits.conns, "connection")?;
+        let inbound = tables.conns.items.values().filter(|c| c.inbound()).count();
+        if inbound >= self.limits.accepted {
+            return Err(Error::resource_limit(format!(
+                "accepted connection budget of {} exhausted",
+                self.limits.accepted
+            )));
+        }
+        self.charge(&tables, self.conn_cost())?;
         let Some(incoming) = listener.take() else {
             return Ok(None);
         };
@@ -475,11 +572,13 @@ impl Engine {
                 let done = self.backend.resolve_ready(&name);
                 let engine = Arc::downgrade(&self);
                 drop(self);
-                done.await?;
-                let addrs = engine
-                    .upgrade()
-                    .and_then(|engine| engine.backend.resolve(&name))
-                    .unwrap_or_default();
+                let addrs = match done.await? {
+                    Some(addrs) => addrs,
+                    None => match engine.upgrade() {
+                        Some(engine) => engine.backend.resolve(&name)?.unwrap_or_default(),
+                        None => Vec::new(),
+                    },
+                };
                 return Ok(Some(resolved(&addrs)));
             }
             ["resolve", name, ..] => {
@@ -488,7 +587,7 @@ impl Engine {
                 };
                 return Ok(self
                     .backend
-                    .resolve(&name)
+                    .resolve(&name)?
                     .and_then(|addrs| resolved(&addrs).get(&rest(2)).cloned()));
             }
             _ => {}
@@ -594,6 +693,7 @@ impl Engine {
                     .min(self.limits.backlog);
                 let mut tables = self.lock();
                 tables.listeners.room(self.limits.listeners, "listener")?;
+                self.charge(&tables, backlog.max(1).saturating_mul(self.conn_cost()))?;
                 let listener = self.backend.listen(&request, backlog, &self.limits)?;
                 // Registered (reachable) by the backend already: observed
                 // now, its mark examines whatever arrived meanwhile.
@@ -606,17 +706,39 @@ impl Engine {
                 let conn = Conn::connecting(request.to.to_string(), request.options.clone());
                 let id = {
                     let mut tables = self.lock();
-                    tables.conns.room(self.limits.conns, "connection")?;
+                    let (mut outbound, mut connecting) = (0, 0);
+                    for held in tables.conns.items.values().filter(|c| !c.inbound()) {
+                        outbound += 1;
+                        connecting += usize::from(held.is_connecting());
+                    }
+                    if outbound >= self.limits.conns {
+                        return Err(Error::resource_limit(format!(
+                            "connection budget of {} exhausted",
+                            self.limits.conns
+                        )));
+                    }
+                    if connecting >= self.limits.connecting {
+                        return Err(Error::resource_limit(format!(
+                            "{} connections are connecting already",
+                            self.limits.connecting
+                        )));
+                    }
+                    self.charge(&tables, self.conn_cost())?;
                     tables.conns.insert(conn.clone())
                 };
                 conn.observe(self.mark(Kind::Conn, id));
-                self.backend.connect(&request, conn, &self.limits);
+                if let Err(e) = self.backend.connect(&request, conn.clone(), &self.limits) {
+                    self.lock().conns.items.remove(&id);
+                    conn.close();
+                    return Err(e);
+                }
                 return Ok(Kind::Conn.path(id));
             }
             ["udp", "bind"] => {
                 let request = BindRequest::from_value(&value)?;
                 let mut tables = self.lock();
                 tables.sockets.room(self.limits.sockets, "socket")?;
+                self.charge(&tables, self.limits.datagram_bytes)?;
                 let socket = self.backend.bind(&request, &self.limits)?;
                 let id = tables.sockets.insert(socket.clone());
                 socket.observe(self.mark(Kind::Socket, id));
@@ -884,8 +1006,8 @@ mod tests {
         fn names(&self) -> BTreeMap<String, Vec<String>> {
             BTreeMap::new()
         }
-        fn resolve(&self, _: &str) -> Option<Vec<String>> {
-            None
+        fn resolve(&self, _: &str) -> Result<Option<Vec<String>>, Error> {
+            Ok(None)
         }
         fn listen(
             &self,
@@ -904,8 +1026,9 @@ mod tests {
             });
             Ok(listener)
         }
-        fn connect(&self, _: &ConnectRequest, conn: Arc<Conn>, _: &Limits) {
+        fn connect(&self, _: &ConnectRequest, conn: Arc<Conn>, _: &Limits) -> Result<(), Error> {
             conn.fail(crate::cells::Reason::Refused);
+            Ok(())
         }
         fn bind(&self, _: &BindRequest, limits: &Limits) -> Result<Arc<Socket>, Error> {
             struct Mute;
@@ -991,6 +1114,109 @@ mod tests {
             .read_detached(&Path::parse("interfaces").unwrap())
             .await
             .is_ok());
+    }
+
+    /// Accepted connections have a budget of their own: peers outside
+    /// fill it, never the guest's outbound one.
+    #[tokio::test]
+    async fn inbound_and_outbound_connections_are_budgeted_apart() {
+        use crate::schema::map;
+        use crate::Switch;
+        use structfs_core_store::{DetachedReader, DetachedWriter, Record};
+        let w = |p: &str| Path::parse(p).unwrap();
+        let switch = Switch::with_limits(Limits::default().with_conns(1).with_accepted(1));
+        let mut server = switch.endpoint("server").unwrap();
+        let mut client = switch.endpoint("client").unwrap();
+        for net in [&mut server, &mut client] {
+            net.write_detached(
+                &w("tcp/listen"),
+                Record::parsed(map([("port", Value::from(80i64))])),
+            )
+            .await
+            .unwrap();
+        }
+        // Two peers' connections wait; the server accepts one.
+        let mut peers = (0..2)
+            .map(|i| switch.endpoint(&format!("peer{i}")).unwrap())
+            .collect::<Vec<_>>();
+        for peer in &mut peers {
+            peer.write_detached(
+                &w("tcp/connect"),
+                Record::parsed(map([("to", Value::from("server:80"))])),
+            )
+            .await
+            .unwrap();
+        }
+        let accept = w("tcp/listeners/0/accept");
+        assert!(server.read_detached(&accept).await.unwrap().is_some());
+        assert!(matches!(
+            server.read_detached(&accept).await,
+            Err(Error::ResourceLimit { .. })
+        ));
+        // The outbound budget is untouched by what peers did.
+        server
+            .write_detached(
+                &w("tcp/connect"),
+                Record::parsed(map([("to", Value::from("client:80"))])),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            server
+                .write_detached(
+                    &w("tcp/connect"),
+                    Record::parsed(map([("to", Value::from("client:80"))])),
+                )
+                .await,
+            Err(Error::ResourceLimit { .. })
+        ));
+    }
+
+    /// Every handle's buffers count against the view's buffer budget when
+    /// it is created: a listener's backlog, a connection's two
+    /// directions, a socket's queue.
+    #[tokio::test]
+    async fn handles_are_refused_beyond_the_buffer_budget() {
+        use crate::schema::map;
+        use crate::MemoryNetwork;
+        use structfs_core_store::{DetachedWriter, Record};
+        let w = |p: &str| Path::parse(p).unwrap();
+        let limits = Limits::default()
+            .with_stream_capacity(1024)
+            .with_backlog(2)
+            .with_datagram_bytes(4096)
+            .with_buffer_bytes(4096 + 2048 + 4096);
+        let mut net = MemoryNetwork::with_limits(limits);
+        let port = |n: i64| Record::parsed(map([("port", Value::from(n))]));
+        // A listener of backlog 2: 2 * 2 * 1024.
+        net.write_detached(&w("tcp/listen"), port(1)).await.unwrap();
+        // A connection (and its accepted side, once accepted): 2 * 1024.
+        net.write_detached(
+            &w("tcp/connect"),
+            Record::parsed(map([("to", Value::from("localhost:1"))])),
+        )
+        .await
+        .unwrap();
+        net.write_detached(&w("udp/bind"), port(2)).await.unwrap();
+        for refused in [
+            net.write_detached(&w("udp/bind"), port(3)).await,
+            net.write_detached(&w("tcp/listen"), port(4)).await,
+            net.write_detached(
+                &w("tcp/connect"),
+                Record::parsed(map([("to", Value::from("localhost:1"))])),
+            )
+            .await,
+        ] {
+            assert!(
+                matches!(refused, Err(Error::ResourceLimit { .. })),
+                "{refused:?}"
+            );
+        }
+        // Closing a handle makes room.
+        net.write_detached(&w("udp/sockets/0"), Record::parsed(Value::Null))
+            .await
+            .unwrap();
+        net.write_detached(&w("udp/bind"), port(3)).await.unwrap();
     }
 
     #[tokio::test]

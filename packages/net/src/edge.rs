@@ -8,9 +8,10 @@
 //! bounded buffers (the reader stops reading the socket while the guest's
 //! receive buffer is full). No packets, no netstack.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -22,9 +23,7 @@ use tokio::runtime::Handle;
 
 use crate::cells::{Conn, Control, Datagram, Incoming, Listener, Reason, Sender, Socket};
 use crate::engine::{engine_store, Backend, Engine, Limits};
-use crate::schema::{
-    interface, is_local_host, BindRequest, ConnectRequest, Endpoint, ListenRequest,
-};
+use crate::schema::{interface, BindRequest, ConnectRequest, Endpoint, ListenRequest};
 
 /// How long an accept or receive loop backs off after a socket error.
 const BACKOFF: Duration = Duration::from_millis(10);
@@ -45,16 +44,25 @@ pub struct EdgeConfig {
     /// What `interfaces` reports (loopback by default; the host's real
     /// interfaces are not enumerated).
     pub interfaces: BTreeMap<String, Vec<String>>,
-    /// Whether outbound connections and datagrams may reach the host's own
-    /// loopback or unspecified addresses ([`is_local_host`]), after any
-    /// name is resolved. On by default; a guest-facing edge turns it off
+    /// Whether outbound connections and datagrams may reach the host
+    /// itself — its loopback or unspecified addresses ([`is_local_host`](crate::is_local_host))
+    /// and the addresses of its own interfaces — after any name is
+    /// resolved. On by default; a guest-facing edge turns it off
     /// ([`without_host_loopback`](Self::without_host_loopback)), so a
-    /// guest's `127.0.0.1` can never be the host's.
+    /// guest's `127.0.0.1` can never be the host's, nor can the host's
+    /// LAN address stand in for it.
     pub host_loopback: bool,
+    /// Addresses of the host's own interfaces an edge without host
+    /// loopback still reaches ([`admit_host_addr`](Self::admit_host_addr)).
+    pub host_addrs: BTreeSet<IpAddr>,
     /// How long a closed connection may keep flushing what the guest sent
     /// to a peer that has stopped reading, before the host socket is
     /// dropped anyway.
     pub close_drain: Duration,
+    /// Where the edge's host name lookups run: a bounded pool shared by
+    /// every edge given it, fair between them. The default is the
+    /// process-wide [`LookupPool::shared`].
+    pub lookup_pool: LookupPool,
 }
 
 impl Default for EdgeConfig {
@@ -67,17 +75,39 @@ impl Default for EdgeConfig {
             names: BTreeMap::from([("localhost".to_string(), loopback.clone())]),
             interfaces: BTreeMap::from([("lo".to_string(), loopback)]),
             host_loopback: true,
+            host_addrs: BTreeSet::new(),
             close_drain: Duration::from_secs(10),
+            lookup_pool: LookupPool::shared(),
         }
     }
 }
 
 impl EdgeConfig {
-    /// Refuse outbound traffic to the host's loopback and unspecified
-    /// addresses: connects fail `denied`, sends are `PermissionDenied`.
+    /// Refuse outbound traffic to the host itself — its loopback,
+    /// unspecified and own interface addresses: connects fail `denied`,
+    /// sends are `PermissionDenied`. Whether an address is the host's own
+    /// is asked of the host when it is used (it is bindable), remembered
+    /// for a few seconds, so an address the host gains later is refused
+    /// too.
     #[must_use]
     pub fn without_host_loopback(mut self) -> Self {
         self.host_loopback = false;
+        self
+    }
+    /// Reach the host's own interface address `ip` even without host
+    /// loopback: what a policy rule naming that very address grants
+    /// (never a loopback or unspecified one).
+    #[must_use]
+    pub fn admit_host_addr(mut self, ip: IpAddr) -> Self {
+        if !crate::schema::is_local_ip(ip) {
+            self.host_addrs.insert(ip.to_canonical());
+        }
+        self
+    }
+    /// Run lookups in `pool` ([`lookup_pool`](Self::lookup_pool)).
+    #[must_use]
+    pub fn with_lookup_pool(mut self, pool: LookupPool) -> Self {
+        self.lookup_pool = pool;
         self
     }
     /// Set [`close_drain`](Self::close_drain).
@@ -169,7 +199,15 @@ impl Edge {
             runtime: runtime.clone(),
             names: config.names.clone(),
             timeout: config.resolve_timeout,
+            pool: config.lookup_pool.clone(),
+            view: NEXT_VIEW.fetch_add(1, Ordering::Relaxed),
+            budget: limits.lookups,
             state: Mutex::default(),
+        });
+        let host = Arc::new(HostAddrs {
+            enabled: !config.host_loopback,
+            admitted: config.host_addrs.clone(),
+            seen: Mutex::default(),
         });
         Self {
             engine: Engine::new(
@@ -177,6 +215,7 @@ impl Edge {
                     runtime,
                     config,
                     resolver,
+                    host,
                 },
                 limits,
             ),
@@ -190,30 +229,240 @@ struct EdgeBackend {
     runtime: Handle,
     config: EdgeConfig,
     resolver: Arc<Resolver>,
+    host: Arc<HostAddrs>,
 }
 
-/// Names the resolver remembers (answers and unknowns alike), oldest
-/// forgotten first.
+/// Each edge's view id in a [`LookupPool`].
+static NEXT_VIEW: AtomicU64 = AtomicU64::new(0);
+
+// ── Lookup pool ─────────────────────────────────────────────────────
+
+/// A bounded pool of concurrent host name lookups, shared by the edges
+/// given it and fair between them: a lookup holds a slot (and a blocking
+/// thread) until the host resolver returns, one edge holds at most
+/// `per_view` slots at once, and a freed slot goes to the edges waiting
+/// round-robin. So one guest's lookup flood queues behind its own share
+/// and never starves another's lookups, nor the runtime's blocking pool.
+///
+/// Clones share the pool.
+#[derive(Clone)]
+pub struct LookupPool(Arc<PoolInner>);
+
+struct PoolInner {
+    capacity: usize,
+    per_view: usize,
+    state: Mutex<PoolState>,
+}
+
+#[derive(Default)]
+struct PoolState {
+    running: usize,
+    held: HashMap<u64, usize>,
+    waiting: BTreeMap<u64, VecDeque<tokio::sync::oneshot::Sender<Permit>>>,
+    /// The view served last, for round-robin.
+    cursor: u64,
+}
+
+/// A slot of a [`LookupPool`]; dropping it frees the slot.
+struct Permit {
+    pool: LookupPool,
+    view: u64,
+    live: bool,
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if self.live {
+            self.pool.release(self.view);
+        }
+    }
+}
+
+impl std::fmt::Debug for LookupPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LookupPool")
+            .field("capacity", &self.0.capacity)
+            .field("per_view", &self.0.per_view)
+            .finish()
+    }
+}
+
+impl LookupPool {
+    /// A pool of `capacity` concurrent lookups (at least 1), at most
+    /// `per_view` of them for one edge (at least 1, at most `capacity`).
+    pub fn new(capacity: usize, per_view: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self(Arc::new(PoolInner {
+            capacity,
+            per_view: per_view.clamp(1, capacity),
+            state: Mutex::default(),
+        }))
+    }
+
+    /// The process-wide pool every edge uses by default: 32 concurrent
+    /// lookups, 8 per edge.
+    pub fn shared() -> Self {
+        static SHARED: std::sync::OnceLock<LookupPool> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Self::new(32, 8)).clone()
+    }
+
+    /// How many lookups run at once.
+    pub fn capacity(&self) -> usize {
+        self.0.capacity
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PoolState> {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A slot for `view`: at once when it has room and nothing of `view`'s
+    /// waits, else when one is handed to it.
+    async fn acquire(&self, view: u64) -> Permit {
+        let waiting = {
+            let mut state = self.lock();
+            let held = state.held.get(&view).copied().unwrap_or(0);
+            let queued = state.waiting.get(&view).is_some_and(|q| !q.is_empty());
+            if !queued && state.running < self.0.capacity && held < self.0.per_view {
+                state.running += 1;
+                *state.held.entry(view).or_default() += 1;
+                None
+            } else {
+                let (send, receive) = tokio::sync::oneshot::channel();
+                state.waiting.entry(view).or_default().push_back(send);
+                Some(receive)
+            }
+        };
+        match waiting {
+            None => Permit {
+                pool: self.clone(),
+                view,
+                live: true,
+            },
+            // The pool outlives every waiter it holds a sender for.
+            Some(receive) => match receive.await {
+                Ok(permit) => permit,
+                Err(_) => std::future::pending().await,
+            },
+        }
+    }
+
+    fn release(&self, view: u64) {
+        {
+            let mut state = self.lock();
+            state.running = state.running.saturating_sub(1);
+            if let Some(held) = state.held.get_mut(&view) {
+                *held = held.saturating_sub(1);
+                if *held == 0 {
+                    state.held.remove(&view);
+                }
+            }
+        }
+        self.dispatch();
+    }
+
+    /// Hand free slots to waiting views, round-robin from the last served.
+    fn dispatch(&self) {
+        loop {
+            let (view, send) = {
+                let mut state = self.lock();
+                if state.running >= self.0.capacity {
+                    return;
+                }
+                let per_view = self.0.per_view;
+                let eligible = |state: &PoolState, view: u64| {
+                    state.held.get(&view).copied().unwrap_or(0) < per_view
+                        && state.waiting.get(&view).is_some_and(|q| !q.is_empty())
+                };
+                let cursor = state.cursor;
+                let next = state
+                    .waiting
+                    .range(cursor.saturating_add(1)..)
+                    .map(|(view, _)| *view)
+                    .find(|view| eligible(&state, *view))
+                    .or_else(|| {
+                        state
+                            .waiting
+                            .range(..=cursor)
+                            .map(|(view, _)| *view)
+                            .find(|view| eligible(&state, *view))
+                    });
+                let Some(view) = next else { return };
+                let queue = state.waiting.get_mut(&view).expect("eligible");
+                let send = queue.pop_front().expect("eligible");
+                if queue.is_empty() {
+                    state.waiting.remove(&view);
+                }
+                state.cursor = view;
+                state.running += 1;
+                *state.held.entry(view).or_default() += 1;
+                (view, send)
+            };
+            let permit = Permit {
+                pool: self.clone(),
+                view,
+                live: true,
+            };
+            if let Err(mut permit) = send.send(permit) {
+                // The waiter gave up: the slot is free again.
+                permit.live = false;
+                let mut state = self.lock();
+                state.running = state.running.saturating_sub(1);
+                if let Some(held) = state.held.get_mut(&view) {
+                    *held = held.saturating_sub(1);
+                    if *held == 0 {
+                        state.held.remove(&view);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ── Resolver ────────────────────────────────────────────────────────
+
+/// Names the resolver remembers, oldest forgotten first.
 const RESOLVE_CACHE: usize = 256;
 /// How long a remembered answer stands.
 const RESOLVE_TTL: Duration = Duration::from_secs(60);
+/// How long a definitive "no such name" (or an empty answer) stands. A
+/// lookup that timed out or failed otherwise is never remembered.
+const NEGATIVE_TTL: Duration = Duration::from_secs(5);
 
 /// Host name lookups that never park a reader: `resolve/{name}` answers
 /// what is known now and starts a lookup otherwise; `resolve/{name}/ready`
-/// parks until it is done. Answers are cached, bounded.
+/// parks until it is done. At most `budget` are pending at once (beyond:
+/// `ResourceLimit`), each run in the [`LookupPool`]. Answers are cached,
+/// bounded.
 struct Resolver {
     runtime: Handle,
     names: BTreeMap<String, Vec<String>>,
     timeout: Duration,
+    pool: LookupPool,
+    view: u64,
+    budget: usize,
     state: Mutex<ResolverState>,
 }
 
+/// A pending lookup's outcome, once done: the addresses (empty: none).
+type Outcome = tokio::sync::watch::Receiver<Option<Vec<String>>>;
+
 #[derive(Default)]
 struct ResolverState {
-    /// Name → when looked up, and the addresses (empty: unknown).
+    /// Name → when it stops standing, and the addresses (empty: unknown).
     done: HashMap<String, (Instant, Vec<String>)>,
     order: VecDeque<String>,
-    pending: HashMap<String, tokio::sync::watch::Receiver<bool>>,
+    pending: HashMap<String, Outcome>,
+}
+
+/// Whether a host resolver's error says the name does not exist (or has
+/// no address) — `EAI_NONAME`, `EAI_NODATA` — rather than that the lookup
+/// failed. The standard library reports `getaddrinfo` errors by their
+/// `gai_strerror` text only, so this reads it.
+fn definitive_negative(e: &io::Error) -> bool {
+    let text = e.to_string().to_ascii_lowercase();
+    ["not known", "no address associated", "no such host"]
+        .iter()
+        .any(|needle| text.contains(needle))
 }
 
 impl Resolver {
@@ -222,7 +471,7 @@ impl Resolver {
     }
 
     /// The answer, when one is known without a lookup: static names,
-    /// literals, and fresh cache entries.
+    /// literals, and cache entries still standing.
     fn known(&self, name: &str) -> Option<Option<Vec<String>>> {
         if let Some(addrs) = self.names.get(name) {
             return Some(Some(addrs.clone()));
@@ -231,73 +480,188 @@ impl Resolver {
             return Some(Some(vec![name.to_string()]));
         }
         let state = self.lock();
-        let (at, addrs) = state.done.get(name)?;
-        (at.elapsed() < RESOLVE_TTL).then(|| (!addrs.is_empty()).then(|| addrs.clone()))
+        let (until, addrs) = state.done.get(name)?;
+        (Instant::now() < *until).then(|| (!addrs.is_empty()).then(|| addrs.clone()))
     }
 
-    fn resolve(self: &Arc<Self>, name: &str) -> Option<Vec<String>> {
+    fn resolve(self: &Arc<Self>, name: &str) -> Result<Option<Vec<String>>, Error> {
         match self.known(name) {
-            Some(answer) => answer,
-            None => {
-                self.start(name);
-                None
-            }
+            Some(answer) => Ok(answer),
+            None => self.start(name).map(|_| None),
         }
     }
 
-    fn ready(self: &Arc<Self>, name: &str) -> DetachedFuture<()> {
-        if self.known(name).is_some() {
-            return Box::pin(async { Ok(()) });
+    fn ready(self: &Arc<Self>, name: &str) -> DetachedFuture<Option<Vec<String>>> {
+        if let Some(answer) = self.known(name) {
+            return Box::pin(async move { Ok(Some(answer.unwrap_or_default())) });
         }
-        let mut done = self.start(name);
+        let started = self.start(name);
         Box::pin(async move {
+            let mut outcome = started?;
             // A dropped sender (the runtime shut down) ends the wait too.
-            let _ = done.wait_for(|done| *done).await;
-            Ok(())
+            let found = outcome
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|found| found.clone());
+            Ok(Some(found.unwrap_or_default()))
         })
     }
 
-    /// Start a lookup of `name` unless one is pending; its completion.
-    fn start(self: &Arc<Self>, name: &str) -> tokio::sync::watch::Receiver<bool> {
+    /// Start a lookup of `name` unless one is pending; its outcome.
+    /// `ResourceLimit` when the budget of pending lookups is spent.
+    fn start(self: &Arc<Self>, name: &str) -> Result<Outcome, Error> {
         let mut state = self.lock();
         if let Some(pending) = state.pending.get(name) {
-            return pending.clone();
+            return Ok(pending.clone());
         }
-        let (done, receiver) = tokio::sync::watch::channel(false);
+        if state.pending.len() >= self.budget {
+            return Err(Error::resource_limit(format!(
+                "lookup budget of {} exhausted",
+                self.budget
+            )));
+        }
+        let (done, receiver) = tokio::sync::watch::channel(None);
         state.pending.insert(name.to_string(), receiver.clone());
         drop(state);
         let (this, name) = (self.clone(), name.to_string());
         self.runtime.spawn(async move {
-            let query = (name.clone(), 0u16);
-            let mut found: Vec<String> = Vec::new();
-            if let Ok(Ok(addrs)) =
-                tokio::time::timeout(this.timeout, tokio::net::lookup_host(query)).await
-            {
+            let found = this.look_up(&name).await;
+            let mut state = this.lock();
+            state.pending.remove(&name);
+            let addrs = match found {
+                Some(addrs) => {
+                    let ttl = if addrs.is_empty() {
+                        NEGATIVE_TTL
+                    } else {
+                        RESOLVE_TTL
+                    };
+                    if state
+                        .done
+                        .insert(name.clone(), (Instant::now() + ttl, addrs.clone()))
+                        .is_none()
+                    {
+                        state.order.push_back(name);
+                    }
+                    while state.order.len() > RESOLVE_CACHE {
+                        if let Some(oldest) = state.order.pop_front() {
+                            state.done.remove(&oldest);
+                        }
+                    }
+                    addrs
+                }
+                // Timed out or failed: answered empty, never remembered.
+                None => Vec::new(),
+            };
+            drop(state);
+            let _ = done.send(Some(addrs));
+        });
+        Ok(receiver)
+    }
+
+    /// One host lookup through the pool: the addresses, empty for a name
+    /// that definitively does not exist, `None` when it timed out or
+    /// failed. The pool slot is held until the host resolver returns, so
+    /// a lookup that outlives its timeout still counts.
+    async fn look_up(&self, name: &str) -> Option<Vec<String>> {
+        let permit = tokio::time::timeout(self.timeout, self.pool.acquire(self.view))
+            .await
+            .ok()?;
+        let query = name.to_string();
+        let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            std::net::ToSocketAddrs::to_socket_addrs(&(query.as_str(), 0u16))
+                .map(|addrs| addrs.collect::<Vec<_>>())
+        });
+        match tokio::time::timeout(self.timeout, task).await {
+            Ok(Ok(Ok(addrs))) => {
+                let mut found: Vec<String> = Vec::new();
                 for addr in addrs {
                     let ip = addr.ip().to_string();
                     if !found.contains(&ip) {
                         found.push(ip);
                     }
                 }
+                Some(found)
             }
-            let mut state = this.lock();
-            state.pending.remove(&name);
-            if state
-                .done
-                .insert(name.clone(), (Instant::now(), found))
-                .is_none()
-            {
-                state.order.push_back(name);
+            Ok(Ok(Err(e))) if definitive_negative(&e) => Some(Vec::new()),
+            _ => None,
+        }
+    }
+
+    /// Resolve `host` for a connect: at once when known, else through a
+    /// started lookup (`ResourceLimit` beyond the budget).
+    fn connect_target(self: &Arc<Self>, host: &str) -> Result<Target, Error> {
+        let addrs = |names: Vec<String>| names.iter().filter_map(|a| a.parse().ok()).collect();
+        match self.known(host) {
+            Some(answer) => Ok(Target::Known(addrs(answer.unwrap_or_default()))),
+            None => Ok(Target::Pending(self.start(host)?)),
+        }
+    }
+}
+
+/// Where a connect goes: addresses known now, or a lookup's outcome.
+enum Target {
+    Known(Vec<IpAddr>),
+    Pending(Outcome),
+}
+
+impl Target {
+    async fn addrs(self) -> Vec<IpAddr> {
+        match self {
+            Target::Known(addrs) => addrs,
+            Target::Pending(mut outcome) => outcome
+                .wait_for(Option::is_some)
+                .await
+                .ok()
+                .and_then(|found| found.clone())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|a| a.parse().ok())
+                .collect(),
+        }
+    }
+}
+
+// ── The host's own addresses ────────────────────────────────────────
+
+/// How long the edge remembers whether an address is the host's own.
+const HOST_ADDR_TTL: Duration = Duration::from_secs(5);
+
+/// What an edge without host loopback refuses: loopback, unspecified, and
+/// the host's own interface addresses — asked of the host when used (an
+/// address is its own when a socket can bind it), remembered briefly.
+struct HostAddrs {
+    enabled: bool,
+    admitted: BTreeSet<IpAddr>,
+    seen: Mutex<HashMap<IpAddr, (Instant, bool)>>,
+}
+
+impl HostAddrs {
+    /// Whether an outbound packet to `ip` would reach the host itself.
+    fn refuses(&self, ip: IpAddr) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if crate::schema::is_local_ip(ip) {
+            return true;
+        }
+        let ip = ip.to_canonical();
+        if self.admitted.contains(&ip) {
+            return false;
+        }
+        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, own)) = seen.get(&ip) {
+            if at.elapsed() < HOST_ADDR_TTL {
+                return *own;
             }
-            while state.order.len() > RESOLVE_CACHE {
-                if let Some(oldest) = state.order.pop_front() {
-                    state.done.remove(&oldest);
-                }
-            }
-            drop(state);
-            let _ = done.send(true);
-        });
-        receiver
+        }
+        let own = std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok();
+        if seen.len() >= RESOLVE_CACHE {
+            seen.clear();
+        }
+        seen.insert(ip, (Instant::now(), own));
+        own
     }
 }
 
@@ -333,34 +697,6 @@ fn bind_addr(addr: &Option<String>, port: u16) -> Result<SocketAddr, Error> {
     Ok(SocketAddr::new(ip, port))
 }
 
-/// Resolve `host` (static names, literals, then the host resolver on
-/// `runtime`), bounded by `timeout`. Empty when unknown.
-async fn lookup(
-    runtime: &Handle,
-    names: &BTreeMap<String, Vec<String>>,
-    host: &str,
-    timeout: Duration,
-) -> Vec<IpAddr> {
-    if let Some(addrs) = names.get(host) {
-        return addrs.iter().filter_map(|a| a.parse().ok()).collect();
-    }
-    if let Ok(ip) = host.parse() {
-        return vec![ip];
-    }
-    let query = (host.to_string(), 0u16);
-    let task = runtime
-        .spawn(async move { tokio::time::timeout(timeout, tokio::net::lookup_host(query)).await });
-    let mut found = Vec::new();
-    if let Ok(Ok(Ok(addrs))) = task.await {
-        for addr in addrs {
-            if !found.contains(&addr.ip()) {
-                found.push(addr.ip());
-            }
-        }
-    }
-    found
-}
-
 /// The host's end of a pumped connection: finished (not reset) when both
 /// pump tasks are done, so the guest still drains what arrived.
 struct HostEnd(DuplexStream);
@@ -373,8 +709,30 @@ impl Drop for HostEnd {
 
 /// A host socket's controls; dropping it stops the socket's reader.
 struct EdgeControl {
-    socket: std::net::TcpStream,
+    socket: Option<std::net::TcpStream>,
     stop: CancelToken,
+    /// Set while `linger` is positive: the socket's last close may block,
+    /// so every descriptor of it is closed on a blocking thread.
+    lingering: Arc<AtomicBool>,
+    runtime: Handle,
+}
+
+/// Lingering closes run on a blocking thread (counted for tests).
+#[cfg(test)]
+static OFF_WORKER_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Drop `held` — part of a host socket — where a lingering close cannot
+/// block a runtime worker: on a blocking thread when `lingering`.
+fn drop_socket<T: Send + 'static>(held: T, lingering: &AtomicBool, runtime: &Handle) {
+    if lingering.load(Ordering::SeqCst) {
+        runtime.spawn_blocking(move || {
+            #[cfg(test)]
+            OFF_WORKER_DROPS.fetch_add(1, Ordering::SeqCst);
+            drop(held);
+        });
+    } else {
+        drop(held);
+    }
 }
 
 /// A validated non-negative integer option value.
@@ -393,7 +751,10 @@ impl Control for EdgeControl {
     /// double), `linger` (`SO_LINGER`; Null turns it off). A value the host
     /// refuses fails the write.
     fn set_option(&self, key: &str, value: &Value) -> Result<(), Error> {
-        let socket = socket2::SockRef::from(&self.socket);
+        let Some(socket) = &self.socket else {
+            return Ok(());
+        };
+        let socket = socket2::SockRef::from(socket);
         let size = |value: &Value| {
             count(value)
                 .and_then(|n| usize::try_from(n).ok())
@@ -404,10 +765,23 @@ impl Control for EdgeControl {
             ("keepalive", Value::Bool(on)) => socket.set_keepalive(*on),
             ("rcvbuf", value) => socket.set_recv_buffer_size(size(value)?),
             ("sndbuf", value) => socket.set_send_buffer_size(size(value)?),
-            ("linger", Value::Null) => socket.set_linger(None),
+            ("linger", Value::Null) => {
+                let set = socket.set_linger(None);
+                self.lingering.store(false, Ordering::SeqCst);
+                set
+            }
             ("linger", value) => {
                 let seconds = count(value)
-                    .ok_or_else(|| Error::invalid_argument("linger: not a number of seconds"))?;
+                    .filter(|s| *s <= crate::schema::MAX_LINGER)
+                    .ok_or_else(|| {
+                        Error::invalid_argument(format!(
+                            "linger: not a number of seconds in 0..={}",
+                            crate::schema::MAX_LINGER
+                        ))
+                    })?;
+                // Marked before it applies: a close racing this is off
+                // the worker either way.
+                self.lingering.store(seconds > 0, Ordering::SeqCst);
                 socket.set_linger(Some(Duration::from_secs(seconds)))
             }
             _ => return Err(Error::invalid_argument(format!("unknown option '{key}'"))),
@@ -419,6 +793,9 @@ impl Control for EdgeControl {
 impl Drop for EdgeControl {
     fn drop(&mut self) {
         self.stop.cancel();
+        if let Some(socket) = self.socket.take() {
+            drop_socket(socket, &self.lingering, &self.runtime);
+        }
     }
 }
 
@@ -438,10 +815,13 @@ fn terminate(
     let host = Arc::new(HostEnd(host));
     let chunk = capacity.min(16 * 1024);
     let (mut rx, mut tx) = tcp.into_split();
+    let lingering = Arc::new(AtomicBool::new(false));
+    let runtime = Handle::current();
 
     // Socket → guest. Parks on the guest's room (backpressure), stops when
     // the guest closes (the control drops) or the peer finishes.
     let (to_guest, until) = (host.clone(), stop.clone());
+    let (linger, on) = (lingering.clone(), runtime.clone());
     tokio::spawn(async move {
         let mut buf = vec![0; chunk];
         let never = CancelToken::new();
@@ -465,12 +845,14 @@ fn terminate(
                 },
             }
         }
+        drop_socket(rx, &linger, &on);
     });
     // Guest → socket. Drains everything the guest sent, then the write
     // half drops, sending FIN. Once the guest closes (the control drops),
     // the drain is bounded: a peer that stopped reading cannot hold the
     // task, and the socket, forever.
     let closed = stop.clone();
+    let (linger, on) = (lingering.clone(), runtime.clone());
     tokio::spawn(async move {
         let never = CancelToken::new();
         let deadline = async {
@@ -496,13 +878,16 @@ fn terminate(
                 break;
             }
         }
+        drop_socket(tx, &linger, &on);
     });
     Ok((
         guest,
         local,
         Arc::new(EdgeControl {
-            socket: control,
+            socket: Some(control),
             stop,
+            lingering,
+            runtime,
         }),
     ))
 }
@@ -557,11 +942,11 @@ impl Backend for EdgeBackend {
         self.config.names.clone()
     }
 
-    fn resolve(&self, name: &str) -> Option<Vec<String>> {
+    fn resolve(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
         self.resolver.resolve(name)
     }
 
-    fn resolve_ready(&self, name: &str) -> DetachedFuture<()> {
+    fn resolve_ready(&self, name: &str) -> DetachedFuture<Option<Vec<String>>> {
         self.resolver.ready(name)
     }
 
@@ -590,43 +975,58 @@ impl Backend for EdgeBackend {
         Ok(cell)
     }
 
-    fn connect(&self, request: &ConnectRequest, conn: Arc<Conn>, limits: &Limits) {
-        let (runtime, names, to) = (
-            self.runtime.clone(),
-            self.config.names.clone(),
-            request.to.clone(),
-        );
-        let (connect_timeout, resolve_timeout) =
-            (self.config.connect_timeout, self.config.resolve_timeout);
+    /// The connect runs as a task that is abandoned — its host socket
+    /// dropped — the moment the connection is closed, so a guest that
+    /// connects and closes in a loop holds no host sockets beyond its
+    /// [`Limits::connecting`] budget. A name that needs a lookup is
+    /// refused at once beyond the lookup budget.
+    fn connect(
+        &self,
+        request: &ConnectRequest,
+        conn: Arc<Conn>,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        let target = self.resolver.connect_target(&request.to.host)?;
+        let to = request.to.clone();
+        let connect_timeout = self.config.connect_timeout;
         let capacity = limits.stream_capacity;
-        let (host_loopback, drain) = (self.config.host_loopback, self.config.close_drain);
+        let (host, drain) = (self.host.clone(), self.config.close_drain);
+        let closed = conn.closed();
         self.runtime.spawn(async move {
-            let mut addrs = lookup(&runtime, &names, &to.host, resolve_timeout).await;
-            let mut failure = Reason::Unreachable;
-            if !host_loopback {
+            let attempt = async {
+                let mut addrs = target.addrs().await;
+                let mut failure = Reason::Unreachable;
                 let before = addrs.len();
-                addrs.retain(|ip| !is_local_host(&ip.to_string()));
+                addrs.retain(|ip| !host.refuses(*ip));
                 if addrs.len() < before {
                     failure = Reason::Denied;
                 }
-            }
-            for ip in addrs {
-                let attempt =
-                    tokio::time::timeout(connect_timeout, TcpStream::connect((ip, to.port))).await;
-                match attempt {
-                    Err(_) => failure = Reason::Timeout,
-                    Ok(Err(e)) => failure = reason(&e),
-                    Ok(Ok(tcp)) => match terminate(tcp, capacity, drain) {
-                        Ok((stream, local, control)) => {
-                            let remote = SocketAddr::new(ip, to.port).to_string();
-                            return conn.open(stream, local, Some(remote), Some(control));
-                        }
-                        Err(e) => failure = reason(&e),
-                    },
+                for ip in addrs {
+                    let attempt =
+                        tokio::time::timeout(connect_timeout, TcpStream::connect((ip, to.port)))
+                            .await;
+                    match attempt {
+                        Err(_) => failure = Reason::Timeout,
+                        Ok(Err(e)) => failure = reason(&e),
+                        Ok(Ok(tcp)) => match terminate(tcp, capacity, drain) {
+                            Ok((stream, local, control)) => {
+                                let remote = SocketAddr::new(ip, to.port).to_string();
+                                return conn.open(stream, local, Some(remote), Some(control));
+                            }
+                            Err(e) => failure = reason(&e),
+                        },
+                    }
                 }
+                conn.fail(failure);
+            };
+            // Closed first: the attempt (and its socket) is dropped.
+            tokio::select! {
+                biased;
+                _ = closed.cancelled() => {}
+                _ = attempt => {}
             }
-            conn.fail(failure);
         });
+        Ok(())
     }
 
     fn bind(&self, request: &BindRequest, limits: &Limits) -> Result<Arc<Socket>, Error> {
@@ -647,7 +1047,7 @@ impl Backend for EdgeBackend {
             socket: socket.clone(),
             runtime: self.runtime.clone(),
             names: self.config.names.clone(),
-            host_loopback: self.config.host_loopback,
+            host: self.host.clone(),
         });
         let cell = Arc::new(Socket::new(
             local.to_string(),
@@ -681,7 +1081,7 @@ struct EdgeSender {
     socket: Arc<UdpSocket>,
     runtime: Handle,
     names: BTreeMap<String, Vec<String>>,
-    host_loopback: bool,
+    host: Arc<HostAddrs>,
 }
 
 impl EdgeSender {
@@ -702,9 +1102,9 @@ impl EdgeSender {
                 }
             },
         };
-        if !self.host_loopback && ip.is_some_and(|ip| is_local_host(&ip.to_string())) {
+        if ip.is_some_and(|ip| self.host.refuses(ip)) {
             return Err(Error::permission_denied(format!(
-                "send to {host}: the host's loopback is not reachable"
+                "send to {host}: the host itself is not reachable"
             )));
         }
         Ok(ip)
@@ -801,9 +1201,14 @@ mod tests {
     fn every_option_is_applied_to_the_host_socket() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let socket = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         let control = EdgeControl {
-            socket: socket.try_clone().unwrap(),
+            socket: Some(socket.try_clone().unwrap()),
             stop: CancelToken::new(),
+            lingering: Arc::default(),
+            runtime: runtime.handle().clone(),
         };
         let host = socket2::SockRef::from(&socket);
         let set = |key: &str, value: Value| control.set_option(key, &value).unwrap();
@@ -1196,5 +1601,382 @@ mod tests {
             read(&mut quick, &format!("{nothing}/reason")).await,
             Some(Value::from("unreachable"))
         );
+    }
+
+    async fn try_read<S: DetachedReader>(s: &mut S, p: &str) -> Result<Option<Value>, Error> {
+        Ok(s.read_detached(&Path::parse(p).unwrap())
+            .await?
+            .map(|r| r.as_value().unwrap().clone()))
+    }
+
+    fn connect_to(to: &str) -> Value {
+        crate::schema::map([("to", Value::from(to))])
+    }
+
+    fn resolve_at(name: &str) -> String {
+        format!(
+            "resolve/{}",
+            structfs_core_store::PathComponent::encode(name).into_string()
+        )
+    }
+
+    /// A loopback listener whose backlog is full and that never accepts:
+    /// further connects to it hang (the host drops their SYNs).
+    fn silent_listener() -> (socket2::Socket, u16, Vec<std::net::TcpStream>) {
+        let sock =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        sock.bind(&"127.0.0.1:0".parse::<SocketAddr>().unwrap().into())
+            .unwrap();
+        sock.listen(1).unwrap();
+        let port = sock.local_addr().unwrap().as_socket().unwrap().port();
+        let fillers = (0..8)
+            .filter_map(|_| {
+                std::net::TcpStream::connect_timeout(
+                    &SocketAddr::from(([127, 0, 0, 1], port)),
+                    Duration::from_millis(200),
+                )
+                .ok()
+            })
+            .collect();
+        (sock, port, fillers)
+    }
+
+    /// Closing a connection while it connects abandons the connect: its
+    /// task ends and its host socket goes, so connect-and-close in a loop
+    /// holds nothing beyond the budget. (It used to keep every attempt's
+    /// socket until the connect timed out.)
+    #[test]
+    fn closing_a_connecting_connection_drops_its_host_socket() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (sock, port, _fillers) = silent_listener();
+            let mut edge = Edge::with_config(
+                Handle::current(),
+                EdgeConfig::default()
+                    .with_connect_timeout(Duration::from_secs(30))
+                    .with_limits(Limits::default().with_conns(16)),
+            );
+            let metrics = Handle::current().metrics();
+            let base = metrics.num_alive_tasks();
+            let to = format!("127.0.0.1:{port}");
+            for _ in 0..600 {
+                let conn = write(&mut edge, "tcp/connect", connect_to(&to))
+                    .await
+                    .unwrap();
+                write(&mut edge, &conn.to_string(), Value::Null)
+                    .await
+                    .unwrap();
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while metrics.num_alive_tasks() > base && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                metrics.num_alive_tasks() <= base,
+                "{} tasks alive after 600 connect-and-close cycles (from {base})",
+                metrics.num_alive_tasks()
+            );
+
+            // At most `connecting` connects are in flight at once.
+            let mut capped = Edge::with_config(
+                Handle::current(),
+                EdgeConfig::default()
+                    .with_connect_timeout(Duration::from_secs(30))
+                    .with_limits(Limits::default().with_connecting(4)),
+            );
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                held.push(
+                    write(&mut capped, "tcp/connect", connect_to(&to))
+                        .await
+                        .unwrap(),
+                );
+            }
+            let mut connecting = true;
+            for conn in &held {
+                connecting &= read(&mut capped, &format!("{conn}/state")).await
+                    == Some(Value::from("connecting"));
+            }
+            let fifth = write(&mut capped, "tcp/connect", connect_to(&to)).await;
+            if connecting {
+                assert!(
+                    matches!(fifth, Err(Error::ResourceLimit { .. })),
+                    "{fifth:?}"
+                );
+                write(&mut capped, &held[0].to_string(), Value::Null)
+                    .await
+                    .unwrap();
+                write(&mut capped, "tcp/connect", connect_to(&to))
+                    .await
+                    .unwrap();
+            }
+            drop(sock);
+        });
+    }
+
+    /// Every way a guest starts a lookup — `resolve/{name}`, its `ready`
+    /// (what a watch arms), a datagram to a name, a connect to one —
+    /// counts against the view's lookup budget; beyond it, `ResourceLimit`.
+    /// (Only connects used to be budgeted.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_lookup_counts_against_the_view_budget() {
+        // Every lookup queues behind a held slot: none finishes.
+        let pool = LookupPool::new(1, 1);
+        let blocker = pool.acquire(u64::MAX).await;
+        let config = EdgeConfig::default()
+            .without_names()
+            .without_host_loopback()
+            .with_lookup_pool(pool)
+            .with_resolve_timeout(Duration::from_secs(30))
+            .with_limits(Limits::default().with_lookups(3));
+        let edge = Edge::with_config(Handle::current(), config.clone());
+        let mut policy = crate::Policy::new(edge).allow("*:443").unwrap();
+        for n in 0..3 {
+            let at = resolve_at(&format!("n{n}.probe.invalid"));
+            assert_eq!(try_read(&mut policy, &at).await.unwrap(), None, "{at}");
+        }
+        // The same name again starts nothing.
+        assert!(try_read(&mut policy, &resolve_at("n0.probe.invalid"))
+            .await
+            .is_ok());
+        for at in [
+            resolve_at("n3.probe.invalid"),
+            format!("{}/ready", resolve_at("n4.probe.invalid")),
+        ] {
+            assert!(
+                matches!(
+                    try_read(&mut policy, &at).await,
+                    Err(Error::ResourceLimit { .. })
+                ),
+                "{at}"
+            );
+        }
+        let socket = write(
+            &mut policy,
+            "udp/bind",
+            crate::schema::map([("port", Value::from(0i64))]),
+        )
+        .await
+        .unwrap();
+        let send = crate::schema::map([
+            ("to", Value::from("u.probe.invalid:443")),
+            ("bytes", Value::from("x")),
+        ]);
+        assert!(matches!(
+            write(&mut policy, &format!("{socket}/send"), send).await,
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert!(matches!(
+            write(
+                &mut policy,
+                "tcp/connect",
+                connect_to("c.probe.invalid:443")
+            )
+            .await,
+            Err(Error::ResourceLimit { .. })
+        ));
+        // A bare edge's own connect to a name too, and no handle is left.
+        let mut bare = Edge::with_config(Handle::current(), config);
+        for n in 0..3 {
+            try_read(&mut bare, &resolve_at(&format!("b{n}.probe.invalid")))
+                .await
+                .unwrap();
+        }
+        assert!(matches!(
+            write(&mut bare, "tcp/connect", connect_to("c.probe.invalid:443")).await,
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(
+            read(&mut bare, "tcp/conns").await,
+            Some(Value::Map(BTreeMap::new()))
+        );
+        drop(blocker);
+    }
+
+    /// A lookup that timed out is answered empty and never remembered:
+    /// the next one asks the host again. (Timeouts used to stand for a
+    /// minute, so a flood could blank a name.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lookup_that_times_out_is_not_remembered() {
+        let pool = LookupPool::new(1, 1);
+        let blocker = pool.acquire(u64::MAX).await;
+        let mut edge = Edge::with_config(
+            Handle::current(),
+            EdgeConfig::default()
+                .without_names()
+                .with_lookup_pool(pool)
+                .with_resolve_timeout(Duration::from_millis(200)),
+        );
+        assert_eq!(
+            read(&mut edge, "resolve/localhost/ready").await,
+            Some(crate::schema::resolved(&[]))
+        );
+        drop(blocker);
+        let ready = read(&mut edge, "resolve/localhost/ready").await.unwrap();
+        assert!(
+            ready.get(&Path::parse("addrs/0").unwrap()).is_some(),
+            "{ready:?}"
+        );
+    }
+
+    /// One edge's lookups never take the whole pool: each holds at most
+    /// its share, another edge is served at once, and freed slots go
+    /// round-robin to the edges waiting.
+    #[tokio::test]
+    async fn the_lookup_pool_is_fair_between_edges() {
+        let pool = LookupPool::new(4, 2);
+        assert_eq!(pool.capacity(), 4);
+        let a1 = pool.acquire(1).await;
+        let _a2 = pool.acquire(1).await;
+        let waiting = |view: u64| {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.acquire(view).await })
+        };
+        let a3 = waiting(1);
+        tokio::task::yield_now().await;
+        assert!(!a3.is_finished(), "view 1's share is spent");
+        let b1 = tokio::time::timeout(Duration::from_secs(1), pool.acquire(2))
+            .await
+            .expect("another view is not starved");
+        let _b2 = pool.acquire(2).await;
+        let c = waiting(3);
+        tokio::task::yield_now().await;
+        assert!(!c.is_finished(), "the pool is full");
+        // A freed slot goes to the view with share left, not to view 1.
+        drop(b1);
+        let _c = tokio::time::timeout(Duration::from_secs(1), c)
+            .await
+            .expect("view 3 is served")
+            .unwrap();
+        assert!(!a3.is_finished());
+        drop(a1);
+        tokio::time::timeout(Duration::from_secs(1), a3)
+            .await
+            .expect("view 1 is served once it has share")
+            .unwrap();
+        // A waiter that gives up frees its turn.
+        let gone = waiting(5);
+        tokio::task::yield_now().await;
+        gone.abort();
+        let _ = gone.await;
+        drop(_b2);
+        tokio::time::timeout(Duration::from_secs(1), pool.acquire(6))
+            .await
+            .expect("the abandoned turn was handed on");
+    }
+
+    /// The host's LAN address, when it has one.
+    fn host_lan_addr() -> Option<IpAddr> {
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        socket.connect("8.8.8.8:53").ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+    }
+
+    /// An edge without host loopback refuses the host's own interface
+    /// addresses as it refuses its loopback, unless admitted by address.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_edge_without_host_loopback_refuses_the_hosts_own_addresses() {
+        let Some(ip) = host_lan_addr() else {
+            return;
+        };
+        let server = std::net::TcpListener::bind((ip, 0)).unwrap();
+        let to = SocketAddr::new(ip, server.local_addr().unwrap().port()).to_string();
+        let mut shut = Edge::with_config(
+            Handle::current(),
+            EdgeConfig::default().without_host_loopback(),
+        );
+        let conn = write(&mut shut, "tcp/connect", connect_to(&to))
+            .await
+            .unwrap();
+        read(&mut shut, &format!("{conn}/ready/write"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&mut shut, &format!("{conn}/reason")).await,
+            Some(Value::from("denied"))
+        );
+        let socket = write(
+            &mut shut,
+            "udp/bind",
+            crate::schema::map([("port", Value::from(0i64))]),
+        )
+        .await
+        .unwrap();
+        let send = crate::schema::map([
+            ("to", Value::from(SocketAddr::new(ip, 9).to_string())),
+            ("bytes", Value::from("x")),
+        ]);
+        assert!(matches!(
+            write(&mut shut, &format!("{socket}/send"), send).await,
+            Err(Error::PermissionDenied { .. })
+        ));
+        let mut admitted = Edge::with_config(
+            Handle::current(),
+            EdgeConfig::default()
+                .without_host_loopback()
+                .admit_host_addr(ip),
+        );
+        let conn = write(&mut admitted, "tcp/connect", connect_to(&to))
+            .await
+            .unwrap();
+        read(&mut admitted, &format!("{conn}/ready/write"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&mut admitted, &format!("{conn}/state")).await,
+            Some(Value::from("open"))
+        );
+    }
+
+    /// Linger is capped at five seconds, and a socket closed with linger
+    /// set is dropped on a blocking thread, never on a runtime worker.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lingering_close_runs_off_the_worker() {
+        let mut edge = Edge::new(Handle::current());
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = server.local_addr().unwrap().to_string();
+        let with_linger = |seconds: i64| {
+            crate::schema::map([
+                ("to", Value::from(to.as_str())),
+                (
+                    "options",
+                    crate::schema::map([("linger", Value::Integer(seconds))]),
+                ),
+            ])
+        };
+        assert!(matches!(
+            write(&mut edge, "tcp/connect", with_linger(6)).await,
+            Err(Error::InvalidArgument { .. })
+        ));
+        let before = OFF_WORKER_DROPS.load(Ordering::SeqCst);
+        let conn = write(&mut edge, "tcp/connect", with_linger(2))
+            .await
+            .unwrap();
+        let (_peer, _) = server.accept().await.unwrap();
+        read(&mut edge, &format!("{conn}/ready/write"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            write(
+                &mut edge,
+                &format!("{conn}/options/linger"),
+                Value::Integer(6)
+            )
+            .await,
+            Err(Error::InvalidArgument { .. })
+        ));
+        write(&mut edge, &conn.to_string(), Value::Null)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while OFF_WORKER_DROPS.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(OFF_WORKER_DROPS.load(Ordering::SeqCst) > before);
     }
 }

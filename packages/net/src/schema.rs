@@ -118,7 +118,7 @@ pub fn is_local_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    let host = host.strip_suffix('.').unwrap_or(host);
+    let host = host.trim_end_matches('.');
     let lower = host.to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") {
         return true;
@@ -126,16 +126,182 @@ pub fn is_local_host(host: &str) -> bool {
     parse_ip(host).is_some_and(is_local_ip)
 }
 
-/// Whether an address is loopback or unspecified, IPv4-mapped and
-/// -compatible IPv6 included.
+/// Whether an address is loopback or unspecified, IPv4-mapped,
+/// -compatible and NAT64-embedded IPv6 included.
 pub(crate) fn is_local_ip(ip: std::net::IpAddr) -> bool {
-    let v4 = |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_unspecified();
-    match ip {
-        std::net::IpAddr::V4(ip) => v4(ip),
-        std::net::IpAddr::V6(ip) => {
-            ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4().is_some_and(v4)
+    AddressClass::of(ip) == AddressClass::Local
+}
+
+/// What an address is, for admission: a [`Policy`](crate::Policy)'s
+/// wildcard rules (`*`, `*.example.com`) admit only [`Global`](Self::Global)
+/// addresses; an explicit name or CIDR rule admits
+/// [`Private`](Self::Private) and [`Documentation`](Self::Documentation)
+/// ones too; the special classes (link-local, metadata, multicast,
+/// broadcast, reserved) only a rule naming that very address; and
+/// [`Local`](Self::Local) is the guest's own loopback ([`is_local_host`]).
+///
+/// An IPv6 address embedding an IPv4 one (IPv4-mapped `::ffff:0:0/96`,
+/// -compatible `::/96`, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4
+/// `2002::/16` when what it embeds is not global) is the class of what it
+/// embeds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum AddressClass {
+    /// Globally routable unicast.
+    Global,
+    /// RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT (`100.64/10`)
+    /// and unique local IPv6 (`fc00::/7`).
+    Private,
+    /// Documentation and benchmarking ranges (`192.0.2/24`,
+    /// `198.51.100/24`, `203.0.113/24`, `198.18/15`, `2001:db8::/32`,
+    /// `3fff::/20`, `2001:2::/48`).
+    Documentation,
+    /// Link-local (`169.254/16`, `fe80::/10`).
+    LinkLocal,
+    /// A cloud metadata service (`169.254.169.254`, `fd00:ec2::254`,
+    /// `100.100.100.200`, `168.63.129.16`).
+    Metadata,
+    /// Multicast (`224/4`, `ff00::/8`).
+    Multicast,
+    /// The limited broadcast address `255.255.255.255`.
+    Broadcast,
+    /// Other special-purpose space: `0/8`, `240/4`, `192.0.0/24`,
+    /// `192.88.99/24`, `100::/64`, `2001::/32`, and IPv6 outside `2000::/3`.
+    Reserved,
+    /// Loopback or unspecified: the guest's own.
+    Local,
+}
+
+impl AddressClass {
+    /// The class of `ip`.
+    pub fn of(ip: std::net::IpAddr) -> Self {
+        match ip {
+            std::net::IpAddr::V4(v4) => v4_class(v4),
+            std::net::IpAddr::V6(v6) => v6_class(v6),
         }
     }
+
+    /// The class's name: `global`, `private`, `documentation`,
+    /// `link_local`, `metadata`, `multicast`, `broadcast`, `reserved`,
+    /// `local`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Private => "private",
+            Self::Documentation => "documentation",
+            Self::LinkLocal => "link_local",
+            Self::Metadata => "metadata",
+            Self::Multicast => "multicast",
+            Self::Broadcast => "broadcast",
+            Self::Reserved => "reserved",
+            Self::Local => "local",
+        }
+    }
+
+    /// Whether a wildcard rule admits it: globally routable only.
+    pub fn wildcard_admits(self) -> bool {
+        self == Self::Global
+    }
+
+    /// Whether an explicit name or CIDR rule admits it: global, private or
+    /// documentation.
+    pub fn explicit_admits(self) -> bool {
+        matches!(self, Self::Global | Self::Private | Self::Documentation)
+    }
+}
+
+fn v4_class(ip: std::net::Ipv4Addr) -> AddressClass {
+    let [a, b, c, d] = ip.octets();
+    let in_net = |net: [u8; 4], prefix: u32| {
+        let mask = u32::MAX.checked_shl(32 - prefix).unwrap_or(0);
+        u32::from(ip) & mask == u32::from_be_bytes(net) & mask
+    };
+    if ip.is_loopback() || ip.is_unspecified() {
+        return AddressClass::Local;
+    }
+    if [
+        [169, 254, 169, 254],
+        [100, 100, 100, 200],
+        [168, 63, 129, 16],
+    ]
+    .contains(&[a, b, c, d])
+    {
+        return AddressClass::Metadata;
+    }
+    if ip.is_broadcast() {
+        return AddressClass::Broadcast;
+    }
+    if a == 0 || a >= 240 || in_net([192, 0, 0, 0], 24) || in_net([192, 88, 99, 0], 24) {
+        return AddressClass::Reserved;
+    }
+    if in_net([169, 254, 0, 0], 16) {
+        return AddressClass::LinkLocal;
+    }
+    if (224..240).contains(&a) {
+        return AddressClass::Multicast;
+    }
+    if in_net([192, 0, 2, 0], 24)
+        || in_net([198, 51, 100, 0], 24)
+        || in_net([203, 0, 113, 0], 24)
+        || in_net([198, 18, 0, 0], 15)
+    {
+        return AddressClass::Documentation;
+    }
+    if in_net([10, 0, 0, 0], 8)
+        || in_net([172, 16, 0, 0], 12)
+        || in_net([192, 168, 0, 0], 16)
+        || in_net([100, 64, 0, 0], 10)
+    {
+        return AddressClass::Private;
+    }
+    AddressClass::Global
+}
+
+fn v6_class(ip: std::net::Ipv6Addr) -> AddressClass {
+    let s = ip.segments();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return AddressClass::Local;
+    }
+    let last =
+        std::net::Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+    // Mapped (`::ffff:a.b.c.d`) and compatible (`::a.b.c.d`).
+    if let Some(v4) = ip.to_ipv4() {
+        return v4_class(v4);
+    }
+    // NAT64: `64:ff9b::/96` and the local-use `64:ff9b:1::/48`.
+    if (s[0], s[1]) == (0x64, 0xff9b) && (s[2..6] == [0; 4] || s[2] == 1) {
+        return v4_class(last);
+    }
+    if s[0] == 0x2002 {
+        let embedded =
+            std::net::Ipv4Addr::new((s[1] >> 8) as u8, s[1] as u8, (s[2] >> 8) as u8, s[2] as u8);
+        return v4_class(embedded);
+    }
+    if ip == std::net::Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254) {
+        return AddressClass::Metadata;
+    }
+    if s[0] >> 8 == 0xff {
+        return AddressClass::Multicast;
+    }
+    if s[0] & 0xffc0 == 0xfe80 {
+        return AddressClass::LinkLocal;
+    }
+    if s[0] & 0xfe00 == 0xfc00 {
+        return AddressClass::Private;
+    }
+    if (s[0], s[1]) == (0x2001, 0xdb8)
+        || s[0] & 0xfff0 == 0x3ff0
+        || (s[0], s[1], s[2]) == (0x2001, 2, 0)
+    {
+        return AddressClass::Documentation;
+    }
+    if (s[0], s[1]) == (0x2001, 0) || (s[0] == 0x100 && s[1..4] == [0; 3]) {
+        return AddressClass::Reserved;
+    }
+    if s[0] & 0xe000 != 0x2000 {
+        return AddressClass::Reserved;
+    }
+    AddressClass::Global
 }
 
 /// Parse an address literal as a host resolver does: the standard forms
@@ -148,7 +314,7 @@ pub fn parse_ip(host: &str) -> Option<std::net::IpAddr> {
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    let host = host.strip_suffix('.').unwrap_or(host);
+    let host = host.trim_end_matches('.');
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Some(ip);
     }
@@ -421,7 +587,7 @@ impl SendRequest {
 /// The connection options: `(key, accepted values, default)`.
 ///
 /// `nodelay` and `keepalive` are booleans, `rcvbuf` and `sndbuf` positive
-/// byte counts, `linger` Null (off) or a non-negative number of seconds. Any
+/// byte counts, `linger` Null (off) or seconds in `0..=`[`MAX_LINGER`]. Any
 /// other key is `InvalidArgument`, as is a value of the wrong shape.
 pub const OPTIONS: [(&str, &str); 5] = [
     ("nodelay", "boolean: disable Nagle's algorithm"),
@@ -430,9 +596,13 @@ pub const OPTIONS: [(&str, &str); 5] = [
     ("sndbuf", "positive integer: send buffer bytes"),
     (
         "linger",
-        "null or non-negative integer: seconds close may linger",
+        "null or an integer in 0..=5: seconds close may linger",
     ),
 ];
+
+/// The longest `linger` an option may ask for, in seconds: a lingering
+/// close holds a host thread for up to this long.
+pub const MAX_LINGER: u64 = 5;
 
 /// The options a connection starts with.
 pub(crate) fn default_options() -> BTreeMap<String, Value> {
@@ -460,7 +630,10 @@ pub(crate) fn check_option(key: &str, value: &Value) -> Result<Value, Error> {
         "linger" => match value {
             Value::Null => Ok(Value::Null),
             _ => match unsigned_of(Some(value), key) {
-                Ok(Some(n)) => Ok(Value::Integer(i64::try_from(n).map_err(|_| bad())?)),
+                Ok(Some(n)) if n <= MAX_LINGER => Ok(Value::Integer(n as i64)),
+                Ok(Some(n)) => Err(Error::invalid_argument(format!(
+                    "linger of {n} seconds is beyond the cap of {MAX_LINGER}"
+                ))),
                 _ => Err(bad()),
             },
         },
@@ -676,7 +849,8 @@ pub(crate) fn pending_of(entry: Option<&Value>) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Class {
     /// Data the world supplies: accept, rx, recv, resolve, interfaces,
-    /// policy, every node (closing one is a Null write to it, recorded whole).
+    /// policy, every node (closing one is a Null write to it, recorded as
+    /// an `input` write: its acknowledgement and payload digest).
     Input,
     /// An action on the world: listen, connect, bind, tx, send, shutdown.
     Effect,
@@ -890,7 +1064,7 @@ pub const TEMPLATES: &[Template] = &[
         "tcp/conns/{id}/interest",
         true,
         "What tcp/ready lists the connection for: read, write, both or none \
-         (accepted: read; connecting: write until first used, then read)",
+         (accepted: read; connecting: write until first used once open, then read)",
     ),
     node("udp", false, "UDP: bind, sockets, ready"),
     action(
@@ -1518,6 +1692,89 @@ mod tests {
         }
     }
 
+    /// Every address class, in the spellings a resolver accepts: embedded
+    /// IPv4 (mapped, compatible, NAT64, 6to4) is the class of what it
+    /// embeds.
+    #[test]
+    fn addresses_have_classes() {
+        use AddressClass::*;
+        for (spelled, class) in [
+            ("1.1.1.1", Global),
+            ("8.8.8.8", Global),
+            ("2606:4700::1111", Global),
+            ("10.0.0.1", Private),
+            ("172.16.0.1", Private),
+            ("172.31.255.255", Private),
+            ("172.32.0.1", Global),
+            ("192.168.1.1", Private),
+            ("100.64.0.1", Private),
+            ("100.63.255.255", Global),
+            ("fd00::1", Private),
+            ("fc00::1", Private),
+            ("192.0.2.1", Documentation),
+            ("198.51.100.1", Documentation),
+            ("203.0.113.1", Documentation),
+            ("198.18.0.1", Documentation),
+            ("198.19.255.255", Documentation),
+            ("2001:db8::1", Documentation),
+            ("3fff::1", Documentation),
+            ("169.254.1.1", LinkLocal),
+            ("fe80::1", LinkLocal),
+            ("febf::1", LinkLocal),
+            ("169.254.169.254", Metadata),
+            ("2852039166", Metadata),
+            ("0xa9.0xfe.0xa9.0xfe", Metadata),
+            ("169.254.43518", Metadata),
+            ("::ffff:169.254.169.254", Metadata),
+            ("::169.254.169.254", Metadata),
+            ("64:ff9b::a9fe:a9fe", Metadata),
+            ("2002:a9fe:a9fe::1", Metadata),
+            ("fd00:ec2::254", Metadata),
+            ("100.100.100.200", Metadata),
+            ("168.63.129.16", Metadata),
+            ("224.0.0.1", Multicast),
+            ("239.255.255.250", Multicast),
+            ("ff02::1", Multicast),
+            ("::ffff:224.0.0.1", Multicast),
+            ("255.255.255.255", Broadcast),
+            ("0.1.2.3", Reserved),
+            ("240.0.0.1", Reserved),
+            ("192.0.0.8", Reserved),
+            ("100::1", Reserved),
+            ("2001::1", Reserved),
+            ("4000::1", Reserved),
+            ("::ffff:10.0.0.1", Private),
+            ("64:ff9b::808:808", Global),
+            ("127.0.0.1", Local),
+            ("127.255.0.1", Local),
+            ("0.0.0.0", Local),
+            ("::1", Local),
+            ("::", Local),
+            ("::ffff:127.0.0.1", Local),
+            ("64:ff9b::7f00:1", Local),
+        ] {
+            let ip = parse_ip(spelled).unwrap_or_else(|| panic!("{spelled} parses"));
+            assert_eq!(AddressClass::of(ip), class, "{spelled}");
+        }
+        assert!(Global.wildcard_admits() && Global.explicit_admits());
+        for class in [Private, Documentation] {
+            assert!(
+                !class.wildcard_admits() && class.explicit_admits(),
+                "{class:?}"
+            );
+        }
+        for class in [LinkLocal, Metadata, Multicast, Broadcast, Reserved, Local] {
+            assert!(
+                !class.wildcard_admits() && !class.explicit_admits(),
+                "{class:?}"
+            );
+            assert!(!class.as_str().is_empty());
+        }
+        // Trailing dots, however many, are the address.
+        assert!(is_local_host("localhost.."));
+        assert!(is_local_host("127.0.0.1.."));
+    }
+
     #[test]
     fn options_have_one_shape_each() {
         for (key, good, bad) in [
@@ -1527,6 +1784,9 @@ mod tests {
             ("sndbuf", Value::from(9i64), Value::from(-1i64)),
             ("linger", Value::Null, Value::from("x")),
             ("linger", Value::from(0i64), Value::Bool(true)),
+            // Linger is capped: a lingering close holds a host thread.
+            ("linger", Value::from(5i64), Value::from(6i64)),
+            ("linger", Value::Unsigned(5), Value::Unsigned(u64::MAX)),
         ] {
             assert!(check_option(key, &good).is_ok(), "{key} {good:?}");
             assert!(

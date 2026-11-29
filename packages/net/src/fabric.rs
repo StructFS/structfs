@@ -121,9 +121,10 @@ struct Host {
     owned_names: std::collections::BTreeSet<String>,
 }
 
-/// A name as reserved names compare: lowercase, without a trailing dot.
+/// A name as the switch compares names (endpoints, links, reserved names,
+/// scripted names): lowercase, without trailing dots, as a resolver does.
 fn name_key(name: &str) -> String {
-    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+    name.trim_end_matches('.').to_ascii_lowercase()
 }
 
 impl Host {
@@ -146,6 +147,15 @@ impl Host {
         self.owned_names.contains(&name_key(name))
     }
 
+    /// The peer a link named `name` (however spelled) names.
+    fn link(&self, name: &str) -> Option<&String> {
+        let key = name_key(name);
+        self.links
+            .iter()
+            .find(|(link, _)| name_key(link) == key)
+            .map(|(_, peer)| peer)
+    }
+
     /// Every address of every interface; the first non-loopback one first.
     fn addrs(&self) -> Vec<String> {
         let mut addrs: Vec<String> = self
@@ -161,7 +171,8 @@ impl Host {
     /// Whether `addr` reaches this host: its own addresses, and every
     /// loopback or unspecified spelling (a host's loopback is its own).
     fn owns(&self, addr: &str) -> bool {
-        is_local_host(addr) || self.addrs().iter().any(|a| a == addr)
+        let key = name_key(addr);
+        is_local_host(addr) || self.addrs().iter().any(|a| a == addr || name_key(a) == key)
     }
 
     /// The next ephemeral port, skipping ports in use.
@@ -215,6 +226,25 @@ impl Fabric {
 }
 
 impl FabricState {
+    /// The endpoint of `scope` named `name` (however spelled): its key and
+    /// its own name.
+    fn endpoint(&self, scope: &str, name: &str) -> Option<(String, String)> {
+        let key = name_key(name);
+        self.scoped
+            .iter()
+            .find(|((s, n), _)| s == scope && name_key(n) == key)
+            .map(|((_, n), k)| (k.clone(), n.clone()))
+    }
+
+    /// A scripted name's addresses (however spelled).
+    fn scripted(&self, name: &str) -> Option<Vec<String>> {
+        let key = name_key(name);
+        self.names
+            .iter()
+            .find(|(n, _)| n.as_str() == name || name_key(n) == key)
+            .map(|(_, addrs)| addrs.clone())
+    }
+
     /// Which host `target` names from `from`, and the address it is reached
     /// by: loopback and the host's own addresses reach itself, then the name
     /// table, then any host owning the address.
@@ -229,16 +259,12 @@ impl FabricState {
         }
         if let Some(scope) = &here.scope {
             // A link names a peer by another name; it is reached by its own.
-            let name = here.links.get(target).map_or(target, String::as_str);
-            if let Some(key) = self.scoped.get(&(scope.clone(), name.to_string())) {
-                return Some((key.clone(), name.into()));
+            let name = here.link(target).map_or(target, String::as_str);
+            if let Some((key, name)) = self.endpoint(scope, name) {
+                return Some((key, name));
             }
         }
-        let addrs = self
-            .names
-            .get(target)
-            .cloned()
-            .unwrap_or_else(|| vec![target.into()]);
+        let addrs = self.scripted(target).unwrap_or_else(|| vec![target.into()]);
         addrs.iter().find_map(|addr| {
             if here.owns(addr) {
                 return Some((from.to_string(), addr.clone()));
@@ -330,8 +356,8 @@ impl Backend for FabricBackend {
                 }
                 // A link resolves to its peer while the peer is there.
                 for (link, peer) in &host.links {
-                    if state.scoped.contains_key(&(scope.clone(), peer.clone())) {
-                        names.insert(link.clone(), vec![peer.clone()]);
+                    if let Some((_, peer)) = state.endpoint(scope, peer) {
+                        names.insert(link.clone(), vec![peer]);
                     }
                 }
             }
@@ -340,8 +366,18 @@ impl Backend for FabricBackend {
         names
     }
 
-    fn resolve(&self, name: &str) -> Option<Vec<String>> {
-        self.names().remove(name).or_else(|| {
+    /// Names compare as a resolver compares them ([`name_key`]): `DB.`
+    /// is `db`.
+    fn resolve(&self, name: &str) -> Result<Option<Vec<String>>, Error> {
+        let mut names = self.names();
+        let key = name_key(name);
+        let known = names.remove(name).or_else(|| {
+            names
+                .into_iter()
+                .find(|(n, _)| name_key(n) == key)
+                .map(|(_, addrs)| addrs)
+        });
+        Ok(known.or_else(|| {
             let state = self.fabric.lock();
             let here = state.hosts.get(&self.host);
             let scope = here.map(|h| h.scope.clone());
@@ -356,7 +392,7 @@ impl Backend for FabricBackend {
             // A name the switch owns is the switch's even while nothing
             // answers to it: known, with no address (never another side's).
             here.filter(|host| host.reserves(name)).map(|_| Vec::new())
-        })
+        }))
     }
 
     fn links(&self) -> Vec<String> {
@@ -409,7 +445,24 @@ impl Backend for FabricBackend {
         Ok(listener)
     }
 
-    fn connect(&self, request: &ConnectRequest, conn: Arc<Conn>, limits: &Limits) {
+    fn connect(
+        &self,
+        request: &ConnectRequest,
+        conn: Arc<Conn>,
+        limits: &Limits,
+    ) -> Result<(), Error> {
+        self.connect_now(request, &conn, limits);
+        Ok(())
+    }
+
+    fn bind(&self, request: &BindRequest, limits: &Limits) -> Result<Arc<Socket>, Error> {
+        self.bind_now(request, limits)
+    }
+}
+
+impl FabricBackend {
+    /// Connect at once: the fabric pairs streams in-process.
+    fn connect_now(&self, request: &ConnectRequest, conn: &Conn, limits: &Limits) {
         let mut state = self.fabric.lock();
         let Some((target, addr)) = state.locate(&self.host, &request.to.host) else {
             // A name the switch owns, with no one behind it now (a peer not
@@ -457,7 +510,7 @@ impl Backend for FabricBackend {
         }
     }
 
-    fn bind(&self, request: &BindRequest, limits: &Limits) -> Result<Arc<Socket>, Error> {
+    fn bind_now(&self, request: &BindRequest, limits: &Limits) -> Result<Arc<Socket>, Error> {
         let mut state = self.fabric.lock();
         let addr = state.bindable(&self.host, &request.addr)?;
         let host = state.hosts.get_mut(&self.host).expect("the view's host");
@@ -673,7 +726,7 @@ impl Switch {
         };
         {
             let mut state = self.fabric.lock();
-            if state.hosts.contains_key(&key) {
+            if state.hosts.contains_key(&key) || state.endpoint(scope, name).is_some() {
                 return Err(Error::conflict(format!(
                     "the switch already has an endpoint '{key}'"
                 )));
@@ -683,6 +736,8 @@ impl Switch {
                 ("switch".to_string(), vec![name.to_string()]),
             ]));
             host.scope = Some(scope.to_string());
+            // Its own name, however spelled, is the switch's too.
+            host.owned_names.insert(name_key(name));
             state.incarnations += 1;
             host.incarnation = state.incarnations;
             state.hosts.insert(key.clone(), host);
@@ -772,7 +827,7 @@ impl SwitchEndpoint {
     pub fn link(&self, name: &str, peer: &str) -> Result<(), Error> {
         check_endpoint_name(name)?;
         check_endpoint_name(peer)?;
-        if name == self.name {
+        if name_key(name) == name_key(&self.name) {
             return Err(Error::invalid_argument(format!(
                 "'{name}' is the endpoint's own name"
             )));
@@ -786,8 +841,10 @@ impl SwitchEndpoint {
             .hosts
             .get_mut(&self.key)
             .ok_or_else(|| Error::conflict("the endpoint is gone"))?;
+        let key = name_key(name);
+        host.links.retain(|link, _| name_key(link) != key);
         host.links.insert(name.to_string(), peer.to_string());
-        host.owned_names.insert(name_key(name));
+        host.owned_names.insert(key);
         Ok(())
     }
 
@@ -1349,6 +1406,61 @@ mod tests {
         assert_eq!(
             read(&mut other, "tcp/listeners/0/pending").await,
             Some(crate::schema::count(0))
+        );
+    }
+
+    /// The switch compares names as a resolver does — without case or
+    /// trailing dots — and owns an endpoint's own name: `DB:443` reaches
+    /// `db` while it is up and is refused while it is down; `WEB.` is the
+    /// endpoint itself; none of them reaches a union's other side.
+    #[tokio::test]
+    async fn names_compare_as_a_resolver_compares_them() {
+        let switch = Switch::new();
+        let web = switch.endpoint("web").unwrap();
+        web.reserve(["db"]).unwrap();
+        let other = crate::Policy::new(MemoryNetwork::new())
+            .allow("*:443")
+            .unwrap();
+        let mut view = crate::Union::new(web.clone(), other);
+        // The second side's ids are odd: nothing may land there.
+        let side = |conn: &Path| conn[2].parse::<u64>().unwrap() % 2;
+        let mut db_down = Vec::new();
+        for name in ["DB:443", "db.:443", "db..:443", "Db.:443"] {
+            let conn = write(&mut view, "tcp/connect", connect(name))
+                .await
+                .unwrap();
+            assert_eq!(side(&conn), 0, "{name}");
+            db_down.push((name, conn));
+        }
+        for (name, conn) in db_down {
+            assert_eq!(
+                state(&mut view, &conn).await,
+                Value::from("failed"),
+                "{name}"
+            );
+            assert_eq!(
+                read(&mut view, &format!("{conn}/reason")).await,
+                Some(Value::from("refused")),
+                "{name}"
+            );
+        }
+        let mut db = switch.endpoint("db").unwrap();
+        write(&mut db, "tcp/listen", listen(443)).await.unwrap();
+        let mut me = web.clone();
+        write(&mut me, "tcp/listen", listen(443)).await.unwrap();
+        for name in ["DB:443", "db.:443", "WEB:443", "web.:443", "Web..:443"] {
+            let conn = write(&mut view, "tcp/connect", connect(name))
+                .await
+                .unwrap();
+            assert_eq!(side(&conn), 0, "{name}");
+            assert_eq!(state(&mut view, &conn).await, Value::from("open"), "{name}");
+        }
+        // A second endpoint differing only in case is the same name.
+        assert!(matches!(switch.endpoint("DB"), Err(Error::Conflict { .. })));
+        assert!(web.link("WEB", "db").is_err());
+        assert_eq!(
+            read(&mut view, "resolve/DB/addrs/0").await,
+            Some(Value::from("db"))
         );
     }
 }
