@@ -319,9 +319,12 @@ pub(crate) enum BlockTranscript {
     Replaying {
         /// Operation entries, with the class records that precede them.
         entries: VecDeque<Line>,
-        /// The line index of the last operation consumed — what a
-        /// session-log `entry` links to.
+        /// The line index of the last operation consumed — what a replay
+        /// that runs out reports.
         last: Option<u64>,
+        /// The line the most recent operation consumed, if it consumed
+        /// one — what its session-log `entry` links to.
+        linked: Option<u64>,
         /// Seek mode: hand off to live execution when the entries run
         /// out, instead of failing the run.
         then_live: bool,
@@ -380,7 +383,7 @@ impl BlockTranscript {
     /// [`Self::record_write`] return it).
     pub(crate) fn last_line(&self) -> Option<u64> {
         match self {
-            BlockTranscript::Replaying { last, .. } => *last,
+            BlockTranscript::Replaying { linked, .. } => *linked,
             _ => None,
         }
     }
@@ -565,6 +568,7 @@ impl BlockTranscript {
         Ok(BlockTranscript::Replaying {
             entries,
             last: None,
+            linked: None,
             then_live: false,
             left: Arc::new(AtomicUsize::new(operations)),
         })
@@ -650,12 +654,14 @@ impl BlockTranscript {
         let BlockTranscript::Replaying {
             entries,
             last,
+            linked,
             left,
             ..
         } = self
         else {
             return Err(Error::store("transcript", "replay", "not replaying"));
         };
+        *linked = None;
         // The namespace takes the class records before each operation, so
         // none is left here; were one skipped, a replay would classify
         // later operations without it.
@@ -667,14 +673,19 @@ impl BlockTranscript {
             entries.pop_front();
         }
         let Some(Line::Op(index, entry)) = entries.pop_front() else {
-            // The operation consumed no line: its witness links to none.
-            let index = last.take().map_or(0, |line| line + 1);
+            // The operation consumed no line: its witness links to none,
+            // and the report names the last operation the replay had.
+            let after = match last {
+                Some(line) => format!("after entry {line}"),
+                None => "before any entry".to_string(),
+            };
             return Err(Error::conflict(format!(
-                "the transcript ran out at entry {index}, {op} {at} — the replayed \
+                "the transcript ran out {after}, at {op} {at} — the replayed \
                  run asked more of the world than the recorded one did"
             )));
         };
         *last = Some(index);
+        *linked = Some(index);
         left.fetch_sub(1, Ordering::SeqCst);
         if entry.op != op || entry.path != *at {
             return Err(Error::conflict(format!(
@@ -865,6 +876,7 @@ mod tests {
                 .map(|(i, e)| Line::Op(i, Box::new(e)))
                 .collect(),
             last: None,
+            linked: None,
             then_live: true,
             left: Arc::new(AtomicUsize::new(5)),
         };
@@ -899,6 +911,48 @@ mod tests {
         assert_eq!(replay.remaining(), 0);
     }
 
+    /// The shared fixture with a class record (the browser host's
+    /// `class records are skipped but keep their lines` reads the same
+    /// file): indexes are lines, and the messages match the browser's.
+    #[tokio::test]
+    async fn the_class_record_fixture_reports_lines() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/class-records.jsonl");
+        let text = std::fs::read_to_string(fixture).unwrap();
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        for line in text.lines() {
+            let value =
+                structfs_serde_store::json_to_value(serde_json::from_str(line).unwrap()).unwrap();
+            log.write(&path!("append"), Record::parsed(value))
+                .await
+                .unwrap();
+        }
+        let mut diverged = BlockTranscript::replaying(log.clone()).await.unwrap();
+        assert!(diverged.take_pins().is_empty());
+        diverged.replay_read(&path!("iso/time/now")).unwrap();
+        assert_eq!(diverged.take_pins().len(), 1);
+        let error = diverged.replay_read(&path!("iso/self/id")).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "replay diverged at entry 2: the transcript recorded read iso/random/uuid"
+            ),
+            "{error}"
+        );
+
+        let mut out = BlockTranscript::replaying(log).await.unwrap();
+        out.take_pins();
+        out.replay_read(&path!("iso/time/now")).unwrap();
+        out.take_pins();
+        out.replay_read(&path!("iso/random/uuid")).unwrap();
+        let error = out.replay_read(&path!("iso/time/now")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the transcript ran out after entry 2, at read iso/time/now"),
+            "{error}"
+        );
+    }
+
     /// Replaying an operation with a class record still untaken before it
     /// would classify later operations without that pin: a bug, caught.
     #[cfg(debug_assertions)]
@@ -909,7 +963,7 @@ mod tests {
         let mut transcript = BlockTranscript::recording(log.clone(), false);
         let marker = Pin {
             prefix: path!("svc"),
-            template: String::new(),
+            template: None,
             descriptor: crate::meta::Descriptor {
                 blocking: None,
                 consuming: None,
@@ -935,7 +989,7 @@ mod tests {
         use crate::meta::{Class, Descriptor};
         let pin = |template: &str| Pin {
             prefix: path!("services/net"),
-            template: template.to_string(),
+            template: Some(template.to_string()),
             descriptor: Descriptor {
                 blocking: None,
                 consuming: None,
@@ -977,9 +1031,16 @@ mod tests {
         replay.replay_read(&path!("iso/time/now")).unwrap();
         assert_eq!(replay.last_line(), Some(3));
         assert_eq!(replay.remaining(), 0);
-        // Running out links no line.
-        assert!(replay.replay_read(&path!("iso/time/now")).is_err());
-        assert_eq!(replay.last_line(), None);
+        // Running out links no line, and names the last operation's line —
+        // every time, not just the first.
+        for _ in 0..2 {
+            let out = replay.replay_read(&path!("iso/time/now")).unwrap_err();
+            assert!(
+                out.to_string().contains("ran out after entry 3, at read"),
+                "{out}"
+            );
+            assert_eq!(replay.last_line(), None);
+        }
 
         let seek = BlockTranscript::seeking(log, Some(1)).await.unwrap();
         assert_eq!(seek.remaining(), 1);

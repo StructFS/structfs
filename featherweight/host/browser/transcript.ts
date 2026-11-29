@@ -323,15 +323,27 @@ export interface ReplayOptions {
 export class ReplayingStore implements HostStore {
   private cursor = 0;
   private readonly entries: readonly TranscriptEntry[];
+  /// Each operation's line index in the transcript, as natively: class
+  /// records occupy lines too, so indexes reported and linked are lines.
+  private readonly lines: readonly number[];
   private readonly live: HostStore | undefined;
 
   constructor(entries: readonly TranscriptEntry[], options: ReplayOptions = {}) {
     // Class records (`op: "class"`, spec 12) pin descriptors for wired
     // mounts; this host wires none and classifies nothing, so it skips
-    // them — they occupy no operation index.
-    const operations = entries.filter((entry) => (entry.op as string) !== "class");
-    this.entries =
-      options.until === undefined ? operations : operations.slice(0, options.until);
+    // them. They are not operations (a seek's `until` counts operations),
+    // but they are lines of the log.
+    const operations: TranscriptEntry[] = [];
+    const lines: number[] = [];
+    entries.forEach((entry, line) => {
+      if ((entry.op as string) !== "class") {
+        operations.push(entry);
+        lines.push(line);
+      }
+    });
+    const until = options.until ?? operations.length;
+    this.entries = operations.slice(0, until);
+    this.lines = lines.slice(0, until);
     this.live = options.live;
     if (this.live !== undefined) {
       // A seek's prefix must be reconstructible: an effect into a
@@ -343,7 +355,7 @@ export class ReplayingStore implements HostStore {
       if (peerWrite >= 0) {
         throw new StoreError(
           status.CONFLICT,
-          `cannot seek past entry ${peerWrite}: the prefix writes to ` +
+          `cannot seek past entry ${this.lines[peerWrite]}: the prefix writes to ` +
             `'${this.entries[peerWrite]?.path}', an effect the live world ` +
             `will not hold — seek before it, or replay the whole run`,
         );
@@ -362,22 +374,24 @@ export class ReplayingStore implements HostStore {
     return this.entries.length - this.cursor;
   }
 
-  /// The index the next operation will consume — what a session-log
-  /// entry links to.
+  /// The line the next operation will consume — what a session-log entry
+  /// links to (past the end, the line after the last operation).
   position(): number {
-    return this.cursor;
+    return this.lines[this.cursor] ?? (this.lines[this.lines.length - 1] ?? -1) + 1;
   }
 
   private next(op: "read" | "write", path: string): TranscriptEntry {
-    const index = this.cursor;
-    const entry = this.entries[index];
+    const entry = this.entries[this.cursor];
     if (entry === undefined) {
+      const last = this.lines[this.cursor - 1];
+      const after = last === undefined ? "before any entry" : `after entry ${last}`;
       throw new StoreError(
         status.CONFLICT,
-        `the transcript ran out at entry ${index}, ${op} ${path} — the ` +
+        `the transcript ran out ${after}, at ${op} ${path} — the ` +
           `replayed run asked more of the world than the recorded one did`,
       );
     }
+    const index = this.lines[this.cursor];
     this.cursor += 1;
     if (entry.op !== op || entry.path !== path) {
       throw new StoreError(

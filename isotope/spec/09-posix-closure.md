@@ -139,7 +139,10 @@ direct read, so a watch carries exactly the authority a read would.
   each names (its placeholders matching any one component); the
   reference pins at most 256 per mount, and refuses an arm whose
   descriptor it cannot pin (`resource_limit`), since a seek could not
-  re-arm it. A seek's
+  re-arm it. The cap applies in every run, transcribed or not: an
+  untranscribed run pins too, to cache. A mount's root is described by
+  its `meta` itself and pinned under the empty template, so a store
+  whose root parks can declare it watchable there. A seek's
   handoff re-validates each re-armed watch against the descriptor the
   recorded prefix pinned (spec 12, *Classes Declared by Stores*), never
   against the live store.

@@ -511,3 +511,93 @@ async fn an_arm_past_the_pin_cap_is_a_resource_limit() {
         "{seen:?}"
     );
 }
+
+/// A store whose root parks briefly, and whose root descriptor (its
+/// `meta`) declares it blocking and not consuming.
+struct ParkingRoot;
+
+impl DetachedReader for ParkingRoot {
+    fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
+        let parts: Vec<&str> = from.iter().collect();
+        match parts.as_slice() {
+            [] => Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                Ok(Some(Record::parsed(Value::Bool(true))))
+            }),
+            ["meta"] => Box::pin(async { Ok(Some(Record::parsed(parking(false)))) }),
+            _ => Box::pin(async { Ok(None) }),
+        }
+    }
+}
+
+impl DetachedWriter for ParkingRoot {
+    fn write_detached(&mut self, to: &Path, _: Record) -> DetachedFuture<Path> {
+        let to = to.clone();
+        Box::pin(async move { Err(Error::permission_denied(to.to_string())) })
+    }
+}
+
+/// Arms a watch on two mounts' roots and reads the event.
+struct RootWatcher {
+    seen: Seen,
+}
+
+impl NativeBlock for RootWatcher {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        let watcher = Watcher {
+            seen: self.seen.clone(),
+        };
+        watcher.arm(ns, "services/root", "root");
+        watcher.arm(ns, "services/many", "listing");
+        let event = ns
+            .read(&path!("iso/server/requests"))?
+            .and_then(|r| r.as_value().cloned());
+        watcher.note(format!("{event:?}"));
+        Ok(())
+    }
+}
+
+/// A mount's root is described by its `meta` itself, pinned under the
+/// empty template: a root that declares itself watchable is, and one whose
+/// `meta` is a plain listing is refused for the real reason — never as
+/// past the pin cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mounts_root_is_watchable_when_it_says_so() {
+    let seen: Seen = Arc::default();
+    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current());
+    let noted = seen.clone();
+    config.register_builtin(
+        "rootwatcher",
+        Arc::new(move || {
+            Box::new(RootWatcher {
+                seen: noted.clone(),
+            }) as Box<dyn NativeBlock>
+        }),
+    );
+    let def = r#"{
+        "assembly": "roots", "blocks": {"w": "builtin:rootwatcher"}, "public": "w",
+        "imports": {"root": "a parking root", "many": "a listing"},
+        "wiring": ["w:/services/root -> $root", "w:/services/many -> $many"]
+    }"#;
+    let imports = HashMap::from([
+        (
+            "root".to_string(),
+            async_host_store(ParkingRoot).with_meta_lens(),
+        ),
+        ("many".to_string(), async_host_store(Many).with_meta_lens()),
+    ]);
+    let cell = run(&Runtime::new(config), def, imports).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "armed root: iso/watches/0".to_string(),
+            "refused listing: invalid_argument: invalid argument: watches: services/many \
+             is not watchable: its meta does not declare it blocking"
+                .to_string(),
+            "Some(Map({\"op\": String(\"ready\"), \"path\": String(\"services/root\"), \
+             \"tag\": String(\"root\")}))"
+                .to_string(),
+        ]
+    );
+}

@@ -122,6 +122,10 @@ fn placeholder(component: &str) -> bool {
 /// Whether `template` (`tcp/conns/{id}/rx/{max}`) matches `rest`, each
 /// placeholder matching any one component.
 pub(crate) fn template_matches(template: &str, rest: &[&str]) -> bool {
+    // The empty template is the mount's root, and matches only it.
+    if template.is_empty() {
+        return rest.is_empty();
+    }
     let parts: Vec<&str> = template.split('/').collect();
     parts.len() == rest.len()
         && parts
@@ -174,8 +178,9 @@ pub(crate) struct Pin {
     /// The namespace mount it belongs to.
     pub(crate) prefix: Path,
     /// The template it was declared for, relative to the mount (a literal
-    /// path when the store named none).
-    pub(crate) template: String,
+    /// path when the store named none; empty for the mount's root). `None`
+    /// for a mount marker, which pins nothing.
+    pub(crate) template: Option<String>,
     pub(crate) descriptor: Descriptor,
     /// Whether the mount is a host store, whose classes the transcript
     /// obeys (another block's descriptors serve its watches only).
@@ -185,7 +190,7 @@ pub(crate) struct Pin {
 impl Pin {
     /// The class record: `{"op": "class", "path": <mount>, "template"?,
     /// "class"?, "watch"?, "host"?}`. `template` is absent for a mount
-    /// marker; `watch` is `true` for a watchable descriptor, or the reason
+    /// marker, and `""` for the mount's root; `watch` is `true` for a watchable descriptor, or the reason
     /// it is not when that reason is not the default (`"consuming"`,
     /// `"non-consuming"`; absent means it does not declare itself
     /// blocking); `host` appears only as `false`, for another block's
@@ -195,8 +200,8 @@ impl Pin {
             ("op".to_string(), Value::from("class")),
             ("path".to_string(), Value::from(self.prefix.to_string())),
         ]);
-        if !self.template.is_empty() {
-            map.insert("template".into(), Value::from(self.template.as_str()));
+        if let Some(template) = &self.template {
+            map.insert("template".into(), Value::from(template.as_str()));
         }
         if let Some(class) = self.descriptor.class {
             map.insert("class".into(), Value::from(class.as_str()));
@@ -236,7 +241,7 @@ impl Pin {
         };
         Some(Pin {
             prefix,
-            template: text("template").unwrap_or_default(),
+            template: text("template"),
             descriptor: Descriptor {
                 blocking,
                 consuming,
@@ -362,9 +367,9 @@ impl MetaLens {
         let mut state = self.state();
         let mount = state.mounts.entry(pin.prefix).or_default();
         mount.host = pin.host;
-        // A marker (empty template) only says the mount exists.
-        if !pin.template.is_empty() {
-            mount.pins.insert(pin.template, pin.descriptor);
+        // A marker (no template) only says the mount exists.
+        if let Some(template) = pin.template {
+            mount.pins.insert(template, pin.descriptor);
         }
     }
 
@@ -465,7 +470,7 @@ impl MetaLens {
         }
         state.pending.push(Pin {
             prefix: route.prefix.clone(),
-            template: String::new(),
+            template: None,
             descriptor: Descriptor {
                 blocking: None,
                 consuming: None,
@@ -549,8 +554,9 @@ impl MetaLens {
             .filter(|t| template_matches(t, &parts))
             .map(|t| t.split('/').skip(base).collect::<Vec<_>>().join("/"))
             .unwrap_or_else(|| route.local.to_string());
-        // The mount's root has no template a lookup could find again.
-        let pinned = !route.local.is_empty() && {
+        // The mount's root pins under the empty template, which matches it
+        // alone.
+        let pinned = {
             let mut state = self.state();
             let mount = state.mounts.entry(route.prefix.clone()).or_default();
             mount.host = route.to_host();
@@ -558,7 +564,7 @@ impl MetaLens {
             if pinned == Some(true) && state.mode == Mode::Recording {
                 state.pending.push(Pin {
                     prefix: route.prefix.clone(),
-                    template,
+                    template: Some(template),
                     descriptor: descriptor.clone(),
                     host: route.to_host(),
                 });
@@ -674,7 +680,7 @@ mod tests {
         ] {
             let pin = Pin {
                 prefix: path!("services/network"),
-                template: "tcp/conns/{id}/tx".to_string(),
+                template: Some("tcp/conns/{id}/tx".to_string()),
                 descriptor,
                 host,
             };
@@ -689,7 +695,7 @@ mod tests {
         // when false; a marker has no template.
         let marker = Pin {
             prefix: path!("svc/peer"),
-            template: String::new(),
+            template: None,
             descriptor: flags(None, None),
             host: false,
         };
@@ -761,6 +767,13 @@ mod tests {
 
         assert!(template_matches("time/after/{ms}", &["time", "after", "5"]));
         assert!(!template_matches("time/after/{ms}", &["time", "after"]));
+        // The empty template is the root, and only the root.
+        assert!(template_matches("", &[]));
+        assert!(!template_matches("", &["a"]));
+        let mut pins = Pins::default();
+        assert_eq!(pins.insert(String::new(), input()), Some(true));
+        assert_eq!(pins.lookup(&path!("")), Some(&input()));
+        assert_eq!(pins.lookup(&path!("a")), None);
         assert!(!template_matches("time/{}", &["time", "x"]));
     }
 

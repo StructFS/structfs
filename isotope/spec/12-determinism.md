@@ -279,8 +279,9 @@ of that path), and records by its class:
   declares one; `watch` is `true` for a watchable descriptor, or the
   reason it is not when that reason is other than "does not declare it
   blocking" (absent); `host: false` marks another Block's mount (whose
-  pins serve its watches, never classification). A record with no
-  `template` is a **mount marker**: written the first time a mount is
+  pins serve its watches, never classification). An empty `template`
+  pins the mount's root (described by its `meta` itself). A record with
+  no `template` is a **mount marker**: written the first time a mount is
   consulted when another wired mount encloses it, so a replay never
   classifies its paths by the enclosing mount's pins. A path takes the
   descriptor of the most specific matching template (the most literal
