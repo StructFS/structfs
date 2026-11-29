@@ -239,15 +239,60 @@ caller is not there to receive it.
 
 Wired services (`02-assemblies.md`) — the Assembly's `/config` grant
 included — are `input` for the reads a Block issues against them and
-`effect` for the writes, per the rules above. A granted store may say
-more per path with a `class` field in its `meta` descriptors (the network
-profile does, spec 15); a runtime that records every operation, as the
-reference does, transcribes them identically either way.
+`effect` for the writes, per the rules above.
 
-The reference runtime records every boundary operation of a transcribed
-Block on its transcript, the Server Protocol included: it implements no
-`observation`-class path today. Every class above is therefore transcribed
-exactly as the Recording rules say.
+### Classes Declared by Stores
+
+A granted store says more, per path, with a `class` field in its `meta`
+descriptors (`docs/patterns/meta.md`; the network profile does, spec 15),
+and a recording runtime obeys it. The reference runtime, for every
+operation of a transcribed Block on a mount routed to a host store, reads
+the path's descriptor through the Block's namespace at
+`<mount>/meta/<rest>` and records by its class:
+
+| Declared `class` | Read | Write |
+|---|---|---|
+| `observation` | not recorded; served live | not recorded; served live |
+| `effect` | recorded whole | acknowledgement and payload digest recorded; the payload only when the host keeps effect payloads |
+| `input`, or none | recorded whole | acknowledgement and payload digest recorded |
+
+- **An `effect`'s payload is optional.** By default it stays off the
+  transcript, as every payload does (the digest catches a replay that
+  writes different data). A host may keep effect payloads for inspection
+  (`RuntimeConfig::with_effect_payloads`, `fw --record-effects`) — the
+  `/iso` effects of the table above and every path a store declares
+  `effect`; replay never reads them.
+- **An `observation` is outside the recording.** It occupies no
+  transcript entry, and on replay it is served live — through the Block's
+  namespace, exactly as in the recorded run — while everything around it
+  is answered from the transcript. The class is learned the same way under
+  replay: from the live mount's descriptors. So an observation is served
+  live only where its mount is mounted under replay. A host that replays
+  with a stand-in for the mount should have the stand-in declare the same
+  descriptors and refuse everything else (`fw --replay`'s unmounted
+  `$net` does): an observation then fails there as unmounted
+  (`permission_denied`). A mount not wired at all under replay declares
+  nothing, so its operations are answered from the transcript, and an
+  observation — which has no entry — fails as a divergence.
+- **Classification needs no extra entries.** Descriptor reads are the
+  runtime's own: they are never recorded, never witnessed in the session
+  log, and are not made at all for a Block that is not transcribed (or a
+  seek's continuation once it has handed off). A runtime reads a mount's
+  `<mount>/meta` once to learn whether it serves a meta lens at all
+  (`meta` reading as a map), and may cache a descriptor that names its
+  `template` for every path differing from it only in canonical decimal
+  ids. Operations routed to another Block (over wiring, or through a
+  grant of one) are not classified: their lens would be a Request the
+  peer must serve, an input on the peer's own transcript that a replaying
+  peer never answers. They are recorded whole.
+- **The `/iso` surface keeps the defaults above.** It declares no class in
+  its descriptors; the runtime applies the table.
+
+The reference runtime declares no `observation` path of its own, and the
+network profile declares none either (every one of its reads is the
+Block looking at the world, which the Block branches on). The class
+exists for stores whose serving is invisible to the Block's computation —
+the proof obligation above is the store's to meet when it declares one.
 
 ### The Server Protocol Split
 
@@ -328,8 +373,13 @@ Lines when written as a file):
 {"op": "read" | "write",
  "path": "<the path asked, as a string>",
  "answer": <answer>,
- "wrote": "<payload digest, writes only, optional>"}
+ "wrote": "<payload digest, writes only, optional>",
+ "payload": {"parsed": <the payload: effect writes only, optional>}}
 ```
+
+`payload` appears only on an `effect` write recorded with effect payloads
+kept (see *Classes Declared by Stores*); it is for inspection, and a
+replaying reader ignores it.
 
 The answer is one of four shapes, mirroring the four things a boundary
 can say:
@@ -408,7 +458,9 @@ To replay, the runtime mounts the transcript where the world was:
   transcript entry. No store is consulted; no effect is performed. **The transcript
   is the host.**
 - An operation on an `observation` mount is served live, exactly as in a
-  recorded run.
+  recorded run — which needs the mount mounted under replay (see
+  *Classes Declared by Stores* for how a replay learns the class, and
+  what an observation on an unmounted mount does).
 
 Before answering, the runtime compares the operation and path the Block
 asked against the operation and path the transcript recorded:
@@ -585,8 +637,9 @@ replay.
 
 ### Declaration
 
-The classes above are fixed defaults; this version of the spec defines
-no Assembly section to override them, and whether a run is recorded,
+The classes above are fixed defaults, refined per path only by the stores
+themselves (*Classes Declared by Stores*); this version of the spec
+defines no Assembly section to override them, and whether a run is recorded,
 replayed, or sought is chosen per run by the host — never by the
 definition (the reference runtime: `RuntimeConfig::with_transcripts`,
 `fw --record`/`--replay`/`--seek`). Assembly definitions are strictly
@@ -643,8 +696,14 @@ them:
  "op": "read" | "write",
  "path": "...",
  "outcome": "found" | "absent" | "wrote" | "failed:<kind>",
- "entry": <index into the Block's transcript, when one is kept>}
+ "entry": <index into the Block's transcript, when one is kept>,
+ "observation": <true, only for an observation-class operation>}
 ```
+
+An `observation` operation (see *Classes Declared by Stores*) is on the
+timeline but on no transcript: it carries no `entry`, and a seek's
+horizon — the count of a Block's operations up to a `seq` — does not
+count it.
 
 Properties that make it sound:
 
@@ -713,6 +772,7 @@ Properties that make it sound:
 7. **Declaring classes in the Assembly.** Should a standard section let
    an Assembly narrow a mount's class (a wired service as `effect`
    only), or name the Blocks a host should transcribe? Until one is
-   specified, the classes are the defaults above and transcription is a
-   per-run host choice; `x-` extension fields carry any declarations a
-   tool wants to keep beside the definition.
+   specified, the classes are the defaults above as refined by the
+   stores' own descriptors, and transcription is a per-run host choice;
+   `x-` extension fields carry any declarations a tool wants to keep
+   beside the definition.

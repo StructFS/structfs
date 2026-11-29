@@ -61,6 +61,22 @@ fn cli_loads_prepared_code_and_records_replays_and_seeks() {
         ],
     ));
     assert!(dir.path().join("recording/session.jsonl").exists());
+    // Keeping effect payloads changes nothing a replay reads.
+    std::fs::create_dir(dir.path().join("with-effects")).unwrap();
+    success(run(
+        dir.path(),
+        &[
+            "run",
+            "assembly.json",
+            "--record",
+            "with-effects",
+            "--record-effects",
+        ],
+    ));
+    success(run(
+        dir.path(),
+        &["run", "assembly.json", "--replay", "with-effects"],
+    ));
     success(run(
         dir.path(),
         &["run", "assembly.json", "--replay", "recording"],
@@ -105,6 +121,8 @@ fn cli_rejects_invalid_flags_and_files_with_nonzero_exit() {
         vec!["--seed", "1", "--sim", "2"],
         vec!["--seek", "missing", "--at", "bad"],
         vec!["--seek", "missing", "--at", "1"],
+        // --record-effects is meaningful only with --record.
+        vec!["run", "assembly.json", "--record-effects"],
     ] {
         assert_eq!(run(dir.path(), &args).status.code(), Some(2), "{args:?}");
     }
@@ -142,6 +160,7 @@ fn flags_are_position_free_and_documented() {
     let text = String::from_utf8_lossy(&help.stdout);
     for flag in [
         "--record",
+        "--record-effects",
         "--replay",
         "--seek",
         "--at",

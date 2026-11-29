@@ -336,8 +336,11 @@ pub fn networked_blocks(
 
 /// `$net` for a whole-run replay: the transcript answers every operation,
 /// so nothing is mounted — no switch, no host sockets, no published ports.
-/// Instanced like the live import, so the same blocks start eagerly; every
-/// operation that reached it would be `PermissionDenied`.
+/// Instanced like the live import, so the same blocks start eagerly. It
+/// still declares the profile's descriptors at `meta` (the runtime reads
+/// classes from them under replay too, spec 12), and every other operation
+/// that reached it would be `PermissionDenied` — so an `observation` path,
+/// served live under replay, fails as unmounted.
 pub fn unmounted() -> HostStore {
     instanced_host_store(|_: &str, _: &str| Ok(async_host_store(Unmounted)))
 }
@@ -349,8 +352,14 @@ fn not_mounted() -> Error {
 }
 
 impl DetachedReader for Unmounted {
-    fn read_detached(&mut self, _: &Path) -> DetachedFuture<Option<Record>> {
-        Box::pin(async { Err(not_mounted()) })
+    fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
+        let answer = match from.iter().next() {
+            Some("meta") => {
+                Ok(structfs_net::read_meta(&from.slice(1, from.len())).map(Record::parsed))
+            }
+            _ => Err(not_mounted()),
+        };
+        Box::pin(async move { answer })
     }
 }
 

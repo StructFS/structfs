@@ -2,8 +2,10 @@
 //! path of a wired store, the watch's read crosses the block's own
 //! namespace, and the one-shot `ready` event lands on the mailbox — live,
 //! recorded, and replayed from the transcript with the world absent.
+//! Watchability is the store's declaration (its meta lens says `blocking`
+//! and not `consuming`), not the path's name.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,17 +19,48 @@ use structfs_core_store::{
 };
 use structfs_json_store::{LogStore, MemoryAppendBacking};
 
-/// A store with one parking path: `ready` parks until `open` is written;
-/// `broken/ready` fails; anything else is absent.
+/// A store with parking paths: `ready` and `opened` park until `open` is
+/// written; `broken/ready` fails; anything else is absent. Its meta lens
+/// declares what a watch may wait on: every `ready` path but
+/// `inbox/ready` (which declares itself consuming), and `opened`, which is
+/// named like no readiness path at all; `value` declares nothing.
 struct GateStore {
     open: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+/// `{blocking: true, consuming}`.
+fn parking(consuming: bool) -> Value {
+    Value::Map(BTreeMap::from([
+        ("blocking".to_string(), Value::Bool(true)),
+        ("consuming".to_string(), Value::Bool(consuming)),
+    ]))
+}
+
+impl GateStore {
+    /// The descriptor at `meta/{rest}`.
+    fn meta(rest: &[&str]) -> Option<Value> {
+        match rest {
+            [] => Some(Value::Map(BTreeMap::from([
+                ("ready".to_string(), parking(false)),
+                ("opened".to_string(), parking(false)),
+                ("inbox/ready".to_string(), parking(true)),
+            ]))),
+            ["inbox", "ready"] => Some(parking(true)),
+            ["opened"] | ["ready"] | [_, "ready"] => Some(parking(false)),
+            _ => None,
+        }
+    }
 }
 
 impl DetachedReader for GateStore {
     fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
         let parts: Vec<&str> = from.iter().collect();
         match parts.as_slice() {
-            ["ready"] => {
+            ["meta", rest @ ..] => {
+                let found = Self::meta(rest).map(Record::parsed);
+                Box::pin(async move { Ok(found) })
+            }
+            ["ready"] | ["opened"] => {
                 let mut open = self.open.subscribe();
                 Box::pin(async move {
                     open.wait_for(|open| *open)
@@ -89,8 +122,9 @@ impl Watcher {
         match ns.write(&path!("iso/watches"), Record::parsed(request)) {
             Ok(armed) => self.note(format!("armed {tag}: {armed}")),
             Err(error) => self.note(format!(
-                "refused {tag}: {}",
-                featherweight_runtime::ErrorKind::of(&error).label()
+                "refused {tag}: {}: {}",
+                featherweight_runtime::ErrorKind::of(&error).label(),
+                error
             )),
         }
     }
@@ -105,6 +139,10 @@ impl NativeBlock for Watcher {
         // An absent target (an unknown handle) fails `not_found`.
         self.arm(ns, "services/gate/absent/ready", "absent");
         self.arm(ns, "services/gate/long/ready", "long");
+        // The store's declaration decides, not the name: `opened` is
+        // watchable, `inbox/ready` (consuming) is not.
+        self.arm(ns, "services/gate/opened", "opened");
+        self.arm(ns, "services/gate/inbox/ready", "consuming");
         // Armed, not fired: the gate is still shut.
         let listed = ns.read(&path!("iso/watches"))?;
         self.note(format!(
@@ -113,7 +151,7 @@ impl NativeBlock for Watcher {
         ));
         ns.write(&path!("services/gate/open"), Record::parsed(Value::Null))?;
         let mut events = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..5 {
             let event = ns
                 .read(&path!("iso/server/requests"))?
                 .and_then(|r| r.as_value().cloned());
@@ -193,10 +231,18 @@ fn expected() -> Vec<String> {
     vec![
         "armed gate: iso/watches/0".to_string(),
         "armed broken: iso/watches/1".to_string(),
-        "refused unwatchable: invalid_argument".to_string(),
-        "refused ungranted: permission_denied".to_string(),
+        "refused unwatchable: invalid_argument: invalid argument: watches: \
+         services/gate/value is not watchable: the target declares no meta"
+            .to_string(),
+        "refused ungranted: permission_denied: permission denied: path is not wired \
+         into this namespace: services/elsewhere/ready"
+            .to_string(),
         "armed absent: iso/watches/2".to_string(),
         "armed long: iso/watches/3".to_string(),
+        "armed opened: iso/watches/4".to_string(),
+        "refused consuming: invalid_argument: invalid argument: watches: \
+         services/gate/inbox/ready is not watchable: its meta declares it consuming"
+            .to_string(),
         listed.to_string(),
         ready(
             "absent",
@@ -219,6 +265,7 @@ fn expected() -> Vec<String> {
                 "x".repeat(256)
             ),
         ),
+        ready("opened", "services/gate/opened", ""),
         ready("gate", "services/gate/ready", ""),
         "left: Some(Map({}))".to_string(),
     ]
@@ -273,5 +320,5 @@ async fn a_live_run_without_transcripts_fires_the_same_events() {
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
     let seen = seen.lock().unwrap().clone();
     // Past the racy listing.
-    assert_eq!(seen[7..], expected()[7..]);
+    assert_eq!(seen[9..], expected()[9..]);
 }

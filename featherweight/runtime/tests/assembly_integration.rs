@@ -740,6 +740,77 @@ async fn blocks_spawn_and_kill_assemblies_through_iso_proc() {
     assembly.shutdown(Duration::from_secs(2)).await;
 }
 
+/// A spawner that watches its child's `wait` — watchable because `iso/meta`
+/// declares it blocking and not consuming — kills the child, and reports
+/// the `ready` event the watch delivers.
+struct WatchingSpawner;
+
+impl NativeBlock for WatchingSpawner {
+    fn run(&mut self, ns: &mut featherweight_runtime::Namespace) -> Result<(), Error> {
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "watched-kv",
+            "blocks": {"kv": "builtin:kv"},
+            "public": "kv"
+        }))
+        .unwrap();
+        let handle = ns.write(&path!("iso/proc"), Record::parsed(def))?;
+        let watch = structfs_serde_store::json_to_value(serde_json::json!({
+            "path": format!("{handle}/wait"),
+            "tag": "child",
+        }))
+        .unwrap();
+        ns.write(&path!("iso/watches"), Record::parsed(watch))?;
+        ns.write(&handle, Record::parsed(Value::Null))?;
+        // Requests that arrive first wait for the watch's event.
+        let mut waiting = Vec::new();
+        let fired = loop {
+            let event = ns.read(&path!("iso/server/requests"))?.expect("an event");
+            let event = event.as_value().cloned().unwrap_or(Value::Null);
+            match event.get(&path!("op")) {
+                Some(Value::String(op)) if op == "ready" => {
+                    break event.get(&path!("path"))
+                        == Some(&Value::from("iso/proc/outstanding/0/wait"));
+                }
+                _ => waiting.extend(event.get(&path!("respond_to")).cloned()),
+            }
+        };
+        for respond_to in waiting {
+            let Value::String(to) = respond_to else {
+                continue;
+            };
+            ns.write(
+                &structfs_core_store::Path::parse(&to).unwrap(),
+                Record::parsed(protocol::ok_value(Value::Bool(fired))),
+            )?;
+        }
+        native::serve_only_requests(ns, move |_ns, _request| {
+            protocol::ok_value(Value::Bool(fired))
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_watch_waits_on_a_spawned_childs_exit() {
+    let runtime = runtime_with("watcher", || {
+        Box::new(WatchingSpawner) as Box<dyn NativeBlock>
+    });
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "sp",
+            "blocks": {"watcher": {"artifact": "builtin:watcher", "spawn": true}},
+            "public": "watcher"}"#,
+    )
+    .unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), &base_dir())
+        .unwrap();
+    let fired = tokio::time::timeout(Duration::from_secs(10), assembly.read(path!("outcome")))
+        .await
+        .expect("the watch fired")
+        .unwrap();
+    assert_eq!(fired, Some(Value::Bool(true)));
+    assembly.shutdown(Duration::from_secs(2)).await;
+}
+
 /// A spawner that keeps its child running until it is told to stop.
 struct KeepingSpawner;
 

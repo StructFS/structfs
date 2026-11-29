@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use structfs_core_store::{path, DetachedReader, DetachedWriter, Error, Path, Record, Value};
 
 use crate::block::{BlockCell, BlockEvent};
-use crate::namespace::WiringTable;
+use crate::meta::{Descriptor, MetaLens};
 use crate::spawn::ProcStore;
 use crate::stdio::Stdio;
 
@@ -80,10 +80,11 @@ pub struct IsoSurface {
     next_timer: AtomicU64,
     watches: Arc<Mutex<BTreeMap<u64, ArmedWatch>>>,
     next_watch: AtomicU64,
-    /// How watches reach targets outside `iso/`: attached by the block's
-    /// [`crate::Namespace`] once it has built its routing. A surface with
-    /// none (a bare surface in tests) has nothing wired.
-    watch_route: OnceLock<WatchRoute>,
+    /// How watches reach targets outside `iso/`, and read their
+    /// descriptors: attached by the block's [`crate::Namespace`] once it
+    /// has built its routing. A surface with none (a bare surface in tests)
+    /// has nothing wired.
+    watch_route: OnceLock<Arc<MetaLens>>,
     sources: crate::determinism::IsoSources,
     capabilities: Vec<String>,
     calls: Arc<crate::CallBudget>,
@@ -108,14 +109,6 @@ impl Drop for IsoSurface {
     }
 }
 
-/// The block namespace's own routing, so a watch's read crosses exactly
-/// the mounts, grants and admission a direct read of the same path would.
-pub(crate) struct WatchRoute {
-    pub(crate) client: structfs_service::Client,
-    pub(crate) context: structfs_service::CallContext,
-    pub(crate) wiring: Arc<WiringTable>,
-}
-
 /// One armed watch: what `iso/watches/{id}` reads as, and the task whose
 /// read fires it. Aborting the task refunds the event reservation it owns.
 struct ArmedWatch {
@@ -138,7 +131,10 @@ enum WatchTarget {
     /// `iso/time/after/{ms}`: a wall-clock wait, exactly an `iso/timers`
     /// timer.
     After(u64),
-    /// A `ready` or `ready/{interest}` path, read through the namespace.
+    /// A parking read beneath `iso/proc` (a child's `wait`), read through
+    /// the granted process store at the path beneath it.
+    Proc(ProcStore, Path),
+    /// A path outside `iso/`, read through the namespace.
     Routed(structfs_service::Client),
 }
 
@@ -207,6 +203,10 @@ async fn wait_for(
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             Ok(())
         }
+        WatchTarget::Proc(mut proc, rel) => match proc.read_detached(&rel).await? {
+            Some(_) => Ok(()),
+            None => Err(Error::not_found(at)),
+        },
         WatchTarget::Routed(client) => {
             // As the namespace runs a direct read: under the instance
             // execution scope, whose deadline fails it.
@@ -298,13 +298,20 @@ fn descriptor(readable: bool, writable: bool, blocking: bool, consuming: bool) -
     ]))
 }
 
-/// A watch on `path` is refused: its target is not one a watch can wait
-/// on without consuming it.
-fn not_watchable(path: &Path) -> Error {
-    Error::invalid_argument(format!(
-        "watches: {path} is not watchable: a watch target ends in `ready` or \
-         `ready/{{interest}}`, or is iso/time/after/{{ms}}"
-    ))
+/// A watch on `path` is refused, for `reason`: its descriptor does not say
+/// a watch can wait on it without consuming it, or there is none.
+fn not_watchable(path: &Path, reason: &str) -> Error {
+    Error::invalid_argument(format!("watches: {path} is not watchable: {reason}"))
+}
+
+/// Why a watch on a path with `descriptor` is refused, if it is.
+fn watchability(path: &Path, descriptor: Option<Descriptor>) -> Result<(), Error> {
+    let descriptor =
+        descriptor.ok_or_else(|| not_watchable(path, "the target declares no meta"))?;
+    match descriptor.unwatchable() {
+        Some(reason) => Err(not_watchable(path, reason)),
+        None => Ok(()),
+    }
 }
 
 /// A numeric path argument: `Err` (invalid argument, `malformed`) unless
@@ -394,6 +401,36 @@ impl IsoSurface {
     /// The meta lens: which paths exist, and — the part callers need to
     /// set deadlines sanely — which ones may legitimately park.
     fn meta(&self) -> Value {
+        Value::Map(
+            self.meta_entries()
+                .into_iter()
+                .map(|(at, readable, writable, blocking, consuming)| {
+                    (
+                        at.to_string(),
+                        descriptor(readable, writable, blocking, consuming),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// The descriptor of `rel` (a path beneath `iso/`): its template's in
+    /// [`Self::meta`], a placeholder matching any one component.
+    fn describe(&self, rel: &Path) -> Option<Descriptor> {
+        let parts: Vec<&str> = rel.iter().collect();
+        self.meta_entries()
+            .into_iter()
+            .find(|(at, ..)| crate::meta::template_matches(at, &parts))
+            .map(|(_, _, _, blocking, consuming)| Descriptor {
+                blocking: Some(blocking),
+                consuming: Some(consuming),
+                class: crate::meta::iso_class(rel),
+            })
+    }
+
+    /// `(template, readable, writable, blocking, consuming)` for every
+    /// path this surface serves.
+    fn meta_entries(&self) -> Vec<(&'static str, bool, bool, bool, bool)> {
         // (path, readable, writable, blocking, consuming). Consuming reads
         // take something away: the mailbox event, the stdin line, the
         // pending drain. Clock and entropy reads sample afresh; they take
@@ -443,28 +480,47 @@ impl IsoSurface {
                 ("proc/outstanding/{id}/store", true, true, true, false),
             ]);
         }
-        Value::Map(
-            entries
-                .into_iter()
-                .map(|(at, readable, writable, blocking, consuming)| {
-                    (
-                        at.to_string(),
-                        descriptor(readable, writable, blocking, consuming),
-                    )
-                })
-                .collect(),
-        )
+        entries
     }
 
-    /// Give watches the block namespace's routing. Set once, by the
-    /// namespace that mounts this surface.
-    pub(crate) fn attach_watch_route(&self, route: WatchRoute) {
+    /// Give watches the block namespace's routing and meta lens. Set
+    /// once, by the namespace that mounts this surface.
+    pub(crate) fn attach_watch_route(&self, route: Arc<MetaLens>) {
         let _ = self.watch_route.set(route);
     }
 
-    /// Resolve a watch target, refusing — before anything is reserved —
-    /// what no watch can wait on (`InvalidArgument`) and what this
-    /// namespace does not route (`PermissionDenied`, as the read would be).
+    /// The wired route to `at`, refusing what this namespace does not
+    /// route (`PermissionDenied`, as the read would be).
+    fn routed(&self, at: &Path) -> Result<&MetaLens, Error> {
+        self.watch_route
+            .get()
+            .map(Arc::as_ref)
+            .filter(|route| route.wiring().resolve(at).is_some())
+            .ok_or_else(|| {
+                Error::permission_denied(format!("path is not wired into this namespace: {at}"))
+            })
+    }
+
+    /// Refuse — before anything is reserved — what this namespace does not
+    /// route (`PermissionDenied`, as the read would be), and what no watch
+    /// can wait on (`InvalidArgument`): a target is watchable exactly when
+    /// its own descriptor says `blocking: true` and `consuming: false` —
+    /// the `/iso` surface's own `meta` for `iso/` paths, the mount's meta
+    /// lens (`<mount>/meta/<rest>`, read through the namespace) for
+    /// everything else.
+    async fn check_watchable(&self, at: &Path) -> Result<(), Error> {
+        match at.iter().next() {
+            Some("iso") => watchability(at, self.describe(&at.slice(1, at.len()))),
+            // The namespace root describes nothing.
+            None => watchability(at, None),
+            Some(_) => {
+                let route = self.routed(at)?;
+                watchability(at, route.describe(at).await)
+            }
+        }
+    }
+
+    /// How to wait on a watchable target.
     fn watch_target(&self, at: &Path) -> Result<WatchTarget, Error> {
         let components: Vec<&str> = at.iter().collect();
         match components.as_slice() {
@@ -474,29 +530,19 @@ impl IsoSurface {
                     .ok_or_else(crate::determinism::after_too_long)?;
                 Ok(WatchTarget::After(ms))
             }
-            ["iso", ..] => Err(not_watchable(at)),
-            [.., "ready"] | [.., "ready", _] => {
-                let route = self
-                    .watch_route
-                    .get()
-                    .filter(|route| route.wiring.resolve(at).is_some())
-                    .ok_or_else(|| {
-                        Error::permission_denied(format!(
-                            "path is not wired into this namespace: {at}"
-                        ))
-                    })?;
-                Ok(WatchTarget::Routed(
-                    route.client.with_context(route.context.clone()),
-                ))
-            }
-            _ => Err(not_watchable(at)),
+            ["iso", "proc", ..] => match &self.proc {
+                Some(proc) => Ok(WatchTarget::Proc(proc.clone(), at.slice(2, at.len()))),
+                None => Err(not_watchable(at, "the target declares no meta")),
+            },
+            ["iso", ..] => Err(not_watchable(at, "the target declares no meta")),
+            _ => Ok(WatchTarget::Routed(self.routed(at)?.client())),
         }
     }
 
     /// `write iso/watches {path, tag}`: reserve the event, then wait on
     /// `path` in the background. The reservation is what makes delivery
     /// infallible; an exhausted event budget refuses the arm (`Overloaded`).
-    fn arm_watch(&self, value: Value) -> Result<Path, Error> {
+    async fn arm_watch(&self, value: Value) -> Result<Path, Error> {
         // As for timers: delivery would come from a task no turn governs,
         // so its arrival order would be the host's, not the seed's.
         if self.cell.simulated() {
@@ -506,6 +552,7 @@ impl IsoSurface {
             ));
         }
         let (at, tag) = watch_request(&value)?;
+        self.check_watchable(&at).await?;
         let target = self.watch_target(&at)?;
         let charge = self.reserve_ready(&at, &tag)?;
         let id = self.next_watch.fetch_add(1, Ordering::SeqCst);
@@ -1131,7 +1178,7 @@ impl IsoSurface {
                 }
                 Ok(path.clone())
             }
-            ["watches"] => self.arm_watch(value),
+            ["watches"] => self.arm_watch(value).await,
             ["watches", id] => {
                 // Null-write cancels an armed watch (idempotent) and
                 // refunds its reservation; a fired watch is already gone.
@@ -1394,6 +1441,7 @@ mod tests {
                 path: at,
                 answer,
                 wrote,
+                payload: None,
             };
             rendered.push(
                 serde_json::to_string(&structfs_serde_store::to_value(&entry).unwrap()).unwrap(),
@@ -1890,9 +1938,24 @@ mod tests {
     #[tokio::test]
     async fn unwatchable_targets_are_invalid_arguments() {
         let (cell, iso) = surface();
+        // Each refusal names its reason, from the surface's own meta.
+        for (at, reason) in [
+            ("iso/stdio/stdin", "its meta declares it consuming"),
+            ("iso/time/now", "its meta does not declare it blocking"),
+            ("iso/time/after/1/x", "the target declares no meta"),
+            ("iso/proc/outstanding/0/wait", "the target declares no meta"),
+            ("iso", "the target declares no meta"),
+        ] {
+            let err = iso
+                .write(&path!("watches"), watch(at, "t"))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("invalid argument: watches: {at} is not watchable: {reason}")
+            );
+        }
         for value in [
-            watch("services/kv/value", "t"),
-            watch("services/net/ready/read/more", "t"),
             watch("iso/server/requests", "t"),
             watch("iso/stdio/stdin", "t"),
             watch("iso/proc/outstanding/0/ready", "t"),
@@ -1919,7 +1982,12 @@ mod tests {
     #[tokio::test]
     async fn unrouted_targets_are_permission_denied() {
         let (cell, iso) = surface();
-        for at in ["services/net/ready", "services/net/conns/1/ready/read"] {
+        for at in [
+            "services/net/ready",
+            "services/net/conns/1/ready/read",
+            "services/kv/value",
+            "services/net/ready/read/more",
+        ] {
             let err = iso
                 .write(&path!("watches"), watch(at, "t"))
                 .await

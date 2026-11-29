@@ -121,8 +121,30 @@ The mailbox, stdin, a connection's received bytes and a listener's
 accepted connections are consuming; a clock, an entropy source or a
 readiness path is not (each read samples afresh). A path that is
 `blocking` and not `consuming` can be waited on without losing data,
-which is what an Isotope watch (`/iso/watches`, spec 09) requires: by
-convention such paths end in `ready` or `ready/{interest}`.
+which is what an Isotope watch (`/iso/watches`, spec 09) requires — and
+exactly what it checks: Featherweight reads the target's descriptor
+through the Block's namespace at `<mount>/meta/<rest>` and arms the
+watch only when it says `blocking: true` and `consuming: false`. A store
+with no meta lens (its `meta` does not read as a map), or no descriptor
+at the path, cannot be watched; a path named `ready` that declares
+itself consuming is refused, and a path named anything at all that
+declares itself blocking and non-consuming is watchable. By convention
+readiness paths end in `ready` or `ready/{interest}`, and declare it.
+
+## The `template` Attribute
+
+A descriptor may name the **template** it describes:
+
+```json
+{"blocking": true, "consuming": false, "class": "input", "template": "tcp/conns/{id}/ready/read"}
+```
+
+Naming it is a promise: every path the template matches has this
+descriptor. A runtime that consults descriptors per operation caches on
+it — Featherweight keeps one descriptor per mount and template shape,
+reusing it for every path that differs only in canonical decimal
+components (`tcp/conns/3/…`, `tcp/conns/4/…`) where the template has a
+placeholder. A descriptor without `template` is read again each time.
 
 ## The `class` Attribute
 
@@ -142,12 +164,22 @@ what its characteristic operation means to a recording.
 - `observation`: looking without touching; outside the recording (no
   store declares this today — see spec 12 for the proof obligation).
 
-The class describes the path, not a promise of the runtime: a runtime
-that records every boundary operation uniformly (Featherweight's does)
-records both `input` answers and `effect` acknowledgements and needs no
-per-path hook. The class is for tools and readers — and for any runtime
-that records selectively. `structfs-net` serves it on every template of
-the network profile (Isotope spec 15).
+The class is load-bearing: the store declares, the recording runtime
+obeys (spec 12, *Classes Declared by Stores*). Featherweight reads the
+class of every operation a transcribed Block makes on a host-store mount
+(through the Block's namespace, cached by `template`) and records:
+
+- `observation` — nothing; the operation is served live, under replay
+  too, so it needs its mount mounted then (a replay stand-in should
+  declare the same descriptors and refuse the rest);
+- `effect` — a write's acknowledgement and payload digest, and its
+  payload only when asked (`RuntimeConfig::with_effect_payloads`,
+  `fw --record-effects`); reads are recorded whole;
+- `input`, or no class — everything, as before.
+
+A path that declares no class costs nothing new: it is recorded whole,
+as every operation was before classes were read. `structfs-net` serves
+the class on every template of the network profile (Isotope spec 15).
 
 ## Open Questions
 

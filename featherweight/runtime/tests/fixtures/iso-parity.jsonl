@@ -40,10 +40,10 @@
 {"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/watches"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"watches: expected {path, tag}"}},"op":"write","path":"iso/watches","wrote":"92a337913d030e9a"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"watches: missing path"}},"op":"write","path":"iso/watches","wrote":"a622270bf55c88f5"}
-{"answer":{"failed":{"kind":"invalid_argument","message":"watches: iso/stdio/stdin is not watchable: a watch target ends in `ready` or `ready/{interest}`, or is iso/time/after/{ms}"}},"op":"write","path":"iso/watches","wrote":"351581dbd6abfb7d"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"watches: iso/stdio/stdin is not watchable: its meta declares it consuming"}},"op":"write","path":"iso/watches","wrote":"351581dbd6abfb7d"}
 {"answer":{"failed":{"kind":"permission_denied","message":"path is not wired into this namespace: services/net/ready"}},"op":"write","path":"iso/watches","wrote":"7e5425fefe672d15"}
 {"answer":{"failed":{"kind":"permission_denied","message":"path is not wired into this namespace: services/net/conns/1/ready/read"}},"op":"write","path":"iso/watches","wrote":"be507c26bf9c8ac0"}
-{"answer":{"failed":{"kind":"invalid_argument","message":"watches: services/kv/value is not watchable: a watch target ends in `ready` or `ready/{interest}`, or is iso/time/after/{ms}"}},"op":"write","path":"iso/watches","wrote":"e10198de872bded1"}
+{"answer":{"failed":{"kind":"permission_denied","message":"path is not wired into this namespace: services/kv/value"}},"op":"write","path":"iso/watches","wrote":"e10198de872bded1"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"time/after: bad duration"}},"op":"write","path":"iso/watches","wrote":"ec68a2345722f87b"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"time/after: duration exceeds 9223372036854 ms"}},"op":"write","path":"iso/watches","wrote":"888f9d93df1c63d5"}
 {"answer":{"wrote":"iso/watches/1"},"op":"write","path":"iso/watches","wrote":"354cf939f147a0fe"}

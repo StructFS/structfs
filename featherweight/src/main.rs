@@ -123,6 +123,13 @@ struct Modes {
     #[arg(long, value_name = "DIR", global = true, conflicts_with_all = ["replay", "seek"])]
     record: Option<PathBuf>,
 
+    /// With --record: keep each effect write's payload on the transcript,
+    /// for inspection — stdout, logs, responses, and every path whose
+    /// store declares `class: effect` (by default only its digest). Replay
+    /// ignores kept payloads.
+    #[arg(long, global = true, requires = "record")]
+    record_effects: bool,
+
     /// Answer every boundary operation from the transcripts in DIR; the
     /// live world is never consulted.
     #[arg(long, value_name = "DIR", global = true, conflicts_with = "seek")]
@@ -300,6 +307,7 @@ fn main() {
         .unwrap_or_else(|e| failure(format!("cannot start the async runtime: {e}")));
     let mut config = RuntimeConfig::new(rt.handle().clone())
         .with_transcripts(transcripts)
+        .with_effect_payloads(modes.record_effects)
         .with_determinism(determinism);
     // `$net`: the live network, or — when the transcript is the world —
     // nothing at all (no switch, no host sockets, no published ports).

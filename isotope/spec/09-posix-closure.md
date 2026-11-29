@@ -109,16 +109,28 @@ Block's own namespace, and the runtime reads it **through that
 namespace**: the same routing, the same grants, the same admission as a
 direct read, so a watch carries exactly the authority a read would.
 
-- **Targets.** A watch waits on a path whose `meta` descriptor (below)
-  would say `blocking: true, consuming: false`. Because a wired or
-  granted store's descriptors cannot be consulted cheaply at arm time,
-  the rule is by convention: `P`'s final component is `ready`, or its
-  last two are `ready/{interest}` (`ready/read`, `ready/write`, ...), or
-  `P` is `iso/time/after/{ms}`. Stores serve readiness at such paths —
-  reads that park until some other, non-parking operation would succeed,
-  and take nothing away. Any other `P` (including every other `iso/`
-  path) is `invalid_argument`; an unwired `P` is `forbidden`, as the read
-  would be. Both refusals happen at arm time.
+- **Targets.** A watch waits on a path whose own `meta` descriptor
+  (below) says `blocking: true` and `consuming: false` — the store
+  declares, the runtime obeys, and the path's name plays no part. For
+  `iso/` paths the descriptor is the surface's own (`/iso/meta`:
+  `time/after/{ms}`, and with `spawn` granted the proc waits). For a
+  wired or granted mount the runtime reads it through the Block's
+  namespace at `<mount>/meta/<rest>` (the meta lens of
+  `docs/patterns/meta.md`), with the same routing and authority as the
+  watch itself. Refusals happen at arm time, in this order: an unwired
+  `P` is `forbidden`, as the read would be; a `P` whose mount serves no
+  meta lens, or whose lens describes nothing there, is
+  `invalid_argument` ("the target declares no meta"); a descriptor that
+  does not say `blocking: true` ("does not declare it blocking") or says
+  `consuming: true` ("declares it consuming") is `invalid_argument`. By
+  convention stores serve readiness at `ready` and `ready/{interest}`
+  paths — reads that park until some other, non-parking operation would
+  succeed, and take nothing away — and declare them so; a `ready` path
+  that declared itself consuming would be refused. A runtime may cache a
+  mount's descriptors; one that names its `template` covers every path
+  differing from it only in canonical decimal ids. A seek's handoff
+  re-arms the prefix's watches without consulting descriptors again:
+  each was accepted when it was armed.
 - **One-shot.** A watch fires at most once: when the read returns a
   value its `ready` event is delivered and the id is gone. When the read
   fails the event carries `error`; when it answers absent — the target
@@ -261,7 +273,8 @@ so that a later read cannot see what this one returned: the mailbox
 (`server/requests` and its `pending` drain), `stdio/stdin`, and in
 granted stores things like a connection's `rx/{max}` or a listener's
 `accept`. Clock and entropy reads sample afresh and are not consuming. A
-path that is blocking and not consuming is what a watch can wait on. See
+path that is blocking and not consuming is what a watch can wait on —
+exactly those paths, by their descriptors, wherever they live. See
 `docs/patterns/meta.md`.
 
 ## Byte Streams

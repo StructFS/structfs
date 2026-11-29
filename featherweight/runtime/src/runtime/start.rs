@@ -187,9 +187,12 @@ impl TranscriptSource {
         key: &str,
         sources: &crate::determinism::IsoSources,
         wiring: &WiringTable,
+        effect_payloads: bool,
     ) -> std::result::Result<BlockTranscript, String> {
         match self {
-            TranscriptSource::Record(store) => Ok(BlockTranscript::recording(store)),
+            TranscriptSource::Record(store) => {
+                Ok(BlockTranscript::recording(store, effect_payloads))
+            }
             TranscriptSource::Replay(store) => BlockTranscript::replaying(store)
                 .await
                 .map_err(|e| format!("transcript for block '{key}': {e}")),
@@ -250,7 +253,12 @@ async fn drive(
     let transcript = match transcript {
         Some(source) => Some(
             source
-                .open(&block.transcript_key, &iso.sources, &block.wiring)
+                .open(
+                    &block.transcript_key,
+                    &iso.sources,
+                    &block.wiring,
+                    ctx.effect_payloads,
+                )
                 .await?,
         ),
         None => None,

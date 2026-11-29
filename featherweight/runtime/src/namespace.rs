@@ -13,6 +13,7 @@ use structfs_core_store::{path, Error, Path, Reader, Record, Shared, Store, Valu
 
 use crate::block::{BlockCell, BlockView};
 use crate::iso::IsoSurface;
+use crate::meta::{Class, MetaLens};
 use crate::runtime::RtCtx;
 use crate::session::SessionLog;
 use crate::transcript::BlockTranscript;
@@ -376,6 +377,20 @@ impl WiringTable {
         }
     }
 
+    /// Whether `path` routes to a host store, through any grants — not to
+    /// another block, whose meta lens would be a request the peer must
+    /// serve (an input on its own transcript, and one a replaying peer
+    /// never answers).
+    pub(crate) fn routes_to_host(&self, path: &Path) -> bool {
+        let Some((mut target, ..)) = self.resolve(path) else {
+            return false;
+        };
+        while let Target::Store(HostStore(HostInner::Grant(grant))) = target {
+            target = &grant.target;
+        }
+        matches!(target, Target::Store(_))
+    }
+
     /// Every resumable mount, once each.
     fn resumes(&self) -> Vec<Arc<dyn SeekResume>> {
         let mut found: Vec<Arc<dyn SeekResume>> = Vec::new();
@@ -440,9 +455,12 @@ pub struct Namespace {
     iso: Arc<IsoSurface>,
     wiring: Arc<WiringTable>,
     routed: structfs_service::Client,
+    /// The mounts' meta lenses, shared with the iso surface's watches.
+    meta: Arc<MetaLens>,
     cell: Arc<BlockCell>,
     /// Transcripts (spec 12): every operation through this namespace is
-    /// recorded to, or answered from, the block's transcript.
+    /// recorded to, or answered from, the block's transcript — by its
+    /// path's determinism class.
     transcript: Option<BlockTranscript>,
     /// The session log (spec 12): a forensic witness of every
     /// operation's arrival order across the assembly. Observation-class:
@@ -478,12 +496,14 @@ impl Namespace {
             .expect("deduplicated wiring")
             .client();
         // Watches read through this same routing (spec 09): a watch has
-        // exactly the authority a direct read of its path would.
-        iso.attach_watch_route(crate::iso::WatchRoute {
-            client: routed.clone(),
-            context: route_context(&ctx),
-            wiring: wiring.clone(),
-        });
+        // exactly the authority a direct read of its path would. Meta
+        // lenses are read through it too.
+        let meta = Arc::new(MetaLens::new(
+            routed.clone(),
+            route_context(&ctx),
+            wiring.clone(),
+        ));
+        iso.attach_watch_route(meta.clone());
         let prefix_arms = transcript
             .as_ref()
             .is_some_and(BlockTranscript::hands_off)
@@ -493,6 +513,7 @@ impl Namespace {
             iso,
             wiring,
             routed,
+            meta,
             cell,
             transcript,
             session,
@@ -590,6 +611,42 @@ impl Namespace {
         }
     }
 
+    /// The determinism class (spec 12) that governs how the transcript
+    /// treats an operation on `at`, when one is declared: the spec 12
+    /// defaults beneath `iso/`, and beneath a mount routed to a host store,
+    /// the `class` its meta lens declares (read through this namespace —
+    /// live, under replay too). `None` — record whole, as an input — when
+    /// no transcript classifies (none is kept, or a seek handed off), when
+    /// the path routes to another block, or when the mount declares no
+    /// class there. A mount not wired under replay declares nothing, so
+    /// its operations are answered from the transcript, and an
+    /// `observation` — which has no entry — fails as a divergence; a
+    /// stand-in that declares the mount's descriptors and refuses the rest
+    /// (`fw --replay`'s `$net`) makes it fail as unmounted instead.
+    async fn class_of(&self, at: &Path) -> Option<Class> {
+        if !self.transcript.as_ref()?.classifies() || at.is_empty() {
+            return None;
+        }
+        if &at[0] == "iso" {
+            return crate::meta::iso_class(&at.slice(1, at.len()));
+        }
+        if !self.wiring.routes_to_host(at) {
+            return None;
+        }
+        self.meta.describe(at).await?.class
+    }
+
+    /// An `observation` operation's witness: on the session timeline, on
+    /// no transcript.
+    async fn witness_observation(&self, op: &str, at: &Path, outcome: String) {
+        if let Some(session) = &self.session {
+            session
+                .log
+                .witness_observation(&session.block, op, at, outcome)
+                .await;
+        }
+    }
+
     /// Under simulation, every boundary operation is a seeded
     /// interleaving point: yield the turn and let the schedule decide
     /// who runs next. A no-op outside simulation — the performance path
@@ -645,6 +702,17 @@ impl Namespace {
 impl structfs_core_store::AsyncReader for Namespace {
     async fn read_async(&mut self, from: &Path) -> Result<Option<Record>, Error> {
         self.hand_off_if_ready().await;
+        if self.class_of(from).await == Some(Class::Observation) {
+            // Outside the recording: served live, recorded or replayed.
+            let result = match self.ctx.execution_scope() {
+                Some(scope) => scope.run(self.read_live(from)).await,
+                None => self.read_live(from).await,
+            };
+            self.witness_observation("read", from, crate::session::read_outcome(&result))
+                .await;
+            self.sim_yield().await;
+            return result;
+        }
         let entry = self.transcript.as_ref().and_then(BlockTranscript::position);
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
@@ -681,13 +749,32 @@ impl structfs_core_store::AsyncReader for Namespace {
 #[async_trait::async_trait]
 impl structfs_core_store::AsyncWriter for Namespace {
     async fn write_async(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
-        // The digest is computed before dispatch (write_live consumes the
-        // record) and only when a transcript will use it.
+        self.hand_off_if_ready().await;
+        let class = self.class_of(to).await;
+        if class == Some(Class::Observation) {
+            // Outside the recording: served live, recorded or replayed.
+            let result = match self.ctx.execution_scope() {
+                Some(scope) => scope.run(self.write_live(to, data)).await,
+                None => self.write_live(to, data).await,
+            };
+            self.witness_observation("write", to, crate::session::write_outcome(&result))
+                .await;
+            self.sim_yield().await;
+            return result;
+        }
+        // The digest (and a kept effect payload) are taken before dispatch
+        // (write_live consumes the record), and only when a transcript
+        // will use them.
         let wrote = self
             .transcript
             .as_ref()
             .and_then(|_| crate::transcript::digest(&data));
-        self.hand_off_if_ready().await;
+        let payload = (class == Some(Class::Effect)
+            && self
+                .transcript
+                .as_ref()
+                .is_some_and(BlockTranscript::keeps_effect_payloads))
+        .then(|| data.clone());
         let entry = self.transcript.as_ref().and_then(BlockTranscript::position);
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
@@ -719,7 +806,7 @@ impl structfs_core_store::AsyncWriter for Namespace {
             None => self.write_live(to, data).await,
         };
         if let Some(transcript) = &mut self.transcript {
-            transcript.record_write(to, wrote, &result).await?;
+            transcript.record_write(to, wrote, payload, &result).await?;
         }
         self.witness("write", to, crate::session::write_outcome(&result), entry)
             .await;

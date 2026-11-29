@@ -38,6 +38,13 @@
 //! log (what the tests use), or anything else. The on-disk
 //! representation is the store's business, never the runtime's.
 //!
+//! What is recorded follows each path's determinism class, as the store
+//! declares it (spec 12, *Classes Declared by Stores*; `crate::meta`): an
+//! `observation` is never recorded and is served live, recorded or
+//! replayed; an `effect` write records its acknowledgement and digest, its
+//! payload ([`TranscriptEntry::payload`]) only when effect payloads are
+//! kept; an `input`, or a path that declares no class, is recorded whole.
+//!
 //! Transcription is a mode, not a mandate: with
 //! [`TranscriptMode::Off`] (the default) nothing here runs and no
 //! obligations apply.
@@ -128,6 +135,11 @@ pub struct TranscriptEntry {
     /// the digest is enough to catch the lie).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<String>,
+    /// For `effect` writes recorded with effect payloads kept
+    /// ([`crate::RuntimeConfig::with_effect_payloads`]): the payload, for
+    /// inspection. Replay never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Record>,
 }
 
 /// The write-payload digest: fnv1a-64 over the record's canonical JSON,
@@ -275,6 +287,8 @@ pub(crate) enum BlockTranscript {
         log: HostStore,
         /// Entries appended so far — the next entry's index.
         appended: u64,
+        /// Keep `effect` writes' payloads on the transcript.
+        effect_payloads: bool,
     },
     Replaying {
         entries: VecDeque<TranscriptEntry>,
@@ -303,8 +317,31 @@ pub(crate) struct PreambleProfile {
 }
 
 impl BlockTranscript {
-    pub(crate) fn recording(log: HostStore) -> Self {
-        BlockTranscript::Recording { log, appended: 0 }
+    /// Record to `log`, keeping `effect` writes' payloads when
+    /// `effect_payloads` (otherwise only their digests).
+    pub(crate) fn recording(log: HostStore, effect_payloads: bool) -> Self {
+        BlockTranscript::Recording {
+            log,
+            appended: 0,
+            effect_payloads,
+        }
+    }
+
+    /// Whether operations are classified at all: while recording, or
+    /// replaying (a seek's prefix included) — never once handed off.
+    pub(crate) fn classifies(&self) -> bool {
+        !matches!(self, BlockTranscript::HandedOff)
+    }
+
+    /// Whether an `effect` write's payload goes on the transcript.
+    pub(crate) fn keeps_effect_payloads(&self) -> bool {
+        matches!(
+            self,
+            BlockTranscript::Recording {
+                effect_payloads: true,
+                ..
+            }
+        )
     }
 
     /// The index the next operation will occupy (recording) or consume
@@ -450,8 +487,9 @@ impl BlockTranscript {
         at: &Path,
         answer: TranscriptAnswer,
         wrote: Option<String>,
+        payload: Option<Record>,
     ) -> Result<(), Error> {
-        let BlockTranscript::Recording { log, appended } = self else {
+        let BlockTranscript::Recording { log, appended, .. } = self else {
             return Ok(());
         };
         let entry = TranscriptEntry {
@@ -459,6 +497,7 @@ impl BlockTranscript {
             path: at.clone(),
             answer,
             wrote,
+            payload,
         };
         log.write(&path!("append"), Record::parsed(to_value(&entry)?))
             .await?;
@@ -476,20 +515,23 @@ impl BlockTranscript {
             Ok(None) => TranscriptAnswer::Absent,
             Err(error) => TranscriptAnswer::Failed(error_to_transcript(error)),
         };
-        self.record("read", at, answer, None).await
+        self.record("read", at, answer, None, None).await
     }
 
+    /// Append a write: its acknowledgement, the payload's digest, and —
+    /// for an `effect` write with effect payloads kept — the payload.
     pub(crate) async fn record_write(
         &mut self,
         at: &Path,
         wrote: Option<String>,
+        payload: Option<Record>,
         result: &Result<Path, Error>,
     ) -> Result<(), Error> {
         let answer = match result {
             Ok(path) => TranscriptAnswer::Wrote(path.clone()),
             Err(error) => TranscriptAnswer::Failed(error_to_transcript(error)),
         };
-        self.record("write", at, answer, wrote).await
+        self.record("write", at, answer, wrote, payload).await
     }
 
     /// The next entry, checked against what the block actually asked.
@@ -564,6 +606,7 @@ mod tests {
             path: path!("iso/time/now"),
             answer,
             wrote: None,
+            payload: Some(Record::parsed(Value::Bytes(vec![1, 2]))),
         };
         let value = to_value(&entry).unwrap();
         let reread = from_value::<TranscriptEntry>(value.clone()).unwrap();
@@ -609,7 +652,8 @@ mod tests {
     #[tokio::test]
     async fn record_then_replay_answers_in_order() {
         let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
-        let mut transcript = BlockTranscript::recording(log.clone());
+        let mut transcript = BlockTranscript::recording(log.clone(), true);
+        assert!(transcript.keeps_effect_payloads() && transcript.classifies());
         transcript
             .record_read(
                 &path!("iso/random/uuid"),
@@ -621,10 +665,17 @@ mod tests {
             .record_write(
                 &path!("services/kv/greeting"),
                 digest(&Record::parsed(Value::from("hello"))),
+                Some(Record::parsed(Value::from("hello"))),
                 &Ok(path!("greeting")),
             )
             .await
             .unwrap();
+        // The kept payload is on the transcript, for inspection only.
+        let kept = from_value::<TranscriptEntry>(read_log(&log).await.unwrap()[1].clone()).unwrap();
+        assert_eq!(
+            kept.payload.and_then(|p| p.as_value().cloned()),
+            Some(Value::from("hello"))
+        );
         transcript
             .record_read(
                 &path!("services/nothing"),
@@ -673,6 +724,7 @@ mod tests {
             path: Path::parse(at).unwrap(),
             answer: TranscriptAnswer::Found(Record::parsed(Value::Null)),
             wrote: None,
+            payload: None,
         };
         let entries = [
             found("iso/time/after/99999999999999999999"),
@@ -699,7 +751,8 @@ mod tests {
     #[tokio::test]
     async fn divergence_and_exhaustion_fail_loudly() {
         let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
-        let mut transcript = BlockTranscript::recording(log.clone());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        assert!(!transcript.keeps_effect_payloads());
         transcript
             .record_read(&path!("iso/time/now"), &Ok(None))
             .await

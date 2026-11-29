@@ -72,11 +72,14 @@ either host: the seeded probe's recording here is byte-identical to
   (idempotent, canonical ids only), one-shot `{"op":"ready", path, tag}`
   events from `iso/server/requests`, the same refusal messages — for the
   one kind of target this host can wait on, `iso/time/after/{ms}`
-  (wall-clock, seeded or not, as natively). The mailbox delivers a watch
+  (wall-clock, seeded or not, as natively). As natively, an `iso/` target
+  is watchable when this host's own `iso/meta` descriptor for it says
+  `blocking` and not `consuming`; others are `invalid_argument` naming
+  the reason. The mailbox delivers a watch
   whose deadline has passed before any request, and otherwise parks no
   longer than the next deadline (a custom `mailbox` is passed the
   timeout; the worker's channel waits with it). This host wires no
-  mounts, so every other `ready` target is unwired (`permission_denied`)
+  mounts, so every target outside `iso/` is unwired (`permission_denied`)
   at arm time and no watch can fail later; nor does it keep an event
   budget, so an arm is never `unavailable`.
 - No network. The network profile (spec 15) is a granted store; this

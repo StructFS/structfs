@@ -123,7 +123,8 @@ change observable behaviour.
   spec 15) — TCP and UDP as a granted store (`tcp/listen`, `tcp/connect`,
   `tcp/listeners/{id}`, `tcp/conns/{id}/{rx/{max},tx,shutdown,ready/*,options/*}`,
   `udp/bind`, `udp/sockets/{id}/{recv,send,ready/*}`, `resolve`,
-  `interfaces`, `docs`, `meta` with `class` per template); nothing parks
+  `interfaces`, `docs`, `meta` with `class` and `template` per template,
+  and `read_meta` for stand-ins that serve only the descriptors); nothing parks
   except `ready` paths. Providers `MemoryNetwork` (deterministic reference),
   `Switch`/`SwitchEndpoint` (one network per assembly, endpoints by block
   name), `Edge`/`EdgeConfig` (feature `edge`: host sockets through Tokio),
@@ -190,8 +191,13 @@ change observable behaviour.
   `config`, `failure`, `serialization`, `hash`, `env`, `args`, `stdio` or
   `spawn`, also ignored before, is now refused.
 - featherweight-runtime: `iso/watches` (spec 09, *Watches*). `write
-  iso/watches {path, tag}` arms a one-shot watch on a `ready` /
-  `ready/{interest}` path (or `iso/time/after/{ms}`), read through the
+  iso/watches {path, tag}` arms a one-shot watch on any path whose own
+  descriptor says `blocking: true` and `consuming: false` — the `/iso`
+  surface's `meta` for `iso/` paths (`iso/time/after/{ms}`, proc waits),
+  the mount's meta lens at `<mount>/meta/<rest>` otherwise, cached per
+  mount by a descriptor's `template` — never by the path's name; a target
+  with no descriptor, or one that does not declare it watchable, is
+  `InvalidArgument` naming the reason. The watch reads through the
   block's own namespace; when the read returns the mailbox delivers
   `{"op": "ready", tag, path}` (`BlockEvent::Ready`,
   `protocol::EventEnvelope::Ready`), with `error` if it failed. Arming
@@ -217,6 +223,19 @@ change observable behaviour.
   block holds, after resumable mounts reconcile, and numbers new ones past
   the prefix's; previously they were silently lost, and new ids restarted
   at 0.
+- featherweight-runtime: determinism classes are load-bearing (spec 12,
+  *Classes Declared by Stores*). A transcribed block's operations on a
+  host-store mount are recorded by the `class` its meta lens declares,
+  read through the block's namespace (one `<mount>/meta` probe per mount,
+  descriptors cached by `template`): `observation` is off the transcript
+  and served live under replay too (session-log entries carry
+  `observation: true`, and seek horizons skip them); `effect` writes
+  record their acknowledgement and digest, and their payload
+  (`TranscriptEntry::payload`) only with
+  `RuntimeConfig::with_effect_payloads` — which also keeps the `/iso`
+  effects' payloads (stdout, logs, responses); `input` or no class is
+  recorded whole. Operations routed to another block, and `/iso`, keep
+  the spec 12 defaults. Untranscribed runs read no descriptors.
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),
@@ -231,7 +250,9 @@ change observable behaviour.
   [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` (ADDR defaults to 127.0.0.1, BLOCK to
   the public block) and `--allow-connect [BLOCK=]HOST:PORT` set each block's
   policy; with neither, blocks reach only each other. `--replay` mounts the
-  network unmounted (no sockets, no published ports); `--seek` hands off
+  network unmounted (no sockets, no published ports; only the profile's
+  `meta` descriptors are served, so the replay classifies as the recording
+  did); `--record-effects` keeps effect payloads on the transcripts; `--seek` hands off
   with spec 15's rule. `--memory-limit BYTES` (K/M/G suffixes) raises the
   per-store linear-memory ceiling of both wasm bindings from 64 MiB. Each
   block's switch endpoint is keyed by its path and scoped to its assembly

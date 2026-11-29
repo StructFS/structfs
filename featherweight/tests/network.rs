@@ -191,7 +191,15 @@ impl NativeBlock for Client {
 }
 
 fn runtime(seen: &Seen, mode: TranscriptMode) -> Runtime {
-    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current()).with_transcripts(mode);
+    runtime_with(seen, mode, false)
+}
+
+/// [`runtime`], keeping effect payloads on recorded transcripts when
+/// `effect_payloads`.
+fn runtime_with(seen: &Seen, mode: TranscriptMode, effect_payloads: bool) -> Runtime {
+    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current())
+        .with_transcripts(mode)
+        .with_effect_payloads(effect_payloads);
     for name in [
         "echo",
         "client",
@@ -258,6 +266,31 @@ fn transcripts() -> Arc<TranscriptProvider> {
     })
 }
 
+/// Transcripts as `fw --record` keeps them: one JSONL file per block in
+/// `dir`, so a recording's size is what lands on disk.
+fn file_transcripts(dir: &std::path::Path) -> Arc<TranscriptProvider> {
+    let dir = dir.to_path_buf();
+    Arc::new(move |name: &str| {
+        let file = dir.join(format!("{}.jsonl", name.replace('/', "_")));
+        Ok(host_store(LogStore::open(
+            structfs_json_store::JsonlFileBacking::new(file),
+        )?))
+    })
+}
+
+/// A recorded transcript's size: its entry count and its bytes on disk.
+async fn transcript_size(
+    provider: &Arc<TranscriptProvider>,
+    dir: &std::path::Path,
+    key: &str,
+) -> (usize, u64) {
+    let entries = featherweight_runtime::transcript::read_log(&provider(key).unwrap())
+        .await
+        .unwrap();
+    let file = dir.join(format!("{}.jsonl", key.replace('/', "_")));
+    (entries.len(), std::fs::metadata(file).unwrap().len())
+}
+
 /// A host port nothing listens on (bound, then released).
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
@@ -299,15 +332,16 @@ const SERVED: &str = r#"{
     "config": {"echo": {"port": 80, "conns": 1}}
 }"#;
 
-/// (a) A host TCP client reaches the block through the edge at its
-/// published port; (c) the recorded run replays with nothing mounted and
-/// the block sees exactly what it saw live.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_host_client_reaches_a_published_block_and_the_run_replays() {
+/// Record SERVED while a host TCP client sends `hello` through the edge at
+/// the published port, reads the echo and closes; what the block noted.
+async fn record_an_echo(provider: &Arc<TranscriptProvider>, effect_payloads: bool) -> Vec<String> {
     let port = free_port();
-    let provider = transcripts();
     let recorded: Seen = Arc::default();
-    let rt = runtime(&recorded, TranscriptMode::Record(provider.clone()));
+    let rt = runtime_with(
+        &recorded,
+        TranscriptMode::Record(provider.clone()),
+        effect_payloads,
+    );
     let def = AssemblyDef::from_str(SERVED).unwrap();
     let assembly = rt
         .instantiate(
@@ -352,9 +386,12 @@ async fn a_host_client_reaches_a_published_block_and_the_run_replays() {
             "eof"
         ]
     );
+    recorded
+}
 
-    // Replay: `$net` is unmounted (every operation would be refused), yet
-    // the block sees the same answers — the transcript is the world.
+/// Replay SERVED from `provider` with `$net` unmounted (every operation but
+/// its descriptors would be refused): the block must see what it saw live.
+async fn replay_the_echo(provider: Arc<TranscriptProvider>, recorded: &[String]) {
     let replayed: Seen = Arc::default();
     run(
         &runtime(&replayed, TranscriptMode::Replay(provider)),
@@ -363,6 +400,53 @@ async fn a_host_client_reaches_a_published_block_and_the_run_replays() {
     )
     .await;
     assert_eq!(*replayed.lock().unwrap(), recorded);
+}
+
+/// (a) A host TCP client reaches the block through the edge at its
+/// published port; (c) the recorded run replays with nothing mounted and
+/// the block sees exactly what it saw live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_host_client_reaches_a_published_block_and_the_run_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = file_transcripts(dir.path());
+    let recorded = record_an_echo(&provider, false).await;
+    let (entries, bytes) = transcript_size(&provider, dir.path(), "served/echo").await;
+    eprintln!("echo transcript: {entries} entries, {bytes} bytes");
+    // Effects (`listen`, `tx`, close) are acknowledged with a digest, never
+    // their payloads.
+    let log = featherweight_runtime::transcript::read_log(&provider("served/echo").unwrap())
+        .await
+        .unwrap();
+    assert!(log.iter().all(|entry| entry.get(&at("payload")).is_none()));
+    replay_the_echo(provider, &recorded).await;
+}
+
+/// With effect payloads kept, the network's `effect` writes (`tx`,
+/// `listen`) carry their payloads for inspection — and the run replays the
+/// same, since replay never reads them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kept_effect_payloads_are_for_inspection_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = file_transcripts(dir.path());
+    let recorded = record_an_echo(&provider, true).await;
+    let (entries, bytes) = transcript_size(&provider, dir.path(), "served/echo").await;
+    eprintln!("echo transcript with effect payloads: {entries} entries, {bytes} bytes");
+    let log = featherweight_runtime::transcript::read_log(&provider("served/echo").unwrap())
+        .await
+        .unwrap();
+    let payload = |path: &str| {
+        log.iter()
+            .find(|entry| entry.get(&at("path")) == Some(&Value::from(path)))
+            .and_then(|entry| entry.get(&at("payload/parsed")).cloned())
+    };
+    assert_eq!(
+        payload("services/network/tcp/conns/0/tx"),
+        Some(Value::Bytes(b"hello".to_vec()))
+    );
+    assert!(payload("services/network/tcp/listen").is_some());
+    // An input declares no payload to keep: the request read has none.
+    assert_eq!(payload("config/port"), None);
+    replay_the_echo(provider, &recorded).await;
 }
 
 /// (b) Two blocks of one assembly over the switch, by block name; the

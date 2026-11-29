@@ -155,12 +155,49 @@ interface ArmedWatch {
   deadline: number;
 }
 
-const notWatchable = (path: string): StoreError =>
+const notWatchable = (path: string, reason: string): StoreError =>
   new StoreError(
     status.INVALID_ARGUMENT,
-    `watches: ${path} is not watchable: a watch target ends in \`ready\` or ` +
-      "`ready/{interest}`, or is iso/time/after/{ms}",
+    `watches: ${path} is not watchable: ${reason}`,
   );
+
+/// This host's descriptor for `rel` (a path beneath `iso/`): its template's
+/// in `META`, a `{placeholder}` matching any one component.
+const describeIso = (
+  rel: string[],
+): { blocking: boolean; consuming: boolean } | undefined => {
+  for (const [template, descriptor] of Object.entries(META)) {
+    const parts = template.split("/");
+    if (
+      parts.length === rel.length &&
+      parts.every(
+        (part, i) =>
+          (part.length > 2 && part.startsWith("{") && part.endsWith("}")) ||
+          part === rel[i],
+      )
+    ) {
+      return descriptor;
+    }
+  }
+  return undefined;
+};
+
+/// Why a watch on `target` is refused, from its descriptor (as natively:
+/// watchable exactly when it says `blocking` and not `consuming`).
+const watchability = (
+  target: string,
+  descriptor: { blocking: boolean; consuming: boolean } | undefined,
+): void => {
+  if (descriptor === undefined) {
+    throw notWatchable(target, "the target declares no meta");
+  }
+  if (!descriptor.blocking) {
+    throw notWatchable(target, "its meta does not declare it blocking");
+  }
+  if (descriptor.consuming) {
+    throw notWatchable(target, "its meta declares it consuming");
+  }
+};
 
 /// The canonical decimal id `text` names, if any (`1`, never `01`).
 const idOf = (text: string): number | undefined =>
@@ -251,11 +288,12 @@ export class IsoStore implements HostStore {
     return id;
   }
 
-  /// `write iso/watches {path, tag}` (spec 09): validated as natively.
-  /// This host wires no mounts, so the only target it can wait on is
-  /// `iso/time/after/{ms}`; a `ready` path anywhere else is unwired
-  /// (`permission_denied`, as the read would be). No event budget is
-  /// kept here, so an arm is never `unavailable`.
+  /// `write iso/watches {path, tag}` (spec 09): validated as natively —
+  /// a target is watchable when its descriptor (this host's `iso/meta`)
+  /// says `blocking` and not `consuming`. This host wires no mounts, so
+  /// the only target it can wait on is `iso/time/after/{ms}`; any path
+  /// outside `iso/` is unwired (`permission_denied`, as the read would
+  /// be). No event budget is kept here, so an arm is never `unavailable`.
   private armWatch(value: StoreValue): string {
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
       throw new StoreError(status.INVALID_ARGUMENT, "watches: expected {path, tag}");
@@ -267,22 +305,19 @@ export class IsoStore implements HostStore {
     }
     const parts = at.split("/").filter((part) => part !== "");
     const target = parts.join("/");
-    const last = parts.length - 1;
-    let ms: bigint;
-    if (parts.length === 4 && target.startsWith("iso/time/after/")) {
-      if (!/^\d+$/.test(parts[3] ?? "")) {
-        throw new StoreError(status.INVALID_ARGUMENT, "time/after: bad duration");
-      }
-      ms = BigInt(parts[3] ?? "0");
-      if (ms > MAX_AFTER_MS) {
-        throw new StoreError(status.INVALID_ARGUMENT, AFTER_TOO_LONG);
-      }
-    } else if (parts[0] === "iso") {
-      throw notWatchable(target);
-    } else if (parts[last] === "ready" || parts[last - 1] === "ready") {
+    if (parts.length === 0) {
+      watchability(target, undefined);
+    } else if (parts[0] !== "iso") {
       throw unwired(target);
-    } else {
-      throw notWatchable(target);
+    }
+    watchability(target, describeIso(parts.slice(1)));
+    // The one blocking, non-consuming path this host serves.
+    if (!/^\d+$/.test(parts[3] ?? "")) {
+      throw new StoreError(status.INVALID_ARGUMENT, "time/after: bad duration");
+    }
+    const ms = BigInt(parts[3] ?? "0");
+    if (ms > MAX_AFTER_MS) {
+      throw new StoreError(status.INVALID_ARGUMENT, AFTER_TOO_LONG);
     }
     const id = this.nextWatch++;
     this.watches.set(id, {

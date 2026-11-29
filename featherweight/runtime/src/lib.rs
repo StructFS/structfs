@@ -82,6 +82,7 @@ pub mod determinism;
 mod error;
 pub(crate) mod hash;
 pub mod iso;
+pub(crate) mod meta;
 pub mod metering;
 pub mod namespace;
 pub mod native;
