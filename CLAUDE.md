@@ -230,6 +230,8 @@ These are the commands `scripts/quality_gates.sh` runs (the script adds
 cargo fmt --all
 cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 cargo test --workspace --all-features --locked
+# (featherweight/tests/kernel.rs builds a wasm guest, so the tests need
+#  `rustup target add wasm32-unknown-unknown`; the gate checks for it)
 
 # Run the REPL
 cargo run -p structfs-repl
