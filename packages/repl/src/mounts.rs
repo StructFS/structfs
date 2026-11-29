@@ -19,6 +19,7 @@ use structfs_http::{BackgroundHttpBrokerStore, HttpBrokerStore, HttpClientStore}
 use structfs_json_store::{BackedStore, JsonFileBacking, JsonlFileBacking, LogStore};
 use structfs_sys::SysStore;
 
+use crate::network_store::{NetworkConfig, NetworkStore};
 use crate::recording_store::RecordingStore;
 use crate::repl_docs_store::ReplDocsStore;
 use crate::store_context::RegisterStore;
@@ -64,6 +65,11 @@ pub enum MountConfig {
     /// read-only tree: the session log at `session`, each block's
     /// transcript at its assembly-scoped key.
     Recording { path: String },
+    /// The `structfs.network` profile (TCP/UDP as paths; see
+    /// [`NetworkStore`]): `{"type": "network"}` is an in-memory network
+    /// (optional `interfaces` and `names`); with `"edge": true` it is host
+    /// TCP/UDP behind a policy of `allow` and `publish` rules.
+    Network(NetworkConfig),
 }
 
 impl MountConfig {
@@ -90,6 +96,10 @@ impl MountConfig {
         (
             "recording",
             "A recorded run's directory, read-only: session timeline plus per-block transcripts",
+        ),
+        (
+            "network",
+            "TCP/UDP as paths: in-memory, or {\"edge\": true, \"allow\": [HOST:PORT], \"publish\": [{\"guest\": PORT, \"host\": ADDR:PORT}]} for host sockets",
         ),
     ];
 
@@ -192,6 +202,7 @@ impl StoreFactory for CoreReplStoreFactory {
             MountConfig::Registers => Box::new(RegisterStore::new()),
             MountConfig::Log { path } => Box::new(LogStore::open(JsonlFileBacking::new(path))?),
             MountConfig::Recording { path } => Box::new(RecordingStore::open(path)?),
+            MountConfig::Network(config) => Box::new(NetworkStore::new(config)?),
         })
     }
 
@@ -211,8 +222,8 @@ impl StoreFactory for CoreReplStoreFactory {
 /// |---|---|
 /// | `sys` (including the default `/ctx/sys`) | `SysStore::rooted(root)`: fs inside `root`, empty `env` and `proc/self/env`, read-only `proc/self/cwd` (see `structfs_sys::SysStore::rooted` for what it does not confine: pid, args, exe, clocks, randomness) |
 /// | `local`, `log`, `recording` | `path` is resolved by the rooted fs's own rule ([`structfs_sys::confine_path`]) — relative to `root`, or absolute only inside it — and must stay inside `root` after symlink resolution; anything else, including a path through a dangling symlink (creating through it would write wherever it points), is `PermissionDenied`. A path with a `..` component, or naming the root itself, is refused outright. Recordings never follow symlinks inside the directory. |
-/// | `http`, `httpbroker`, `backgroundhttpbroker` | `PermissionDenied`, unless [`with_network`](Self::with_network) allows them (then unconfined, as in [`CoreReplStoreFactory`]) |
-/// | `memory`, `repl`, `registers` | unchanged: they hold no host resources |
+/// | `http`, `httpbroker`, `backgroundhttpbroker`, `network` with `"edge": true` | `PermissionDenied`, unless [`with_network`](Self::with_network) allows them (then unconfined, as in [`CoreReplStoreFactory`]) |
+/// | `memory`, `repl`, `registers`, `network` (in-memory) | unchanged: they hold no host resources |
 ///
 /// Checks happen when a mount is created; another process that swaps a
 /// directory for a symlink afterwards is outside this guarantee, as for
@@ -254,8 +265,8 @@ impl ConfinedReplStoreFactory {
         })
     }
 
-    /// Allow (`true`) or refuse (`false`, the default) the `http` and broker
-    /// mount types. Allowed, they are as unconfined as in
+    /// Allow (`true`) or refuse (`false`, the default) the `http`, broker
+    /// and edge `network` mount types. Allowed, they are as unconfined as in
     /// [`CoreReplStoreFactory`].
     pub fn with_network(mut self, network: bool) -> Self {
         self.network = network;
@@ -276,6 +287,7 @@ impl ConfinedReplStoreFactory {
                 MountConfig::Http { .. }
                     | MountConfig::HttpBroker
                     | MountConfig::BackgroundHttpBroker
+                    | MountConfig::Network(NetworkConfig { edge: true, .. })
             )
     }
 
@@ -419,6 +431,53 @@ mod tests {
     }
 
     #[test]
+    fn network_configs_round_trip_and_refuse_unknown_fields() {
+        let json = |text: &str| {
+            structfs_serde_store::json_to_value(serde_json::from_str(text).unwrap()).unwrap()
+        };
+        let memory = MountConfig::from_value(tagged(&[("type", "network")])).unwrap();
+        assert_eq!(memory, MountConfig::Network(NetworkConfig::memory()));
+        assert_eq!(memory.to_value().unwrap(), tagged(&[("type", "network")]));
+        assert!(names_in_types().contains(&"network"));
+
+        let edge = json(
+            r#"{"type": "network", "edge": true, "allow": ["*:443"],
+                "publish": [{"guest": 80, "host": "127.0.0.1:8080"}]}"#,
+        );
+        let config = MountConfig::from_value(edge.clone()).unwrap();
+        assert_eq!(
+            config,
+            MountConfig::Network(
+                NetworkConfig::edge()
+                    .allow("*:443")
+                    .publish(80, "127.0.0.1:8080")
+            )
+        );
+        assert_eq!(config.to_value().unwrap(), edge);
+
+        let scripted = json(
+            r#"{"type": "network", "interfaces": {"eth0": ["10.0.0.2"]},
+                "names": {"web": ["10.0.0.2"]}}"#,
+        );
+        let config = MountConfig::from_value(scripted.clone()).unwrap();
+        assert_eq!(config.to_value().unwrap(), scripted);
+
+        // A misspelt policy rule is an error, not an empty policy.
+        for bad in [
+            r#"{"type": "network", "edge": true, "alow": ["*:*"]}"#,
+            r#"{"type": "network", "edge": true, "publish": [{"guest": 80, "hots": "x"}]}"#,
+            r#"{"type": "network", "edge": true, "publish": [{"guest": 70000, "host": "a:1"}]}"#,
+        ] {
+            let err = MountConfig::from_value(json(bad)).unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument { .. }), "{bad}: {err}");
+        }
+    }
+
+    fn names_in_types() -> Vec<&'static str> {
+        MountConfig::TYPES.iter().map(|(n, _)| *n).collect()
+    }
+
+    #[test]
     fn malformed_configs_are_invalid_argument() {
         for bad in [
             Value::from("not a map"),
@@ -506,6 +565,8 @@ mod tests {
             MountConfig::Sys,
             MountConfig::Repl,
             MountConfig::Registers,
+            MountConfig::Network(NetworkConfig::memory()),
+            MountConfig::Network(NetworkConfig::edge()),
         ] {
             assert!(CoreReplStoreFactory.create(&config).is_ok(), "{config:?}");
         }

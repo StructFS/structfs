@@ -17,7 +17,7 @@ use crate::store_context::StoreContext;
 /// [`StoreContext::confined`] with a
 /// [`ConfinedReplStoreFactory`](crate::ConfinedReplStoreFactory): confining
 /// only `sys` is not enough, since `ctx/mounts` can mount `local`, `log`,
-/// `recording` (host paths) and `http` stores.
+/// `recording` (host paths), `http` and edge `network` stores.
 pub struct ReplCore<F: StoreFactory = CoreReplStoreFactory> {
     ctx: StoreContext<F>,
 }
@@ -283,6 +283,72 @@ mod tests {
             )),
             CommandResult::Ok { .. }
         ));
+    }
+
+    #[test]
+    fn a_memory_network_is_driven_from_the_repl() {
+        let mut core = ReplCore::new();
+        let mut host = TestHost::new();
+        host.queue_inputs([
+            "write /ctx/mounts/net {\"type\": \"network\"}",
+            "@l write /net/tcp/listen {\"port\": 7}",
+            "@c write /net/tcp/connect {\"to\": \"127.0.0.1:7\"}",
+            "read *@l/ready",
+            "@a read *@l/accept",
+            "read @l",
+            "read @c",
+            "read @a",
+            "write *@c/tx \"hello\"",
+            // The accepted connection is tcp/conns/1 (ids count up per view).
+            "read /net/tcp/conns/1/rx/64",
+            "write *@c null",
+            "read /net/tcp/conns/1/rx/64",
+            "read /net/tcp/conns/1/state",
+            // The network's docs are a help topic.
+            "read /ctx/help/net/title",
+            "help net",
+            "write /ctx/mounts/net null",
+            "exit",
+        ]);
+        assert_eq!(core.run(&mut host).unwrap(), ExitReason::UserExit);
+        assert!(host.errors().is_empty(), "{:?}", host.errors());
+        let text = crate::commands::strip_ansi_codes(&host.output_text());
+        // Handles come back as paths under the mount.
+        assert!(text.contains("/net/tcp/listeners/0"), "{text}");
+        assert!(text.contains("/net/tcp/conns/0"), "{text}");
+        assert!(text.contains("tcp/conns/1"), "{text}");
+        // The bytes arrived, then EOF after the close.
+        let hello =
+            crate::commands::format_ir_value(&structfs_core_store::Value::Bytes(b"hello".to_vec()));
+        assert!(text.contains(&hello), "{text}");
+        assert!(text.contains("peer_closed"), "{text}");
+        assert!(text.contains("structfs.network"), "{text}");
+        assert!(text.contains("tcp/listen"), "{text}");
+    }
+
+    #[test]
+    fn a_confined_repl_refuses_the_edge_but_mounts_a_memory_network() {
+        let root = tempfile::tempdir().unwrap();
+        let factory = crate::ConfinedReplStoreFactory::new(root.path()).unwrap();
+        let mut core = ReplCore::with_context(StoreContext::confined(factory));
+        let mut host = TestHost::new();
+        host.queue_inputs([
+            "write /ctx/mounts/edge {\"type\": \"network\", \"edge\": true, \"allow\": [\"*:443\"]}",
+            "write /ctx/mounts/net {\"type\": \"network\"}",
+            "write /net/tcp/listen {\"port\": 80}",
+            "exit",
+        ]);
+        assert_eq!(core.run(&mut host).unwrap(), ExitReason::UserExit);
+        let errors = host.errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("ermission"), "{errors:?}");
+        let text = crate::commands::strip_ansi_codes(&host.output_text());
+        assert!(text.contains("/net/tcp/listeners/0"), "{text}");
+
+        let allowed = crate::ConfinedReplStoreFactory::new(root.path())
+            .unwrap()
+            .with_network(true);
+        assert!(allowed.permits(&crate::MountConfig::Network(crate::NetworkConfig::edge())));
     }
 
     #[test]

@@ -15,7 +15,9 @@
 //!
 //! ## Features
 //!
-//! - Mount in-memory, JSON-file, HTTP, log and recording stores
+//! - Mount in-memory, JSON-file, HTTP, log and recording stores, and the
+//!   `structfs.network` profile (an in-memory network, or host TCP/UDP
+//!   behind a policy)
 //! - Read and write JSON data at any path, and list children with `ls`
 //! - Tab completion for commands
 //! - Syntax highlighting for JSON input
@@ -45,6 +47,7 @@ pub mod highlighter;
 pub mod host;
 pub mod io;
 pub mod mounts;
+pub mod network_store;
 pub mod recording_store;
 pub mod repl;
 pub mod repl_docs_store;
@@ -54,6 +57,7 @@ pub mod store_context;
 pub use host::{EditMode, TerminalHost};
 pub use io::{ExitReason, IoError, IoHost, Output, PromptConfig, Signal};
 pub use mounts::{ConfinedReplStoreFactory, CoreReplStoreFactory, MountConfig};
+pub use network_store::{NetworkConfig, NetworkStore};
 pub use repl::ReplCore;
 pub use store_context::StoreContext;
 

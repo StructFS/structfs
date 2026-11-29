@@ -268,6 +268,12 @@ tested by `scripts/check-featherweight-release.sh`. See `docs/releasing.md`.
    - `/ctx/registers` - Registers (session-local named values)
    - `/ctx/help` - Documentation system
 
+   Beyond these, `ctx/mounts` mounts the `network` type (the
+   `structfs.network` profile, `repl/src/network_store.rs`): in-memory
+   by default, or `"edge": true` for host TCP/UDP behind a `Policy`
+   (`allow`, `publish`), which `ConfinedReplStoreFactory` refuses unless
+   `with_network`
+
 ## Common Patterns
 
 ### Adding a new store type

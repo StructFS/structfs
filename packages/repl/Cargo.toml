@@ -22,6 +22,10 @@ structfs-serde-store = { workspace = true }
 structfs-json-store = { workspace = true }
 structfs-http = { workspace = true, features = ["blocking"] }
 structfs-sys = { workspace = true }
+# The `network` mount: in-memory, or the host edge behind a policy.
+structfs-net = { workspace = true, features = ["edge"] }
+# The edge mount's own small runtime for its socket tasks.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 serde = { workspace = true }
 serde_json = { workspace = true }

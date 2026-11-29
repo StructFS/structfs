@@ -159,6 +159,17 @@ change observable behaviour.
   every mount type confined to one directory and, by default, off the
   network; `InputLine::new` and `PromptConfig::new`, so `IoHost` can be
   implemented outside the crate.
+- repl: the `{"type": "network"}` mount (`NetworkStore`, `NetworkConfig`):
+  the `structfs.network` profile over an in-memory `MemoryNetwork`
+  (optional `interfaces`, `names`), or with `"edge": true` over host
+  TCP/UDP behind a `Policy` of `allow` patterns and `publish` rules
+  (`{"guest": PORT, "host": "ADDR:PORT"}`), its socket tasks on a runtime
+  the mount owns. Unknown fields are refused. A sync facade drives each
+  detached operation on the calling thread; an in-memory `ready` read that
+  is not ready at once is `Conflict` (nothing could wake it), an edge one
+  blocks the command. Its `docs` join the help index. Unmounting releases
+  the view. `ConfinedReplStoreFactory` refuses the edge variant unless
+  `with_network`; the in-memory one holds no host resources.
 - structfs facade: the portable `service` feature (handles and `Page`)
   beside the native `service-runtime`, and the portable `net` feature (HTTP
   schema, no reqwest); `network` (`structfs-net`, portable) and

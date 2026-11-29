@@ -2259,10 +2259,12 @@ dependencies = [
  "structfs-core-store",
  "structfs-http",
  "structfs-json-store",
+ "structfs-net",
  "structfs-serde-store",
  "structfs-sys",
  "tempfile",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

@@ -64,11 +64,11 @@ The REPL starts with these mounts (this table is checked against the code):
 `/ctx/sys` can read and write any file the REPL process can: it is not
 confined to a directory. Rooting only `sys` is not confinement: through
 `/ctx/mounts` a user can still mount `local`, `log` and `recording` stores
-at any host path, and `http` stores and brokers. Embedders that need a
+at any host path, and `http` stores, brokers and edge `network` mounts. Embedders that need a
 confined REPL use the shipped factory:
 
 ```rust
-let factory = ConfinedReplStoreFactory::new(root)?; // .with_network(true) to allow HTTP
+let factory = ConfinedReplStoreFactory::new(root)?; // .with_network(true) to allow HTTP and the edge
 let core = ReplCore::with_context(StoreContext::confined(factory));
 ```
 
@@ -76,8 +76,8 @@ let core = ReplCore::with_context(StoreContext::confined(factory));
 |------------|----------------------------------|
 | `sys` (including `/ctx/sys`) | `SysStore::rooted(root)`: fs inside `root` (reported root-relative), empty `env`/`proc/self/env`, read-only `proc/self/cwd` of `"/"`; pid, args, exe, clocks and randomness are not confined |
 | `local`, `log`, `recording` | `path` relative to `root`, or absolute inside it; must stay inside after symlink resolution, and `..` is refused (`PermissionDenied`); recordings never follow symlinks |
-| `http`, `httpbroker`, `backgroundhttpbroker` | `PermissionDenied` unless `with_network(true)`; `StoreContext::confined` then also leaves out the default `/ctx/http` and `/ctx/http_sync` |
-| `memory`, `repl`, `registers` | unchanged |
+| `http`, `httpbroker`, `backgroundhttpbroker`, `network` with `"edge": true` | `PermissionDenied` unless `with_network(true)`; `StoreContext::confined` then also leaves out the default `/ctx/http` and `/ctx/http_sync` |
+| `memory`, `repl`, `registers`, `network` (in-memory) | unchanged |
 
 Checks happen when a mount is created; a process that swaps a directory for
 a symlink afterwards is outside the guarantee.
@@ -112,6 +112,8 @@ register named `docs` is refused.
 | `backgroundhttpbroker` | | Background HTTP request broker (`asynchttpbroker` is accepted as an alias) |
 | `log` | `path` | A JSONL append log; page with `entries/from/{n}` |
 | `recording` | `path` | A recorded `fw` run's directory, read-only |
+| `network` | `interfaces`, `names` | The `structfs.network` profile over an in-memory network (`structfs-net`'s `MemoryNetwork`) |
+| `network` | `"edge": true`, `allow`, `publish` | The profile over host TCP/UDP, behind a `Policy`: `allow` lists outbound `host:port` patterns, `publish` maps `{"guest": PORT, "host": "ADDR:PORT"}` |
 | `sys`, `repl`, `registers` | | The built-in stores |
 
 The help store at `/ctx/help` is built in and indexes every mount's docs;
@@ -122,6 +124,27 @@ A `recording` mount lists each log and directory by its name on disk,
 linked to its `PathComponent::encode` spelling (so `fw-demo` is reachable);
 each log reads as a `log` mount does, with the `entries` link its root
 holds pointing at the log's path in the recording.
+
+A `network` mount serves TCP and UDP as paths (Isotope spec 15; `help
+<mount>` shows every path). Nothing parks except `ready` paths. In the
+in-memory network everything moves as commands run, so a `ready` read that
+is not ready at once is `Conflict` rather than a REPL that waits forever.
+On the edge a `ready` read blocks the command until the host socket is
+ready. The policy refuses everything it is not told: connects only to
+`allow` patterns (wildcards never match loopback; allow `127.0.0.1:8080`
+explicitly), listens only on `publish`ed guest ports. Unmounting closes
+every handle and frees host ports.
+
+```bash
+> write /ctx/mounts/net {"type": "network"}
+> @l write /net/tcp/listen {"port": 7}
+> @c write /net/tcp/connect {"to": "127.0.0.1:7"}
+> @s read *@l/accept                 # {"path": "tcp/conns/1"}
+> write *@c/tx "hello"
+> read /net/tcp/conns/1/rx/64        # the bytes "hello"
+> write *@c null                     # close; the peer reads EOF next
+> write /ctx/mounts/web {"type": "network", "edge": true, "allow": ["example.com:80"]}
+```
 
 ## Examples
 
