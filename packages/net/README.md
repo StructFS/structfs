@@ -86,8 +86,11 @@ addresses it does not hold), except those admitted by address
 **Budgets.** `Limits` bounds each view: listeners, outbound connections
 (`conns`, `connecting` of them in flight), accepted connections apart
 (`accepted`), sockets, pending lookups (`lookups`, every entry point on an
-edge), closes still flushing (`draining`) and lingering (`lingering`) —
-beyond either, a close is abortive — and the worst-case bytes of buffers
+edge), closes still flushing unsent bytes (`draining`; beyond it such a
+close is abortive, while a close with nothing unsent is always graceful)
+and lingering (`lingering`; beyond it the linger is dropped), with a few
+places of the process-wide caps reserved for every live view — and the
+worst-case bytes of buffers
 (`buffer_bytes`: two stream directions and the requested kernel buffers
 per connection, each socket's queue, each listener's backlog, a policy's
 own queues), each refused `ResourceLimit` when a handle is created. Give

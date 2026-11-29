@@ -231,7 +231,10 @@
 //! - **Closes are bounded.** A closed connection still flushing to its
 //!   peer, and a lingering close, take places among [`Limits::draining`]
 //!   and [`Limits::lingering`] (and process-wide caps); a close finding
-//!   none is abortive (linger 0: unsent bytes dropped, the peer reset).
+//!   none is abortive when it has unsent bytes (linger 0: they are
+//!   dropped, the peer reset) and drops its linger otherwise; a close with
+//!   nothing unsent holds no place and is graceful. The process-wide caps
+//!   keep a few places for every live view.
 //! - **A [`Policy`] resolves names itself.** A connect or send to a name
 //!   (an admitted one, or a link's target) is looked up through the inner
 //!   provider's `resolve` (its cache), and the rules are checked again on

@@ -48,14 +48,15 @@ pub struct Limits {
     /// `ResourceLimit` when it is created (an option that would, when
     /// set). Layers given one [`BufferBudget`] share it.
     pub buffer_bytes: usize,
-    /// Closed connections a host edge keeps flushing to their peers at
-    /// once (each up to its close drain, holding its socket and buffer).
-    /// A close beyond it is abortive: unsent bytes are discarded and the
-    /// peer sees a reset.
+    /// Closed connections with unsent bytes a host edge keeps flushing to
+    /// their peers at once (each up to its close drain, holding its socket
+    /// and buffer). Such a close beyond it is abortive: the unsent bytes
+    /// are discarded and the peer sees a reset. A close with nothing
+    /// unsent holds no place and is always graceful.
     pub draining: usize,
     /// Closed connections with `linger` set whose close a host edge runs
-    /// on a blocking thread at once. A close beyond it is abortive
-    /// (linger 0).
+    /// on a blocking thread at once. A close beyond it drops its linger
+    /// (the kernel still delivers in the background).
     pub lingering: usize,
     /// Live UDP sockets.
     pub sockets: usize,

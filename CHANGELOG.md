@@ -191,8 +191,11 @@ change observable behaviour.
   lists each rule as `{rule, admits: [class]}`, leaving out rules that
   admit nothing. `Limits` gains `accepted` (inbound connections, budgeted
   apart from outbound `conns`), `connecting` (connects in flight),
-  `draining` and `lingering` (closes still flushing or lingering; beyond
-  either, and beyond process-wide caps, a close is abortive) and
+  `draining` and `lingering` (closes still flushing unsent bytes, or
+  lingering; beyond either, or beyond process-wide caps that keep a few
+  places for every live view, a close with unsent bytes is abortive and
+  a lingering one drops its linger; a close with nothing unsent is always
+  graceful) and
   `buffer_bytes` (every handle's worst-case buffers, kernel buffers
   included, refused at creation); `BufferBudget` shares one budget across
   a guest's layers (`Switch::budgeted_endpoint`,

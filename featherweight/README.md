@@ -143,8 +143,10 @@ name lookups, and 64 MiB of buffers in all — one budget across the
 block's switch endpoint, edge and policy, kernel buffers included
 (`featherweight::network::block_limits`); beyond any, the operation is
 `ResourceLimit`. At most 16 closed connections per block keep flushing
-to their peers and 4 lingering closes run at once; a close beyond those
-is abortive (the peer is reset). A run makes at most 32 host lookups at
+unsent bytes to their peers and 4 lingering closes run at once; beyond
+those, a close that would drop unsent bytes is abortive (the peer is
+reset) and a lingering one drops its linger. A close with nothing unsent
+is always graceful. A run makes at most 32 host lookups at
 once, a block's share 32 divided by the number of networked blocks
 (`network::lookup_share`), with one slot always reserved for every live
 block; a restarted block shares its account by path. `linger` is at most

@@ -120,9 +120,14 @@ handle's node is the connection's state, and Null closes gracefully.
 - **Closing a connecting connection abandons the connect**: the host
   attempt and its socket go at once, so a Block that connects and closes
   in a loop holds nothing beyond its budgets. A closed open connection
-  still flushing to its peer, and a lingering close, each hold a place in
-  bounded budgets (per Block and per host); a close that finds none is
-  abortive — unsent bytes are dropped and the peer is reset.
+  with bytes the Block sent still unsent holds a drain place while it
+  flushes, and a lingering close a lingering place, in bounded budgets
+  (per Block, and per host with a few places reserved for every live
+  Block); a close with unsent bytes that finds no drain place is
+  abortive — those bytes are dropped and the peer is reset — and a
+  lingering close that finds no place closes without linger. A close
+  with nothing unsent is always graceful: the peer reads every byte the
+  host queued, then EOF.
 - **Datagrams** are at most 65,507 bytes (`invalid_argument` beyond). A
   socket queues a bounded number and bytes of them and drops arrivals
   beyond, and a datagram to an unreachable or unresolved destination is
@@ -269,9 +274,15 @@ Every provider serves the same interface, so they compose:
   whatever the host can reach; a guest-facing one is always behind a
   policy, and may refuse the host itself outright (loopback, unspecified
   and its own interface addresses, in every form embedding them — asked
-  of the host by binding, or by enumerating its interfaces where it binds
-  addresses it does not hold — refused as a policy refuses, so a Block
-  learns nothing of which addresses are the host's). Its name lookups
+  of the host by binding, or, for a family whose addresses it binds
+  without holding them, by enumerating its interfaces (an address the
+  host answers only through a local route, with no interface address, is
+  then not seen: a known residual) — refused with the words of a policy
+  refusal. Not indistinguishably, though: a policy refuses an address
+  literal when the connect is written, while a host address fails the
+  handle `denied` once its connect runs, so a Block can tell the two
+  apart by when the refusal comes and learn which addresses are the
+  host's. That leak is accepted; it is of low value to a guest). Its name lookups
   run in a bounded pool shared by the edges of a host and fair between
   them, each edge accounted under a key (a Block's path, so a restarted
   Block shares the account its last view left running): each holds at
@@ -349,7 +360,9 @@ connections — a budget of their own, so peers outside cannot spend a
 Block's outbound one — and 64 sockets per view, a backlog of at most
 128, 64 KiB per connection direction, 256 datagrams and 1 MiB queued per
 socket, 64 pending lookups, 64 closes draining and 16 lingering at once
-(beyond either, abortive; a host bounds both across its views too), and
+(beyond them, a close with unsent bytes is abortive and a lingering one
+drops its linger; a host bounds both across its views too, reserving a
+few places for every live view), and
 256 MiB of buffers. The buffer budget counts each handle's worst case
 when it is created — a connection's two directions and the kernel
 buffers it asks for, a socket's queue, a listener's backlog of pending

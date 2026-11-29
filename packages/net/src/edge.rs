@@ -252,12 +252,7 @@ impl Edge {
             !config.host_loopback,
             config.host_addrs.clone(),
         ));
-        let closing = Arc::new(Closing {
-            draining: AtomicUsize::new(0),
-            lingering: AtomicUsize::new(0),
-            draining_limit: limits.draining,
-            lingering_limit: limits.lingering,
-        });
+        let closing = Closing::new(limits.draining, limits.lingering);
         let budget = config
             .buffer_budget
             .clone()
@@ -294,12 +289,35 @@ const DRAINING_CAP: usize = 1024;
 /// Lingering closes a process's edges run on blocking threads at once;
 /// beyond it a close is abortive (linger 0).
 const LINGERING_CAP: usize = 64;
-static DRAINING: AtomicUsize = AtomicUsize::new(0);
-static LINGERING: AtomicUsize = AtomicUsize::new(0);
+/// Of the process-wide caps, the places reserved for every live view:
+/// its first this many closes never wait on other views' (hostile views
+/// share what is left after every view's reservation).
+const DRAINING_RESERVED: usize = 4;
+const LINGERING_RESERVED: usize = 1;
+
+/// The process's closes beyond the views' reservations, and the views
+/// alive (each holding a reservation).
+#[derive(Default)]
+struct CloseCaps {
+    views: usize,
+    draining_extra: usize,
+    lingering_extra: usize,
+}
+
+static CLOSE_CAPS: Mutex<CloseCaps> = Mutex::new(CloseCaps {
+    views: 0,
+    draining_extra: 0,
+    lingering_extra: 0,
+});
+
+fn close_caps() -> std::sync::MutexGuard<'static, CloseCaps> {
+    CLOSE_CAPS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// A view's closes still running: connections flushing to their peers and
 /// lingering closes, each bounded per view ([`Limits::draining`],
-/// [`Limits::lingering`]) and per process.
+/// [`Limits::lingering`]) and per process, the process's caps less a
+/// reservation for every live view.
 struct Closing {
     draining: AtomicUsize,
     lingering: AtomicUsize,
@@ -311,45 +329,80 @@ struct Closing {
 struct CloseSlot {
     view: Arc<Closing>,
     draining: bool,
+    /// Taken beyond the view's reservation, from the shared remainder.
+    extra: bool,
 }
 
 impl Closing {
+    fn new(draining_limit: usize, lingering_limit: usize) -> Arc<Self> {
+        close_caps().views += 1;
+        Arc::new(Self {
+            draining: AtomicUsize::new(0),
+            lingering: AtomicUsize::new(0),
+            draining_limit,
+            lingering_limit,
+        })
+    }
+
     fn take(self: &Arc<Self>, draining: bool) -> Option<CloseSlot> {
-        let (view, limit, global, cap) = if draining {
-            (&self.draining, self.draining_limit, &DRAINING, DRAINING_CAP)
+        let mut caps = close_caps();
+        let views = caps.views;
+        let (view, limit, extra, cap, reserved) = if draining {
+            (
+                &self.draining,
+                self.draining_limit,
+                &mut caps.draining_extra,
+                DRAINING_CAP,
+                DRAINING_RESERVED,
+            )
         } else {
             (
                 &self.lingering,
                 self.lingering_limit,
-                &LINGERING,
+                &mut caps.lingering_extra,
                 LINGERING_CAP,
+                LINGERING_RESERVED,
             )
         };
-        if view.fetch_add(1, Ordering::SeqCst) >= limit {
-            view.fetch_sub(1, Ordering::SeqCst);
+        let held = view.load(Ordering::SeqCst);
+        if held >= limit {
             return None;
         }
-        if global.fetch_add(1, Ordering::SeqCst) >= cap {
-            global.fetch_sub(1, Ordering::SeqCst);
-            view.fetch_sub(1, Ordering::SeqCst);
-            return None;
+        let beyond = held >= reserved;
+        if beyond {
+            if *extra >= cap.saturating_sub(reserved.saturating_mul(views)) {
+                return None;
+            }
+            *extra += 1;
         }
+        view.fetch_add(1, Ordering::SeqCst);
         Some(CloseSlot {
             view: self.clone(),
             draining,
+            extra: beyond,
         })
+    }
+}
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        let mut caps = close_caps();
+        caps.views = caps.views.saturating_sub(1);
     }
 }
 
 impl Drop for CloseSlot {
     fn drop(&mut self) {
-        let (view, global) = if self.draining {
-            (&self.view.draining, &DRAINING)
+        let mut caps = close_caps();
+        let (view, extra) = if self.draining {
+            (&self.view.draining, &mut caps.draining_extra)
         } else {
-            (&self.view.lingering, &LINGERING)
+            (&self.view.lingering, &mut caps.lingering_extra)
         };
         view.fetch_sub(1, Ordering::SeqCst);
-        global.fetch_sub(1, Ordering::SeqCst);
+        if self.extra {
+            *extra = extra.saturating_sub(1);
+        }
     }
 }
 
@@ -843,22 +896,33 @@ const HOST_ADDR_TTL: Duration = Duration::from_secs(5);
 /// (IPv4-mapped, -compatible, NAT64, 6to4). Whether an address is the
 /// host's own is asked of the host when used — it is when a socket can
 /// bind it — and remembered briefly; on a host that binds addresses it
-/// does not hold (Linux's `ip_nonlocal_bind`, detected when the edge is
-/// built by binding a documentation address), the host's interfaces are
-/// enumerated instead, as often.
+/// does not hold (Linux's `ip_nonlocal_bind`, detected per family when the
+/// edge is built by binding a documentation address of each), the host's
+/// interfaces are enumerated instead, as often. Residual: in that mode an
+/// address the host answers only through a local route (Linux AnyIP,
+/// `ip route add local ...`), with no interface address, is not seen as
+/// the host's (reading the local routing table needs netlink); without
+/// non-local bind such an address binds, and is refused.
 struct HostAddrs {
     enabled: bool,
     admitted: BTreeSet<IpAddr>,
-    /// Binding says nothing: enumerate.
-    nonlocal_bind: bool,
+    /// Binding says nothing for this family (IPv4, IPv6): enumerate.
+    nonlocal_bind: (bool, bool),
     seen: Mutex<HashMap<IpAddr, (Instant, bool)>>,
     interfaces: Mutex<Option<(Instant, BTreeSet<IpAddr>)>>,
 }
 
 impl HostAddrs {
     fn new(enabled: bool, admitted: BTreeSet<IpAddr>) -> Self {
-        let nonlocal_bind =
-            enabled && std::net::UdpSocket::bind(SocketAddr::from(([192, 0, 2, 1], 0))).is_ok();
+        // Each family has its own switch (`net.ipv4.ip_nonlocal_bind`,
+        // `net.ipv6.ip_nonlocal_bind`): probe a documentation address of
+        // each, which no host holds.
+        let binds =
+            |ip: IpAddr| enabled && std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok();
+        let nonlocal_bind = (
+            binds(IpAddr::from([192, 0, 2, 1])),
+            binds(IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1])),
+        );
         Self {
             enabled,
             admitted,
@@ -887,7 +951,11 @@ impl HostAddrs {
     }
 
     fn is_own(&self, ip: IpAddr) -> bool {
-        if self.nonlocal_bind {
+        let enumerate = match ip {
+            IpAddr::V4(_) => self.nonlocal_bind.0,
+            IpAddr::V6(_) => self.nonlocal_bind.1,
+        };
+        if enumerate {
             let mut interfaces = self.interfaces.lock().unwrap_or_else(|e| e.into_inner());
             let fresh = interfaces
                 .as_ref()
@@ -1016,7 +1084,23 @@ struct SocketState {
     /// freed when the last descriptor goes.
     slots: Mutex<Vec<CloseSlot>>,
     closing: Arc<Closing>,
+    /// The host's end of the guest's stream: what it holds the guest sent
+    /// and the writer has not yet taken.
+    pipe: Weak<HostEnd>,
+    /// The writer holds a chunk it has not finished writing.
+    in_flight: AtomicBool,
     runtime: Handle,
+}
+
+impl SocketState {
+    /// Whether the guest sent bytes not yet handed to the host socket.
+    fn unsent(&self) -> bool {
+        self.in_flight.load(Ordering::SeqCst)
+            || self
+                .pipe
+                .upgrade()
+                .is_some_and(|pipe| pipe.0.readiness().readable_bytes > 0)
+    }
 }
 
 /// A host socket's controls; dropping it stops the socket's reader.
@@ -1032,6 +1116,8 @@ struct EdgeControl {
 static OFF_WORKER_DROPS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static ABORTIVE_CLOSES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static LINGER_TURNED_OFF: AtomicUsize = AtomicUsize::new(0);
 
 /// Drop `held` — a descriptor of a host socket — where a lingering close
 /// cannot block a runtime worker: on a blocking thread once the guest
@@ -1107,31 +1193,40 @@ impl Control for EdgeControl {
 }
 
 impl Drop for EdgeControl {
-    /// The guest closed: the close takes a lingering place (when `linger`
-    /// is set) and a drain place among the view's and the process's; one
-    /// it cannot take makes it abortive — linger 0, unsent bytes dropped,
-    /// the peer reset — so closes never hold more than the bounds.
+    /// The guest closed. A close with bytes the guest sent still in its
+    /// pipe takes a drain place among the view's and the process's; one
+    /// that finds none is abortive — linger 0, the unsent bytes dropped,
+    /// the peer reset. A close with nothing left to send closes as any
+    /// socket does: the kernel delivers what it queued, then FIN, holding
+    /// no place. A lingering close takes a lingering place; without one,
+    /// linger is turned off (the kernel still delivers in the background)
+    /// rather than holding another thread. So closes never hold more than
+    /// the bounds, and a peer is reset only when bytes were dropped.
     fn drop(&mut self) {
         let socket = self.socket.take();
         if let Some(held) = &socket {
-            let abortive = || {
-                let _ = socket2::SockRef::from(held).set_linger(Some(Duration::ZERO));
-                self.state.lingering.store(false, Ordering::SeqCst);
-                #[cfg(test)]
-                ABORTIVE_CLOSES.fetch_add(1, Ordering::SeqCst);
-            };
             let mut slots = self.state.slots.lock().unwrap_or_else(|e| e.into_inner());
             if self.state.lingering.load(Ordering::SeqCst) {
                 match self.state.closing.take(false) {
                     Some(slot) => slots.push(slot),
-                    None => abortive(),
+                    None => {
+                        let _ = socket2::SockRef::from(held).set_linger(None);
+                        self.state.lingering.store(false, Ordering::SeqCst);
+                        #[cfg(test)]
+                        LINGER_TURNED_OFF.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }
-            match self.state.closing.take(true) {
-                Some(slot) => slots.push(slot),
-                None => {
-                    self.state.abort.store(true, Ordering::SeqCst);
-                    abortive();
+            if self.state.unsent() {
+                match self.state.closing.take(true) {
+                    Some(slot) => slots.push(slot),
+                    None => {
+                        self.state.abort.store(true, Ordering::SeqCst);
+                        let _ = socket2::SockRef::from(held).set_linger(Some(Duration::ZERO));
+                        self.state.lingering.store(false, Ordering::SeqCst);
+                        #[cfg(test)]
+                        ABORTIVE_CLOSES.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }
         }
@@ -1166,6 +1261,8 @@ fn terminate(
         abort: AtomicBool::new(false),
         slots: Mutex::default(),
         closing: closing.clone(),
+        pipe: Arc::downgrade(&host),
+        in_flight: AtomicBool::new(false),
         runtime: Handle::current(),
     });
 
@@ -1219,7 +1316,11 @@ fn terminate(
                 _ = &mut deadline => break,
                 read = host.0.read(chunk, &never) => match read {
                     Ok(bytes) if bytes.is_empty() => break,
-                    Ok(bytes) => bytes,
+                    Ok(bytes) => {
+                        // Unsent until written: a close now drains it.
+                        shared.in_flight.store(true, Ordering::SeqCst);
+                        bytes
+                    }
                     Err(_) => break,
                 },
             };
@@ -1227,6 +1328,7 @@ fn terminate(
                 _ = &mut deadline => break,
                 written = tx.write_all(&bytes) => written,
             };
+            shared.in_flight.store(false, Ordering::SeqCst);
             if written.is_err() {
                 host.0.close();
                 break;
@@ -1570,12 +1672,9 @@ mod tests {
                 closed: AtomicBool::new(false),
                 abort: AtomicBool::new(false),
                 slots: Mutex::default(),
-                closing: Arc::new(Closing {
-                    draining: AtomicUsize::new(0),
-                    lingering: AtomicUsize::new(0),
-                    draining_limit: 1,
-                    lingering_limit: 1,
-                }),
+                closing: Closing::new(1, 1),
+                pipe: Weak::new(),
+                in_flight: AtomicBool::new(false),
                 runtime: runtime.handle().clone(),
             }),
         };
@@ -2501,8 +2600,9 @@ mod tests {
     }
 
     /// Lingering closes are bounded per view (`Limits::lingering`): a
-    /// close beyond it is abortive (linger 0) rather than another
-    /// blocking thread held for up to five seconds.
+    /// close beyond it turns linger off (the kernel still delivers in the
+    /// background) rather than holding another blocking thread for up to
+    /// five seconds.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn lingering_closes_are_bounded() {
         let port = sink_peer();
@@ -2510,7 +2610,7 @@ mod tests {
             Handle::current(),
             EdgeConfig::default().with_limits(Limits::default().with_lingering(1)),
         );
-        let aborted = ABORTIVE_CLOSES.load(Ordering::SeqCst);
+        let turned_off = LINGER_TURNED_OFF.load(Ordering::SeqCst);
         let mut conns = Vec::new();
         for _ in 0..3 {
             let conn = write(
@@ -2536,7 +2636,106 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert!(ABORTIVE_CLOSES.load(Ordering::SeqCst) >= aborted + 2);
+        assert!(LINGER_TURNED_OFF.load(Ordering::SeqCst) >= turned_off + 2);
+    }
+
+    /// A peer that reads everything to its end and reports what it got and
+    /// whether it ended in EOF (not a reset).
+    async fn reading_peer(listener: tokio::net::TcpListener, conns: usize) -> Vec<(usize, bool)> {
+        let mut readers = Vec::new();
+        for _ in 0..conns {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            readers.push(tokio::spawn(async move {
+                let mut got = Vec::new();
+                let ended = socket.read_to_end(&mut got).await.is_ok();
+                (got.len(), ended)
+            }));
+        }
+        let mut out = Vec::new();
+        for reader in readers {
+            out.push(reader.await.unwrap());
+        }
+        out
+    }
+
+    /// A close with nothing left to send is graceful whatever the drain
+    /// budget: the peer reads every byte, then EOF — never a reset. Only a
+    /// close that drops unsent bytes is abortive. (Every close past the
+    /// drain budget used to reset its peer.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closes_with_nothing_unsent_are_graceful_past_the_drain_budget() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let to = listener.local_addr().unwrap().to_string();
+        let peers = tokio::spawn(reading_peer(listener, 20));
+        let mut edge = Edge::with_config(
+            Handle::current(),
+            EdgeConfig::default().with_limits(Limits::default().with_draining(0)),
+        );
+        let mut conns = Vec::new();
+        for _ in 0..20 {
+            let conn = write(&mut edge, "tcp/connect", connect_to(&to))
+                .await
+                .unwrap();
+            read(&mut edge, &format!("{conn}/ready/write"))
+                .await
+                .unwrap();
+            write(
+                &mut edge,
+                &format!("{conn}/tx"),
+                Value::Bytes(vec![1u8; 1000]),
+            )
+            .await
+            .unwrap();
+            conns.push(conn);
+        }
+        // Flushed: the pipes are empty before anything closes.
+        for conn in &conns {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while read(&mut edge, &format!("{conn}/room")).await
+                != Some(crate::schema::count(Limits::default().stream_capacity))
+                && Instant::now() < deadline
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for conn in conns {
+            write(&mut edge, &conn.to_string(), Value::Null)
+                .await
+                .unwrap();
+        }
+        let seen = tokio::time::timeout(Duration::from_secs(10), peers)
+            .await
+            .expect("every peer saw its end")
+            .unwrap();
+        assert!(
+            seen.iter().all(|(got, eof)| *got == 1000 && *eof),
+            "{seen:?}"
+        );
+    }
+
+    /// Every live view keeps a few places of the process's close caps:
+    /// a hostile view filling the rest leaves another its reservation.
+    #[test]
+    fn every_view_keeps_a_share_of_the_close_caps() {
+        let hostile = Closing::new(usize::MAX, usize::MAX);
+        let mut held = Vec::new();
+        while let Some(slot) = hostile.take(true) {
+            held.push(slot);
+            assert!(held.len() <= DRAINING_CAP, "the cap holds");
+        }
+        let mut lingering = Vec::new();
+        while let Some(slot) = hostile.take(false) {
+            lingering.push(slot);
+            assert!(lingering.len() <= LINGERING_CAP, "the cap holds");
+        }
+        let victim = Closing::new(usize::MAX, usize::MAX);
+        for _ in 0..DRAINING_RESERVED {
+            assert!(victim.take(true).is_some(), "the victim's reservation");
+        }
+        assert!(victim.take(false).is_some(), "the victim's reservation");
+        drop(held);
+        drop(lingering);
     }
 
     /// Host-own refusals see through embedded forms: the host's address
