@@ -742,9 +742,67 @@ async function collectUntil(done: () => Promise<boolean> | boolean): Promise<boo
   return false;
 }
 
-test("a page connection dropped unended is reset once collected, here and across a worker", async (t) => {
-  // Here: dropped with a read pending (a stream pulls at once), which
-  // parks on the duplex the fabric keeps.
+/// A few collections, each followed by a turn (finalizers run after one).
+async function churn(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) {
+    gc();
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+/// A fire-and-forget consumer: nothing roots it but its pending read.
+function consume(readable: ReadableStream<Uint8Array>, into: { text: string; done: boolean }): void {
+  void (async () => {
+    for await (const chunk of readable) into.text += new TextDecoder().decode(chunk);
+    into.done = true;
+  })();
+}
+
+test("pending I/O keeps a connection alive: a fire-and-forget reader gets every byte and EOF", async (t) => {
+  // Here.
+  const network = new BrowserNetwork();
+  const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] });
+  web.write("tcp/listen", map({ port: 80 }));
+  const accepted = web.wait("tcp/listeners/0/ready");
+  const here = { text: "", done: false };
+  consume(network.connect(8080).readable, here);
+  await accepted;
+  web.read("tcp/listeners/0/accept");
+  await churn();
+  assert.notEqual(web.read("tcp/conns/0/state"), "reset", "a reading connection is not collected");
+  web.write("tcp/conns/0/tx", "one,");
+  await churn();
+  web.write("tcp/conns/0/tx", "two");
+  await churn();
+  web.write("tcp/conns/0", null);
+  await churn();
+  assert.deepEqual(here, { text: "one,two", done: true });
+
+  // Across a worker.
+  const worker = new Worker(new URL("../net-worker.ts", import.meta.url), { workerData: "structfs-network" });
+  t.after(async () => {
+    await worker.terminate();
+  });
+  const remote = new RemoteNetwork(worker);
+  const { ask, detach } = await driven(remote, "srv", 85);
+  await ask({ op: "write", path: "tcp/listen", data: '["structfs-value",1,["map",[["port",["int","85"]]]]]' });
+  const there = { text: "", done: false };
+  consume((await remote.connect(8085)).readable, there);
+  await ask({ op: "read", path: "tcp/listeners/0/accept" });
+  await churn();
+  assert.notEqual(((await ask({ op: "read", path: "tcp/conns/0/state" })) as { ok: string }).ok, "reset");
+  await ask({ op: "write", path: "tcp/conns/0/tx", data: '["structfs-value",1,["string","one,"]]' });
+  await churn();
+  await ask({ op: "write", path: "tcp/conns/0/tx", data: '["structfs-value",1,["string","two"]]' });
+  await churn();
+  await ask({ op: "write", path: "tcp/conns/0", data: '["structfs-value",1,["null"]]' });
+  await churn();
+  assert.deepEqual(there, { text: "one,two", done: true });
+  detach();
+});
+
+test("an idle connection abandoned unended is reset once collected, here and across a worker", async (t) => {
+  // Here: never read or written, so nothing is pending on it.
   const network = new BrowserNetwork();
   const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] });
   web.write("tcp/listen", map({ port: 80 }));
@@ -756,8 +814,7 @@ test("a page connection dropped unended is reset once collected, here and across
   web.read("tcp/listeners/0/accept");
   assert.ok(await collectUntil(() => web.read("tcp/conns/0/state") === "reset"), "the local backstop fired");
 
-  // Across a worker: the open port and its pending pull keep only the
-  // link, never the token.
+  // Across a worker: the open port keeps only the link, never the token.
   const worker = new Worker(new URL("../net-worker.ts", import.meta.url), { workerData: "structfs-network" });
   t.after(async () => {
     await worker.terminate();

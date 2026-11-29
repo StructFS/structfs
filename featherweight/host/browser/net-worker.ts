@@ -33,7 +33,7 @@ import { ByteRing } from "./byte-ring.ts";
 import {
   BrowserNetwork,
   NetServer,
-  weakly,
+  PAGE_READ_STRATEGY,
   type BrowserNetworkOptions,
   type CloseOptions,
   type NetRequest,
@@ -264,10 +264,11 @@ interface Pending {
 /// What a connection's port answers.
 type Answer = { op: string; data?: Uint8Array; message?: string };
 
-/// A remote connection as its port and the worker's death see it. It never
-/// refers to the page's handles (its queues hold their resolvers weakly),
-/// so the page dropping them lets the backstop fire while the port is
-/// still open.
+/// A remote connection as its port and the worker's death see it, built
+/// outside the token's scope: it reaches the page's handles only through
+/// its pending answers' resolvers, so an idle connection the page dropped
+/// is collectable while the port is still open, and one with I/O pending
+/// is not.
 interface Link {
   readonly port: PortLike;
   readonly reads: ((answer: Answer) => void)[];
@@ -420,11 +421,12 @@ export class RemoteNetwork {
     const link = this.link(call, reply.port);
     const { port } = link;
     // The backstop's token: every stream callback and the connection's
-    // methods hold it, and it holds every pending answer's resolver, which
-    // the link (reachable from the open port) reaches only weakly.
+    // methods hold it. The link (reachable from the open port) holds each
+    // pending answer's resolver strongly — pending I/O keeps a connection
+    // alive, as a fetch or a socket does — so only an idle, abandoned
+    // connection is reset.
     const token = {
       ended: false,
-      waiting: new Set<(answer: Answer) => void>(),
       closed: undefined as Promise<"closed" | "reset"> | undefined,
     };
     const settle = (): void => {
@@ -435,12 +437,7 @@ export class RemoteNetwork {
     const ask = (queue: ((answer: Answer) => void)[], message: unknown): Promise<Answer> => {
       if (link.failed !== undefined) return Promise.resolve({ op: "error", message: link.failed.message });
       return new Promise((resolve) => {
-        const answered = (answer: Answer): void => {
-          token.waiting.delete(answered);
-          resolve(answer);
-        };
-        token.waiting.add(answered);
-        queue.push(weakly(answered));
+        queue.push(resolve);
         port.postMessage(message);
       });
     };
@@ -454,7 +451,7 @@ export class RemoteNetwork {
       cancel() {
         if (!token.ended) port.postMessage({ op: "cancel" });
       },
-    });
+    }, PAGE_READ_STRATEGY);
     const writable = new WritableStream<Uint8Array>({
       async write(chunk) {
         if (token.ended) throw new Error("the connection was closed");

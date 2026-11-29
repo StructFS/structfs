@@ -467,8 +467,11 @@ change observable behaviour.
   `close()` (now a Promise of `"closed"` or `"reset"`) ends in band —
   remotely it waits for the block to take every queued byte, so it takes
   a `signal` or `deadlineMs` that falls back to a reset. The collection
-  backstop now fires with a read pending, locally and remotely: what the
-  duplex or the open port keeps reaches the page's handles only weakly.
+  backstop now reaches an idle abandoned connection, locally and
+  remotely (what the duplex or the open port keeps for life is built
+  outside the token's scope, and `readable` pulls only when read), while
+  pending I/O keeps a connection alive, so a fire-and-forget reader runs
+  to EOF.
   The scenario check retries only a bind that found its port in use,
   and reports any other difference at once. Pinned by
   `net-parity.jsonl` (a 290-operation script run against the crate),

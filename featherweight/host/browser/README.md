@@ -201,9 +201,12 @@ overridden by the network's `limits` and then each grant's (fields of
   `close()` ends both gracefully and ends a pending read cleanly; the
   block's close is `readable`'s end. **Always call `close()`** (or abort
   `writable`): a connection holds a backlog place and buffers until it
-  ends; an abandoned one is reset when collected, even with a read
-  pending (a FinalizationRegistry backstop only: what the network keeps
-  reaches the page's handles weakly). `whenListening(address, signal?)` resolves once a
+  ends. Pending I/O keeps a connection alive, as a fetch or a socket
+  does: a fire-and-forget `for await` reader (or a `pipeTo`, or
+  `new Response(readable)`) runs to EOF whatever else holds it. Only an
+  idle connection the page abandoned — nothing read or written pending;
+  `readable` pulls only when read — is reset when collected (a
+  FinalizationRegistry backstop only). `whenListening(address, signal?)` resolves once a
   connect would reach a listener (rejects for an address no grant
   publishes, or on abort).
 - **The channel.** The guest's worker is parked in `Atomics.wait` and so

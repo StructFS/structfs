@@ -389,15 +389,9 @@ const abandoned =
     ? new FinalizationRegistry<Duplex>((duplex) => duplex.close())
     : undefined;
 
-/// `f`, reached only weakly: for a callback something long-lived (a port,
-/// a duplex's observers) must hold, while only the page's own handles keep
-/// `f` itself — so the backstop's token stays collectable. (Created in a
-/// scope of its own: a closure keeps its whole scope alive.)
-export function weakly<A extends unknown[]>(f: (...args: A) => void): (...args: A) => void {
-  if (typeof WeakRef !== "function") return f;
-  const ref = new WeakRef(f);
-  return (...args: A) => ref.deref()?.(...args);
-}
+/// A page connection's readable pulls only when read (`highWaterMark` 0):
+/// an unread connection has nothing pending, so the backstop can reach it.
+export const PAGE_READ_STRATEGY: QueuingStrategy<Uint8Array> = { highWaterMark: 0 };
 
 /// A duplex's change gate for its page end, observed from a scope that
 /// holds nothing else (the duplex keeps its observer for life).
@@ -567,24 +561,22 @@ export class BrowserNetwork {
 
 function pageConnection(duplex: Duplex, local: string, remote: string): PageConnection {
   // The page's end has its own gate: only its stream's changes wake it.
-  // The duplex holds the gate, and the gate its waiters only weakly: what
-  // the fabric keeps never reaches the token below.
+  // The duplex keeps the gate's observer for life, so it is made in a
+  // scope of its own: an idle connection's token stays unreachable.
   const gate = pageGate(duplex);
   // The backstop's token: every stream callback and `close` hold it, so
   // it is collectable only once the connection object and both streams
-  // are — never while any of them is still in use. It holds the pending
-  // waiters the gate reaches weakly.
-  const token = { ended: false, waiting: new Set<() => void>() };
+  // are, and nothing is pending on them. A pending read or write holds
+  // its waiter on the gate strongly — pending I/O keeps a connection
+  // alive, as a fetch or a socket does — so only an idle, abandoned
+  // connection is reset.
+  const token = { ended: false };
   const changed = (): Promise<void> =>
     new Promise((resolve) => {
-      let stop = (): void => {};
-      const wake = (): void => {
-        token.waiting.delete(wake);
+      const stop = gate.subscribe(() => {
         stop();
         resolve();
-      };
-      token.waiting.add(wake);
-      stop = gate.subscribe(weakly(wake));
+      });
     });
   let ended = false;
   const end = (): void => {
@@ -618,7 +610,7 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
       // Stop receiving; transmit stays open.
       if (!token.ended) duplex.shutdownRead();
     },
-  });
+  }, PAGE_READ_STRATEGY);
   const writable = new WritableStream<Uint8Array>({
     async write(chunk) {
       if (token.ended) throw new Error("the connection was closed");
