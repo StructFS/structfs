@@ -3,7 +3,7 @@
 use super::{CancelToken, Gate};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 use structfs_core_store::{
     DetachedFuture, DetachedReader, DetachedWriter, Error, Path, PathComponent, Record, Value,
@@ -14,10 +14,29 @@ struct State {
     closed: bool,
     released: bool,
 }
+/// Take the first `count` bytes of `bytes` as a vector: two slice copies,
+/// not a byte-at-a-time drain.
+fn take_front(bytes: &mut VecDeque<u8>, count: usize) -> Vec<u8> {
+    let (head, tail) = bytes.as_slices();
+    let mut taken = Vec::with_capacity(count);
+    let from_head = count.min(head.len());
+    taken.extend_from_slice(&head[..from_head]);
+    taken.extend_from_slice(&tail[..count - from_head]);
+    bytes.drain(..count);
+    taken
+}
+
+/// The side of a pipe an endpoint's observer watches it from.
+const READER: usize = 0;
+const WRITER: usize = 1;
+
 struct Pipe {
     capacity: usize,
     state: Mutex<State>,
     gate: Gate,
+    /// The observers of the endpoints reading and writing this pipe
+    /// ([`DuplexStream::observe`]), notified with the gate.
+    observers: [OnceLock<Weak<Gate>>; 2],
 }
 impl Pipe {
     fn new(capacity: usize) -> Arc<Self> {
@@ -29,7 +48,17 @@ impl Pipe {
                 released: false,
             }),
             gate: Gate::new(),
+            observers: [OnceLock::new(), OnceLock::new()],
         })
+    }
+    /// Wake parked operations and both endpoints' observers.
+    fn notify(&self) {
+        self.gate.notify();
+        for observer in &self.observers {
+            if let Some(gate) = observer.get().and_then(Weak::upgrade) {
+                gate.notify();
+            }
+        }
     }
     fn close(&self, release: bool) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -39,7 +68,7 @@ impl Pipe {
             state.bytes.clear();
         }
         drop(state);
-        self.gate.notify();
+        self.notify();
     }
     async fn read(&self, max: usize, cancel: &CancelToken) -> Result<Vec<u8>, Error> {
         if max == 0 {
@@ -54,13 +83,13 @@ impl Pipe {
                 }
                 if !state.bytes.is_empty() || state.closed {
                     let count = max.min(state.bytes.len());
-                    return Some(Ok(state.bytes.drain(..count).collect()));
+                    return Some(Ok(take_front(&mut state.bytes, count)));
                 }
                 None
             })
             .await
             .map_err(|e| e.into_error("stream read cancelled"))?;
-        self.gate.notify();
+        self.notify();
         result
     }
     async fn write(&self, bytes: &[u8], cancel: &CancelToken) -> Result<(), Error> {
@@ -84,7 +113,7 @@ impl Pipe {
             })
             .await
             .map_err(|e| e.into_error("stream write cancelled"))?;
-        self.gate.notify();
+        self.notify();
         result
     }
 }
@@ -158,9 +187,9 @@ impl DuplexStream {
             return Ok(None);
         }
         let count = max.min(state.bytes.len());
-        let bytes = state.bytes.drain(..count).collect();
+        let bytes = take_front(&mut state.bytes, count);
         drop(state);
-        self.rx.gate.notify();
+        self.rx.notify();
         Ok(Some(bytes))
     }
     /// Write without parking: the whole chunk or nothing. A chunk larger
@@ -181,8 +210,18 @@ impl DuplexStream {
         }
         state.bytes.extend(bytes);
         drop(state);
-        self.tx.gate.notify();
+        self.tx.notify();
         Ok(())
+    }
+    /// Also notify `observer` whenever this endpoint's readiness may have
+    /// changed: bytes arrive or are taken in either direction, or either
+    /// direction ends. One gate can observe many endpoints, so a caller
+    /// parks on it once for all of them (re-checking their
+    /// [`readiness`](Self::readiness) when it wakes). Held weakly; set once
+    /// per endpoint — a later call is ignored.
+    pub fn observe(&self, observer: &Arc<Gate>) {
+        let _ = self.rx.observers[READER].set(Arc::downgrade(observer));
+        let _ = self.tx.observers[WRITER].set(Arc::downgrade(observer));
     }
     /// Half-close: the peer drains queued bytes, then reads EOF. Receive stays open.
     pub fn shutdown_write(&self) {
@@ -501,5 +540,67 @@ mod tests {
             a.write(b"too long", &cancel).await,
             Err(Error::ResourceLimit { .. })
         ));
+    }
+
+    /// Reads take bytes in order across the ring buffer's wrap.
+    #[test]
+    fn reads_take_bytes_in_order_across_the_wrap() {
+        let mut ring: VecDeque<u8> = VecDeque::with_capacity(4);
+        ring.extend(b"abcd");
+        assert_eq!(take_front(&mut ring, 3), b"abc");
+        ring.extend(b"efg");
+        assert!(!ring.as_slices().1.is_empty(), "the ring wrapped");
+        assert_eq!(take_front(&mut ring, 3), b"def");
+        assert_eq!(take_front(&mut ring, 1), b"g");
+        let (a, b) = DuplexStream::pair(4).unwrap();
+        for _ in 0..3 {
+            b.try_write(b"xyz").unwrap();
+            assert_eq!(a.try_read(2).unwrap().unwrap(), b"xy");
+            assert_eq!(a.try_read(8).unwrap().unwrap(), b"z");
+        }
+    }
+
+    /// One observer gate wakes for every change to the endpoints it
+    /// observes, whichever end makes it: arrivals, room freed, ends.
+    #[tokio::test]
+    async fn an_observer_wakes_for_either_direction_of_many_endpoints() {
+        let observer = Arc::new(Gate::new());
+        let (a, b) = DuplexStream::pair(4).unwrap();
+        let (c, d) = DuplexStream::pair(4).unwrap();
+        a.observe(&observer);
+        c.observe(&observer);
+        // A second observer for the same endpoint is ignored.
+        a.observe(&Arc::new(Gate::new()));
+        // Arrival at `a` (b writes), a's own write, room at `a` (b reads),
+        // and `c`'s end.
+        let changes: [Box<dyn Fn()>; 4] = [
+            Box::new(|| b.try_write(b"x").unwrap()),
+            Box::new(|| a.try_write(b"y").unwrap()),
+            Box::new(|| drop(b.try_read(1).unwrap())),
+            Box::new(|| d.shutdown_write()),
+        ];
+        for change in changes {
+            // Parks once (its first check fails), then wakes on a notify.
+            let parked = {
+                let observer = observer.clone();
+                tokio::spawn(async move {
+                    let mut first = true;
+                    observer
+                        .wait_until(|| (!std::mem::replace(&mut first, false)).then_some(()))
+                        .await
+                })
+            };
+            tokio::task::yield_now().await;
+            assert!(!parked.is_finished());
+            change();
+            tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+                .await
+                .expect("the observer woke")
+                .unwrap();
+        }
+        assert!(c.readiness().eof);
+        drop(observer);
+        // A dropped observer is skipped.
+        b.try_write(b"z").unwrap();
     }
 }

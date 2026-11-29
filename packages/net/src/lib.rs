@@ -12,6 +12,10 @@
 //! resolve/{name}/ready             parks until a lookup of name is done
 //! tcp/listen                       write {port, addr?, backlog?} -> tcp/listeners/{id}
 //! tcp/connect                      write {to, options?}          -> tcp/conns/{id}
+//! tcp/ready                        read {conns: {id -> {state, readable, room}},
+//!                                        listeners: {id -> {state, pending}}}: what has
+//!                                  something to do (never parks)
+//! tcp/ready/wait                   parks until tcp/ready lists something; answers it
 //! tcp/listeners                    read {id -> Reference}
 //! tcp/listeners/{id}               read {state, local, published, pending}; write null: close
 //! tcp/listeners/{id}/accept        read Reference to tcp/conns/{c}, or absent (consuming)
@@ -24,7 +28,10 @@
 //! tcp/conns/{id}/shutdown          write null: half-close transmit
 //! tcp/conns/{id}/ready/{read,write,both}  parks for readiness
 //! tcp/conns/{id}/options/{key}     nodelay, keepalive, rcvbuf, sndbuf, linger
+//! tcp/conns/{id}/interest          read, write, both or none: what tcp/ready lists it for
 //! udp/bind                         write {port, addr?} -> udp/sockets/{id}
+//! udp/ready                        read {sockets: {id -> {pending}}} (never parks)
+//! udp/ready/wait                   parks until udp/ready lists something; answers it
 //! udp/sockets                      read {id -> Reference}
 //! udp/sockets/{id}                 read {local, pending}; write null: close
 //! udp/sockets/{id}/recv            read {from, bytes}, or absent (consuming)
@@ -37,7 +44,10 @@
 //! multiplexes freely: park on (or arm a runtime watch on) a `ready` path,
 //! then read and write without parking. `ready` reads are non-consuming, and
 //! they hold no lock while parked: every provider is a
-//! [`DetachedStore`](structfs_core_store::DetachedStore).
+//! [`DetachedStore`](structfs_core_store::DetachedStore). The aggregate
+//! lenses `tcp/ready` and `udp/ready` read, without parking, every handle
+//! with something to do; their `wait` parks once for all of them — one
+//! watch serves a whole server, as `epoll_wait` does.
 //!
 //! ## Providers
 //!
@@ -132,7 +142,11 @@
 //! - **UDP** queues at most [`Limits::datagram_queue`] datagrams per socket
 //!   and drops arrivals beyond it, and drops datagrams to unreachable or
 //!   unresolvable destinations, as UDP does. A datagram over
-//!   [`MAX_DATAGRAM`] is `InvalidArgument`.
+//!   [`MAX_DATAGRAM`] is `InvalidArgument`. A [`Policy`]'s ephemeral
+//!   (client) socket filters arrivals by where it sent; its `pending`, its
+//!   `ready/read` and its `udp/ready` entry count only datagrams that pass
+//!   (the policy takes arrivals through the filter before answering), so
+//!   no count or readiness promises a `recv` that answers absent.
 //! - **Options** are validated and recorded on every provider; the edge
 //!   applies all of them to the host socket (the host may round buffer
 //!   sizes; a value it refuses fails the write).
@@ -154,10 +168,50 @@
 //!   (`EdgeConfig::without_host_loopback`).
 //! - **UDP sends take address literals** (or names the provider knows
 //!   without a lookup); on the edge a DNS name is `InvalidArgument` — the
-//!   guest resolves first, as `sendto(2)` takes an address.
+//!   guest resolves first, as `sendto(2)` takes an address. A [`Policy`]
+//!   link to a name is resolved by the policy, through the inner
+//!   provider's cache (warmed at every bind): `resolve/{link}/ready` parks
+//!   until the target is looked up, a datagram to the link then goes to
+//!   its first IPv4 address (else its first), and replies read back as the
+//!   link. Before the lookup is done such a datagram is dropped, as to any
+//!   unresolvable destination — a send never parks on DNS.
+//! - **The aggregate lenses** (`tcp/ready`, `udp/ready`) list, without
+//!   parking, the handles a single-threaded guest has something to do
+//!   with: a connection when its `interest` is met — `read`: bytes, EOF, a
+//!   reset or a failure; `write`: room or a closed transmit (or a failure
+//!   or reset); `both`; `none`: never — as its `ready/{read,write,both}`
+//!   would answer now; a listener with an accept pending; a socket with a
+//!   datagram; and, through [`Resume`], every `reset` or `lost` handle.
+//!   Entries are inline (`{state, readable, room}`, `{state, pending}`,
+//!   `{pending}`), so the guest learns what to do in one read; each reads
+//!   back beneath the lens (`tcp/ready/conns/3`), and the lens is absent
+//!   of everything else. Level-triggered, like `poll(2)`: a handle stays
+//!   listed until it has nothing to do, so a guest that cannot act on one
+//!   (an echo with no room to send what it read) changes its interest —
+//!   `epoll_ctl`'s role, as a write. An accepted connection's interest
+//!   starts `read`; a connecting one's `both`, so the connect's completion
+//!   is listed either way. `*/ready/wait` parks until the lens lists
+//!   something and answers it (blocking, not consuming: watchable); a
+//!   release fails it. UDP write readiness stays per socket
+//!   (`ready/write`).
+//! - **Guest-side local ports.** A [`Policy`] shows an outbound
+//!   connection's `local` with a port from its [`EphemeralPorts`] in place
+//!   of the host's (and the guest address, when set): `fw` gives it the
+//!   block's switch endpoint's counter, so the block sees one ephemeral
+//!   port space whichever side a connection leaves by.
+//! - **Weak in flight.** A combinator's operation holds its inner
+//!   providers weakly once started: a parked read never keeps a view (and
+//!   its host sockets) alive; dropping the view's last handle closes its
+//!   handles and fails the read. [`Release`] stays the explicit stop.
 //! - **In-process networks** bind per host, not per address: a port is
 //!   taken on every address once bound on one. Ephemeral ports count up from
 //!   49152.
+//! - **Conformance refusal.** `check_refused` connects to a port that
+//!   refuses: by default a listener's port, closed — deterministic only
+//!   in-process. Against host sockets give it a port held in use and never
+//!   listening ([`conformance::Target::with_refused_port`]; the crate holds
+//!   an outbound connection's local port, since some hosts drop rather than
+//!   refuse a SYN to a bound, unlistened socket).
 //! - **Runtime-free core.** The portable crate uses no executor, timers or
 //!   sockets; it parks only through `structfs_service::handles::Gate`, and
 //!   builds for `wasm32-unknown-unknown`.
@@ -180,7 +234,7 @@ mod edge;
 mod certify;
 
 pub use engine::{Limits, Release};
-pub use fabric::{MemoryNetwork, Switch, SwitchEndpoint, EPHEMERAL_PORTS};
+pub use fabric::{EphemeralPorts, MemoryNetwork, Switch, SwitchEndpoint, EPHEMERAL_PORTS};
 pub use policy::Policy;
 pub use resume::Resume;
 pub use schema::{

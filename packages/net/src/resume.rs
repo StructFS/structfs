@@ -40,9 +40,10 @@ use structfs_core_store::{
 };
 
 use crate::schema::{
-    action_read, count, default_options, handle_of, map, BindRequest, ConnectRequest, Endpoint,
-    Kind, ListenRequest,
+    action_read, count, default_options, handle_of, map, ready_is_empty, ready_value, BindRequest,
+    ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready,
 };
+use crate::util::Held;
 
 /// What a guest id names.
 #[derive(Clone, Debug)]
@@ -119,17 +120,41 @@ impl Table {
 
 /// Stable handle ids across a seek handoff, over any provider `N` (see the
 /// module docs). Clones share one view.
-#[derive(Clone)]
+///
+/// The aggregate lenses list the inner provider's ready handles under the
+/// guest's ids, and every `reset` connection and `lost` listener or socket
+/// too (their `ready` paths answer at once, so `*/ready/wait` does).
 pub struct Resume<N> {
-    inner: N,
+    inner: Arc<N>,
     table: Arc<Mutex<Table>>,
+}
+
+impl<N> Clone for Resume<N> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            table: self.table.clone(),
+        }
+    }
+}
+
+/// A resume as its in-flight operations hold it: the provider weakly.
+struct View<N> {
+    inner: Held<N>,
+    table: Arc<Mutex<Table>>,
+}
+
+impl<N> View<N> {
+    fn lock(&self) -> MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl<N> Resume<N> {
     /// Translate `inner`'s handles.
     pub fn new(inner: N) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
             table: Arc::default(),
         }
     }
@@ -229,6 +254,10 @@ fn gone_node(kind: Kind, request: Option<&Value>, seen: Option<&Value>) -> Value
                     "options".to_string(),
                     field("options").unwrap_or_else(|| Value::Map(default_options())),
                 ),
+                (
+                    "interest".to_string(),
+                    field("interest").unwrap_or_else(|| Value::from("read")),
+                ),
             ]);
             for (key, value) in [("remote", remote), ("local", field("local"))] {
                 if let Some(value) = value {
@@ -299,6 +328,17 @@ fn rebind_request(kind: Kind, request: &Value, seen: Option<&Value>) -> Option<V
     }
 }
 
+/// The aggregate lens entry of a handle the live world does not hold.
+fn gone_entry(kind: Kind, node: &Value) -> Value {
+    let field = |key: &str| node.get(&Path::parse(key).expect("valid")).cloned();
+    let state = field("state").unwrap_or_else(|| Value::from("lost"));
+    match kind {
+        Kind::Conn => map([("state", state), ("readable", count(0)), ("room", count(0))]),
+        _ => map([("state", state), ("pending", count(0))]),
+    }
+}
+
+#[cfg(test)]
 async fn read_value<S: DetachedReader>(s: &mut S, path: &Path) -> Result<Option<Value>, Error> {
     Ok(match s.read_detached(path).await? {
         Some(record) => Some(record.into_value(&NoCodec)?),
@@ -306,12 +346,12 @@ async fn read_value<S: DetachedReader>(s: &mut S, path: &Path) -> Result<Option<
     })
 }
 
-impl<N: DetachedStore + Clone + Send + 'static> Resume<N> {
+impl<N: DetachedStore + Clone + Sync + 'static> Resume<N> {
     /// Reconcile the handles the replayed prefix opened with the live
     /// provider (see the module docs). Run once, at the handoff; a second
     /// run finds nothing to do.
     pub fn resume(&self) -> impl Future<Output = ()> + Send + 'static {
-        let mut this = self.clone();
+        let this = self.clone();
         async move {
             for kind in [Kind::Listener, Kind::Socket, Kind::Conn] {
                 let prior: Vec<(u64, Option<Value>, Option<Value>)> = {
@@ -338,8 +378,7 @@ impl<N: DetachedStore + Clone + Send + 'static> Resume<N> {
                     let rebound = match (action, &request) {
                         (Some(action), Some(request)) => {
                             match rebind_request(kind, request, seen.as_ref()) {
-                                Some(request) => this
-                                    .inner
+                                Some(request) => N::clone(&this.inner)
                                     .write_detached(
                                         &Path::parse(action).expect("valid"),
                                         Record::parsed(request),
@@ -369,16 +408,84 @@ impl<N: DetachedStore + Clone + Send + 'static> Resume<N> {
         }
     }
 
+    fn view(&self) -> View<N> {
+        View {
+            inner: Held::of(&self.inner),
+            table: self.table.clone(),
+        }
+    }
+}
+
+impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
     fn slot(&self, kind: Kind, guest: u64) -> Option<Slot> {
         self.lock().of(kind).slots.get(&guest).cloned()
     }
 
-    async fn listing(&mut self, kind: Kind) -> Result<Value, Error> {
-        let inner = read_value(
-            &mut self.inner,
-            &Path::parse(kind.collection()).expect("valid"),
-        )
-        .await?;
+    /// A lens of the inner provider under the guest's ids, with every
+    /// handle the live world does not hold (reset, lost) listed.
+    async fn lens(&self, lens: Lens) -> Result<Ready, Error> {
+        let at = Path::parse(lens.path()).expect("valid");
+        let inner = lens.parse(self.inner.value(&at).await?);
+        Ok(self.guest_lens(lens, &inner))
+    }
+
+    /// The inner provider's lens under the guest's ids, with the gone
+    /// handles.
+    fn guest_lens(&self, lens: Lens, inner: &Ready) -> Ready {
+        let mut ready = lens.empty();
+        let mut table = self.lock();
+        for kind in lens.kinds() {
+            let section = kind.section();
+            let ids = table.of(*kind);
+            let out = ready.get_mut(section).expect("the lens's sections");
+            for (id, entry) in &inner[section] {
+                if let Some(id) = PathComponent::id_of(id) {
+                    out.insert(ids.guest(id).to_string(), entry.clone());
+                }
+            }
+            for (guest, slot) in &ids.slots {
+                if let Slot::Gone(node) = slot {
+                    out.insert(guest.to_string(), gone_entry(*kind, node));
+                }
+            }
+        }
+        ready
+    }
+
+    /// Answer at once when a gone handle is held (it is always ready);
+    /// otherwise park on the inner wait and answer its lens under the
+    /// guest's ids.
+    async fn wait(&self, lens: Lens) -> Result<Option<Value>, Error> {
+        let gone = {
+            let mut table = self.lock();
+            lens.kinds().iter().any(|kind| {
+                table
+                    .of(*kind)
+                    .slots
+                    .values()
+                    .any(|slot| matches!(slot, Slot::Gone(_)))
+            })
+        };
+        if gone {
+            return Ok(Some(ready_value(self.lens(lens).await?)));
+        }
+        let at = Path::parse(&format!("{}/wait", lens.path())).expect("valid");
+        loop {
+            let Some(answer) = self.inner.value(&at).await? else {
+                return Ok(None);
+            };
+            let ready = self.guest_lens(lens, &lens.parse(Some(answer)));
+            if !ready_is_empty(&ready) {
+                return Ok(Some(ready_value(ready)));
+            }
+        }
+    }
+
+    async fn listing(&self, kind: Kind) -> Result<Value, Error> {
+        let inner = self
+            .inner
+            .value(&Path::parse(kind.collection()).expect("valid"))
+            .await?;
         let mut table = self.lock();
         let ids = table.of(kind);
         if let Some(Value::Map(inner)) = inner {
@@ -395,9 +502,15 @@ impl<N: DetachedStore + Clone + Send + 'static> Resume<N> {
         Ok(kind.listing(held))
     }
 
-    async fn read(mut self, path: Path) -> Result<Option<Value>, Error> {
+    async fn read(self, path: Path) -> Result<Option<Value>, Error> {
+        if let Some((lens, rest)) = Lens::of(&path) {
+            if Lens::is_wait(&rest) {
+                return self.wait(lens).await;
+            }
+            return Ok(ready_value(self.lens(lens).await?).get(&rest).cloned());
+        }
         let Some((kind, id, rest)) = handle_of(&path) else {
-            return read_value(&mut self.inner, &path).await;
+            return self.inner.value(&path).await;
         };
         let Some(guest) = id else {
             return self.listing(kind).await.map(Some);
@@ -405,7 +518,7 @@ impl<N: DetachedStore + Clone + Send + 'static> Resume<N> {
         let sub: Vec<&str> = rest.iter().collect();
         match self.slot(kind, guest) {
             Some(Slot::Live(inner)) => {
-                let answer = read_value(&mut self.inner, &kind.path(inner).join(&rest)).await?;
+                let answer = self.inner.value(&kind.path(inner).join(&rest)).await?;
                 if kind == Kind::Listener && sub == ["accept"] {
                     return Ok(answer
                         .as_ref()
@@ -443,7 +556,7 @@ impl<N: DetachedStore + Clone + Send + 'static> Resume<N> {
         }
     }
 
-    async fn write(mut self, path: Path, value: Value) -> Result<Path, Error> {
+    async fn write(self, path: Path, value: Value) -> Result<Path, Error> {
         let parts: Vec<&str> = path.iter().collect();
         let opens = match parts.as_slice() {
             ["tcp", "listen"] => Some(Kind::Listener),
@@ -452,26 +565,20 @@ impl<N: DetachedStore + Clone + Send + 'static> Resume<N> {
             _ => None,
         };
         if let Some(kind) = opens {
-            let written = self
-                .inner
-                .write_detached(&path, Record::parsed(value))
-                .await?;
+            let written = self.inner.write(&path, value).await?;
             return match kind.id_of_path(&written) {
                 Some(inner) => Ok(kind.path(self.lock().of(kind).guest(inner))),
                 None => Ok(written),
             };
         }
         let Some((kind, Some(guest), rest)) = handle_of(&path) else {
-            return self
-                .inner
-                .write_detached(&path, Record::parsed(value))
-                .await;
+            return self.inner.write(&path, value).await;
         };
         match self.slot(kind, guest) {
             Some(Slot::Live(inner)) => {
                 let close = rest.is_empty() && value.is_null();
                 self.inner
-                    .write_detached(&kind.path(inner).join(&rest), Record::parsed(value))
+                    .write(&kind.path(inner).join(&rest), value)
                     .await?;
                 if close {
                     self.lock().of(kind).release(guest);
@@ -509,19 +616,19 @@ impl<N: crate::Release> crate::Release for Resume<N> {
     }
 }
 
-impl<N: DetachedStore + Clone + Send + 'static> DetachedReader for Resume<N> {
+impl<N: DetachedStore + Clone + Sync + 'static> DetachedReader for Resume<N> {
     fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
-        let (this, path) = (self.clone(), from.clone());
-        Box::pin(async move { Ok(this.read(path).await?.map(Record::parsed)) })
+        let (view, path) = (self.view(), from.clone());
+        Box::pin(async move { Ok(view.read(path).await?.map(Record::parsed)) })
     }
 }
 
-impl<N: DetachedStore + Clone + Send + 'static> DetachedWriter for Resume<N> {
+impl<N: DetachedStore + Clone + Sync + 'static> DetachedWriter for Resume<N> {
     fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
-        let (this, path) = (self.clone(), to.clone());
+        let (view, path) = (self.view(), to.clone());
         Box::pin(async move {
             let value = data.into_value(&NoCodec)?;
-            this.write(path, value).await
+            view.write(path, value).await
         })
     }
 }
@@ -645,6 +752,26 @@ mod tests {
             .is_some());
         // The closed connection stays closed.
         assert!(read(&mut resume, "tcp/conns/2").await.unwrap().is_none());
+        // Reset connections are always ready: the lens lists them, and its
+        // wait answers at once.
+        let ready = read(&mut resume, "tcp/ready/wait").await.unwrap().unwrap();
+        for conn in ["0", "1"] {
+            assert_eq!(
+                ready.get(&p(&format!("conns/{conn}/state"))),
+                Some(&Value::from("reset")),
+                "{ready:?}"
+            );
+        }
+        assert_eq!(
+            read(&mut resume, "tcp/ready/conns/0/readable")
+                .await
+                .unwrap(),
+            Some(Value::Integer(0))
+        );
+        assert_eq!(
+            read(&mut resume, "tcp/conns/0/interest").await.unwrap(),
+            Some(Value::from("read"))
+        );
 
         // New handles never reuse a held id.
         let fresh = write(&mut resume, "tcp/connect", to("127.0.0.1:80"))
@@ -713,6 +840,14 @@ mod tests {
             read(&mut resume, "tcp/listeners/0/accept").await,
             Err(Error::Conflict { .. })
         ));
+        // A lost listener is listed as ready, so a watching guest learns.
+        assert_eq!(
+            read(&mut resume, "tcp/ready/listeners/0").await.unwrap(),
+            Some(map([
+                ("state", Value::from("lost")),
+                ("pending", Value::Integer(0)),
+            ]))
+        );
         // The socket re-bound (published: the guest sees its own port), and
         // the listing holds the lost listeners.
         assert_eq!(
@@ -805,6 +940,53 @@ mod tests {
         // The port is free again, and the next id is past every old one.
         let again = write(&mut resume, "tcp/listen", port(7)).await.unwrap();
         assert_eq!(again, p("tcp/listeners/3"));
+    }
+
+    /// A parked read holds the combinators' providers weakly: dropping
+    /// every handle of the view ends it (the view's handles close, freeing
+    /// the switch endpoint), where a strong clone would pin the view and
+    /// park on forever.
+    #[tokio::test]
+    async fn a_parked_read_does_not_keep_the_view_alive() {
+        let switch = crate::Switch::new();
+        let mut view = Resume::new(crate::Union::new(
+            switch.endpoint("web").unwrap(),
+            Policy::new(MemoryNetwork::new()).allow_unpublished(true),
+        ));
+        let listener = write(&mut view, "tcp/listen", port(7)).await.unwrap();
+        let socket = write(&mut view, "udp/bind", port(7)).await.unwrap();
+        let parked: Vec<_> = [
+            format!("{listener}/ready"),
+            format!("{socket}/ready/read"),
+            "tcp/ready/wait".to_string(),
+            "udp/ready/wait".to_string(),
+        ]
+        .iter()
+        .map(|at| tokio::spawn(view.clone().read_detached(&p(at))))
+        .collect();
+        tokio::task::yield_now().await;
+        assert!(parked.iter().all(|read| !read.is_finished()));
+        drop(view);
+        for read in parked {
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), read)
+                .await
+                .expect("the parked read ended with its view")
+                .unwrap();
+            assert!(ended.is_err(), "{ended:?}");
+        }
+        assert!(switch.endpoints().is_empty(), "the endpoint was freed");
+    }
+
+    /// Over a provider that serves no lens, the lens is empty and its wait
+    /// absent.
+    #[tokio::test]
+    async fn lenses_over_a_provider_without_them() {
+        let mut resume = Resume::new(crate::util::Absent);
+        assert_eq!(read(&mut resume, "tcp/ready/wait").await.unwrap(), None);
+        assert_eq!(
+            read(&mut resume, "udp/ready/sockets").await.unwrap(),
+            Some(Value::map())
+        );
     }
 
     #[tokio::test]

@@ -495,6 +495,16 @@ impl Kind {
         PathComponent::id_of(id)
     }
 
+    /// The section of the aggregate lens that lists this kind:
+    /// `tcp/ready/{conns,listeners}`, `udp/ready/sockets`.
+    pub(crate) fn section(self) -> &'static str {
+        match self {
+            Kind::Listener => "listeners",
+            Kind::Conn => "conns",
+            Kind::Socket => "sockets",
+        }
+    }
+
     /// The id a write's result path (`tcp/conns/3`) names.
     pub(crate) fn id_of_path(self, path: &Path) -> Option<u64> {
         let collection = Path::parse(self.collection()).expect("collections are valid");
@@ -502,6 +512,102 @@ impl Kind {
         (rest.len() == 1)
             .then(|| PathComponent::id_of(&rest[0]))
             .flatten()
+    }
+}
+
+// ── The aggregate readiness lenses ──────────────────────────────────
+
+/// One aggregate readiness lens: `tcp/ready` (connections and listeners)
+/// or `udp/ready` (sockets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lens {
+    Tcp,
+    Udp,
+}
+
+/// An aggregate lens: section (`conns`, ...) → id → entry.
+pub(crate) type Ready = BTreeMap<&'static str, BTreeMap<String, Value>>;
+
+impl Lens {
+    /// Split a lens path: the lens and the path beneath `ready`.
+    pub(crate) fn of(path: &Path) -> Option<(Self, Path)> {
+        let mut parts = path.iter();
+        let lens = match (parts.next(), parts.next()) {
+            (Some("tcp"), Some("ready")) => Self::Tcp,
+            (Some("udp"), Some("ready")) => Self::Udp,
+            _ => return None,
+        };
+        Some((lens, path.slice(2, path.len())))
+    }
+
+    /// Whether `rest` (beneath `ready`) is the lens's parking `wait`.
+    pub(crate) fn is_wait(rest: &Path) -> bool {
+        rest.len() == 1 && rest.iter().next() == Some("wait")
+    }
+
+    /// The lens path, `tcp/ready` or `udp/ready`.
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Lens::Tcp => "tcp/ready",
+            Lens::Udp => "udp/ready",
+        }
+    }
+
+    /// The kinds the lens lists.
+    pub(crate) fn kinds(self) -> &'static [Kind] {
+        match self {
+            Lens::Tcp => &[Kind::Conn, Kind::Listener],
+            Lens::Udp => &[Kind::Socket],
+        }
+    }
+
+    /// The lens with every section empty.
+    pub(crate) fn empty(self) -> Ready {
+        self.kinds()
+            .iter()
+            .map(|kind| (kind.section(), BTreeMap::new()))
+            .collect()
+    }
+
+    /// The lens from a value a provider answered (sections it lacks are
+    /// empty; anything malformed reads as nothing ready).
+    pub(crate) fn parse(self, value: Option<Value>) -> Ready {
+        let mut ready = self.empty();
+        if let Some(Value::Map(mut sections)) = value {
+            for (section, entries) in ready.iter_mut() {
+                if let Some(Value::Map(found)) = sections.remove(*section) {
+                    *entries = found;
+                }
+            }
+        }
+        ready
+    }
+}
+
+/// Whether nothing is ready.
+pub(crate) fn ready_is_empty(ready: &Ready) -> bool {
+    ready.values().all(BTreeMap::is_empty)
+}
+
+/// The lens as it is served.
+pub(crate) fn ready_value(ready: Ready) -> Value {
+    Value::Map(
+        ready
+            .into_iter()
+            .map(|(section, entries)| (section.to_string(), Value::Map(entries)))
+            .collect(),
+    )
+}
+
+/// The `pending` count of a lens or node entry (0 when absent).
+pub(crate) fn pending_of(entry: Option<&Value>) -> u64 {
+    match entry {
+        Some(Value::Map(map)) => match map.get("pending") {
+            Some(Value::Integer(n)) => (*n).max(0) as u64,
+            Some(Value::Unsigned(n)) => *n,
+            _ => 0,
+        },
+        _ => 0,
     }
 }
 
@@ -623,7 +729,11 @@ pub const TEMPLATES: &[Template] = &[
         "resolve/{name}/ready",
         "Park until a lookup of name is done (then resolve/{name} answers)",
     ),
-    node("tcp", false, "TCP: listen, connect, listeners, conns"),
+    node(
+        "tcp",
+        false,
+        "TCP: listen, connect, listeners, conns, ready",
+    ),
     action(
         "tcp/listen",
         "Listen: write {port, addr?, backlog?}, returns tcp/listeners/{id}",
@@ -648,6 +758,17 @@ pub const TEMPLATES: &[Template] = &[
             ("options", "map, optional: initial connection options"),
         ],
         Some("tcp/conns/{id}"),
+    ),
+    node(
+        "tcp/ready",
+        false,
+        "Ready handles, never parking: {conns: {id -> {state, readable, room}}, \
+         listeners: {id -> {state, pending}}} — each connection whose interest is met, \
+         each listener with an accept pending",
+    ),
+    ready(
+        "tcp/ready/wait",
+        "Park until tcp/ready lists something; answers it",
     ),
     node("tcp/listeners", false, "Listeners: {id -> Reference}"),
     node(
@@ -703,7 +824,13 @@ pub const TEMPLATES: &[Template] = &[
         true,
         "One option: nodelay, keepalive, rcvbuf, sndbuf, linger",
     ),
-    node("udp", false, "UDP: bind, sockets"),
+    node(
+        "tcp/conns/{id}/interest",
+        true,
+        "What tcp/ready lists the connection for: read, write, both or none \
+         (accepted: read; connecting: both)",
+    ),
+    node("udp", false, "UDP: bind, sockets, ready"),
     action(
         "udp/bind",
         "Bind: write {port, addr?}, returns udp/sockets/{id}",
@@ -715,6 +842,16 @@ pub const TEMPLATES: &[Template] = &[
             ),
         ],
         Some("udp/sockets/{id}"),
+    ),
+    node(
+        "udp/ready",
+        false,
+        "Ready sockets, never parking: {sockets: {id -> {pending}}} — each socket \
+         with a datagram to receive",
+    ),
+    ready(
+        "udp/ready/wait",
+        "Park until udp/ready lists something; answers it",
     ),
     node("udp/sockets", false, "Sockets: {id -> Reference}"),
     node(
@@ -915,7 +1052,9 @@ pub(crate) fn docs() -> Value {
             Value::from(
                 "TCP and UDP as paths. Writes to listen, connect and bind return handle paths; \
                  nothing parks except ready paths, so a single-threaded caller multiplexes \
-                 by parking on (or watching) ready and then reading without parking.",
+                 by parking on (or watching) ready and then reading without parking. \
+                 tcp/ready and udp/ready list every handle with something to do, so one \
+                 park on (or watch of) tcp/ready/wait or udp/ready/wait serves them all.",
             ),
         ),
         ("paths", paths),
@@ -952,6 +1091,7 @@ pub(crate) fn tcp() -> Value {
         ("connect", link("tcp/connect", "action")),
         ("listeners", link("tcp/listeners", "collection")),
         ("conns", link("tcp/conns", "collection")),
+        ("ready", link("tcp/ready", "readiness")),
     ])
 }
 
@@ -960,6 +1100,7 @@ pub(crate) fn udp() -> Value {
     map([
         ("bind", link("udp/bind", "action")),
         ("sockets", link("udp/sockets", "collection")),
+        ("ready", link("udp/ready", "readiness")),
     ])
 }
 
@@ -980,7 +1121,9 @@ pub(crate) fn read_static(path: &Path) -> Option<Option<Value>> {
         ["tcp", "connect", ..] => action_read("tcp/connect", &rest(2)),
         ["udp", "bind", ..] => action_read("udp/bind", &rest(2)),
         ["interfaces", ..] | ["resolve", ..] => return None,
-        ["tcp", "listeners" | "conns", ..] | ["udp", "sockets", ..] => return None,
+        ["tcp", "listeners" | "conns" | "ready", ..] | ["udp", "sockets" | "ready", ..] => {
+            return None
+        }
         _ => None,
     })
 }

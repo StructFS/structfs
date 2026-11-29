@@ -3,14 +3,17 @@
 //! rules. A provider supplies only its transport, as a [`Backend`].
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use structfs_core_store::{DetachedFuture, Error, Path, PathComponent, Value};
+use structfs_service::handles::Gate;
 
-use crate::cells::{Conn, Listener, Socket};
+use crate::cells::{Conn, Interest, Listener, Socket};
 use crate::schema::{
-    action_read, bytes_of, check_option, handle_of, read_static, resolved, template_of,
-    BindRequest, ConnectRequest, Kind, ListenRequest, SendRequest,
+    action_read, bytes_of, check_option, handle_of, read_static, ready_is_empty, ready_value,
+    resolved, template_of, BindRequest, ConnectRequest, Kind, Lens, ListenRequest, Ready,
+    SendRequest,
 };
 
 /// Bounds on one provider view: handle budgets (exhausted: `ResourceLimit`)
@@ -167,6 +170,11 @@ pub(crate) struct Engine {
     backend: Box<dyn Backend>,
     limits: Limits,
     tables: Mutex<Tables>,
+    /// Notified by every handle of the view on any change: what the
+    /// aggregate `{tcp,udp}/ready/wait` parks on.
+    ready: Arc<Gate>,
+    /// Counts releases, so a parked aggregate wait fails on one.
+    releases: AtomicU64,
 }
 
 impl Drop for Engine {
@@ -185,6 +193,8 @@ impl Engine {
             backend: Box::new(backend),
             limits,
             tables: Mutex::new(Tables::default()),
+            ready: Arc::new(Gate::new()),
+            releases: AtomicU64::new(0),
         })
     }
 
@@ -206,6 +216,71 @@ impl Engine {
         listeners.values().for_each(|l| l.close());
         conns.values().for_each(|c| c.close());
         sockets.values().for_each(|s| s.close());
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        self.ready.notify();
+    }
+
+    /// The aggregate lens: every handle of the lens's kinds with something
+    /// to do (see [`Conn::entry`], [`Listener::entry`], [`Socket::entry`]).
+    fn lens(&self, lens: Lens) -> Ready {
+        let tables = self.lock();
+        let mut ready = lens.empty();
+        let mut put = |kind: Kind, id: u64, entry: Option<Value>| {
+            if let (Some(entry), Some(section)) = (entry, ready.get_mut(kind.section())) {
+                section.insert(id.to_string(), entry);
+            }
+        };
+        match lens {
+            Lens::Tcp => {
+                for (id, conn) in &tables.conns.items {
+                    put(Kind::Conn, *id, conn.entry());
+                }
+                for (id, listener) in &tables.listeners.items {
+                    put(Kind::Listener, *id, listener.entry());
+                }
+            }
+            Lens::Udp => {
+                for (id, socket) in &tables.sockets.items {
+                    put(Kind::Socket, *id, socket.entry());
+                }
+            }
+        }
+        ready
+    }
+
+    /// Whether the lens would list anything: [`lens`](Self::lens) without
+    /// building it, for the check a parked wait re-runs on every change.
+    fn any_ready(&self, lens: Lens) -> bool {
+        let tables = self.lock();
+        match lens {
+            Lens::Tcp => {
+                tables.conns.items.values().any(|c| c.is_ready())
+                    || tables.listeners.items.values().any(|l| l.pending() > 0)
+            }
+            Lens::Udp => tables.sockets.items.values().any(|s| s.pending() > 0),
+        }
+    }
+
+    /// Park until the lens lists something, without holding the engine;
+    /// answer it. A release, or the view dropped, fails the park.
+    async fn wait(self: Arc<Self>, lens: Lens) -> Result<Option<Value>, Error> {
+        let (gate, releases) = (self.ready.clone(), self.releases.load(Ordering::SeqCst));
+        let engine = Arc::downgrade(&self);
+        drop(self);
+        gate.wait_until(|| {
+            let Some(engine) = engine.upgrade() else {
+                return Some(Err(Error::cancelled("the network view was dropped")));
+            };
+            if engine.releases.load(Ordering::SeqCst) != releases {
+                return Some(Err(Error::cancelled("the network view was released")));
+            }
+            if !engine.any_ready(lens) {
+                return None;
+            }
+            let ready = engine.lens(lens);
+            (!ready_is_empty(&ready)).then(|| Ok(Some(ready_value(ready))))
+        })
+        .await
     }
 
     fn listener(&self, id: u64) -> Option<Arc<Listener>> {
@@ -238,7 +313,9 @@ impl Engine {
         let Some(incoming) = listener.take() else {
             return Ok(None);
         };
-        let id = tables.conns.insert(Conn::accepted(incoming));
+        let conn = Conn::accepted(incoming);
+        conn.observe(&self.ready);
+        let id = tables.conns.insert(conn);
         Ok(Some(Kind::Conn.link(id)))
     }
 
@@ -287,6 +364,12 @@ impl Engine {
                     .and_then(|addrs| resolved(&addrs).get(&rest(2)).cloned()));
             }
             _ => {}
+        }
+        if let Some((lens, rest)) = Lens::of(&path) {
+            if Lens::is_wait(&rest) {
+                return self.wait(lens).await;
+            }
+            return Ok(ready_value(self.lens(lens)).get(&rest).cloned());
         }
         let Some((kind, id, rest)) = handle_of(&path) else {
             return Ok(None);
@@ -381,11 +464,13 @@ impl Engine {
                 let mut tables = self.lock();
                 tables.listeners.room(self.limits.listeners, "listener")?;
                 let listener = self.backend.listen(&request, backlog, &self.limits)?;
+                listener.observe(&self.ready);
                 return Ok(Kind::Listener.path(tables.listeners.insert(listener)));
             }
             ["tcp", "connect"] => {
                 let request = ConnectRequest::from_value(&value)?;
                 let conn = Conn::connecting(request.to.to_string(), request.options.clone());
+                conn.observe(&self.ready);
                 let id = {
                     let mut tables = self.lock();
                     tables.conns.room(self.limits.conns, "connection")?;
@@ -399,6 +484,7 @@ impl Engine {
                 let mut tables = self.lock();
                 tables.sockets.room(self.limits.sockets, "socket")?;
                 let socket = self.backend.bind(&request, &self.limits)?;
+                socket.observe(&self.ready);
                 return Ok(Kind::Socket.path(tables.sockets.insert(socket)));
             }
             _ => {}
@@ -430,6 +516,7 @@ impl Engine {
                         let key = PathComponent::key_of(key).unwrap_or_default();
                         conn.set_option(&key, check_option(&key, &value)?)?
                     }
+                    ["interest"] => conn.set_interest(Interest::from_value(&value)?),
                     _ => return Err(self.refuse(&path)),
                 }
             }
@@ -570,6 +657,66 @@ mod tests {
         );
     }
 
+    /// A parked aggregate wait fails when the view is released (as parked
+    /// `ready` reads do) or dropped, rather than parking on forever; the
+    /// view stays usable after a release.
+    #[tokio::test]
+    async fn release_and_drop_fail_a_parked_aggregate_wait() {
+        use crate::{MemoryNetwork, Release};
+        use structfs_core_store::{DetachedReader, DetachedWriter, Record};
+
+        let mut net = MemoryNetwork::new();
+        // The started read holds no handle of the view.
+        let wait = |net: &MemoryNetwork, lens: &str| {
+            let at = Path::parse(&format!("{lens}/wait")).unwrap();
+            tokio::spawn(net.clone().read_detached(&at))
+        };
+        let parked = [wait(&net, "tcp/ready"), wait(&net, "udp/ready")];
+        tokio::task::yield_now().await;
+        assert!(parked.iter().all(|p| !p.is_finished()), "nothing is ready");
+        net.release();
+        for parked in parked {
+            let ended = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+                .await
+                .expect("the release ended the wait")
+                .unwrap();
+            assert!(matches!(ended, Err(Error::Cancelled { .. })), "{ended:?}");
+        }
+        // Still usable: a socket with a datagram is ready at once.
+        let socket = net
+            .write_detached(
+                &Path::parse("udp/bind").unwrap(),
+                Record::parsed(crate::schema::map([("port", Value::from(9i64))])),
+            )
+            .await
+            .unwrap();
+        net.write_detached(
+            &Path::parse(&format!("{socket}/send")).unwrap(),
+            Record::parsed(crate::schema::map([
+                ("to", Value::from("127.0.0.1:9")),
+                ("bytes", Value::from("x")),
+            ])),
+        )
+        .await
+        .unwrap();
+        assert!(net
+            .read_detached(&Path::parse("udp/ready/wait").unwrap())
+            .await
+            .unwrap()
+            .is_some());
+
+        // Dropping every handle of the view ends a parked wait too.
+        let quiet = MemoryNetwork::new();
+        let parked = wait(&quiet, "tcp/ready");
+        tokio::task::yield_now().await;
+        drop(quiet);
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("the drop ended the wait")
+            .unwrap();
+        assert!(matches!(ended, Err(Error::Cancelled { .. })), "{ended:?}");
+    }
+
     #[tokio::test]
     async fn handle_writes_refuse_what_is_not_theirs() {
         use crate::schema::map;
@@ -626,6 +773,14 @@ mod tests {
                 .and_then(|r| r.as_value().cloned()),
             Some(Value::from("null"))
         );
+        // Beneath a lens, what it does not list is absent.
+        for absent in ["tcp/ready/nope", "udp/ready/sockets/9", "tcp/ready/wait/x"] {
+            let read = net
+                .read_detached(&Path::parse(absent).unwrap())
+                .await
+                .unwrap();
+            assert!(read.is_none(), "{absent}");
+        }
         // Unknown handles read as absent beneath their collections.
         for absent in [
             "tcp/listeners/9/ready",

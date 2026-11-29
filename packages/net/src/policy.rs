@@ -1,7 +1,8 @@
 //! [`Policy`]: authority over a network provider, in the spirit of Plan 9's
 //! `cs` and of core-store's `Rooted`/`Masked` combinators.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use structfs_core_store::{
@@ -9,10 +10,12 @@ use structfs_core_store::{
     PathComponent, Record, Value,
 };
 
+use crate::fabric::EphemeralPorts;
 use crate::schema::{
-    handle_of, is_local_host, resolved, BindRequest, ConnectRequest, Endpoint, Kind, ListenRequest,
-    SendRequest, WILDCARD,
+    count, handle_of, is_local_host, map, ready_is_empty, ready_value, resolved, BindRequest,
+    ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready, SendRequest, WILDCARD,
 };
+use crate::util::Held;
 
 /// An allowlist entry: `host:port`, either part `*`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,14 +67,21 @@ impl Pattern {
 /// Recent destinations an ephemeral socket remembers sending to.
 const SENT: usize = 64;
 
+/// Datagrams an ephemeral socket holds once filtered; beyond it, arrivals
+/// are dropped, as UDP drops.
+const QUEUE: usize = 256;
+
 /// A UDP socket the policy opened on an ephemeral inner port because the
 /// guest's port is not published: the port the guest asked for (when it
-/// asked for one), and where it has sent — the only sources whose
-/// datagrams it accepts.
+/// asked for one), where it has sent — the only sources whose datagrams it
+/// accepts — and the datagrams taken from the inner socket that passed
+/// that filter, not yet received. Counts and readiness are of `queue`
+/// alone, so they never count a datagram the filter drops.
 #[derive(Default)]
 struct Ephemeral {
     guest_port: Option<u16>,
-    sent: std::collections::VecDeque<Endpoint>,
+    sent: VecDeque<Endpoint>,
+    queue: VecDeque<Value>,
 }
 
 /// Whether two endpoints are the same destination: equal, or the same
@@ -89,6 +99,12 @@ fn same_endpoint(a: &Endpoint, b: &Endpoint) -> bool {
 struct PolicyState {
     /// Inner socket id → its ephemeral binding.
     sockets: BTreeMap<u64, Ephemeral>,
+    /// Inner connection id → the guest-side local port an outbound
+    /// connection shows in place of the host's.
+    conns: BTreeMap<u64, u16>,
+    /// Addresses link targets that are names resolved to → the link name,
+    /// so their traffic reads back as the link, like a literal target's.
+    aliases: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -143,25 +159,34 @@ impl Rules {
         }
     }
 
-    /// The guest's view of a remote address: a link's target reads as its
-    /// name.
-    fn remote(&self, addr: &str) -> String {
+    /// The guest's view of a remote address: a link's target (or an
+    /// address a named target resolved to, in `aliases`) reads as its name.
+    fn remote(&self, aliases: &BTreeMap<String, String>, addr: &str) -> String {
         let Ok(remote) = Endpoint::parse(addr) else {
             return addr.to_string();
         };
-        match self
+        let name = self
             .links
             .iter()
             .find(|(_, target)| **target == remote.host)
-        {
-            Some((name, _)) => Endpoint::new(name.clone(), remote.port).to_string(),
+            .map(|(name, _)| name)
+            .or_else(|| aliases.get(&remote.host));
+        match name {
+            Some(name) => Endpoint::new(name.clone(), remote.port).to_string(),
             None => addr.to_string(),
         }
     }
 
-    /// Rewrite the address fields of a handle node (or a datagram). An
-    /// ephemeral socket's `local` reads with the port the guest asked for.
-    fn rewrite(&self, kind: Kind, guest_port: Option<u16>, mut node: Value) -> Value {
+    /// Rewrite the address fields of a handle node (or a datagram). A
+    /// `guest_port` replaces the local port: the port an ephemeral socket's
+    /// guest asked for, or an outbound connection's guest-side port.
+    fn rewrite(
+        &self,
+        state: &Mutex<PolicyState>,
+        kind: Kind,
+        guest_port: Option<u16>,
+        mut node: Value,
+    ) -> Value {
         let published = match kind {
             Kind::Socket => &self.publish_udp,
             _ => &self.publish_tcp,
@@ -170,15 +195,22 @@ impl Rules {
             if let Some(Value::String(local)) = map.get_mut("local") {
                 *local = match guest_port {
                     Some(port) => {
-                        Endpoint::new(self.guest_addr.as_deref().unwrap_or("0.0.0.0"), port)
-                            .to_string()
+                        let host = match (&self.guest_addr, kind) {
+                            (Some(guest), _) => guest.clone(),
+                            (None, Kind::Conn) => Endpoint::parse(local)
+                                .map(|local| local.host)
+                                .unwrap_or_else(|_| "0.0.0.0".into()),
+                            (None, _) => "0.0.0.0".into(),
+                        };
+                        Endpoint::new(host, port).to_string()
                     }
                     None => self.local(published, local),
                 };
             }
+            let aliases = &lock(state).aliases;
             for field in ["remote", "from"] {
                 if let Some(Value::String(remote)) = map.get_mut(field) {
-                    *remote = self.remote(remote);
+                    *remote = self.remote(aliases, remote);
                 }
             }
         }
@@ -220,21 +252,44 @@ impl Rules {
 ///   shows the real client's address, as a published container port does.
 ///
 /// Everything else passes through unchanged.
-#[derive(Clone)]
 pub struct Policy<N> {
-    inner: N,
+    inner: Arc<N>,
     rules: Arc<Rules>,
     state: Arc<Mutex<PolicyState>>,
+    ports: EphemeralPorts,
+}
+
+impl<N> Clone for Policy<N> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            rules: self.rules.clone(),
+            state: self.state.clone(),
+            ports: self.ports.clone(),
+        }
+    }
 }
 
 impl<N> Policy<N> {
     /// A policy over `inner` that refuses everything but what it is told.
     pub fn new(inner: N) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
             rules: Arc::default(),
             state: Arc::default(),
+            ports: EphemeralPorts::counter(),
         }
+    }
+
+    /// Where outbound connections' guest-side local ports come from
+    /// (default: [`EphemeralPorts::counter`]). An outbound connection's
+    /// `local` reads with one of these in place of the host's port, so the
+    /// guest never sees a host port; give a union's policy the switch
+    /// endpoint's ([`SwitchEndpoint::ephemeral_ports`](crate::SwitchEndpoint::ephemeral_ports)).
+    #[must_use]
+    pub fn ephemeral_ports(mut self, ports: EphemeralPorts) -> Self {
+        self.ports = ports;
+        self
     }
 
     fn rules(&mut self) -> &mut Rules {
@@ -308,57 +363,252 @@ fn publication(guest: u16, host: &str) -> Result<Endpoint, Error> {
     Ok(host)
 }
 
-async fn read_value<S: DetachedReader>(inner: &mut S, path: &Path) -> Result<Option<Value>, Error> {
-    Ok(match inner.read_detached(path).await? {
-        Some(record) => Some(record.into_value(&NoCodec)?),
-        None => None,
-    })
+/// `resolve/{name}` for a host name.
+fn resolve_path(name: &str, ready: bool) -> Path {
+    let mut parts = vec![
+        "resolve".to_string(),
+        PathComponent::encode(name).into_string(),
+    ];
+    if ready {
+        parts.push("ready".into());
+    }
+    Path::from_components(parts)
+}
+
+/// The addresses of a `resolve/{name}` node.
+fn addrs_of(node: &Value) -> Vec<String> {
+    match node.get(&Path::parse("addrs").expect("valid")) {
+        Some(Value::Array(addrs)) => addrs
+            .iter()
+            .filter_map(|a| match a {
+                Value::String(a) => Some(a.clone()),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn is_literal(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok()
+}
+
+/// The source of a datagram value.
+fn source(datagram: &Value) -> Option<Endpoint> {
+    match datagram.get(&Path::parse("from").expect("valid")) {
+        Some(Value::String(from)) => Endpoint::parse(from).ok(),
+        _ => None,
+    }
 }
 
 impl Rules {
-    async fn resolve_link<S: DetachedReader>(
-        &self,
-        inner: &mut S,
-        target: &str,
-    ) -> Result<Value, Error> {
-        let at = Path::from_components(vec![
-            "resolve".into(),
-            PathComponent::encode(target).into_string(),
-        ]);
-        Ok(read_value(inner, &at)
-            .await?
-            .unwrap_or_else(|| resolved(&[target.to_string()])))
-    }
-
-    async fn read<S: DetachedReader>(
+    /// A link's resolution: a literal target at once; a name through the
+    /// inner provider (absent while its lookup runs). The addresses a name
+    /// resolves to are remembered as the link's.
+    async fn resolve_link<N: DetachedStore + Clone + Sync + 'static>(
         &self,
         state: &Mutex<PolicyState>,
-        inner: &mut S,
+        inner: &Held<N>,
+        name: &str,
+        target: &str,
+        ready: bool,
+    ) -> Result<Option<Value>, Error> {
+        if is_literal(target) {
+            return Ok(Some(resolved(&[target.to_string()])));
+        }
+        let node = inner.value(&resolve_path(target, ready)).await?;
+        if let Some(node) = &node {
+            let mut state = lock(state);
+            for addr in addrs_of(node) {
+                state
+                    .aliases
+                    .entry(addr)
+                    .or_insert_with(|| name.to_string());
+            }
+        }
+        Ok(node)
+    }
+
+    /// Where a datagram to `to` goes: a link to a name goes to an address
+    /// the inner provider knows for it now (the first IPv4 one, else the
+    /// first), or nowhere (`None`: dropped, as to any unresolvable
+    /// destination) while its lookup runs.
+    async fn datagram_destination<N: DetachedStore + Clone + Sync + 'static>(
+        &self,
+        state: &Mutex<PolicyState>,
+        inner: &Held<N>,
+        to: &Endpoint,
+    ) -> Result<Option<Endpoint>, Error> {
+        let destination = self.outbound(to)?;
+        match self.links.get(&to.host) {
+            Some(target) if !is_literal(target) => {
+                let node = self
+                    .resolve_link(state, inner, &to.host, target, false)
+                    .await?;
+                let ips: Vec<IpAddr> = node
+                    .map(|node| addrs_of(&node))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|addr| addr.parse().ok())
+                    .collect();
+                Ok(ips
+                    .iter()
+                    .find(|ip| ip.is_ipv4())
+                    .or(ips.first())
+                    .map(|ip| Endpoint::new(ip.to_string(), to.port)))
+            }
+            _ => Ok(Some(destination)),
+        }
+    }
+
+    /// Start lookups of every link target that is a name, so datagrams to
+    /// the links find them resolved.
+    async fn warm_links<N: DetachedStore + Clone + Sync + 'static>(
+        &self,
+        state: &Mutex<PolicyState>,
+        inner: &Held<N>,
+    ) {
+        for (name, target) in &self.links {
+            if !is_literal(target) {
+                let _ = self.resolve_link(state, inner, name, target, false).await;
+            }
+        }
+    }
+
+    /// Admit a datagram an ephemeral socket's inner socket received: queue
+    /// it if it comes from where the socket sent (and there is room).
+    fn admit(state: &Mutex<PolicyState>, id: u64, datagram: Value) {
+        let Some(from) = source(&datagram) else {
+            return;
+        };
+        let mut state = lock(state);
+        if let Some(socket) = state.sockets.get_mut(&id) {
+            if socket.sent.iter().any(|to| same_endpoint(to, &from)) && socket.queue.len() < QUEUE {
+                socket.queue.push_back(datagram);
+            }
+        }
+    }
+
+    /// Take everything an ephemeral socket's inner socket holds through
+    /// the filter; the deliverable count.
+    async fn drain<N: DetachedStore + Clone + Sync + 'static>(
+        state: &Mutex<PolicyState>,
+        inner: &Held<N>,
+        id: u64,
+    ) -> Result<usize, Error> {
+        let recv = Kind::Socket
+            .path(id)
+            .join(&Path::parse("recv").expect("valid"));
+        while let Some(datagram) = inner.value(&recv).await? {
+            Self::admit(state, id, datagram);
+        }
+        Ok(lock(state)
+            .sockets
+            .get(&id)
+            .map_or(0, |socket| socket.queue.len()))
+    }
+
+    /// The next deliverable datagram of an ephemeral socket.
+    async fn take<N: DetachedStore + Clone + Sync + 'static>(
+        state: &Mutex<PolicyState>,
+        inner: &Held<N>,
+        id: u64,
+    ) -> Result<Option<Value>, Error> {
+        let recv = Kind::Socket
+            .path(id)
+            .join(&Path::parse("recv").expect("valid"));
+        loop {
+            let queued = lock(state)
+                .sockets
+                .get_mut(&id)
+                .and_then(|socket| socket.queue.pop_front());
+            if queued.is_some() {
+                return Ok(queued);
+            }
+            match inner.value(&recv).await? {
+                Some(datagram) => Self::admit(state, id, datagram),
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// An ephemeral socket's node, its `pending` the deliverable count.
+    async fn filtered_node<N: DetachedStore + Clone + Sync + 'static>(
+        state: &Mutex<PolicyState>,
+        inner: &Held<N>,
+        id: u64,
+    ) -> Result<Option<Value>, Error> {
+        let Some(Value::Map(mut node)) = inner.value(&Kind::Socket.path(id)).await? else {
+            return Ok(None);
+        };
+        let pending = Self::drain(state, inner, id).await?;
+        node.insert("pending".into(), count(pending));
+        Ok(Some(Value::Map(node)))
+    }
+
+    /// `udp/ready`, with ephemeral sockets listed by what they would
+    /// deliver.
+    async fn udp_ready<N: DetachedStore + Clone + Sync + 'static>(
+        state: &Mutex<PolicyState>,
+        inner: &Held<N>,
+    ) -> Result<Ready, Error> {
+        let mut ready = Lens::Udp.parse(
+            inner
+                .value(&Path::parse("udp/ready").expect("valid"))
+                .await?,
+        );
+        let filtered: Vec<u64> = lock(state).sockets.keys().copied().collect();
+        for id in filtered {
+            let pending = Self::drain(state, inner, id).await?;
+            if let Some(sockets) = ready.get_mut(Kind::Socket.section()) {
+                sockets.remove(&id.to_string());
+                if pending > 0 {
+                    sockets.insert(id.to_string(), map([("pending", count(pending))]));
+                }
+            }
+        }
+        Ok(ready)
+    }
+
+    async fn read<N: DetachedStore + Clone + Sync + 'static>(
+        &self,
+        state: &Mutex<PolicyState>,
+        inner: &Held<N>,
         path: Path,
     ) -> Result<Option<Value>, Error> {
         let parts: Vec<&str> = path.iter().collect();
         match parts.as_slice() {
             ["resolve"] => {
                 // What the guest may look up, and the links.
-                let mut names = match read_value(inner, &path).await? {
+                let mut names = match inner.value(&path).await? {
                     Some(Value::Map(names)) => names,
                     _ => BTreeMap::new(),
                 };
                 names.retain(|name, _| self.may_resolve(name));
                 for (name, target) in &self.links {
-                    names.insert(name.clone(), self.resolve_link(inner, target).await?);
+                    // A link to a name lists once its lookup is done.
+                    match self.resolve_link(state, inner, name, target, false).await? {
+                        Some(node) => names.insert(name.clone(), node),
+                        None => names.remove(name),
+                    };
                 }
                 return Ok(Some(Value::Map(names)));
             }
             ["resolve", name, ..] => {
                 if let Some(name) = PathComponent::key_of(name) {
                     if let Some(target) = self.links.get(name.as_ref()) {
-                        let node = self.resolve_link(inner, target).await?;
-                        // A link is known at once: its `ready` answers now.
-                        if parts.len() == 3 && parts[2] == "ready" {
-                            return Ok(Some(node));
+                        // A literal link is known at once; a named one is
+                        // ready when its target's lookup is.
+                        let ready = parts.len() == 3 && parts[2] == "ready";
+                        let node = self
+                            .resolve_link(state, inner, &name, target, ready)
+                            .await?;
+                        if ready {
+                            return Ok(node);
                         }
-                        return Ok(node.get(&path.slice(2, path.len())).cloned());
+                        return Ok(
+                            node.and_then(|node| node.get(&path.slice(2, path.len())).cloned())
+                        );
                     }
                     // No name lookups the allowlist does not cover: a
                     // lookup is itself traffic the host makes.
@@ -369,54 +619,73 @@ impl Rules {
             }
             _ => {}
         }
+        if let Some((Lens::Udp, rest)) = Lens::of(&path) {
+            if !Lens::is_wait(&rest) {
+                return Ok(ready_value(Self::udp_ready(state, inner).await?)
+                    .get(&rest)
+                    .cloned());
+            }
+            let wait = Path::parse("udp/ready/wait").expect("valid");
+            loop {
+                let ready = Self::udp_ready(state, inner).await?;
+                if !ready_is_empty(&ready) {
+                    return Ok(Some(ready_value(ready)));
+                }
+                if inner.value(&wait).await?.is_none() {
+                    return Ok(None);
+                }
+            }
+        }
         let Some((kind, Some(id), rest)) = handle_of(&path) else {
-            return read_value(inner, &path).await;
+            return inner.value(&path).await;
         };
-        let (guest_port, filtered) = match kind {
-            Kind::Socket => match lock(state).sockets.get(&id) {
-                Some(socket) => (socket.guest_port, true),
-                None => (None, false),
-            },
-            _ => (None, false),
+        let (guest_port, filtered) = {
+            let state = lock(state);
+            match kind {
+                Kind::Socket => match state.sockets.get(&id) {
+                    Some(socket) => (socket.guest_port, true),
+                    None => (None, false),
+                },
+                Kind::Conn => (state.conns.get(&id).copied(), false),
+                Kind::Listener => (None, false),
+            }
         };
+        let rewrite = |value: Value| self.rewrite(state, kind, guest_port, value);
         let sub: Vec<&str> = rest.iter().collect();
         match sub.as_slice() {
+            // An ephemeral socket's node counts only deliverable datagrams.
+            [] | ["local"] | ["pending"] if filtered => Ok(Self::filtered_node(state, inner, id)
+                .await?
+                .and_then(|node| rewrite(node).get(&rest).cloned())),
             // The node and its address fields: read the node, rewrite, navigate.
             [] | ["local"] | ["remote"] => {
-                let node = read_value(inner, &path.slice(0, 3)).await?;
-                Ok(node.and_then(|node| self.rewrite(kind, guest_port, node).get(&rest).cloned()))
+                let node = inner.value(&path.slice(0, 3)).await?;
+                Ok(node.and_then(|node| rewrite(node).get(&rest).cloned()))
             }
             // An ephemeral socket takes datagrams only from where it sent.
-            ["recv"] if filtered => loop {
-                let Some(datagram) = read_value(inner, &path).await? else {
+            ["recv"] if filtered => Ok(Self::take(state, inner, id).await?.map(rewrite)),
+            // ...and is ready to receive only for one it would deliver.
+            ["ready", "read"] if filtered => loop {
+                if let Some(node) = Self::filtered_node(state, inner, id).await? {
+                    if node.get(&Path::parse("pending").expect("valid")) != Some(&count(0)) {
+                        return Ok(Some(rewrite(node)));
+                    }
+                }
+                if inner.value(&path).await?.is_none() {
                     return Ok(None);
-                };
-                let from = match datagram.get(&Path::parse("from").expect("valid")) {
-                    Some(Value::String(from)) => Endpoint::parse(from).ok(),
-                    _ => None,
-                };
-                let known = from.is_some_and(|from| {
-                    lock(state)
-                        .sockets
-                        .get(&id)
-                        .is_some_and(|socket| socket.sent.iter().any(|to| same_endpoint(to, &from)))
-                });
-                if known {
-                    return Ok(Some(self.rewrite(kind, guest_port, datagram)));
                 }
             },
             // Reads answering a whole node or datagram: rewrite the answer.
-            ["ready", ..] | ["recv"] => Ok(read_value(inner, &path)
-                .await?
-                .map(|value| self.rewrite(kind, guest_port, value))),
-            _ => read_value(inner, &path).await,
+            ["ready", ..] | ["recv"] => Ok(inner.value(&path).await?.map(rewrite)),
+            _ => inner.value(&path).await,
         }
     }
 
-    async fn write<S: DetachedWriter>(
+    async fn write<N: DetachedStore + Clone + Sync + 'static>(
         &self,
         state: &Mutex<PolicyState>,
-        inner: &mut S,
+        ports: &EphemeralPorts,
+        inner: &Held<N>,
         path: Path,
         value: Value,
     ) -> Result<Path, Error> {
@@ -425,7 +694,19 @@ impl Rules {
             ["tcp", "connect"] => {
                 let mut request = ConnectRequest::from_value(&value)?;
                 request.to = self.outbound(&request.to)?;
-                request.to_value()
+                let opened = inner.write(&path, request.to_value()).await?;
+                // The guest's own local port, not the host's.
+                if let (Some(id), Some(port)) = (Kind::Conn.id_of_path(&opened), ports.next()) {
+                    lock(state).conns.insert(id, port);
+                }
+                return Ok(opened);
+            }
+            ["tcp", "conns", id] if value.is_null() => {
+                let written = inner.write(&path, value).await?;
+                if let Some(id) = PathComponent::id_of(id) {
+                    lock(state).conns.remove(&id);
+                }
+                return Ok(written);
             }
             ["tcp", "listen"] => {
                 let mut request = ListenRequest::from_value(&value)?;
@@ -441,6 +722,7 @@ impl Rules {
             }
             ["udp", "bind"] => {
                 let mut request = BindRequest::from_value(&value)?;
+                self.warm_links(state, inner).await;
                 match self.publish_udp.get(&request.port) {
                     Some(host) => {
                         request.port = host.port;
@@ -456,9 +738,7 @@ impl Rules {
                             port: 0,
                             addr: None,
                         };
-                        let opened = inner
-                            .write_detached(&path, Record::parsed(ephemeral.to_value()))
-                            .await?;
+                        let opened = inner.write(&path, ephemeral.to_value()).await?;
                         if let Some(id) = Kind::Socket.id_of_path(&opened) {
                             lock(state).sockets.insert(
                                 id,
@@ -475,14 +755,16 @@ impl Rules {
             }
             ["udp", "sockets", id, "send"] => {
                 let mut request = SendRequest::from_value(value)?;
-                request.to = self.outbound(&request.to)?;
+                request.to = match self.datagram_destination(state, inner, &request.to).await? {
+                    Some(to) => to,
+                    // A link whose name is still being looked up: dropped.
+                    None => return Ok(path),
+                };
                 if let Some(socket) =
                     PathComponent::id_of(id).and_then(|id| lock(state).sockets.get(&id).map(|_| id))
                 {
                     let to = request.to.clone();
-                    let written = inner
-                        .write_detached(&path, Record::parsed(request.to_value()))
-                        .await?;
+                    let written = inner.write(&path, request.to_value()).await?;
                     if let Some(ephemeral) = lock(state).sockets.get_mut(&socket) {
                         if !ephemeral.sent.iter().any(|seen| same_endpoint(seen, &to)) {
                             if ephemeral.sent.len() >= SENT {
@@ -496,7 +778,7 @@ impl Rules {
                 request.to_value()
             }
             ["udp", "sockets", id] if value.is_null() => {
-                let written = inner.write_detached(&path, Record::parsed(value)).await?;
+                let written = inner.write(&path, value).await?;
                 if let Some(id) = PathComponent::id_of(id) {
                     lock(state).sockets.remove(&id);
                 }
@@ -504,7 +786,7 @@ impl Rules {
             }
             _ => value,
         };
-        inner.write_detached(&path, Record::parsed(value)).await
+        inner.write(&path, value).await
     }
 }
 
@@ -515,38 +797,36 @@ fn lock(state: &Mutex<PolicyState>) -> std::sync::MutexGuard<'_, PolicyState> {
 impl<N: crate::Release> crate::Release for Policy<N> {
     fn release(&self) {
         self.inner.release();
-        lock(&self.state).sockets.clear();
+        let mut state = lock(&self.state);
+        state.sockets.clear();
+        state.conns.clear();
     }
 }
 
-impl<N: DetachedStore + Clone + 'static> DetachedReader for Policy<N> {
+impl<N: DetachedStore + Clone + Sync + 'static> DetachedReader for Policy<N> {
     fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
-        let (mut inner, rules, state, path) = (
-            self.inner.clone(),
+        let (inner, rules, state, path) = (
+            Held::of(&self.inner),
             self.rules.clone(),
             self.state.clone(),
             from.clone(),
         );
-        Box::pin(async move {
-            Ok(rules
-                .read(&state, &mut inner, path)
-                .await?
-                .map(Record::parsed))
-        })
+        Box::pin(async move { Ok(rules.read(&state, &inner, path).await?.map(Record::parsed)) })
     }
 }
 
-impl<N: DetachedStore + Clone + 'static> DetachedWriter for Policy<N> {
+impl<N: DetachedStore + Clone + Sync + 'static> DetachedWriter for Policy<N> {
     fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
-        let (mut inner, rules, state, path) = (
-            self.inner.clone(),
+        let (inner, rules, state, ports, path) = (
+            Held::of(&self.inner),
             self.rules.clone(),
             self.state.clone(),
+            self.ports.clone(),
             to.clone(),
         );
         Box::pin(async move {
             let value = data.into_value(&NoCodec)?;
-            rules.write(&state, &mut inner, path, value).await
+            rules.write(&state, &ports, &inner, path, value).await
         })
     }
 }
@@ -554,8 +834,17 @@ impl<N: DetachedStore + Clone + 'static> DetachedWriter for Policy<N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::map;
     use crate::MemoryNetwork;
+
+    async fn read_value<S: DetachedReader>(
+        inner: &mut S,
+        path: &Path,
+    ) -> Result<Option<Value>, Error> {
+        Ok(match inner.read_detached(path).await? {
+            Some(record) => Some(record.into_value(&NoCodec)?),
+            None => None,
+        })
+    }
 
     async fn write<S: DetachedWriter>(s: &mut S, p: &str, v: Value) -> Result<Path, Error> {
         s.write_detached(&Path::parse(p).unwrap(), Record::parsed(v))
@@ -618,9 +907,11 @@ mod tests {
             "10.0.2.15:40000"
         );
         assert_eq!(rules.local(&rules.publish_tcp, "garbage"), "garbage");
-        assert_eq!(rules.remote("10.0.0.5:5432"), "db:5432");
-        assert_eq!(rules.remote("10.0.0.6:5432"), "10.0.0.6:5432");
-        assert_eq!(rules.remote("garbage"), "garbage");
+        let aliases = BTreeMap::from([("10.0.0.7".to_string(), "cache".to_string())]);
+        assert_eq!(rules.remote(&aliases, "10.0.0.5:5432"), "db:5432");
+        assert_eq!(rules.remote(&aliases, "10.0.0.6:5432"), "10.0.0.6:5432");
+        assert_eq!(rules.remote(&aliases, "10.0.0.7:1"), "cache:1");
+        assert_eq!(rules.remote(&aliases, "garbage"), "garbage");
         let plain = Rules::default();
         assert_eq!(plain.local(&plain.publish_tcp, "1.2.3.4:5"), "1.2.3.4:5");
         assert_eq!(
@@ -632,7 +923,7 @@ mod tests {
             "0.0.0.0:80"
         );
         assert_eq!(
-            rules.rewrite(Kind::Conn, None, Value::from(1i64)),
+            rules.rewrite(&Mutex::default(), Kind::Conn, None, Value::from(1i64)),
             Value::from(1i64)
         );
     }
@@ -893,6 +1184,186 @@ mod tests {
             &Endpoint::parse("[::1]:1").unwrap(),
             &Endpoint::parse("[0:0:0:0:0:0:0:1]:1").unwrap()
         ));
+    }
+
+    /// An outbound connection's `local` is entirely the guest's: its port
+    /// comes from the guest-side source (here the switch endpoint's own
+    /// counter, shared with its switch connections), never the host's.
+    #[tokio::test]
+    async fn outbound_connections_show_a_guest_side_local_port() {
+        use crate::Switch;
+        let far = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+        let mut server = far.clone();
+        write(
+            &mut server,
+            "tcp/listen",
+            map([
+                ("port", Value::from(443i64)),
+                ("addr", Value::from("192.0.2.1")),
+            ]),
+        )
+        .await
+        .unwrap();
+        let switch = Switch::new();
+        let mut endpoint = switch.endpoint("web").unwrap();
+        // The endpoint's counter moves past its listeners' ports.
+        for _ in 0..3 {
+            write(
+                &mut endpoint,
+                "tcp/listen",
+                map([("port", Value::from(0i64))]),
+            )
+            .await
+            .unwrap();
+        }
+        let mut guest = Policy::new(far)
+            .allow("192.0.2.1:443")
+            .unwrap()
+            .guest_addr("web")
+            .unwrap()
+            .ephemeral_ports(endpoint.ephemeral_ports());
+        let conn = write(
+            &mut guest,
+            "tcp/connect",
+            map([("to", Value::from("192.0.2.1:443"))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read(&mut guest, &format!("{conn}/local")).await,
+            Some(Value::from("web:49155"))
+        );
+        let node = read(&mut guest, &format!("{conn}/ready/write"))
+            .await
+            .unwrap();
+        assert_eq!(
+            node.get(&Path::parse("local").unwrap()),
+            Some(&Value::from("web:49155"))
+        );
+        // The host side has its own port, which the guest never sees.
+        assert_eq!(
+            read(&mut server, &format!("{conn}/local")).await,
+            Some(Value::from("192.0.2.1:49152"))
+        );
+        write(&mut guest, &conn.to_string(), Value::Null)
+            .await
+            .unwrap();
+        assert!(
+            lock(&guest.state).conns.is_empty(),
+            "a close forgets the port"
+        );
+
+        // Without a guest address the host address stays, with the
+        // guest-side port; a source with no ports left leaves the host's.
+        let mut plain = Policy::new(server.clone()).allow("192.0.2.1:443").unwrap();
+        let conn = write(
+            &mut plain,
+            "tcp/connect",
+            map([("to", Value::from("192.0.2.1:443"))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read(&mut plain, &format!("{conn}/local")).await,
+            Some(Value::from("192.0.2.1:49152"))
+        );
+        let orphan = {
+            let switch = Switch::new();
+            let endpoint = switch.endpoint("x").unwrap();
+            let ports = endpoint.ephemeral_ports();
+            drop(endpoint);
+            ports
+        };
+        assert_eq!(orphan.next(), None);
+        let mut orphaned = Policy::new(server)
+            .allow("192.0.2.1:443")
+            .unwrap()
+            .ephemeral_ports(orphan);
+        let conn = write(
+            &mut orphaned,
+            "tcp/connect",
+            map([("to", Value::from("192.0.2.1:443"))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read(&mut orphaned, &format!("{conn}/local")).await,
+            Some(Value::from("192.0.2.1:49154"))
+        );
+        assert!(format!("{:?}", EphemeralPorts::default()).contains("EphemeralPorts"));
+    }
+
+    /// A link to a name behaves like a link to a literal for datagrams:
+    /// the policy sends to the address the inner provider resolves it to,
+    /// and the replies read back as the link.
+    #[tokio::test]
+    async fn datagrams_to_a_link_to_a_name_reach_its_address() {
+        let memory = MemoryNetwork::new()
+            .with_interface("eth0", ["192.0.2.1"])
+            .with_name("db.internal", ["192.0.2.1"]);
+        let mut host = memory.clone();
+        let server = write(&mut host, "udp/bind", map([("port", Value::from(53i64))]))
+            .await
+            .unwrap();
+        let mut guest = Policy::new(memory).link("db", "db.internal").unwrap();
+        let client = write(&mut guest, "udp/bind", map([("port", Value::from(0i64))]))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&mut guest, "resolve/db/ready").await,
+            Some(resolved(&["192.0.2.1".to_string()]))
+        );
+        assert!(read(&mut guest, "resolve")
+            .await
+            .unwrap()
+            .get(&Path::parse("db").unwrap())
+            .is_some());
+        write(
+            &mut guest,
+            &format!("{client}/send"),
+            map([("to", Value::from("db:53")), ("bytes", Value::from("q"))]),
+        )
+        .await
+        .unwrap();
+        let request = read(&mut host, &format!("{server}/recv")).await.unwrap();
+        let from = request.get(&Path::parse("from").unwrap()).cloned().unwrap();
+        write(
+            &mut host,
+            &format!("{server}/send"),
+            map([("to", from), ("bytes", Value::from("a"))]),
+        )
+        .await
+        .unwrap();
+        let reply = read(&mut guest, &format!("{client}/recv")).await.unwrap();
+        assert_eq!(
+            reply.get(&Path::parse("from").unwrap()),
+            Some(&Value::from("db:53")),
+            "the reply reads as the link"
+        );
+        // A link whose name the inner provider does not know (yet) drops
+        // the datagram, as for any unresolvable destination.
+        let mut nowhere = Policy::new(MemoryNetwork::new())
+            .link("x", "x.invalid")
+            .unwrap();
+        let socket = write(&mut nowhere, "udp/bind", map([("port", Value::from(0i64))]))
+            .await
+            .unwrap();
+        write(
+            &mut nowhere,
+            &format!("{socket}/send"),
+            map([("to", Value::from("x:1")), ("bytes", Value::from("q"))]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(&mut nowhere, "resolve/x").await, None);
+        assert_eq!(
+            read(&mut nowhere, "resolve/x/ready").await,
+            Some(resolved(&[]))
+        );
+        let Some(Value::Map(names)) = read(&mut nowhere, "resolve").await else {
+            panic!("resolve is a map")
+        };
+        assert!(!names.contains_key("x"), "an unresolved link is not listed");
     }
 
     #[tokio::test]

@@ -4,15 +4,77 @@
 //! every park goes through a [`Gate`], never with a lock held.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use structfs_core_store::{DetachedFuture, Error, Value};
-use structfs_service::handles::{CancelToken, DuplexStream, Gate};
+use structfs_service::handles::{CancelToken, DuplexStream, Gate, StreamReadiness};
 
 use crate::schema::{count, map, Endpoint};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The view-wide gate a handle notifies besides its own (the aggregate
+/// `tcp/ready` and `udp/ready` lenses park on it). Held weakly; set once.
+#[derive(Default)]
+struct Observer(OnceLock<Weak<Gate>>);
+
+impl Observer {
+    fn set(&self, gate: &Arc<Gate>) {
+        let _ = self.0.set(Arc::downgrade(gate));
+    }
+
+    fn gate(&self) -> Option<Arc<Gate>> {
+        self.0.get().and_then(Weak::upgrade)
+    }
+
+    fn notify(&self) {
+        if let Some(gate) = self.gate() {
+            gate.notify();
+        }
+    }
+}
+
+/// What the aggregate lens reports a connection for (its `interest`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Interest {
+    None,
+    Read,
+    Write,
+    Both,
+}
+
+impl Interest {
+    /// Parse an `interest` write: `read`, `write`, `both` or `none`.
+    pub fn from_value(value: &Value) -> Result<Self, Error> {
+        match value {
+            Value::String(s) if s == "read" => Ok(Self::Read),
+            Value::String(s) if s == "write" => Ok(Self::Write),
+            Value::String(s) if s == "both" => Ok(Self::Both),
+            Value::String(s) if s == "none" => Ok(Self::None),
+            _ => Err(Error::invalid_argument(format!(
+                "interest is read, write, both or none, not {value:?}"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Read => "read",
+            Self::Write => "write",
+            Self::Both => "both",
+        }
+    }
+
+    fn read(self) -> bool {
+        matches!(self, Self::Read | Self::Both)
+    }
+
+    fn write(self) -> bool {
+        matches!(self, Self::Write | Self::Both)
+    }
 }
 
 /// A hook run once when a handle closes (unbinding a port, stopping a task).
@@ -46,7 +108,8 @@ pub(crate) struct Listener {
     pub published: bool,
     backlog: usize,
     queue: Mutex<Backlog>,
-    pub gate: Gate,
+    gate: Gate,
+    observer: Observer,
     cancel: CancelToken,
     closer: Mutex<Option<Closer>>,
 }
@@ -62,6 +125,7 @@ impl Listener {
                 closed: false,
             }),
             gate: Gate::new(),
+            observer: Observer::default(),
             cancel: CancelToken::new(),
             closer: Mutex::new(None),
         }
@@ -70,6 +134,28 @@ impl Listener {
     /// Run `closer` when the listener closes.
     pub fn on_close(&self, closer: Closer) {
         *lock(&self.closer) = Some(closer);
+    }
+
+    /// Notify `gate` of every change, as well as the listener's own.
+    pub fn observe(&self, gate: &Arc<Gate>) {
+        self.observer.set(gate);
+    }
+
+    fn changed(&self) {
+        self.gate.notify();
+        self.observer.notify();
+    }
+
+    /// The aggregate lens entry: `{state, pending}` while an accept is
+    /// pending.
+    pub fn entry(&self) -> Option<Value> {
+        let pending = self.pending();
+        (pending > 0).then(|| {
+            map([
+                ("state", Value::from("listening")),
+                ("pending", count(pending)),
+            ])
+        })
     }
 
     /// Queue a connection for `accept`; handed back when the backlog is
@@ -81,7 +167,7 @@ impl Listener {
         }
         queue.pending.push_back(incoming);
         drop(queue);
-        self.gate.notify();
+        self.changed();
         Ok(())
     }
 
@@ -89,7 +175,7 @@ impl Listener {
     pub fn take(&self) -> Option<Incoming> {
         let taken = lock(&self.queue).pending.pop_front();
         if taken.is_some() {
-            self.gate.notify();
+            self.changed();
         }
         taken
     }
@@ -129,7 +215,7 @@ impl Listener {
         };
         drop(pending);
         self.cancel.cancel();
-        self.gate.notify();
+        self.changed();
         if let Some(closer) = lock(&self.closer).take() {
             closer();
         }
@@ -183,6 +269,7 @@ struct ConnState {
     closed: bool,
     options: BTreeMap<String, Value>,
     control: Option<Arc<dyn Control>>,
+    interest: Interest,
 }
 
 /// One TCP connection: the state machine `connecting` → `open` | `failed`,
@@ -190,11 +277,37 @@ struct ConnState {
 pub(crate) struct Conn {
     state: Mutex<ConnState>,
     gate: Gate,
+    observer: Observer,
     cancel: CancelToken,
 }
 
+/// The state an open connection's stream reads as.
+fn open_state(r: &StreamReadiness, shut: bool) -> &'static str {
+    if r.reset {
+        "reset"
+    } else if r.eof && shut {
+        "closed"
+    } else if r.eof {
+        "peer_closed"
+    } else if shut {
+        "half_closed"
+    } else {
+        "open"
+    }
+}
+
+/// A connection's aggregate lens entry.
+fn conn_entry(state: &str, readable: usize, room: usize) -> Value {
+    map([
+        ("state", Value::from(state)),
+        ("readable", count(readable)),
+        ("room", count(room)),
+    ])
+}
+
 impl Conn {
-    /// A connection whose connect is in progress.
+    /// A connection whose connect is in progress; its interest is `both`,
+    /// so the aggregate lens reports the connect's completion either way.
     pub fn connecting(remote: String, options: BTreeMap<String, Value>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ConnState {
@@ -205,17 +318,82 @@ impl Conn {
                 closed: false,
                 options,
                 control: None,
+                interest: Interest::Both,
             }),
             gate: Gate::new(),
+            observer: Observer::default(),
             cancel: CancelToken::new(),
         })
     }
 
-    /// An accepted connection.
+    /// An accepted connection; its interest is `read`.
     pub fn accepted(incoming: Incoming) -> Arc<Self> {
         let conn = Self::connecting(incoming.remote, crate::schema::default_options());
+        lock(&conn.state).interest = Interest::Read;
         conn.open(incoming.stream, incoming.local, None, incoming.control);
         conn
+    }
+
+    /// Notify `gate` of every change, the stream's included, as well as
+    /// the connection's own.
+    pub fn observe(&self, gate: &Arc<Gate>) {
+        self.observer.set(gate);
+        if let Phase::Open(stream) = &lock(&self.state).phase {
+            stream.observe(gate);
+        }
+    }
+
+    fn changed(&self) {
+        self.gate.notify();
+        self.observer.notify();
+    }
+
+    /// Set what the aggregate lens reports this connection for.
+    pub fn set_interest(&self, interest: Interest) {
+        lock(&self.state).interest = interest;
+        self.changed();
+    }
+
+    /// The aggregate lens entry `{state, readable, room}`, when the
+    /// connection's interest is met — as its `ready/{read,write,both}`
+    /// would answer now: read for bytes, EOF or an end; write for room or
+    /// a closed transmit; either for a failure or a reset. A connection
+    /// still connecting, or with interest `none`, has none.
+    pub fn entry(&self) -> Option<Value> {
+        self.met()
+            .map(|(state, readable, room)| conn_entry(state, readable, room))
+    }
+
+    /// Whether the connection's interest is met (its [`entry`](Self::entry)
+    /// would be listed), without building it.
+    pub fn is_ready(&self) -> bool {
+        self.met().is_some()
+    }
+
+    /// `(state, readable, room)` when the interest is met.
+    fn met(&self) -> Option<(&'static str, usize, usize)> {
+        let state = lock(&self.state);
+        let (read, write) = (state.interest.read(), state.interest.write());
+        if !read && !write {
+            return None;
+        }
+        match &state.phase {
+            Phase::Connecting => None,
+            Phase::Failed(_) => Some(("failed", 0, 0)),
+            Phase::Open(stream) => {
+                let r = stream.readiness();
+                let met = r.closed
+                    || (read && (r.readable_bytes > 0 || r.eof))
+                    || (write && (r.writable_bytes > 0 || r.write_closed));
+                met.then(|| {
+                    (
+                        open_state(&r, state.shut),
+                        r.readable_bytes,
+                        r.writable_bytes,
+                    )
+                })
+            }
+        }
     }
 
     /// Complete a connect, at `local`, to `remote` when the transport knows
@@ -242,11 +420,14 @@ impl Conn {
                 let _ = control.set_option(key, value);
             }
         }
+        if let Some(gate) = self.observer.gate() {
+            stream.observe(&gate);
+        }
         state.phase = Phase::Open(Arc::new(stream));
         state.local = Some(local);
         state.control = control;
         drop(state);
-        self.gate.notify();
+        self.changed();
     }
 
     /// Fail a connect in progress.
@@ -256,7 +437,7 @@ impl Conn {
             state.phase = Phase::Failed(reason);
         }
         drop(state);
-        self.gate.notify();
+        self.changed();
     }
 
     fn stream(&self) -> Result<Option<Arc<DuplexStream>>, Error> {
@@ -276,6 +457,7 @@ impl Conn {
         let mut node = BTreeMap::from([
             ("remote".to_string(), Value::from(state.remote.as_str())),
             ("options".to_string(), Value::Map(state.options.clone())),
+            ("interest".to_string(), Value::from(state.interest.as_str())),
         ]);
         if let Some(local) = &state.local {
             node.insert("local".into(), Value::from(local.as_str()));
@@ -288,18 +470,11 @@ impl Conn {
             }
             Phase::Open(stream) => {
                 let r = stream.readiness();
-                let name = if r.reset {
-                    "reset"
-                } else if r.eof && state.shut {
-                    "closed"
-                } else if r.eof {
-                    "peer_closed"
-                } else if state.shut {
-                    "half_closed"
-                } else {
-                    "open"
-                };
-                (name, r.readable_bytes, r.writable_bytes)
+                (
+                    open_state(&r, state.shut),
+                    r.readable_bytes,
+                    r.writable_bytes,
+                )
             }
         };
         node.insert("state".into(), Value::from(name));
@@ -379,7 +554,7 @@ impl Conn {
         }
         drop(control);
         self.cancel.cancel();
-        self.gate.notify();
+        self.changed();
     }
 
     /// Park until the connect completes, then for stream readiness.
@@ -431,6 +606,7 @@ pub(crate) struct Socket {
     capacity: usize,
     inbox: Mutex<Inbox>,
     gate: Gate,
+    observer: Observer,
     cancel: CancelToken,
     pub sender: Arc<dyn Sender>,
     closer: Mutex<Option<Closer>>,
@@ -446,6 +622,7 @@ impl Socket {
                 closed: false,
             }),
             gate: Gate::new(),
+            observer: Observer::default(),
             cancel: CancelToken::new(),
             sender,
             closer: Mutex::new(None),
@@ -456,6 +633,16 @@ impl Socket {
         *lock(&self.closer) = Some(closer);
     }
 
+    /// Notify `gate` of every change, as well as the socket's own.
+    pub fn observe(&self, gate: &Arc<Gate>) {
+        self.observer.set(gate);
+    }
+
+    fn changed(&self) {
+        self.gate.notify();
+        self.observer.notify();
+    }
+
     /// Queue a datagram; dropped (`false`) when the queue is full or closed.
     pub fn deliver(&self, datagram: Datagram) -> bool {
         let mut inbox = lock(&self.inbox);
@@ -464,16 +651,26 @@ impl Socket {
         }
         inbox.datagrams.push_back(datagram);
         drop(inbox);
-        self.gate.notify();
+        self.changed();
         true
     }
 
     pub fn recv(&self) -> Option<Datagram> {
-        lock(&self.inbox).datagrams.pop_front()
+        let datagram = lock(&self.inbox).datagrams.pop_front();
+        if datagram.is_some() {
+            self.observer.notify();
+        }
+        datagram
     }
 
     pub fn pending(&self) -> usize {
         lock(&self.inbox).datagrams.len()
+    }
+
+    /// The aggregate lens entry: `{pending}` while a datagram waits.
+    pub fn entry(&self) -> Option<Value> {
+        let pending = self.pending();
+        (pending > 0).then(|| map([("pending", count(pending))]))
     }
 
     pub async fn ready_read(&self) -> Result<(), Error> {
@@ -506,7 +703,7 @@ impl Socket {
             inbox.datagrams.clear();
         }
         self.cancel.cancel();
-        self.gate.notify();
+        self.changed();
         if let Some(closer) = lock(&self.closer).take() {
             closer();
         }
@@ -627,6 +824,79 @@ mod tests {
             poll_once(conn.ready(true, false)),
             std::task::Poll::Ready(Err(Error::Cancelled { .. }))
         ));
+    }
+
+    /// A connection's lens entry follows its interest, as its
+    /// `ready/{read,write,both}` would answer.
+    #[test]
+    fn lens_entries_follow_interest() {
+        for (text, interest) in [
+            ("read", Interest::Read),
+            ("write", Interest::Write),
+            ("both", Interest::Both),
+            ("none", Interest::None),
+        ] {
+            assert_eq!(Interest::from_value(&Value::from(text)).unwrap(), interest);
+            assert_eq!(interest.as_str(), text);
+        }
+        for bad in [Value::from("all"), Value::Null, Value::from(1i64)] {
+            assert!(matches!(
+                Interest::from_value(&bad),
+                Err(Error::InvalidArgument { .. })
+            ));
+        }
+        let conn = Conn::connecting("b:2".into(), crate::schema::default_options());
+        assert!(conn.entry().is_none(), "still connecting");
+        let gate = Arc::new(Gate::new());
+        conn.observe(&gate);
+        let (ours, theirs) = DuplexStream::pair(4).unwrap();
+        conn.open(ours, "a:1".into(), None, None);
+        let field = |entry: &Option<Value>, key: &str| {
+            entry
+                .as_ref()
+                .and_then(|e| e.get(&structfs_core_store::Path::parse(key).unwrap()))
+                .cloned()
+        };
+        // Connecting interest is both: room lists it.
+        assert_eq!(field(&conn.entry(), "room"), Some(Value::Integer(4)));
+        conn.set_interest(Interest::Read);
+        assert!(conn.entry().is_none() && !conn.is_ready());
+        theirs.try_write(b"hi").unwrap();
+        assert_eq!(field(&conn.entry(), "readable"), Some(Value::Integer(2)));
+        conn.set_interest(Interest::None);
+        assert!(conn.entry().is_none());
+        conn.set_interest(Interest::Write);
+        assert_eq!(field(&conn.entry(), "state"), Some(Value::from("open")));
+        assert_eq!(
+            conn.node().get(&structfs_core_store::path!("interest")),
+            Some(&Value::from("write"))
+        );
+        // A reset is listed whatever the interest (short of none).
+        conn.set_interest(Interest::Read);
+        assert!(conn.rx(8).unwrap().is_some());
+        drop(theirs);
+        assert_eq!(field(&conn.entry(), "state"), Some(Value::from("reset")));
+        // A failed connect is listed.
+        let failed = Conn::connecting("b:2".into(), crate::schema::default_options());
+        failed.fail(Reason::Refused);
+        assert_eq!(field(&failed.entry(), "state"), Some(Value::from("failed")));
+
+        // Listeners and sockets: listed while something waits.
+        let listener = Listener::new("a:1".into(), false, 4);
+        listener.observe(&gate);
+        assert!(listener.entry().is_none());
+        let (a, _keep) = DuplexStream::pair(4).unwrap();
+        assert!(listener.offer(incoming(a)).is_ok());
+        assert_eq!(field(&listener.entry(), "pending"), Some(Value::Integer(1)));
+        let socket = Socket::new("a:1".into(), 4, Arc::new(Quiet));
+        socket.observe(&gate);
+        assert!(socket.entry().is_none());
+        socket.deliver(Datagram {
+            from: "b:2".into(),
+            bytes: vec![1],
+        });
+        assert_eq!(field(&socket.entry(), "pending"), Some(Value::Integer(1)));
+        assert!(socket.recv().is_some() && socket.entry().is_none());
     }
 
     #[test]

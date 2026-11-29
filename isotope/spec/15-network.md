@@ -20,6 +20,8 @@ never `03`); a non-canonical id names nothing.
 | `resolve/{name}/ready` | parks until a lookup of `name` is done: the node, or `{addrs: []}` when unknown | — |
 | `tcp/listen` | its schema | `{port, addr?, backlog?}` → `tcp/listeners/{id}` |
 | `tcp/connect` | its schema | `{to: "host:port" \| {host, port}, options?}` → `tcp/conns/{id}` |
+| `tcp/ready` | `{conns: {id: {state, readable, room}}, listeners: {id: {state, pending}}}`: the handles with something to do (below); never parks | — |
+| `tcp/ready/wait` | parks until `tcp/ready` lists something; answers it | — |
 | `tcp/listeners` | `{id: Reference}` | — |
 | `tcp/listeners/{id}` | `{state, local, published, pending}` | Null: close |
 | `tcp/listeners/{id}/accept` | a Reference to `tcp/conns/{c}`, or absent | — |
@@ -31,7 +33,10 @@ never `03`); a non-canonical id names nothing.
 | `tcp/conns/{id}/shutdown` | its schema | Null: half-close transmit |
 | `tcp/conns/{id}/ready/{read,write,both}` | parks for readiness | — |
 | `tcp/conns/{id}/options/{key}` | the option | its new value |
+| `tcp/conns/{id}/interest` | `read`, `write`, `both` or `none` | what `tcp/ready` lists it for |
 | `udp/bind` | its schema | `{port, addr?}` → `udp/sockets/{id}` |
+| `udp/ready` | `{sockets: {id: {pending}}}`: the sockets with a datagram; never parks | — |
+| `udp/ready/wait` | parks until `udp/ready` lists something; answers it | — |
 | `udp/sockets` | `{id: Reference}` | — |
 | `udp/sockets/{id}` | `{local, pending}` | Null: close |
 | `udp/sockets/{id}/recv` | `{from, bytes}`, or absent | — |
@@ -53,11 +58,28 @@ descriptor: `read tcp/listen` equals `read meta/tcp/listen`.
   then read and write without parking. A name lookup is no exception:
   `resolve/{name}` is absent while one runs, and `resolve/{name}/ready`
   is its readiness. Answers may be cached, bounded.
+- **One wait for all.** `tcp/ready` (and `udp/ready`) is the aggregate
+  readiness lens, the profile's `epoll_wait`: one read, never parking,
+  lists every handle with something to do, its entry inline — a
+  connection whose `interest` is met (`read`: bytes, EOF, a reset or a
+  failure; `write`: room or a closed transmit, or a failure or reset;
+  `both`; `none`: never — as its `ready/{read,write,both}` would answer
+  now), a listener with an accept pending, a socket with a datagram, and
+  every handle a seek left `reset` or `lost`. `*/ready/wait` parks until
+  the lens lists something, so one watch serves a whole server. The lens
+  is level-triggered: a handle stays listed until it has nothing to do,
+  so a Block that cannot act on one (an echo with no room to send what it
+  read) writes its `interest` — `epoll_ctl` as a write. An accepted
+  connection starts at `read`, a connecting one at `both`, so a connect's
+  completion is listed either way.
 - **Datagrams go to addresses.** `send` takes an address literal, or a
   name the provider knows without a lookup (its static names, a policy's
   links); a host edge refuses a name that would need DNS as
   `invalid_argument` — the Block resolves first, as `sendto(2)` takes an
-  address.
+  address. A policy link to a name resolves through the inner provider's
+  cache: `resolve/{link}/ready` parks until the target is looked up;
+  until then a datagram to the link is dropped, as to any unresolvable
+  destination, and after it goes to the address found.
 - **Loopback is the Block's own.** `localhost`, every address of
   `127.0.0.0/8`, `::1`, the unspecified addresses (`0.0.0.0`, `::`) and
   their IPv4-mapped forms name the Block's own network, never a host's: a
@@ -114,9 +136,12 @@ is arming a watch on it.
 
 `meta` is a map of path template (`tcp/conns/{id}/rx/{max}`) →
 `{readable, writable, blocking, consuming, class, description}`;
-`meta/{concrete path}` reads the descriptor of its template. Only
-`ready` paths are `blocking`; `accept`, `rx/{max}` and `recv` are
-`consuming`; so every `ready` path is watchable. `class` is the path's
+`meta/{concrete path}` reads the descriptor of its template. Only the
+per-handle `ready` paths and `tcp/ready/wait`, `udp/ready/wait` are
+`blocking` (the lenses `tcp/ready`, `udp/ready` themselves are not);
+`accept`, `rx/{max}` and `recv` are `consuming`; so every blocking path
+is watchable — blocking and not consuming, which is what a watch target's
+descriptor must say. `class` is the path's
 determinism class (spec 12): `input` for reads of the world (`accept`,
 `rx`, `recv`, `resolve`, `interfaces`, every node and its state),
 `effect` for actions (`listen`, `connect`, `bind`, `tx`, `send`,
@@ -146,9 +171,12 @@ Every provider serves the same interface, so they compose:
   others are `forbidden`. A UDP bind on an unpublished port opens an
   ephemeral inner socket, shown to the guest at the port it asked for,
   that accepts datagrams only from destinations it has sent to (as a NAT
-  keeps a client socket). Refusals are `forbidden`. Every `local` address
-  is the guest's own view; a `remote` is rewritten only for links, so an
-  inbound connection on a published port shows the real client's
+  keeps a client socket); its `pending`, `ready/read` and `udp/ready`
+  entry count only those, never a datagram the filter drops. Refusals are
+  `forbidden`. Every `local` address is the guest's own view — an
+  outbound connection's port too, drawn from a guest-side ephemeral
+  range in place of the host's; a `remote` is rewritten only for links,
+  so an inbound connection on a published port shows the real client's
   address, as a published container port does.
 - **Union** (`Union<A, B>`): links first, then the other side. Connect,
   send and a lookup's readiness go to `A` when the host is local
@@ -165,8 +193,8 @@ releases a Block's view when the Block stops.
 
 A conformance suite (`structfs_net::conformance::check_network`)
 certifies any provider: store conventions and read consistency, nothing
-parking outside `ready`, the connect state machine, EOF and half-close,
-the error taxonomy, budgets, and UDP.
+parking outside `ready`, the aggregate lenses and interest, the connect
+state machine, EOF and half-close, the error taxonomy, budgets, and UDP.
 
 ### Featherweight's grant
 
@@ -191,7 +219,9 @@ endpoint is keyed by the Block's full path, unique (a duplicate is an
 error, never a shared host); Blocks reach each other by local name only
 within their own Assembly instance, so a nested Assembly's `web` and the
 top one's are two hosts. The edge never reaches the host's loopback, and
-each Block's `local` addresses read with its own name. The policy comes
+each Block's `local` addresses read with its own name — and, for an
+outbound host connection, a port from its switch endpoint's own
+ephemeral counter, so the Block sees one port space. The policy comes
 from the command line, not the Assembly — what the host exposes is the
 host's decision:
 

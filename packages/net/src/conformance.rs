@@ -22,6 +22,9 @@
 //!   read-consistent (`structfs_core_store::conformance::check_read_consistency`,
 //!   through [`BlockingReader`]);
 //! - nothing parks outside `ready`;
+//! - the aggregate lenses (`tcp/ready`, `udp/ready`): exactly the handles
+//!   with something to do, connections by their `interest`; `*/ready/wait`
+//!   parks until they list something;
 //! - the connect state machine (`connecting` → `open`, `failed` with reason
 //!   `refused`), data in both directions, half-close and EOF, graceful
 //!   close;
@@ -51,6 +54,12 @@ pub struct Target {
     pub addr: Option<String>,
     /// The server's listener budget; `None` skips [`check_listener_budget`].
     pub listener_budget: Option<usize>,
+    /// A port on the target host that refuses connections and stays that
+    /// way for the run (a host socket bound but not listening, held by the
+    /// caller); `None` makes [`check_refused`] close a listener and connect
+    /// to its port — deterministic only where nothing else can take the
+    /// port meanwhile (in-process providers).
+    pub refused_port: Option<u16>,
 }
 
 impl Target {
@@ -60,7 +69,16 @@ impl Target {
             host: host.into(),
             addr: None,
             listener_budget: None,
+            refused_port: None,
         }
+    }
+
+    /// Check refusal against `port`, which the caller keeps refusing (see
+    /// [`refused_port`](Self::refused_port)).
+    #[must_use]
+    pub fn with_refused_port(mut self, port: u16) -> Self {
+        self.refused_port = Some(port);
+        self
     }
 
     /// Listen and bind on `addr`.
@@ -123,6 +141,7 @@ where
     check_refused(server, client, target).await;
     check_errors(server, client, target).await;
     check_nothing_parks(server, client, target).await;
+    check_aggregate_readiness(server, client, target).await;
     check_udp(server, client, target).await;
     check_listings_and_read_consistency(server, client, target).await;
     if let Some(budget) = target.listener_budget {
@@ -310,7 +329,15 @@ pub async fn check_skeleton<S: DetachedStore + Clone>(store: &S) {
             template.path
         );
         let is = |flag: &str| descriptor.get(flag) == Some(&Value::Bool(true));
-        if template.path.ends_with("/ready") || template.path.contains("/ready/") {
+        // The aggregate lenses read without parking; beneath them, `wait`
+        // parks. Every parking path is watchable: blocking, not consuming.
+        let lens = template.path.starts_with("tcp/ready") || template.path.starts_with("udp/ready");
+        let parks = if lens {
+            template.path.ends_with("/ready/wait")
+        } else {
+            template.path.ends_with("/ready") || template.path.contains("/ready/")
+        };
+        if parks {
             assert!(
                 is("blocking") && !is("consuming"),
                 "{} parks, non-consuming",
@@ -436,8 +463,14 @@ where
     C: DetachedStore + Clone,
 {
     let (mut s, mut c) = (server.clone(), client.clone());
-    let (listener, port) = listen(&mut s, target).await;
-    close(&mut s, &listener).await;
+    let port = match target.refused_port {
+        Some(port) => port,
+        None => {
+            let (listener, port) = listen(&mut s, target).await;
+            close(&mut s, &listener).await;
+            port
+        }
+    };
     let conn = must_write(&mut c, "tcp/connect", map([("to", target.to(port))])).await;
     assert_eq!(settle(&mut c, &conn).await, "failed");
     assert_eq!(
@@ -613,6 +646,8 @@ where
         "tcp/conns".to_string(),
         "interfaces".to_string(),
         "resolve".to_string(),
+        "tcp/ready".to_string(),
+        "udp/ready".to_string(),
     ];
     for path in &immediate {
         match poll_once(s.read_detached(&at(path))) {
@@ -642,6 +677,193 @@ where
     close(&mut s, &accepted).await;
     close(&mut s, &listener).await;
     close(&mut s, &socket).await;
+}
+
+/// A count field of a node or lens entry.
+fn count_of(node: &Option<Value>, key: &str) -> i64 {
+    match node.as_ref().and_then(|node| node.get(&at(key))) {
+        Some(Value::Integer(n)) => *n,
+        Some(Value::Unsigned(n)) => i64::try_from(*n).unwrap_or(i64::MAX),
+        other => panic!("{key} must be a count, got {other:?}"),
+    }
+}
+
+/// Assert `path` parks: its first poll is pending.
+fn assert_parks<S: DetachedReader>(s: &mut S, path: &str, why: &str) {
+    assert!(
+        poll_once(s.read_detached(&at(path))).is_pending(),
+        "{path} must park {why}"
+    );
+}
+
+/// The aggregate lenses: `tcp/ready` and `udp/ready` list exactly the
+/// handles with something to do (connections by their `interest`), never
+/// park, and refuse writes; `*/ready/wait` parks until they list something
+/// and answers them.
+///
+/// Expects each view to hold nothing else that is ready.
+pub async fn check_aggregate_readiness<S, C>(server: &S, client: &C, target: &Target)
+where
+    S: DetachedStore + Clone,
+    C: DetachedStore + Clone,
+{
+    let (mut s, mut c) = (server.clone(), client.clone());
+    for (lens, sections) in [
+        ("tcp/ready", &["conns", "listeners"][..]),
+        ("udp/ready", &["sockets"][..]),
+    ] {
+        let Some(Value::Map(ready)) = read(&mut s, lens).await else {
+            panic!("{lens} must read as a map")
+        };
+        for section in sections {
+            assert!(
+                matches!(ready.get(*section), Some(Value::Map(_))),
+                "{lens} must have a {section} map, got {ready:?}"
+            );
+        }
+        assert_err(
+            write(&mut s, lens, Value::Null).await,
+            "PermissionDenied",
+            &format!("writing {lens}"),
+        );
+    }
+
+    // A completed connect is listed (a connecting side's interest is
+    // `both`), and so is a listener with an accept pending.
+    let (listener, port) = listen(&mut s, target).await;
+    let conn = must_write(&mut c, "tcp/connect", map([("to", target.to(port))])).await;
+    assert_eq!(settle(&mut c, &conn).await, "open");
+    assert_eq!(
+        read(&mut c, &format!("{conn}/interest")).await,
+        Some(Value::from("both"))
+    );
+    let entry = read(&mut c, &format!("tcp/ready/conns/{}", &conn[2])).await;
+    assert_eq!(
+        string(
+            entry.as_ref().and_then(|e| e.get(&at("state"))).cloned(),
+            "state"
+        ),
+        "open",
+        "a completed connect is listed"
+    );
+    assert!(count_of(&entry, "room") > 0, "with its room: {entry:?}");
+    read(&mut s, &format!("{listener}/ready")).await;
+    let pending = read(&mut s, &format!("tcp/ready/listeners/{}", &listener[2])).await;
+    assert!(
+        count_of(&pending, "pending") > 0,
+        "a listener with an accept pending is listed: {pending:?}"
+    );
+    let accepted = accept(&mut s, &listener).await;
+    assert_eq!(
+        read(&mut s, &format!("{accepted}/interest")).await,
+        Some(Value::from("read")),
+        "an accepted connection's interest is read"
+    );
+    assert!(
+        read(&mut s, &format!("tcp/ready/listeners/{}", &listener[2]))
+            .await
+            .is_none(),
+        "an accepted listener has nothing to do"
+    );
+
+    // Quiet: nothing listed, and the waits park.
+    must_write(&mut c, &format!("{conn}/interest"), Value::from("read")).await;
+    assert!(
+        read(&mut c, &format!("tcp/ready/conns/{}", &conn[2]))
+            .await
+            .is_none(),
+        "{conn} has nothing to read"
+    );
+    assert!(
+        read(&mut s, &format!("tcp/ready/conns/{}", &accepted[2]))
+            .await
+            .is_none(),
+        "{accepted} has nothing to read"
+    );
+    assert_parks(&mut s, "tcp/ready/wait", "with nothing ready");
+    assert_parks(&mut c, "tcp/ready/wait", "with nothing ready");
+
+    // Bytes arrive: listed for read, and the wait answers the lens.
+    must_write(&mut c, &format!("{conn}/tx"), Value::from("ping")).await;
+    let ready = read(&mut s, "tcp/ready/wait")
+        .await
+        .expect("tcp/ready/wait answers the lens");
+    let listed = ready.get(&at(&format!("conns/{}", &accepted[2]))).cloned();
+    assert!(
+        count_of(&listed, "readable") > 0,
+        "the wait lists the readable connection: {ready:?}"
+    );
+    assert_eq!(recv_exact(&mut s, &accepted, 4).await, b"ping");
+    assert!(
+        read(&mut s, &format!("tcp/ready/conns/{}", &accepted[2]))
+            .await
+            .is_none(),
+        "drained, it has nothing to do"
+    );
+
+    // Interest: `write` lists it for its room, `none` never.
+    must_write(
+        &mut s,
+        &format!("{accepted}/interest"),
+        Value::from("write"),
+    )
+    .await;
+    let writable = read(&mut s, &format!("tcp/ready/conns/{}", &accepted[2])).await;
+    assert!(count_of(&writable, "room") > 0, "{writable:?}");
+    must_write(&mut s, &format!("{accepted}/interest"), Value::from("none")).await;
+    assert!(read(&mut s, &format!("tcp/ready/conns/{}", &accepted[2]))
+        .await
+        .is_none());
+    assert_err(
+        write(&mut s, &format!("{accepted}/interest"), Value::from("all")).await,
+        "InvalidArgument",
+        "an unknown interest",
+    );
+    must_write(&mut s, &format!("{accepted}/interest"), Value::from("read")).await;
+
+    // The peer's close is something to read: EOF.
+    close(&mut c, &conn).await;
+    let eof = loop {
+        read(&mut s, "tcp/ready/wait").await;
+        let entry = read(&mut s, &format!("tcp/ready/conns/{}", &accepted[2])).await;
+        if entry.is_some() {
+            break entry;
+        }
+    };
+    assert_eq!(
+        string(
+            eof.as_ref().and_then(|e| e.get(&at("state"))).cloned(),
+            "state"
+        ),
+        "peer_closed",
+        "EOF is listed: {eof:?}"
+    );
+    close(&mut s, &accepted).await;
+    close(&mut s, &listener).await;
+
+    // A datagram waiting is listed; received, it is not.
+    let socket = must_write(&mut s, "udp/bind", target.open(0)).await;
+    let local = string(read(&mut s, &format!("{socket}/local")).await, "local");
+    let port = Endpoint::parse(&local).expect("host:port").port;
+    let peer = must_write(&mut c, "udp/bind", target.open(0)).await;
+    assert_parks(&mut s, "udp/ready/wait", "with nothing received");
+    must_write(
+        &mut c,
+        &format!("{peer}/send"),
+        map([("to", target.to(port)), ("bytes", Value::from("ping"))]),
+    )
+    .await;
+    let ready = read(&mut s, "udp/ready/wait")
+        .await
+        .expect("udp/ready/wait answers the lens");
+    let listed = ready.get(&at(&format!("sockets/{}", &socket[2]))).cloned();
+    assert_eq!(count_of(&listed, "pending"), 1, "{ready:?}");
+    assert!(read(&mut s, &format!("{socket}/recv")).await.is_some());
+    assert!(read(&mut s, &format!("udp/ready/sockets/{}", &socket[2]))
+        .await
+        .is_none());
+    close(&mut s, &socket).await;
+    close(&mut c, &peer).await;
 }
 
 /// Datagrams out and back.

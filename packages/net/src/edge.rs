@@ -994,6 +994,60 @@ mod tests {
         }
     }
 
+    /// A policy link whose target needs a host lookup behaves like a link
+    /// to a literal for datagrams: once `resolve/{link}/ready` answers, a
+    /// send reaches the address it resolved to (it used to be refused
+    /// `InvalidArgument` by the edge), and the reply reads as the link.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn datagrams_to_a_link_needing_dns_reach_it() {
+        let edge = Edge::with_config(Handle::current(), EdgeConfig::default().without_names());
+        let mut guest = crate::Policy::new(edge)
+            .allow_unpublished(true)
+            .link("db", "localhost")
+            .unwrap();
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let port = server.local_addr().unwrap().port();
+        let socket = write(
+            &mut guest,
+            "udp/bind",
+            crate::schema::map([("port", Value::from(0i64))]),
+        )
+        .await
+        .unwrap();
+        let resolved = read(&mut guest, "resolve/db/ready").await.unwrap();
+        assert!(
+            resolved
+                .get(&Path::parse("addrs").unwrap())
+                .is_some_and(|addrs| *addrs != Value::Array(vec![])),
+            "{resolved:?}"
+        );
+        write(
+            &mut guest,
+            &format!("{socket}/send"),
+            crate::schema::map([
+                ("to", Value::from(format!("db:{port}"))),
+                ("bytes", Value::from("q")),
+            ]),
+        )
+        .await
+        .unwrap();
+        let mut buf = [0u8; 8];
+        let (n, from) = server.recv_from(&mut buf).expect("the datagram arrived");
+        assert_eq!(&buf[..n], b"q");
+        server.send_to(b"a", from).unwrap();
+        read(&mut guest, &format!("{socket}/ready/read"))
+            .await
+            .unwrap();
+        let reply = read(&mut guest, &format!("{socket}/recv")).await.unwrap();
+        assert_eq!(
+            reply.get(&Path::parse("from").unwrap()),
+            Some(&Value::from(format!("db:{port}")))
+        );
+    }
+
     /// A closed connection whose peer stopped reading flushes for at most
     /// the drain, then the host socket goes: the peer sees the end.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

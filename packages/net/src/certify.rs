@@ -89,15 +89,30 @@ mod edge {
     use super::*;
     use crate::{Edge, EdgeConfig};
 
+    /// A loopback TCP port in use but never listening, held for the run:
+    /// the local port of an open outbound connection. A connect to it is
+    /// refused (no listener answers the SYN; a bound-but-unlistened socket
+    /// would drop it on some hosts), and no parallel test can take the port
+    /// meanwhile — a freed port could be, which made refusal racy.
+    fn refusing() -> ((std::net::TcpStream, std::net::TcpStream), u16) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let port = client.local_addr().unwrap().port();
+        ((client, server), port)
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn edge_on_loopback() {
         let edge = Edge::with_config(
             tokio::runtime::Handle::current(),
             EdgeConfig::default().with_limits(limits()),
         );
+        let (_held, refused) = refusing();
         let target = Target::new("127.0.0.1")
             .with_addr("127.0.0.1")
-            .with_listener_budget(4);
+            .with_listener_budget(4)
+            .with_refused_port(refused);
         check_network(&edge, &edge, &target).await;
     }
 
@@ -108,10 +123,13 @@ mod edge {
             .allow_unpublished(true)
             .allow("127.0.0.1:*")
             .unwrap();
+        let (_held, refused) = refusing();
         check_network(
             &policy,
             &policy,
-            &Target::new("127.0.0.1").with_addr("127.0.0.1"),
+            &Target::new("127.0.0.1")
+                .with_addr("127.0.0.1")
+                .with_refused_port(refused),
         )
         .await;
     }
@@ -119,11 +137,25 @@ mod edge {
     #[tokio::test(flavor = "current_thread")]
     async fn edge_on_a_current_thread_runtime() {
         let edge = Edge::new(tokio::runtime::Handle::current());
+        let (_held, refused) = refusing();
         check_network(
             &edge,
             &edge,
-            &Target::new("localhost").with_addr("127.0.0.1"),
+            &Target::new("localhost")
+                .with_addr("127.0.0.1")
+                .with_refused_port(refused),
         )
         .await;
+    }
+
+    /// The refusing port refuses, every time (the old free-then-connect
+    /// check raced parallel tests for the freed port).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_unlistened_port_refuses_deterministically() {
+        let (_held, port) = refusing();
+        for _ in 0..20 {
+            let refused = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap_err();
+            assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
+        }
     }
 }

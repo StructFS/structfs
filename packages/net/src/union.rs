@@ -9,9 +9,11 @@ use structfs_core_store::{
 };
 
 use crate::schema::{
-    action_read, count, handle_of, is_local_host, read_static, BindRequest, ConnectRequest,
-    Endpoint, Kind, ListenRequest, SendRequest,
+    action_read, count, handle_of, is_local_host, pending_of, read_static, ready_is_empty,
+    ready_value, BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready,
+    SendRequest,
 };
+use crate::util::Held;
 
 /// A listener or socket opened on one or both sides.
 #[derive(Clone, Copy, Debug, Default)]
@@ -76,23 +78,50 @@ impl Pairs {
 ///   `2i + 1` is `B`'s); listener and socket ids are the union's own,
 ///   sequential per collection.
 ///   `interfaces` and `resolve` merge, `A` winning a name both have.
-#[derive(Clone)]
+///
+/// The aggregate lenses (`tcp/ready`, `udp/ready`) union both sides' under
+/// the union's ids — a listener or socket listed when either half is, its
+/// `pending` summed — and `*/ready/wait` parks on both. Both sides are the
+/// union's own: it lists every connection either side holds.
 pub struct Union<A, B> {
-    a: A,
-    b: B,
+    a: Arc<A>,
+    b: Arc<B>,
     pairs: Arc<Mutex<Pairs>>,
+}
+
+impl<A, B> Clone for Union<A, B> {
+    fn clone(&self) -> Self {
+        Self {
+            a: self.a.clone(),
+            b: self.b.clone(),
+            pairs: self.pairs.clone(),
+        }
+    }
 }
 
 impl<A, B> Union<A, B> {
     /// Union `a` (consulted first) and `b`.
     pub fn new(a: A, b: B) -> Self {
         Self {
-            a,
-            b,
+            a: Arc::new(a),
+            b: Arc::new(b),
             pairs: Arc::default(),
         }
     }
 
+    fn lock(&self) -> MutexGuard<'_, Pairs> {
+        self.pairs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// A union as its in-flight operations hold it: both sides weakly.
+struct View<A, B> {
+    a: Held<A>,
+    b: Held<B>,
+    pairs: Arc<Mutex<Pairs>>,
+}
+
+impl<A, B> View<A, B> {
     fn lock(&self) -> MutexGuard<'_, Pairs> {
         self.pairs.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -125,21 +154,6 @@ fn handle_path(kind: Kind, id: u64, rest: &Path) -> Path {
     kind.path(id).join(rest)
 }
 
-async fn read_value<S: DetachedReader>(s: &mut S, path: &Path) -> Result<Option<Value>, Error> {
-    Ok(match s.read_detached(path).await? {
-        Some(record) => Some(record.into_value(&NoCodec)?),
-        None => None,
-    })
-}
-
-async fn write_value<S: DetachedWriter>(
-    s: &mut S,
-    path: &Path,
-    value: Value,
-) -> Result<Path, Error> {
-    s.write_detached(path, Record::parsed(value)).await
-}
-
 fn merge(a: Option<Value>, b: Option<Value>) -> Value {
     let mut merged = match b {
         Some(Value::Map(b)) => b,
@@ -159,31 +173,61 @@ fn field<'v>(node: &'v Option<Value>, key: &str) -> Option<&'v Value> {
 }
 
 fn pending(node: &Option<Value>) -> u64 {
-    match field(node, "pending") {
-        Some(Value::Integer(n)) => (*n).max(0) as u64,
-        Some(Value::Unsigned(n)) => *n,
-        _ => 0,
-    }
+    pending_of(node.as_ref())
 }
 
-impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Union<A, B> {
-    async fn read_side(&mut self, side: Side, path: &Path) -> Result<Option<Value>, Error> {
+/// Await `a` and `b` together until one answers something: which side, and
+/// its answer; `None` when both answer absent (a side that serves no such
+/// path is left to the other).
+async fn either(
+    a: DetachedFuture<Option<Record>>,
+    b: DetachedFuture<Option<Record>>,
+) -> Result<Option<(Side, Record)>, Error> {
+    let mut sides = [(Side::A, Some(a)), (Side::B, Some(b))];
+    std::future::poll_fn(|cx| {
+        for (side, slot) in sides.iter_mut() {
+            if let Some(future) = slot {
+                if let std::task::Poll::Ready(answer) = future.as_mut().poll(cx) {
+                    match answer {
+                        Ok(None) => *slot = None,
+                        Ok(Some(record)) => {
+                            return std::task::Poll::Ready(Ok(Some((*side, record))))
+                        }
+                        Err(e) => return std::task::Poll::Ready(Err(e)),
+                    }
+                }
+            }
+        }
+        if sides.iter().all(|(_, slot)| slot.is_none()) {
+            return std::task::Poll::Ready(Ok(None));
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+impl<A, B> View<A, B>
+where
+    A: DetachedStore + Clone + Sync + 'static,
+    B: DetachedStore + Clone + Sync + 'static,
+{
+    async fn read_side(&self, side: Side, path: &Path) -> Result<Option<Value>, Error> {
         match side {
-            Side::A => read_value(&mut self.a, path).await,
-            Side::B => read_value(&mut self.b, path).await,
+            Side::A => self.a.value(path).await,
+            Side::B => self.b.value(path).await,
         }
     }
 
-    async fn write_side(&mut self, side: Side, path: &Path, value: Value) -> Result<Path, Error> {
+    async fn write_side(&self, side: Side, path: &Path, value: Value) -> Result<Path, Error> {
         match side {
-            Side::A => write_value(&mut self.a, path, value).await,
-            Side::B => write_value(&mut self.b, path, value).await,
+            Side::A => self.a.write(path, value).await,
+            Side::B => self.b.write(path, value).await,
         }
     }
 
     /// The side a host routes to. Local hosts — loopback and unspecified
     /// spellings of every kind ([`is_local_host`]) — are always `A`'s.
-    async fn route(&mut self, host: &str) -> Result<Side, Error> {
+    async fn route(&self, host: &str) -> Result<Side, Error> {
         if is_local_host(host) {
             return Ok(Side::A);
         }
@@ -192,15 +236,94 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
             PathComponent::encode(host).into_string(),
         ]);
         // A name `A` refuses to resolve is not `A`'s.
-        Ok(match read_value(&mut self.a, &at).await {
+        Ok(match self.a.value(&at).await {
             Ok(Some(_)) => Side::A,
             _ => Side::B,
         })
     }
 
+    /// A lens of both sides under the union's ids: `A`'s connection `i` as
+    /// `2i`, `B`'s as `2i + 1`; a listener or socket pair listed when
+    /// either half is, with its halves' `pending` summed.
+    async fn lens(&self, lens: Lens) -> Result<Ready, Error> {
+        let at = Path::parse(lens.path()).expect("valid");
+        let a = lens.parse(self.a.value(&at).await?);
+        let b = lens.parse(self.b.value(&at).await?);
+        Ok(self.combine(lens, &a, &b))
+    }
+
+    /// Both sides' lenses as the union's.
+    fn combine(&self, lens: Lens, a: &Ready, b: &Ready) -> Ready {
+        let mut ready = lens.empty();
+        let pairs = self.lock();
+        for kind in lens.kinds() {
+            let section = kind.section();
+            let (a, b) = (&a[section], &b[section]);
+            let out = ready.get_mut(section).expect("the lens's sections");
+            if *kind == Kind::Conn {
+                for (side, entries) in [(Side::A, a), (Side::B, b)] {
+                    for (id, entry) in entries {
+                        if let Some(id) =
+                            PathComponent::id_of(id).and_then(|id| union_conn(side, id))
+                        {
+                            out.insert(id.to_string(), entry.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            let pairs = match kind {
+                Kind::Socket => &pairs.sockets,
+                _ => &pairs.listeners,
+            };
+            for (id, pair) in pairs {
+                let halves = [
+                    pair.a.and_then(|i| a.get(&i.to_string())),
+                    pair.b.and_then(|i| b.get(&i.to_string())),
+                ];
+                let Some(Value::Map(first)) = halves.iter().flatten().next() else {
+                    continue;
+                };
+                let mut entry = first.clone();
+                let total: u64 = halves.iter().map(|half| pending_of(*half)).sum();
+                entry.insert("pending".into(), count(total as usize));
+                out.insert(id.to_string(), Value::Map(entry));
+            }
+        }
+        ready
+    }
+
+    /// Park on both sides' waits until the union's lens lists something:
+    /// the side that answers is taken at its answer, the other read now.
+    async fn wait(&self, lens: Lens) -> Result<Option<Value>, Error> {
+        let (at, wait) = (
+            Path::parse(lens.path()).expect("valid"),
+            Path::parse(&format!("{}/wait", lens.path())).expect("valid"),
+        );
+        loop {
+            let Some((side, answer)) = either(self.a.read(&wait), self.b.read(&wait)).await? else {
+                return Ok(None);
+            };
+            let answered = lens.parse(Some(answer.into_value(&NoCodec)?));
+            let ready = match side {
+                Side::A => {
+                    let b = lens.parse(self.b.value(&at).await?);
+                    self.combine(lens, &answered, &b)
+                }
+                Side::B => {
+                    let a = lens.parse(self.a.value(&at).await?);
+                    self.combine(lens, &a, &answered)
+                }
+            };
+            if !ready_is_empty(&ready) {
+                return Ok(Some(ready_value(ready)));
+            }
+        }
+    }
+
     /// The nodes of both halves of a pair.
     async fn halves(
-        &mut self,
+        &self,
         kind: Kind,
         pair: Pair,
     ) -> Result<(Option<Value>, Option<Value>), Error> {
@@ -224,7 +347,7 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
 
     /// A pair's merged node: `A`'s fields, `B`'s where `A` has none,
     /// `pending` summed and `published` if either side is.
-    async fn pair_node(&mut self, kind: Kind, pair: Pair) -> Result<Option<Value>, Error> {
+    async fn pair_node(&self, kind: Kind, pair: Pair) -> Result<Option<Value>, Error> {
         let (a, b) = self.halves(kind, pair).await?;
         if a.is_none() && b.is_none() {
             return Ok(None);
@@ -244,13 +367,9 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
     }
 
     /// Race a `ready` read on both halves.
-    async fn pair_ready(&mut self, kind: Kind, pair: Pair, rest: &Path) -> Result<(), Error> {
-        let a = pair
-            .a
-            .map(|id| self.a.read_detached(&handle_path(kind, id, rest)));
-        let b = pair
-            .b
-            .map(|id| self.b.read_detached(&handle_path(kind, id, rest)));
+    async fn pair_ready(&self, kind: Kind, pair: Pair, rest: &Path) -> Result<(), Error> {
+        let a = pair.a.map(|id| self.a.read(&handle_path(kind, id, rest)));
+        let b = pair.b.map(|id| self.b.read(&handle_path(kind, id, rest)));
         match (a, b) {
             (Some(a), Some(b)) => crate::util::first(a, b).await?,
             (Some(only), None) | (None, Some(only)) => only.await?,
@@ -261,7 +380,7 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
 
     /// Take from `A`'s half, then `B`'s.
     async fn pair_take(
-        &mut self,
+        &self,
         kind: Kind,
         pair: Pair,
         rest: &Path,
@@ -276,7 +395,7 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
         Ok(None)
     }
 
-    async fn conn_listing(&mut self) -> Result<Value, Error> {
+    async fn conn_listing(&self) -> Result<Value, Error> {
         let mut ids = Vec::new();
         for side in [Side::A, Side::B] {
             let listing = self
@@ -293,9 +412,15 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
         Ok(Kind::Conn.listing(ids))
     }
 
-    async fn read(mut self, path: Path) -> Result<Option<Value>, Error> {
+    async fn read(self, path: Path) -> Result<Option<Value>, Error> {
         if let Some(value) = read_static(&path) {
             return Ok(value);
+        }
+        if let Some((lens, rest)) = Lens::of(&path) {
+            if Lens::is_wait(&rest) {
+                return self.wait(lens).await;
+            }
+            return Ok(ready_value(self.lens(lens).await?).get(&rest).cloned());
         }
         let parts: Vec<&str> = path.iter().collect();
         match parts.as_slice() {
@@ -379,7 +504,7 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
 
     /// Open a listener or socket on both sides (see the type docs).
     async fn open_pair(
-        &mut self,
+        &self,
         kind: Kind,
         action: &Path,
         port: u16,
@@ -393,7 +518,7 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
                     port
                 } else {
                     let local = path.join(&Path::parse("local").expect("valid"));
-                    match read_value(&mut self.a, &local).await? {
+                    match self.a.value(&local).await? {
                         Some(Value::String(local)) => Endpoint::parse(&local)?.port,
                         _ => 0,
                     }
@@ -429,7 +554,7 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
         Ok(kind.path(id))
     }
 
-    async fn close_pair(&mut self, kind: Kind, id: u64) -> Result<(), Error> {
+    async fn close_pair(&self, kind: Kind, id: u64) -> Result<(), Error> {
         let pair = {
             let mut pairs = self.lock();
             pairs.peers.remove(&id);
@@ -450,7 +575,7 @@ impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> Uni
         Ok(())
     }
 
-    async fn write(mut self, path: Path, value: Value) -> Result<Path, Error> {
+    async fn write(self, path: Path, value: Value) -> Result<Path, Error> {
         let parts: Vec<&str> = path.iter().collect();
         match parts.as_slice() {
             ["tcp", "connect"] => {
@@ -558,25 +683,51 @@ impl<A: crate::Release, B: crate::Release> crate::Release for Union<A, B> {
     }
 }
 
-impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> DetachedReader
-    for Union<A, B>
+impl<A, B> Union<A, B>
+where
+    A: DetachedStore + Clone + Sync + 'static,
+    B: DetachedStore + Clone + Sync + 'static,
 {
-    fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
-        let (this, path) = (self.clone(), from.clone());
-        Box::pin(async move { Ok(this.read(path).await?.map(Record::parsed)) })
+    fn view(&self) -> View<A, B> {
+        View {
+            a: Held::of(&self.a),
+            b: Held::of(&self.b),
+            pairs: self.pairs.clone(),
+        }
     }
 }
 
-impl<A: DetachedStore + Clone + 'static, B: DetachedStore + Clone + 'static> DetachedWriter
-    for Union<A, B>
+impl<A, B> DetachedReader for Union<A, B>
+where
+    A: DetachedStore + Clone + Sync + 'static,
+    B: DetachedStore + Clone + Sync + 'static,
+{
+    fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
+        let (view, path) = (self.view(), from.clone());
+        Box::pin(async move { Ok(view.read(path).await?.map(Record::parsed)) })
+    }
+}
+
+impl<A, B> DetachedWriter for Union<A, B>
+where
+    A: DetachedStore + Clone + Sync + 'static,
+    B: DetachedStore + Clone + Sync + 'static,
 {
     fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
-        let (this, path) = (self.clone(), to.clone());
+        let (view, path) = (self.view(), to.clone());
         Box::pin(async move {
             let value = data.into_value(&NoCodec)?;
-            this.write(path, value).await
+            view.write(path, value).await
         })
     }
+}
+
+#[cfg(test)]
+async fn read_value<S: DetachedReader>(s: &mut S, path: &Path) -> Result<Option<Value>, Error> {
+    Ok(match s.read_detached(path).await? {
+        Some(record) => Some(record.into_value(&NoCodec)?),
+        None => None,
+    })
 }
 
 #[cfg(test)]
@@ -586,7 +737,8 @@ mod tests {
     use crate::{MemoryNetwork, Policy, Switch};
 
     async fn write<S: DetachedWriter>(s: &mut S, p: &str, v: Value) -> Result<Path, Error> {
-        write_value(s, &Path::parse(p).unwrap(), v).await
+        s.write_detached(&Path::parse(p).unwrap(), Record::parsed(v))
+            .await
     }
 
     async fn read<S: DetachedReader>(s: &mut S, p: &str) -> Option<Value> {
@@ -743,6 +895,23 @@ mod tests {
         )
         .await
         .unwrap();
+        // The stranger's datagram, which the policy drops, is counted
+        // nowhere and makes nothing ready.
+        let id = &socket[2];
+        assert_eq!(
+            read(&mut union, &format!("{socket}/pending")).await,
+            Some(Value::Integer(0))
+        );
+        assert!(read(&mut union, &format!("udp/ready/sockets/{id}"))
+            .await
+            .is_none());
+        for parks in [format!("{socket}/ready/read"), "udp/ready/wait".to_string()] {
+            assert!(
+                crate::util::poll_once(union.read_detached(&Path::parse(&parks).unwrap()))
+                    .is_pending(),
+                "{parks}"
+            );
+        }
         write(
             &mut server,
             &format!("{served}/send"),
@@ -750,6 +919,16 @@ mod tests {
         )
         .await
         .unwrap();
+        // The reply is.
+        let ready = read(&mut union, "udp/ready/wait").await.unwrap();
+        assert_eq!(
+            ready.get(&Path::parse(&format!("sockets/{id}/pending")).unwrap()),
+            Some(&Value::Integer(1))
+        );
+        assert_eq!(
+            read(&mut union, &format!("{socket}/pending")).await,
+            Some(Value::Integer(1))
+        );
         read(&mut union, &format!("{socket}/ready/read"))
             .await
             .unwrap();
@@ -816,6 +995,53 @@ mod tests {
             .await
             .unwrap();
         assert!(read(&mut union, &listener.to_string()).await.is_none());
+    }
+
+    /// The union's lenses carry its ids: listener pairs by the union's id
+    /// with both halves' pending summed, connections interleaved; a side
+    /// that serves no lens is left out, and with neither the wait is
+    /// absent.
+    #[tokio::test]
+    async fn lenses_carry_the_unions_ids() {
+        let (a, b) = (MemoryNetwork::new(), MemoryNetwork::new());
+        let mut union = Union::new(a.clone(), b.clone());
+        let listener = write(&mut union, "tcp/listen", port(80)).await.unwrap();
+        for side in [&a, &b] {
+            write(
+                &mut side.clone(),
+                "tcp/connect",
+                map([("to", Value::from("127.0.0.1:80"))]),
+            )
+            .await
+            .unwrap();
+        }
+        let ready = read(&mut union, "tcp/ready/wait").await.unwrap();
+        assert_eq!(
+            ready.get(&Path::parse(&format!("listeners/{}/pending", &listener[2])).unwrap()),
+            Some(&Value::Integer(2))
+        );
+        // Both sides' outbound connections, at 2i and 2i + 1, are listed
+        // (their connects completed; their interest is both).
+        let Some(Value::Map(conns)) = ready.get(&Path::parse("conns").unwrap()).cloned() else {
+            panic!("conns")
+        };
+        assert_eq!(conns.keys().collect::<Vec<_>>(), ["0", "1"]);
+
+        let mut lopsided = Union::new(crate::util::Absent, a.clone());
+        let ready = read(&mut lopsided, "tcp/ready/wait").await.unwrap();
+        assert!(
+            ready.get(&Path::parse("conns/1").unwrap()).is_some(),
+            "{ready:?}"
+        );
+        let mut neither = Union::new(crate::util::Absent, crate::util::Absent);
+        assert_eq!(read(&mut neither, "tcp/ready/wait").await, None);
+        assert_eq!(
+            read(&mut neither, "udp/ready").await,
+            Some(Value::Map(BTreeMap::from([(
+                "sockets".to_string(),
+                Value::map()
+            )])))
+        );
     }
 
     #[tokio::test]

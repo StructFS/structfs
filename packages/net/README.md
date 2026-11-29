@@ -18,11 +18,18 @@ write udp/bind {port: 53}                 -> udp/sockets/0
 read  udp/sockets/0/recv                  -> {from, bytes}, or absent
 write udp/sockets/0/send {to, bytes}
 read  meta/tcp/conns/0/ready/read         -> {readable, writable, blocking, consuming, class, ...}
+read  tcp/ready                           -> {conns: {id -> {state, readable, room}},
+                                              listeners: {id -> {state, pending}}}
+read  tcp/ready/wait                      # parks until tcp/ready lists something
+write tcp/conns/0/interest "write"        # what tcp/ready lists it for: read|write|both|none
+read  udp/ready                           -> {sockets: {id -> {pending}}}
 ```
 
 Nothing parks except `ready` paths, so a single-threaded caller multiplexes
 freely. Every provider is a `DetachedStore`, and `ready` reads hold no lock
-while parked.
+while parked. The aggregate lenses `tcp/ready` and `udp/ready` are the
+`epoll_wait` of the profile: one read lists every handle with something to
+do, and one park on (or runtime watch of) `tcp/ready/wait` serves them all.
 
 ## Providers
 
@@ -45,10 +52,15 @@ as its `$net` import (Isotope spec 15).
 
 `structfs_net::conformance::check_network(server, client, &Target)` certifies
 any provider: the skeleton, `docs` and `meta`; listings as maps of id →
-Reference and read consistency; nothing parking outside `ready`; the connect
-state machine, data, half-close, EOF and graceful close; the error taxonomy;
-budgets; UDP. The crate runs it against every provider above (the edge on
-`127.0.0.1`, port 0).
+Reference and read consistency; nothing parking outside `ready`; the
+aggregate lenses and interest; the connect state machine, data, half-close,
+EOF and graceful close; the error taxonomy; budgets; UDP. The crate runs it
+against every provider above (the edge on `127.0.0.1`, port 0, refusal
+checked against a port held in use: `Target::with_refused_port`).
+
+`featherweight/tests/net_bench.rs` measures echo through the whole stack
+(a block serving `$net` from watches, a host client through a published
+port) against plain Tokio.
 
 Without the `edge` feature the crate is portable: no executor, timers or
 sockets, and it builds for `wasm32-unknown-unknown`. The crate docs record

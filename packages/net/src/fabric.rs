@@ -17,6 +17,50 @@ use crate::schema::{
 /// The first port handed out for port 0 and for connecting sides.
 pub const EPHEMERAL_PORTS: std::ops::RangeInclusive<u16> = 49_152..=65_535;
 
+/// A source of guest-side ephemeral ports: what a [`Policy`](crate::Policy)
+/// shows as the `local` port of an outbound connection, in place of the
+/// host's. [`counter`](Self::counter) counts through [`EPHEMERAL_PORTS`]
+/// on its own; [`SwitchEndpoint::ephemeral_ports`] draws from the
+/// endpoint's own counter, so the guest sees one port space whichever side
+/// a connection leaves by.
+#[derive(Clone)]
+pub struct EphemeralPorts(Arc<dyn Fn() -> Option<u16> + Send + Sync>);
+
+impl EphemeralPorts {
+    /// Ports counted up from the start of [`EPHEMERAL_PORTS`], wrapping.
+    pub fn counter() -> Self {
+        let next = Mutex::new(*EPHEMERAL_PORTS.start());
+        Self(Arc::new(move || {
+            let mut next = next.lock().unwrap_or_else(|e| e.into_inner());
+            let port = *next;
+            *next = if port == *EPHEMERAL_PORTS.end() {
+                *EPHEMERAL_PORTS.start()
+            } else {
+                port + 1
+            };
+            Some(port)
+        }))
+    }
+
+    /// The next port, `None` when the source has none to give (its switch
+    /// endpoint is gone).
+    pub fn next(&self) -> Option<u16> {
+        (self.0)()
+    }
+}
+
+impl Default for EphemeralPorts {
+    fn default() -> Self {
+        Self::counter()
+    }
+}
+
+impl std::fmt::Debug for EphemeralPorts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("EphemeralPorts")
+    }
+}
+
 /// The loopback interface every in-process host has.
 fn loopback() -> (String, Vec<String>) {
     ("lo".into(), vec!["127.0.0.1".into(), "::1".into()])
@@ -555,13 +599,15 @@ impl Switch {
         let engine = Engine::new(
             FabricBackend {
                 fabric: self.fabric.clone(),
-                host: key,
+                host: key.clone(),
             },
             self.limits.clone(),
         );
         Ok(SwitchEndpoint {
             engine,
             name: name.to_string(),
+            fabric: Arc::downgrade(&self.fabric),
+            key,
         })
     }
 
@@ -576,12 +622,29 @@ impl Switch {
 pub struct SwitchEndpoint {
     engine: Arc<Engine>,
     name: String,
+    fabric: Weak<Fabric>,
+    key: String,
 }
 
 impl SwitchEndpoint {
     /// The endpoint's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Ports from this endpoint's own ephemeral counter (the one its
+    /// connections take theirs from, skipping its listeners' ports): give
+    /// them to the [`Policy`](crate::Policy) on the other side of a
+    /// [`Union`](crate::Union), and the block's outbound connections show
+    /// local ports of one space, whichever side they leave by. None once
+    /// the endpoint is gone.
+    pub fn ephemeral_ports(&self) -> EphemeralPorts {
+        let (fabric, key) = (self.fabric.clone(), self.key.clone());
+        EphemeralPorts(Arc::new(move || {
+            let fabric = fabric.upgrade()?;
+            let mut state = fabric.lock();
+            state.hosts.get_mut(&key)?.ephemeral(tcp_taken).ok()
+        }))
     }
 }
 
