@@ -1194,6 +1194,35 @@ async fn a_block_the_switch_cannot_name_fails_instantiation() {
     );
 }
 
+/// Fail closed: an import checked for one assembly gives a block it was
+/// not checked for no network at all — never the grant undeclared.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_the_grant_was_not_checked_for_gets_no_network() {
+    let checked = AssemblyDef::from_str(SERVED).unwrap();
+    let import = NetworkGrant::new(Vec::new(), vec!["*:443".parse().unwrap()])
+        .import(
+            tokio::runtime::Handle::current(),
+            &checked,
+            &std::env::temp_dir(),
+        )
+        .unwrap();
+    let other = r#"{"assembly": "served", "blocks": {"stranger": "builtin:echo"},
+        "public": "stranger", "imports": {"net": "the network"},
+        "wiring": ["stranger:/services/network -> $net"]}"#;
+    let def = AssemblyDef::from_str(other).unwrap();
+    let Err(error) = runtime(&Seen::default(), TranscriptMode::Off).instantiate(
+        &def,
+        HashMap::from([(network::IMPORT.to_string(), import)]),
+        &std::env::temp_dir(),
+    ) else {
+        panic!("a block the grant was not checked for got a network");
+    };
+    assert!(
+        error.to_string().contains("not among the blocks"),
+        "{error}"
+    );
+}
+
 /// The instanced imports are never called directly, only per block.
 #[tokio::test]
 async fn the_imports_themselves_serve_nothing() {
@@ -1311,7 +1340,8 @@ async fn declared_needs_narrow_the_grant_and_the_guest_reads_its_policy() {
         .collect();
     let policy = map([
         ("allow", Value::Array(vec![Value::from("api.example:443")])),
-        ("allow_unpublished", Value::Bool(false)),
+        // An unpublished listen opens on the switch.
+        ("allow_unpublished", Value::Bool(true)),
         ("links", map([("database", Value::Bool(true))])),
         (
             "tcp",

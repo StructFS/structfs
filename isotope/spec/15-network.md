@@ -118,9 +118,12 @@ descriptor: `read tcp/listen` equals `read meta/tcp/listen`.
   policy knows (published, or declared and not) and whether a listen on
   another port is admitted. It never shows a host address or port. A
   field a provider does not serve is a restriction it does not impose: a
-  provider with no authority of its own serves only its links; a union
-  serves both sides' (links of both, the rest from whichever side
-  imposes it). Every write at or beneath it is `forbidden`.
+  provider with no authority of its own serves its links and
+  `allow_unpublished: true`; a union serves both sides' (links of both,
+  booleans true when either is — a listen a policy refuses opens on the
+  switch — the rest from whichever side imposes it); a policy's own
+  fields are authoritative, and it adds only its inner provider's links.
+  Every write at or beneath it is `forbidden`.
 
 ### States
 
@@ -181,7 +184,12 @@ Every provider serves the same interface, so they compose:
   sockets. Each Block's endpoint, named for it, listens on its own ports
   and reaches the others as `{name}:{port}` — and by its *links*, other
   names for its peers (`database` → `db`), which never leave the switch
-  and so need no grant.
+  and so need no grant. The names a switch owns for an endpoint — its
+  links and its peers' names, reserved whether or not their Blocks run —
+  stay the switch's: while no endpoint answers to one, `resolve/{name}`
+  reads `{addrs: []}` and a connect fails `refused`, so a union never
+  hands the name to its other side (a host's resolver, whose search
+  domains could turn `db` into someone else's host).
 - **Edge** (`Edge`): host TCP and UDP, terminated at the host: each host
   connection is pumped into a bounded duplex stream, so backpressure
   reaches the remote peer. No packets, no netstack.
@@ -212,7 +220,9 @@ Every provider serves the same interface, so they compose:
   in the guest's own words: `connect` patterns, so a destination is
   admitted only when both the host's allowlist and the declaration admit
   it (the effective allowlist is their intersection), and `expose`d
-  ports, so only those may be published. The whole policy is a value
+  ports, so only those may be published (or, where unpublished listens
+  pass through, listened on). A policy may also be given names another
+  provider owns, which it refuses outright. The whole policy is a value
   (`PolicyConfig`): what a host builds it from and what it reports.
   Every `local` address is the guest's own view — given a guest-side
   ephemeral range, an outbound connection's port too, reserved there for
@@ -302,9 +312,15 @@ blocks:
   `connect`): with `connect: ["api.example:443"]`, `--allow-connect
   '*:443'` still refuses `other.example:443`.
 - `links`: a name for a peer Block of the same Assembly that receives the
-  same network, under a name no Block of the Assembly has. A link never
-  leaves the switch, so it needs no grant; its connections read `remote`
-  with the peer's own name.
+  same network, under a name no Block of the Assembly has (and one the
+  switch can name). A link never leaves the switch, so it needs no grant;
+  its connections read `remote` with the peer's own name. With the
+  Assembly's Block names, it stays the switch's while the peer is down
+  (`refused`), and the Block's edge policy refuses it too.
+
+A Block the grant was not checked for — one not among the Blocks the
+Assembly wires to `$net` — gets no network at all, never the grant
+undeclared.
 
 Unknown fields are usage errors (`x-` extensions excepted). The Block
 reads the result at `policy`.
@@ -321,7 +337,9 @@ The host sees what its Blocks do with the network through an
 the Block's own ids — its `local` and `remote` as the Block reads them,
 the host's under `host`, its `interest`, `readable`/`room`, and byte
 counters (`rx_bytes`, `tx_bytes`; datagrams for sockets; `accepted` for
-listeners) — and `totals`, which keep what closed handles moved. Its
+listeners) — and `totals`, which keep what closed handles moved, every
+byte once, even one moved by an operation in flight as its handle
+closed. Its
 descriptors declare class `observation`: reading it touches nothing the
 Block can see (no data moves, no id is minted, no handle is marked
 ready), so it is outside any recording. It is the host's alone: never

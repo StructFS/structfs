@@ -954,7 +954,7 @@ pub const TEMPLATES: &[Template] = &[
 ];
 
 /// The keys a descriptor may hold.
-const DESCRIPTOR_FIELDS: [&str; 10] = [
+pub(crate) const DESCRIPTOR_FIELDS: [&str; 10] = [
     "readable",
     "writable",
     "blocking",
@@ -1216,17 +1216,22 @@ pub(crate) fn policy_write(path: &Path) -> Option<Error> {
 }
 
 /// The `policy` node of a provider that imposes nothing but its links
-/// (names → `true`).
+/// (names → `true`): a listen on any port is admitted, so
+/// `allow_unpublished` is `true` (and a union over it reads so, since a
+/// listen its other side refuses opens here).
 pub(crate) fn links_policy(links: impl IntoIterator<Item = String>) -> Value {
-    map([(
-        "links",
-        Value::Map(
-            links
-                .into_iter()
-                .map(|name| (name, Value::Bool(true)))
-                .collect(),
+    map([
+        (
+            "links",
+            Value::Map(
+                links
+                    .into_iter()
+                    .map(|name| (name, Value::Bool(true)))
+                    .collect(),
+            ),
         ),
-    )])
+        ("allow_unpublished", Value::Bool(true)),
+    ])
 }
 
 /// Two `policy` nodes as one (a union's sides): maps merge key by key,

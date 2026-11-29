@@ -209,6 +209,9 @@ struct PolicyState {
     /// Inner sockets bound at a publication whose replies are limited to
     /// the allowlist ([`Policy::publish_udp_allowlisted`]).
     strict: std::collections::BTreeSet<u64>,
+    /// Connections the policy held itself (resolving or failed) that were
+    /// closed, for the host's observer.
+    closed_slots: u64,
 }
 
 /// What a guest connection id names: an inner connection (`2i`, or a live
@@ -309,6 +312,8 @@ struct Rules {
     allow: Vec<Pattern>,
     /// The guest's declared TCP ports, when it declared any.
     expose: Option<std::collections::BTreeSet<u16>>,
+    /// Names another provider owns, as [`host_key`]s: refused outright.
+    reserved: std::collections::BTreeSet<String>,
     publish_tcp: BTreeMap<u16, Endpoint>,
     publish_udp: BTreeMap<u16, Endpoint>,
     /// Guest UDP ports whose publication limits replies to the allowlist.
@@ -405,6 +410,12 @@ impl Rules {
     /// admits it (by name; addresses are checked once known, in
     /// [`choose`](Self::choose)).
     fn route(&self, to: &Endpoint) -> Result<Route, Error> {
+        if self.is_reserved(&to.host) {
+            return Err(denied(format!(
+                "a connection to {to}: '{}' is another network's name",
+                to.host
+            )));
+        }
         if let Some(target) = self.links.get(&to.host) {
             return Ok(Route {
                 target: Endpoint::new(target.clone(), to.port),
@@ -469,7 +480,12 @@ impl Rules {
     /// Whether the guest may look `name` up through the inner provider: a
     /// name some allow rule's host pattern admits (links resolve anyway).
     fn may_resolve(&self, name: &str) -> bool {
-        self.allow.iter().any(|pattern| pattern.matches_host(name))
+        !self.is_reserved(name) && self.allow.iter().any(|pattern| pattern.matches_host(name))
+    }
+
+    /// Whether `name` is one another provider owns ([`Policy::reserve`]).
+    fn is_reserved(&self, name: &str) -> bool {
+        self.reserved.contains(&host_key(name))
     }
 
     /// The guest's view of a local address.
@@ -701,6 +717,7 @@ impl<N> Policy<N> {
         if let Some(limits) = &config.limits {
             policy = policy.limits(limits.clone());
         }
+        policy = policy.reserve(config.reserved.iter().map(String::as_str))?;
         Ok(policy)
     }
 
@@ -787,12 +804,27 @@ impl<N> Policy<N> {
     ///
     /// `InvalidArgument` when a port already published is not among them.
     pub fn expose(mut self, ports: impl IntoIterator<Item = u16>) -> Result<Self, Error> {
-        let ports: std::collections::BTreeSet<u16> = ports.into_iter().collect();
+        // Reported as given, so a config round-trips exactly.
+        let given: Vec<u16> = ports.into_iter().collect();
+        let ports: std::collections::BTreeSet<u16> = given.iter().copied().collect();
         if let Some(port) = self.rules.publish_tcp.keys().find(|p| !ports.contains(p)) {
             return Err(not_exposed(*port, &ports));
         }
-        self.config_mut().expose = Some(ports.iter().copied().collect());
+        self.config_mut().expose = Some(given);
         self.rules().expose = Some(ports);
+        Ok(self)
+    }
+
+    /// Refuse `names` outright — connects, datagrams, lookups — whatever
+    /// the allowlist says: names another provider owns (a switch's peers
+    /// and links), so they never reach this one's resolver. Compared
+    /// without case or a trailing dot.
+    pub fn reserve<'a>(mut self, names: impl IntoIterator<Item = &'a str>) -> Result<Self, Error> {
+        for name in names {
+            crate::schema::check_host(name)?;
+            self.rules().reserved.insert(host_key(name));
+            self.config_mut().reserved.push(name.into());
+        }
         Ok(self)
     }
 
@@ -1010,7 +1042,10 @@ fn resolving_node(p: &Resolving) -> Value {
 /// what it would deliver, and the connections the policy holds itself.
 fn observe_policy(inner: Observation, rules: &Rules, state: &PolicyState) -> Observation {
     let mut out = Observation {
-        retired: inner.retired,
+        retired: crate::observe::Counts {
+            closed: inner.retired.closed.saturating_add(state.closed_slots),
+            ..inner.retired
+        },
         ..Observation::default()
     };
     for (id, node) in inner.listeners {
@@ -1059,12 +1094,16 @@ impl<N: Observe> Observe for Policy<N> {
             Arc::downgrade(&self.state),
             self.rules.clone(),
         );
-        Arc::new(move || {
-            let (inner, state) = (inner.upgrade()?, state.upgrade()?);
-            let observed = inner.observe();
-            let state = lock(&state);
-            Some(observe_policy(observed, &rules, &state))
-        })
+        let alive = Arc::downgrade(&self.state);
+        WeakObservation::new(
+            move || {
+                let (inner, state) = (inner.upgrade()?, state.upgrade()?);
+                let observed = inner.observe();
+                let state = lock(&state);
+                Some(observe_policy(observed, &rules, &state))
+            },
+            move || alive.strong_count() > 0,
+        )
     }
 }
 
@@ -1785,6 +1824,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
         match (slot, sub) {
             (_, []) if value.is_null() => {
                 state.slots.remove(&k);
+                state.closed_slots = state.closed_slots.saturating_add(1);
                 Ok(path)
             }
             (_, []) => Err(Error::conflict(format!(
@@ -1830,9 +1870,16 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
         match parts.as_slice() {
             // The guest's own view of its policy, with the inner
             // provider's links (a switch endpoint's) beside its own.
+            // Only its links: the policy's own fields are authoritative
+            // (what it enforces already narrows the inner provider's).
             ["policy", ..] => {
                 let inner = self.inner.value(&path.slice(0, 1)).await?;
-                let node = merge_policy(Some(self.rules.guest_view()), inner);
+                let inner_links = inner
+                    .as_ref()
+                    .and_then(|node| node.get(&Path::parse("links").expect("valid")))
+                    .cloned()
+                    .map(|links| map([("links", links)]));
+                let node = merge_policy(Some(self.rules.guest_view()), inner_links);
                 return Ok(node.and_then(|node| node.get(&path.slice(1, path.len())).cloned()));
             }
             ["resolve"] => {
@@ -1843,6 +1890,9 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 };
                 names.retain(|name, _| self.rules.may_resolve(name));
                 for (name, target) in &self.rules.links {
+                    if self.rules.is_reserved(name) {
+                        continue;
+                    }
                     // A link to a name lists once its lookup is done.
                     match self.resolve_link(target, false).await? {
                         Some(node) => names.insert(name.clone(), node),
@@ -1853,6 +1903,11 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             }
             ["resolve", name, ..] => {
                 if let Some(name) = PathComponent::key_of(name) {
+                    if self.rules.is_reserved(&name) {
+                        return Err(denied(format!(
+                            "resolving '{name}': another network's name"
+                        )));
+                    }
                     if let Some(target) = self.rules.links.get(name.as_ref()) {
                         // A literal link is known at once; a named one is
                         // ready when its target's lookup is.
@@ -1956,7 +2011,15 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                         request.port = host.port;
                         request.addr = Some(host.host.clone());
                     }
-                    None if self.rules.listen_unpublished => {}
+                    // A declared `expose` bounds pass-through listens too
+                    // (a port-0 listen asks for no port of its own).
+                    None if self.rules.listen_unpublished
+                        && (request.port == 0
+                            || self
+                                .rules
+                                .expose
+                                .as_ref()
+                                .is_none_or(|e| e.contains(&request.port))) => {}
                     None => return Err(denied(format!("a listen on port {}", request.port))),
                 }
                 request.to_value()
@@ -2080,6 +2143,12 @@ impl<N: crate::Release> crate::Release for Policy<N> {
         state.socket_names.clear();
         state.peers.clear();
         state.outbound.clear();
+        let held = state
+            .slots
+            .values()
+            .filter(|slot| !matches!(slot, Slot::Live(_)))
+            .count() as u64;
+        state.closed_slots = state.closed_slots.saturating_add(held);
         state.slots.clear();
         state.live_of.clear();
         state.strict.clear();

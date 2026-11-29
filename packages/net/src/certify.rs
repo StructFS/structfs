@@ -123,6 +123,9 @@ async fn every_layer_serves_one_policy() {
             ("database", Value::Bool(true)),
         ]),
     );
+    // The policy refuses an unpublished listen; the switch side opens it.
+    assert_eq!(expected.get("allow_unpublished"), Some(&Value::Bool(false)));
+    expected.insert("allow_unpublished".into(), Value::Bool(true));
     let expected = Value::Map(expected);
     assert_eq!(policy(&mut union).await, expected);
     assert_eq!(policy(&mut resume).await, expected);

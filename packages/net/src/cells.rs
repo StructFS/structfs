@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use structfs_core_store::{DetachedFuture, Error, Value};
 use structfs_service::handles::{CancelToken, DuplexStream, Gate, StreamObserver, StreamReadiness};
 
+use crate::observe::Counts;
 use crate::schema::{count, map, Endpoint, Kind};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -174,50 +175,82 @@ pub(crate) trait Control: Send + Sync {
     fn set_option(&self, key: &str, value: &Value) -> Result<(), Error>;
 }
 
+/// Where a view's closed handles' counts go: its totals.
+pub(crate) type Sink = Arc<Mutex<Counts>>;
+
 /// A handle's byte and datagram counters, for the host's
-/// [`Observer`](crate::Observer): what the guest moved through it. Relaxed
-/// atomics, bumped where the data moves; never read by the guest's paths.
+/// [`Observer`](crate::Observer): what the guest moved through it, bumped
+/// where the data moves; never read by the guest's paths. Once the handle
+/// is retired (closed and counted into its view's totals), what still
+/// moves through it — an operation in flight when it closed — goes to the
+/// totals directly, under the same lock, so the totals never lose a byte
+/// nor count one twice. Counts saturate.
 #[derive(Default)]
-pub(crate) struct Traffic {
-    rx_bytes: AtomicU64,
-    tx_bytes: AtomicU64,
-    rx_datagrams: AtomicU64,
-    tx_datagrams: AtomicU64,
+pub(crate) struct Traffic(Mutex<TrafficState>);
+
+#[derive(Default)]
+struct TrafficState {
+    moved: Counts,
+    sink: Option<Sink>,
 }
 
 impl Traffic {
-    fn add(counter: &AtomicU64, n: usize) {
-        counter.fetch_add(n as u64, Ordering::Relaxed);
-    }
-
-    fn received(&self, bytes: usize) {
-        Self::add(&self.rx_bytes, bytes);
-    }
-
-    fn sent(&self, bytes: usize) {
-        Self::add(&self.tx_bytes, bytes);
-    }
-
-    fn counts(&self) -> crate::observe::Counts {
-        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        crate::observe::Counts {
-            rx_bytes: get(&self.rx_bytes),
-            tx_bytes: get(&self.tx_bytes),
-            rx_datagrams: get(&self.rx_datagrams),
-            tx_datagrams: get(&self.tx_datagrams),
-            closed: 0,
+    fn bump(&self, f: impl FnOnce(&mut Counts)) {
+        let mut state = lock(&self.0);
+        match &state.sink {
+            Some(sink) => f(&mut lock(sink)),
+            None => f(&mut state.moved),
         }
+    }
+
+    pub(crate) fn received(&self, bytes: usize) {
+        self.bump(|c| c.rx_bytes = c.rx_bytes.saturating_add(bytes as u64));
+    }
+
+    pub(crate) fn sent(&self, bytes: usize) {
+        self.bump(|c| c.tx_bytes = c.tx_bytes.saturating_add(bytes as u64));
+    }
+
+    fn datagram_in(&self, bytes: usize) {
+        self.bump(|c| {
+            c.rx_bytes = c.rx_bytes.saturating_add(bytes as u64);
+            c.rx_datagrams = c.rx_datagrams.saturating_add(1);
+        });
+    }
+
+    fn datagram_out(&self, bytes: usize) {
+        self.bump(|c| {
+            c.tx_bytes = c.tx_bytes.saturating_add(bytes as u64);
+            c.tx_datagrams = c.tx_datagrams.saturating_add(1);
+        });
+    }
+
+    /// Count the handle into `sink` (closed, with what it moved), once;
+    /// from now on its moves go there.
+    pub(crate) fn retire(&self, sink: &Sink) {
+        let mut state = lock(&self.0);
+        if state.sink.is_some() {
+            return;
+        }
+        {
+            let mut totals = lock(sink);
+            *totals = totals.plus(Counts {
+                closed: 1,
+                ..state.moved
+            });
+        }
+        state.sink = Some(sink.clone());
     }
 
     /// Insert the counters into an observed node; the datagram counts only
     /// for a socket.
     fn record(&self, node: &mut BTreeMap<String, Value>, datagrams: bool) {
-        let get = |counter: &AtomicU64| Value::Unsigned(counter.load(Ordering::Relaxed));
-        node.insert("rx_bytes".into(), get(&self.rx_bytes));
-        node.insert("tx_bytes".into(), get(&self.tx_bytes));
+        let moved = lock(&self.0).moved;
+        node.insert("rx_bytes".into(), Value::Unsigned(moved.rx_bytes));
+        node.insert("tx_bytes".into(), Value::Unsigned(moved.tx_bytes));
         if datagrams {
-            node.insert("rx_datagrams".into(), get(&self.rx_datagrams));
-            node.insert("tx_datagrams".into(), get(&self.tx_datagrams));
+            node.insert("rx_datagrams".into(), Value::Unsigned(moved.rx_datagrams));
+            node.insert("tx_datagrams".into(), Value::Unsigned(moved.tx_datagrams));
         }
     }
 }
@@ -520,9 +553,9 @@ impl Conn {
         observed(self.node(), Some((&self.traffic, false)))
     }
 
-    /// What the connection moved.
-    pub fn moved(&self) -> crate::observe::Counts {
-        self.traffic.counts()
+    /// Count the connection into its view's totals (see [`Traffic`]).
+    pub fn retire(&self, sink: &Sink) {
+        self.traffic.retire(sink);
     }
 
     /// An accepted connection; its interest is `read`.
@@ -872,8 +905,7 @@ impl Socket {
 
     /// The guest sent a datagram of `bytes` through the socket.
     pub fn sent(&self, bytes: usize) {
-        self.traffic.sent(bytes);
-        Traffic::add(&self.traffic.tx_datagrams, 1);
+        self.traffic.datagram_out(bytes);
     }
 
     /// The node as the host observes it: with `host` and the byte and
@@ -882,9 +914,9 @@ impl Socket {
         observed(self.node(), Some((&self.traffic, true)))
     }
 
-    /// What the socket moved.
-    pub fn moved(&self) -> crate::observe::Counts {
-        self.traffic.counts()
+    /// Count the socket into its view's totals (see [`Traffic`]).
+    pub fn retire(&self, sink: &Sink) {
+        self.traffic.retire(sink);
     }
 
     pub fn on_close(&self, closer: Closer) {
@@ -928,8 +960,7 @@ impl Socket {
             datagram
         };
         if let Some(datagram) = &datagram {
-            self.traffic.received(datagram.bytes.len());
-            Traffic::add(&self.traffic.rx_datagrams, 1);
+            self.traffic.datagram_in(datagram.bytes.len());
             self.observer.notify();
         }
         datagram

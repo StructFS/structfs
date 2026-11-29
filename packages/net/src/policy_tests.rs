@@ -1508,14 +1508,16 @@ fn full_config() -> PolicyConfig {
         .allow("*:443")
         .allow("[::2]:80")
         .connect("api.example:443")
-        .expose(80)
+        // Not sorted: reported back as given.
         .expose(8443)
+        .expose(80)
         .publish(80, "127.0.0.1:8080")
         .publish_udp(53, "127.0.0.1:5353", Replies::Allowlisted)
         .publish_udp(54, "127.0.0.1:5454", Replies::Any)
         .allow_unpublished(true)
         .guest_addr("web")
         .limits(Limits::default().with_conns(8))
+        .reserve("peer")
 }
 
 /// A policy is a value: built from a config, it reports the same config,
@@ -1721,5 +1723,123 @@ async fn the_guest_reads_its_policy() {
         &mut crate::conformance::BlockingReader::new(guest),
         &at("policy"),
         4,
+    );
+}
+
+/// Reserved names (another network's) are refused outright — connects,
+/// datagrams and lookups — whatever the allowlist says, however spelt.
+#[tokio::test]
+async fn reserved_names_are_refused_outright() {
+    let mut guest = Policy::new(
+        MemoryNetwork::new()
+            .with_interface("eth0", ["10.0.0.2"])
+            .with_name("db", ["10.0.0.2"]),
+    )
+    .allow("*:*")
+    .unwrap()
+    .reserve(["db"])
+    .unwrap();
+    for to in ["db:5432", "DB.:5432"] {
+        assert!(
+            matches!(
+                write(&mut guest, "tcp/connect", self::to(to)).await,
+                Err(Error::PermissionDenied { .. })
+            ),
+            "{to}"
+        );
+    }
+    assert!(matches!(
+        read_value(&mut guest, &at("resolve/db")).await,
+        Err(Error::PermissionDenied { .. })
+    ));
+    let socket = write(&mut guest, "udp/bind", map([("port", Value::from(0i64))]))
+        .await
+        .unwrap();
+    assert!(matches!(
+        write(
+            &mut guest,
+            &format!("{socket}/send"),
+            map([("to", Value::from("db:53")), ("bytes", Value::from("x"))])
+        )
+        .await,
+        Err(Error::PermissionDenied { .. })
+    ));
+    assert!(read(&mut guest, "resolve")
+        .await
+        .is_some_and(|names| names.get(&at("db")).is_none()));
+}
+
+/// A policy over a policy reads only its inner provider's links: its own
+/// fields are authoritative (enforcement narrows anyway), so nothing of the
+/// inner policy's — its patterns or ports — shows through.
+#[tokio::test]
+async fn a_nested_policy_shows_only_its_own_rules() {
+    let inner = Policy::new(MemoryNetwork::new())
+        .allow("*:80")
+        .unwrap()
+        .publish(81, "127.0.0.1:9081")
+        .unwrap()
+        .link("cache", "10.0.0.9")
+        .unwrap();
+    let mut outer = Policy::new(inner)
+        .allow("*:443")
+        .unwrap()
+        .publish(80, "127.0.0.1:9080")
+        .unwrap();
+    assert_eq!(
+        read(&mut outer, "policy").await,
+        Some(map([
+            ("links", map([("cache", Value::Bool(true))])),
+            ("allow", Value::Array(vec![Value::from("*:443")])),
+            (
+                "tcp",
+                map([("80", map([("published", Value::Bool(true))]))])
+            ),
+            ("udp", Value::map()),
+            ("allow_unpublished", Value::Bool(false)),
+        ]))
+    );
+}
+
+/// A declared `expose` bounds pass-through listens too: with
+/// `allow_unpublished`, only exposed ports (and port 0) listen.
+#[tokio::test]
+async fn exposed_ports_bound_unpublished_listens() {
+    let mut guest = Policy::new(MemoryNetwork::new())
+        .allow_unpublished(true)
+        .expose([7])
+        .unwrap();
+    let listen = |port: i64| map([("port", Value::from(port))]);
+    write(&mut guest, "tcp/listen", listen(7)).await.unwrap();
+    write(&mut guest, "tcp/listen", listen(0)).await.unwrap();
+    assert!(matches!(
+        write(&mut guest, "tcp/listen", listen(8)).await,
+        Err(Error::PermissionDenied { .. })
+    ));
+    // Without a declaration, every port passes.
+    let mut open = Policy::new(MemoryNetwork::new()).allow_unpublished(true);
+    write(&mut open, "tcp/listen", listen(8)).await.unwrap();
+}
+
+/// Connections the policy held itself and closed count in the observed
+/// totals.
+#[tokio::test]
+async fn closed_held_connections_count_as_closed() {
+    let mut guest = Policy::new(MemoryNetwork::new().with_name("gone", Vec::<String>::new()))
+        .allow("*:*")
+        .unwrap();
+    let conn = write(&mut guest, "tcp/connect", to("gone:1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&mut guest, &format!("{conn}/state")).await,
+        Some(Value::from("failed"))
+    );
+    write(&mut guest, &conn.to_string(), Value::Null)
+        .await
+        .unwrap();
+    assert_eq!(
+        guest.observe().to_value().get(&at("totals/closed")),
+        Some(&Value::Unsigned(1))
     );
 }

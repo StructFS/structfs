@@ -276,15 +276,33 @@
 //!   links as `name -> true` (listings keyed by name are maps), the
 //!   effective allowlist as written patterns, guest ports with `published`,
 //!   and nothing of the host's. A provider with no authority serves its
-//!   links only (a switch endpoint's [`SwitchEndpoint::link`]s); a
-//!   [`Union`] merges its sides (maps by key, arrays without repeats,
-//!   booleans or-ed); a policy adds its inner provider's links.
+//!   links (a switch endpoint's [`SwitchEndpoint::link`]s) and
+//!   `allow_unpublished: true` (any port listens there); a [`Union`]
+//!   merges its sides (maps by key, arrays without repeats, booleans
+//!   or-ed — so a union over a switch reads `allow_unpublished: true`, as
+//!   an unpublished listen opens on the switch); a policy's own fields are
+//!   authoritative and it reads only `links` from its inner provider (what
+//!   it enforces already narrows the inner one's). A declared `expose`
+//!   bounds pass-through listens too (port 0 excepted).
+//! - **A switch's names stay on the switch.** An endpoint's links and the
+//!   names [`SwitchEndpoint::reserve`]d for it (`fw` reserves every block
+//!   name of the block's assembly) are the switch's live or not: while no
+//!   endpoint answers to one, `resolve/{name}` reads `{addrs: []}` and a
+//!   connect fails `refused`, so a [`Union`] never hands it to its other
+//!   side's resolver; a [`Policy`] given the same names
+//!   ([`Policy::reserve`]) refuses them outright, defensively.
 //! - **Observation is invisible.** [`Observe`] reads state only: it moves
 //!   no data, mints no id ([`Resume`] reports only handles the guest has
-//!   an id for) and marks nothing ready. Counters are relaxed atomics
-//!   bumped where data moves (`rx`, `tx`, `recv`, `send`, `accept`); a
-//!   view adds a closed handle's to its totals. An [`Observer`] holds its
-//!   views weakly, so it never keeps a guest's sockets alive. A union's
+//!   an id for) and marks nothing ready. Counters are bumped where data
+//!   moves (`rx`, `tx`, `recv`, `send`; `accept` an atomic), saturating;
+//!   a closed handle is counted into its view's totals under the view's
+//!   table lock (an observer sees the handle or its count, never neither),
+//!   and what still moves through it — an operation in flight as it
+//!   closed — lands in the totals under the handle's counter lock, so no
+//!   byte is lost or counted twice. Connections a policy held itself count
+//!   as closed too. An [`Observer`] holds its views weakly, so it never
+//!   keeps a guest's sockets alive, and lists names by liveness without
+//!   observing. A union's
 //!   listener or socket pair observes as one node whose `host` is the
 //!   second (edge) side's half when there is one.
 //! - **Runtime-free core.** The portable crate uses no executor, timers or
@@ -313,7 +331,8 @@ mod certify;
 pub use config::{PolicyConfig, Publication, Replies, UdpPublication};
 pub use engine::{Limits, Release};
 pub use fabric::{
-    EphemeralPorts, MemoryNetwork, PortLease, Switch, SwitchEndpoint, EPHEMERAL_PORTS,
+    check_endpoint_name, EphemeralPorts, MemoryNetwork, PortLease, Switch, SwitchEndpoint,
+    EPHEMERAL_PORTS,
 };
 pub use observe::{Observation, Observe, Observer, WeakObservation};
 pub use policy::Policy;

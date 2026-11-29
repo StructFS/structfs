@@ -358,6 +358,15 @@ impl Reader for NetworkStore {
                 .read_value(&from.slice(1, from.len()))
                 .map(Record::parsed));
         }
+        // `meta/observe/...` describes `observe/...`: the observer's own
+        // descriptors (class observation), not the profile's.
+        let mut parts = from.iter();
+        if parts.next() == Some("meta") && parts.next() == Some(OBSERVE) {
+            let rest = Path::parse("meta")
+                .expect("valid")
+                .join(&from.slice(2, from.len()));
+            return Ok(self.observer.read_value(&rest).map(Record::parsed));
+        }
         let future = self.view.read_detached(from);
         let node = self.drive(future, from)?;
         if from.is_empty() {
@@ -501,10 +510,25 @@ mod tests {
             net.write(&path!("observe/endpoints"), Record::parsed(Value::Null)),
             Err(Error::PermissionDenied { .. })
         ));
-        // The policy a bare memory network serves: nothing but links.
+        // `meta/observe/...` is the observer's own descriptors.
+        for path in [
+            path!("meta/observe/endpoints/self/class"),
+            path!("meta/observe/endpoints/self/totals/tx_bytes/class"),
+        ] {
+            assert_eq!(
+                read(&mut net, &path),
+                Some(Value::from("observation")),
+                "{path}"
+            );
+        }
+        // The policy a bare memory network serves: links, and any port
+        // listens.
         assert_eq!(
             read(&mut net, &path!("policy")),
-            Some(map(&[("links", Value::map())]))
+            Some(map(&[
+                ("links", Value::map()),
+                ("allow_unpublished", Value::Bool(true))
+            ]))
         );
         structfs_core_store::conformance::check_read_consistency(
             &mut net,

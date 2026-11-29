@@ -342,7 +342,7 @@ impl NetworkGrant {
                 ));
             }
             // The block says what it serves; the host maps only that.
-            if let Some(exposed) = networked.get(block).and_then(|n| n.expose.as_ref()) {
+            if let Some(exposed) = networked.get(block).and_then(|n| n.needs.expose.as_ref()) {
                 if !exposed.contains(&publication.guest) {
                     let ports: Vec<String> = exposed.iter().map(u16::to_string).collect();
                     return Err(format!(
@@ -365,14 +365,16 @@ impl NetworkGrant {
     }
 
     /// The block `path`'s policy: the grant's rules for it, narrowed by
-    /// what it declares (`needs`), seeing itself as `block`.
+    /// what it declares, seeing itself as `block`, and refusing the names
+    /// the switch owns for it (so they never reach the host's resolver).
     pub fn policy_config(
         &self,
         def: &AssemblyDef,
         path: &str,
         block: &str,
-        needs: &BlockNeeds,
+        networked: &NetworkedBlock,
     ) -> PolicyConfig {
+        let needs = &networked.needs;
         let mut config = PolicyConfig::new().guest_addr(block);
         for publication in &self.publish {
             if publication.block.as_deref().unwrap_or(def.public.as_str()) == path {
@@ -386,6 +388,7 @@ impl NetworkGrant {
         }
         config.connect = needs.connect.clone();
         config.expose = needs.expose.clone();
+        config.reserved = networked.owned_names().into_iter().collect();
         config
     }
 
@@ -422,12 +425,21 @@ impl NetworkGrant {
             // name.
             let path = key.strip_prefix(&top).unwrap_or(key);
             let scope = key.rsplit_once('/').map(|(scope, _)| scope).unwrap_or("");
-            let declared = needs.get(path).cloned().unwrap_or_default();
+            // Fail closed: a block the grant was not checked for gets no
+            // network, never the grant undeclared.
+            let declared = needs.get(path).cloned().ok_or_else(|| {
+                Error::permission_denied(format!(
+                    "block '{path}' was not among the blocks the network grant was \
+                     checked for"
+                ))
+            })?;
             let endpoint = switch.scoped_endpoint(scope, block)?;
-            // Links never leave the switch: the assembly's own business.
-            for (name, peer) in &declared.links {
+            // Links never leave the switch: the assembly's own business;
+            // nor do the assembly's names, while their blocks are down.
+            for (name, peer) in &declared.needs.links {
                 endpoint.link(name, peer)?;
             }
+            endpoint.reserve(declared.peers.iter().map(String::as_str))?;
             // The host's loopback is never the guest's; every `local` reads
             // with the guest's own (switch) address.
             let host = Edge::with_config(
@@ -475,14 +487,14 @@ pub fn networked_blocks(
 pub fn networked(
     def: &AssemblyDef,
     base_dir: &std::path::Path,
-) -> Result<BTreeMap<String, BlockNeeds>, String> {
+) -> Result<BTreeMap<String, NetworkedBlock>, String> {
     fn walk(
         def: &AssemblyDef,
         import: &str,
         prefix: &str,
         base_dir: &std::path::Path,
         depth: usize,
-        found: &mut BTreeMap<String, BlockNeeds>,
+        found: &mut BTreeMap<String, NetworkedBlock>,
     ) -> Result<(), String> {
         if depth > 32 {
             return Err(format!("assemblies nest too deeply at '{prefix}'"));
@@ -528,6 +540,9 @@ pub fn networked(
                     None => BlockNeeds::default(),
                 };
                 for (name, peer) in &needs.links {
+                    // The switch's own rules for a name, checked up front.
+                    structfs_net::check_endpoint_name(name)
+                        .map_err(|e| format!("assembly '{}': {at}.links.{name}: {e}", def.name))?;
                     if def.blocks.contains_key(name) {
                         return Err(format!(
                             "assembly '{}': {at}.links.{name}: '{name}' is a block of the \
@@ -553,7 +568,16 @@ pub fn networked(
                         ));
                     }
                 }
-                found.insert(path, needs);
+                // Every name of the block's assembly is the switch's, live
+                // or not: never one for the host's resolver.
+                let peers = def
+                    .blocks
+                    .keys()
+                    .filter(|name| *name != &wire.block)
+                    .filter(|name| structfs_net::check_endpoint_name(name).is_ok())
+                    .cloned()
+                    .collect();
+                found.insert(path, NetworkedBlock { needs, peers });
             }
         }
         Ok(())
@@ -561,6 +585,25 @@ pub fn networked(
     let mut found = BTreeMap::new();
     walk(def, IMPORT, "", base_dir, 0, &mut found)?;
     Ok(found)
+}
+
+/// A block that receives the network: what it declares, and the names of
+/// its assembly's other blocks (which stay the switch's, live or not).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NetworkedBlock {
+    /// The block's declaration.
+    pub needs: BlockNeeds,
+    /// The other blocks of its assembly, by local name.
+    pub peers: BTreeSet<String>,
+}
+
+impl NetworkedBlock {
+    /// The names the switch owns for the block: its peers and its links.
+    pub fn owned_names(&self) -> BTreeSet<String> {
+        let mut names = self.peers.clone();
+        names.extend(self.needs.links.keys().cloned());
+        names
+    }
 }
 
 /// Whether an artifact is a nested assembly definition.
@@ -874,11 +917,16 @@ mod tests {
         };
         let here = std::path::Path::new(".");
         let needs = networked(&assembly(r#"{"links": {"database": "db"}}"#), here).unwrap();
-        assert_eq!(needs["web"].links["database"], "db");
-        assert_eq!(needs["db"], BlockNeeds::default());
+        assert_eq!(needs["web"].needs.links["database"], "db");
+        assert_eq!(needs["db"].needs, BlockNeeds::default());
         for (network, error) in [
             (r#"{"links": {"database": "off"}}"#, "'off' is not a peer"),
             (r#"{"links": {"database": "web"}}"#, "'web' is not a peer"),
+            // The switch's own name rules, at check time.
+            (r#"{"links": {"localhost": "db"}}"#, "links.localhost"),
+            (r#"{"links": {"a:b": "db"}}"#, "links.a:b"),
+            (r#"{"links": {"a b": "db"}}"#, "links.a b"),
+            (r#"{"links": {"0.0.0.0": "db"}}"#, "links.0.0.0.0"),
             (
                 r#"{"links": {"db": "db"}}"#,
                 "is a block of the assembly already",
@@ -909,11 +957,21 @@ mod tests {
                 .allow("*:443")
                 .connect("api.example:443")
                 .expose(80)
+                .reserve("db")
+                .reserve("off")
         );
-        // `db` declares nothing: the grant alone.
+        // `db` declares nothing: the grant alone, its assembly's names
+        // refused at the edge.
         let config = grant.policy_config(&def, "db", "db", &needs["db"]);
         assert_eq!(config.connect, None);
         assert_eq!(config.publish.len(), 1);
+        assert_eq!(config.reserved, ["off", "web"]);
+        // A link's name is reserved too.
+        let linked = networked(&assembly(r#"{"links": {"database": "db"}}"#), here).unwrap();
+        assert_eq!(
+            linked["web"].owned_names().into_iter().collect::<Vec<_>>(),
+            ["database", "db", "off"]
+        );
     }
 
     /// Rules name blocks by path, nested assemblies included; a nesting

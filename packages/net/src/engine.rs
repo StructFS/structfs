@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use structfs_core_store::{DetachedFuture, Error, Path, PathComponent, Value};
 
-use crate::cells::{Conn, Interest, Listener, Mark, ReadySet, Socket};
+use crate::cells::{Conn, Interest, Listener, Mark, ReadySet, Sink, Socket};
 use crate::observe::{Counts, Observation};
 use crate::schema::{
     action_read, bytes_of, check_option, handle_of, links_policy, policy_write, read_static,
@@ -205,8 +205,9 @@ pub(crate) struct Engine {
     ready: Arc<ReadySet>,
     /// Counts releases, so a parked aggregate wait fails on one.
     releases: AtomicU64,
-    /// What the view's closed handles moved, for the host's observer.
-    retired: Mutex<Counts>,
+    /// What the view's closed handles moved, for the host's observer (a
+    /// retired handle's later moves land here too).
+    retired: Sink,
 }
 
 impl Drop for Engine {
@@ -227,7 +228,7 @@ impl Engine {
             tables: Mutex::new(Tables::default()),
             ready: Arc::default(),
             releases: AtomicU64::new(0),
-            retired: Mutex::default(),
+            retired: Sink::default(),
         })
     }
 
@@ -235,10 +236,13 @@ impl Engine {
         self.tables.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Count a closed handle and what it moved.
-    fn retire(&self, moved: Counts) {
+    /// Count a closed listener (it moves no bytes).
+    fn retire_listener(&self) {
         let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
-        *retired = retired.plus(Counts { closed: 1, ..moved });
+        *retired = retired.plus(Counts {
+            closed: 1,
+            ..Counts::default()
+        });
     }
 
     /// The view's handles as the host observes them (see
@@ -282,12 +286,9 @@ impl Engine {
             );
             // Counted with the tables held, before anything closes: an
             // observer sees each handle or its count, never neither.
-            taken
-                .0
-                .values()
-                .for_each(|_| self.retire(Counts::default()));
-            taken.1.values().for_each(|c| self.retire(c.moved()));
-            taken.2.values().for_each(|s| self.retire(s.moved()));
+            taken.0.values().for_each(|_| self.retire_listener());
+            taken.1.values().for_each(|c| c.retire(&self.retired));
+            taken.2.values().for_each(|s| s.retire(&self.retired));
             taken
         };
         listeners.values().for_each(|l| l.close());
@@ -693,21 +694,21 @@ impl Engine {
                 // observer sees the handle or its count, never neither.
                 Kind::Listener => {
                     if let Some(l) = tables.listeners.items.remove(&id) {
-                        self.retire(Counts::default());
+                        self.retire_listener();
                         drop(tables);
                         l.close();
                     }
                 }
                 Kind::Conn => {
                     if let Some(c) = tables.conns.items.remove(&id) {
-                        self.retire(c.moved());
+                        c.retire(&self.retired);
                         drop(tables);
                         c.close();
                     }
                 }
                 Kind::Socket => {
                     if let Some(s) = tables.sockets.items.remove(&id) {
-                        self.retire(s.moved());
+                        s.retire(&self.retired);
                         drop(tables);
                         s.close();
                     }
@@ -745,7 +746,11 @@ macro_rules! engine_store {
             }
             fn observe_weakly(&self) -> $crate::observe::WeakObservation {
                 let engine = ::std::sync::Arc::downgrade(&self.engine);
-                ::std::sync::Arc::new(move || engine.upgrade().map(|engine| engine.observe()))
+                let alive = engine.clone();
+                $crate::observe::WeakObservation::new(
+                    move || engine.upgrade().map(|engine| engine.observe()),
+                    move || alive.strong_count() > 0,
+                )
             }
         }
         impl ::structfs_core_store::DetachedReader for $ty {

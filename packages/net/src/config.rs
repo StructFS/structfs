@@ -115,6 +115,12 @@ pub struct PolicyConfig {
     /// Bounds on what the policy holds (default [`Limits::default`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limits: Option<Limits>,
+    /// Names another provider owns (a switch's peers and links): refused
+    /// outright — connects, datagrams and lookups — whatever `allow` says,
+    /// so they never reach this provider's resolver. Compared without
+    /// case or a trailing dot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserved: Vec<String>,
 }
 
 impl PolicyConfig {
@@ -182,6 +188,13 @@ impl PolicyConfig {
     #[must_use]
     pub fn guest_addr(mut self, addr: impl Into<String>) -> Self {
         self.guest_addr = Some(addr.into());
+        self
+    }
+
+    /// Refuse a name another provider owns.
+    #[must_use]
+    pub fn reserve(mut self, name: impl Into<String>) -> Self {
+        self.reserved.push(name.into());
         self
     }
 

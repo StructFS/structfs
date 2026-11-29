@@ -116,6 +116,14 @@ struct Host {
     /// A switch endpoint's links: name → the local name of a peer in its
     /// scope ([`SwitchEndpoint::link`]).
     links: BTreeMap<String, String>,
+    /// Names the switch owns for this endpoint, live or not
+    /// ([`SwitchEndpoint::reserve`]; its links too), as [`name_key`]s.
+    owned_names: std::collections::BTreeSet<String>,
+}
+
+/// A name as reserved names compare: lowercase, without a trailing dot.
+fn name_key(name: &str) -> String {
+    name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
 }
 
 impl Host {
@@ -129,7 +137,13 @@ impl Host {
             next_ephemeral: *EPHEMERAL_PORTS.start(),
             scope: None,
             links: BTreeMap::new(),
+            owned_names: Default::default(),
         }
+    }
+
+    /// Whether the switch owns `name` for this host.
+    fn reserves(&self, name: &str) -> bool {
+        self.owned_names.contains(&name_key(name))
     }
 
     /// Every address of every interface; the first non-loopback one first.
@@ -329,13 +343,19 @@ impl Backend for FabricBackend {
     fn resolve(&self, name: &str) -> Option<Vec<String>> {
         self.names().remove(name).or_else(|| {
             let state = self.fabric.lock();
-            let scope = state.hosts.get(&self.host).map(|h| h.scope.clone());
-            (is_local_host(name)
+            let here = state.hosts.get(&self.host);
+            let scope = here.map(|h| h.scope.clone());
+            if is_local_host(name)
                 || state
                     .hosts
                     .values()
-                    .any(|host| Some(&host.scope) == scope.as_ref() && host.owns(name)))
-            .then(|| vec![name.to_string()])
+                    .any(|host| Some(&host.scope) == scope.as_ref() && host.owns(name))
+            {
+                return Some(vec![name.to_string()]);
+            }
+            // A name the switch owns is the switch's even while nothing
+            // answers to it: known, with no address (never another side's).
+            here.filter(|host| host.reserves(name)).map(|_| Vec::new())
         })
     }
 
@@ -392,7 +412,14 @@ impl Backend for FabricBackend {
     fn connect(&self, request: &ConnectRequest, conn: Arc<Conn>, limits: &Limits) {
         let mut state = self.fabric.lock();
         let Some((target, addr)) = state.locate(&self.host, &request.to.host) else {
-            return conn.fail(Reason::Unreachable);
+            // A name the switch owns, with no one behind it now (a peer not
+            // started yet, or stopped): refused, as a host with no listener.
+            let reserved = state.hosts[&self.host].reserves(&request.to.host);
+            return conn.fail(if reserved {
+                Reason::Refused
+            } else {
+                Reason::Unreachable
+            });
         };
         let Some(listener) = state.hosts[&target]
             .tcp
@@ -639,12 +666,7 @@ impl Switch {
     /// `InvalidArgument`. The key is free again once the view (every clone)
     /// is dropped.
     pub fn scoped_endpoint(&self, scope: &str, name: &str) -> Result<SwitchEndpoint, Error> {
-        crate::schema::check_host(name)?;
-        if name.contains(':') || is_local_host(name) || WILDCARD.contains(&name) {
-            return Err(Error::invalid_argument(format!(
-                "'{name}' cannot name a switch endpoint"
-            )));
-        }
+        check_endpoint_name(name)?;
         let key = if scope.is_empty() {
             name.to_string()
         } else {
@@ -690,6 +712,23 @@ impl Switch {
     }
 }
 
+/// Whether `name` can name a switch endpoint (or a link): a host name with
+/// no `:`, `/`, brackets or whitespace, and no loopback or wildcard
+/// spelling ([`Switch::scoped_endpoint`], [`SwitchEndpoint::link`]).
+///
+/// # Errors
+///
+/// `InvalidArgument` saying why not.
+pub fn check_endpoint_name(name: &str) -> Result<(), Error> {
+    crate::schema::check_host(name)?;
+    if name.contains(':') || is_local_host(name) || WILDCARD.contains(&name) {
+        return Err(Error::invalid_argument(format!(
+            "'{name}' cannot name a switch endpoint"
+        )));
+    }
+    Ok(())
+}
+
 /// One block's view of a [`Switch`]. Clones share the view.
 #[derive(Clone)]
 pub struct SwitchEndpoint {
@@ -717,14 +756,8 @@ impl SwitchEndpoint {
     /// or `name` is the endpoint's own; `Conflict` once the endpoint is
     /// gone.
     pub fn link(&self, name: &str, peer: &str) -> Result<(), Error> {
-        for host in [name, peer] {
-            crate::schema::check_host(host)?;
-            if host.contains(':') || is_local_host(host) || WILDCARD.contains(&host) {
-                return Err(Error::invalid_argument(format!(
-                    "'{host}' cannot name a switch endpoint"
-                )));
-            }
-        }
+        check_endpoint_name(name)?;
+        check_endpoint_name(peer)?;
         if name == self.name {
             return Err(Error::invalid_argument(format!(
                 "'{name}' is the endpoint's own name"
@@ -740,6 +773,36 @@ impl SwitchEndpoint {
             .get_mut(&self.key)
             .ok_or_else(|| Error::conflict("the endpoint is gone"))?;
         host.links.insert(name.to_string(), peer.to_string());
+        host.owned_names.insert(name_key(name));
+        Ok(())
+    }
+
+    /// Mark `names` (an assembly's peer blocks) as the switch's own for
+    /// this endpoint, live or not: while no endpoint answers to one,
+    /// `resolve/{name}` reads `{addrs: []}` and a connect to it fails
+    /// `refused` — so a [`Union`](crate::Union) keeps it on the switch and
+    /// never hands it to its other side (a host's DNS). Links are reserved
+    /// as they are made. Names compare without case or a trailing dot.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a name that cannot name a switch endpoint;
+    /// `Conflict` once the endpoint is gone.
+    pub fn reserve<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Result<(), Error> {
+        let names: Vec<&str> = names.into_iter().collect();
+        for name in &names {
+            check_endpoint_name(name)?;
+        }
+        let fabric = self
+            .fabric
+            .upgrade()
+            .ok_or_else(|| Error::conflict("the switch is gone"))?;
+        let mut state = fabric.lock();
+        let host = state
+            .hosts
+            .get_mut(&self.key)
+            .ok_or_else(|| Error::conflict("the endpoint is gone"))?;
+        host.owned_names.extend(names.into_iter().map(name_key));
         Ok(())
     }
 
@@ -1165,13 +1228,21 @@ mod tests {
             read(&mut web, "policy/links/database").await,
             Some(Value::Bool(true))
         );
+        // No authority of its own: links, and any port listens.
         assert_eq!(
             read(&mut db, "policy").await,
-            Some(crate::schema::map([("links", Value::Map(BTreeMap::new()))]))
+            Some(crate::schema::map([
+                ("links", Value::Map(BTreeMap::new())),
+                ("allow_unpublished", Value::Bool(true)),
+            ]))
         );
-        // Another scope's link names that scope's peer: none there.
+        // Another scope's link names that scope's peer: none there, so
+        // known but with no address (the switch's name all the same).
         let mut other_view = other.clone();
-        assert_eq!(read(&mut other_view, "resolve/database").await, None);
+        assert_eq!(
+            read(&mut other_view, "resolve/database").await,
+            Some(crate::schema::resolved(&[]))
+        );
         let mut union = crate::Union::new(web.clone(), crate::Policy::new(MemoryNetwork::new()));
         let through = write(&mut union, "tcp/connect", connect("database:5432"))
             .await
@@ -1189,10 +1260,72 @@ mod tests {
         ] {
             assert!(web.link(name, peer).is_err(), "{name} -> {peer}");
         }
+        assert!(web.reserve(["ok", "a:b"]).is_err());
         // Writes beneath `policy` are refused.
         assert!(matches!(
             write(&mut web, "policy/links", Value::Null).await,
             Err(Error::PermissionDenied { .. })
         ));
+    }
+
+    /// The names a switch owns — links and peer block names — stay on the
+    /// switch whether or not anyone answers to them: before the peer
+    /// starts and after it stops, a union's connect fails `refused` and
+    /// its lookup reads `{addrs: []}`, never reaching the other side
+    /// (here a network that would answer those names, with a listener).
+    #[tokio::test]
+    async fn owned_names_never_leave_the_switch() {
+        let switch = Switch::new();
+        let web = switch.scoped_endpoint("app", "web").unwrap();
+        web.link("database", "db").unwrap();
+        web.reserve(["db", "web"]).unwrap();
+        let mut other = MemoryNetwork::new()
+            .with_interface("eth0", ["10.0.0.2"])
+            .with_name("db", ["10.0.0.2"])
+            .with_name("database", ["10.0.0.2"]);
+        write(&mut other, "tcp/listen", listen(5432)).await.unwrap();
+        let edge = crate::Policy::new(other.clone()).allow("*:5432").unwrap();
+        let mut union = crate::Union::new(web.clone(), edge);
+        async fn attempt<S: DetachedReader + DetachedWriter>(
+            s: &mut S,
+            to: &str,
+        ) -> (Value, Value) {
+            let conn = write(s, "tcp/connect", connect(to)).await.unwrap();
+            read(s, &format!("{conn}/ready/write")).await;
+            let state = read(s, &format!("{conn}/state")).await.unwrap();
+            let reason = read(s, &format!("{conn}/reason"))
+                .await
+                .unwrap_or(Value::Null);
+            write(s, &conn.to_string(), Value::Null).await.unwrap();
+            (state, reason)
+        }
+        let failed = (Value::from("failed"), Value::from("refused"));
+        // Not started yet.
+        for to in ["database:5432", "db:5432", "DB.:5432"] {
+            assert_eq!(attempt(&mut union, to).await, failed, "{to}");
+        }
+        for name in ["database", "db"] {
+            assert_eq!(
+                read(&mut union, &format!("resolve/{name}")).await,
+                Some(crate::schema::resolved(&[])),
+                "{name}"
+            );
+        }
+        // Running: reached over the switch.
+        let mut db = switch.scoped_endpoint("app", "db").unwrap();
+        write(&mut db, "tcp/listen", listen(5432)).await.unwrap();
+        for to in ["database:5432", "db:5432"] {
+            assert_eq!(attempt(&mut union, to).await.0, Value::from("open"), "{to}");
+        }
+        // Stopped: refused again, still never the other side.
+        drop(db);
+        for to in ["database:5432", "db:5432"] {
+            assert_eq!(attempt(&mut union, to).await, failed, "{to}");
+        }
+        // The other side never saw a connection.
+        assert_eq!(
+            read(&mut other, "tcp/listeners/0/pending").await,
+            Some(crate::schema::count(0))
+        );
     }
 }

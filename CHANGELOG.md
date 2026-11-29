@@ -188,7 +188,22 @@ change observable behaviour.
   `interest`, and `rx_bytes`/`tx_bytes` — datagram counts for sockets,
   `accepted` for listeners — kept for closed handles in the totals), with
   `meta` descriptors of class `observation` (`Class::Observation`) and
-  read consistency; counters are relaxed atomics in the cells.
+  read consistency (a catch-all `endpoints/{name}/...` template describes
+  everything beneath a view); counters saturate and never lose a byte to
+  a concurrent close (a retired handle's later moves land in the totals),
+  closed policy-held connections count as closed, and listing names
+  checks liveness without observing (`WeakObservation::{observe,
+  is_alive}`). A switch's names stay on the switch:
+  `SwitchEndpoint::reserve` (and every link) makes a name the switch's
+  live or not — while no endpoint answers, `resolve/{name}` reads
+  `{addrs: []}` and a connect fails `refused`, so a `Union` never hands it
+  to its other side's resolver — and `Policy::reserve` /
+  `PolicyConfig::reserved` refuses such names outright;
+  `check_endpoint_name` is the switch's name rule. A `Policy` reads only
+  `links` from its inner provider's `policy`; a provider with no authority
+  serves `allow_unpublished: true` (so a union over a switch does); a
+  declared `expose` bounds pass-through listens; `from_config(c).config()`
+  round-trips exactly.
 - repl: the `network` mount's edge fields are a `PolicyConfig`'s (the old
   spelling still parses; `publish_udp`, `links` and `allow_unpublished`
   are new, `Publication` is `structfs_net::Publication`), and every network
@@ -373,7 +388,12 @@ change observable behaviour.
   block view the import made, by block path). **Breaking**:
   `NetworkGrant::import(runtime, &def, base_dir)` takes the definition,
   checks the grant and returns `Result`; `NetworkGrant` gained a private
-  field (build it with `new`).
+  field (build it with `new`). Every block name of a block's assembly and
+  its links stay on the switch while their blocks are down (refused,
+  never the host's DNS), and its edge policy refuses them too
+  (`network::NetworkedBlock`); a block the grant was not checked for
+  gets no network (fail closed); link names follow the switch's name
+  rules at check time.
 - browser host: `block-store.ts` (`createBlockStore`, the store
   construction the worker uses), `preambleProfile`, `canonicalText`.
 - browser host: `iso/watches` on `iso/time/after/{ms}` (the only target a

@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 
 use structfs_core_store::{Error, Path, PathComponent, Reader, Record, Value, Writer};
 
-use crate::schema::{link, map, Class, Kind, Template};
+use crate::schema::{link, map, Class, Kind, Template, DESCRIPTOR_FIELDS};
 
 /// Bytes and datagrams moved, and handles closed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,14 +43,14 @@ pub(crate) struct Counts {
 }
 
 impl Counts {
-    /// The sum of two counts.
+    /// The sum of two counts, saturating.
     pub fn plus(self, other: Counts) -> Counts {
         Counts {
-            rx_bytes: self.rx_bytes + other.rx_bytes,
-            tx_bytes: self.tx_bytes + other.tx_bytes,
-            rx_datagrams: self.rx_datagrams + other.rx_datagrams,
-            tx_datagrams: self.tx_datagrams + other.tx_datagrams,
-            closed: self.closed + other.closed,
+            rx_bytes: self.rx_bytes.saturating_add(other.rx_bytes),
+            tx_bytes: self.tx_bytes.saturating_add(other.tx_bytes),
+            rx_datagrams: self.rx_datagrams.saturating_add(other.rx_datagrams),
+            tx_datagrams: self.tx_datagrams.saturating_add(other.tx_datagrams),
+            closed: self.closed.saturating_add(other.closed),
         }
     }
 
@@ -141,8 +141,36 @@ impl Observation {
     }
 }
 
-/// A view observed without being kept alive: `None` once it is gone.
-pub type WeakObservation = Arc<dyn Fn() -> Option<Observation> + Send + Sync>;
+/// A view observed without being kept alive.
+#[derive(Clone)]
+pub struct WeakObservation {
+    observe: Arc<dyn Fn() -> Option<Observation> + Send + Sync>,
+    alive: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl WeakObservation {
+    /// From `observe` (`None` once the view is gone) and `alive` (whether
+    /// it still is, without observing it).
+    pub fn new(
+        observe: impl Fn() -> Option<Observation> + Send + Sync + 'static,
+        alive: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            observe: Arc::new(observe),
+            alive: Arc::new(alive),
+        }
+    }
+
+    /// The view's observation now; `None` once it is gone.
+    pub fn observe(&self) -> Option<Observation> {
+        (self.observe)()
+    }
+
+    /// Whether the view is still alive (cheap: observes nothing).
+    pub fn is_alive(&self) -> bool {
+        (self.alive)()
+    }
+}
 
 /// A network view the host can observe (see the module docs). Every
 /// provider and combinator of this crate implements it.
@@ -176,7 +204,7 @@ pub(crate) fn sum_into(into: &mut BTreeMap<String, Value>, other: &Value) {
         if let Some(theirs) = as_u64(other.get(key)) {
             let mine = as_u64(into.get(key)).unwrap_or(0);
             // `pending` keeps the profile's integer spelling.
-            let total = mine + theirs;
+            let total = mine.saturating_add(theirs);
             let value = match into.get(key).or(other.get(key)) {
                 Some(Value::Integer(_)) => Value::Integer(i64::try_from(total).unwrap_or(i64::MAX)),
                 _ => Value::Unsigned(total),
@@ -211,12 +239,34 @@ const OBSERVER_TEMPLATES: &[Template] = &[
          its guest id, as the guest reads it, with host: {local, remote}, interest and \
          rx/tx byte (and datagram) counters",
     ),
+    observed(
+        "endpoints/{name}/...",
+        "Anything beneath one view: a collection, a handle, one of its fields, totals",
+    ),
     observed("docs", "This documentation"),
     observed("meta", "Path descriptors (class observation)"),
 ];
 
+/// The template `parts` matches. A template ending `/...` matches any
+/// deeper path beneath its prefix — whose last component is not a
+/// descriptor field, so `meta/endpoints/web/class` still reads the
+/// endpoint descriptor's `class`.
 fn observer_template(parts: &[&str]) -> Option<&'static Template> {
-    OBSERVER_TEMPLATES.iter().find(|t| t.matches(parts))
+    OBSERVER_TEMPLATES
+        .iter()
+        .find(|t| match t.path.strip_suffix("/...") {
+            Some(prefix) => {
+                let n = prefix.split('/').count();
+                parts.len() > n
+                    && !DESCRIPTOR_FIELDS.contains(parts.last().expect("non-empty"))
+                    && Template {
+                        path: prefix,
+                        ..**t
+                    }
+                    .matches(&parts[..n])
+            }
+            None => t.matches(parts),
+        })
 }
 
 /// `meta/{rest}` of an observer: as the profile's (`read_meta`), over the
@@ -325,44 +375,31 @@ impl Observer {
         self.lock().remove(name);
     }
 
-    /// The names of the views still alive, sorted.
+    /// The names of the views still alive, sorted (observing none of
+    /// them); views gone are forgotten.
     pub fn names(&self) -> Vec<String> {
-        self.observations().into_keys().collect()
+        let mut views = self.lock();
+        views.retain(|_, view| view.is_alive());
+        views.keys().cloned().collect()
     }
 
-    /// Every live view's observation, by name; views gone are forgotten.
+    /// Every live view's observation, by name.
     pub fn observations(&self) -> BTreeMap<String, Observation> {
         let views: Vec<(String, WeakObservation)> = self
             .lock()
             .iter()
             .map(|(name, view)| (name.clone(), view.clone()))
             .collect();
-        let mut found = BTreeMap::new();
-        let mut gone = Vec::new();
-        for (name, view) in views {
-            match view() {
-                Some(observation) => {
-                    found.insert(name, observation);
-                }
-                None => gone.push(name),
-            }
-        }
-        if !gone.is_empty() {
-            let mut views = self.lock();
-            for name in gone {
-                // Only if not replaced meanwhile by a live view.
-                if views.get(&name).is_some_and(|view| view().is_none()) {
-                    views.remove(&name);
-                }
-            }
-        }
-        found
+        views
+            .into_iter()
+            .filter_map(|(name, view)| view.observe().map(|o| (name, o)))
+            .collect()
     }
 
     /// The observation of the view `name`, if it is alive.
     pub fn observation(&self, name: &str) -> Option<Observation> {
         let view = self.lock().get(name).cloned()?;
-        view()
+        view.observe()
     }
 
     /// Serve a read (see the module docs).
@@ -552,8 +589,79 @@ mod tests {
         );
         // Observed weakly, the view is not kept alive.
         let weak = policy.observe_weakly();
-        assert!(weak().is_some());
+        assert!(weak.observe().is_some() && weak.is_alive());
         drop(policy);
-        assert!(weak().is_none());
+        assert!(weak.observe().is_none() && !weak.is_alive());
+    }
+
+    /// Listing names observes nothing: a view whose observation would
+    /// panic is still listed by liveness alone.
+    #[test]
+    fn names_check_liveness_only() {
+        let observer = Observer::new();
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        observer.lock().insert(
+            "lazy".into(),
+            WeakObservation::new(
+                || panic!("listing must not observe"),
+                move || weak.strong_count() > 0,
+            ),
+        );
+        assert_eq!(observer.names(), ["lazy"]);
+        drop(token);
+        assert!(observer.names().is_empty());
+        assert!(observer.lock().is_empty(), "a dead view is forgotten");
+    }
+
+    /// The observer's meta covers every path beneath a view with the
+    /// catch-all, its fields reading back as the profile's do.
+    #[test]
+    fn meta_covers_everything_beneath_a_view() {
+        let observer = Observer::new();
+        let class = |path: &str| observer.read_value(&at(&format!("meta/{path}")));
+        for path in [
+            "endpoints/web/tcp",
+            "endpoints/web/tcp/conns/0",
+            "endpoints/web/tcp/conns/0/rx_bytes",
+            "endpoints/web/totals",
+        ] {
+            assert_eq!(
+                class(path).and_then(|d| d.get(&at("template")).cloned()),
+                Some(Value::from("endpoints/{name}/...")),
+                "{path}"
+            );
+            assert_eq!(
+                class(&format!("{path}/class")),
+                Some(Value::from("observation")),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            class("endpoints/web/template"),
+            Some(Value::from("endpoints/{name}"))
+        );
+        let mut store = observer.clone();
+        structfs_core_store::conformance::check_read_consistency(&mut store, &at("meta"), 4);
+    }
+
+    /// Bytes moved through a handle after it was counted into the totals
+    /// (an operation in flight as it closed) still reach the totals, once.
+    #[test]
+    fn totals_keep_bytes_moved_after_retire() {
+        use crate::cells::{Sink, Traffic};
+        let traffic = Traffic::default();
+        let sink = Sink::default();
+        traffic.received(5);
+        traffic.retire(&sink);
+        traffic.retire(&sink);
+        traffic.sent(7);
+        let totals = *sink.lock().unwrap();
+        assert_eq!((totals.rx_bytes, totals.tx_bytes, totals.closed), (5, 7, 1));
+        let big = Counts {
+            rx_bytes: u64::MAX,
+            ..Counts::default()
+        };
+        assert_eq!(big.plus(big).rx_bytes, u64::MAX);
     }
 }

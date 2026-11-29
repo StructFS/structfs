@@ -858,11 +858,16 @@ impl<A: Observe, B: Observe> Observe for Union<A, B> {
             Arc::downgrade(&self.b),
             Arc::downgrade(&self.pairs),
         );
-        Arc::new(move || {
-            let (a, b, pairs) = (a.upgrade()?, b.upgrade()?, pairs.upgrade()?);
-            let pairs = pairs.lock().unwrap_or_else(|e| e.into_inner());
-            Some(observe_union(a.observe(), b.observe(), &pairs))
-        })
+        let alive = Arc::downgrade(&self.pairs);
+        WeakObservation::new(
+            move || {
+                let (a, b, pairs) = (a.upgrade()?, b.upgrade()?, pairs.upgrade()?);
+                let (a, b) = (a.observe(), b.observe());
+                let pairs = pairs.lock().unwrap_or_else(|e| e.into_inner());
+                Some(observe_union(a, b, &pairs))
+            },
+            move || alive.strong_count() > 0,
+        )
     }
 }
 

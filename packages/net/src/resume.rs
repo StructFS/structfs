@@ -736,12 +736,16 @@ impl<N: Observe> Observe for Resume<N> {
 
     fn observe_weakly(&self) -> WeakObservation {
         let (inner, table) = (Arc::downgrade(&self.inner), Arc::downgrade(&self.table));
-        Arc::new(move || {
-            let (inner, table) = (inner.upgrade()?, table.upgrade()?);
-            let observed = inner.observe();
-            let table = table.lock().unwrap_or_else(|e| e.into_inner());
-            Some(observe_resume(observed, &table))
-        })
+        let alive = Arc::downgrade(&self.table);
+        WeakObservation::new(
+            move || {
+                let (inner, table) = (inner.upgrade()?, table.upgrade()?);
+                let observed = inner.observe();
+                let table = table.lock().unwrap_or_else(|e| e.into_inner());
+                Some(observe_resume(observed, &table))
+            },
+            move || alive.strong_count() > 0,
+        )
     }
 }
 
