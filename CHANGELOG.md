@@ -233,9 +233,15 @@ change observable behaviour.
   permanent refusal remembered; descriptors cached by `template`, at most
   256 per mount; classification runs in the operation's execution
   scope). Each learned descriptor is pinned into the transcript as a
-  class record (`op: "class"`, `TranscriptEntry::is_class_record`), which
-  occupies no operation index; a replay classifies from those records
-  only, never from live meta. A replay that ends on its own with
+  compact class record (`{"op": "class", "path", "template", "class"?,
+  "watch"?, "host"?}`; `transcript::is_class_record`), with a mount
+  marker only for a mount another wired mount encloses; a replay
+  classifies from those records only, never from live meta, and
+  classification decided by pins happens outside the execution scope.
+  Seek horizons count operations; session-log `entry` links, divergence
+  reports and seek refusals name the physical line in the transcript.
+  An arm whose descriptor cannot be pinned (past 256 per mount) is
+  `ResourceLimit`. A replay that ends on its own with
   operation entries unconsumed now fails the block (one the runtime shut
   down only traces). `observation` is off the transcript
   and served live under replay too (session-log entries carry

@@ -62,7 +62,8 @@ pub enum MountConfig {
     Log { path: String },
     /// A recording directory (as `fw run --record DIR` writes it) as one
     /// read-only tree: the session log at `session`, each block's
-    /// transcript at its assembly-scoped key.
+    /// transcript at its assembly-scoped key. A session entry's `entry` is
+    /// its operation's line in that transcript (`<key>/entries/<entry>`).
     Recording { path: String },
 }
 

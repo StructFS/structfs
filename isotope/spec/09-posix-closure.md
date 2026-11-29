@@ -136,7 +136,10 @@ direct read, so a watch carries exactly the authority a read would.
   non-parking operation would succeed, and take nothing away — and
   declare them so; a `ready` path that declared itself consuming would be
   refused. A runtime may cache a mount's descriptors by the `template`
-  each names (its placeholders matching any one component). A seek's
+  each names (its placeholders matching any one component); the
+  reference pins at most 256 per mount, and refuses an arm whose
+  descriptor it cannot pin (`resource_limit`), since a seek could not
+  re-arm it. A seek's
   handoff re-validates each re-armed watch against the descriptor the
   recorded prefix pinned (spec 12, *Classes Declared by Stores*), never
   against the live store.

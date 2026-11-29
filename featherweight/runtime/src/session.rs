@@ -49,8 +49,10 @@ pub struct SessionEntry {
     /// a timeline without joining; the full answer lives in the
     /// block's transcript at `entry`.
     pub outcome: String,
-    /// Index into the block's transcript, when one is kept or
-    /// consumed; absent in live mode.
+    /// The operation's line index in the block's transcript (class
+    /// records occupy lines too, so this is the log's `entries/{n}`, not
+    /// a count of operations), when one is kept or consumed; absent in
+    /// live mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<u64>,
     /// An `observation`-class operation (spec 12): served live, and on no

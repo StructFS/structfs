@@ -272,20 +272,30 @@ of that path), and records by its class:
   learns a descriptor, it *pins* it: kept per mount under the template the
   descriptor names (its placeholders matching any one component; its own
   path when it names none), and written into the transcript as a **class
-  record** just before the operation it first classified — `{"op":
-  "class", "path": "<the mount>", "answer": {"found": {"parsed":
-  {"template": "<relative to the mount>", "descriptor": {blocking?,
-  consuming?, class?}, "host": <bool>}}}}`. The first record for a mount
-  has an empty template and only marks that the mount was consulted. A
-  path takes the descriptor of the most specific matching template (the
-  most literal components; the earliest pinned among equals). A mount
-  pins at most 256 templates; a descriptor past that is not pinned and
-  not used to classify. A replay takes classes from the class records it
-  passes and from nothing else — never from a live store's meta — so a
-  store whose descriptors drift between runs cannot desynchronize it, and
-  a path no record covers is `input`. Class records occupy no operation
-  index: transcript indexes, session-log `entry` links and seek horizons
-  count operations only.
+  record** just before the operation it first classified:
+  `{"op": "class", "path": "<the mount>", "template": "<relative to the
+  mount>", "class"?: "<class>", "watch"?: true | "consuming" |
+  "non-consuming", "host"?: false}`. `class` appears when the descriptor
+  declares one; `watch` is `true` for a watchable descriptor, or the
+  reason it is not when that reason is other than "does not declare it
+  blocking" (absent); `host: false` marks another Block's mount (whose
+  pins serve its watches, never classification). A record with no
+  `template` is a **mount marker**: written the first time a mount is
+  consulted when another wired mount encloses it, so a replay never
+  classifies its paths by the enclosing mount's pins. A path takes the
+  descriptor of the most specific matching template (the most literal
+  components; the earliest pinned among equals). A mount pins at most
+  256 templates; a descriptor past that is not pinned and not used to
+  classify, and a watch whose descriptor cannot be pinned is refused
+  (`resource_limit`, spec 09). A replay takes classes from the class
+  records it passes and from nothing else — never from a live store's
+  meta — so a store whose descriptors drift between runs cannot
+  desynchronize it, and a path no record covers is `input`. Class
+  records are lines of the transcript like any other: a session-log
+  `entry`, a divergence report and a seek's refusal name the operation's
+  line index in the log (`read /rec/<block>/entries/<n>` through a
+  recording mount). Seek horizons count operations, skipping class
+  records.
 - **An `observation` is outside the recording.** It occupies no
   transcript entry, and on replay it is served live — through the Block's
   namespace, exactly as in the recorded run — while everything around it
@@ -300,13 +310,15 @@ of that path), and records by its class:
   under replay, or in a seek's continuation once it has handed off. A
   runtime probes a mount's `meta` once to learn whether it serves a lens
   at all (`meta` reading as a map; a permanent refusal counts as no), and
-  is then answered from its pins wherever they cover a path. Operations
+  is then answered from its pins wherever they cover a path — at once,
+  outside the execution scope, exactly as a replay decides. Operations
   routed to another Block (over wiring, or through a grant of one) are
   not classified: their lens would be a Request the peer must serve, an
   input on the peer's own transcript that a replaying peer never answers.
-  They are recorded whole. The lookup runs inside the operation's
-  execution scope; a scope that ends during it leaves the operation
-  unclassified, and the operation then fails in that scope, recorded.
+  They are recorded whole. A live lens read runs inside the operation's
+  execution scope; a scope that ends before or during it leaves the
+  operation unclassified and pins nothing (so its replay, finding no pin,
+  agrees), and the operation then fails in that scope, recorded.
 - **A replay must consume its transcript.** A replayed Block whose run
   ends on its own with operation entries left did not reproduce the
   recorded run, and its run fails. One the runtime stopped — its
@@ -724,14 +736,16 @@ them:
  "op": "read" | "write",
  "path": "...",
  "outcome": "found" | "absent" | "wrote" | "failed:<kind>",
- "entry": <index into the Block's transcript, when one is kept>,
+ "entry": <the operation's line index in the Block's transcript, when one is kept>,
  "observation": <true, only for an observation-class operation>}
 ```
 
 An `observation` operation (see *Classes Declared by Stores*) is on the
 timeline but on no transcript: it carries no `entry`, and a seek's
 horizon — the count of a Block's operations up to a `seq` — does not
-count it.
+count it. `entry` is a physical line index: class records occupy lines
+too, so it is the `n` of the transcript's `entries/{n}`, not a count of
+operations.
 
 Properties that make it sound:
 

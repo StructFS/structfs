@@ -9,8 +9,14 @@
 //! read /rec                          # what the recording holds
 //! read /rec/session/len              # the timeline's length
 //! read /rec/session/entries/from/0   # page the timeline
-//! read /rec/demo/shell/entries/3     # one transcript entry
+//! read /rec/demo/shell/entries/3     # one transcript line
 //! ```
+//!
+//! A session entry's `entry` is the line index of its operation in its
+//! block's transcript: `read /rec/<block>/entries/<entry>` is that
+//! operation. A transcript's lines are its operations and its class
+//! records (`{"op": "class", ...}`, the descriptors a recording pinned —
+//! Isotope spec 12), so line indexes count both.
 //!
 //! Directory and log names are map keys, so a name that is not a path
 //! component — `fw-demo`, the scope `fw run` records the demo under — is

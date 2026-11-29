@@ -100,21 +100,6 @@ impl Descriptor {
         ))
     }
 
-    /// The fields the runtime obeys, as a descriptor map.
-    fn to_value(&self) -> Value {
-        let mut map = std::collections::BTreeMap::new();
-        if let Some(blocking) = self.blocking {
-            map.insert("blocking".to_string(), Value::Bool(blocking));
-        }
-        if let Some(consuming) = self.consuming {
-            map.insert("consuming".to_string(), Value::Bool(consuming));
-        }
-        if let Some(class) = self.class {
-            map.insert("class".to_string(), Value::from(class.as_str()));
-        }
-        Value::Map(map)
-    }
-
     /// Why a watch may not wait on the path this describes; `None` when
     /// it may (`blocking: true`, `consuming: false`).
     pub(crate) fn unwatchable(&self) -> Option<&'static str> {
@@ -198,25 +183,66 @@ pub(crate) struct Pin {
 }
 
 impl Pin {
-    /// `{template, descriptor, host}`: the class record's answer.
+    /// The class record: `{"op": "class", "path": <mount>, "template"?,
+    /// "class"?, "watch"?, "host"?}`. `template` is absent for a mount
+    /// marker; `watch` is `true` for a watchable descriptor, or the reason
+    /// it is not when that reason is not the default (`"consuming"`,
+    /// `"non-consuming"`; absent means it does not declare itself
+    /// blocking); `host` appears only as `false`, for another block's
+    /// mount.
     pub(crate) fn to_value(&self) -> Value {
-        Value::Map(std::collections::BTreeMap::from([
-            ("template".to_string(), Value::from(self.template.as_str())),
-            ("descriptor".to_string(), self.descriptor.to_value()),
-            ("host".to_string(), Value::Bool(self.host)),
-        ]))
+        let mut map = std::collections::BTreeMap::from([
+            ("op".to_string(), Value::from("class")),
+            ("path".to_string(), Value::from(self.prefix.to_string())),
+        ]);
+        if !self.template.is_empty() {
+            map.insert("template".into(), Value::from(self.template.as_str()));
+        }
+        if let Some(class) = self.descriptor.class {
+            map.insert("class".into(), Value::from(class.as_str()));
+        }
+        let watch = match (self.descriptor.blocking, self.descriptor.consuming) {
+            (Some(true), Some(false)) => Some(Value::Bool(true)),
+            (Some(true), Some(true)) => Some(Value::from("consuming")),
+            (Some(true), None) => Some(Value::from("non-consuming")),
+            _ => None,
+        };
+        if let Some(watch) = watch {
+            map.insert("watch".into(), watch);
+        }
+        if !self.host {
+            map.insert("host".into(), Value::Bool(false));
+        }
+        Value::Map(map)
     }
 
-    pub(crate) fn from_value(prefix: Path, value: &Value) -> Option<Pin> {
-        let Some(Value::String(template)) = value.get(&path!("template")) else {
-            return None;
+    /// A class record's pin; `None` when it is malformed.
+    pub(crate) fn from_value(value: &Value) -> Option<Pin> {
+        let text = |key: &str| match value.get(&Path::parse(key).ok()?) {
+            Some(Value::String(text)) => Some(text.clone()),
+            _ => None,
         };
-        let (descriptor, _) = Descriptor::from_value(value.get(&path!("descriptor"))?)?;
+        let prefix = Path::parse(&text("path")?).ok()?;
+        let (blocking, consuming) = match value.get(&path!("watch")) {
+            None => (None, None),
+            Some(Value::Bool(true)) => (Some(true), Some(false)),
+            Some(Value::String(reason)) if reason == "consuming" => (Some(true), Some(true)),
+            Some(Value::String(reason)) if reason == "non-consuming" => (Some(true), None),
+            Some(_) => return None,
+        };
+        let class = match text("class") {
+            Some(class) => Some(Class::parse(&class)?),
+            None => None,
+        };
         Some(Pin {
             prefix,
-            template: template.clone(),
-            descriptor,
-            host: value.get(&path!("host")) == Some(&Value::Bool(true)),
+            template: text("template").unwrap_or_default(),
+            descriptor: Descriptor {
+                blocking,
+                consuming,
+                class,
+            },
+            host: value.get(&path!("host")) != Some(&Value::Bool(false)),
         })
     }
 }
@@ -342,17 +368,36 @@ impl MetaLens {
         }
     }
 
-    /// The class the transcript obeys for `at`, a path routed to a host
-    /// store: recording, from its descriptor (pinned, so the replay will
-    /// know it); replaying, from the transcript's pins alone. `None` —
-    /// record whole — when nothing pinned declares one.
-    pub(crate) async fn class_of(&self, at: &Path) -> Option<Class> {
+    /// The class the transcript obeys for `at` when it is known without
+    /// reading any store: replaying, from the transcript's pins alone;
+    /// recording, when nothing is wired there, the path routes to another
+    /// block or to a store with no lens, or a pinned template covers it.
+    /// `Some(None)` — record whole. `None` when only the live lens can say
+    /// ([`Self::read_class`]).
+    pub(crate) fn known_class(&self, at: &Path) -> Option<Option<Class>> {
         if self.state().mode == Mode::Replaying {
-            return self.lookup_pinned(at)?.class;
+            return Some(self.lookup_pinned(at).and_then(|d| d.class));
         }
-        if !self.wiring.lens_route(at)?.to_host() {
-            return None;
+        let Some(route) = self.wiring.lens_route(at) else {
+            return Some(None);
+        };
+        // Before deciding anything: a replay must know this mount existed,
+        // even one that is never classified (another block's), or its
+        // paths would take an enclosing mount's pins.
+        self.touch(&route);
+        if !route.to_host() || !route.lensed() {
+            return Some(None);
         }
+        match self.cached(&route)? {
+            Described::Found { descriptor, .. } => Some(descriptor.class),
+            _ => Some(None),
+        }
+    }
+
+    /// The class `at`'s live lens declares, pinned as it is learned (so
+    /// the replay will know it); `None` — record whole — when it declares
+    /// none, or its descriptor could not be pinned.
+    pub(crate) async fn read_class(&self, at: &Path) -> Option<Class> {
         match self.describe(at).await {
             Described::Found {
                 descriptor,
@@ -392,10 +437,12 @@ impl MetaLens {
         self.cached(&route).unwrap_or(Described::Undescribed)
     }
 
-    /// The first time a mount is consulted while recording, pin a marker
-    /// for it (an empty template, which matches nothing): a replay then
-    /// knows the mount existed, and never classifies its paths by a
-    /// shorter mount's pins.
+    /// The first time a mount is consulted while recording, note it; and
+    /// when another mount encloses it, pin a marker for it (a record with
+    /// no template, which matches nothing): a replay then knows the mount
+    /// existed, and never classifies its paths by the enclosing mount's
+    /// pins. A mount nothing encloses needs no marker — its own pins
+    /// declare it, and with none its paths are `input` either way.
     fn touch(&self, route: &LensRoute) {
         let mut state = self.state();
         if state.mode != Mode::Recording || state.mounts.contains_key(&route.prefix) {
@@ -409,6 +456,13 @@ impl MetaLens {
                 ..MountMeta::default()
             },
         );
+        let enclosed = self
+            .wiring
+            .prefixes()
+            .any(|p| p.len() < route.prefix.len() && route.prefix.strip_prefix(p).is_some());
+        if !enclosed {
+            return;
+        }
         state.pending.push(Pin {
             prefix: route.prefix.clone(),
             template: String::new(),
@@ -585,38 +639,86 @@ mod tests {
     }
 
     #[test]
-    fn pins_round_trip_through_class_records() {
-        for descriptor in [
-            Descriptor {
-                blocking: Some(true),
-                consuming: Some(false),
-                class: Some(Class::Input),
-            },
-            Descriptor {
-                blocking: None,
-                consuming: None,
-                class: Some(Class::Observation),
-            },
-            Descriptor {
-                blocking: Some(false),
-                consuming: Some(true),
-                class: Some(Class::Effect),
-            },
+    fn pins_round_trip_through_compact_class_records() {
+        let flags = |blocking, consuming| Descriptor {
+            blocking,
+            consuming,
+            class: None,
+        };
+        // What a record keeps reproduces the class and the exact reason a
+        // watch would be refused.
+        for (descriptor, host) in [
+            (
+                Descriptor {
+                    class: Some(Class::Input),
+                    ..flags(Some(true), Some(false))
+                },
+                true,
+            ),
+            (
+                Descriptor {
+                    class: Some(Class::Observation),
+                    ..flags(None, None)
+                },
+                false,
+            ),
+            (flags(Some(true), Some(true)), true),
+            (flags(Some(true), None), true),
+            (
+                Descriptor {
+                    class: Some(Class::Effect),
+                    ..flags(Some(false), Some(true))
+                },
+                true,
+            ),
         ] {
             let pin = Pin {
                 prefix: path!("services/network"),
                 template: "tcp/conns/{id}/tx".to_string(),
                 descriptor,
-                host: true,
+                host,
             };
-            assert_eq!(
-                Pin::from_value(pin.prefix.clone(), &pin.to_value()),
-                Some(pin)
-            );
+            let back = Pin::from_value(&pin.to_value()).unwrap();
+            assert_eq!(back.prefix, pin.prefix);
+            assert_eq!(back.template, pin.template);
+            assert_eq!(back.host, pin.host);
+            assert_eq!(back.descriptor.class, pin.descriptor.class);
+            assert_eq!(back.descriptor.unwatchable(), pin.descriptor.unwatchable());
         }
-        assert_eq!(Pin::from_value(path!("x"), &Value::Null), None);
+        // Compact: no descriptor fields beyond what matters; `host` only
+        // when false; a marker has no template.
+        let marker = Pin {
+            prefix: path!("svc/peer"),
+            template: String::new(),
+            descriptor: flags(None, None),
+            host: false,
+        };
         assert_eq!(
-            Pin::from_value(path!("x"), &map(&[("template", Value::from("a"))])),
+            marker.to_value(),
+            map(&[
+                ("op", Value::from("class")),
+                ("path", Value::from("svc/peer")),
+                ("host", Value::Bool(false)),
+            ])
+        );
+        assert_eq!(Pin::from_value(&marker.to_value()), Some(marker));
+        assert_eq!(Pin::from_value(&Value::Null), None);
+        assert_eq!(
+            Pin::from_value(&map(&[("template", Value::from("a"))])),
+            None
+        );
+        assert_eq!(
+            Pin::from_value(&map(&[
+                ("path", Value::from("a")),
+                ("watch", Value::from("bogus"))
+            ])),
+            None
+        );
+        assert_eq!(
+            Pin::from_value(&map(&[
+                ("path", Value::from("a")),
+                ("class", Value::from("bogus"))
+            ])),
             None
         );
     }

@@ -314,7 +314,19 @@ fn not_watchable(path: &Path, reason: &str) -> Error {
 /// Why a watch on a path with `descriptor` is refused, if it is.
 fn watchability(path: &Path, described: Described) -> Result<(), Error> {
     let descriptor = match described {
-        Described::Found { descriptor, .. } => descriptor,
+        Described::Found {
+            descriptor,
+            pinned: true,
+        } => descriptor,
+        // An arm whose descriptor cannot be pinned could not be re-armed
+        // by a seek (which judges by pins): refused up front, so a
+        // recording and its seek agree.
+        Described::Found { pinned: false, .. } => {
+            return Err(Error::resource_limit(format!(
+                "watches: {path}: its mount already pins {} descriptors",
+                crate::meta::MAX_TEMPLATES
+            )))
+        }
         Described::Unrouted => {
             return Err(Error::permission_denied(format!(
                 "path is not wired into this namespace: {path}"

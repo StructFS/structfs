@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use featherweight_runtime::transcript::is_class_record;
 use featherweight_runtime::{
     async_host_store, host_store, AssemblyDef, BlockState, BlockView, HostStore, Namespace,
     NativeBlock, Runtime, RuntimeConfig, SessionEntry, TranscriptEntry, TranscriptMode,
@@ -67,6 +68,7 @@ impl Probe {
                 ("template".to_string(), Value::from("conns/{id}/ready")),
             ]))),
             ["value"] => Some(descriptor("input", Some("value"))),
+            [_, "status"] => Some(descriptor("observation", Some("{name}/status"))),
             _ => None,
         }
     }
@@ -86,6 +88,7 @@ impl DetachedReader for Probe {
             ["value"] => Some(Value::from("world")),
             ["plain"] => Some(Value::from("plain")),
             ["conns", _, "ready"] => Some(Value::Bool(true)),
+            [_, "status"] => Some(Value::from("status")),
             _ => None,
         };
         Box::pin(async move { Ok(found.map(Record::parsed)) })
@@ -288,12 +291,33 @@ fn transcripts() -> (
     )
 }
 
-async fn entries(log: &HostStore) -> Vec<TranscriptEntry> {
-    featherweight_runtime::transcript::read_log(log)
+/// A transcript's lines, and its operation entries.
+async fn lines(log: &HostStore) -> (Vec<Value>, Vec<TranscriptEntry>) {
+    let lines = featherweight_runtime::transcript::read_log(log)
         .await
-        .unwrap()
-        .into_iter()
-        .map(|item| structfs_serde_store::from_value(item).unwrap())
+        .unwrap();
+    let ops = lines
+        .iter()
+        .filter(|line| !is_class_record(line))
+        .map(|line| structfs_serde_store::from_value(line.clone()).unwrap())
+        .collect();
+    (lines, ops)
+}
+
+async fn entries(log: &HostStore) -> Vec<TranscriptEntry> {
+    lines(log).await.1
+}
+
+/// Each class record as `"<mount> <template>"`.
+fn pinned(lines: &[Value]) -> Vec<String> {
+    let text = |line: &Value, key: &str| match line.get(&Path::parse(key).unwrap()) {
+        Some(Value::String(text)) => text.clone(),
+        _ => String::new(),
+    };
+    lines
+        .iter()
+        .filter(|line| is_class_record(line))
+        .map(|line| format!("{} {}", text(line, "path"), text(line, "template")))
         .collect()
 }
 
@@ -327,7 +351,7 @@ fn probe() -> (HashMap<String, HostStore>, Arc<Probed>, Arc<Probed>) {
 fn payload_of(entries: &[TranscriptEntry], at: &str) -> Option<Value> {
     entries
         .iter()
-        .find(|entry| !entry.is_class_record() && entry.path.to_string() == at)
+        .find(|entry| entry.path.to_string() == at)
         .unwrap_or_else(|| panic!("{at} is recorded"))
         .payload
         .as_ref()
@@ -361,9 +385,7 @@ async fn the_transcript_records_by_each_paths_pinned_class() {
     assert_eq!(raw.looks.load(Ordering::SeqCst), 1);
 
     let log = stores.lock().unwrap()["classes/prober"].clone();
-    let all = entries(&log).await;
-    let (pins, ops): (Vec<_>, Vec<_>) = all.iter().partition(|e| e.is_class_record());
-    let ops: Vec<TranscriptEntry> = ops.into_iter().cloned().collect();
+    let (all, ops) = lines(&log).await;
     let paths: Vec<String> = ops.iter().map(|e| e.path.to_string()).collect();
     // The observation's read and write are on no transcript.
     assert!(
@@ -372,26 +394,29 @@ async fn the_transcript_records_by_each_paths_pinned_class() {
     );
     assert!(paths.iter().any(|p| p == "services/raw/debug"), "{paths:?}");
     assert_eq!(paths.len(), 8, "{paths:?}");
-    // Each mount is marked once, and each learned descriptor pinned once,
-    // ahead of the operation it classified.
-    let pinned: Vec<String> = pins
-        .iter()
-        .map(|e| {
-            let template = e.pin_template().unwrap_or_default();
-            format!("{} {template}", e.path)
-        })
-        .collect();
+    // Each learned descriptor is pinned once, ahead of the operation it
+    // classified; neither mount is enclosed by another, so neither needs a
+    // marker.
     assert_eq!(
-        pinned,
+        pinned(&all),
         [
-            "services/probe ",
             "services/probe debug",
             "services/probe send",
             "services/probe conns/{id}/note",
             "services/probe value",
-            "services/raw ",
         ]
     );
+    // Session entries link the lines their operations occupy.
+    let timeline = sessions(&session).await;
+    for witnessed in timeline.iter().filter(|e| !e.observation) {
+        let line = &all[witnessed.entry.expect("a recorded operation") as usize];
+        assert!(!is_class_record(line));
+        assert_eq!(
+            line.get(&path!("path")),
+            Some(&Value::from(witnessed.path.to_string())),
+            "{witnessed:?}"
+        );
+    }
     // Effects keep their payloads (asked for), digests always.
     assert_eq!(
         payload_of(&ops, "services/probe/send"),
@@ -566,21 +591,190 @@ async fn classes_and_watches_cross_a_sub_tree_grant() {
         .find(|(key, _)| key.contains("child"))
         .map(|(_, log)| log.clone())
         .expect("the child is transcribed");
-    let entries = entries(&child).await;
+    let (lines, entries) = lines(&child).await;
     assert_eq!(
         payload_of(&entries, "notes/1/note"),
         Some(Value::from("granted"))
     );
-    let templates: Vec<String> = entries
+    assert_eq!(pinned(&lines), ["notes {id}/note", "notes {id}/ready"]);
+}
+
+/// A block serving `status` beneath the probe's mount.
+struct StatusPeer;
+
+impl NativeBlock for StatusPeer {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        featherweight_runtime::native::serve_only_requests(ns, |_ns, request| {
+            if request.path == path!("status") {
+                featherweight_runtime::protocol::ok_value(Value::from("peer"))
+            } else {
+                featherweight_runtime::protocol::ok_absent()
+            }
+        })
+    }
+}
+
+/// Looks at `svc/x/status` (an observation the probe declares for
+/// `{name}/status`), then reads `svc/peer/status` — another block's path,
+/// nested beneath the probe's mount, which no pin of the probe's covers.
+struct Nested {
+    seen: Seen,
+}
+
+impl NativeBlock for Nested {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        let _ = ns.read(&path!("svc/x/status"));
+        let peer = ns.read(&path!("svc/peer/status"))?;
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("{:?}", peer.and_then(|r| r.as_value().cloned())));
+        Ok(())
+    }
+}
+
+/// A peer block's mount nested beneath a host mount is marked in the
+/// transcript, so its operations never take the host mount's pins on
+/// replay: `svc/peer/status` is answered from the transcript even though
+/// the probe's `{name}/status` (an observation) would match it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_peer_mount_keeps_out_of_the_enclosing_mounts_pins() {
+    let (provider, stores) = transcripts();
+    let config = |seen: &Seen, mode| {
+        let mut config =
+            RuntimeConfig::new(tokio::runtime::Handle::current()).with_transcripts(mode);
+        let seen = seen.clone();
+        config.register_builtin(
+            "nested",
+            Arc::new(move || Box::new(Nested { seen: seen.clone() }) as Box<dyn NativeBlock>),
+        );
+        config.register_builtin(
+            "statuspeer",
+            Arc::new(|| Box::new(StatusPeer) as Box<dyn NativeBlock>),
+        );
+        Runtime::new(config)
+    };
+    let recorded: Seen = Arc::default();
+    let (mut imports, ..) = probe();
+    imports.insert("svc".into(), imports["probe"].clone());
+    let cell = run(
+        &config(&recorded, TranscriptMode::Record(provider.clone())),
+        r#"{"assembly": "nested", "blocks": {"main": "builtin:nested", "peer": "builtin:statuspeer"},
+            "public": "main", "imports": {"svc": "the probe"},
+            "wiring": ["main:/svc -> $svc", "main:/svc/peer -> peer"]}"#,
+        imports,
+    )
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let recorded = recorded.lock().unwrap().clone();
+    assert_eq!(recorded, ["Some(String(\"peer\"))"]);
+    let log = stores.lock().unwrap()["nested/main"].clone();
+    let (lines, ops) = lines(&log).await;
+    assert_eq!(pinned(&lines), ["svc {name}/status", "svc/peer "]);
+    assert_eq!(ops.len(), 1);
+
+    // Replay with the probe mounted and the peer gone: the peer's read
+    // comes from the transcript, not live as an observation.
+    let replayed: Seen = Arc::default();
+    let (mut imports, ..) = probe();
+    imports.insert("svc".into(), imports["probe"].clone());
+    let cell = run(
+        &config(&replayed, TranscriptMode::Replay(provider)),
+        r#"{"assembly": "nested", "blocks": {"main": "builtin:nested"}, "public": "main",
+            "imports": {"svc": "the probe"}, "wiring": ["main:/svc -> $svc"]}"#,
+        imports,
+    )
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    assert_eq!(*replayed.lock().unwrap(), recorded);
+}
+
+type Gate = Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>;
+
+/// Reads an input, looks at an observation (pinning `{name}/status`),
+/// says so, waits until its execution scope has been cancelled, then looks
+/// at another `status` path — which the pin covers.
+struct Cancelled {
+    looked: std::sync::mpsc::Sender<()>,
+    resume: Gate,
+}
+
+impl NativeBlock for Cancelled {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        let _ = ns.read(&path!("services/probe/value"));
+        let _ = ns.read(&path!("services/probe/a/status"));
+        if let Some(resume) = self.resume.lock().unwrap().take() {
+            let _ = self.looked.send(());
+            let _ = resume.recv();
+        }
+        let _ = ns.read(&path!("services/probe/b/status"));
+        Ok(())
+    }
+}
+
+/// An operation whose execution scope has already ended is classified from
+/// the pins all the same — as its replay classifies it — so a recording
+/// and its replay agree on what is on the transcript.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_past_its_scope_is_classified_from_the_pins() {
+    let (provider, stores) = transcripts();
+    let (looked, looked_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let gate: Gate = Arc::new(Mutex::new(Some(resume_rx)));
+    let scope = featherweight_runtime::ExecutionScope::new(Duration::from_secs(60));
+    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current())
+        .with_transcripts(TranscriptMode::Record(provider.clone()))
+        .with_execution_scope(scope.clone());
+    let factory_gate = gate.clone();
+    config.register_builtin(
+        "prober",
+        Arc::new(move || {
+            Box::new(Cancelled {
+                looked: looked.clone(),
+                resume: factory_gate.clone(),
+            }) as Box<dyn NativeBlock>
+        }),
+    );
+    let runtime = Runtime::new(config);
+    let (imports, ..) = probe();
+    let def = AssemblyDef::from_str(&assembly("prober", true)).unwrap();
+    let instance = runtime
+        .instantiate(&def, imports, &std::env::temp_dir())
+        .unwrap();
+    tokio::task::spawn_blocking(move || looked_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    scope.cancel();
+    resume_tx.send(()).unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(10), instance.wait_public_terminal()).await;
+    instance.shutdown(Duration::from_secs(2)).await;
+    drop(instance);
+
+    let log = stores.lock().unwrap()["classes/prober"].clone();
+    let paths: Vec<String> = entries(&log)
+        .await
         .iter()
-        .filter_map(TranscriptEntry::pin_template)
+        .map(|e| e.path.to_string())
         .collect();
-    assert!(
-        templates.contains(&"{id}/note".to_string()),
-        "{templates:?}"
+    // Both looks are observations, the cancelled one included.
+    assert_eq!(paths, ["services/probe/value"]);
+
+    // The replay (no scope) serves both looks live and consumes the whole
+    // transcript.
+    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current())
+        .with_transcripts(TranscriptMode::Replay(provider));
+    let (looked, _) = std::sync::mpsc::channel();
+    config.register_builtin(
+        "prober",
+        Arc::new(move || {
+            Box::new(Cancelled {
+                looked: looked.clone(),
+                resume: Arc::default(),
+            }) as Box<dyn NativeBlock>
+        }),
     );
-    assert!(
-        templates.contains(&"{id}/ready".to_string()),
-        "{templates:?}"
-    );
+    let (imports, ..) = probe();
+    let cell = run(&Runtime::new(config), &assembly("prober", true), imports).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
 }

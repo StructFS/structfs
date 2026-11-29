@@ -740,22 +740,34 @@ impl Namespace {
     /// an input — when no transcript classifies (none is kept, or a seek
     /// handed off), when the path routes to another block or an un-opted
     /// store, or when nothing pinned declares a class there.
-    async fn class_of(&self, at: &Path) -> Option<Class> {
-        if !self.transcript.as_ref()?.classifies() || at.is_empty() {
-            return None;
+    ///
+    /// `Some(class)` when decided without reading a store; `None` when
+    /// only the live lens can say (recording, an unpinned path on an
+    /// opted-in host store).
+    fn known_class(&self, at: &Path) -> Option<Option<Class>> {
+        let classifies = self
+            .transcript
+            .as_ref()
+            .is_some_and(BlockTranscript::classifies);
+        if !classifies || at.is_empty() {
+            return Some(None);
         }
         if &at[0] == "iso" {
-            return crate::meta::iso_class(&at.slice(1, at.len()));
+            return Some(crate::meta::iso_class(&at.slice(1, at.len())));
         }
-        self.meta.class_of(at).await
+        self.meta.known_class(at)
     }
 
     /// Before each operation: hand off if a seek is due, adopt the class
     /// records that precede the operation in a replayed transcript, and
-    /// classify it — inside the execution scope, as the operation itself
-    /// runs. A scope that ends during classification leaves the operation
-    /// unclassified; the operation then fails in the same scope, and that
-    /// failure is recorded like any answer.
+    /// classify it ([`Self::known_class`]). Whatever is known without a
+    /// store — the `/iso` defaults, the pins — is decided at once, as a
+    /// replay decides it; only a live lens read runs inside the execution
+    /// scope, as the operation itself does. A scope that ends before or
+    /// during that read leaves the operation unclassified and pins
+    /// nothing, so its replay (which finds no pin) agrees; the operation
+    /// then fails in the same scope, and that failure is recorded like any
+    /// answer.
     async fn prepare(&mut self, at: &Path) -> Option<Class> {
         self.hand_off_if_ready().await;
         if let Some(transcript) = &mut self.transcript {
@@ -763,12 +775,15 @@ impl Namespace {
                 self.meta.adopt(pin);
             }
         }
+        if let Some(known) = self.known_class(at) {
+            return known;
+        }
         match self.ctx.execution_scope() {
             Some(scope) => scope
-                .run(async { Ok(self.class_of(at).await) })
+                .run(async { Ok(self.meta.read_class(at).await) })
                 .await
                 .unwrap_or(None),
-            None => self.class_of(at).await,
+            None => self.meta.read_class(at).await,
         }
     }
 
@@ -862,10 +877,11 @@ impl structfs_core_store::AsyncReader for Namespace {
             self.sim_yield().await;
             return result;
         }
-        let entry = self.transcript.as_ref().and_then(BlockTranscript::position);
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
                 let result = transcript.replay_read(from);
+                // The session log links the line the replay consumed.
+                let entry = transcript.last_line();
                 if let Some(arms) = &mut self.prefix_arms {
                     arms.observe_read(from, &result);
                 }
@@ -886,9 +902,11 @@ impl structfs_core_store::AsyncReader for Namespace {
             None => self.read_live(from).await,
         };
         self.flush_pins().await?;
-        if let Some(transcript) = &mut self.transcript {
-            transcript.record_read(from, &result).await?;
-        }
+        // The session log links the line the operation was recorded at.
+        let entry = match &mut self.transcript {
+            Some(transcript) => transcript.record_read(from, &result).await?,
+            None => None,
+        };
         self.witness("read", from, crate::session::read_outcome(&result), entry)
             .await;
         self.sim_yield().await;
@@ -925,10 +943,10 @@ impl structfs_core_store::AsyncWriter for Namespace {
                 .as_ref()
                 .is_some_and(BlockTranscript::keeps_effect_payloads))
         .then(|| data.clone());
-        let entry = self.transcript.as_ref().and_then(BlockTranscript::position);
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
                 let result = transcript.replay_write(to, wrote);
+                let entry = transcript.last_line();
                 if let Some(arms) = &mut self.prefix_arms {
                     arms.observe_write(to, &data, &result);
                 }
@@ -957,9 +975,10 @@ impl structfs_core_store::AsyncWriter for Namespace {
         };
         // Pins an arm's watchability check learned, too.
         self.flush_pins().await?;
-        if let Some(transcript) = &mut self.transcript {
-            transcript.record_write(to, wrote, payload, &result).await?;
-        }
+        let entry = match &mut self.transcript {
+            Some(transcript) => transcript.record_write(to, wrote, payload, &result).await?,
+            None => None,
+        };
         self.witness("write", to, crate::session::write_outcome(&result), entry)
             .await;
         self.sim_yield().await;

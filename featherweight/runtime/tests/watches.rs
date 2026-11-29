@@ -434,3 +434,80 @@ async fn a_peer_block_declares_its_own_watch_targets() {
         ]
     );
 }
+
+/// A store with a descriptor of its own (no template) for every
+/// `junk/{n}` — not blocking — and a watchable `slot`.
+struct Many;
+
+impl DetachedReader for Many {
+    fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
+        let parts: Vec<&str> = from.iter().collect();
+        let found = match parts.as_slice() {
+            ["meta"] => Some(Value::map()),
+            ["meta", "junk", _] => Some(Value::Map(BTreeMap::from([(
+                "blocking".to_string(),
+                Value::Bool(false),
+            )]))),
+            ["meta", "slot"] => Some(parking(false)),
+            _ => None,
+        };
+        Box::pin(async move { Ok(found.map(Record::parsed)) })
+    }
+}
+
+impl DetachedWriter for Many {
+    fn write_detached(&mut self, to: &Path, _: Record) -> DetachedFuture<Path> {
+        let to = to.clone();
+        Box::pin(async move { Err(Error::permission_denied(to.to_string())) })
+    }
+}
+
+/// Fills its mount's descriptor cache with refused arms, then arms a
+/// watchable target past the cap.
+struct Filler {
+    seen: Seen,
+}
+
+impl NativeBlock for Filler {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        let watcher = Watcher {
+            seen: self.seen.clone(),
+        };
+        for n in 0..256 {
+            watcher.arm(ns, &format!("services/many/junk/{n}"), "junk");
+        }
+        self.seen.lock().unwrap().clear();
+        watcher.arm(ns, "services/many/slot", "slot");
+        Ok(())
+    }
+}
+
+/// An arm whose descriptor cannot be pinned (its mount already pins 256)
+/// is refused, so no recording holds a watch its seek could not re-arm.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arm_past_the_pin_cap_is_a_resource_limit() {
+    let seen: Seen = Arc::default();
+    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current());
+    let noted = seen.clone();
+    config.register_builtin(
+        "filler",
+        Arc::new(move || {
+            Box::new(Filler {
+                seen: noted.clone(),
+            }) as Box<dyn NativeBlock>
+        }),
+    );
+    let def = r#"{
+        "assembly": "full", "blocks": {"filler": "builtin:filler"}, "public": "filler",
+        "imports": {"many": "many descriptors"}, "wiring": ["filler:/services/many -> $many"]
+    }"#;
+    let imports = HashMap::from([("many".to_string(), async_host_store(Many).with_meta_lens())]);
+    let cell = run(&Runtime::new(config), def, imports).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert!(
+        seen[0].starts_with("refused slot: resource_limit"),
+        "{seen:?}"
+    );
+}
