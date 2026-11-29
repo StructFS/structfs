@@ -648,6 +648,13 @@ impl IsoSurface {
         match rest {
             ["tx"] => {
                 let bytes = console_bytes(value, "tx")?;
+                // The cap is the path's, whatever backend serves it.
+                if bytes.len() > CONSOLE_BUFFER {
+                    return Err(Error::invalid_argument(format!(
+                        "console/tx: a write is at most {CONSOLE_BUFFER} bytes ({} given)",
+                        bytes.len()
+                    )));
+                }
                 match &self.output {
                     Some(output) => output.try_write(&bytes)?,
                     None => self.stdio.write_out_bytes(&bytes),
@@ -2905,6 +2912,19 @@ mod tests {
         iso.write(&path!("console/tx"), Value::from("dropped"))
             .await
             .unwrap();
+        // The tx cap is the path's, even with no bounded output behind it.
+        let huge = iso
+            .write(
+                &path!("console/tx"),
+                Value::Bytes(vec![b'.'; CONSOLE_BUFFER + 1]),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(huge, Error::InvalidArgument { .. }), "{huge}");
+        assert_eq!(
+            read_value(&iso, &path!("console/tx/room")).await,
+            Some(Value::Integer(CONSOLE_BUFFER as i64))
+        );
 
         // With one, `read iso` lists it, and it reads as a listing.
         let (_cell, iso) = console_surface(&ScriptedStdio::default());

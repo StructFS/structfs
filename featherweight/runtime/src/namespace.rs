@@ -879,6 +879,7 @@ impl structfs_core_store::AsyncReader for Namespace {
         }
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
+                transcript.set_shutting_down(self.cell.shutdown_requested());
                 let result = transcript.replay_read(from);
                 // The session log links the line the replay consumed.
                 let entry = transcript.last_line();
@@ -945,6 +946,7 @@ impl structfs_core_store::AsyncWriter for Namespace {
         .then(|| data.clone());
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
+                transcript.set_shutting_down(self.cell.shutdown_requested());
                 let result = transcript.replay_write(to, wrote);
                 let entry = transcript.last_line();
                 if let Some(arms) = &mut self.prefix_arms {

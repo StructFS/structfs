@@ -1186,8 +1186,11 @@ async fn a_shutdown_reaches_a_kernel_that_always_has_work() {
         Some(stdio.clone()),
     );
     let port = free_port();
-    let assembly = harness.start(&assembly(""), &grant(port), dir.path());
+    // Small reads: a streaming connection always spends its round's budget
+    // (4 reads of 1 KiB), however little the client keeps buffered.
+    let assembly = harness.start(&assembly(r#", "read_max": 1024"#), &grant(port), dir.path());
     console_shows(&stdio, "kernel: listening on 7000", 1).await;
+    let started = Instant::now();
 
     let stream = connect(port).await;
     let (mut rx, mut tx) = stream.into_split();
@@ -1211,9 +1214,11 @@ async fn a_shutdown_reaches_a_kernel_that_always_has_work() {
         }
     });
     // Streaming without pause: the kernel's rounds are drains, not parks.
-    served_until(&assembly, |s| count(s, "drains") > 50).await;
+    served_until(&assembly, |s| count(s, "drains") >= 1).await;
+    eprintln!("draining after {:?}", started.elapsed());
     let asked = Instant::now();
     let report = assembly.shutdown(Duration::from_secs(5)).await;
+    eprintln!("shut down in {:?}", asked.elapsed());
     assert!(report.complete());
     assert!(
         asked.elapsed() < Duration::from_secs(3),
@@ -1234,7 +1239,10 @@ async fn a_shutdown_reaches_a_kernel_that_always_has_work() {
         .await
         .expect("the client saw the connection end")
         .unwrap();
-    eprintln!("firehose echoed {got:?} bytes");
+    eprintln!(
+        "firehose echoed {got:?} bytes, ended after {:?}",
+        asked.elapsed()
+    );
     writer.abort();
     let output = console_shows(&stdio, "kernel: halted", 1).await;
     assert!(output.contains("conns=0"), "{output}");
@@ -1278,6 +1286,21 @@ async fn a_shutdown_reaches_a_kernel_that_always_has_work() {
         "{drains} drains"
     );
     assert!(checks <= drains + 1, "{checks} checks for {drains} drains");
+    // The shutdown was heard in a drain round: the last check answered
+    // true, and no parked mailbox read came after it.
+    let last_check = log
+        .iter()
+        .rposition(|entry| entry.get(&at("path")) == Some(&Value::from("iso/shutdown/requested")))
+        .expect("the kernel checked for shutdown");
+    assert_eq!(
+        log[last_check].get(&at("answer/found/parsed")),
+        Some(&Value::Bool(true)),
+        "{:?}",
+        log[last_check]
+    );
+    assert!(!log[last_check..]
+        .iter()
+        .any(|entry| entry.get(&at("path")) == Some(&Value::from("iso/server/requests"))));
 }
 
 /// A kernel that fails after taking the terminal raw says why in `\r\n`

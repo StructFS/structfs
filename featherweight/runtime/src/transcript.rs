@@ -336,6 +336,9 @@ pub(crate) enum BlockTranscript {
         /// later operation fails with it, and the run fails with it however
         /// the block took the error ([`BlockTranscript::divergence`]).
         diverged: Arc<std::sync::Mutex<Option<String>>>,
+        /// A shutdown was requested of the block: running out is then the
+        /// recorded run's end, not a divergence.
+        shutting_down: bool,
     },
     /// A seek that reached its horizon: the block runs live, the
     /// transcript inert.
@@ -587,6 +590,7 @@ impl BlockTranscript {
             then_live: false,
             left: Arc::new(AtomicUsize::new(operations)),
             diverged: Arc::default(),
+            shutting_down: false,
         })
     }
 
@@ -683,9 +687,32 @@ impl BlockTranscript {
                 return Err(Error::conflict(message));
             }
         }
+        let shutting_down = matches!(
+            self,
+            BlockTranscript::Replaying {
+                shutting_down: true,
+                ..
+            }
+        );
         match self.next_unchecked(op, at) {
             Ok(entry) => Ok(entry),
-            Err(Divergence(message)) => Err(self.diverge(message)),
+            // The recorded run was shut down here: its transcript ends
+            // because its run did, and a block asking on after a shutdown
+            // was requested is answered as the live run would be — the
+            // operation cancelled, nothing diverged (the run's end is
+            // judged as any shut-down replay's is).
+            Err(Divergence(_, RanOut(true))) if shutting_down => Err(Error::cancelled(format!(
+                "{op} {at}: the replay's transcript ends at the shutdown"
+            ))),
+            Err(Divergence(message, _)) => Err(self.diverge(message)),
+        }
+    }
+
+    /// Whether a shutdown has been requested of the replayed block (the
+    /// namespace says so before each replayed operation).
+    pub(crate) fn set_shutting_down(&mut self, requested: bool) {
+        if let BlockTranscript::Replaying { shutting_down, .. } = self {
+            *shutting_down = requested;
         }
     }
 
@@ -698,7 +725,7 @@ impl BlockTranscript {
             ..
         } = self
         else {
-            return Err(Divergence("not replaying".into()));
+            return Err(Divergence("not replaying".into(), RanOut(false)));
         };
         *linked = None;
         // The namespace takes the class records before each operation, so
@@ -718,20 +745,26 @@ impl BlockTranscript {
                 Some(line) => format!("after entry {line}"),
                 None => "before any entry".to_string(),
             };
-            return Err(Divergence(format!(
-                "replay diverged: the transcript ran out {after}, at {op} {at} — the \
-                 replayed run asked more of the world than the recorded one did"
-            )));
+            return Err(Divergence(
+                format!(
+                    "replay diverged: the transcript ran out {after}, at {op} {at} — the \
+                     replayed run asked more of the world than the recorded one did"
+                ),
+                RanOut(true),
+            ));
         };
         *last = Some(index);
         *linked = Some(index);
         left.fetch_sub(1, Ordering::SeqCst);
         if entry.op != op || entry.path != *at {
-            return Err(Divergence(format!(
-                "replay diverged at entry {index}: the transcript recorded {} {}, \
-                 the run asked {op} {at} — the block was not a function of its inputs",
-                entry.op, entry.path
-            )));
+            return Err(Divergence(
+                format!(
+                    "replay diverged at entry {index}: the transcript recorded {} {}, \
+                     the run asked {op} {at} — the block was not a function of its inputs",
+                    entry.op, entry.path
+                ),
+                RanOut(false),
+            ));
         }
         Ok(*entry)
     }
@@ -771,8 +804,11 @@ impl BlockTranscript {
     }
 }
 
-/// Why a replayed operation left its transcript.
-struct Divergence(String);
+/// Why a replayed operation left its transcript, and whether it was by
+/// running out of it.
+struct Divergence(String, RanOut);
+
+struct RanOut(bool);
 
 #[cfg(test)]
 mod tests {
@@ -923,6 +959,7 @@ mod tests {
             then_live: true,
             left: Arc::new(AtomicUsize::new(5)),
             diverged: Arc::default(),
+            shutting_down: false,
         };
         let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.
@@ -970,6 +1007,36 @@ mod tests {
         let out = replay.replay_read(&path!("iso/time/now")).unwrap_err();
         assert!(out.to_string().contains("ran out"), "{out}");
         assert_eq!(replay.remaining(), 0);
+    }
+
+    /// Running out after a shutdown was requested is the recorded run's
+    /// end, not a divergence: the operation is cancelled, as a live one
+    /// would be, and nothing sticks. A different question after a
+    /// shutdown still diverges.
+    #[tokio::test]
+    async fn running_out_after_a_shutdown_is_cancelled_not_diverged() {
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        for at in [path!("iso/time/now"), path!("iso/self/id")] {
+            transcript.record_read(&at, &Ok(None)).await.unwrap();
+        }
+
+        let mut replay = BlockTranscript::replaying(log.clone()).await.unwrap();
+        replay.replay_read(&path!("iso/time/now")).unwrap();
+        replay.replay_read(&path!("iso/self/id")).unwrap();
+        replay.set_shutting_down(true);
+        let ended = replay.replay_read(&path!("iso/time/now")).unwrap_err();
+        assert!(matches!(ended, Error::Cancelled { .. }), "{ended}");
+        assert!(replay.divergence().unwrap().lock().unwrap().is_none());
+        // Again: still cancelled, never sticky.
+        let ended = replay.replay_read(&path!("iso/self/id")).unwrap_err();
+        assert!(matches!(ended, Error::Cancelled { .. }), "{ended}");
+
+        let mut replay = BlockTranscript::replaying(log).await.unwrap();
+        replay.set_shutting_down(true);
+        let wrong = replay.replay_read(&path!("iso/random/uuid")).unwrap_err();
+        assert!(wrong.to_string().contains("diverged"), "{wrong}");
+        assert!(replay.divergence().unwrap().lock().unwrap().is_some());
     }
 
     /// The shared fixture with a class record (the browser host's

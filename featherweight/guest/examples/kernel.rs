@@ -203,6 +203,8 @@ struct Kernel {
     marks: Vec<Value>,
     /// The send buffer asked of each accepted connection, if any.
     sndbuf: Option<i64>,
+    /// The most one connection read takes.
+    read_max: i64,
 }
 
 impl Kernel {
@@ -218,6 +220,7 @@ impl Kernel {
         let port = number("port", 7000)?;
         let tick = format!("iso/time/after/{}", number("tick_ms", 250)?);
         let spin = config("spin")? == Some(Value::Bool(true));
+        let read_max = number("read_max", READ_MAX as i64)?.clamp(1, READ_MAX as i64);
         let sndbuf = match number("sndbuf", 0)? {
             0 => None,
             bytes => Some(bytes),
@@ -240,6 +243,7 @@ impl Kernel {
             spin,
             marks: Vec::new(),
             sndbuf,
+            read_max,
         };
         // A terminal: run our own line discipline.
         let tty = sdk::read_value("iso/console/tty", &kernel.codec)?;
@@ -719,7 +723,7 @@ impl Kernel {
         let mut worked = self.conns[id].out.len() < queued;
         let backed_up = |kernel: &Self| kernel.conns.get(id).is_some_and(|c| !c.out.is_empty());
         let mut budget = READS_PER_ROUND;
-        let rx = format!("{path}/rx/{READ_MAX}");
+        let rx = format!("{path}/rx/{}", self.read_max);
         loop {
             if backed_up(self) || self.conns[id].closing {
                 break;
@@ -909,8 +913,10 @@ impl Kernel {
         }
         self.console_open = false;
         self.console_hot = false;
-        self.say("kernel: console closed")?;
-        self.release_terminal()
+        // The terminal is let go before it is said: whoever reads the line
+        // finds it cooked.
+        self.release_terminal()?;
+        self.say("kernel: console closed")
     }
 
     fn command(&mut self, line: &str) -> Result<(), ValueError> {

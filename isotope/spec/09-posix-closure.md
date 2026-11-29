@@ -112,7 +112,8 @@ does all its I/O through its namespace.
 /iso/console/tx/ready             # Read: park until tx has room; {room}.
                                   #   Watchable
 /iso/console/err                  # Write Bytes (or a string): stderr, whole,
-                                  #   after earlier stdout. May park.
+                                  #   after earlier stdout (up to 64 KiB
+                                  #   waiting). May park.
                                   #   Read: its description
 /iso/console/tty                  # Read: {tty, mode, rows?, cols?}
 /iso/console/tty/mode             # Read/write: "raw" | "cooked"
@@ -164,8 +165,10 @@ terminal raw and reads bytes as typed.
   writes to `stdio/stdout` share the queue and park for room in the order
   they came; while one waits, `tx` yields to it (`room` reads 0), so a
   parked line is never starved. A host without a bounded output reports a
-  room that never runs out. `err` is ordered after the stdout written
-  before it and may park; keep it short. `tx/room` and `tx/ready` are
+  room that never runs out. `err` waits behind the stdout written before
+  it, up to 64 KiB of it; past that (behind a stuck stdout) it goes out
+  at once, ahead of the stdout still queued — out of order, but never
+  lost. It may park; keep it short. `tx/room` and `tx/ready` are
   inputs (spec 12), so a replay answers the room the Block saw.
 - **Who has a terminal.** Only a Block granted the host terminal
   (`stdio: host`) has one: `tty` reads `tty: true` with its size. Every

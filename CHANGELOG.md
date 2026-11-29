@@ -405,7 +405,9 @@ change observable behaviour.
   `drain`; a sink or a writer thread): `stdio/stdout` lines share it and
   park in turn (a parked line is never starved by `tx` writes), and
   stderr — `console/err`, `stdio/stderr` and `StderrLog` — is its own
-  unbounded lane, so it never overtakes earlier stdout.
+  lane, so it does not overtake earlier stdout; past 64 KiB of it
+  waiting behind a stuck stdout it goes straight out (out of order,
+  never lost). A panicking sink cannot wedge parked writers.
   `Stdio::console_output` supplies it. **Breaking — embedders.**
   `HostStdio` stdout is now asynchronous, written by one `fw-stdout`
   thread: call `console::flush_host_output(timeout)` before the process
@@ -416,6 +418,8 @@ change observable behaviour.
 - featherweight-runtime: a replay that diverges fails its run (spec 12):
   the first divergence is sticky — every later operation fails with it —
   and the run ends failed with it whatever the block did with the error.
+  A transcript that runs out after the block's shutdown was requested
+  answers `Cancelled` instead, as the live run would.
 - featherweight-guest: `mailbox` (`next_event`, `pending`,
   `shutdown_requested`, `respond_read`,
   `respond_write`, `respond_error`, `wire_type`), `watch` (`arm`,

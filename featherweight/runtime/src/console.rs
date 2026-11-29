@@ -578,6 +578,9 @@ struct OutState {
     queue: VecDeque<(Lane, Vec<u8>)>,
     /// Standard-output bytes in `queue`.
     queued: usize,
+    /// Standard-error bytes in `queue`: at most the capacity, beyond
+    /// which stderr goes straight out ([`ConsoleOutput::write_err`]).
+    err_queued: usize,
     /// Standard-output bytes a writer took and has not finished writing:
     /// still not room.
     in_flight: usize,
@@ -611,8 +614,10 @@ impl OutState {
 /// [`Self::written`]). Writes that may park — `iso/stdio/stdout` lines —
 /// go through the same queue in turn ([`Self::write_blocking`]; a parked
 /// line is never starved by small non-parking writes), and standard error
-/// ([`Self::write_err`]) in its own unbounded lane of it, so nothing is
-/// reordered: stderr never overtakes stdout written before it.
+/// ([`Self::write_err`]) in its own lane of it, so stderr does not
+/// overtake stdout written before it — up to a capacity of queued stderr,
+/// past which it goes straight out (out of order, but never lost or piled
+/// up unseen behind a stuck stdout).
 pub struct ConsoleOutput {
     state: Mutex<OutState>,
     capacity: usize,
@@ -629,6 +634,7 @@ impl ConsoleOutput {
             state: Mutex::new(OutState {
                 queue: VecDeque::new(),
                 queued: 0,
+                err_queued: 0,
                 in_flight: 0,
                 held: false,
                 next_ticket: 0,
@@ -677,8 +683,9 @@ impl ConsoleOutput {
         match &self.sink {
             Some(sink) if !state.held && state.queue.is_empty() => sink(lane, bytes),
             _ => {
-                if lane == Lane::Out {
-                    state.queued += bytes.len();
+                match lane {
+                    Lane::Out => state.queued += bytes.len(),
+                    Lane::Err => state.err_queued += bytes.len(),
                 }
                 state.queue.push_back((lane, bytes.to_vec()));
                 self.changed.notify_all();
@@ -721,28 +728,44 @@ impl ConsoleOutput {
         if bytes.is_empty() {
             return;
         }
+        let ticket = {
+            let mut state = lock(&self.state);
+            state.next_ticket += 1;
+            state.next_ticket - 1
+        };
+        // The turn passes however this write ends — a sink that panics
+        // included — so the queue is never wedged behind it.
+        let _turn = Turn(self);
         let mut state = lock(&self.state);
-        let ticket = state.next_ticket;
-        state.next_ticket += 1;
         for chunk in bytes.chunks(self.capacity) {
             while state.serving != ticket || chunk.len() > self.room_in(&state) {
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             self.put(&mut state, Lane::Out, chunk);
         }
-        state.serving += 1;
-        drop(state);
-        self.changed.notify_all();
-        self.gate.notify();
     }
 
     /// Standard error, never parking: queued behind the output written
-    /// before it, so it never overtakes it.
+    /// before it, so it does not overtake it — while at most
+    /// [`Self::capacity`] bytes of it wait. Past that (behind a stuck
+    /// stdout) it goes straight out, ahead of the queue: out of order, but
+    /// never lost and never piling up unseen.
     pub fn write_err(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         let mut state = lock(&self.state);
+        let queues = !state.queue.is_empty() || state.held;
+        if queues && state.err_queued + bytes.len() > self.capacity {
+            match &self.sink {
+                Some(sink) => sink(Lane::Err, bytes),
+                None => {
+                    drop(state);
+                    let _ = std::io::Write::write_all(&mut std::io::stderr(), bytes);
+                }
+            }
+            return;
+        }
         self.put(&mut state, Lane::Err, bytes);
     }
 
@@ -768,6 +791,7 @@ impl ConsoleOutput {
         let segments: Vec<(Lane, Vec<u8>)> = state.queue.drain(..).collect();
         state.in_flight += state.queued;
         state.queued = 0;
+        state.err_queued = 0;
         segments
     }
 
@@ -793,6 +817,7 @@ impl ConsoleOutput {
                     sink(lane, &bytes);
                 }
                 state.queued = 0;
+                state.err_queued = 0;
             }
         }
         drop(state);
@@ -817,6 +842,17 @@ impl ConsoleOutput {
                 .0;
         }
         true
+    }
+}
+
+/// A parked writer's turn: passed on when dropped, however the write ends.
+struct Turn<'a>(&'a ConsoleOutput);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).serving += 1;
+        self.0.changed.notify_all();
+        self.0.gate.notify();
     }
 }
 
@@ -1183,6 +1219,51 @@ mod tests {
         // stderr kept its place: after the stdout written before it.
         assert_eq!(text(&seen), "flowingabc<oops>defgh");
         assert_eq!(output.room(), 8);
+    }
+
+    /// Behind a stuck stdout, stderr queues in order up to the capacity,
+    /// then goes straight out: never lost, never piling up unseen.
+    #[test]
+    fn stderr_past_its_cap_goes_straight_out() {
+        let (seen, output) = captured();
+        output.hold(true);
+        output.try_write(b"stuck").unwrap();
+        output.write_err(b"12345678");
+        assert_eq!(text(&seen), "");
+        // The lane is full (8 bytes): this one is not held back.
+        output.write_err(b"urgent");
+        assert_eq!(text(&seen), "<urgent>");
+        output.hold(false);
+        assert_eq!(text(&seen), "<urgent>stuck<12345678>");
+        // Drained, the lane takes its fill again.
+        output.hold(true);
+        output.try_write(b"x").unwrap();
+        output.write_err(b"in order");
+        output.hold(false);
+        assert!(text(&seen).ends_with("x<in order>"), "{}", text(&seen));
+    }
+
+    /// A sink that panics mid-write cannot wedge the queue: the turn passes
+    /// anyway, and the next parked write goes through.
+    #[test]
+    fn a_panicking_sink_passes_the_turn_on() {
+        let output = Arc::new(ConsoleOutput::with_sink(8, |_, bytes| {
+            assert!(bytes != b"boom", "the sink failed");
+        }));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            output.write_blocking(b"boom");
+        }));
+        assert!(failed.is_err());
+        let (done, finished) = std::sync::mpsc::channel();
+        let next = output.clone();
+        std::thread::spawn(move || {
+            next.write_blocking(b"fine");
+            done.send(()).unwrap();
+        });
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the next parked write was not wedged");
+        output.try_write(b"ok").unwrap();
     }
 
     /// A parked stdout line takes its turn: small non-parking writes that
