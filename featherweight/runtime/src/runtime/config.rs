@@ -131,7 +131,8 @@ impl RuntimeConfig {
     /// even under replay; an `effect` write records its acknowledgement and
     /// payload digest (the payload too with
     /// [`RuntimeConfig::with_effect_payloads`]); an `input`, or a path that
-    /// declares no class, is recorded whole.
+    /// declares no class, has its reads recorded whole and its writes as
+    /// acknowledgement and payload digest.
     pub fn with_transcripts(mut self, transcripts: TranscriptMode) -> Self {
         self.transcripts = transcripts;
         self

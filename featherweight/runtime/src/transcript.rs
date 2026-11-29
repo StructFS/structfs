@@ -43,7 +43,8 @@
 //! `observation` is never recorded and is served live, recorded or
 //! replayed; an `effect` write records its acknowledgement and digest, its
 //! payload ([`TranscriptEntry::payload`]) only when effect payloads are
-//! kept; an `input`, or a path that declares no class, is recorded whole.
+//! kept; an `input`, or a path that declares no class, has its reads
+//! recorded whole and its writes as acknowledgement and payload digest.
 //!
 //! Transcription is a mode, not a mandate: with
 //! [`TranscriptMode::Off`] (the default) nothing here runs and no

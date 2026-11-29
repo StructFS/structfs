@@ -10,7 +10,8 @@
 //! - **Determinism class** (spec 12): a transcript records an operation by
 //!   its path's `class` — `observation` stays off the transcript and is
 //!   served live, an `effect` write's payload is kept only on request, and
-//!   `input` (or no class at all) is recorded whole.
+//!   `input` (or no class at all) has its reads recorded whole and its
+//!   writes as acknowledgement and payload digest.
 //!
 //! `meta` is a convention, not a reserved name, so only a store the host
 //! opted in ([`crate::HostStore::with_meta_lens`]) — or another block,

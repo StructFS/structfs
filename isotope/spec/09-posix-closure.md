@@ -323,7 +323,8 @@ Bytes travel by one of two conventions, chosen by what the resource is:
 
 1. **Stdio as byte streams**: line orientation is a strawman; terminals
    want raw mode eventually. Stdio is a consuming stream, so the
-   duplex-stream convention (spec 14's console profile) is the natural
+   duplex-stream convention (spec 14's `binary_stream`, which spec 13's
+   console provider implements) is the natural
    refinement target.
 2. **Assembly-level delegation control**: whether a Block's definition
    should restrict *which* of its capabilities may be re-granted

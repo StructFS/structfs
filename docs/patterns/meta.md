@@ -180,7 +180,8 @@ what its characteristic operation means to a recording.
   recorded and replayed, its payload optional, and it is never
   re-executed on replay (`listen`, `connect`, `bind`, `tx`, `send`,
   `shutdown`). Closing a handle is a Null write to its `input` node,
-  recorded whole (it carries no payload).
+  recorded as every `input` write is: its acknowledgement and payload
+  digest.
 - `observation`: looking without touching; outside the recording (the
   network's host-side `structfs_net::Observer` declares it, and is never
   mounted in a Block's namespace — see spec 12 for the proof obligation).
@@ -197,10 +198,11 @@ is learned; a replay reads the pins, never the store) and records:
 - `effect` — a write's acknowledgement and payload digest, and its
   payload only when asked (`RuntimeConfig::with_effect_payloads`,
   `fw --record-effects`); reads are recorded whole;
-- `input`, or no class — everything, as before.
+- `input`, or no class — reads whole, writes as their acknowledgement and
+  payload digest, as before.
 
-A path that declares no class costs nothing new: it is recorded whole,
-as every operation was before classes were read. `structfs-net` serves
+A path that declares no class costs nothing new: it is recorded as an
+`input`, as every operation was before classes were read. `structfs-net` serves
 the class on every template of the network profile (Isotope spec 15).
 
 ## Open Questions

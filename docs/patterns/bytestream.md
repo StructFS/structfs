@@ -6,7 +6,7 @@ store serves depends on what the bytes are:
 
 | The resource | Convention | Paths | Used by |
 |---|---|---|---|
-| **Seekable**: a file, or a history any reader may re-read | this page | `at/{offset}/len/{n}`, `len`, `closed`, `append` | `structfs-sys` fs handles (their `at/` paths), the WASI shim's file fds (Isotope spec 09) |
+| **Seekable**: a file, or a history any reader may re-read | this page | `at/{offset}/len/{n}`, `len`, `closed`, `append` | `structfs-sys` fs handles (their `at/` paths), the WASI shim's file fds (Isotope spec 10) |
 | **Consuming**: a connection, pipe or console, where bytes read are gone | [duplex-stream.md](duplex-stream.md) | `rx/{max}`, `tx`, `shutdown`, `ready/{read,write,both}` | `structfs.binary_stream` (Isotope spec 14), network connections (spec 15) |
 
 Use the seekable form when a reader needs an offset (to seek, to retry a
