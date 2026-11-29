@@ -395,6 +395,25 @@ change observable behaviour.
   so nobody typed them.
   `StderrLog` ends its lines `\r\n` while a block holds the host
   terminal raw and stderr is a terminal.
+- featherweight-runtime: bounded console output, shaped like a
+  connection's transmit (spec 09, *Output is bounded too*): `console/tx`
+  moves a whole chunk or answers `Overloaded` (a chunk always fits an
+  empty queue), `console/tx/room` reads what fits and `console/tx/ready`
+  parks until there is room (watchable) — so a slow stdout never parks a
+  single-threaded block. `ConsoleOutput` is the queue (`try_write`,
+  `write_blocking`, `ready`, `hold`, `drain`; a sink or a writer thread);
+  `Stdio::console_output` supplies it. `HostStdio` writes stdout through
+  one `fw-stdout` thread (`stdio/stdout` lines share the queue, so the two
+  keep their order) and `console::flush_host_output` waits for it, which
+  `fw` does before it exits; `ScriptedStdio::stall_output`/`resume_output`
+  script a stalled terminal. `tx/room` and `tx/ready` are inputs.
+- featherweight-guest: `mailbox` (`next_event`, `pending`, `respond_read`,
+  `respond_write`, `respond_error`, `wire_type`), `watch` (`arm`,
+  `cancel`), `stream` (`read`, `write`, `room`, `send`) and
+  `sdk::status::name`, under
+  `value-codecs`; `ValueError::host_status` and `Display`/`Error` for
+  `ValueError`. The `kernel` example is a single-threaded event loop over
+  them (a TCP line server, the console and a timer).
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),

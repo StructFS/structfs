@@ -1,49 +1,81 @@
 //! A zaqaru-shaped kernel through the real core-wasm Block ABI: the
 //! `kernel` example of `featherweight-guest`, built for wasm32, multiplexes
 //! a published TCP line server, the console and a timer on one wasm thread
-//! — one watch on `tcp/ready/wait`, one on `iso/console/ready`, a tick on
-//! `iso/time/after/{ms}`, parked only on `iso/server/requests` — using
+//! — one watch on `tcp/ready/wait`, one on `iso/console/ready`, one on
+//! `iso/console/tx/ready` while its output waits, a tick on
+//! `iso/time/after/{ms}`; draining `iso/server/requests/pending` while work
+//! is runnable and parking on `iso/server/requests` only when idle — using
 //! nothing but what `fw` grants (`$net`) and `/iso`.
 //!
-//! Live: many host TCP clients at once beside scripted console input, with
-//! the kernel's wakeups bounded by the work it did. Recorded runs replay
-//! with no network and no stdin, operation for operation. A seek to the
-//! middle resets the connections, re-binds the listener and serves new
-//! clients live. Policy refusals and budgets reach the guest as typed
-//! errors and leave it serving.
+//! Live: many host TCP clients at once beside scripted console input, the
+//! kernel's operations bounded by work, as the session log (not the guest)
+//! counts them — and a kernel that never parks fails that bound. Recorded
+//! runs replay with no network and no stdin, operation for operation, and a
+//! corrupted recording does not. A seek to the middle resets the
+//! connections, re-binds the listener and serves new clients live. A
+//! stalled stdout never parks the kernel. Policy refusals and budgets reach
+//! the guest as typed errors and leave it serving.
+//!
+//! The guest is built by a nested `cargo build --target
+//! wasm32-unknown-unknown`: the target must be installed (the test fails,
+//! saying so, when it is not).
 
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use featherweight::network::{self, NetworkGrant, Publication};
 use featherweight_runtime::{
     host_store, AssemblyDef, AssemblyInstance, BlockState, HostStore, Runtime, RuntimeConfig,
     ScriptedStdio, SessionEntry, Stdio, TranscriptMode, TranscriptProvider, TtyMode,
 };
-use structfs_core_store::{Error, Path, Value};
+use structfs_core_store::{Error, Path, Reader, Value};
 use structfs_json_store::{LogStore, MemoryAppendBacking};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpSocket, TcpStream};
 
 /// The guest port the kernel listens on (published on a free host port).
 const GUEST_PORT: u16 = 7000;
+/// The kernel's tick.
+const TICK_MS: u64 = 20;
 
-const ASSEMBLY: &str = r#"{
+/// The assembly, its kernel configured with `extra` config fields too.
+fn assembly(extra: &str) -> String {
+    format!(
+        r#"{{
     "assembly": "kernel",
-    "blocks": {"kernel": {"artifact": "kernel.wasm", "stdio": "host"}},
+    "blocks": {{"kernel": {{"artifact": "kernel.wasm", "stdio": "host"}}}},
     "public": "kernel",
-    "imports": {"net": "the network"},
+    "imports": {{"net": "the network"}},
     "wiring": ["kernel:/services/network -> $net"],
-    "config": {"kernel": {"port": 7000, "tick_ms": 20}}
-}"#;
+    "config": {{"kernel": {{"port": {GUEST_PORT}, "tick_ms": {TICK_MS}{extra}}}}}
+}}"#
+    )
+}
+
+/// Environment the outer build sets that would change how the guest is
+/// built (coverage instrumentation, a wrapper, another target dir); the
+/// rest — network and registry settings among it — is kept.
+fn affects_the_build(key: &str) -> bool {
+    matches!(
+        key,
+        "CARGO_TARGET_DIR"
+            | "CARGO_ENCODED_RUSTFLAGS"
+            | "RUSTFLAGS"
+            | "RUSTDOCFLAGS"
+            | "RUSTC_WRAPPER"
+            | "RUSTC_WORKSPACE_WRAPPER"
+            | "LLVM_PROFILE_FILE"
+    ) || key.starts_with("CARGO_BUILD_")
+        || key.starts_with("CARGO_LLVM_COV")
+        || key.starts_with("CARGO_PROFILE_")
+}
 
 /// The kernel example, built once per test process for
 /// `wasm32-unknown-unknown` with the cargo running these tests, into a
-/// target directory of its own (the outer build's flags — coverage
-/// instrumentation among them — are not the guest's).
+/// target directory of its own.
 fn kernel_wasm() -> &'static PathBuf {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
     BUILT.get_or_init(|| {
@@ -52,10 +84,7 @@ fn kernel_wasm() -> &'static PathBuf {
         let mut build = Command::new(env!("CARGO"));
         for (key, _) in std::env::vars_os() {
             let key = key.to_string_lossy().into_owned();
-            let inherited = (key.starts_with("CARGO_") && key != "CARGO_HOME")
-                || key.starts_with("RUST")
-                || key == "LLVM_PROFILE_FILE";
-            if inherited && key != "RUSTUP_HOME" && key != "RUSTUP_TOOLCHAIN" {
+            if affects_the_build(&key) {
                 build.env_remove(&key);
             }
         }
@@ -85,6 +114,29 @@ fn kernel_wasm() -> &'static PathBuf {
         );
         target.join("wasm32-unknown-unknown/release/examples/kernel.wasm")
     })
+}
+
+#[test]
+fn only_build_affecting_variables_are_dropped() {
+    for kept in [
+        "CARGO_HOME",
+        "CARGO_NET_OFFLINE",
+        "CARGO_HTTP_PROXY",
+        "RUSTUP_TOOLCHAIN",
+    ] {
+        assert!(!affects_the_build(kept), "{kept}");
+    }
+    for dropped in [
+        "CARGO_TARGET_DIR",
+        "CARGO_BUILD_TARGET",
+        "CARGO_ENCODED_RUSTFLAGS",
+        "RUSTFLAGS",
+        "RUSTC_WRAPPER",
+        "CARGO_LLVM_COV_TARGET_DIR",
+        "LLVM_PROFILE_FILE",
+    ] {
+        assert!(affects_the_build(dropped), "{dropped}");
+    }
 }
 
 /// A directory holding the assembly's `kernel.wasm`.
@@ -118,12 +170,11 @@ fn grant(host_port: u16) -> NetworkGrant {
     )
 }
 
-fn net_import(grant: &NetworkGrant, dir: &FsPath) -> HashMap<String, HostStore> {
-    let def = AssemblyDef::from_str(ASSEMBLY).unwrap();
+fn net_import(grant: &NetworkGrant, def: &AssemblyDef, dir: &FsPath) -> HashMap<String, HostStore> {
     HashMap::from([(
         network::IMPORT.to_string(),
         grant
-            .import(tokio::runtime::Handle::current(), &def, dir)
+            .import(tokio::runtime::Handle::current(), def, dir)
             .unwrap(),
     )])
 }
@@ -184,6 +235,14 @@ impl Harness {
                 })),
         )
     }
+
+    /// Start `text` live with `grant`'s network.
+    fn start(&self, text: &str, grant: &NetworkGrant, dir: &FsPath) -> Arc<AssemblyInstance> {
+        let def = AssemblyDef::from_str(text).unwrap();
+        self.runtime()
+            .instantiate(&def, net_import(grant, &def, dir), dir)
+            .unwrap()
+    }
 }
 
 /// The session log's entries.
@@ -203,6 +262,84 @@ fn timeline(entries: &[SessionEntry]) -> Vec<String> {
         .filter(|e| e.block == "kernel/kernel")
         .map(|e| format!("{} {} {}", e.op, e.path, e.outcome))
         .collect()
+}
+
+/// What the session log — never the guest — says the kernel did.
+#[derive(Debug, Default)]
+struct Ops {
+    total: u64,
+    /// Parked mailbox reads.
+    parks: u64,
+    /// Non-parking mailbox drains.
+    drains: u64,
+    /// `tcp/ready` lens reads.
+    lens: u64,
+    /// Byte reads (`rx/{max}`, connections and console) that took bytes
+    /// or EOF, and that found nothing.
+    rx_found: u64,
+    rx_absent: u64,
+    /// Accepts that took a connection.
+    accepted: u64,
+}
+
+fn ops(entries: &[SessionEntry]) -> Ops {
+    let mut ops = Ops::default();
+    for entry in entries.iter().filter(|e| e.block == "kernel/kernel") {
+        ops.total += 1;
+        let path = entry.path.to_string();
+        let found = entry.outcome == "found";
+        match path.as_str() {
+            "iso/server/requests" => ops.parks += 1,
+            "iso/server/requests/pending" => ops.drains += 1,
+            "services/network/tcp/ready" => ops.lens += 1,
+            _ if path.contains("/rx/") && entry.op == "read" => {
+                if found {
+                    ops.rx_found += 1;
+                } else if entry.outcome == "absent" {
+                    ops.rx_absent += 1;
+                }
+            }
+            _ if path.ends_with("/accept") && found => ops.accepted += 1,
+            _ => {}
+        }
+    }
+    ops
+}
+
+/// The no-spin bound, over the session log alone: parks are bounded by
+/// what the clients and the clock gave the kernel to do, and every kind of
+/// operation that finds nothing by the operations that found something.
+/// A kernel that polls instead of parking breaks it many times over.
+fn spin_bound(ops: &Ops, clients: u64, elapsed: Duration) -> Result<(), String> {
+    let ticks = elapsed.as_millis() as u64 / TICK_MS + 2;
+    let slack = 32;
+    let checks = [
+        // Each client connects, sends at most three times and ends: at
+        // most four wakeups each, however unbatched they arrive.
+        ("parks", ops.parks, clients * 4 + ticks + slack),
+        (
+            "absent rx reads",
+            ops.rx_absent,
+            ops.rx_found + ops.parks + slack,
+        ),
+        ("mailbox drains", ops.drains, ops.rx_found + slack),
+        ("lens reads", ops.lens, ops.parks + ops.drains + slack),
+        (
+            "operations",
+            ops.total,
+            8 * (ops.rx_found + ops.accepted + ops.parks + ops.drains) + 8 * slack,
+        ),
+    ];
+    let broken: Vec<String> = checks
+        .iter()
+        .filter(|(_, got, bound)| got > bound)
+        .map(|(what, got, bound)| format!("{what}: {got} > {bound}"))
+        .collect();
+    if broken.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{} ({ops:?})", broken.join("; ")))
+    }
 }
 
 /// Wait until the console output contains `needle` `count` times.
@@ -239,6 +376,45 @@ fn counters(output: &str) -> HashMap<String, u64> {
         .collect()
 }
 
+/// Ask for `stats` on the console until `done` holds of them.
+async fn stats_until(stdio: &ScriptedStdio, done: impl Fn(&HashMap<String, u64>) -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let seen = stdio.output().matches("stats conns=").count();
+            stdio.push("stats\r");
+            let output = console_shows(stdio, "stats conns=", seen + 1).await;
+            if done(&counters(&output)) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("stats never settled:\n{}", stdio.output()));
+}
+
+/// Read the kernel's `stats` (a served request) until `done` holds.
+async fn served_until(assembly: &AssemblyInstance, done: impl Fn(&Value) -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let stats = assembly.read(at("stats")).await.unwrap().expect("stats");
+            if done(&stats) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the kernel's stats settled");
+}
+
+fn count(stats: &Value, key: &str) -> i64 {
+    match stats.get(&at(key)) {
+        Some(Value::Integer(n)) => *n,
+        other => panic!("{key}: {other:?}"),
+    }
+}
+
 async fn connect(port: u16) -> TcpStream {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
@@ -273,13 +449,12 @@ enum Kind {
     Quit,
     /// Sends a partial line, then resets the connection.
     Reset,
-    /// Streams [`BULK_LINES`] long lines while reading the echo slowly, so
-    /// the kernel's transmit backs up: it must stop reading and wait for
-    /// room (its `interest`), never spin.
+    /// Streams [`BULK_BYTES`] through small socket buffers, reading
+    /// nothing until the kernel's transmit backs up.
     Bulk,
 }
 
-const BULK_LINES: usize = 4096;
+const BULK_BYTES: usize = 512 * 1024;
 const BULK_LINE: usize = 1024;
 
 fn kind(i: usize) -> Kind {
@@ -291,38 +466,69 @@ fn kind(i: usize) -> Kind {
     }
 }
 
-/// Stream [`BULK_LINES`] lines and read the echo back, slowly.
-async fn bulk(stream: TcpStream) {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+/// Whether the host sees a connection of the kernel's waiting for room
+/// (`interest: write`) — read through the host's observer, never the
+/// guest's namespace.
+fn backed_up(observer: &structfs_net::Observer) -> bool {
+    let mut observer = observer.clone();
+    let read = |observer: &mut structfs_net::Observer, path: &str| {
+        observer
+            .read(&at(path))
+            .ok()
+            .flatten()
+            .and_then(|record| record.into_value(&structfs_core_store::NoCodec).ok())
+    };
+    let Some(Value::Map(conns)) = read(&mut observer, "endpoints/kernel/tcp/conns") else {
+        return false;
+    };
+    conns.keys().any(|id| {
+        read(
+            &mut observer,
+            &format!("endpoints/kernel/tcp/conns/{id}/interest"),
+        ) == Some(Value::from("write"))
+    })
+}
+
+/// A stream with small socket buffers, so backpressure reaches the kernel
+/// after little data.
+async fn small_buffered(port: u16) -> TcpStream {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.set_send_buffer_size(4096).unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            match socket.connect(([127, 0, 0, 1], port).into()).await {
+                Ok(stream) => return stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    })
+    .await
+    .expect("the kernel listens on its published port")
+}
+
+/// Stream [`BULK_BYTES`] of lines, reading nothing back until the host
+/// observes the kernel waiting for room on this connection (it asked for
+/// a small send buffer, and the client's is small too): then every byte
+/// must come back. Deterministic: the kernel backs up because nothing
+/// reads, whatever the timing.
+async fn bulk(port: u16, observer: structfs_net::Observer) {
+    let stream = small_buffered(port).await;
     let (mut rx, mut tx) = stream.into_split();
     let line = format!("{}\n", "x".repeat(BULK_LINE - 1));
-    let sent = Arc::new(AtomicUsize::new(0));
-    let writer = tokio::spawn({
-        let sent = sent.clone();
-        async move {
-            for _ in 0..BULK_LINES {
-                tx.write_all(line.as_bytes()).await.unwrap();
-                sent.fetch_add(1, Ordering::SeqCst);
-            }
-            tx.shutdown().await.unwrap();
+    let writer = tokio::spawn(async move {
+        for _ in 0..BULK_BYTES / BULK_LINE {
+            tx.write_all(line.as_bytes()).await.unwrap();
         }
+        tx.shutdown().await.unwrap();
     });
-    // Read nothing until the writer stalls for good — not merely slowed by
-    // a kernel busy reading: every buffer between here and the kernel is
-    // full, so the kernel's transmit has backed up and it stopped reading.
-    let mut last = usize::MAX;
-    loop {
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        let now = sent.load(Ordering::SeqCst);
-        if now == last || now == BULK_LINES {
-            break;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !backed_up(&observer) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        last = now;
-    }
-    assert!(
-        sent.load(Ordering::SeqCst) < BULK_LINES,
-        "the stream never backed up: raise BULK_LINES"
-    );
+    })
+    .await
+    .expect("the kernel's transmit backed up");
     let mut got = 0usize;
     let mut buf = vec![0u8; 8192];
     loop {
@@ -334,11 +540,14 @@ async fn bulk(stream: TcpStream) {
         got += n;
     }
     writer.await.unwrap();
-    assert_eq!(got, BULK_LINES * BULK_LINE, "the whole stream echoed");
+    assert_eq!(got, BULK_BYTES, "the whole stream echoed");
 }
 
 /// Client `i`'s whole conversation with the kernel.
-async fn client(port: u16, i: usize) {
+async fn client(port: u16, i: usize, observer: structfs_net::Observer) {
+    if kind(i) == Kind::Bulk {
+        return bulk(port, observer).await;
+    }
     let mut stream = connect(port).await;
     exchange(
         &mut stream,
@@ -349,8 +558,7 @@ async fn client(port: u16, i: usize) {
     tokio::time::sleep(Duration::from_millis((i % 7) as u64)).await;
     exchange(&mut stream, "PING\n", "PONG\n").await;
     match kind(i) {
-        Kind::Bulk => bulk(stream).await,
-        Kind::HalfClose => {
+        Kind::HalfClose | Kind::Bulk => {
             // A partial line, then EOF: the kernel echoes it and closes.
             stream
                 .write_all(format!("tail {i}").as_bytes())
@@ -375,44 +583,42 @@ async fn client(port: u16, i: usize) {
     }
 }
 
-/// Read the kernel's `stats` (a served request) until it has accepted
-/// `accepted` connections and holds none.
-async fn stats_until_served(assembly: &AssemblyInstance, accepted: i64) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let stats = assembly.read(at("stats")).await.unwrap().expect("stats");
-            if stats.get(&at("accepted")) == Some(&Value::Integer(accepted))
-                && stats.get(&at("conns")) == Some(&Value::Integer(0))
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the kernel served them all");
+/// A short conversation on a fresh connection: echo, PING, half-close.
+async fn short_client(port: u16, i: usize) {
+    let mut stream = connect(port).await;
+    exchange(
+        &mut stream,
+        &format!("again {i}\n"),
+        &format!("again {i}\n"),
+    )
+    .await;
+    exchange(&mut stream, "PING\n", "PONG\n").await;
+    stream.shutdown().await.unwrap();
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "{rest:?}");
 }
 
 /// What one run of the scenario saw.
 struct Ran {
     output: String,
     stats: HashMap<String, u64>,
+    elapsed: Duration,
 }
 
 /// The live scenario: `clients` host clients at once through the published
-/// port, console input typed in pieces, a served `stats` read and a signal
-/// while they run; `stats` on the console once they are done (the counters
-/// `Ran` keeps); the console's EOF, after which one more client is served;
-/// and shutdown — which the kernel answers by closing up and giving the
-/// terminal back.
+/// port while the console takes a command; a served `stats` read, a
+/// submitted mark, refused writes and a signal on the same mailbox; `stats`
+/// on the console once they are done (the counters `Ran` keeps); the
+/// console's EOF — which gives the terminal back — after which one more
+/// client is served; and shutdown, which the kernel answers by closing up.
 async fn live_scenario(harness: &Harness, dir: &FsPath, clients: usize) -> Ran {
     let stdio = harness.stdio.clone().expect("a console");
     let port = free_port();
-    let def = AssemblyDef::from_str(ASSEMBLY).unwrap();
-    let assembly = harness
-        .runtime()
-        .instantiate(&def, net_import(&grant(port), dir), dir)
-        .unwrap();
+    let grant = grant(port);
+    let observer = grant.observer();
+    let started = Instant::now();
+    let assembly = harness.start(&assembly(r#", "sndbuf": 4096"#), &grant, dir);
     console_shows(&stdio, "kernel: listening on 7000", 1).await;
     assert_eq!(
         stdio.mode(),
@@ -421,12 +627,12 @@ async fn live_scenario(harness: &Harness, dir: &FsPath, clients: usize) -> Ran {
     );
 
     let tasks: Vec<_> = (0..clients)
-        .map(|i| tokio::spawn(client(port, i)))
+        .map(|i| tokio::spawn(client(port, i, observer.clone())))
         .collect();
-    // Typed while the clients run, in pieces, as a terminal delivers it.
-    stdio.push("sta");
-    tokio::time::sleep(Duration::from_millis(3)).await;
-    stdio.push("ts\r");
+    // Typed while the clients run, as one write (as a terminal delivers a
+    // pasted line), and answered before anything else is said.
+    stdio.push("stats\r");
+    console_shows(&stdio, "stats conns=", 1).await;
     // Served requests and signals arrive on the same mailbox, meanwhile.
     let served = assembly.read(at("stats")).await.unwrap().expect("stats");
     assert!(
@@ -434,31 +640,47 @@ async fn live_scenario(harness: &Harness, dir: &FsPath, clients: usize) -> Ran {
         "{served:?}"
     );
     assert!(assembly.signal("kernel", "usr1", Value::Null));
+    console_shows(&stdio, "kernel: signal usr1", 1).await;
     stdio.push("bogus\r");
     for task in tasks {
         task.await.unwrap();
     }
-    console_shows(&stdio, "stats conns=", 1).await;
     // Every connection released (resets are seen once the kernel reads).
     let resets = (0..clients).filter(|i| kind(*i) == Kind::Reset).count() as u64;
     stats_until(&stdio, |s| s["conns"] == 0 && s["resets"] == resets).await;
     let served = assembly.read(at("stats")).await.unwrap().expect("stats");
-    assert_eq!(
-        served.get(&at("accepted")),
-        Some(&Value::Integer(clients as i64))
-    );
+    assert_eq!(count(&served, "accepted"), clients as i64);
     assert_eq!(assembly.read(at("nothing")).await.unwrap(), None);
+    // A submit's answer is the path it opened, and reads back.
+    let mark = assembly
+        .write(at("marks"), Value::from("first"))
+        .await
+        .unwrap();
+    assert_eq!(mark, at("marks/0"));
+    assert_eq!(
+        assembly.read(at("marks/0")).await.unwrap(),
+        Some(Value::from("first"))
+    );
     assert!(matches!(
         assembly.write(at("stats"), Value::Null).await,
         Err(Error::PermissionDenied { .. })
     ));
-    // The console ends; the network is still served.
+    match assembly.write(at("nowhere"), Value::Null).await {
+        Err(Error::NotFound { path }) => assert_eq!(path, at("nowhere")),
+        other => panic!("{other:?}"),
+    }
+    // The console ends: the kernel lets the terminal go, and serves on.
     stdio.finish();
     console_shows(&stdio, "kernel: console closed", 1).await;
+    assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
     short_client(port, clients).await;
-    stats_until_served(&assembly, clients as i64 + 1).await;
+    served_until(&assembly, |s| {
+        count(s, "accepted") == clients as i64 + 1 && count(s, "conns") == 0
+    })
+    .await;
 
     assembly.shutdown(Duration::from_secs(5)).await;
+    let elapsed = started.elapsed();
     let public = assembly.public_cell();
     assert_eq!(
         public.state(),
@@ -470,27 +692,29 @@ async fn live_scenario(harness: &Harness, dir: &FsPath, clients: usize) -> Ran {
     assert_eq!(public.exit_code(), 0);
     let output = stdio.output();
     assert!(output.contains("kernel: halted"), "{output}");
-    assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
     Ran {
-        stats: counters(&stdio.output()),
-        output: stdio.output(),
+        stats: counters(&output),
+        output,
+        elapsed,
     }
 }
 
-/// Live: 64 host clients at once, half-closing, quitting and resetting,
-/// beside console input — every echo and answer right, the console's
-/// commands answered (with the kernel's own raw-mode echo), and the kernel
-/// woken no more often than it had work: it never spins.
+/// Live: 64 host clients at once, half-closing, quitting, resetting and
+/// one streaming until its transmit backs up, beside console input — every
+/// echo and answer right — and the kernel's operations within the no-spin
+/// bound, as the session log counts them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_wasm_thread_serves_many_connections_and_the_console_without_spinning() {
     let dir = guest_dir();
     let clients = 64;
     let harness = Harness::new(TranscriptMode::Off, Some(ScriptedStdio::terminal(24, 80)));
     let ran = live_scenario(&harness, dir.path(), clients).await;
-    eprintln!("{}", ran.output);
     let stats = &ran.stats;
     assert_eq!(stats["accepted"], clients as u64);
     assert_eq!(stats["conns"], 0);
+    // The bulk stream backed the kernel's transmit up: it waited for room
+    // (interest `write`) rather than reading what it could not answer.
+    assert!(stats["interest"] >= 1, "{stats:?}");
     // The kernel's echo of what was typed, and its answers.
     assert!(
         ran.output.contains("stats\r\nstats conns="),
@@ -502,40 +726,45 @@ async fn one_wasm_thread_serves_many_connections_and_the_console_without_spinnin
         "{}",
         ran.output
     );
-
-    // No spinning: every mailbox wakeup is a ready event (or the
-    // shutdown), and nearly all of them found work.
     let entries = session(&harness.session).await;
-    let parks = entries
-        .iter()
-        .filter(|e| e.block == "kernel/kernel" && e.path == at("iso/server/requests"))
-        .count() as u64;
-    let wakeups = stats["wakeups"];
-    // The last stats line was printed before the shutdown wakeup.
-    assert!(parks >= wakeups, "{parks} mailbox reads, {wakeups} wakeups");
-    // Work the clients gave it: three sends and an end each, plus accepts,
-    // and at most one wakeup per line of the bulk stream.
-    let work = clients as u64 * 5 + BULK_LINES as u64 + stats["ticks"] + 16;
-    // The bulk stream backed the kernel's transmit up: it waited for room
-    // (interest `write`) rather than reading what it could not answer.
-    assert!(stats["interest"] >= 1, "{stats:?}");
-    assert!(stats["ticks"] > 0, "{stats:?}");
-    assert!(
-        wakeups <= work,
-        "{wakeups} wakeups for at most {work} events: {stats:?}"
-    );
-    assert!(
-        stats["idle"] * 10 <= wakeups,
-        "{} of {wakeups} wakeups found nothing to do: {stats:?}",
-        stats["idle"]
-    );
+    let ops = ops(&entries);
+    eprintln!("{ops:?} in {:?}", ran.elapsed);
+    spin_bound(&ops, clients as u64, ran.elapsed).unwrap();
+    assert!(ops.parks > 0 && ops.rx_found > 0, "{ops:?}");
+}
+
+/// The negative control: the same kernel told to poll instead of park
+/// (`config/spin`) serves the same clients — and breaks the no-spin bound,
+/// so the bound measures something.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kernel_that_never_parks_breaks_the_spin_bound() {
+    let dir = guest_dir();
+    let stdio = ScriptedStdio::terminal(24, 80);
+    let harness = Harness::new(TranscriptMode::Off, Some(stdio.clone()));
+    let port = free_port();
+    let started = Instant::now();
+    let assembly = harness.start(&assembly(r#", "spin": true"#), &grant(port), dir.path());
+    console_shows(&stdio, "kernel: spinning", 1).await;
+    let clients: Vec<_> = (0..4)
+        .map(|i| tokio::spawn(short_client(port, i)))
+        .collect();
+    for client in clients {
+        client.await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assembly.shutdown(Duration::from_secs(5)).await;
+    let elapsed = started.elapsed();
+    assert_eq!(assembly.public_cell().exit_code(), 0);
+    let ops = ops(&session(&harness.session).await);
+    let broken = spin_bound(&ops, 4, elapsed).expect_err("a spinning kernel passed the bound");
+    eprintln!("spinning: {broken}");
 }
 
 /// Run the assembly to its end with `$net` unmounted and no console: the
-/// transcript is the world. Returns the kernel's timeline.
-async fn replay(provider: Arc<TranscriptProvider>, dir: &FsPath) -> Vec<String> {
+/// transcript is the world. The kernel's timeline, or its failure.
+async fn replay(provider: Arc<TranscriptProvider>, dir: &FsPath) -> Result<Vec<String>, String> {
     let harness = Harness::new(TranscriptMode::Replay(provider), None);
-    let def = AssemblyDef::from_str(ASSEMBLY).unwrap();
+    let def = AssemblyDef::from_str(&assembly(r#", "sndbuf": 4096"#)).unwrap();
     let assembly = harness
         .runtime()
         .instantiate(
@@ -549,34 +778,40 @@ async fn replay(provider: Arc<TranscriptProvider>, dir: &FsPath) -> Vec<String> 
         .expect("the replay ran to its end");
     assembly.shutdown(Duration::from_secs(5)).await;
     let public = assembly.public_cell();
-    assert_eq!(
-        public.state(),
-        BlockState::Stopped,
-        "{:?}",
-        public.last_error()
-    );
-    assert_eq!(public.exit_code(), 0);
-    timeline(&session(&harness.session).await)
+    if public.state() != BlockState::Stopped || public.exit_code() != 0 {
+        return Err(format!(
+            "{:?} (exit {}): {:?}",
+            public.state(),
+            public.exit_code(),
+            public.last_error()
+        ));
+    }
+    Ok(timeline(&session(&harness.session).await))
 }
 
-/// Record the live scenario (as `fw --record` does, with or without
-/// `--record-effects`), then replay it with no network and no stdin: the
-/// kernel makes the same operations with the same outcomes, every write's
-/// digest checked against the recording; kept payloads are what the
-/// console showed.
-async fn record_then_replay(effects: bool) {
-    let dir = guest_dir();
-    let recording = tempfile::tempdir().unwrap();
-    let provider = file_transcripts(recording.path());
+/// Record the live scenario into files (as `fw --record` does).
+async fn record(effects: bool, dir: &FsPath, recording: &FsPath) -> (Ran, Vec<String>) {
+    let provider = file_transcripts(recording);
     let mut harness = Harness::new(
-        TranscriptMode::Record(provider.clone()),
+        TranscriptMode::Record(provider),
         Some(ScriptedStdio::terminal(24, 80)),
     );
     harness.effects = effects;
-    let ran = live_scenario(&harness, dir.path(), 64).await;
+    let ran = live_scenario(&harness, dir, 64).await;
     let recorded = timeline(&session(&harness.session).await);
     assert!(recorded.len() > 500, "{} operations", recorded.len());
+    (ran, recorded)
+}
 
+/// Record the live scenario (with or without `--record-effects`), then
+/// replay it with no network and no stdin: the kernel makes the same
+/// operations with the same outcomes, every write's digest checked against
+/// the recording; kept payloads are what the console showed.
+async fn record_then_replay(effects: bool) {
+    let dir = guest_dir();
+    let recording = tempfile::tempdir().unwrap();
+    let (ran, recorded) = record(effects, dir.path(), recording.path()).await;
+    let provider = file_transcripts(recording.path());
     let log = featherweight_runtime::transcript::read_log(&provider("kernel/kernel").unwrap())
         .await
         .unwrap();
@@ -596,7 +831,7 @@ async fn record_then_replay(effects: bool) {
         assert!(log.iter().all(|entry| entry.get(&at("payload")).is_none()));
     }
 
-    let replayed = replay(provider, dir.path()).await;
+    let replayed = replay(provider, dir.path()).await.unwrap();
     assert_eq!(replayed.len(), recorded.len());
     for (i, (live, again)) in recorded.iter().zip(&replayed).enumerate() {
         assert_eq!(live, again, "operation {i} diverged");
@@ -613,6 +848,37 @@ async fn a_kernel_run_recorded_with_effects_replays_the_same() {
     record_then_replay(true).await;
 }
 
+/// The replay's negative control: one recorded `rx` answer changed — the
+/// bytes a client sent — and the replayed kernel echoes what the recording
+/// says it never wrote; the replay refuses to go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replay_of_a_tampered_recording_fails() {
+    let dir = guest_dir();
+    let recording = tempfile::tempdir().unwrap();
+    record(false, dir.path(), recording.path()).await;
+    let file = recording.path().join("kernel_kernel.jsonl");
+    let text = std::fs::read_to_string(&file).unwrap();
+    // "hello " in the recorded bytes, as base64: `aGVsbG8g`, "jello ".
+    let (hello, jello) = ("aGVsbG8g", "amVsbG8g");
+    let index = text
+        .lines()
+        .position(|line| line.contains("/rx/") && line.contains(hello))
+        .unwrap_or_else(|| panic!("no rx answer carrying 'hello ' was recorded:\n{text}"));
+    let lines: Vec<String> = text
+        .lines()
+        .enumerate()
+        .map(|(i, line)| match i == index {
+            true => line.replacen(hello, jello, 1),
+            false => line.to_string(),
+        })
+        .collect();
+    std::fs::write(&file, lines.join("\n") + "\n").unwrap();
+    let failure = replay(file_transcripts(recording.path()), dir.path())
+        .await
+        .expect_err("a tampered recording replayed");
+    assert!(failure.contains("Failed"), "{failure}");
+}
+
 /// The seek horizon just before the first operation on `path`, counted in
 /// operation entries (class records occupy no index).
 fn horizon_at(entries: &[Value], path: &str) -> u64 {
@@ -623,51 +889,18 @@ fn horizon_at(entries: &[Value], path: &str) -> u64 {
         .unwrap() as u64
 }
 
-/// A short conversation on a fresh connection: echo, PING, half-close.
-async fn short_client(port: u16, i: usize) {
-    let mut stream = connect(port).await;
-    exchange(
-        &mut stream,
-        &format!("again {i}\n"),
-        &format!("again {i}\n"),
-    )
-    .await;
-    exchange(&mut stream, "PING\n", "PONG\n").await;
-    stream.shutdown().await.unwrap();
-    let mut rest = Vec::new();
-    stream.read_to_end(&mut rest).await.unwrap();
-    assert!(rest.is_empty(), "{rest:?}");
-}
-
-/// Ask for `stats` until `done` holds of them; the output then.
-async fn stats_until(stdio: &ScriptedStdio, done: impl Fn(&HashMap<String, u64>) -> bool) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let seen = stdio.output().matches("stats conns=").count();
-            stdio.push("stats\r");
-            let output = console_shows(stdio, "stats conns=", seen + 1).await;
-            if done(&counters(&output)) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("stats never settled:\n{}", stdio.output()));
-}
-
 /// Seek to the middle of a run — eight connections open, the console's
 /// `uuid` the horizon — and go live: the connections read `reset` (the
 /// kernel's re-armed `tcp/ready/wait` watch fires for them at once, and it
 /// releases them), the published listener is re-bound under its id, and
 /// new host clients are served live; the terminal is raw again for the
-/// live console, and cooked when the kernel quits.
+/// live console, Ctrl-D ends the kernel, and the terminal is cooked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_seek_to_the_middle_resets_connections_and_keeps_serving() {
     let dir = guest_dir();
     let provider = memory_transcripts();
     let port = free_port();
-    let def = AssemblyDef::from_str(ASSEMBLY).unwrap();
+    let text = assembly("");
 
     // The recorded run.
     let stdio = ScriptedStdio::terminal(24, 80);
@@ -675,10 +908,7 @@ async fn a_seek_to_the_middle_resets_connections_and_keeps_serving() {
         TranscriptMode::Record(provider.clone()),
         Some(stdio.clone()),
     );
-    let assembly = harness
-        .runtime()
-        .instantiate(&def, net_import(&grant(port), dir.path()), dir.path())
-        .unwrap();
+    let assembly = harness.start(&text, &grant(port), dir.path());
     console_shows(&stdio, "kernel: listening on 7000", 1).await;
     let mut held = Vec::new();
     for i in 0..8 {
@@ -723,10 +953,7 @@ async fn a_seek_to_the_middle_resets_connections_and_keeps_serving() {
         },
         Some(live.clone()),
     );
-    let assembly = sought
-        .runtime()
-        .instantiate(&def, net_import(&grant(port), dir.path()), dir.path())
-        .unwrap();
+    let assembly = sought.start(&text, &grant(port), dir.path());
     // The prefix printed nothing live; the handoff's first output is the
     // uuid line, on a terminal the handoff set raw.
     let output = console_shows(&live, "uuid ", 1).await;
@@ -742,10 +969,11 @@ async fn a_seek_to_the_middle_resets_connections_and_keeps_serving() {
         client.await.unwrap();
     }
     stats_until(&live, |s| s["accepted"] == 12 && s["conns"] == 0).await;
-    live.push("quit\r");
+    // Ctrl-D on a raw terminal ends the kernel.
+    live.push([0x04]);
     tokio::time::timeout(Duration::from_secs(10), assembly.wait_public_terminal())
         .await
-        .expect("the kernel quit");
+        .expect("Ctrl-D ended the kernel");
     assembly.shutdown(Duration::from_secs(5)).await;
     let public = assembly.public_cell();
     assert_eq!(
@@ -774,11 +1002,7 @@ async fn refusals_and_budgets_are_typed_errors_and_the_kernel_stays_healthy() {
     let stdio = ScriptedStdio::terminal(24, 80);
     let harness = Harness::new(TranscriptMode::Off, Some(stdio.clone()));
     let port = free_port();
-    let def = AssemblyDef::from_str(ASSEMBLY).unwrap();
-    let assembly = harness
-        .runtime()
-        .instantiate(&def, net_import(&grant(port), dir.path()), dir.path())
-        .unwrap();
+    let assembly = harness.start(&assembly(""), &grant(port), dir.path());
     console_shows(&stdio, "kernel: listening on 7000", 1).await;
     for (target, answer) in [
         ("example.com:80", "permission_denied"),
@@ -833,6 +1057,110 @@ async fn refusals_and_budgets_are_typed_errors_and_the_kernel_stays_healthy() {
         public.last_error()
     );
     assert_eq!(public.exit_code(), 0);
+}
+
+/// Standard output that nobody reads never parks the kernel: behind a
+/// stalled terminal it keeps its console output to itself (sending at most
+/// `tx/room`, then a watch on `tx/ready`), serves connections and requests
+/// meanwhile, and delivers everything, in order, once output flows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_stdout_never_parks_the_kernel() {
+    let dir = guest_dir();
+    let stdio = ScriptedStdio::terminal(24, 80);
+    let harness = Harness::new(TranscriptMode::Off, Some(stdio.clone()));
+    let port = free_port();
+    let assembly = harness.start(&assembly(""), &grant(port), dir.path());
+    console_shows(&stdio, "kernel: listening on 7000", 1).await;
+    stdio.stall_output();
+    // Far more than the output's 64 KiB of room.
+    let commands = 600;
+    stdio.push("stats\r".repeat(commands));
+    served_until(&assembly, |s| count(s, "console") == 6 * commands as i64).await;
+    // Still serving: connections and requests, while stdout is stuck.
+    let clients: Vec<_> = (0..4)
+        .map(|i| tokio::spawn(short_client(port, i)))
+        .collect();
+    for client in clients {
+        client.await.unwrap();
+    }
+    served_until(&assembly, |s| {
+        count(s, "accepted") == 4 && count(s, "conns") == 0
+    })
+    .await;
+    let stuck = stdio.output();
+    assert!(
+        stuck.matches("stats conns=").count() < commands,
+        "{}",
+        stuck.len()
+    );
+    stdio.resume_output();
+    let output = console_shows(&stdio, "stats conns=", commands).await;
+    // In order: every echo directly before its answer.
+    assert_eq!(output.matches("stats\r\nstats conns=").count(), commands);
+    assembly.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(assembly.public_cell().exit_code(), 0);
+}
+
+/// A kernel that fails after taking the terminal raw says why in `\r\n`
+/// (the carriage would not return otherwise) and gives the terminal back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failing_kernel_reports_raw_and_cooks_the_terminal() {
+    let dir = guest_dir();
+    let stdio = ScriptedStdio::terminal(24, 80);
+    let harness = Harness::new(TranscriptMode::Off, Some(stdio.clone()));
+    let text = assembly("").replace("\"port\": 7000", "\"port\": 70000");
+    let def = AssemblyDef::from_str(&text).unwrap();
+    let port = free_port();
+    let assembly = harness
+        .runtime()
+        .instantiate(&def, net_import(&grant(port), &def, dir.path()), dir.path())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), assembly.wait_public_terminal())
+        .await
+        .expect("the kernel ended");
+    assembly.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(assembly.public_cell().exit_code(), 1);
+    let output = stdio.output();
+    assert!(output.starts_with("kernel: "), "{output:?}");
+    assert!(output.ends_with("\r\n"), "{output:?}");
+    assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+}
+
+/// Bounds a guest keeps for itself: a line with no end is echoed in pieces
+/// rather than held without limit, and a watch whose target keeps failing
+/// is re-armed only after a growing backoff — not in a loop.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn endless_lines_and_failing_watches_stay_bounded() {
+    let dir = guest_dir();
+    let stdio = ScriptedStdio::terminal(24, 80);
+    let harness = Harness::new(TranscriptMode::Off, Some(stdio.clone()));
+    let port = free_port();
+    let assembly = harness.start(&assembly(""), &grant(port), dir.path());
+    console_shows(&stdio, "kernel: listening on 7000", 1).await;
+
+    let mut stream = connect(port).await;
+    let endless = vec![b'y'; 20 * 1024];
+    stream.write_all(&endless).await.unwrap();
+    // No newline was sent: what comes back is the line, in pieces.
+    let mut got = vec![0u8; 16 * 1024];
+    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut got))
+        .await
+        .expect("an endless line is echoed before it ends")
+        .unwrap();
+    assert!(got.iter().all(|b| *b == b'y'));
+    drop(stream);
+
+    // A connection id that names nothing: every arm fails `not_found`.
+    let target = "services/network/tcp/conns/999/ready/read";
+    stdio.push(format!("watch {target}\r"));
+    console_shows(&stdio, &format!("watch {target}: iso/watches/"), 1).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let failed = assembly.read(at("stats")).await.unwrap().expect("stats");
+    let failed = count(&failed, "failed_watches");
+    // 10, 20, 40, 80, 160 ms apart, then 320: a handful, never a flood.
+    assert!((2..=8).contains(&failed), "{failed} failed watch events");
+    assembly.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(assembly.public_cell().exit_code(), 0);
 }
 
 /// `fw run` as a child process, its stdout collected as it arrives.
@@ -891,14 +1219,14 @@ impl Fw {
 
     /// Wait until stdout contains `needle` `count` times.
     fn shows(&self, needle: &str, count: usize) -> String {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let output = self.output();
             if output.matches(needle).count() >= count {
                 return output;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "fw never printed {needle:?} x{count}:\n{output}"
             );
             std::thread::sleep(Duration::from_millis(5));
@@ -907,7 +1235,7 @@ impl Fw {
 
     /// Type `stats` until `done` holds of the answer.
     fn stats_until(&mut self, done: impl Fn(&HashMap<String, u64>) -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let seen = self.output().matches("stats conns=").count();
             self.type_line("stats");
@@ -915,7 +1243,7 @@ impl Fw {
             if done(&counters(&output)) {
                 return;
             }
-            assert!(std::time::Instant::now() < deadline, "{output}");
+            assert!(Instant::now() < deadline, "{output}");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -923,13 +1251,13 @@ impl Fw {
     /// Wait for the exit; its code and everything printed.
     fn finish(mut self) -> (Option<i32>, String) {
         drop(self.stdin.take());
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(30);
         let status = loop {
             if let Some(status) = self.child.try_wait().unwrap() {
                 break status;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "fw did not exit:\n{}",
                 self.output()
             );
@@ -941,15 +1269,15 @@ impl Fw {
     }
 }
 
-/// A blocking client: `hello`, PING, half-close, EOF.
+/// A blocking client: `hello`, PING.
 fn blocking_client(port: u16, i: usize) -> std::net::TcpStream {
     use std::io::{Read, Write};
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let mut stream = loop {
         match std::net::TcpStream::connect(("127.0.0.1", port)) {
             Ok(stream) => break stream,
             Err(error) => {
-                assert!(std::time::Instant::now() < deadline, "{error}");
+                assert!(Instant::now() < deadline, "{error}");
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
@@ -969,6 +1297,7 @@ fn blocking_client(port: u16, i: usize) -> std::net::TcpStream {
     stream
 }
 
+/// Half-close, then the kernel's EOF.
 fn finish_client(mut stream: std::net::TcpStream) {
     use std::io::Read;
     stream.shutdown(std::net::Shutdown::Write).unwrap();
@@ -979,14 +1308,15 @@ fn finish_client(mut stream: std::net::TcpStream) {
 
 /// The kernel under the shipped `fw` binary, its console the process's
 /// piped stdin (not a terminal: cooked, so `fw`'s console does the line
-/// handling and the kernel never echoes). Recorded live with clients held
-/// open across a `uuid`; replayed with no stdin and no network; sought to
-/// just before the `uuid` read with `--at`, where the held connections are
-/// reset and a new client is served live.
+/// handling and the kernel never echoes), its stdout `fw`'s own bounded
+/// output. Recorded live with clients held open across a `uuid`; replayed
+/// with no stdin and no network; sought to just before the `uuid` read
+/// with `--at`, where the held connections are reset and a new client is
+/// served live.
 #[test]
 fn fw_runs_records_replays_and_seeks_the_kernel() {
     let dir = guest_dir();
-    std::fs::write(dir.path().join("kernel.json"), ASSEMBLY).unwrap();
+    std::fs::write(dir.path().join("kernel.json"), assembly("")).unwrap();
     std::fs::create_dir(dir.path().join("rec")).unwrap();
     let port = free_port();
     let publish = format!("{port}:{GUEST_PORT}");
@@ -1014,6 +1344,7 @@ fn fw_runs_records_replays_and_seeks_the_kernel() {
     let (code, recorded) = fw.finish();
     assert_eq!(code, Some(0), "{recorded}");
     assert!(!recorded.contains('\r'), "cooked output: {recorded:?}");
+    // The last words, written as the kernel ended, are out before fw is.
     assert!(recorded.contains("kernel: halted"), "{recorded}");
 
     // Replay: no stdin, no network; every operation answered and checked

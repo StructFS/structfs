@@ -242,7 +242,12 @@ the REPL's network mount serves the same at `observe`.
   runtime to run WIT component-model artifacts as blocks (the `fw` CLI
   registers it; the core has zero idea what WIT is).
   `featherweight/guest` is the Rust core-binding SDK, with the reference
-  kv block behind its `reference-guest` feature;
+  kv block behind its `reference-guest` feature and a single-threaded
+  `kernel` example (a TCP server, the console and a timer on one wasm
+  thread). `tests/kernel.rs` builds that example with a nested
+  `cargo build --target wasm32-unknown-unknown`, so `cargo test` in a
+  checkout needs `rustup target add wasm32-unknown-unknown` (the test
+  fails, saying so, without it); the published crate leaves that test out;
   `featherweight/sdk/assemblyscript` is the single-file (~75-line)
   AssemblyScript SDK.
   The `manifest()` export selects the codec before the store bridge exists

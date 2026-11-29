@@ -17,7 +17,7 @@ use structfs_core_store::{
 };
 
 use crate::block::{BlockCell, BlockEvent};
-use crate::console::{Console, TtyMode, MAX_CONSOLE_READ};
+use crate::console::{Console, ConsoleOutput, TtyMode, CONSOLE_BUFFER, MAX_CONSOLE_READ};
 use crate::meta::{Described, Descriptor, MetaLens};
 use crate::spawn::ProcStore;
 use crate::stdio::Stdio;
@@ -91,6 +91,10 @@ pub struct IsoSurface {
     /// Whether the backend has a console: then `stdio/stdin` reads its
     /// lines, and `read iso` lists the section.
     console_attached: bool,
+    /// The bounded standard output `console/tx` writes into, when the
+    /// backend has one (otherwise `tx` writes straight through, always
+    /// with room).
+    output: Option<Arc<ConsoleOutput>>,
     /// Whether this block holds the terminal raw: its run's end lets go
     /// (the terminal is cooked again once no block holds it).
     holding: AtomicBool,
@@ -169,6 +173,9 @@ enum WatchTarget {
     ConsoleReady(Arc<Console>),
     /// `iso/console/tty/size/changed/{rev}`: a size past revision `rev`.
     Resized(Arc<Console>, u64),
+    /// `iso/console/tx/ready`: room in standard output (`None`: an output
+    /// that is never full).
+    OutputRoom(Option<Arc<ConsoleOutput>>),
 }
 
 /// The longest message a failed watch's event carries, in bytes; a
@@ -266,6 +273,12 @@ async fn wait_for(
             Ok(())
         }
         WatchTarget::Resized(console, rev) => console.size_changed(rev).await.map(|_| ()),
+        WatchTarget::OutputRoom(output) => {
+            if let Some(output) = output {
+                output.ready().await;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -429,7 +442,8 @@ fn size_revision(component: &str) -> Result<u64, Error> {
 }
 
 /// What `console/tx` reads as (and the console listing holds).
-const CONSOLE_TX: &str = "write: Bytes or a string to standard output, whole";
+const CONSOLE_TX: &str = "write: Bytes or a string to standard output, whole or unavailable \
+     (overloaded) beyond tx/room; tx/ready parks until it has room (watchable)";
 /// What `console/err` reads as.
 const CONSOLE_ERR: &str = "write: Bytes or a string to standard error, whole";
 
@@ -461,6 +475,7 @@ impl IsoSurface {
             cell: config.cell,
             log: config.log,
             console_attached: attached.is_some(),
+            output: config.stdio.console_output(),
             console: attached.unwrap_or_else(|| Arc::new(Console::null())),
             holding: AtomicBool::new(false),
             stdio: config.stdio,
@@ -563,6 +578,22 @@ impl IsoSurface {
             ]))),
             // Write-only actions read as their description.
             ["tx"] => Some(Value::from(CONSOLE_TX)),
+            ["tx", "room"] => Some(Value::Integer(self.output_room() as i64)),
+            ["tx", "ready"] => {
+                let room = match &self.output {
+                    None => CONSOLE_BUFFER,
+                    Some(output) => tokio::select! {
+                        room = output.ready() => room,
+                        _ = self.cell.cancel.cancelled() => {
+                            return Err(Error::cancelled("console wait interrupted by shutdown"));
+                        }
+                    },
+                };
+                Some(Value::Map(BTreeMap::from([(
+                    "room".to_string(),
+                    Value::Integer(room as i64),
+                )])))
+            }
             ["err"] => Some(Value::from(CONSOLE_ERR)),
             ["rx", max] => {
                 let max = console_read_size(max)?;
@@ -603,10 +634,23 @@ impl IsoSurface {
         })
     }
 
+    /// The bytes a `console/tx` write takes now.
+    fn output_room(&self) -> usize {
+        self.output
+            .as_ref()
+            .map_or(CONSOLE_BUFFER, |output| output.room())
+    }
+
     /// Serve a write beneath `iso/console`.
     fn write_console(&self, rest: &[&str], value: Value) -> Result<(), Error> {
         match rest {
-            ["tx"] => self.stdio.write_out_bytes(&console_bytes(value, "tx")?),
+            ["tx"] => {
+                let bytes = console_bytes(value, "tx")?;
+                match &self.output {
+                    Some(output) => output.try_write(&bytes)?,
+                    None => self.stdio.write_out_bytes(&bytes),
+                }
+            }
             ["err"] => self.stdio.write_err_bytes(&console_bytes(value, "err")?),
             ["tty", "mode"] => self.set_tty_mode(TtyMode::from_value(&value)?)?,
             _ => {
@@ -696,6 +740,10 @@ impl IsoSurface {
             ("console/rx/{max}", true, false, false, true),
             ("console", true, false, false, false),
             ("console/tx", true, true, false, false),
+            // Standard output's room, as a connection's: a count that never
+            // parks, and readiness a watch can wait on.
+            ("console/tx/room", true, false, false, false),
+            ("console/tx/ready", true, false, true, false),
             ("console/err", true, true, false, false),
             ("console/tty", true, false, false, false),
             ("console/tty/mode", true, true, false, false),
@@ -801,6 +849,7 @@ impl IsoSurface {
                 Ok(WatchTarget::After(ms))
             }
             ["iso", "console", "ready"] => Ok(WatchTarget::ConsoleReady(self.console.clone())),
+            ["iso", "console", "tx", "ready"] => Ok(WatchTarget::OutputRoom(self.output.clone())),
             ["iso", "console", "tty", "size", "changed", rev] => Ok(WatchTarget::Resized(
                 self.console.clone(),
                 size_revision(rev)?,

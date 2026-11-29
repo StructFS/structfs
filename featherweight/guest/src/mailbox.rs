@@ -1,19 +1,17 @@
-//! The single-threaded event loop's primitives: the unified mailbox, watches
-//! and non-parking byte I/O
+//! The unified mailbox
 //! ([spec 09](https://github.com/StructFS/structfs/blob/main/isotope/spec/09-posix-closure.md),
-//! *The Unified Mailbox* and *Watches*;
-//! [spec 15](https://github.com/StructFS/structfs/blob/main/isotope/spec/15-network.md)).
+//! *The Unified Mailbox*; [spec 07](https://github.com/StructFS/structfs/blob/main/isotope/spec/07-server-protocol.md)).
 //!
-//! A block that multiplexes many sources on one wasm thread arms a watch
-//! on each source's readiness path ([`arm`]), parks on its mailbox alone
-//! ([`next_event`]), and on each wakeup reads what is ready without parking
-//! ([`read_bytes`] until it answers `None`) — `poll(2)` without threads.
-//! Watches are one-shot: re-arm after each `ready` event.
+//! Everything asynchronous reaches a block here: requests to serve, the
+//! `ready` events of its [`watch`](crate::watch)es, timers, signals and
+//! shutdown. A single-threaded block drains [`pending`] while it has
+//! runnable work and parks on [`next_event`] only when it is idle — the
+//! shape of a kernel's scheduler: run what is runnable, sleep when nothing
+//! is. Every event is an input (spec 12): a replay hands back the recorded
+//! events in their recorded order, empty drains included.
 //!
-//! Everything here is a thin wrapper over [`sdk::read_value`] and
-//! [`sdk::write_value`]: the codec is the one the block's manifest
-//! declares, and it must carry bytes (the tagged JSON, CBOR or FlexBuffers
-//! profiles; plain JSON rejects them).
+//! Thin wrappers over [`sdk::read_value`] and [`sdk::write_value`]: the
+//! codec is the one the block's manifest declares.
 
 use std::collections::BTreeMap;
 
@@ -21,8 +19,11 @@ use structfs_serde_store::{Value, ValueCodec};
 
 use crate::sdk::{self, ValueError};
 
-/// The mailbox every event arrives on.
+/// The mailbox every event arrives on (a read parks).
 pub const MAILBOX: &str = "iso/server/requests";
+
+/// What is queued on the mailbox, taken without parking.
+pub const PENDING: &str = "iso/server/requests/pending";
 
 /// A served operation: a server-protocol request (spec 07).
 #[derive(Clone, Debug, PartialEq)]
@@ -34,7 +35,8 @@ pub struct Request {
     pub path: String,
     /// A write's payload (Null for a read).
     pub data: Value,
-    /// Where the response goes ([`respond`]).
+    /// Where the response goes ([`respond_read`], [`respond_write`],
+    /// [`respond_error`]).
     pub respond_to: String,
 }
 
@@ -48,8 +50,8 @@ pub enum Event {
     /// A request to serve.
     Request(Request),
     /// A watch fired: `path` became ready, or — with `error`, the spec 07
-    /// error map — its read failed (`not_found` when it names nothing) and
-    /// the watch is gone. Either way the watch is spent.
+    /// error map — its read failed (`not_found` when it names nothing).
+    /// Either way the watch is spent. `tag` is the one it was armed with.
     Ready {
         tag: Value,
         path: String,
@@ -105,6 +107,20 @@ impl Event {
             _ => Event::Unknown(Value::Map(map)),
         })
     }
+
+    /// A `ready` or `timer` event's tag, when it is a string.
+    pub fn tag(&self) -> Option<&str> {
+        match self {
+            Event::Ready {
+                tag: Value::String(tag),
+                ..
+            }
+            | Event::Timer {
+                tag: Value::String(tag),
+            } => Some(tag),
+            _ => None,
+        }
+    }
 }
 
 /// Park on the mailbox until the next event.
@@ -112,59 +128,47 @@ pub fn next_event(codec: &ValueCodec) -> Result<Event, ValueError> {
     Event::from_value(sdk::read_value(MAILBOX, codec)?)
 }
 
-/// Arm a one-shot watch on `path` (a blocking, non-consuming read the
-/// store declares watchable, such as `services/network/tcp/ready/wait`,
-/// `iso/console/ready` or `iso/time/after/{ms}`): its `ready` event, tagged
-/// `tag`, arrives on the mailbox. Returns the watch's path
-/// (`iso/watches/{id}`), for [`cancel`].
-pub fn arm(path: &str, tag: &str, codec: &ValueCodec) -> Result<String, ValueError> {
-    let request = Value::Map(BTreeMap::from([
-        ("path".to_string(), Value::from(path)),
-        ("tag".to_string(), Value::from(tag)),
-    ]));
-    sdk::write_value("iso/watches", &request, codec)
-}
-
-/// Cancel a watch [`arm`] returned (idempotent; a firing watch may already
-/// have delivered its event).
-pub fn cancel(watch: &str, codec: &ValueCodec) -> Result<(), ValueError> {
-    sdk::write_value(watch, &Value::Null, codec).map(drop)
-}
-
-/// A non-parking byte read (`rx/{max}` of a connection or the console):
-/// `Some(bytes)`, empty at EOF, or `None` when nothing is there yet.
-pub fn read_bytes(path: &str, codec: &ValueCodec) -> Result<Option<Vec<u8>>, ValueError> {
-    match sdk::read_value(path, codec)? {
-        None => Ok(None),
-        Some(Value::Bytes(bytes)) => Ok(Some(bytes)),
+/// Take every queued event without parking (empty when none is). Shutdown
+/// is never among them: a block learns of it from [`next_event`] (or
+/// `iso/shutdown/requested`), so it parks when idle.
+pub fn pending(codec: &ValueCodec) -> Result<Vec<Event>, ValueError> {
+    match sdk::read_value(PENDING, codec)? {
+        None => Ok(Vec::new()),
+        Some(Value::Array(events)) => events
+            .into_iter()
+            .map(|event| Event::from_value(Some(event)))
+            .collect(),
         Some(other) => Err(ValueError::Protocol(format!(
-            "{path}: expected bytes, read {other:?}"
+            "{PENDING}: expected an array of events, read {other:?}"
         ))),
     }
 }
 
-/// Write `bytes` as Bytes (a connection's `tx`, the console's `tx`/`err`).
-pub fn write_bytes(path: &str, bytes: &[u8], codec: &ValueCodec) -> Result<String, ValueError> {
-    sdk::write_value(path, &Value::Bytes(bytes.to_vec()), codec)
-}
-
-/// Answer a request: a read's value (`None`: absent), or a write's
-/// acknowledgement (pass `None`).
-pub fn respond(
+/// Answer a read request: its value, or `None` for absent.
+pub fn respond_read(
     request: &Request,
     value: Option<Value>,
     codec: &ValueCodec,
 ) -> Result<(), ValueError> {
-    let mut response = BTreeMap::from([("result".to_string(), Value::from("ok"))]);
-    if request.op == "read" {
-        response.insert("present".into(), Value::Bool(value.is_some()));
-        if let Some(value) = value {
-            response.insert("value".into(), value);
-        }
-    } else {
-        response.insert("path".into(), Value::from(request.path.as_str()));
+    let mut response = BTreeMap::from([
+        ("result".to_string(), Value::from("ok")),
+        ("present".to_string(), Value::Bool(value.is_some())),
+    ]);
+    if let Some(value) = value {
+        response.insert("value".into(), value);
     }
     sdk::write_value(&request.respond_to, &Value::Map(response), codec).map(drop)
+}
+
+/// Answer a write request with the path the write resolved to, relative to
+/// the block's store — the written path itself, or the handle a submit
+/// opened (`outstanding/42`).
+pub fn respond_write(request: &Request, path: &str, codec: &ValueCodec) -> Result<(), ValueError> {
+    let response = Value::Map(BTreeMap::from([
+        ("result".to_string(), Value::from("ok")),
+        ("path".to_string(), Value::from(path)),
+    ]));
+    sdk::write_value(&request.respond_to, &response, codec).map(drop)
 }
 
 /// The spec 07 error `type` a spec 11 status (an [`sdk::status`] code)
@@ -188,25 +192,30 @@ pub fn wire_type(status: i32) -> &'static str {
 }
 
 /// Answer a request with an error of `status` (an [`sdk::status`] code,
-/// sent as its [`wire_type`]), so the caller sees that typed error.
+/// sent as its [`wire_type`]), so the caller sees that typed error. A
+/// `NOT_FOUND` names the request's path, as the caller's typed error
+/// carries it.
 pub fn respond_error(
     request: &Request,
     status: i32,
     message: &str,
     codec: &ValueCodec,
 ) -> Result<(), ValueError> {
-    use crate::sdk::status::{DEADLINE_EXCEEDED, OVERLOADED};
-    let error = Value::Map(BTreeMap::from([
+    use crate::sdk::status::{DEADLINE_EXCEEDED, NOT_FOUND, OVERLOADED};
+    let mut error = BTreeMap::from([
         ("type".to_string(), Value::from(wire_type(status))),
         ("message".to_string(), Value::from(message)),
         (
             "retryable".to_string(),
             Value::Bool(matches!(status, OVERLOADED | DEADLINE_EXCEEDED)),
         ),
-    ]));
+    ]);
+    if status == NOT_FOUND {
+        error.insert("path".to_string(), Value::from(request.path.as_str()));
+    }
     let response = Value::Map(BTreeMap::from([
         ("result".to_string(), Value::from("error")),
-        ("error".to_string(), error),
+        ("error".to_string(), Value::Map(error)),
     ]));
     sdk::write_value(&request.respond_to, &response, codec).map(drop)
 }
@@ -278,27 +287,33 @@ mod tests {
             Event::from_value(Some(Value::Null)).unwrap(),
             Event::Shutdown
         );
+        let ready = Event::from_value(map([
+            ("op", Value::from("ready")),
+            ("tag", Value::from("net")),
+            ("path", Value::from("services/network/tcp/ready/wait")),
+        ]))
+        .unwrap();
         assert_eq!(
-            Event::from_value(map([
-                ("op", Value::from("ready")),
-                ("tag", Value::from("net")),
-                ("path", Value::from("services/network/tcp/ready/wait")),
-            ]))
-            .unwrap(),
+            ready,
             Event::Ready {
                 tag: Value::from("net"),
                 path: "services/network/tcp/ready/wait".into(),
                 error: None
             }
         );
+        assert_eq!(ready.tag(), Some("net"));
         assert!(matches!(
             Event::from_value(map([
                 ("op", Value::from("ready")),
-                ("tag", Value::from("x")),
+                ("tag", Value::from(7i64)),
                 ("error", map([("type", Value::from("not_found"))]).unwrap()),
             ]))
             .unwrap(),
-            Event::Ready { error: Some(_), .. }
+            Event::Ready {
+                error: Some(_),
+                tag: Value::Integer(7),
+                ..
+            }
         ));
         let Event::Request(request) = Event::from_value(map([
             ("op", Value::from("read")),
@@ -314,21 +329,19 @@ mod tests {
         );
         // A request must say where its answer goes.
         assert!(Event::from_value(map([("op", Value::from("write"))])).is_err());
-        assert_eq!(
-            Event::from_value(map([
-                ("op", Value::from("timer")),
-                ("tag", Value::from("t"))
-            ]))
-            .unwrap(),
-            Event::Timer {
-                tag: Value::from("t")
-            }
-        );
-        assert!(matches!(
-            Event::from_value(map([("op", Value::from("signal")), ("signal", Value::from("usr1"))]))
-                .unwrap(),
-            Event::Signal { name, .. } if name == "usr1"
-        ));
+        let timer = Event::from_value(map([
+            ("op", Value::from("timer")),
+            ("tag", Value::from("t")),
+        ]))
+        .unwrap();
+        assert_eq!(timer.tag(), Some("t"));
+        let signal = Event::from_value(map([
+            ("op", Value::from("signal")),
+            ("signal", Value::from("usr1")),
+        ]))
+        .unwrap();
+        assert!(matches!(&signal, Event::Signal { name, .. } if name == "usr1"));
+        assert_eq!(signal.tag(), None);
         assert!(matches!(
             Event::from_value(map([("op", Value::from("novel"))])).unwrap(),
             Event::Unknown(_)

@@ -180,6 +180,43 @@ impl NativeBlock for Rearmer {
     }
 }
 
+/// Writes standard output faster than it drains, never parked by it: 16
+/// KiB chunks until `tx` answers `Overloaded`, then the room, then a watch
+/// on `tx/ready` and the mailbox — and the rest once there is room.
+struct Flooder {
+    seen: Seen,
+}
+
+impl NativeBlock for Flooder {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        let seen = &self.seen;
+        note(seen, format!("room {:?}", read(ns, "iso/console/tx/room")?));
+        let chunk = Value::Bytes(vec![b'.'; 16 * 1024]);
+        let mut written = 0;
+        let refused = loop {
+            match write(ns, "iso/console/tx", chunk.clone()) {
+                Ok(_) => written += 1,
+                Err(error) => break error,
+            }
+        };
+        note(
+            seen,
+            format!(
+                "wrote {written} then {}",
+                featherweight_runtime::ErrorKind::of(&refused).label()
+            ),
+        );
+        note(seen, format!("room {:?}", read(ns, "iso/console/tx/room")?));
+        arm(ns, "iso/console/tx/ready", "out")?;
+        note(seen, "parked");
+        let event = read(ns, "iso/server/requests")?.unwrap();
+        note(seen, format!("woke {:?}", event.get(&at("tag"))));
+        write(ns, "iso/console/tx", chunk)?;
+        note(seen, "wrote the rest");
+        Ok(())
+    }
+}
+
 /// Holds the terminal raw, then serves until shut down.
 struct RawServer;
 
@@ -247,6 +284,15 @@ fn runtime(seen: &Seen, mode: TranscriptMode, stdio: Option<ScriptedStdio>) -> R
         "rawclient",
         Arc::new(move || {
             Box::new(RawClient {
+                seen: noted.clone(),
+            }) as Box<dyn NativeBlock>
+        }),
+    );
+    let noted = seen.clone();
+    config.register_builtin(
+        "flooder",
+        Arc::new(move || {
+            Box::new(Flooder {
                 seen: noted.clone(),
             }) as Box<dyn NativeBlock>
         }),
@@ -528,4 +574,59 @@ async fn blocks_sharing_a_terminal_keep_it_raw_until_the_last_lets_go() {
         ["mode Some(String(\"raw\"))".to_string()]
     );
     assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+}
+
+const FLOODING: &str =
+    r#"{"assembly": "flooding", "blocks": {"f": "builtin:flooder"}, "public": "f"}"#;
+
+/// Standard output is bounded like a connection's transmit: behind a
+/// stalled terminal `console/tx` answers `Overloaded` (whole chunks only),
+/// `tx/room` says what fits, and a watch on `tx/ready` wakes the block once
+/// the output drains — nothing parks it. The run replays as recorded, with
+/// no console at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_stdout_refuses_tx_and_its_readiness_wakes_the_block() {
+    let provider = transcripts();
+    let stdio = ScriptedStdio::interactive();
+    stdio.stall_output();
+    let seen: Seen = Arc::default();
+    let rt = runtime(
+        &seen,
+        TranscriptMode::Record(provider.clone()),
+        Some(stdio.clone()),
+    );
+    let run = tokio::spawn({
+        let seen = seen.clone();
+        async move { finish(rt, FLOODING, HashMap::new(), &seen).await }
+    });
+    until(&seen, "parked").await;
+    // Parked on its mailbox, not on the output.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!seen.lock().unwrap().iter().any(|n| n.starts_with("woke")));
+    assert_eq!(stdio.output(), "");
+    stdio.resume_output();
+    run.await.unwrap();
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(
+        recorded,
+        [
+            "room Some(Integer(65536))",
+            "wrote 4 then overloaded",
+            "room Some(Integer(0))",
+            "parked",
+            "woke Some(String(\"out\"))",
+            "wrote the rest",
+        ]
+    );
+    assert_eq!(stdio.output().len(), 5 * 16 * 1024);
+
+    let replayed: Seen = Arc::default();
+    finish(
+        runtime(&replayed, TranscriptMode::Replay(provider), None),
+        FLOODING,
+        HashMap::new(),
+        &replayed,
+    )
+    .await;
+    assert_eq!(*replayed.lock().unwrap(), recorded);
 }

@@ -173,6 +173,9 @@ struct Modes {
 /// set `iso/console/tty/mode` raw restores it when its run ends, and this
 /// catches whatever did not end before the process does.
 fn exit(code: i32) -> ! {
+    // Blocks' standard output is written by a thread of its own: let it
+    // finish (bounded, should nobody read it) before the process ends.
+    featherweight_runtime::console::flush_host_output(Duration::from_secs(5));
     featherweight_runtime::restore_host_terminal();
     std::process::exit(code);
 }

@@ -559,6 +559,230 @@ impl Console {
     }
 }
 
+/// Where a [`ConsoleOutput`] delivers bytes synchronously (a scripted
+/// console's capture); without one, a writer thread drains it.
+type OutputSink = Box<dyn Fn(&[u8]) + Send + Sync>;
+
+struct OutState {
+    queue: VecDeque<u8>,
+    /// Bytes a writer took and has not finished writing: still not room.
+    in_flight: usize,
+    /// Delivery paused ([`ConsoleOutput::hold`]): writes queue.
+    held: bool,
+}
+
+/// A console's output, bounded like a network connection's transmit
+/// (spec 09, *Console*): `iso/console/tx` moves a whole chunk or answers
+/// `Overloaded`, `tx/room` says how much fits, and `tx/ready` parks until
+/// something does — so a single-threaded block is never parked by a slow
+/// standard output. A chunk always fits an empty queue, however long.
+///
+/// Bytes leave through a sink, synchronously ([`Self::with_sink`]), or
+/// through a writer thread ([`Self::take_blocking`] and
+/// [`Self::written`]). Ordered writes that may park — `iso/stdio/stdout` —
+/// go through the same queue ([`Self::write_blocking`]), so the two never
+/// reorder.
+pub struct ConsoleOutput {
+    state: Mutex<OutState>,
+    capacity: usize,
+    sink: Option<OutputSink>,
+    /// Wakes async waiters for room.
+    gate: Gate,
+    /// Wakes the writer, blocking writers and drain waiters.
+    changed: Condvar,
+}
+
+impl ConsoleOutput {
+    fn build(capacity: usize, sink: Option<OutputSink>) -> Self {
+        Self {
+            state: Mutex::new(OutState {
+                queue: VecDeque::new(),
+                in_flight: 0,
+                held: false,
+            }),
+            capacity: capacity.max(1),
+            sink,
+            gate: Gate::new(),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// An output of `capacity` bytes drained by a writer thread.
+    pub fn new(capacity: usize) -> Self {
+        Self::build(capacity, None)
+    }
+
+    /// An output of `capacity` bytes that delivers to `sink` as it is
+    /// written, unless [`held`](Self::hold).
+    pub fn with_sink(capacity: usize, sink: impl Fn(&[u8]) + Send + Sync + 'static) -> Self {
+        Self::build(capacity, Some(Box::new(sink)))
+    }
+
+    /// The most a chunk may be and still fit an output with room to spare.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn room_in(&self, state: &OutState) -> usize {
+        self.capacity
+            .saturating_sub(state.queue.len() + state.in_flight)
+    }
+
+    /// The bytes a write takes now.
+    pub fn room(&self) -> usize {
+        self.room_in(&lock(&self.state))
+    }
+
+    /// Whether `bytes` fits now: within the room, or into an empty output.
+    fn fits(&self, state: &OutState, bytes: &[u8]) -> bool {
+        bytes.len() <= self.room_in(state) || (state.queue.is_empty() && state.in_flight == 0)
+    }
+
+    /// Queue (or deliver) `bytes`, which fit.
+    fn put(&self, mut state: MutexGuard<'_, OutState>, bytes: &[u8]) {
+        match &self.sink {
+            Some(sink) if !state.held => sink(bytes),
+            _ => {
+                state.queue.extend(bytes);
+                drop(state);
+                self.changed.notify_all();
+            }
+        }
+    }
+
+    /// Move the whole of `bytes`, or nothing: `Overloaded` when it does not
+    /// fit the room. An empty write moves nothing and succeeds.
+    pub fn try_write(&self, bytes: &[u8]) -> Result<(), Error> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let state = lock(&self.state);
+        if !self.fits(&state, bytes) {
+            return Err(Error::overloaded(format!(
+                "console/tx: {} bytes do not fit the room of {} (read tx/room, or wait on tx/ready)",
+                bytes.len(),
+                self.room_in(&state)
+            )));
+        }
+        self.put(state, bytes);
+        Ok(())
+    }
+
+    /// Move all of `bytes`, parking the calling thread for room as needed.
+    pub fn write_blocking(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        while !self.fits(&state, bytes) {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        self.put(state, bytes);
+    }
+
+    /// Park until a write would move something; the room then.
+    pub async fn ready(&self) -> usize {
+        self.gate
+            .wait_until(|| {
+                let state = lock(&self.state);
+                let room = self.room_in(&state);
+                (room > 0 || (state.queue.is_empty() && state.in_flight == 0))
+                    .then_some(room.max(1))
+            })
+            .await
+    }
+
+    /// Writer side: park until there are bytes (and delivery is not held),
+    /// and take them; report them [`written`](Self::written) once out.
+    pub fn take_blocking(&self) -> Vec<u8> {
+        let mut state = lock(&self.state);
+        while state.queue.is_empty() || state.held {
+            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+        let bytes: Vec<u8> = state.queue.drain(..).collect();
+        state.in_flight += bytes.len();
+        bytes
+    }
+
+    /// Writer side: `count` bytes taken are out; their room is free.
+    pub fn written(&self, count: usize) {
+        let mut state = lock(&self.state);
+        state.in_flight = state.in_flight.saturating_sub(count);
+        drop(state);
+        self.changed.notify_all();
+        self.gate.notify();
+    }
+
+    /// Pause (`true`) or resume delivery: while held, writes queue and the
+    /// room shrinks, as behind a slow terminal. Resuming a sink output
+    /// delivers what queued.
+    pub fn hold(&self, held: bool) {
+        let mut state = lock(&self.state);
+        state.held = held;
+        if !held {
+            if let Some(sink) = &self.sink {
+                let queued: Vec<u8> = state.queue.drain(..).collect();
+                if !queued.is_empty() {
+                    sink(&queued);
+                }
+            }
+        }
+        drop(state);
+        self.changed.notify_all();
+        self.gate.notify();
+    }
+
+    /// Park until everything written is out, at most `timeout`; whether it
+    /// all went.
+    pub fn drain(&self, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut state = lock(&self.state);
+        while !(state.queue.is_empty() && state.in_flight == 0) {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        true
+    }
+}
+
+static HOST_OUT: OnceLock<Arc<ConsoleOutput>> = OnceLock::new();
+
+/// The host process's standard output, bounded: written by one
+/// `fw-stdout` thread, started on first use.
+pub(crate) fn host_output() -> Arc<ConsoleOutput> {
+    HOST_OUT
+        .get_or_init(|| {
+            let output = Arc::new(ConsoleOutput::new(CONSOLE_BUFFER));
+            let writer = output.clone();
+            let _ = std::thread::Builder::new()
+                .name("fw-stdout".into())
+                .spawn(move || loop {
+                    let bytes = writer.take_blocking();
+                    let mut stdout = std::io::stdout();
+                    // A failed terminal write is not the block's concern.
+                    let _ = std::io::Write::write_all(&mut stdout, &bytes);
+                    let _ = std::io::Write::flush(&mut stdout);
+                    writer.written(bytes.len());
+                });
+            output
+        })
+        .clone()
+}
+
+/// Wait (at most `timeout`) until everything blocks wrote to the host's
+/// standard output is out; whether it all went. The `fw` CLI calls this
+/// before it exits, as the output is written by a thread of its own.
+pub fn flush_host_output(timeout: Duration) -> bool {
+    HOST_OUT.get().is_none_or(|output| output.drain(timeout))
+}
+
 static HOST: OnceLock<Arc<Console>> = OnceLock::new();
 
 /// The host process's terminal: the console every `stdio: host` block
@@ -814,6 +1038,89 @@ impl Terminal for ScriptedTerminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn captured() -> (Arc<Mutex<Vec<u8>>>, ConsoleOutput) {
+        let seen: Arc<Mutex<Vec<u8>>> = Arc::default();
+        let sink = seen.clone();
+        let output = ConsoleOutput::with_sink(8, move |bytes| {
+            sink.lock().unwrap().extend_from_slice(bytes)
+        });
+        (seen, output)
+    }
+
+    /// Output moves whole chunks or answers `Overloaded`: within the room,
+    /// or any length into an empty queue; held, it queues and its room
+    /// shrinks, and resuming delivers in order.
+    #[test]
+    fn output_moves_whole_chunks_within_its_room() {
+        let (seen, output) = captured();
+        assert_eq!((output.capacity(), output.room()), (8, 8));
+        output.try_write(b"").unwrap();
+        output.try_write(b"flowing").unwrap();
+        assert_eq!(*seen.lock().unwrap(), b"flowing");
+        output.hold(true);
+        // Longer than the whole queue, into an empty one: it fits.
+        output.try_write(b"0123456789").unwrap();
+        assert_eq!(output.room(), 0);
+        let refused = output.try_write(b"x").unwrap_err();
+        assert!(matches!(refused, Error::Overloaded { .. }), "{refused}");
+        assert_eq!(*seen.lock().unwrap(), b"flowing");
+        output.hold(false);
+        assert_eq!(*seen.lock().unwrap(), b"flowing0123456789");
+        assert_eq!(output.room(), 8);
+        output.hold(true);
+        output.try_write(b"abc").unwrap();
+        assert_eq!(output.room(), 5);
+        assert!(output.try_write(b"defghi").is_err());
+        output.try_write(b"defgh").unwrap();
+        assert!(!output.drain(Duration::from_millis(1)));
+        output.hold(false);
+        assert!(output.drain(Duration::from_millis(1)));
+        assert_eq!(&seen.lock().unwrap()[17..], b"abcdefgh");
+    }
+
+    /// A writer thread drains an output without a sink: room comes back
+    /// only once a chunk is written, `ready` parks until then, and a
+    /// blocking write waits its turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_writer_thread_frees_room_as_it_writes() {
+        let output = Arc::new(ConsoleOutput::new(4));
+        output.try_write(b"abcd").unwrap();
+        assert_eq!(output.room(), 0);
+        let writer = output.clone();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            while got.len() < 6 {
+                let bytes = writer.take_blocking();
+                wait.recv().unwrap();
+                got.extend_from_slice(&bytes);
+                writer.written(bytes.len());
+            }
+            got
+        });
+        // Taken but not written: still no room.
+        let ready = tokio::spawn({
+            let output = output.clone();
+            async move { output.ready().await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!ready.is_finished());
+        assert_eq!(output.room(), 0);
+        go.send(()).unwrap();
+        assert_eq!(ready.await.unwrap(), 4);
+        let blocking = {
+            let output = output.clone();
+            std::thread::spawn(move || output.write_blocking(b"ef"))
+        };
+        go.send(()).unwrap();
+        blocking.join().unwrap();
+        assert_eq!(thread.join().unwrap(), b"abcdef");
+        assert!(output.drain(Duration::from_secs(1)));
+        // Nothing queued: ready answers at once.
+        assert_eq!(output.ready().await, 4);
+        output.write_blocking(b"");
+    }
 
     #[test]
     fn bytes_and_lines_share_one_queue_in_order() {
