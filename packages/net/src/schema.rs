@@ -210,6 +210,24 @@ impl AddressClass {
     }
 }
 
+/// The IPv4 address an IPv6 one embeds, in the forms that route to it:
+/// IPv4-mapped and -compatible, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`)
+/// and 6to4 (`2002::/16`).
+#[cfg_attr(not(feature = "edge"), allow(dead_code))]
+pub(crate) fn embedded_v4(ip: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = ip.segments();
+    let pair = |hi: u16, lo: u16| {
+        std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+    };
+    if let Some(v4) = ip.to_ipv4() {
+        return Some(v4);
+    }
+    if (s[0], s[1]) == (0x64, 0xff9b) && (s[2..6] == [0; 4] || s[2] == 1) {
+        return Some(pair(s[6], s[7]));
+    }
+    (s[0] == 0x2002).then(|| pair(s[1], s[2]))
+}
+
 fn v4_class(ip: std::net::Ipv4Addr) -> AddressClass {
     let [a, b, c, d] = ip.octets();
     let in_net = |net: [u8; 4], prefix: u32| {
@@ -586,14 +604,14 @@ impl SendRequest {
 
 /// The connection options: `(key, accepted values, default)`.
 ///
-/// `nodelay` and `keepalive` are booleans, `rcvbuf` and `sndbuf` positive
-/// byte counts, `linger` Null (off) or seconds in `0..=`[`MAX_LINGER`]. Any
+/// `nodelay` and `keepalive` are booleans, `rcvbuf` and `sndbuf` byte
+/// counts in `1..=`[`MAX_SOCKET_BUFFER`], `linger` Null (off) or seconds in `0..=`[`MAX_LINGER`]. Any
 /// other key is `InvalidArgument`, as is a value of the wrong shape.
 pub const OPTIONS: [(&str, &str); 5] = [
     ("nodelay", "boolean: disable Nagle's algorithm"),
     ("keepalive", "boolean: send keepalive probes"),
-    ("rcvbuf", "positive integer: receive buffer bytes"),
-    ("sndbuf", "positive integer: send buffer bytes"),
+    ("rcvbuf", "integer in 1..=4194304: receive buffer bytes"),
+    ("sndbuf", "integer in 1..=4194304: send buffer bytes"),
     (
         "linger",
         "null or an integer in 0..=5: seconds close may linger",
@@ -603,6 +621,11 @@ pub const OPTIONS: [(&str, &str); 5] = [
 /// The longest `linger` an option may ask for, in seconds: a lingering
 /// close holds a host thread for up to this long.
 pub const MAX_LINGER: u64 = 5;
+
+/// The largest `rcvbuf` or `sndbuf` an option may ask for, in bytes (4
+/// MiB): kernel buffers are the host's memory, charged to the view's
+/// buffer budget.
+pub const MAX_SOCKET_BUFFER: u64 = 4 << 20;
 
 /// The options a connection starts with.
 pub(crate) fn default_options() -> BTreeMap<String, Value> {
@@ -624,7 +647,10 @@ pub(crate) fn check_option(key: &str, value: &Value) -> Result<Value, Error> {
             _ => Err(bad()),
         },
         "rcvbuf" | "sndbuf" => match unsigned_of(Some(value), key) {
-            Ok(Some(n)) if n > 0 => Ok(Value::Integer(i64::try_from(n).map_err(|_| bad())?)),
+            Ok(Some(n)) if n > 0 && n <= MAX_SOCKET_BUFFER => Ok(Value::Integer(n as i64)),
+            Ok(Some(n)) if n > 0 => Err(Error::invalid_argument(format!(
+                "{key} of {n} bytes is beyond the cap of {MAX_SOCKET_BUFFER}"
+            ))),
             _ => Err(bad()),
         },
         "linger" => match value {
@@ -1781,6 +1807,13 @@ mod tests {
             ("nodelay", Value::Bool(true), Value::from(1i64)),
             ("keepalive", Value::Bool(false), Value::Null),
             ("rcvbuf", Value::Unsigned(1), Value::from(0i64)),
+            // Kernel buffers are capped too.
+            (
+                "rcvbuf",
+                Value::from(4i64 << 20),
+                Value::from((4i64 << 20) + 1),
+            ),
+            ("sndbuf", Value::from(4i64 << 20), Value::Unsigned(u64::MAX)),
             ("sndbuf", Value::from(9i64), Value::from(-1i64)),
             ("linger", Value::Null, Value::from("x")),
             ("linger", Value::from(0i64), Value::Bool(true)),

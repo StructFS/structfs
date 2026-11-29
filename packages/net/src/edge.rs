@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::runtime::Handle;
 
 use crate::cells::{Conn, Control, Datagram, Incoming, Listener, Reason, Sender, Socket};
-use crate::engine::{engine_store, Backend, Engine, Limits};
+use crate::engine::{engine_store, Backend, BufferBudget, Engine, Limits};
 use crate::schema::{interface, BindRequest, ConnectRequest, Endpoint, ListenRequest};
 
 /// How long an accept or receive loop backs off after a socket error.
@@ -63,6 +63,29 @@ pub struct EdgeConfig {
     /// every edge given it, fair between them. The default is the
     /// process-wide [`LookupPool::shared`].
     pub lookup_pool: LookupPool,
+    /// The edge's account in its lookup pool (`None`: one of its own).
+    /// Edges under one key share a share: a restarted guest's new edge
+    /// counts what its last one left running.
+    pub lookup_key: Option<String>,
+    /// The buffer budget the edge charges (`None`: its own of
+    /// [`Limits::buffer_bytes`]); share one across a guest's layers.
+    pub buffer_budget: Option<BufferBudget>,
+    /// Resolves names in place of the host resolver (tests).
+    pub(crate) resolver_double: Option<ResolverDouble>,
+}
+
+/// A stand-in for the host resolver: called on a blocking thread, as
+/// `getaddrinfo` is.
+#[derive(Clone)]
+#[allow(clippy::type_complexity)]
+pub(crate) struct ResolverDouble(
+    pub(crate) Arc<dyn Fn(&str) -> io::Result<Vec<SocketAddr>> + Send + Sync>,
+);
+
+impl std::fmt::Debug for ResolverDouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResolverDouble")
+    }
 }
 
 impl Default for EdgeConfig {
@@ -78,6 +101,9 @@ impl Default for EdgeConfig {
             host_addrs: BTreeSet::new(),
             close_drain: Duration::from_secs(10),
             lookup_pool: LookupPool::shared(),
+            lookup_key: None,
+            buffer_budget: None,
+            resolver_double: None,
         }
     }
 }
@@ -108,6 +134,18 @@ impl EdgeConfig {
     #[must_use]
     pub fn with_lookup_pool(mut self, pool: LookupPool) -> Self {
         self.lookup_pool = pool;
+        self
+    }
+    /// Account the edge's lookups under `key` ([`lookup_key`](Self::lookup_key)).
+    #[must_use]
+    pub fn with_lookup_key(mut self, key: impl Into<String>) -> Self {
+        self.lookup_key = Some(key.into());
+        self
+    }
+    /// Charge buffers to `budget` ([`buffer_budget`](Self::buffer_budget)).
+    #[must_use]
+    pub fn with_buffer_budget(mut self, budget: BufferBudget) -> Self {
+        self.buffer_budget = Some(budget);
         self
     }
     /// Set [`close_drain`](Self::close_drain).
@@ -195,29 +233,46 @@ impl Edge {
     /// An edge configured by `config`.
     pub fn with_config(runtime: Handle, config: EdgeConfig) -> Self {
         let limits = config.limits.clone();
+        let key = config
+            .lookup_key
+            .clone()
+            .unwrap_or_else(|| format!("edge-{}", NEXT_VIEW.fetch_add(1, Ordering::Relaxed)));
         let resolver = Arc::new(Resolver {
             runtime: runtime.clone(),
             names: config.names.clone(),
             timeout: config.resolve_timeout,
             pool: config.lookup_pool.clone(),
-            view: NEXT_VIEW.fetch_add(1, Ordering::Relaxed),
+            _registration: config.lookup_pool.register(&key),
+            key,
             budget: limits.lookups,
+            double: config.resolver_double.clone(),
             state: Mutex::default(),
         });
-        let host = Arc::new(HostAddrs {
-            enabled: !config.host_loopback,
-            admitted: config.host_addrs.clone(),
-            seen: Mutex::default(),
+        let host = Arc::new(HostAddrs::new(
+            !config.host_loopback,
+            config.host_addrs.clone(),
+        ));
+        let closing = Arc::new(Closing {
+            draining: AtomicUsize::new(0),
+            lingering: AtomicUsize::new(0),
+            draining_limit: limits.draining,
+            lingering_limit: limits.lingering,
         });
+        let budget = config
+            .buffer_budget
+            .clone()
+            .unwrap_or_else(|| BufferBudget::new(limits.buffer_bytes));
         Self {
-            engine: Engine::new(
+            engine: Engine::with_budget(
                 EdgeBackend {
                     runtime,
                     config,
                     resolver,
                     host,
+                    closing,
                 },
                 limits,
+                budget,
             ),
         }
     }
@@ -230,19 +285,95 @@ struct EdgeBackend {
     config: EdgeConfig,
     resolver: Arc<Resolver>,
     host: Arc<HostAddrs>,
+    closing: Arc<Closing>,
 }
 
-/// Each edge's view id in a [`LookupPool`].
+/// Connections a process's edges flush after close at once, all views
+/// together; beyond it a close is abortive.
+const DRAINING_CAP: usize = 1024;
+/// Lingering closes a process's edges run on blocking threads at once;
+/// beyond it a close is abortive (linger 0).
+const LINGERING_CAP: usize = 64;
+static DRAINING: AtomicUsize = AtomicUsize::new(0);
+static LINGERING: AtomicUsize = AtomicUsize::new(0);
+
+/// A view's closes still running: connections flushing to their peers and
+/// lingering closes, each bounded per view ([`Limits::draining`],
+/// [`Limits::lingering`]) and per process.
+struct Closing {
+    draining: AtomicUsize,
+    lingering: AtomicUsize,
+    draining_limit: usize,
+    lingering_limit: usize,
+}
+
+/// A place among a view's and the process's closes; freed on drop.
+struct CloseSlot {
+    view: Arc<Closing>,
+    draining: bool,
+}
+
+impl Closing {
+    fn take(self: &Arc<Self>, draining: bool) -> Option<CloseSlot> {
+        let (view, limit, global, cap) = if draining {
+            (&self.draining, self.draining_limit, &DRAINING, DRAINING_CAP)
+        } else {
+            (
+                &self.lingering,
+                self.lingering_limit,
+                &LINGERING,
+                LINGERING_CAP,
+            )
+        };
+        if view.fetch_add(1, Ordering::SeqCst) >= limit {
+            view.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        if global.fetch_add(1, Ordering::SeqCst) >= cap {
+            global.fetch_sub(1, Ordering::SeqCst);
+            view.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(CloseSlot {
+            view: self.clone(),
+            draining,
+        })
+    }
+}
+
+impl Drop for CloseSlot {
+    fn drop(&mut self) {
+        let (view, global) = if self.draining {
+            (&self.view.draining, &DRAINING)
+        } else {
+            (&self.view.lingering, &LINGERING)
+        };
+        view.fetch_sub(1, Ordering::SeqCst);
+        global.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Each edge's default key in a [`LookupPool`].
 static NEXT_VIEW: AtomicU64 = AtomicU64::new(0);
 
 // ── Lookup pool ─────────────────────────────────────────────────────
 
 /// A bounded pool of concurrent host name lookups, shared by the edges
-/// given it and fair between them: a lookup holds a slot (and a blocking
-/// thread) until the host resolver returns, one edge holds at most
-/// `per_view` slots at once, and a freed slot goes to the edges waiting
-/// round-robin. So one guest's lookup flood queues behind its own share
-/// and never starves another's lookups, nor the runtime's blocking pool.
+/// given it and fair between them. A lookup holds a slot (and a blocking
+/// thread) until the host resolver returns. Each edge is accounted by its
+/// key ([`EdgeConfig::with_lookup_key`]: `fw` keys a block's edge by the
+/// block's path, so a restarted block's view shares the account of
+/// lookups its last view left running):
+///
+/// - one key holds at most `per_view` slots at once;
+/// - every live key (an edge holding it) has one slot reserved: a key
+///   already holding slots takes another only while a slot stays free for
+///   each live key holding none, so hostile edges share what is left
+///   after the reservations and an idle edge's first lookup runs at once;
+/// - a freed slot goes to the keys waiting round-robin.
+///
+/// So one guest's lookup flood queues behind its own share and never
+/// starves another's lookups, nor the runtime's blocking pool.
 ///
 /// Clones share the pool.
 #[derive(Clone)]
@@ -257,23 +388,89 @@ struct PoolInner {
 #[derive(Default)]
 struct PoolState {
     running: usize,
-    held: HashMap<u64, usize>,
-    waiting: BTreeMap<u64, VecDeque<tokio::sync::oneshot::Sender<Permit>>>,
-    /// The view served last, for round-robin.
-    cursor: u64,
+    /// Slots held, by key.
+    held: HashMap<String, usize>,
+    /// Edges alive, by key.
+    live: HashMap<String, usize>,
+    waiting: BTreeMap<String, VecDeque<tokio::sync::oneshot::Sender<Permit>>>,
+    /// The key served last, for round-robin.
+    cursor: String,
+}
+
+impl PoolState {
+    fn held(&self, key: &str) -> usize {
+        self.held.get(key).copied().unwrap_or(0)
+    }
+
+    /// Whether `key` may take a slot now: one is free, its share has room,
+    /// and — beyond its first — a slot stays free for every other live key
+    /// holding none.
+    fn may_take(&self, key: &str, capacity: usize, per_view: usize) -> bool {
+        let held = self.held(key);
+        if self.running >= capacity || held >= per_view {
+            return false;
+        }
+        if held == 0 {
+            return true;
+        }
+        let reserved = self
+            .live
+            .keys()
+            .filter(|other| other.as_str() != key && self.held(other) == 0)
+            .count();
+        self.running + 1 + reserved <= capacity
+    }
+
+    fn take(&mut self, key: &str) {
+        self.running += 1;
+        *self.held.entry(key.to_string()).or_default() += 1;
+    }
+
+    fn give_back(&mut self, key: &str) {
+        self.running = self.running.saturating_sub(1);
+        if let Some(held) = self.held.get_mut(key) {
+            *held = held.saturating_sub(1);
+            if *held == 0 {
+                self.held.remove(key);
+            }
+        }
+    }
 }
 
 /// A slot of a [`LookupPool`]; dropping it frees the slot.
 struct Permit {
     pool: LookupPool,
-    view: u64,
+    key: String,
     live: bool,
+}
+
+/// An edge's presence in a [`LookupPool`] under its key: while it lives,
+/// the key has a slot reserved.
+struct Registration {
+    pool: LookupPool,
+    key: String,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        {
+            let mut state = self.pool.lock();
+            if let Some(live) = state.live.get_mut(&self.key) {
+                *live -= 1;
+                if *live == 0 {
+                    state.live.remove(&self.key);
+                }
+            }
+        }
+        // A reservation freed may let another key take a slot.
+        self.pool.dispatch();
+    }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
         if self.live {
-            self.pool.release(self.view);
+            self.pool.release(&self.key);
         }
     }
 }
@@ -315,27 +512,44 @@ impl LookupPool {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A slot for `view`: at once when it has room and nothing of `view`'s
-    /// waits, else when one is handed to it.
-    async fn acquire(&self, view: u64) -> Permit {
+    /// How many slots one key may hold at once.
+    pub fn per_view(&self) -> usize {
+        self.0.per_view
+    }
+
+    /// Mark an edge under `key` alive (a slot reserved for it) until the
+    /// registration drops.
+    fn register(&self, key: &str) -> Registration {
+        *self.lock().live.entry(key.to_string()).or_default() += 1;
+        Registration {
+            pool: self.clone(),
+            key: key.to_string(),
+        }
+    }
+
+    /// A slot for `key`: at once when it may take one and nothing of its
+    /// own waits, else when one is handed to it.
+    async fn acquire(&self, key: &str) -> Permit {
         let waiting = {
             let mut state = self.lock();
-            let held = state.held.get(&view).copied().unwrap_or(0);
-            let queued = state.waiting.get(&view).is_some_and(|q| !q.is_empty());
-            if !queued && state.running < self.0.capacity && held < self.0.per_view {
-                state.running += 1;
-                *state.held.entry(view).or_default() += 1;
+            let queued = state.waiting.get(key).is_some_and(|q| !q.is_empty());
+            if !queued && state.may_take(key, self.0.capacity, self.0.per_view) {
+                state.take(key);
                 None
             } else {
                 let (send, receive) = tokio::sync::oneshot::channel();
-                state.waiting.entry(view).or_default().push_back(send);
+                state
+                    .waiting
+                    .entry(key.to_string())
+                    .or_default()
+                    .push_back(send);
                 Some(receive)
             }
         };
         match waiting {
             None => Permit {
                 pool: self.clone(),
-                view,
+                key: key.to_string(),
                 live: true,
             },
             // The pool outlives every waiter it holds a sender for.
@@ -346,73 +560,54 @@ impl LookupPool {
         }
     }
 
-    fn release(&self, view: u64) {
-        {
-            let mut state = self.lock();
-            state.running = state.running.saturating_sub(1);
-            if let Some(held) = state.held.get_mut(&view) {
-                *held = held.saturating_sub(1);
-                if *held == 0 {
-                    state.held.remove(&view);
-                }
-            }
-        }
+    fn release(&self, key: &str) {
+        self.lock().give_back(key);
         self.dispatch();
     }
 
-    /// Hand free slots to waiting views, round-robin from the last served.
+    /// Hand free slots to waiting keys, round-robin from the last served.
     fn dispatch(&self) {
         loop {
-            let (view, send) = {
+            let (key, send) = {
                 let mut state = self.lock();
-                if state.running >= self.0.capacity {
-                    return;
-                }
-                let per_view = self.0.per_view;
-                let eligible = |state: &PoolState, view: u64| {
-                    state.held.get(&view).copied().unwrap_or(0) < per_view
-                        && state.waiting.get(&view).is_some_and(|q| !q.is_empty())
+                let (capacity, per_view) = (self.0.capacity, self.0.per_view);
+                let eligible = |state: &PoolState, key: &str| {
+                    state.waiting.get(key).is_some_and(|q| !q.is_empty())
+                        && state.may_take(key, capacity, per_view)
                 };
-                let cursor = state.cursor;
-                let next = state
+                let after: Vec<String> = state
                     .waiting
-                    .range(cursor.saturating_add(1)..)
-                    .map(|(view, _)| *view)
-                    .find(|view| eligible(&state, *view))
-                    .or_else(|| {
+                    .keys()
+                    .filter(|key| key.as_str() > state.cursor.as_str())
+                    .chain(
                         state
                             .waiting
-                            .range(..=cursor)
-                            .map(|(view, _)| *view)
-                            .find(|view| eligible(&state, *view))
-                    });
-                let Some(view) = next else { return };
-                let queue = state.waiting.get_mut(&view).expect("eligible");
+                            .keys()
+                            .filter(|key| key.as_str() <= state.cursor.as_str()),
+                    )
+                    .cloned()
+                    .collect();
+                let Some(key) = after.into_iter().find(|key| eligible(&state, key)) else {
+                    return;
+                };
+                let queue = state.waiting.get_mut(&key).expect("eligible");
                 let send = queue.pop_front().expect("eligible");
                 if queue.is_empty() {
-                    state.waiting.remove(&view);
+                    state.waiting.remove(&key);
                 }
-                state.cursor = view;
-                state.running += 1;
-                *state.held.entry(view).or_default() += 1;
-                (view, send)
+                state.cursor = key.clone();
+                state.take(&key);
+                (key, send)
             };
             let permit = Permit {
                 pool: self.clone(),
-                view,
+                key: key.clone(),
                 live: true,
             };
             if let Err(mut permit) = send.send(permit) {
                 // The waiter gave up: the slot is free again.
                 permit.live = false;
-                let mut state = self.lock();
-                state.running = state.running.saturating_sub(1);
-                if let Some(held) = state.held.get_mut(&view) {
-                    *held = held.saturating_sub(1);
-                    if *held == 0 {
-                        state.held.remove(&view);
-                    }
-                }
+                self.lock().give_back(&key);
             }
         }
     }
@@ -438,8 +633,12 @@ struct Resolver {
     names: BTreeMap<String, Vec<String>>,
     timeout: Duration,
     pool: LookupPool,
-    view: u64,
+    /// The edge's account in the pool, and its reservation there.
+    key: String,
+    _registration: Registration,
     budget: usize,
+    /// What resolves a name in place of the host resolver (tests).
+    double: Option<ResolverDouble>,
     state: Mutex<ResolverState>,
 }
 
@@ -460,9 +659,16 @@ struct ResolverState {
 /// `gai_strerror` text only, so this reads it.
 fn definitive_negative(e: &io::Error) -> bool {
     let text = e.to_string().to_ascii_lowercase();
-    ["not known", "no address associated", "no such host"]
-        .iter()
-        .any(|needle| text.contains(needle))
+    // glibc, BSD and macOS ("... not known", "No address associated with
+    // hostname"), musl ("Name does not resolve"), Windows ("No such host").
+    [
+        "not known",
+        "no address associated",
+        "does not resolve",
+        "no such host",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
 }
 
 impl Resolver {
@@ -564,14 +770,18 @@ impl Resolver {
     /// failed. The pool slot is held until the host resolver returns, so
     /// a lookup that outlives its timeout still counts.
     async fn look_up(&self, name: &str) -> Option<Vec<String>> {
-        let permit = tokio::time::timeout(self.timeout, self.pool.acquire(self.view))
+        let permit = tokio::time::timeout(self.timeout, self.pool.acquire(&self.key))
             .await
             .ok()?;
         let query = name.to_string();
+        let double = self.double.clone();
         let task = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            std::net::ToSocketAddrs::to_socket_addrs(&(query.as_str(), 0u16))
-                .map(|addrs| addrs.collect::<Vec<_>>())
+            match double {
+                Some(double) => (double.0)(&query),
+                None => std::net::ToSocketAddrs::to_socket_addrs(&(query.as_str(), 0u16))
+                    .map(|addrs| addrs.collect::<Vec<_>>()),
+            }
         });
         match tokio::time::timeout(self.timeout, task).await {
             Ok(Ok(Ok(addrs))) => {
@@ -629,15 +839,35 @@ impl Target {
 const HOST_ADDR_TTL: Duration = Duration::from_secs(5);
 
 /// What an edge without host loopback refuses: loopback, unspecified, and
-/// the host's own interface addresses — asked of the host when used (an
-/// address is its own when a socket can bind it), remembered briefly.
+/// the host's own interface addresses, in every form embedding them
+/// (IPv4-mapped, -compatible, NAT64, 6to4). Whether an address is the
+/// host's own is asked of the host when used — it is when a socket can
+/// bind it — and remembered briefly; on a host that binds addresses it
+/// does not hold (Linux's `ip_nonlocal_bind`, detected when the edge is
+/// built by binding a documentation address), the host's interfaces are
+/// enumerated instead, as often.
 struct HostAddrs {
     enabled: bool,
     admitted: BTreeSet<IpAddr>,
+    /// Binding says nothing: enumerate.
+    nonlocal_bind: bool,
     seen: Mutex<HashMap<IpAddr, (Instant, bool)>>,
+    interfaces: Mutex<Option<(Instant, BTreeSet<IpAddr>)>>,
 }
 
 impl HostAddrs {
+    fn new(enabled: bool, admitted: BTreeSet<IpAddr>) -> Self {
+        let nonlocal_bind =
+            enabled && std::net::UdpSocket::bind(SocketAddr::from(([192, 0, 2, 1], 0))).is_ok();
+        Self {
+            enabled,
+            admitted,
+            nonlocal_bind,
+            seen: Mutex::default(),
+            interfaces: Mutex::default(),
+        }
+    }
+
     /// Whether an outbound packet to `ip` would reach the host itself.
     fn refuses(&self, ip: IpAddr) -> bool {
         if !self.enabled {
@@ -647,8 +877,27 @@ impl HostAddrs {
             return true;
         }
         let ip = ip.to_canonical();
-        if self.admitted.contains(&ip) {
-            return false;
+        let mut forms = vec![ip];
+        if let IpAddr::V6(v6) = ip {
+            forms.extend(crate::schema::embedded_v4(v6).map(IpAddr::V4));
+        }
+        forms
+            .into_iter()
+            .any(|ip| !self.admitted.contains(&ip) && self.is_own(ip))
+    }
+
+    fn is_own(&self, ip: IpAddr) -> bool {
+        if self.nonlocal_bind {
+            let mut interfaces = self.interfaces.lock().unwrap_or_else(|e| e.into_inner());
+            let fresh = interfaces
+                .as_ref()
+                .is_some_and(|(at, _)| at.elapsed() < HOST_ADDR_TTL);
+            if !fresh {
+                *interfaces = Some((Instant::now(), interface_addrs()));
+            }
+            return interfaces
+                .as_ref()
+                .is_some_and(|(_, addrs)| addrs.contains(&ip));
         }
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, own)) = seen.get(&ip) {
@@ -663,6 +912,52 @@ impl HostAddrs {
         seen.insert(ip, (Instant::now(), own));
         own
     }
+}
+
+/// The addresses of the host's interfaces (`getifaddrs`).
+#[cfg(unix)]
+fn interface_addrs() -> BTreeSet<IpAddr> {
+    let mut found = BTreeSet::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` fills `head` with a list `freeifaddrs` frees.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return found;
+    }
+    let mut at = head;
+    while !at.is_null() {
+        // SAFETY: `at` is a node of the list `getifaddrs` returned, alive
+        // until `freeifaddrs`; its address, when set, is a `sockaddr` of
+        // the family it names.
+        unsafe {
+            let ifa = &*at;
+            if !ifa.ifa_addr.is_null() {
+                match i32::from((*ifa.ifa_addr).sa_family) {
+                    libc::AF_INET => {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        found.insert(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                            sin.sin_addr.s_addr,
+                        ))));
+                    }
+                    libc::AF_INET6 => {
+                        let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                        found.insert(IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)));
+                    }
+                    _ => {}
+                }
+            }
+            at = ifa.ifa_next;
+        }
+    }
+    // SAFETY: `head` came from a successful `getifaddrs`.
+    unsafe { libc::freeifaddrs(head) };
+    found
+}
+
+/// The host's interface addresses, where they cannot be enumerated: none
+/// (binding decides).
+#[cfg(not(unix))]
+fn interface_addrs() -> BTreeSet<IpAddr> {
+    BTreeSet::new()
 }
 
 fn io_error(e: io::Error) -> Error {
@@ -707,28 +1002,49 @@ impl Drop for HostEnd {
     }
 }
 
+/// What a host socket's descriptors (the control's, the two pump
+/// halves') share.
+struct SocketState {
+    /// `linger` is positive: the socket's last close may block.
+    lingering: AtomicBool,
+    /// The guest closed the connection.
+    closed: AtomicBool,
+    /// The close found no drain place: abortive (linger 0), the writer
+    /// stops at once.
+    abort: AtomicBool,
+    /// The places among the view's (and process's) closes the close holds,
+    /// freed when the last descriptor goes.
+    slots: Mutex<Vec<CloseSlot>>,
+    closing: Arc<Closing>,
+    runtime: Handle,
+}
+
 /// A host socket's controls; dropping it stops the socket's reader.
 struct EdgeControl {
     socket: Option<std::net::TcpStream>,
     stop: CancelToken,
-    /// Set while `linger` is positive: the socket's last close may block,
-    /// so every descriptor of it is closed on a blocking thread.
-    lingering: Arc<AtomicBool>,
-    runtime: Handle,
+    state: Arc<SocketState>,
 }
 
-/// Lingering closes run on a blocking thread (counted for tests).
+/// Lingering closes run on a blocking thread, and closes beyond the
+/// bounds are abortive (counted for tests).
 #[cfg(test)]
-static OFF_WORKER_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OFF_WORKER_DROPS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static ABORTIVE_CLOSES: AtomicUsize = AtomicUsize::new(0);
 
-/// Drop `held` — part of a host socket — where a lingering close cannot
-/// block a runtime worker: on a blocking thread when `lingering`.
-fn drop_socket<T: Send + 'static>(held: T, lingering: &AtomicBool, runtime: &Handle) {
-    if lingering.load(Ordering::SeqCst) {
-        runtime.spawn_blocking(move || {
+/// Drop `held` — a descriptor of a host socket — where a lingering close
+/// cannot block a runtime worker: on a blocking thread once the guest
+/// closed it with `linger` set (before, the control's descriptor is still
+/// open, so this one is not the last).
+fn drop_socket<T: Send + 'static>(held: T, state: &Arc<SocketState>) {
+    if state.closed.load(Ordering::SeqCst) && state.lingering.load(Ordering::SeqCst) {
+        let keep = state.clone();
+        state.runtime.spawn_blocking(move || {
             #[cfg(test)]
             OFF_WORKER_DROPS.fetch_add(1, Ordering::SeqCst);
             drop(held);
+            drop(keep);
         });
     } else {
         drop(held);
@@ -767,7 +1083,7 @@ impl Control for EdgeControl {
             ("sndbuf", value) => socket.set_send_buffer_size(size(value)?),
             ("linger", Value::Null) => {
                 let set = socket.set_linger(None);
-                self.lingering.store(false, Ordering::SeqCst);
+                self.state.lingering.store(false, Ordering::SeqCst);
                 set
             }
             ("linger", value) => {
@@ -781,7 +1097,7 @@ impl Control for EdgeControl {
                     })?;
                 // Marked before it applies: a close racing this is off
                 // the worker either way.
-                self.lingering.store(seconds > 0, Ordering::SeqCst);
+                self.state.lingering.store(seconds > 0, Ordering::SeqCst);
                 socket.set_linger(Some(Duration::from_secs(seconds)))
             }
             _ => return Err(Error::invalid_argument(format!("unknown option '{key}'"))),
@@ -791,10 +1107,38 @@ impl Control for EdgeControl {
 }
 
 impl Drop for EdgeControl {
+    /// The guest closed: the close takes a lingering place (when `linger`
+    /// is set) and a drain place among the view's and the process's; one
+    /// it cannot take makes it abortive — linger 0, unsent bytes dropped,
+    /// the peer reset — so closes never hold more than the bounds.
     fn drop(&mut self) {
+        let socket = self.socket.take();
+        if let Some(held) = &socket {
+            let abortive = || {
+                let _ = socket2::SockRef::from(held).set_linger(Some(Duration::ZERO));
+                self.state.lingering.store(false, Ordering::SeqCst);
+                #[cfg(test)]
+                ABORTIVE_CLOSES.fetch_add(1, Ordering::SeqCst);
+            };
+            let mut slots = self.state.slots.lock().unwrap_or_else(|e| e.into_inner());
+            if self.state.lingering.load(Ordering::SeqCst) {
+                match self.state.closing.take(false) {
+                    Some(slot) => slots.push(slot),
+                    None => abortive(),
+                }
+            }
+            match self.state.closing.take(true) {
+                Some(slot) => slots.push(slot),
+                None => {
+                    self.state.abort.store(true, Ordering::SeqCst);
+                    abortive();
+                }
+            }
+        }
+        self.state.closed.store(true, Ordering::SeqCst);
         self.stop.cancel();
-        if let Some(socket) = self.socket.take() {
-            drop_socket(socket, &self.lingering, &self.runtime);
+        if let Some(socket) = socket {
+            drop_socket(socket, &self.state);
         }
     }
 }
@@ -805,6 +1149,7 @@ fn terminate(
     tcp: TcpStream,
     capacity: usize,
     drain: Duration,
+    closing: &Arc<Closing>,
 ) -> io::Result<(DuplexStream, String, Arc<dyn Control>)> {
     let local = tcp.local_addr()?.to_string();
     let socket = tcp.into_std()?;
@@ -815,13 +1160,19 @@ fn terminate(
     let host = Arc::new(HostEnd(host));
     let chunk = capacity.min(16 * 1024);
     let (mut rx, mut tx) = tcp.into_split();
-    let lingering = Arc::new(AtomicBool::new(false));
-    let runtime = Handle::current();
+    let state = Arc::new(SocketState {
+        lingering: AtomicBool::new(false),
+        closed: AtomicBool::new(false),
+        abort: AtomicBool::new(false),
+        slots: Mutex::default(),
+        closing: closing.clone(),
+        runtime: Handle::current(),
+    });
 
     // Socket → guest. Parks on the guest's room (backpressure), stops when
     // the guest closes (the control drops) or the peer finishes.
     let (to_guest, until) = (host.clone(), stop.clone());
-    let (linger, on) = (lingering.clone(), runtime.clone());
+    let shared = state.clone();
     tokio::spawn(async move {
         let mut buf = vec![0; chunk];
         let never = CancelToken::new();
@@ -845,19 +1196,22 @@ fn terminate(
                 },
             }
         }
-        drop_socket(rx, &linger, &on);
+        drop_socket(rx, &shared);
     });
     // Guest → socket. Drains everything the guest sent, then the write
     // half drops, sending FIN. Once the guest closes (the control drops),
-    // the drain is bounded: a peer that stopped reading cannot hold the
-    // task, and the socket, forever.
+    // the drain is bounded — in time (a peer that stopped reading cannot
+    // hold the task, and the socket, forever) and in number (a close with
+    // no drain place is abortive and stops at once).
     let closed = stop.clone();
-    let (linger, on) = (lingering.clone(), runtime.clone());
+    let shared = state.clone();
     tokio::spawn(async move {
         let never = CancelToken::new();
         let deadline = async {
             closed.cancelled().await;
-            tokio::time::sleep(drain).await;
+            if !shared.abort.load(Ordering::SeqCst) {
+                tokio::time::sleep(drain).await;
+            }
         };
         tokio::pin!(deadline);
         loop {
@@ -878,7 +1232,7 @@ fn terminate(
                 break;
             }
         }
-        drop_socket(tx, &linger, &on);
+        drop_socket(tx, &shared);
     });
     Ok((
         guest,
@@ -886,8 +1240,7 @@ fn terminate(
         Arc::new(EdgeControl {
             socket: Some(control),
             stop,
-            lingering,
-            runtime,
+            state,
         }),
     ))
 }
@@ -897,6 +1250,7 @@ async fn accept_loop(
     cell: Weak<Listener>,
     capacity: usize,
     drain: Duration,
+    closing: Arc<Closing>,
 ) {
     loop {
         let Some(live) = cell.upgrade() else { return };
@@ -912,7 +1266,7 @@ async fn accept_loop(
             }
         };
         let Some(live) = cell.upgrade() else { return };
-        if let Ok((stream, local, control)) = terminate(tcp, capacity, drain) {
+        if let Ok((stream, local, control)) = terminate(tcp, capacity, drain, &closing) {
             // A full or closed backlog drops it: the peer sees a reset.
             let _ = live.offer(Incoming {
                 stream,
@@ -970,6 +1324,7 @@ impl Backend for EdgeBackend {
             Arc::downgrade(&cell),
             limits.stream_capacity,
             self.config.close_drain,
+            self.closing.clone(),
         ));
         cell.on_close(Box::new(move || task.abort()));
         Ok(cell)
@@ -991,6 +1346,7 @@ impl Backend for EdgeBackend {
         let connect_timeout = self.config.connect_timeout;
         let capacity = limits.stream_capacity;
         let (host, drain) = (self.host.clone(), self.config.close_drain);
+        let closing = self.closing.clone();
         let closed = conn.closed();
         self.runtime.spawn(async move {
             let attempt = async {
@@ -1008,7 +1364,7 @@ impl Backend for EdgeBackend {
                     match attempt {
                         Err(_) => failure = Reason::Timeout,
                         Ok(Err(e)) => failure = reason(&e),
-                        Ok(Ok(tcp)) => match terminate(tcp, capacity, drain) {
+                        Ok(Ok(tcp)) => match terminate(tcp, capacity, drain, &closing) {
                             Ok((stream, local, control)) => {
                                 let remote = SocketAddr::new(ip, to.port).to_string();
                                 return conn.open(stream, local, Some(remote), Some(control));
@@ -1103,8 +1459,10 @@ impl EdgeSender {
             },
         };
         if ip.is_some_and(|ip| self.host.refuses(ip)) {
+            // Worded as any policy refusal: the guest learns no more of
+            // the host's addresses than that this one is refused.
             return Err(Error::permission_denied(format!(
-                "send to {host}: the host itself is not reachable"
+                "policy refuses a datagram to {host}"
             )));
         }
         Ok(ip)
@@ -1207,8 +1565,19 @@ mod tests {
         let control = EdgeControl {
             socket: Some(socket.try_clone().unwrap()),
             stop: CancelToken::new(),
-            lingering: Arc::default(),
-            runtime: runtime.handle().clone(),
+            state: Arc::new(SocketState {
+                lingering: AtomicBool::new(false),
+                closed: AtomicBool::new(false),
+                abort: AtomicBool::new(false),
+                slots: Mutex::default(),
+                closing: Arc::new(Closing {
+                    draining: AtomicUsize::new(0),
+                    lingering: AtomicUsize::new(0),
+                    draining_limit: 1,
+                    lingering_limit: 1,
+                }),
+                runtime: runtime.handle().clone(),
+            }),
         };
         let host = socket2::SockRef::from(&socket);
         let set = |key: &str, value: Value| control.set_option(key, &value).unwrap();
@@ -1726,7 +2095,7 @@ mod tests {
     async fn every_lookup_counts_against_the_view_budget() {
         // Every lookup queues behind a held slot: none finishes.
         let pool = LookupPool::new(1, 1);
-        let blocker = pool.acquire(u64::MAX).await;
+        let blocker = pool.acquire("blocker").await;
         let config = EdgeConfig::default()
             .without_names()
             .without_host_loopback()
@@ -1803,7 +2172,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lookup_that_times_out_is_not_remembered() {
         let pool = LookupPool::new(1, 1);
-        let blocker = pool.acquire(u64::MAX).await;
+        let blocker = pool.acquire("blocker").await;
         let mut edge = Edge::with_config(
             Handle::current(),
             EdgeConfig::default()
@@ -1830,20 +2199,20 @@ mod tests {
     async fn the_lookup_pool_is_fair_between_edges() {
         let pool = LookupPool::new(4, 2);
         assert_eq!(pool.capacity(), 4);
-        let a1 = pool.acquire(1).await;
-        let _a2 = pool.acquire(1).await;
-        let waiting = |view: u64| {
-            let pool = pool.clone();
-            tokio::spawn(async move { pool.acquire(view).await })
+        let a1 = pool.acquire("1").await;
+        let _a2 = pool.acquire("1").await;
+        let waiting = |view: &str| {
+            let (pool, view) = (pool.clone(), view.to_string());
+            tokio::spawn(async move { pool.acquire(&view).await })
         };
-        let a3 = waiting(1);
+        let a3 = waiting("1");
         tokio::task::yield_now().await;
         assert!(!a3.is_finished(), "view 1's share is spent");
-        let b1 = tokio::time::timeout(Duration::from_secs(1), pool.acquire(2))
+        let b1 = tokio::time::timeout(Duration::from_secs(1), pool.acquire("2"))
             .await
             .expect("another view is not starved");
-        let _b2 = pool.acquire(2).await;
-        let c = waiting(3);
+        let _b2 = pool.acquire("2").await;
+        let c = waiting("3");
         tokio::task::yield_now().await;
         assert!(!c.is_finished(), "the pool is full");
         // A freed slot goes to the view with share left, not to view 1.
@@ -1859,14 +2228,94 @@ mod tests {
             .expect("view 1 is served once it has share")
             .unwrap();
         // A waiter that gives up frees its turn.
-        let gone = waiting(5);
+        let gone = waiting("5");
         tokio::task::yield_now().await;
         gone.abort();
         let _ = gone.await;
         drop(_b2);
-        tokio::time::timeout(Duration::from_secs(1), pool.acquire(6))
+        tokio::time::timeout(Duration::from_secs(1), pool.acquire("6"))
             .await
             .expect("the abandoned turn was handed on");
+    }
+
+    /// A resolver that holds names containing `slow` for `hold`, the
+    /// others answered at once with 192.0.2.1.
+    fn tarpit(hold: Duration) -> ResolverDouble {
+        ResolverDouble(Arc::new(move |name: &str| {
+            if name.contains("slow") {
+                std::thread::sleep(hold);
+            }
+            Ok(vec![SocketAddr::from(([192, 0, 2, 1], 0))])
+        }))
+    }
+
+    fn tarpitted(pool: &LookupPool, key: &str) -> Edge {
+        let mut config = EdgeConfig::default()
+            .without_names()
+            .with_lookup_pool(pool.clone())
+            .with_lookup_key(key)
+            .with_resolve_timeout(Duration::from_secs(30));
+        config.resolver_double = Some(tarpit(Duration::from_secs(3)));
+        Edge::with_config(Handle::current(), config)
+    }
+
+    /// Hostile edges that each spend their share on lookups that never
+    /// return cannot starve another live edge: one slot stays reserved
+    /// for every live edge holding none. A restarted edge under the same
+    /// key shares the account its last one left running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_edges_keep_a_lookup_slot_and_restarts_share_their_account() {
+        let pool = LookupPool::new(8, 4);
+        let mut victim = tarpitted(&pool, "victim");
+        let mut hostile: Vec<Edge> = (0..4)
+            .map(|i| tarpitted(&pool, &format!("hostile{i}")))
+            .collect();
+        for (i, edge) in hostile.iter_mut().enumerate() {
+            for n in 0..16 {
+                let _ = try_read(edge, &resolve_at(&format!("h{i}n{n}.slow.example"))).await;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Seven running, one reserved for the victim.
+        let started = Instant::now();
+        let answer = tokio::time::timeout(
+            Duration::from_secs(2),
+            read(
+                &mut victim,
+                &format!("{}/ready", resolve_at("fast.example")),
+            ),
+        )
+        .await
+        .expect("the victim's lookup was not starved");
+        assert!(answer.is_some());
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A restart under the key of an edge holding its whole share waits
+        // on that share; another key is served.
+        let pool = LookupPool::new(8, 2);
+        let mut first = tarpitted(&pool, "web");
+        for n in 0..2 {
+            let _ = try_read(&mut first, &resolve_at(&format!("w{n}.slow.example"))).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(first);
+        let mut restarted = tarpitted(&pool, "web");
+        let waited = tokio::time::timeout(
+            Duration::from_millis(500),
+            read(
+                &mut restarted,
+                &format!("{}/ready", resolve_at("fast.example")),
+            ),
+        )
+        .await;
+        assert!(waited.is_err(), "the restart did not get a fresh share");
+        let mut other = tarpitted(&pool, "db");
+        assert!(tokio::time::timeout(
+            Duration::from_secs(1),
+            read(&mut other, &format!("{}/ready", resolve_at("fast.example"))),
+        )
+        .await
+        .is_ok());
     }
 
     /// The host's LAN address, when it has one.
@@ -1978,5 +2427,157 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(OFF_WORKER_DROPS.load(Ordering::SeqCst) > before);
+    }
+
+    /// A peer that accepts everything and never reads.
+    fn sink_peer() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for socket in listener.incoming().flatten() {
+                let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(1024);
+                held.push(socket);
+            }
+        });
+        port
+    }
+
+    /// Closed connections still flushing to a peer that stopped reading
+    /// are bounded per view (`Limits::draining`): a close beyond it is
+    /// abortive, so connect/fill/close in a loop holds no more host
+    /// sockets than the budgets. (Each used to hold its socket and buffer
+    /// for the whole close drain, outside every budget.)
+    #[test]
+    fn draining_closes_are_bounded() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let port = sink_peer();
+            let to = format!("127.0.0.1:{port}");
+            let mut edge = Edge::with_config(
+                Handle::current(),
+                EdgeConfig::default().with_limits(
+                    Limits::default()
+                        .with_conns(8)
+                        .with_draining(4)
+                        .with_stream_capacity(16 * 1024),
+                ),
+            );
+            let metrics = Handle::current().metrics();
+            let base = metrics.num_alive_tasks();
+            let aborted = ABORTIVE_CLOSES.load(Ordering::SeqCst);
+            let chunk = Value::Bytes(vec![7u8; 16 * 1024]);
+            for _ in 0..40 {
+                let small = crate::schema::map([("sndbuf", Value::Integer(1024))]);
+                let conn = write(
+                    &mut edge,
+                    "tcp/connect",
+                    crate::schema::map([("to", Value::from(to.as_str())), ("options", small)]),
+                )
+                .await
+                .unwrap();
+                read(&mut edge, &format!("{conn}/ready/write"))
+                    .await
+                    .unwrap();
+                for _ in 0..8 {
+                    let _ = write(&mut edge, &format!("{conn}/tx"), chunk.clone()).await;
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                write(&mut edge, &conn.to_string(), Value::Null)
+                    .await
+                    .unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            // At most the drain budget's pumps outlive their close (each
+            // connection has two).
+            let alive = metrics.num_alive_tasks().saturating_sub(base);
+            assert!(alive <= 2 * 4 + 2, "{alive} tasks alive after 40 closes");
+            assert!(ABORTIVE_CLOSES.load(Ordering::SeqCst) > aborted);
+        });
+    }
+
+    /// Lingering closes are bounded per view (`Limits::lingering`): a
+    /// close beyond it is abortive (linger 0) rather than another
+    /// blocking thread held for up to five seconds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn lingering_closes_are_bounded() {
+        let port = sink_peer();
+        let mut edge = Edge::with_config(
+            Handle::current(),
+            EdgeConfig::default().with_limits(Limits::default().with_lingering(1)),
+        );
+        let aborted = ABORTIVE_CLOSES.load(Ordering::SeqCst);
+        let mut conns = Vec::new();
+        for _ in 0..3 {
+            let conn = write(
+                &mut edge,
+                "tcp/connect",
+                crate::schema::map([
+                    ("to", Value::from(format!("127.0.0.1:{port}"))),
+                    (
+                        "options",
+                        crate::schema::map([("linger", Value::Integer(5))]),
+                    ),
+                ]),
+            )
+            .await
+            .unwrap();
+            read(&mut edge, &format!("{conn}/ready/write"))
+                .await
+                .unwrap();
+            conns.push(conn);
+        }
+        for conn in conns {
+            write(&mut edge, &conn.to_string(), Value::Null)
+                .await
+                .unwrap();
+        }
+        assert!(ABORTIVE_CLOSES.load(Ordering::SeqCst) >= aborted + 2);
+    }
+
+    /// Host-own refusals see through embedded forms: the host's address
+    /// inside NAT64 or 6to4 is the host's.
+    #[test]
+    fn embedded_forms_of_host_addresses_are_the_hosts() {
+        let Some(IpAddr::V4(ip)) = host_lan_addr() else {
+            return;
+        };
+        let host = HostAddrs::new(true, BTreeSet::new());
+        let [a, b, c, d] = ip.octets();
+        let nat64 = std::net::Ipv6Addr::new(
+            0x64,
+            0xff9b,
+            0,
+            0,
+            0,
+            0,
+            u16::from_be_bytes([a, b]),
+            u16::from_be_bytes([c, d]),
+        );
+        let six_to_four = std::net::Ipv6Addr::new(
+            0x2002,
+            u16::from_be_bytes([a, b]),
+            u16::from_be_bytes([c, d]),
+            0,
+            0,
+            0,
+            0,
+            1,
+        );
+        for form in [IpAddr::V4(ip), IpAddr::V6(nat64), IpAddr::V6(six_to_four)] {
+            assert!(host.refuses(form), "{form}");
+        }
+        assert!(!host.refuses("1.1.1.1".parse().unwrap()));
+        // The host's interfaces enumerate (what a host binding addresses
+        // it does not hold falls back to).
+        #[cfg(unix)]
+        assert!(interface_addrs().contains(&IpAddr::V4(ip)));
+        assert!(definitive_negative(&io::Error::other(
+            "failed to lookup address information: Name does not resolve"
+        )));
     }
 }

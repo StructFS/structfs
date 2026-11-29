@@ -109,8 +109,9 @@ handle's node is the connection's state, and Null closes gracefully.
   the closing side's unread receive is discarded. A Null write to an
   unknown handle is a no-op.
 - **Options** are `nodelay` (boolean, default `false`), `keepalive`
-  (boolean, `false`), `rcvbuf` and `sndbuf` (positive byte counts,
-  65536) and `linger` (Null for off, the default, or seconds in `0..=5`:
+  (boolean, `false`), `rcvbuf` and `sndbuf` (byte counts in
+  `1..=4194304`, 65536; kernel buffers are charged to the Block's buffer
+  budget) and `linger` (Null for off, the default, or seconds in `0..=5`:
   a lingering close holds a host thread, so a host edge closes such a
   socket on a blocking thread, never a runtime worker); any other key, or
   a value of the wrong shape or beyond its range, is `invalid_argument`.
@@ -118,7 +119,10 @@ handle's node is the connection's state, and Null closes gracefully.
   its socket (the host may round buffer sizes).
 - **Closing a connecting connection abandons the connect**: the host
   attempt and its socket go at once, so a Block that connects and closes
-  in a loop holds nothing beyond its budgets.
+  in a loop holds nothing beyond its budgets. A closed open connection
+  still flushing to its peer, and a lingering close, each hold a place in
+  bounded budgets (per Block and per host); a close that finds none is
+  abortive — unsent bytes are dropped and the peer is reset.
 - **Datagrams** are at most 65,507 bytes (`invalid_argument` beyond). A
   socket queues a bounded number and bytes of them and drops arrivals
   beyond, and a datagram to an unreachable or unresolved destination is
@@ -144,7 +148,7 @@ handle's node is the connection's state, and Null closes gracefully.
   | Class | Ranges | Admitted by |
   |---|---|---|
   | global | unicast not below | any matching rule, wildcards included |
-  | private | `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7` | a rule naming the host, the address, or a network containing it |
+  | private | `10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7` | a rule naming the address, or a network containing it |
   | documentation | `192.0.2/24`, `198.51.100/24`, `203.0.113/24`, `198.18/15`, `2001:db8::/32`, `3fff::/20` | as private |
   | link-local | `169.254/16`, `fe80::/10` | only a rule naming the address |
   | metadata | `169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`, `168.63.129.16` | only a rule naming the address |
@@ -153,15 +157,23 @@ handle's node is the connection's state, and Null closes gracefully.
 
   A wildcard host (`*`) and a label wildcard (`*.example.com`: any name
   beneath `example.com`, never `example.com` itself, never an address)
-  admit only global addresses; a name rule admits what its name resolves
-  to up to private; a CIDR rule (`10.0.0.0/8:5432`, `[fd00::/8]:*`; no
-  host bits set) admits the addresses in it up to private; an address
-  rule admits exactly its address, whatever its class.
+  admit only global addresses. A name rule (`api.example:443`), and a
+  link to a name, admits only the global addresses its name resolves to
+  — a name's DNS is not the host's to vouch for, so no rebinding reaches
+  the host's LAN: a private or documentation address it resolves to is
+  admitted only when an address or CIDR rule for that port covers it too
+  (`db.internal:5432` with `10.0.0.0/8:5432`), and the refusal names the
+  rule to add. A CIDR rule (`10.0.0.0/8:5432`, `[fd00::/8]:*`; no host
+  bits set) admits the addresses in it up to private; an address rule
+  admits exactly its address, whatever its class.
 - **A Block reads its authority, never writes it.** `policy` is
-  `{links: {name: true}, allow: ["host:port", ..], tcp: {port:
-  {published}}, udp: {port: {published, replies}}, allow_unpublished}` —
-  the names it may use, the destinations beyond its network it may reach
-  (the effective allowlist), the guest ports a policy knows (published,
+  `{links: {name: true}, allow: [{rule: "host:port", admits: [class,
+  ..]}, ..], tcp: {port: {published}}, udp: {port: {published,
+  replies}}, allow_unpublished}` — the names it may use, the destinations
+  beyond its network it may reach (the effective allowlist, each rule
+  with the address classes it can admit, so a narrowed rule never reads
+  more permissive than enforced; a rule that can admit nothing is not
+  listed), the guest ports a policy knows (published,
   or exposed and not) and whether a listen on another port is admitted.
   It never shows a host address or port. A field a provider does not
   serve is a restriction it does not impose: a provider with no authority
@@ -256,12 +268,18 @@ Every provider serves the same interface, so they compose:
   reaches the remote peer. No packets, no netstack. An edge grants
   whatever the host can reach; a guest-facing one is always behind a
   policy, and may refuse the host itself outright (loopback, unspecified
-  and its own interface addresses). Its name lookups run in a bounded
-  pool shared by the edges of a host and fair between them: each edge
-  holds at most its share of concurrent lookups, and freed slots go
-  round-robin, so one Block's lookup flood never starves another's. A
-  lookup that times out or fails is never remembered; a definitive "no
-  such name" stands only seconds.
+  and its own interface addresses, in every form embedding them — asked
+  of the host by binding, or by enumerating its interfaces where it binds
+  addresses it does not hold — refused as a policy refuses, so a Block
+  learns nothing of which addresses are the host's). Its name lookups
+  run in a bounded pool shared by the edges of a host and fair between
+  them, each edge accounted under a key (a Block's path, so a restarted
+  Block shares the account its last view left running): each holds at
+  most its share of concurrent lookups, every live edge has one slot
+  reserved (the others share what is left), and freed slots go
+  round-robin, so no Block's lookup flood starves another's. A lookup
+  that times out or fails is never remembered; a definitive "no such
+  name" stands only seconds.
 - **Policy** (`Policy<N>`): authority over a provider, the profile's `cs`.
   The whole policy is a value (`PolicyConfig`): what a host builds it
   from and what it reports.
@@ -330,11 +348,15 @@ outbound connections (64 of them connecting at once), 1024 accepted
 connections — a budget of their own, so peers outside cannot spend a
 Block's outbound one — and 64 sockets per view, a backlog of at most
 128, 64 KiB per connection direction, 256 datagrams and 1 MiB queued per
-socket, 64 pending lookups, and 256 MiB of buffers. The buffer budget
-counts each handle's worst case when it is created — a connection's two
-directions, a socket's queue, a listener's backlog of pending
+socket, 64 pending lookups, 64 closes draining and 16 lingering at once
+(beyond either, abortive; a host bounds both across its views too), and
+256 MiB of buffers. The buffer budget counts each handle's worst case
+when it is created — a connection's two directions and the kernel
+buffers it asks for, a socket's queue, a listener's backlog of pending
 connections, a policy's queue per ephemeral socket — and refuses one
-that would pass it (`resource_limit`). The lookup budget counts every
+that would pass it (`resource_limit`; an option growing it, when set).
+It is one budget per Block: every layer of a Block's view (switch
+endpoint, edge, policy) charges the same one. The lookup budget counts every
 lookup however it starts: a `resolve/{name}` read, its `ready` (and so a
 watch armed on it), a connect or a datagram to a name.
 
@@ -402,8 +424,11 @@ Each Block's view is bounded by `fw`'s own limits
 (`featherweight::network::block_limits`): 64 listeners of backlog at
 most 32, 512 outbound connections (32 connecting at once) and 512
 accepted ones, 64 sockets, 64 KiB per connection direction, 32 pending
-lookups and 64 MiB of buffers; a run makes at most 32 host lookups at
-once, 8 for any one Block.
+lookups, 16 closes draining and 4 lingering at once, and 64 MiB of
+buffers, one budget across the Block's switch endpoint, edge and policy;
+a run makes at most 32 host lookups at once, each Block's share 32
+divided by the number of networked Blocks (at least 1), with one slot
+reserved for every live Block.
 
 An Assembly may say what each Block *needs*, so the host grants no more
 than that. A declaration narrows; it never grants:

@@ -391,6 +391,30 @@ pub async fn check_policy<S: DetachedStore>(s: &mut S) {
             "policy/links is a map of names"
         );
     }
+    // Each allow rule says what it can admit: `{rule, admits: [class]}`,
+    // never a rule that admits nothing.
+    if let Some(allow) = policy.get("allow") {
+        let Value::Array(rules) = allow else {
+            panic!("policy/allow is an array of rules")
+        };
+        for rule in rules {
+            assert!(
+                matches!(rule.get(&at("rule")), Some(Value::String(_))),
+                "policy/allow entry {rule:?} has its rule"
+            );
+            match rule.get(&at("admits")) {
+                Some(Value::Array(classes)) if !classes.is_empty() => {
+                    for class in classes {
+                        assert!(
+                            matches!(class, Value::String(_)),
+                            "policy/allow entry {rule:?}: classes are names"
+                        );
+                    }
+                }
+                other => panic!("policy/allow entry {rule:?} admits {other:?}"),
+            }
+        }
+    }
     let descriptor = read(s, "meta/policy").await;
     for (flag, expected) in [
         ("readable", Value::Bool(true)),

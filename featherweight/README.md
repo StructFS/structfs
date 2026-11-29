@@ -121,8 +121,11 @@ an address, or a CIDR network (`10.0.0.0/8:5432`, `'[fd00::/8]:*'`).
 Rules admit by address class, after any name is resolved: `*` and
 `*.example.com` reach only globally routable addresses; private
 (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`) and
-documentation ranges need a rule naming the host, the address or a
-network containing it; link-local, cloud metadata (`169.254.169.254`, ...),
+documentation ranges need a rule naming the address or a network
+containing it — a name rule alone reaches only the global addresses its
+name resolves to, so `--allow-connect db.internal:5432` needs
+`--allow-connect 10.0.0.0/8:5432` (or the address) beside it when
+`db.internal` is private; link-local, cloud metadata (`169.254.169.254`, ...),
 multicast, broadcast, reserved addresses and the host's own interface
 addresses only a rule naming that very address. `BLOCK` is a path from the
 top assembly (`web`, or `svc/web` for a nested assembly's block), and must
@@ -136,9 +139,16 @@ unspecified spelling) is its own, never the host's.
 Each block's network is bounded: 64 listeners of backlog at most 32, 512
 outbound connections (32 connecting at once) and 512 accepted ones,
 counted apart, 64 sockets, 64 KiB per connection direction, 32 pending
-name lookups, and 64 MiB of buffers in all (`featherweight::network::block_limits`);
-beyond any, the operation is `ResourceLimit`. A run makes at most 32 host
-lookups at once, 8 for any one block. `linger` is at most 5 seconds.
+name lookups, and 64 MiB of buffers in all — one budget across the
+block's switch endpoint, edge and policy, kernel buffers included
+(`featherweight::network::block_limits`); beyond any, the operation is
+`ResourceLimit`. At most 16 closed connections per block keep flushing
+to their peers and 4 lingering closes run at once; a close beyond those
+is abortive (the peer is reset). A run makes at most 32 host lookups at
+once, a block's share 32 divided by the number of networked blocks
+(`network::lookup_share`), with one slot always reserved for every live
+block; a restarted block shares its account by path. `linger` is at most
+5 seconds, `rcvbuf` and `sndbuf` at most 4 MiB.
 
 `--record` keeps every byte a block reads from the network (`rx`, `recv`,
 `accept` answers) on its transcript, so a recording grows without bound

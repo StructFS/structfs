@@ -1358,7 +1358,13 @@ async fn declared_needs_narrow_the_grant_and_the_guest_reads_its_policy() {
         .cloned()
         .collect();
     let policy = map([
-        ("allow", Value::Array(vec![Value::from("api.example:443")])),
+        (
+            "allow",
+            Value::Array(vec![map([
+                ("rule", Value::from("api.example:443")),
+                ("admits", Value::Array(vec![Value::from("global")])),
+            ])]),
+        ),
         // An unpublished listen opens on the switch.
         ("allow_unpublished", Value::Bool(true)),
         ("links", map([("database", Value::Bool(true))])),

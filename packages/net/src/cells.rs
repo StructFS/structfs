@@ -386,11 +386,6 @@ impl Listener {
         lock(&self.queue).pending.len()
     }
 
-    /// The most connections it holds pending.
-    pub fn backlog(&self) -> usize {
-        self.backlog
-    }
-
     /// Park until the backlog has room; `false` once the listener closed.
     #[cfg_attr(not(feature = "edge"), allow(dead_code))]
     pub async fn room(&self) -> bool {
@@ -812,6 +807,11 @@ impl Conn {
     #[cfg(test)]
     pub fn option(&self, key: &str) -> Option<Value> {
         lock(&self.state).options.get(key).cloned()
+    }
+
+    /// Its options now.
+    pub fn options(&self) -> BTreeMap<String, Value> {
+        lock(&self.state).options.clone()
     }
 
     /// Set a validated option, applying it to the transport when it can.

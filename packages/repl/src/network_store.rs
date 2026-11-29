@@ -571,8 +571,8 @@ mod tests {
             Some(Value::Bool(true))
         );
         assert_eq!(
-            read(&mut net, &path!("policy/allow")),
-            Some(Value::Array(vec![Value::from("*:443")]))
+            read(&mut net, &path!("policy/allow/0/rule")),
+            Some(Value::from("*:443"))
         );
         let misspelt = serde_json::from_value::<NetworkConfig>(
             serde_json::json!({"edge": true, "publish_udp": [{"guest": 1, "host": "h:1", "reply": "any"}]}),

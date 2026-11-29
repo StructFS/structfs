@@ -15,7 +15,7 @@ default = []
 # Host TCP/UDP through Tokio sockets, terminated at the host (`Edge`).
 # Native only; without it the crate is portable (no runtime, no sockets) and
 # builds for wasm32-unknown-unknown.
-edge = ["dep:tokio", "dep:socket2"]
+edge = ["dep:tokio", "dep:socket2", "dep:libc"]
 
 [dependencies]
 structfs-core-store = { workspace = true, features = ["async"] }
@@ -25,6 +25,11 @@ serde.workspace = true
 # Socket options on the edge's host sockets (already in Tokio's graph).
 socket2 = { version = "0.6", optional = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+# The host's interface addresses (`getifaddrs`), where binding cannot tell
+# them (`ip_nonlocal_bind`). Already in Tokio's graph.
+libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

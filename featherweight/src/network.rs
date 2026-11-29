@@ -62,8 +62,8 @@ use structfs_core_store::{
     DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record, Value,
 };
 use structfs_net::{
-    is_local_host, Edge, EdgeConfig, Endpoint, Limits, LookupPool, MemoryNetwork, Observer, Policy,
-    PolicyConfig, Release, Resume, Switch, Union,
+    is_local_host, BufferBudget, Edge, EdgeConfig, Endpoint, Limits, LookupPool, MemoryNetwork,
+    Observer, Policy, PolicyConfig, Release, Resume, Switch, Union,
 };
 
 /// The import name `fw` provides the network as.
@@ -71,15 +71,22 @@ pub const IMPORT: &str = "net";
 
 /// Host name lookups a run makes at once, across every block.
 pub const LOOKUPS: usize = 32;
-/// Of those, what one block may hold.
-pub const LOOKUPS_PER_BLOCK: usize = 8;
+
+/// What one block may hold of a run's [`LOOKUPS`] when `blocks` blocks are
+/// networked: an equal share (at least 1). Besides, every live block has
+/// one slot reserved, so the others' lookups never starve it.
+pub fn lookup_share(blocks: usize) -> usize {
+    (LOOKUPS / blocks.max(1)).max(1)
+}
 
 /// The bounds on each block's network view, on its switch endpoint, its
 /// edge and its policy: 64 listeners of backlog at most 32, 512 outbound
 /// and 512 accepted connections (32 connecting at once), 64 sockets,
 /// 64 KiB per connection direction, 256 datagrams and 1 MiB queued per
-/// socket, 32 pending lookups, and 64 MiB of buffers in all (a
-/// connection's worst case is 128 KiB, a listener's backlog 4 MiB, a
+/// socket, 32 pending lookups, 16 closes draining and 4 lingering at once,
+/// and 64 MiB of buffers in all, one budget across the view's layers (a
+/// connection's worst case is 128 KiB of stream buffers plus the kernel
+/// buffers it asks for, 128 KiB by default; a listener's backlog 4 MiB; a
 /// socket's queue 1 MiB).
 pub fn block_limits() -> Limits {
     Limits::default()
@@ -88,6 +95,8 @@ pub fn block_limits() -> Limits {
         .with_accepted(512)
         .with_connecting(32)
         .with_lookups(32)
+        .with_draining(16)
+        .with_lingering(4)
         .with_buffer_bytes(64 << 20)
 }
 
@@ -489,11 +498,12 @@ impl NetworkGrant {
             BTreeMap::new()
         };
         let switch = Switch::with_limits(block_limits());
-        // One lookup pool for every block of the run, fair between them.
+        // One lookup pool for every block of the run, fair between them:
+        // each block's share sized to how many there are.
         let edge_config = EdgeConfig::default()
             .without_host_loopback()
             .with_limits(block_limits())
-            .with_lookup_pool(LookupPool::new(LOOKUPS, LOOKUPS_PER_BLOCK));
+            .with_lookup_pool(LookupPool::new(LOOKUPS, lookup_share(needs.len())));
         let grant = self.clone();
         let def = def.clone();
         let top = format!("{}/", def.name);
@@ -511,7 +521,10 @@ impl NetworkGrant {
                      checked for"
                 ))
             })?;
-            let endpoint = switch.scoped_endpoint(scope, block)?;
+            // One buffer budget across the block's layers: its switch
+            // endpoint, its edge and its policy's own queues.
+            let budget = BufferBudget::new(block_limits().buffer_bytes);
+            let endpoint = switch.budgeted_endpoint(scope, block, budget.clone())?;
             // Links never leave the switch: the assembly's own business;
             // nor do the assembly's names, while their blocks are down.
             for (name, peer) in &declared.needs.links {
@@ -521,16 +534,21 @@ impl NetworkGrant {
             // The host's loopback (and its own addresses, but those a
             // rule names) is never the guest's; every `local` reads with
             // the guest's own (switch) address.
+            // Its lookups are accounted by its path, so a restarted
+            // block shares the account its last view left running.
             let config = grant
                 .literal_rules(path)
                 .into_iter()
-                .fold(edge_config.clone(), EdgeConfig::admit_host_addr);
+                .fold(edge_config.clone(), EdgeConfig::admit_host_addr)
+                .with_lookup_key(path)
+                .with_buffer_budget(budget.clone());
             let host = Edge::with_config(runtime.clone(), config);
             // Outbound host connections show local ports from the
             // endpoint's own counter: one port space for the block.
             let config = grant.policy_config(&def, path, block, &declared);
             let edge = Policy::from_config(host, &config)?
                 .limits(block_limits())
+                .buffer_budget(budget)
                 .ephemeral_ports(endpoint.ephemeral_ports());
             let view = Resume::new(Union::new(endpoint, edge));
             grant.observer.register(path, &view);
@@ -930,6 +948,11 @@ mod tests {
         for bad in ["", "0", "M", "12X", "-1", "99999999999999999999G"] {
             assert!(parse_bytes(bad).is_err(), "{bad}");
         }
+        // Each block's lookup share is sized to how many are networked.
+        assert_eq!(
+            [0, 1, 4, 5, 100].map(lookup_share),
+            [LOOKUPS, LOOKUPS, 8, 6, 1]
+        );
     }
 
     #[test]

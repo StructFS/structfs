@@ -25,6 +25,17 @@ fn to(target: &str) -> Value {
     map([("to", Value::from(target))])
 }
 
+/// A rule as the guest's `policy` lists it.
+fn rule(text: &str, admits: &[&str]) -> Value {
+    map([
+        ("rule", Value::from(text)),
+        (
+            "admits",
+            Value::Array(admits.iter().map(|c| Value::from(*c)).collect()),
+        ),
+    ])
+}
+
 #[test]
 fn patterns_parse_and_match() {
     let cases = [
@@ -1672,7 +1683,10 @@ async fn the_guest_reads_its_policy() {
         policy,
         map([
             ("links", map([("db", Value::Bool(true))])),
-            ("allow", Value::Array(vec![Value::from("api.example:443")])),
+            (
+                "allow",
+                Value::Array(vec![rule("api.example:443", &["global"])])
+            ),
             (
                 "tcp",
                 map([
@@ -1711,7 +1725,7 @@ async fn the_guest_reads_its_policy() {
         Some(Value::Bool(true))
     );
     assert_eq!(
-        read(&mut guest, "policy/allow/0").await,
+        read(&mut guest, "policy/allow/0/rule").await,
         Some(Value::from("api.example:443"))
     );
     for path in ["policy", "policy/allow", "policy/tcp/80"] {
@@ -1794,7 +1808,7 @@ async fn a_nested_policy_shows_only_its_own_rules() {
         read(&mut outer, "policy").await,
         Some(map([
             ("links", map([("cache", Value::Bool(true))])),
-            ("allow", Value::Array(vec![Value::from("*:443")])),
+            ("allow", Value::Array(vec![rule("*:443", &["global"])])),
             (
                 "tcp",
                 map([("80", map([("published", Value::Bool(true))]))])
@@ -2036,6 +2050,30 @@ async fn explicit_rules_admit_by_class() {
             "{literal}"
         );
     }
+    // A name alone admits only global addresses: no DNS rebinding into
+    // the host's LAN, nor onto metadata. The refusal names the rule to add.
+    let mut by_name = Policy::new(net.clone())
+        .allow("db.internal:80")
+        .unwrap()
+        .allow("metadata.example:80")
+        .unwrap()
+        .allow("public.example:80")
+        .unwrap();
+    let refused = write(&mut by_name, "tcp/connect", to("db.internal:80")).await;
+    match refused {
+        Err(Error::PermissionDenied { message }) => {
+            assert!(message.contains("'10.0.0.1:80'"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(
+        write(&mut by_name, "tcp/connect", to("metadata.example:80")).await,
+        Err(Error::PermissionDenied { .. })
+    ));
+    assert_eq!(
+        connects(&mut by_name, "public.example:80").await.unwrap(),
+        Value::from("open")
+    );
     // A wildcard reaching a private address by name needs a rule for the
     // address too.
     let mut both = Policy::new(net)
@@ -2203,4 +2241,75 @@ async fn ephemeral_sockets_count_against_the_buffer_budget() {
         write(&mut guest, "udp/bind", bind).await,
         Err(Error::ResourceLimit { .. })
     ));
+}
+
+/// The guest's view of each rule says which classes it can admit, so a
+/// narrowed rule never reads more permissive than enforced; a rule that
+/// admits nothing is not listed (nor enforced).
+#[tokio::test]
+async fn the_guest_reads_what_each_rule_admits() {
+    let net = classes_network();
+    let mut raw = net.clone();
+    write(&mut raw, "tcp/listen", map([("port", Value::from(443i64))]))
+        .await
+        .unwrap();
+    // A wildcard grant narrowed by a declaration of a name and a private
+    // network: only the name, global-only, survives.
+    let mut narrowed = Policy::new(net.clone())
+        .allow("*:443")
+        .unwrap()
+        .declare_connect(["db.internal:443", "10.0.0.0/8:443"])
+        .unwrap();
+    assert_eq!(
+        read(&mut narrowed, "policy/allow").await,
+        Some(Value::Array(vec![rule("db.internal:443", &["global"])]))
+    );
+    for refused in ["db.internal:443", "10.0.0.1:443"] {
+        assert!(
+            matches!(
+                write(&mut narrowed, "tcp/connect", to(refused)).await,
+                Err(Error::PermissionDenied { .. })
+            ),
+            "{refused}"
+        );
+    }
+    let mut grant = Policy::new(net)
+        .allow("10.0.0.0/8:*")
+        .unwrap()
+        .allow("0.0.0.0/0:443")
+        .unwrap()
+        .allow("169.254.0.0/16:80")
+        .unwrap()
+        .allow("169.254.169.254:80")
+        .unwrap()
+        .allow("localhost:80")
+        .unwrap()
+        .allow("*.example.com:443")
+        .unwrap();
+    assert_eq!(
+        read(&mut grant, "policy/allow").await,
+        Some(Value::Array(vec![
+            rule("10.0.0.0/8:*", &["private"]),
+            rule("0.0.0.0/0:443", &["global", "private", "documentation"]),
+            rule("169.254.169.254:80", &["metadata"]),
+            rule("localhost:80", &["local"]),
+            rule("*.example.com:443", &["global"]),
+        ]))
+    );
+    assert!(net_meets_class(
+        "2000::".parse().unwrap(),
+        3,
+        AddressClass::Global
+    ));
+    assert!(!net_meets_class(
+        "fd00::".parse().unwrap(),
+        8,
+        AddressClass::Global
+    ));
+    assert!(net_meets_class(
+        "fd00::".parse().unwrap(),
+        8,
+        AddressClass::Private
+    ));
+    crate::conformance::check_policy(&mut grant).await;
 }

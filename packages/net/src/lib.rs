@@ -174,10 +174,12 @@
 //!   once), its accepted ones apart ([`Limits::accepted`], so outside
 //!   peers cannot spend the outbound budget), and the worst-case bytes
 //!   its handles buffer ([`Limits::buffer_bytes`]: streams, datagram
-//!   queues, listener backlogs, a policy's own queues), refusing a handle
-//!   at creation with `ResourceLimit`. A host edge budgets every lookup,
-//!   whatever starts it ([`Limits::lookups`]), and runs them in a
-//!   `LookupPool` shared and fair between edges; a lookup that times out
+//!   queues, listener backlogs, a policy's own queues, kernel buffers
+//!   asked for), refusing a handle at creation with `ResourceLimit`; one
+//!   [`BufferBudget`] shared by a guest's layers bounds it once. A host
+//!   edge budgets every lookup, whatever starts it ([`Limits::lookups`]),
+//!   and runs them in a `LookupPool` shared and fair between edges (a
+//!   slot reserved for every live edge's key); a lookup that times out
 //!   or fails is never remembered, a definitive "no such name" only for
 //!   seconds. Closing a connection mid-connect abandons the host attempt.
 //!   A [`Policy`] counts the connections it answers for
@@ -213,14 +215,23 @@
 //! - **Address classes** ([`AddressClass`]). A wildcard rule (`*`, or a
 //!   `*.example.com` label wildcard, which matches names only) admits
 //!   only globally routable unicast addresses, and names that resolve to
-//!   them. Private (RFC 1918, CGNAT, ULA) and documentation ranges need
-//!   an explicit rule — a name, an address, or a CIDR network
-//!   (`10.0.0.0/8:5432`, `[fd00::/8]:*`); link-local, cloud metadata,
-//!   multicast, broadcast and reserved addresses only a rule naming that
-//!   very address. The classes apply to what a name resolves to as to a
-//!   literal, in every spelling (`2852039166` is `169.254.169.254`).
+//!   them; so does an exact name rule (a name's DNS is not the host's to
+//!   vouch for). Private (RFC 1918, CGNAT, ULA) and documentation ranges
+//!   need an address or CIDR rule (`10.0.0.0/8:5432`, `[fd00::/8]:*`) —
+//!   for a name resolving there, beside the name rule; link-local, cloud
+//!   metadata, multicast, broadcast and reserved addresses only a rule
+//!   naming that very address. The classes apply to what a name resolves
+//!   to as to a literal, in every spelling (`2852039166` is
+//!   `169.254.169.254`). The guest's `policy` lists each rule as `{rule,
+//!   admits: [class]}`, so a narrowed rule never reads more permissive
+//!   than enforced.
 //! - **Linger** is capped at [`MAX_LINGER`] seconds, and an edge closes a
-//!   lingering socket on a blocking thread.
+//!   lingering socket on a blocking thread; `rcvbuf`/`sndbuf` at
+//!   [`MAX_SOCKET_BUFFER`].
+//! - **Closes are bounded.** A closed connection still flushing to its
+//!   peer, and a lingering close, take places among [`Limits::draining`]
+//!   and [`Limits::lingering`] (and process-wide caps); a close finding
+//!   none is abortive (linger 0: unsent bytes dropped, the peer reset).
 //! - **A [`Policy`] resolves names itself.** A connect or send to a name
 //!   (an admitted one, or a link's target) is looked up through the inner
 //!   provider's `resolve` (its cache), and the rules are checked again on
@@ -359,7 +370,7 @@ mod edge;
 mod certify;
 
 pub use config::{PolicyConfig, Publication, Replies, UdpPublication};
-pub use engine::{Limits, Release};
+pub use engine::{BufferBudget, Limits, Release};
 pub use fabric::{
     check_endpoint_name, EphemeralPorts, MemoryNetwork, PortLease, Switch, SwitchEndpoint,
     EPHEMERAL_PORTS,
@@ -370,7 +381,7 @@ pub use resume::Resume;
 pub use schema::{
     is_local_host, parse_ip, read_meta, template_of, AddressClass, BindRequest, Class,
     ConnectRequest, Endpoint, ListenRequest, SendRequest, Template, MAX_DATAGRAM, MAX_LINGER,
-    OPTIONS, TEMPLATES,
+    MAX_SOCKET_BUFFER, OPTIONS, TEMPLATES,
 };
 pub use union::Union;
 pub use util::{block_on, poll_once};

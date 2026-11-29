@@ -39,13 +39,24 @@ pub struct Limits {
     /// answers a SYN pins at most this many host sockets.
     pub connecting: usize,
     /// Bytes of buffers a view may hold, every handle's worst case: a
-    /// connection's two stream directions (`2 * stream_capacity`), a
-    /// socket's datagram queue (`datagram_bytes`), a listener's backlog
-    /// of pending connections (`backlog * 2 * stream_capacity`), and a
+    /// connection's two stream directions (`2 * stream_capacity`) and the
+    /// kernel buffers it asked for (`rcvbuf + sndbuf`), a socket's
+    /// datagram queue (`datagram_bytes`), a listener's backlog of pending
+    /// connections (`backlog * 2 * stream_capacity`), and a
     /// [`Policy`](crate::Policy)'s own queue for each ephemeral socket
     /// (`datagram_bytes`). A handle that would pass it is refused
-    /// `ResourceLimit` when it is created.
+    /// `ResourceLimit` when it is created (an option that would, when
+    /// set). Layers given one [`BufferBudget`] share it.
     pub buffer_bytes: usize,
+    /// Closed connections a host edge keeps flushing to their peers at
+    /// once (each up to its close drain, holding its socket and buffer).
+    /// A close beyond it is abortive: unsent bytes are discarded and the
+    /// peer sees a reset.
+    pub draining: usize,
+    /// Closed connections with `linger` set whose close a host edge runs
+    /// on a blocking thread at once. A close beyond it is abortive
+    /// (linger 0).
+    pub lingering: usize,
     /// Live UDP sockets.
     pub sockets: usize,
     /// The largest backlog a listen may ask for (and the default).
@@ -72,6 +83,8 @@ impl Default for Limits {
             accepted: 1024,
             connecting: 64,
             buffer_bytes: 256 << 20,
+            draining: 64,
+            lingering: 16,
             sockets: 64,
             backlog: 128,
             stream_capacity: 64 * 1024,
@@ -113,6 +126,18 @@ impl Limits {
         self.buffer_bytes = n;
         self
     }
+    /// Set [`draining`](Self::draining).
+    #[must_use]
+    pub fn with_draining(mut self, n: usize) -> Self {
+        self.draining = n;
+        self
+    }
+    /// Set [`lingering`](Self::lingering).
+    #[must_use]
+    pub fn with_lingering(mut self, n: usize) -> Self {
+        self.lingering = n;
+        self
+    }
     /// Set [`sockets`](Self::sockets).
     #[must_use]
     pub fn with_sockets(mut self, n: usize) -> Self {
@@ -148,6 +173,100 @@ impl Limits {
     pub fn with_lookups(mut self, n: usize) -> Self {
         self.lookups = n;
         self
+    }
+}
+
+/// A budget of buffer bytes ([`Limits::buffer_bytes`]) that several
+/// layers of one guest's view share — its switch endpoint, its edge, its
+/// policy's own queues — so the guest's buffers are bounded once, not per
+/// layer. Each layer charges a handle's worst case when the handle is
+/// created and refunds it when the handle closes. A provider given none
+/// keeps its own of `Limits::buffer_bytes`.
+///
+/// Clones share the budget.
+#[derive(Clone)]
+pub struct BufferBudget(Arc<BudgetInner>);
+
+struct BudgetInner {
+    capacity: usize,
+    used: Mutex<usize>,
+}
+
+impl std::fmt::Debug for BufferBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BufferBudget")
+            .field("capacity", &self.0.capacity)
+            .field("used", &self.used())
+            .finish()
+    }
+}
+
+impl BufferBudget {
+    /// A budget of `bytes`.
+    pub fn new(bytes: usize) -> Self {
+        Self(Arc::new(BudgetInner {
+            capacity: bytes,
+            used: Mutex::new(0),
+        }))
+    }
+
+    /// The bytes it holds in all.
+    pub fn capacity(&self) -> usize {
+        self.0.capacity
+    }
+
+    /// The bytes charged now.
+    pub fn used(&self) -> usize {
+        *self.0.used.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn exhausted(&self) -> Error {
+        Error::resource_limit(format!(
+            "buffer budget of {} bytes exhausted",
+            self.0.capacity
+        ))
+    }
+
+    /// Charge `bytes`, refunded when the charge drops; `ResourceLimit`
+    /// when they would pass the budget.
+    pub(crate) fn charge(&self, bytes: usize) -> Result<Charge, Error> {
+        let mut used = self.0.used.lock().unwrap_or_else(|e| e.into_inner());
+        if used.saturating_add(bytes) > self.0.capacity {
+            return Err(self.exhausted());
+        }
+        *used += bytes;
+        Ok(Charge {
+            budget: self.clone(),
+            bytes,
+        })
+    }
+}
+
+/// Bytes charged to a [`BufferBudget`]; refunded on drop.
+pub(crate) struct Charge {
+    budget: BufferBudget,
+    bytes: usize,
+}
+
+impl Charge {
+    /// Charge `bytes` in place of what it holds (refused, and unchanged,
+    /// beyond the budget).
+    pub(crate) fn resize(&mut self, bytes: usize) -> Result<(), Error> {
+        let mut used = self.budget.0.used.lock().unwrap_or_else(|e| e.into_inner());
+        let others = used.saturating_sub(self.bytes);
+        if bytes > self.bytes && others.saturating_add(bytes) > self.budget.0.capacity {
+            return Err(self.budget.exhausted());
+        }
+        *used = others + bytes;
+        self.bytes = bytes;
+        Ok(())
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        let mut used = self.budget.0.used.lock().unwrap_or_else(|e| e.into_inner());
+        *used = used.saturating_sub(self.bytes);
     }
 }
 
@@ -242,12 +361,15 @@ struct Tables {
     listeners: Table<Listener>,
     conns: Table<Conn>,
     sockets: Table<Socket>,
+    /// What each live handle holds of the buffer budget.
+    charges: BTreeMap<(Kind, u64), Charge>,
 }
 
 /// One provider view: a backend plus its handle tables.
 pub(crate) struct Engine {
     backend: Box<dyn Backend>,
     limits: Limits,
+    budget: BufferBudget,
     tables: Mutex<Tables>,
     /// Marked by every handle of the view on any change: the aggregate
     /// lenses examine its candidates, and `{tcp,udp}/ready/wait` parks on
@@ -272,9 +394,16 @@ fn read_only(path: &Path) -> Error {
 
 impl Engine {
     pub fn new(backend: impl Backend, limits: Limits) -> Arc<Self> {
+        let budget = BufferBudget::new(limits.buffer_bytes);
+        Self::with_budget(backend, limits, budget)
+    }
+
+    /// A view charging its buffers to `budget` (shared with other layers).
+    pub fn with_budget(backend: impl Backend, limits: Limits, budget: BufferBudget) -> Arc<Self> {
         Arc::new(Self {
             backend: Box::new(backend),
             limits,
+            budget,
             tables: Mutex::new(Tables::default()),
             ready: Arc::default(),
             releases: AtomicU64::new(0),
@@ -339,6 +468,7 @@ impl Engine {
             taken.0.values().for_each(|_| self.retire_listener());
             taken.1.values().for_each(|c| c.retire(&self.retired));
             taken.2.values().for_each(|s| s.retire(&self.retired));
+            tables.charges.clear();
             taken
         };
         listeners.values().for_each(|l| l.close());
@@ -481,44 +611,33 @@ impl Engine {
         }
     }
 
-    /// The buffer bytes the view's handles may hold (see
-    /// [`Limits::buffer_bytes`]).
-    fn buffered(&self, tables: &Tables) -> usize {
-        let stream = self.limits.stream_capacity.saturating_mul(2);
-        let listeners: usize = tables
-            .listeners
-            .items
-            .values()
-            .map(|l| l.backlog().saturating_mul(stream))
-            .fold(0, usize::saturating_add);
-        tables
-            .conns
-            .items
-            .len()
-            .saturating_mul(stream)
-            .saturating_add(
-                tables
-                    .sockets
-                    .items
-                    .len()
-                    .saturating_mul(self.limits.datagram_bytes),
-            )
-            .saturating_add(listeners)
+    /// What a connection with `options` holds at worst: its two stream
+    /// directions and the kernel buffers it asks for.
+    fn conn_cost(&self, options: &BTreeMap<String, Value>) -> usize {
+        let kernel = |key: &str| match options.get(key) {
+            Some(Value::Integer(n)) => usize::try_from(*n).unwrap_or(usize::MAX),
+            _ => 0,
+        };
+        self.limits
+            .stream_capacity
+            .saturating_mul(2)
+            .saturating_add(kernel("rcvbuf"))
+            .saturating_add(kernel("sndbuf"))
     }
 
-    /// Refuse a handle whose buffers (`cost` bytes) would pass the budget.
-    fn charge(&self, tables: &Tables, cost: usize) -> Result<(), Error> {
-        if self.buffered(tables).saturating_add(cost) > self.limits.buffer_bytes {
-            return Err(Error::resource_limit(format!(
-                "buffer budget of {} bytes exhausted",
-                self.limits.buffer_bytes
-            )));
+    /// Charge connection `id` `cost` in place of what it holds.
+    fn resize_conn(&self, id: u64, cost: usize) -> Result<(), Error> {
+        match self.lock().charges.get_mut(&(Kind::Conn, id)) {
+            Some(charge) => charge.resize(cost),
+            None => Ok(()),
         }
-        Ok(())
     }
 
-    fn conn_cost(&self) -> usize {
-        self.limits.stream_capacity.saturating_mul(2)
+    /// A listener's backlog of pending connections, at worst.
+    fn backlog_cost(&self, backlog: usize) -> usize {
+        backlog
+            .max(1)
+            .saturating_mul(self.limits.stream_capacity.saturating_mul(2))
     }
 
     fn accept(&self, listener: &Listener) -> Result<Option<Value>, Error> {
@@ -533,12 +652,15 @@ impl Engine {
                 self.limits.accepted
             )));
         }
-        self.charge(&tables, self.conn_cost())?;
+        let charge = self
+            .budget
+            .charge(self.conn_cost(&crate::schema::default_options()))?;
         let Some(incoming) = listener.take() else {
             return Ok(None);
         };
         let conn = Conn::accepted(incoming);
         let id = tables.conns.insert(conn.clone());
+        tables.charges.insert((Kind::Conn, id), charge);
         conn.observe(self.mark(Kind::Conn, id));
         Ok(Some(Kind::Conn.link(id)))
     }
@@ -693,11 +815,12 @@ impl Engine {
                     .min(self.limits.backlog);
                 let mut tables = self.lock();
                 tables.listeners.room(self.limits.listeners, "listener")?;
-                self.charge(&tables, backlog.max(1).saturating_mul(self.conn_cost()))?;
+                let charge = self.budget.charge(self.backlog_cost(backlog))?;
                 let listener = self.backend.listen(&request, backlog, &self.limits)?;
                 // Registered (reachable) by the backend already: observed
                 // now, its mark examines whatever arrived meanwhile.
                 let id = tables.listeners.insert(listener.clone());
+                tables.charges.insert((Kind::Listener, id), charge);
                 listener.observe(self.mark(Kind::Listener, id));
                 return Ok(Kind::Listener.path(id));
             }
@@ -723,12 +846,17 @@ impl Engine {
                             self.limits.connecting
                         )));
                     }
-                    self.charge(&tables, self.conn_cost())?;
-                    tables.conns.insert(conn.clone())
+                    let charge = self.budget.charge(self.conn_cost(&request.options))?;
+                    let id = tables.conns.insert(conn.clone());
+                    tables.charges.insert((Kind::Conn, id), charge);
+                    id
                 };
                 conn.observe(self.mark(Kind::Conn, id));
                 if let Err(e) = self.backend.connect(&request, conn.clone(), &self.limits) {
-                    self.lock().conns.items.remove(&id);
+                    let mut tables = self.lock();
+                    tables.conns.items.remove(&id);
+                    tables.charges.remove(&(Kind::Conn, id));
+                    drop(tables);
                     conn.close();
                     return Err(e);
                 }
@@ -738,9 +866,10 @@ impl Engine {
                 let request = BindRequest::from_value(&value)?;
                 let mut tables = self.lock();
                 tables.sockets.room(self.limits.sockets, "socket")?;
-                self.charge(&tables, self.limits.datagram_bytes)?;
+                let charge = self.budget.charge(self.limits.datagram_bytes)?;
                 let socket = self.backend.bind(&request, &self.limits)?;
                 let id = tables.sockets.insert(socket.clone());
+                tables.charges.insert((Kind::Socket, id), charge);
                 socket.observe(self.mark(Kind::Socket, id));
                 return Ok(Kind::Socket.path(id));
             }
@@ -771,7 +900,20 @@ impl Engine {
                     }
                     ["options", key] => {
                         let key = PathComponent::key_of(key).unwrap_or_default();
-                        conn.set_option(&key, check_option(&key, &value)?)?
+                        let value = check_option(&key, &value)?;
+                        if matches!(key.as_ref(), "rcvbuf" | "sndbuf") {
+                            // Kernel buffers asked for are charged too.
+                            let before = conn.options();
+                            let mut after = before.clone();
+                            after.insert(key.to_string(), value.clone());
+                            self.resize_conn(id, self.conn_cost(&after))?;
+                            if let Err(e) = conn.set_option(&key, value) {
+                                let _ = self.resize_conn(id, self.conn_cost(&before));
+                                return Err(e);
+                            }
+                        } else {
+                            conn.set_option(&key, value)?
+                        }
                     }
                     ["interest"] => conn.set_interest(Interest::from_value(&value)?),
                     _ => return Err(self.refuse(&path)),
@@ -811,6 +953,7 @@ impl Engine {
     fn write_handle(&self, kind: Kind, id: u64, path: Path, value: Value) -> Result<Path, Error> {
         let mut tables = self.lock();
         if value.is_null() {
+            tables.charges.remove(&(kind, id));
             match kind {
                 // Counted with the tables held, before the close: an
                 // observer sees the handle or its count, never neither.
@@ -1185,27 +1328,48 @@ mod tests {
             .with_stream_capacity(1024)
             .with_backlog(2)
             .with_datagram_bytes(4096)
-            .with_buffer_bytes(4096 + 2048 + 4096);
+            .with_buffer_bytes(4096 + 2048 + 512 + 4096);
         let mut net = MemoryNetwork::with_limits(limits);
         let port = |n: i64| Record::parsed(map([("port", Value::from(n))]));
+        let connect = |rcvbuf: i64| {
+            Record::parsed(map([
+                ("to", Value::from("localhost:1")),
+                (
+                    "options",
+                    map([
+                        ("rcvbuf", Value::Integer(rcvbuf)),
+                        ("sndbuf", Value::Integer(256)),
+                    ]),
+                ),
+            ]))
+        };
         // A listener of backlog 2: 2 * 2 * 1024.
         net.write_detached(&w("tcp/listen"), port(1)).await.unwrap();
-        // A connection (and its accepted side, once accepted): 2 * 1024.
+        // A connection: 2 * 1024, and the kernel buffers it asks for.
+        let conn = net
+            .write_detached(&w("tcp/connect"), connect(256))
+            .await
+            .unwrap();
+        net.write_detached(&w("udp/bind"), port(2)).await.unwrap();
+        // Asking for more kernel buffer than the budget has is refused.
+        assert!(matches!(
+            net.write_detached(
+                &w(&format!("{conn}/options/rcvbuf")),
+                Record::parsed(Value::Integer(4096)),
+            )
+            .await,
+            Err(Error::ResourceLimit { .. })
+        ));
         net.write_detached(
-            &w("tcp/connect"),
-            Record::parsed(map([("to", Value::from("localhost:1"))])),
+            &w(&format!("{conn}/options/rcvbuf")),
+            Record::parsed(Value::Integer(128)),
         )
         .await
         .unwrap();
-        net.write_detached(&w("udp/bind"), port(2)).await.unwrap();
         for refused in [
             net.write_detached(&w("udp/bind"), port(3)).await,
             net.write_detached(&w("tcp/listen"), port(4)).await,
-            net.write_detached(
-                &w("tcp/connect"),
-                Record::parsed(map([("to", Value::from("localhost:1"))])),
-            )
-            .await,
+            net.write_detached(&w("tcp/connect"), connect(1)).await,
         ] {
             assert!(
                 matches!(refused, Err(Error::ResourceLimit { .. })),
@@ -1217,6 +1381,45 @@ mod tests {
             .await
             .unwrap();
         net.write_detached(&w("udp/bind"), port(3)).await.unwrap();
+    }
+
+    /// Layers given one budget share it: what the switch endpoint holds
+    /// leaves the policy less, and a close refunds both.
+    #[tokio::test]
+    async fn layers_share_one_buffer_budget() {
+        use crate::schema::map;
+        use crate::{MemoryNetwork, Policy, Switch};
+        use structfs_core_store::{DetachedWriter, Record};
+        let w = |p: &str| Path::parse(p).unwrap();
+        let limits = Limits::default().with_datagram_bytes(1024);
+        let budget = BufferBudget::new(2048);
+        let switch = Switch::with_limits(limits.clone());
+        let mut endpoint = switch.budgeted_endpoint("", "web", budget.clone()).unwrap();
+        let mut policy = Policy::new(MemoryNetwork::new())
+            .limits(limits)
+            .buffer_budget(budget.clone());
+        let bind = || Record::parsed(map([("port", Value::from(0i64))]));
+        endpoint
+            .write_detached(&w("udp/bind"), bind())
+            .await
+            .unwrap();
+        policy.write_detached(&w("udp/bind"), bind()).await.unwrap();
+        assert_eq!(budget.used(), 2048);
+        for refused in [
+            endpoint.write_detached(&w("udp/bind"), bind()).await,
+            policy.write_detached(&w("udp/bind"), bind()).await,
+        ] {
+            assert!(
+                matches!(refused, Err(Error::ResourceLimit { .. })),
+                "{refused:?}"
+            );
+        }
+        endpoint
+            .write_detached(&w("udp/sockets/0"), Record::parsed(Value::Null))
+            .await
+            .unwrap();
+        policy.write_detached(&w("udp/bind"), bind()).await.unwrap();
+        assert_eq!(budget.capacity(), 2048);
     }
 
     #[tokio::test]

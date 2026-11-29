@@ -72,28 +72,38 @@ names resolve to, in every spelling a resolver accepts (`2852039166` is
 | Rule | Admits |
 | --- | --- |
 | `*:443`, `*.example.com:443` | globally routable unicast only (a label wildcard matches names beneath it, never itself or an address) |
-| `db.internal:5432`, `10.0.0.0/8:5432`, `[fd00::/8]:*` | global, private (RFC 1918, CGNAT `100.64/10`, ULA) and documentation addresses |
+| `api.example:443` | the global addresses the name resolves to; a private one only when an address or network rule for the port covers it too (no DNS rebinding into the host's LAN; the refusal names the rule to add) |
+| `10.0.0.0/8:5432`, `[fd00::/8]:*` | global, private (RFC 1918, CGNAT `100.64/10`, ULA) and documentation addresses in the network |
 | `169.254.169.254:80`, `[fe80::1]:80` | exactly that address, whatever its class (link-local, metadata, multicast, broadcast, reserved) |
 | `localhost:80`, `127.0.0.1:80` | the local host (a guest's own loopback: never via a wildcard) |
 
 A guest-facing edge (`EdgeConfig::without_host_loopback`) also refuses the
-host's own interface addresses, except those admitted by address
-(`EdgeConfig::admit_host_addr`).
+host's own interface addresses (and the NAT64, 6to4 and mapped forms
+embedding them; enumerated with `getifaddrs` where the host binds
+addresses it does not hold), except those admitted by address
+(`EdgeConfig::admit_host_addr`), worded as a policy refusal.
 
 **Budgets.** `Limits` bounds each view: listeners, outbound connections
 (`conns`, `connecting` of them in flight), accepted connections apart
 (`accepted`), sockets, pending lookups (`lookups`, every entry point on an
-edge), and the worst-case bytes of buffers (`buffer_bytes`: two stream
-directions per connection, each socket's queue, each listener's backlog,
-a policy's own queues), each refused `ResourceLimit` when a handle is
-created. Edges run lookups in a `LookupPool` (by default one per process:
-32 at once, 8 per edge), fair between edges, and never remember a lookup
-that timed out. A connection closed while connecting abandons its host
-socket. `linger` is at most 5 seconds, and a lingering close runs on a
-blocking thread.
+edge), closes still flushing (`draining`) and lingering (`lingering`) —
+beyond either, a close is abortive — and the worst-case bytes of buffers
+(`buffer_bytes`: two stream directions and the requested kernel buffers
+per connection, each socket's queue, each listener's backlog, a policy's
+own queues), each refused `ResourceLimit` when a handle is created. Give
+one `BufferBudget` to every layer of a guest's view
+(`Switch::budgeted_endpoint`, `EdgeConfig::with_buffer_budget`,
+`Policy::buffer_budget`) to bound it once. Edges run lookups in a
+`LookupPool` (by default one per process: 32 at once, 8 per edge), fair
+between edges keyed by `EdgeConfig::with_lookup_key` (one slot reserved
+per live key), and never remember a lookup that timed out. A connection
+closed while connecting abandons its host socket. `linger` is at most 5
+seconds, and a lingering close runs on a blocking thread; `rcvbuf` and
+`sndbuf` are at most 4 MiB.
 
 The guest reads its effective policy, read-only, at `policy`: link names,
-the effective allowlist, its guest ports (`published` or not), UDP
+the effective allowlist (`{rule, admits: [class]}` per rule, rules that
+admit nothing left out), its guest ports (`published` or not), UDP
 `replies` and `allow_unpublished` — never a host address or port. Every
 provider serves it (an engine its links only; a `Union` merges its sides).
 

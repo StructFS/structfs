@@ -14,7 +14,7 @@ use structfs_service::handles::Gate;
 
 use crate::cells::Interest;
 use crate::config::{PolicyConfig, Replies};
-use crate::engine::Limits;
+use crate::engine::{BufferBudget, Limits};
 use crate::fabric::{EphemeralPorts, PortLease};
 use crate::observe::{Observation, Observe, WeakObservation};
 use crate::schema::{
@@ -99,6 +99,67 @@ fn parse_net(text: &str) -> Option<(IpAddr, u8)> {
         }
     };
     (!host_bits).then_some((addr, prefix))
+}
+
+/// The ranges of the classes a network rule may admit, and of the ones
+/// beside global it never does (`(network, prefix)` as text).
+const PRIVATE: [(&str, u8); 5] = [
+    ("10.0.0.0", 8),
+    ("172.16.0.0", 12),
+    ("192.168.0.0", 16),
+    ("100.64.0.0", 10),
+    ("fc00::", 7),
+];
+const DOCUMENTATION: [(&str, u8); 7] = [
+    ("192.0.2.0", 24),
+    ("198.51.100.0", 24),
+    ("203.0.113.0", 24),
+    ("198.18.0.0", 15),
+    ("2001:db8::", 32),
+    ("3fff::", 20),
+    ("2001:2::", 48),
+];
+const SPECIAL: [(&str, u8); 16] = [
+    ("0.0.0.0", 8),
+    ("127.0.0.0", 8),
+    ("169.254.0.0", 16),
+    ("224.0.0.0", 4),
+    ("240.0.0.0", 4),
+    ("192.0.0.0", 24),
+    ("192.88.99.0", 24),
+    ("::", 128),
+    ("::1", 128),
+    ("fe80::", 10),
+    ("ff00::", 8),
+    ("100::", 64),
+    ("2001::", 32),
+    ("::", 3),
+    ("4000::", 2),
+    ("8000::", 1),
+];
+
+/// Whether the network `net/prefix` holds an address of `class`
+/// (global, private or documentation): it overlaps one of the class's
+/// ranges; for global, it is not wholly inside a range of another class.
+fn net_meets_class(net: IpAddr, prefix: u8, class: AddressClass) -> bool {
+    let overlaps = |(range, len): &(&str, u8)| {
+        let range: IpAddr = range.parse().expect("valid range");
+        in_net(net, range, *len.min(&prefix)) || in_net(range, net, prefix)
+    };
+    let inside = |(range, len): &(&str, u8)| {
+        let range: IpAddr = range.parse().expect("valid range");
+        prefix >= *len && in_net(net, range, *len)
+    };
+    match class {
+        AddressClass::Private => PRIVATE.iter().any(overlaps),
+        AddressClass::Documentation => DOCUMENTATION.iter().any(overlaps),
+        AddressClass::Global => !PRIVATE
+            .iter()
+            .chain(DOCUMENTATION.iter())
+            .chain(SPECIAL.iter())
+            .any(inside),
+        _ => false,
+    }
 }
 
 impl Pattern {
@@ -190,8 +251,8 @@ impl Pattern {
 
     /// Whether the pattern admits the address `ip`, reached through
     /// `target` (the name or literal the destination was routed to), by
-    /// its [`AddressClass`]: a wildcard admits global addresses only; a
-    /// name rule (for its own name) and a network global, private and
+    /// its [`AddressClass`]: a wildcard, and a name rule (for its own
+    /// name), admit global addresses only; a network global, private and
     /// documentation ones; an address rule exactly its address, whatever
     /// its class. A local address is admitted only by a rule naming a
     /// local host — that address, or the local name it was reached by.
@@ -203,9 +264,12 @@ impl Pattern {
         match &self.host {
             HostPattern::Any => class.wildcard_admits(),
             HostPattern::Beneath(_) => class.wildcard_admits() && self.matches_name(target),
+            // A name's DNS is not the host's to vouch for: it admits
+            // global addresses only (a private one needs an address or
+            // network rule too — no rebinding into the host's LAN).
             HostPattern::Name(name) => {
                 same_host(name, target)
-                    && (class.explicit_admits()
+                    && (class.wildcard_admits()
                         || (class == AddressClass::Local && is_local_host(name)))
             }
             HostPattern::Addr(addr) => addr.to_canonical() == ip.to_canonical(),
@@ -292,6 +356,43 @@ impl Pattern {
         })
     }
 
+    /// The address classes the pattern can admit — what the guest's
+    /// `policy` lists beside it, so a narrowed rule never reads more
+    /// permissive than it is. Empty: it admits nothing.
+    fn admits_classes(&self) -> Vec<AddressClass> {
+        use AddressClass::{Documentation, Global, Local, Private};
+        let mut classes = match &self.host {
+            HostPattern::Any | HostPattern::Beneath(_) => vec![Global],
+            HostPattern::Name(name) if is_local_host(name) => vec![Local],
+            HostPattern::Name(_) => vec![Global],
+            HostPattern::Addr(ip) => vec![AddressClass::of(*ip)],
+            HostPattern::Net(net, prefix) => [Global, Private, Documentation]
+                .into_iter()
+                .filter(|class| net_meets_class(*net, *prefix, *class))
+                .collect(),
+        };
+        if self.global_only {
+            classes.retain(|class| *class == Global);
+        }
+        classes
+    }
+
+    /// The guest's view of the rule: `{rule, admits: [classes]}`.
+    fn guest_value(&self) -> Value {
+        map([
+            ("rule", Value::from(self.text())),
+            (
+                "admits",
+                Value::Array(
+                    self.admits_classes()
+                        .into_iter()
+                        .map(|class| Value::from(class.as_str()))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
     /// The pattern as written: `host:port`, either part `*`, an IPv6 host
     /// bracketed.
     fn text(&self) -> String {
@@ -325,6 +426,9 @@ struct Ephemeral {
     sent: VecDeque<Endpoint>,
     queue: VecDeque<Value>,
     queue_bytes: usize,
+    /// The queue's worst case, held of the buffer budget (refunded when
+    /// the socket is forgotten).
+    _charge: Option<crate::engine::Charge>,
 }
 
 /// Whether two endpoints are the same destination: equal, or the same
@@ -521,7 +625,8 @@ impl Rules {
         };
         let mut allow: Vec<Pattern> = Vec::new();
         for pattern in effective {
-            if !allow.contains(&pattern) {
+            // A rule that can admit nothing is no rule.
+            if !pattern.admits_classes().is_empty() && !allow.contains(&pattern) {
                 allow.push(pattern);
             }
         }
@@ -571,7 +676,7 @@ impl Rules {
             ),
             (
                 "allow",
-                Value::Array(self.allow.iter().map(|p| Value::from(p.text())).collect()),
+                Value::Array(self.allow.iter().map(Pattern::guest_value).collect()),
             ),
             ("tcp", Value::Map(tcp)),
             ("udp", Value::Map(udp)),
@@ -625,8 +730,9 @@ impl Rules {
             let class = AddressClass::of(ip);
             let admitted = match parse_ip(&route.target.host) {
                 Some(target) => target.to_canonical() == ip.to_canonical(),
+                // A link to a name vouches for the name, not its DNS.
                 None => {
-                    class.explicit_admits() || (class == AddressClass::Local && route.local_link)
+                    class.wildcard_admits() || (class == AddressClass::Local && route.local_link)
                 }
             };
             if admitted {
@@ -651,10 +757,10 @@ impl Rules {
             let (canonical, ok, v4) = match parse_ip(addr) {
                 Some(ip) => {
                     let ok = self.admits(route, ip);
-                    if !ok {
-                        refused = Some(AddressClass::of(ip));
-                    }
                     let ip = ip.to_canonical();
+                    if !ok {
+                        refused = Some((AddressClass::of(ip), Some(ip)));
+                    }
                     (ip.to_string(), ok, ip.is_ipv4())
                 }
                 // A provider's own name for an address (an in-process
@@ -662,7 +768,7 @@ impl Rules {
                 None => {
                     let ok = !is_local_host(addr) || route.local_link;
                     if !ok {
-                        refused = Some(AddressClass::Local);
+                        refused = Some((AddressClass::Local, None));
                     }
                     (addr.clone(), ok, false)
                 }
@@ -674,11 +780,39 @@ impl Rules {
         let chosen = admitted.iter().find(|(_, v4)| *v4).or(admitted.first());
         match (chosen, refused) {
             (Some((addr, _)), _) => Ok(Some(addr.clone())),
-            (None, Some(class)) => Err(denied(format!(
-                "{}: it resolves to a {} address no rule admits",
-                route.target,
-                class.as_str()
-            ))),
+            (None, Some((class, ip))) => {
+                // Say which rule would admit it, where one could.
+                let hint = match (class, ip) {
+                    (AddressClass::Private | AddressClass::Documentation, Some(ip)) => {
+                        format!(
+                            "; a name admits only global addresses: also allow the address \
+                             or a network containing it (e.g. '{}')",
+                            Pattern {
+                                host: HostPattern::Addr(ip),
+                                port: Some(route.target.port),
+                                global_only: false,
+                            }
+                            .text()
+                        )
+                    }
+                    (AddressClass::Local, _) => String::new(),
+                    (_, Some(ip)) => format!(
+                        "; only a rule naming the address admits it (e.g. '{}')",
+                        Pattern {
+                            host: HostPattern::Addr(ip),
+                            port: Some(route.target.port),
+                            global_only: false,
+                        }
+                        .text()
+                    ),
+                    _ => String::new(),
+                };
+                Err(denied(format!(
+                    "{}: it resolves to a {} address no rule admits{hint}",
+                    route.target,
+                    class.as_str()
+                )))
+            }
             (None, None) => Ok(None),
         }
     }
@@ -861,6 +995,8 @@ pub struct Policy<N> {
     gate: Arc<Gate>,
     ports: Option<EphemeralPorts>,
     limits: Limits,
+    budget: BufferBudget,
+    shared_budget: bool,
     config: Arc<PolicyConfig>,
 }
 
@@ -873,6 +1009,8 @@ impl<N> Clone for Policy<N> {
             gate: self.gate.clone(),
             ports: self.ports.clone(),
             limits: self.limits.clone(),
+            budget: self.budget.clone(),
+            shared_budget: self.shared_budget,
             config: self.config.clone(),
         }
     }
@@ -888,6 +1026,8 @@ impl<N> Policy<N> {
             gate: Arc::default(),
             ports: None,
             limits: Limits::default(),
+            budget: BufferBudget::new(Limits::default().buffer_bytes),
+            shared_budget: false,
             config: Arc::default(),
         }
     }
@@ -961,7 +1101,20 @@ impl<N> Policy<N> {
     #[must_use]
     pub fn limits(mut self, limits: Limits) -> Self {
         self.config_mut().limits = Some(limits.clone());
+        if !self.shared_budget {
+            self.budget = BufferBudget::new(limits.buffer_bytes);
+        }
         self.limits = limits;
+        self
+    }
+
+    /// Charge the policy's own queues to `budget`, shared with the other
+    /// layers of the guest's view (in place of one of its own of
+    /// [`Limits::buffer_bytes`]).
+    #[must_use]
+    pub fn buffer_budget(mut self, budget: BufferBudget) -> Self {
+        self.budget = budget;
+        self.shared_budget = true;
         self
     }
 
@@ -1407,6 +1560,7 @@ struct View<N> {
     gate: Arc<Gate>,
     ports: Option<EphemeralPorts>,
     limits: Limits,
+    budget: BufferBudget,
 }
 
 impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
@@ -2282,14 +2436,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                     None => {
                         // The policy's own queue for it counts against
                         // the view's buffer budget.
-                        let held = self.lock().sockets.len();
-                        let cost = self.limits.datagram_bytes;
-                        if held.saturating_add(1).saturating_mul(cost) > self.limits.buffer_bytes {
-                            return Err(Error::resource_limit(format!(
-                                "buffer budget of {} bytes exhausted",
-                                self.limits.buffer_bytes
-                            )));
-                        }
+                        let charge = self.budget.charge(self.limits.datagram_bytes)?;
                         let guest_port = (request.port != 0).then_some(request.port);
                         let ephemeral = BindRequest {
                             port: 0,
@@ -2301,6 +2448,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                                 id,
                                 Ephemeral {
                                     guest_port,
+                                    _charge: Some(charge),
                                     ..Ephemeral::default()
                                 },
                             );
@@ -2415,6 +2563,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> Policy<N> {
             gate: self.gate.clone(),
             ports: self.ports.clone(),
             limits: self.limits.clone(),
+            budget: self.budget.clone(),
         }
     }
 }

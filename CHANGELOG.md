@@ -181,23 +181,35 @@ change observable behaviour.
   multicast, broadcast, reserved, local; embedded IPv4 as what it
   embeds), and a `Policy` admits by it, on literals and on what names
   resolve to: `*` and the new `*.example.com` label wildcard (names
-  beneath it only) admit global addresses only; a name rule and the new
-  CIDR rules (`10.0.0.0/8:5432`, `[fd00::/8]:*`) private and
-  documentation ones too; link-local, cloud metadata, multicast,
+  beneath it only) and exact name rules (and links to names) admit
+  global addresses only — a private address a name resolves to needs an
+  address or CIDR rule for the port too, and the refusal names it; the
+  new CIDR rules (`10.0.0.0/8:5432`, `[fd00::/8]:*`) admit private and
+  documentation addresses too; link-local, cloud metadata, multicast,
   broadcast and reserved addresses only a rule naming that address.
-  Declarations meet grants under the classes. `Limits` gains `accepted`
-  (inbound connections, budgeted apart from outbound `conns`),
-  `connecting` (connects in flight) and `buffer_bytes` (every handle's
-  worst-case buffers, refused at creation). An edge budgets every lookup
-  (`resolve/{name}`, its `ready`, datagrams and connects to names) against
-  `lookups`, runs them in a `LookupPool` shared and fair between edges
-  (`EdgeConfig::with_lookup_pool`; `LookupPool::shared` by default), and
-  never remembers a lookup that timed out or failed (a definitive
-  "no such name" for 5 seconds); closing a connection mid-connect drops
-  its host socket; `without_host_loopback` also refuses the host's own
-  interface addresses, but those admitted by `EdgeConfig::admit_host_addr`.
-  The `linger` option is capped at `MAX_LINGER` (5 seconds), and a
-  lingering socket is closed on a blocking thread. A switch compares
+  Declarations meet grants under the classes, and the guest's `policy`
+  lists each rule as `{rule, admits: [class]}`, leaving out rules that
+  admit nothing. `Limits` gains `accepted` (inbound connections, budgeted
+  apart from outbound `conns`), `connecting` (connects in flight),
+  `draining` and `lingering` (closes still flushing or lingering; beyond
+  either, and beyond process-wide caps, a close is abortive) and
+  `buffer_bytes` (every handle's worst-case buffers, kernel buffers
+  included, refused at creation); `BufferBudget` shares one budget across
+  a guest's layers (`Switch::budgeted_endpoint`,
+  `EdgeConfig::with_buffer_budget`, `Policy::buffer_budget`). An edge
+  budgets every lookup (`resolve/{name}`, its `ready`, datagrams and
+  connects to names) against `lookups`, runs them in a `LookupPool`
+  shared and fair between edges (`EdgeConfig::with_lookup_pool`,
+  `with_lookup_key`; one slot reserved per live key; `LookupPool::shared`
+  by default), and never remembers a lookup that timed out or failed (a
+  definitive "no such name" for 5 seconds); closing a connection
+  mid-connect drops its host socket; `without_host_loopback` also
+  refuses the host's own interface addresses in every embedding form
+  (enumerated where the host binds addresses it does not hold), worded
+  as a policy refusal, but those admitted by `EdgeConfig::admit_host_addr`.
+  The `linger` option is capped at `MAX_LINGER` (5 seconds), `rcvbuf` and
+  `sndbuf` at `MAX_SOCKET_BUFFER` (4 MiB), and a lingering socket is
+  closed on a blocking thread. A switch compares
   names as a resolver does (case, trailing dots) and owns each
   endpoint's own name; a publication's host is an address literal
   (`localhost` is `127.0.0.1`).
@@ -385,9 +397,12 @@ change observable behaviour.
   addresses lets the edge reach it. A block's own name is reserved at
   the edge in every spelling. Each block's view is bounded by
   `network::block_limits` (backlog 32, 512 outbound and 512 accepted
-  connections, 32 connecting, 32 lookups, 64 MiB of buffers); a run's
-  lookups share one pool (`network::LOOKUPS`, 8 per block:
-  `LOOKUPS_PER_BLOCK`). Recordings keep every byte read from the network
+  connections, 32 connecting, 32 lookups, 16 draining and 4 lingering
+  closes, 64 MiB of buffers in one budget across the block's switch
+  endpoint, edge and policy); a run's lookups share one pool
+  (`network::LOOKUPS`), each block's share sized to the number of
+  networked blocks (`network::lookup_share`) and accounted by its path
+  across restarts. Recordings keep every byte read from the network
   and are unbounded; the README says how to bound them.
 - browser host: `block-store.ts` (`createBlockStore`, the store
   construction the worker uses), `preambleProfile`, `canonicalText`.

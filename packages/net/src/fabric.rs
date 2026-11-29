@@ -718,6 +718,19 @@ impl Switch {
     /// [`check_endpoint_name`] refuses is `InvalidArgument`. The key is free
     /// again once the view (every clone) is dropped.
     pub fn scoped_endpoint(&self, scope: &str, name: &str) -> Result<SwitchEndpoint, Error> {
+        let budget = crate::BufferBudget::new(self.limits.buffer_bytes);
+        self.budgeted_endpoint(scope, name, budget)
+    }
+
+    /// [`scoped_endpoint`](Self::scoped_endpoint), charging its buffers to
+    /// `budget` — shared with the other layers of the block's view, so the
+    /// block's buffers are bounded once.
+    pub fn budgeted_endpoint(
+        &self,
+        scope: &str,
+        name: &str,
+        budget: crate::BufferBudget,
+    ) -> Result<SwitchEndpoint, Error> {
         check_endpoint_name(name)?;
         let key = if scope.is_empty() {
             name.to_string()
@@ -745,12 +758,13 @@ impl Switch {
                 .scoped
                 .insert((scope.to_string(), name.to_string()), key.clone());
         }
-        let engine = Engine::new(
+        let engine = Engine::with_budget(
             FabricBackend {
                 fabric: self.fabric.clone(),
                 host: key.clone(),
             },
             self.limits.clone(),
+            budget,
         );
         Ok(SwitchEndpoint {
             engine,
