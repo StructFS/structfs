@@ -13,7 +13,8 @@ use crate::schema::{
     ready_value, BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready,
     SendRequest,
 };
-use crate::util::Held;
+use crate::util::{Held, Pinned};
+use structfs_service::handles::Gate;
 
 /// A listener or socket opened on one or both sides.
 #[derive(Clone, Copy, Debug, Default)]
@@ -34,9 +35,16 @@ struct Pairs {
     peers: BTreeMap<u64, BTreeMap<String, Side>>,
     next_listener: u64,
     next_socket: u64,
+    /// Counts changes to the pairs: a wait parked for one re-checks.
+    generation: u64,
 }
 
 impl Pairs {
+    /// Note a change to the pairs.
+    fn touch(&mut self) {
+        self.generation += 1;
+    }
+
     fn of(&mut self, kind: Kind) -> &mut BTreeMap<u64, Pair> {
         match kind {
             Kind::Socket => &mut self.sockets,
@@ -87,6 +95,7 @@ pub struct Union<A, B> {
     a: Arc<A>,
     b: Arc<B>,
     pairs: Arc<Mutex<Pairs>>,
+    gate: Arc<Gate>,
 }
 
 impl<A, B> Clone for Union<A, B> {
@@ -95,6 +104,7 @@ impl<A, B> Clone for Union<A, B> {
             a: self.a.clone(),
             b: self.b.clone(),
             pairs: self.pairs.clone(),
+            gate: self.gate.clone(),
         }
     }
 }
@@ -106,6 +116,7 @@ impl<A, B> Union<A, B> {
             a: Arc::new(a),
             b: Arc::new(b),
             pairs: Arc::default(),
+            gate: Arc::default(),
         }
     }
 
@@ -119,11 +130,25 @@ struct View<A, B> {
     a: Held<A>,
     b: Held<B>,
     pairs: Arc<Mutex<Pairs>>,
+    /// Notified when the pairs change.
+    gate: Arc<Gate>,
 }
 
 impl<A, B> View<A, B> {
     fn lock(&self) -> MutexGuard<'_, Pairs> {
         self.pairs.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Change the pairs, and wake what waits on them.
+    fn change<T>(&self, f: impl FnOnce(&mut Pairs) -> T) -> T {
+        let out = {
+            let mut pairs = self.lock();
+            let out = f(&mut pairs);
+            pairs.touch();
+            out
+        };
+        self.gate.notify();
+        out
     }
 
     fn pair(&self, kind: Kind, id: u64) -> Option<Pair> {
@@ -301,6 +326,9 @@ where
             Path::parse(&format!("{}/wait", lens.path())).expect("valid"),
         );
         loop {
+            // Taken before the lenses are read: a pair registered after it
+            // wakes the park below.
+            let seen = self.lock().generation;
             let Some((side, answer)) = either(self.a.read(&wait), self.b.read(&wait)).await? else {
                 return Ok(None);
             };
@@ -318,7 +346,32 @@ where
             if !ready_is_empty(&ready) {
                 return Ok(Some(ready_value(ready)));
             }
+            // The side answered only with handles the union does not map
+            // (yet): asking it again would answer at once. Park instead on
+            // the other side, or on the union's pairs changing (a pair
+            // registered maps them).
+            let other = match side {
+                Side::A => self.b.read(&wait),
+                Side::B => self.a.read(&wait),
+            };
+            let changed = self.changed(seen);
+            if crate::util::first(other, changed).await?.is_none() {
+                self.changed(seen).await?;
+            }
         }
+    }
+
+    /// Resolves once the union's pairs change after generation `seen`.
+    fn changed(&self, seen: u64) -> DetachedFuture<Option<Record>> {
+        let (gate, pairs) = (self.gate.clone(), self.pairs.clone());
+        Box::pin(async move {
+            gate.wait_until(|| {
+                let generation = pairs.lock().unwrap_or_else(|e| e.into_inner()).generation;
+                (generation != seen).then_some(())
+            })
+            .await;
+            Ok(Some(Record::parsed(Value::Null)))
+        })
     }
 
     /// The nodes of both halves of a pair.
@@ -510,69 +563,95 @@ where
         port: u16,
         request: impl Fn(u16) -> Value,
     ) -> Result<Path, Error> {
+        // The pair is registered as soon as its first half exists (and
+        // updated as the second opens), so a half's readiness is never one
+        // the union cannot map.
         let refused = |e: &Error| matches!(e, Error::PermissionDenied { .. });
-        let pair = match self.write_side(Side::A, action, request(port)).await {
+        let register = |pair: Pair| {
+            self.change(|pairs| {
+                let id = pairs.mint(kind);
+                pairs.of(kind).insert(id, pair);
+                id
+            })
+        };
+        let set = |id: u64, pair: Option<Pair>| {
+            self.change(|pairs| match pair {
+                Some(pair) => pairs.of(kind).insert(id, pair),
+                None => pairs.of(kind).remove(&id),
+            });
+        };
+        let (id, path) = match self.write_side(Side::A, action, request(port)).await {
             Ok(path) => {
                 let a = kind.id_of_path(&path);
-                let chosen = if port != 0 {
-                    port
-                } else {
-                    let local = path.join(&Path::parse("local").expect("valid"));
-                    match self.a.value(&local).await? {
-                        Some(Value::String(local)) => Endpoint::parse(&local)?.port,
-                        _ => 0,
-                    }
-                };
-                match self.write_side(Side::B, action, request(chosen)).await {
-                    Ok(path) => Pair {
-                        a,
-                        b: kind.id_of_path(&path),
-                    },
-                    // Refused there, or the port `A` happened to pick is
-                    // taken there: `A` alone.
-                    Err(e) if refused(&e) || (port == 0 && matches!(e, Error::Conflict { .. })) => {
-                        Pair { a, b: None }
-                    }
-                    Err(e) => {
-                        let _ = self.write_side(Side::A, &path, Value::Null).await;
-                        return Err(e);
-                    }
-                }
+                let id = register(Pair { a, b: None });
+                (id, path)
             }
             Err(e) if refused(&e) => {
                 let path = self.write_side(Side::B, action, request(port)).await?;
-                Pair {
+                let id = register(Pair {
                     a: None,
                     b: kind.id_of_path(&path),
-                }
+                });
+                return Ok(kind.path(id));
             }
             Err(e) => return Err(e),
         };
-        let mut pairs = self.lock();
-        let id = pairs.mint(kind);
-        pairs.of(kind).insert(id, pair);
+        let a = kind.id_of_path(&path);
+        let chosen = if port != 0 {
+            port
+        } else {
+            let local = path.join(&Path::parse("local").expect("valid"));
+            match self.a.value(&local).await {
+                Ok(Some(Value::String(local))) => Endpoint::parse(&local).map_or(0, |e| e.port),
+                _ => 0,
+            }
+        };
+        match self.write_side(Side::B, action, request(chosen)).await {
+            Ok(opened) => set(
+                id,
+                Some(Pair {
+                    a,
+                    b: kind.id_of_path(&opened),
+                }),
+            ),
+            // Refused there, or the port `A` happened to pick is taken
+            // there: `A` alone.
+            Err(e) if refused(&e) || (port == 0 && matches!(e, Error::Conflict { .. })) => {}
+            Err(e) => {
+                let _ = self.write_side(Side::A, &path, Value::Null).await;
+                set(id, None);
+                return Err(e);
+            }
+        }
         Ok(kind.path(id))
     }
 
+    /// Close both halves, then forget the pair: while a half exists, the
+    /// union can map its readiness.
     async fn close_pair(&self, kind: Kind, id: u64) -> Result<(), Error> {
-        let pair = {
-            let mut pairs = self.lock();
-            pairs.peers.remove(&id);
-            pairs.of(kind).remove(&id)
-        };
-        let Some(pair) = pair else {
+        let Some(pair) = self.pair(kind, id) else {
             return Ok(());
         };
         let empty = Path::parse("").expect("valid");
-        if let Some(a) = pair.a {
-            self.write_side(Side::A, &handle_path(kind, a, &empty), Value::Null)
-                .await?;
-        }
-        if let Some(b) = pair.b {
-            self.write_side(Side::B, &handle_path(kind, b, &empty), Value::Null)
-                .await?;
-        }
-        Ok(())
+        let a = match pair.a {
+            Some(a) => {
+                self.write_side(Side::A, &handle_path(kind, a, &empty), Value::Null)
+                    .await
+            }
+            None => Ok(empty.clone()),
+        };
+        let b = match pair.b {
+            Some(b) => {
+                self.write_side(Side::B, &handle_path(kind, b, &empty), Value::Null)
+                    .await
+            }
+            None => Ok(empty.clone()),
+        };
+        self.change(|pairs| {
+            pairs.peers.remove(&id);
+            pairs.of(kind).remove(&id);
+        });
+        a.and(b).map(|_| ())
     }
 
     async fn write(self, path: Path, value: Value) -> Result<Path, Error> {
@@ -676,10 +755,14 @@ impl<A: crate::Release, B: crate::Release> crate::Release for Union<A, B> {
     fn release(&self) {
         self.a.release();
         self.b.release();
-        let mut pairs = self.lock();
-        pairs.listeners.clear();
-        pairs.sockets.clear();
-        pairs.peers.clear();
+        {
+            let mut pairs = self.lock();
+            pairs.listeners.clear();
+            pairs.sockets.clear();
+            pairs.peers.clear();
+            pairs.touch();
+        }
+        self.gate.notify();
     }
 }
 
@@ -689,10 +772,12 @@ where
     B: DetachedStore + Clone + Sync + 'static,
 {
     fn view(&self) -> View<A, B> {
+        let pinned = Pinned::default();
         View {
-            a: Held::of(&self.a),
-            b: Held::of(&self.b),
+            a: Held::of(&self.a, &pinned),
+            b: Held::of(&self.b, &pinned),
             pairs: self.pairs.clone(),
+            gate: self.gate.clone(),
         }
     }
 }
@@ -1042,6 +1127,71 @@ mod tests {
                 Value::map()
             )])))
         );
+    }
+
+    /// A side whose lens lists only what the union does not map (here a
+    /// listener of `A`'s own) does not spin the union's wait: it parks on
+    /// the other side and on the pairs changing, so other tasks run — on a
+    /// single-threaded executor — and their readiness reaches it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_side_listing_only_unmapped_handles_parks_the_wait() {
+        let (mut a, b) = (MemoryNetwork::new(), MemoryNetwork::new());
+        write(&mut a, "tcp/listen", port(7)).await.unwrap();
+        write(
+            &mut a,
+            "tcp/connect",
+            map([("to", Value::from("127.0.0.1:7"))]),
+        )
+        .await
+        .unwrap();
+        let mut foreign = a.clone();
+        let accepted = read(&mut foreign, "tcp/listeners/0/accept").await;
+        assert!(accepted.is_some());
+        // `A`'s own listener with an accept pending again: never the union's.
+        write(
+            &mut a,
+            "tcp/connect",
+            map([("to", Value::from("127.0.0.1:7"))]),
+        )
+        .await
+        .unwrap();
+        for conn in ["tcp/conns/0", "tcp/conns/1", "tcp/conns/2"] {
+            write(&mut a, &format!("{conn}/interest"), Value::from("none"))
+                .await
+                .unwrap();
+        }
+        let mut union = Union::new(a, b.clone());
+        let parked = tokio::spawn(union.read_detached(&Path::parse("tcp/ready/wait").unwrap()));
+        tokio::task::yield_now().await;
+        assert!(!parked.is_finished());
+        // This task runs: the union listens, a peer connects on `B`.
+        let listener = write(&mut union, "tcp/listen", port(80)).await.unwrap();
+        write(
+            &mut b.clone(),
+            "tcp/connect",
+            map([("to", Value::from("127.0.0.1:80"))]),
+        )
+        .await
+        .unwrap();
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("the wait parked rather than spun")
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_value(&NoCodec)
+            .unwrap();
+        assert!(
+            ready
+                .get(&Path::parse(&format!("listeners/{}", &listener[2])).unwrap())
+                .is_some(),
+            "{ready:?}"
+        );
+        // Closing a pair closes its halves before forgetting it.
+        write(&mut union, &listener.to_string(), Value::Null)
+            .await
+            .unwrap();
+        assert!(read(&mut union, &listener.to_string()).await.is_none());
     }
 
     #[tokio::test]

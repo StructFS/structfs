@@ -329,13 +329,24 @@ fn rebind_request(kind: Kind, request: &Value, seen: Option<&Value>) -> Option<V
 }
 
 /// The aggregate lens entry of a handle the live world does not hold.
-fn gone_entry(kind: Kind, node: &Value) -> Value {
+///
+/// In the shapes the live entries have: a connection's `{state, readable,
+/// room}`, a listener's `{state, pending}`, a socket's `{pending}`. A
+/// connection whose interest is `none` is not listed.
+fn gone_entry(kind: Kind, node: &Value) -> Option<Value> {
     let field = |key: &str| node.get(&Path::parse(key).expect("valid")).cloned();
     let state = field("state").unwrap_or_else(|| Value::from("lost"));
-    match kind {
+    Some(match kind {
+        Kind::Conn if field("interest") == Some(Value::from("none")) => return None,
         Kind::Conn => map([("state", state), ("readable", count(0)), ("room", count(0))]),
-        _ => map([("state", state), ("pending", count(0))]),
-    }
+        Kind::Listener => map([("state", state), ("pending", count(0))]),
+        Kind::Socket => map([("pending", count(0))]),
+    })
+}
+
+/// Whether `rest` is the single component `name`.
+fn sub_is(rest: &Path, name: &str) -> bool {
+    rest.len() == 1 && rest.iter().next() == Some(name)
 }
 
 #[cfg(test)]
@@ -410,7 +421,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> Resume<N> {
 
     fn view(&self) -> View<N> {
         View {
-            inner: Held::of(&self.inner),
+            inner: Held::of(&self.inner, &crate::util::Pinned::default()),
             table: self.table.clone(),
         }
     }
@@ -444,8 +455,11 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 }
             }
             for (guest, slot) in &ids.slots {
-                if let Slot::Gone(node) = slot {
-                    out.insert(guest.to_string(), gone_entry(*kind, node));
+                if let Some(entry) = match slot {
+                    Slot::Gone(node) => gone_entry(*kind, node),
+                    _ => None,
+                } {
+                    out.insert(guest.to_string(), entry);
                 }
             }
         }
@@ -478,6 +492,9 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             if !ready_is_empty(&ready) {
                 return Ok(Some(ready_value(ready)));
             }
+            // Every inner entry maps, so only a malformed answer gets
+            // here: never retry without letting other tasks run.
+            crate::util::yield_now().await;
         }
     }
 
@@ -592,6 +609,17 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             Some(Slot::Gone(_)) if rest.is_empty() => Err(Error::conflict(format!(
                 "{path} is a live handle; write null to close it"
             ))),
+            // A reset connection's interest is honored: `none` keeps it out
+            // of the lens.
+            Some(Slot::Gone(_)) if kind == Kind::Conn && sub_is(&rest, "interest") => {
+                crate::cells::Interest::from_value(&value)?;
+                if let Some(Slot::Gone(Value::Map(node))) =
+                    self.lock().of(kind).slots.get_mut(&guest)
+                {
+                    node.insert("interest".into(), value);
+                }
+                Ok(path)
+            }
             Some(Slot::Gone(_)) => Err(Error::conflict(match kind {
                 Kind::Conn => "the connection was reset",
                 _ => "the handle was lost",
@@ -772,6 +800,26 @@ mod tests {
             read(&mut resume, "tcp/conns/0/interest").await.unwrap(),
             Some(Value::from("read"))
         );
+        // ...and honor their interest: `none` keeps one out of the lens.
+        write(&mut resume, "tcp/conns/0/interest", Value::from("none"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&mut resume, "tcp/conns/0/interest").await.unwrap(),
+            Some(Value::from("none"))
+        );
+        assert!(read(&mut resume, "tcp/ready/conns/0")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(read(&mut resume, "tcp/ready/conns/1")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            write(&mut resume, "tcp/conns/0/interest", Value::from("all")).await,
+            Err(Error::InvalidArgument { .. })
+        ));
 
         // New handles never reuse a held id.
         let fresh = write(&mut resume, "tcp/connect", to("127.0.0.1:80"))
@@ -1017,6 +1065,15 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+        // Listed as the profile shapes a socket's entry: `{pending}`.
+        assert_eq!(
+            read(&mut resume, "udp/ready/sockets/0").await.unwrap(),
+            Some(map([("pending", Value::Integer(0))]))
+        );
+        assert!(matches!(
+            write(&mut resume, "udp/sockets/0/interest", Value::from("none")).await,
+            Err(Error::Conflict { .. })
+        ));
         assert!(read(&mut resume, "udp/sockets/0/nothing")
             .await
             .unwrap()

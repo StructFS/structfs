@@ -152,7 +152,11 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   (guest ids across a seek handoff: conns read `reset`, listeners re-bind
   or read `lost`); `structfs_net::conformance::check_network` certifies
   them. `meta` serves `{readable, writable, blocking, consuming, class}`
-  per path template (isotope/spec/15)
+  per path template (isotope/spec/15). The aggregate lens `tcp/ready`
+  (`udp/ready`) lists every handle with something to do, a connection by
+  its `tcp/conns/{id}/interest` (`read`/`write`/`both`/`none`); one watch
+  on `tcp/ready/wait` serves a whole server. `Policy` resolves names
+  itself and checks the address reached
 - **fw's network grant** (`featherweight::network`): an assembly that
   imports `$net` and wires `web:/services/network -> $net` gets an
   *instanced* import (`instanced_host_store`: one store per wired block,

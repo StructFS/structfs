@@ -108,23 +108,79 @@ pub(crate) const WILDCARD: [&str; 2] = ["0.0.0.0", "::"];
 /// These are a guest's own loopback: a [`Union`](crate::Union) keeps them on
 /// its first side (the switch), and a [`Policy`](crate::Policy)'s wildcard
 /// rules never match them, so they never reach a host edge by accident.
+///
+/// Every spelling a host resolver accepts counts: a trailing dot
+/// (`localhost.`, `127.0.0.1.`), the legacy IPv4 forms (`127.1`,
+/// `2130706433`, `0x7f.0.0.1`, `0177.0.0.1`: see [`parse_ip`]), and
+/// IPv4-mapped and -compatible IPv6.
 pub fn is_local_host(host: &str) -> bool {
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
+    let host = host.strip_suffix('.').unwrap_or(host);
     let lower = host.to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") {
         return true;
     }
+    parse_ip(host).is_some_and(is_local_ip)
+}
+
+/// Whether an address is loopback or unspecified, IPv4-mapped and
+/// -compatible IPv6 included.
+pub(crate) fn is_local_ip(ip: std::net::IpAddr) -> bool {
     let v4 = |ip: std::net::Ipv4Addr| ip.is_loopback() || ip.is_unspecified();
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => v4(ip),
-        Ok(std::net::IpAddr::V6(ip)) => {
-            ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4_mapped().is_some_and(v4)
+    match ip {
+        std::net::IpAddr::V4(ip) => v4(ip),
+        std::net::IpAddr::V6(ip) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.to_ipv4().is_some_and(v4)
         }
-        Err(_) => false,
     }
+}
+
+/// Parse an address literal as a host resolver does: the standard forms
+/// (brackets and one trailing dot allowed), and the legacy IPv4 forms of
+/// `inet_aton` — one to four parts, each decimal, octal (`0` prefix) or
+/// hex (`0x`), the last filling the remaining bytes (`127.1` is
+/// `127.0.0.1`, `2130706433` is too). `None` for anything else (a name).
+pub fn parse_ip(host: &str) -> Option<std::net::IpAddr> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let host = host.strip_suffix('.').unwrap_or(host);
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(ip);
+    }
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let number = |part: &str| -> Option<u64> {
+        if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            return (!hex.is_empty())
+                .then(|| u64::from_str_radix(hex, 16).ok())
+                .flatten();
+        }
+        if part.len() > 1 && part.starts_with('0') {
+            return u64::from_str_radix(&part[1..], 8).ok();
+        }
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse().ok())
+            .flatten()
+    };
+    let values: Vec<u64> = parts.iter().map(|p| number(p)).collect::<Option<_>>()?;
+    let (last, head) = values.split_last()?;
+    if head.iter().any(|v| *v > 255) || *last >= 1u64 << (8 * (4 - head.len())) {
+        return None;
+    }
+    let address = head
+        .iter()
+        .enumerate()
+        .fold(*last, |acc, (i, v)| acc | (v << (8 * (3 - i))));
+    Some(std::net::IpAddr::V4(std::net::Ipv4Addr::from(
+        address as u32,
+    )))
 }
 
 // ── Request parsing ─────────────────────────────────────────────────
@@ -441,7 +497,7 @@ pub(crate) fn link(path: impl Into<String>, type_name: &str) -> Value {
 }
 
 /// The three handle collections and the type each lists its handles as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Kind {
     Listener,
     Conn,
@@ -1219,6 +1275,55 @@ mod tests {
             ]),
         ] {
             assert!(Endpoint::from_value(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Addresses parse as resolvers parse them, legacy IPv4 forms
+    /// included; local spellings are local however written.
+    #[test]
+    fn addresses_parse_in_every_spelling() {
+        for (text, ip) in [
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.0.0.1.", "127.0.0.1"),
+            ("127.1", "127.0.0.1"),
+            ("127.0.1", "127.0.0.1"),
+            ("2130706433", "127.0.0.1"),
+            ("0x7f000001", "127.0.0.1"),
+            ("0x7F.0.0.1", "127.0.0.1"),
+            ("0177.0.0.1", "127.0.0.1"),
+            ("0", "0.0.0.0"),
+            ("10.0.0.1", "10.0.0.1"),
+            ("[::1]", "::1"),
+        ] {
+            assert_eq!(
+                parse_ip(text).map(|ip| ip.to_string()),
+                Some(ip.into()),
+                "{text}"
+            );
+        }
+        for name in [
+            "web",
+            "1.2.3.4.5",
+            "256.1.1.1",
+            "1.2.3.256",
+            "0x",
+            "09.1",
+            "",
+            "a.1",
+        ] {
+            assert_eq!(parse_ip(name), None, "{name}");
+        }
+        for local in [
+            "LOCALHOST.",
+            "127.1",
+            "[::127.0.0.1]",
+            "[::ffff:127.0.0.1]",
+            "0",
+        ] {
+            assert!(is_local_host(local), "{local}");
+        }
+        for remote in ["10.0.0.1", "example.com", "0.0.0.1"] {
+            assert!(!is_local_host(remote), "{remote}");
         }
     }
 

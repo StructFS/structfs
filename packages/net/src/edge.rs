@@ -652,6 +652,7 @@ impl Backend for EdgeBackend {
         let cell = Arc::new(Socket::new(
             local.to_string(),
             limits.datagram_queue,
+            limits.datagram_bytes,
             sender,
         ));
         let weak = Arc::downgrade(&cell);

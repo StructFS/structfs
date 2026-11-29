@@ -22,12 +22,42 @@ pub const EPHEMERAL_PORTS: std::ops::RangeInclusive<u16> = 49_152..=65_535;
 /// host's. [`counter`](Self::counter) counts through [`EPHEMERAL_PORTS`]
 /// on its own; [`SwitchEndpoint::ephemeral_ports`] draws from the
 /// endpoint's own counter, so the guest sees one port space whichever side
-/// a connection leaves by.
+/// a connection leaves by, and reserves the port there while it is held.
 #[derive(Clone)]
-pub struct EphemeralPorts(Arc<dyn Fn() -> Option<u16> + Send + Sync>);
+pub struct EphemeralPorts(Arc<dyn Fn() -> Option<PortLease> + Send + Sync>);
+
+/// A port taken from [`EphemeralPorts`], held for as long as the lease
+/// lives: a switch endpoint's port is reserved in its port table (no
+/// listener or connection of the endpoint takes it) until the lease drops.
+pub struct PortLease {
+    port: u16,
+    release: Option<Box<dyn FnOnce() + Send + Sync>>,
+}
+
+impl PortLease {
+    /// The port.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for PortLease {
+    fn drop(&mut self) {
+        if let Some(release) = self.release.take() {
+            release();
+        }
+    }
+}
+
+impl std::fmt::Debug for PortLease {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PortLease({})", self.port)
+    }
+}
 
 impl EphemeralPorts {
-    /// Ports counted up from the start of [`EPHEMERAL_PORTS`], wrapping.
+    /// Ports counted up from the start of [`EPHEMERAL_PORTS`], wrapping;
+    /// nothing is reserved.
     pub fn counter() -> Self {
         let next = Mutex::new(*EPHEMERAL_PORTS.start());
         Self(Arc::new(move || {
@@ -38,13 +68,16 @@ impl EphemeralPorts {
             } else {
                 port + 1
             };
-            Some(port)
+            Some(PortLease {
+                port,
+                release: None,
+            })
         }))
     }
 
     /// The next port, `None` when the source has none to give (its switch
-    /// endpoint is gone).
-    pub fn next(&self) -> Option<u16> {
+    /// endpoint is gone, or every port is taken).
+    pub fn next(&self) -> Option<PortLease> {
         (self.0)()
     }
 }
@@ -70,6 +103,9 @@ struct Host {
     interfaces: BTreeMap<String, Vec<String>>,
     tcp: BTreeMap<u16, Weak<Listener>>,
     udp: BTreeMap<u16, Weak<Socket>>,
+    /// TCP ports leased to connections that leave by another side
+    /// ([`SwitchEndpoint::ephemeral_ports`]).
+    reserved: std::collections::BTreeSet<u16>,
     next_ephemeral: u16,
     /// A switch endpoint's scope (its assembly instance): hosts reach by
     /// name, and by address, only hosts of the same scope.
@@ -82,6 +118,7 @@ impl Host {
             interfaces,
             tcp: BTreeMap::new(),
             udp: BTreeMap::new(),
+            reserved: Default::default(),
             next_ephemeral: *EPHEMERAL_PORTS.start(),
             scope: None,
         }
@@ -124,7 +161,7 @@ impl Host {
 }
 
 fn tcp_taken(host: &Host, port: u16) -> bool {
-    host.tcp.get(&port).is_some_and(|l| l.strong_count() > 0)
+    host.reserved.contains(&port) || host.tcp.get(&port).is_some_and(|l| l.strong_count() > 0)
 }
 
 fn udp_taken(host: &Host, port: u16) -> bool {
@@ -381,7 +418,12 @@ impl Backend for FabricBackend {
             host: self.host.clone(),
             port,
         });
-        let socket = Arc::new(Socket::new(local, limits.datagram_queue, sender));
+        let socket = Arc::new(Socket::new(
+            local,
+            limits.datagram_queue,
+            limits.datagram_bytes,
+            sender,
+        ));
         host.udp.insert(port, Arc::downgrade(&socket));
         let (fabric, name, weak) = (
             Arc::downgrade(&self.fabric),
@@ -641,9 +683,22 @@ impl SwitchEndpoint {
     pub fn ephemeral_ports(&self) -> EphemeralPorts {
         let (fabric, key) = (self.fabric.clone(), self.key.clone());
         EphemeralPorts(Arc::new(move || {
-            let fabric = fabric.upgrade()?;
-            let mut state = fabric.lock();
-            state.hosts.get_mut(&key)?.ephemeral(tcp_taken).ok()
+            let shared = fabric.upgrade()?;
+            let mut state = shared.lock();
+            let host = state.hosts.get_mut(&key)?;
+            let port = host.ephemeral(tcp_taken).ok()?;
+            host.reserved.insert(port);
+            let (fabric, key) = (fabric.clone(), key.clone());
+            Some(PortLease {
+                port,
+                release: Some(Box::new(move || {
+                    if let Some(fabric) = fabric.upgrade() {
+                        if let Some(host) = fabric.lock().hosts.get_mut(&key) {
+                            host.reserved.remove(&port);
+                        }
+                    }
+                })),
+            })
         }))
     }
 }

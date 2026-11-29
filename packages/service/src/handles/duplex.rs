@@ -26,17 +26,33 @@ fn take_front(bytes: &mut VecDeque<u8>, count: usize) -> Vec<u8> {
     taken
 }
 
+/// Told whenever an observed endpoint's readiness may have changed
+/// ([`DuplexStream::observe`]). Called after the stream's locks are
+/// released; it must not park.
+pub trait StreamObserver: Send + Sync {
+    /// The endpoint's readiness may have changed.
+    fn changed(&self);
+}
+
+impl StreamObserver for Gate {
+    fn changed(&self) {
+        self.notify();
+    }
+}
+
 /// The side of a pipe an endpoint's observer watches it from.
 const READER: usize = 0;
 const WRITER: usize = 1;
+
+type Observer = OnceLock<Weak<dyn StreamObserver>>;
 
 struct Pipe {
     capacity: usize,
     state: Mutex<State>,
     gate: Gate,
     /// The observers of the endpoints reading and writing this pipe
-    /// ([`DuplexStream::observe`]), notified with the gate.
-    observers: [OnceLock<Weak<Gate>>; 2],
+    /// ([`DuplexStream::observe`]), told after the gate.
+    observers: [Observer; 2],
 }
 impl Pipe {
     fn new(capacity: usize) -> Arc<Self> {
@@ -55,8 +71,8 @@ impl Pipe {
     fn notify(&self) {
         self.gate.notify();
         for observer in &self.observers {
-            if let Some(gate) = observer.get().and_then(Weak::upgrade) {
-                gate.notify();
+            if let Some(observer) = observer.get().and_then(Weak::upgrade) {
+                observer.changed();
             }
         }
     }
@@ -213,15 +229,17 @@ impl DuplexStream {
         self.tx.notify();
         Ok(())
     }
-    /// Also notify `observer` whenever this endpoint's readiness may have
+    /// Also tell `observer` whenever this endpoint's readiness may have
     /// changed: bytes arrive or are taken in either direction, or either
-    /// direction ends. One gate can observe many endpoints, so a caller
-    /// parks on it once for all of them (re-checking their
-    /// [`readiness`](Self::readiness) when it wakes). Held weakly; set once
-    /// per endpoint — a later call is ignored.
-    pub fn observe(&self, observer: &Arc<Gate>) {
-        let _ = self.rx.observers[READER].set(Arc::downgrade(observer));
-        let _ = self.tx.observers[WRITER].set(Arc::downgrade(observer));
+    /// direction ends. One [`Gate`] can observe many endpoints, so a caller
+    /// parks on it once for all of them; an observer per endpoint can mark
+    /// which one changed. Held weakly; set once per endpoint — a later call
+    /// is ignored.
+    pub fn observe<O: StreamObserver + 'static>(&self, observer: &Arc<O>) {
+        let weak =
+            || -> Weak<dyn StreamObserver> { Arc::downgrade(observer) as Weak<dyn StreamObserver> };
+        let _ = self.rx.observers[READER].set(weak());
+        let _ = self.tx.observers[WRITER].set(weak());
     }
     /// Half-close: the peer drains queued bytes, then reads EOF. Receive stays open.
     pub fn shutdown_write(&self) {

@@ -142,11 +142,15 @@
 //! - **UDP** queues at most [`Limits::datagram_queue`] datagrams per socket
 //!   and drops arrivals beyond it, and drops datagrams to unreachable or
 //!   unresolvable destinations, as UDP does. A datagram over
-//!   [`MAX_DATAGRAM`] is `InvalidArgument`. A [`Policy`]'s ephemeral
-//!   (client) socket filters arrivals by where it sent; its `pending`, its
+//!   [`MAX_DATAGRAM`] is `InvalidArgument`; a socket also holds at most
+//!   [`Limits::datagram_bytes`] of them. A [`Policy`]'s ephemeral (client)
+//!   socket filters arrivals by where it sent; its `pending`, its
 //!   `ready/read` and its `udp/ready` entry count only datagrams that pass
-//!   (the policy takes arrivals through the filter before answering), so
-//!   no count or readiness promises a `recv` that answers absent.
+//!   (the policy takes arrivals through the filter into its own queue,
+//!   bounded by its [`Limits`], at most a queue's worth per read), so no
+//!   count or readiness promises a `recv` that answers absent; a datagram
+//!   any read queues wakes the parked waits. A send to a recent source of
+//!   the socket (a reply) is admitted as the flow it received.
 //! - **Options** are validated and recorded on every provider; the edge
 //!   applies all of them to the host socket (the host may round buffer
 //!   sizes; a value it refuses fails the write).
@@ -162,19 +166,30 @@
 //!   `resolve/{name}/ready` parks until it is done — answering the node, or
 //!   `{addrs: []}` for an unknown name. The edge caches answers, bounded.
 //! - **Local hosts** ([`is_local_host`]: `localhost`, all of `127.0.0.0/8`,
-//!   `::1`, unspecified addresses, IPv4-mapped forms) are a guest's own
-//!   loopback: a [`Union`] keeps them on its first side, a [`Policy`]'s
-//!   wildcard rules never match them, and an edge can refuse them outright
-//!   (`EdgeConfig::without_host_loopback`).
-//! - **UDP sends take address literals** (or names the provider knows
-//!   without a lookup); on the edge a DNS name is `InvalidArgument` — the
-//!   guest resolves first, as `sendto(2)` takes an address. A [`Policy`]
-//!   link to a name is resolved by the policy, through the inner
-//!   provider's cache (warmed at every bind): `resolve/{link}/ready` parks
-//!   until the target is looked up, a datagram to the link then goes to
-//!   its first IPv4 address (else its first), and replies read back as the
-//!   link. Before the lookup is done such a datagram is dropped, as to any
-//!   unresolvable destination — a send never parks on DNS.
+//!   `::1`, unspecified addresses, IPv4-mapped and -compatible forms, a
+//!   trailing dot, and the legacy IPv4 spellings a resolver accepts —
+//!   `127.1`, `2130706433`, hex and octal parts: [`parse_ip`]) are a
+//!   guest's own loopback: a [`Union`] keeps them on its first side, a
+//!   [`Policy`]'s wildcard rules never match them, and an edge can refuse
+//!   them outright (`EdgeConfig::without_host_loopback`).
+//! - **A [`Policy`] resolves names itself.** A connect or send to a name
+//!   (an admitted one, or a link's target) is looked up through the inner
+//!   provider's `resolve` (its cache), and the rules are checked again on
+//!   the address found: loopback or unspecified is admitted only by a rule
+//!   naming a local host, or a link to one — never a wildcard, whatever a
+//!   name resolves to. The inner provider is handed that address (the
+//!   first admitted IPv4 one, else the first), so what was checked is what
+//!   is reached (no rebinding between the check and the connect), and the
+//!   guest's `remote` (a datagram's `from`) reads with the name it used.
+//!   The connect stays non-blocking: while the lookup runs the guest holds
+//!   a handle the policy keeps (`connecting`, an odd id; an inner
+//!   connection `i` is `2i`), which connects when it is done — or fails
+//!   `denied` or `unreachable`. A datagram to a name not resolved yet is
+//!   dropped, as to any unresolvable destination: a send never parks on
+//!   DNS. (On a bare edge a send to a DNS name is `InvalidArgument`: the
+//!   guest resolves first, as `sendto(2)` takes an address.) Lookups of
+//!   link targets start at every bind; `resolve/{link}/ready` parks until
+//!   one is done.
 //! - **The aggregate lenses** (`tcp/ready`, `udp/ready`) list, without
 //!   parking, the handles a single-threaded guest has something to do
 //!   with: a connection when its `interest` is met — `read`: bytes, EOF, a
@@ -189,20 +204,36 @@
 //!   listed until it has nothing to do, so a guest that cannot act on one
 //!   (an echo with no room to send what it read) changes its interest —
 //!   `epoll_ctl`'s role, as a write. An accepted connection's interest
-//!   starts `read`; a connecting one's `both`, so the connect's completion
-//!   is listed either way. `*/ready/wait` parks until the lens lists
-//!   something and answers it (blocking, not consuming: watchable); a
-//!   release fails it. UDP write readiness stays per socket
-//!   (`ready/write`).
-//! - **Guest-side local ports.** A [`Policy`] shows an outbound
-//!   connection's `local` with a port from its [`EphemeralPorts`] in place
-//!   of the host's (and the guest address, when set): `fw` gives it the
-//!   block's switch endpoint's counter, so the block sees one ephemeral
-//!   port space whichever side a connection leaves by.
+//!   starts `read`. A connecting one's is `write` until the guest first
+//!   uses it (`rx`, `tx`, `shutdown`), then `read` — unless the guest set
+//!   one: so the connect's completion is listed, once, either way, and an
+//!   idle open connection is not listed for its room forever.
+//!   `*/ready/wait` parks until the lens lists something and answers it
+//!   (blocking, not consuming: watchable); a release fails it. UDP write
+//!   readiness stays per socket (`ready/write`). The cost of a lens read,
+//!   and of a parked wait's re-check, follows what changed: every handle
+//!   marks itself in its view's ready set on any change (its stream's
+//!   included, from the moment it is observed — which also catches what
+//!   arrived between its registration and then), and the lens examines
+//!   only those, dropping the ones with nothing to do.
+//! - **Guest-side local ports.** A [`Policy`] given [`EphemeralPorts`]
+//!   shows an outbound connection's `local` with a port from them in place
+//!   of the host's (and the guest address, when set); without, ports are
+//!   not rewritten. `fw` gives it the block's switch endpoint's counter,
+//!   where the port is reserved ([`PortLease`]) for the connection's life,
+//!   so the block sees one ephemeral port space whichever side a
+//!   connection leaves by.
 //! - **Weak in flight.** A combinator's operation holds its inner
-//!   providers weakly once started: a parked read never keeps a view (and
-//!   its host sockets) alive; dropping the view's last handle closes its
-//!   handles and fails the read. [`Release`] stays the explicit stop.
+//!   providers strongly from its creation until its first inner operation
+//!   starts (so one created while the view is alive never fails for being
+//!   polled late), weakly after: a parked read never keeps a view (and its
+//!   host sockets) alive; dropping the view's last handle closes its
+//!   handles and fails the read (`Cancelled`). [`Release`] stays the
+//!   explicit stop. Combinators require their providers be `Sync`.
+//! - **No combinator wait spins.** A [`Union`]'s wait whose side answers
+//!   only with handles it does not map parks on the other side and on its
+//!   pairs changing; a pair is registered from its first half's opening to
+//!   its last half's close, so every half's readiness maps.
 //! - **In-process networks** bind per host, not per address: a port is
 //!   taken on every address once bound on one. Ephemeral ports count up from
 //!   49152.
@@ -234,12 +265,14 @@ mod edge;
 mod certify;
 
 pub use engine::{Limits, Release};
-pub use fabric::{EphemeralPorts, MemoryNetwork, Switch, SwitchEndpoint, EPHEMERAL_PORTS};
+pub use fabric::{
+    EphemeralPorts, MemoryNetwork, PortLease, Switch, SwitchEndpoint, EPHEMERAL_PORTS,
+};
 pub use policy::Policy;
 pub use resume::Resume;
 pub use schema::{
-    is_local_host, template_of, BindRequest, Class, ConnectRequest, Endpoint, ListenRequest,
-    SendRequest, Template, MAX_DATAGRAM, OPTIONS, TEMPLATES,
+    is_local_host, parse_ip, template_of, BindRequest, Class, ConnectRequest, Endpoint,
+    ListenRequest, SendRequest, Template, MAX_DATAGRAM, OPTIONS, TEMPLATES,
 };
 pub use union::Union;
 pub use util::{block_on, poll_once};

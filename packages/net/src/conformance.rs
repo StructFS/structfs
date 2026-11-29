@@ -729,13 +729,14 @@ where
     }
 
     // A completed connect is listed (a connecting side's interest is
-    // `both`), and so is a listener with an accept pending.
+    // `write` until it is first used), and so is a listener with an accept
+    // pending.
     let (listener, port) = listen(&mut s, target).await;
     let conn = must_write(&mut c, "tcp/connect", map([("to", target.to(port))])).await;
     assert_eq!(settle(&mut c, &conn).await, "open");
     assert_eq!(
         read(&mut c, &format!("{conn}/interest")).await,
-        Some(Value::from("both"))
+        Some(Value::from("write"))
     );
     let entry = read(&mut c, &format!("tcp/ready/conns/{}", &conn[2])).await;
     assert_eq!(

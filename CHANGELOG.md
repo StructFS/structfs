@@ -147,7 +147,23 @@ change observable behaviour.
   `EdgeConfig::with_close_drain` bounds a closed connection's flush;
   `Policy::publish` refuses a guest port twice; `Resume` learns ports and
   addresses from field and `ready` reads; `Union` mints listener and socket
-  ids per collection.
+  ids per collection. The aggregate readiness lenses `tcp/ready` and
+  `udp/ready` (every handle with something to do, entries inline; a
+  connection by its new `tcp/conns/{id}/interest`: `read`, `write`, `both`,
+  `none`) and their watchable `*/ready/wait`, on every provider and
+  combinator, at a cost following what changed (a per-view ready set);
+  `Limits::datagram_bytes`; `Policy::ephemeral_ports` with
+  `EphemeralPorts`/`PortLease` (`SwitchEndpoint::ephemeral_ports` reserves
+  the port on the switch) and `Policy::limits`; `parse_ip` (the legacy
+  IPv4 forms a resolver accepts, which `is_local_host` now also treats as
+  local). A `Policy` resolves the names it admits itself and checks the
+  address found (a loopback result needs a rule naming a local host),
+  holding a `connecting` handle while a lookup runs.
+  `conformance::Target::with_refused_port` and
+  `check_aggregate_readiness`. service: `DuplexStream::observe` and
+  `StreamObserver`; `DuplexStream` reads copy slices instead of draining
+  byte by byte. `featherweight/tests/net_bench.rs`: an ignored echo
+  benchmark through the whole stack.
 - repl: `mounts` and `ls` commands; `{"type":"local"}` (persisted JSON file)
   and `{"type":"http"}` (`HttpClientStore`) mounts; nested register writes
   (`write @reg/child v`); `EditMode`, chosen by flag > `STRUCTFS_EDIT_MODE` >

@@ -449,6 +449,56 @@ async fn measure(name: &str, port: u16) {
     }
 }
 
+/// What one `tcp/ready` read costs on a provider holding `idle` open
+/// connections with nothing to do and one with bytes waiting: the lens
+/// examines what changed, so the cost should not grow with `idle`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "a benchmark: run with --release -- --ignored --nocapture"]
+async fn lens_cost_against_idle_connections() {
+    use structfs_core_store::{DetachedReader, DetachedWriter};
+    use structfs_net::{Limits, MemoryNetwork};
+    for idle in [1usize, 128, 1024] {
+        let mut net = MemoryNetwork::with_limits(Limits::default().with_conns(4 * idle + 8));
+        let w = |net: &mut MemoryNetwork, p: &str, v: Value| {
+            net.write_detached(&at(p), Record::parsed(v))
+        };
+        w(&mut net, "tcp/listen", map([("port", Value::from(7i64))]))
+            .await
+            .unwrap();
+        let mut conns = Vec::new();
+        for _ in 0..=idle {
+            let conn = w(
+                &mut net,
+                "tcp/connect",
+                map([("to", Value::from("127.0.0.1:7"))]),
+            )
+            .await
+            .unwrap();
+            w(&mut net, &format!("{conn}/interest"), Value::from("read"))
+                .await
+                .unwrap();
+            net.read_detached(&at("tcp/listeners/0/accept"))
+                .await
+                .unwrap();
+            conns.push(conn);
+        }
+        w(&mut net, &format!("{}/tx", conns[0]), Value::from("x"))
+            .await
+            .unwrap();
+        // Settle: the first read examines every new handle once.
+        net.read_detached(&at("tcp/ready")).await.unwrap();
+        let reads = 20_000;
+        let start = Instant::now();
+        for _ in 0..reads {
+            net.read_detached(&at("tcp/ready")).await.unwrap();
+        }
+        println!(
+            "tcp/ready with {idle:>5} idle connections: {:>8.2?} per read",
+            start.elapsed() / reads
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "a benchmark: run with --release -- --ignored --nocapture"]
 async fn echo_throughput_and_latency() {
