@@ -889,9 +889,7 @@ async fn held_connections_read_and_write_like_any() {
         starting: true,
         ..p.clone()
     }));
-    let failed = view.hold(Slot::Failed(View::<MemoryNetwork>::failed_node(
-        &p, "denied",
-    )));
+    let failed = view.hold(Slot::Failed(failed_node(&p, "denied")));
     // Resolving: connecting, nothing to read, no room yet.
     assert_eq!(
         read(&mut guest, &format!("{pending}/state")).await,
@@ -932,7 +930,7 @@ async fn held_connections_read_and_write_like_any() {
     // Failed: listed (until its interest is none), answers ready at once.
     assert_eq!(
         read(&mut guest, &format!("{failed}/ready/read")).await,
-        Some(View::<MemoryNetwork>::failed_node(&p, "denied"))
+        Some(failed_node(&p, "denied"))
     );
     assert!(read_value(&mut guest, &at(&format!("{failed}/rx/4")))
         .await
@@ -1502,4 +1500,226 @@ async fn unpublished_listens_pass_when_allowed() {
     );
     // An empty inner resolve listing still lists links.
     assert!(read(&mut guest, "resolve").await.is_some());
+}
+
+fn full_config() -> PolicyConfig {
+    PolicyConfig::new()
+        .link("db", "10.0.0.5")
+        .allow("*:443")
+        .allow("[::2]:80")
+        .connect("api.example:443")
+        .expose(80)
+        .expose(8443)
+        .publish(80, "127.0.0.1:8080")
+        .publish_udp(53, "127.0.0.1:5353", Replies::Allowlisted)
+        .publish_udp(54, "127.0.0.1:5454", Replies::Any)
+        .allow_unpublished(true)
+        .guest_addr("web")
+        .limits(Limits::default().with_conns(8))
+}
+
+/// A policy is a value: built from a config, it reports the same config,
+/// and the builders report what they were told.
+#[test]
+fn a_policy_round_trips_its_config() {
+    let config = full_config();
+    let policy = Policy::from_config((), &config).unwrap();
+    assert_eq!(policy.config(), config);
+    assert_eq!(policy.limits.conns, 8);
+    let built = Policy::new(())
+        .allow("*:443")
+        .unwrap()
+        .publish_udp_allowlisted(53, "127.0.0.1:5353")
+        .unwrap();
+    assert_eq!(
+        built.config(),
+        PolicyConfig::new()
+            .allow("*:443")
+            .publish_udp(53, "127.0.0.1:5353", Replies::Allowlisted)
+    );
+    assert_eq!(Policy::new(()).config(), PolicyConfig::default());
+    // Malformed parts fail the build.
+    for bad in [
+        PolicyConfig::new().allow("nope"),
+        PolicyConfig::new().connect("nope"),
+        PolicyConfig::new().link("a b", "x"),
+        PolicyConfig::new().publish(0, "127.0.0.1:1"),
+        PolicyConfig::new()
+            .publish(80, "127.0.0.1:1")
+            .publish(80, "127.0.0.1:2"),
+        PolicyConfig::new().guest_addr(""),
+    ] {
+        assert!(Policy::from_config((), &bad).is_err(), "{bad:?}");
+    }
+}
+
+/// A port the guest does not expose cannot be published, whichever is
+/// said first.
+#[test]
+fn only_exposed_ports_publish() {
+    let refused = Policy::from_config(
+        (),
+        &PolicyConfig::new().expose(80).publish(81, "127.0.0.1:1"),
+    )
+    .err()
+    .expect("refused");
+    assert!(
+        matches!(&refused, Error::InvalidArgument { .. })
+            && refused.to_string().contains("exposes only [80]"),
+        "{refused}"
+    );
+    let published_first = Policy::new(()).publish(81, "127.0.0.1:1").unwrap();
+    assert!(published_first.clone().expose([80]).is_err());
+    published_first.expose([80, 81]).unwrap();
+    // Without a declaration, any port publishes.
+    Policy::new(()).publish(81, "127.0.0.1:1").unwrap();
+}
+
+/// The effective allowlist is what both the host's grant and the guest's
+/// declaration admit; a wildcard never meets a local host.
+#[test]
+fn declared_connects_narrow_the_grant() {
+    let effective = |granted: &[&str], declared: Option<&[&str]>| {
+        let mut policy = Policy::new(());
+        for pattern in granted {
+            policy = policy.allow(pattern).unwrap();
+        }
+        if let Some(declared) = declared {
+            policy = policy.declare_connect(declared.iter().copied()).unwrap();
+        }
+        policy
+            .rules
+            .allow
+            .iter()
+            .map(Pattern::text)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(effective(&["*:443"], None), ["*:443"]);
+    assert_eq!(
+        effective(&["*:443"], Some(&["api.example:443"])),
+        ["api.example:443"]
+    );
+    assert_eq!(
+        effective(&["*:*"], Some(&["api.example:*", "*:53"])),
+        ["api.example:*", "*:53"]
+    );
+    assert_eq!(
+        effective(&["*:443"], Some(&["api.example:80"])),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        effective(&["a.example:*"], Some(&["A.example.:9"])),
+        ["a.example:9"]
+    );
+    assert_eq!(
+        effective(&["*:*"], Some(&["localhost:80"])),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        effective(&["localhost:*"], Some(&["localhost:80"])),
+        ["localhost:80"]
+    );
+    assert_eq!(
+        effective(&["[::1]:*", "[::1]:80"], Some(&["[::1]:80"])),
+        ["[::1]:80"]
+    );
+    assert_eq!(effective(&["*:443"], Some(&[])), Vec::<String>::new());
+}
+
+/// A declaration refuses what the grant alone would admit, links stay
+/// admitted, and lookups follow the effective rules.
+#[tokio::test]
+async fn a_declared_connect_refuses_other_hosts() {
+    let mut guest = Policy::new(MemoryNetwork::new().with_name("api.example", ["127.0.0.1"]))
+        .allow("*:443")
+        .unwrap()
+        .declare_connect(["api.example:443"])
+        .unwrap()
+        .link("db", "127.0.0.1")
+        .unwrap();
+    for refused in ["other.example:443", "10.0.0.1:443", "api.example:80"] {
+        assert!(
+            matches!(
+                write(&mut guest, "tcp/connect", to(refused)).await,
+                Err(Error::PermissionDenied { .. })
+            ),
+            "{refused}"
+        );
+    }
+    assert!(matches!(
+        read_value(&mut guest, &resolve_path("other.example", false)).await,
+        Err(Error::PermissionDenied { .. })
+    ));
+    // The link needs no rule.
+    write(&mut guest, "tcp/connect", to("db:5432"))
+        .await
+        .unwrap();
+}
+
+/// The guest reads its effective policy in its own terms — never a host
+/// address or port — and cannot write it.
+#[tokio::test]
+async fn the_guest_reads_its_policy() {
+    let mut guest = Policy::from_config(MemoryNetwork::new(), &full_config()).unwrap();
+    let policy = read(&mut guest, "policy").await.unwrap();
+    assert_eq!(
+        policy,
+        map([
+            ("links", map([("db", Value::Bool(true))])),
+            ("allow", Value::Array(vec![Value::from("api.example:443")])),
+            (
+                "tcp",
+                map([
+                    ("80", map([("published", Value::Bool(true))])),
+                    ("8443", map([("published", Value::Bool(false))])),
+                ])
+            ),
+            (
+                "udp",
+                map([
+                    (
+                        "53",
+                        map([
+                            ("published", Value::Bool(true)),
+                            ("replies", Value::from("allowlisted")),
+                        ])
+                    ),
+                    (
+                        "54",
+                        map([
+                            ("published", Value::Bool(true)),
+                            ("replies", Value::from("any")),
+                        ])
+                    ),
+                ])
+            ),
+            ("allow_unpublished", Value::Bool(true)),
+        ])
+    );
+    let text = format!("{policy:?}");
+    for host_side in ["8080", "5353", "10.0.0.5", "127.0.0.1"] {
+        assert!(!text.contains(host_side), "{host_side} leaked: {text}");
+    }
+    assert_eq!(
+        read(&mut guest, "policy/tcp/80/published").await,
+        Some(Value::Bool(true))
+    );
+    assert_eq!(
+        read(&mut guest, "policy/allow/0").await,
+        Some(Value::from("api.example:443"))
+    );
+    for path in ["policy", "policy/allow", "policy/tcp/80"] {
+        assert!(
+            matches!(
+                write(&mut guest, path, Value::Null).await,
+                Err(Error::PermissionDenied { .. })
+            ),
+            "{path}"
+        );
+    }
+    structfs_core_store::conformance::check_read_consistency(
+        &mut crate::conformance::BlockingReader::new(guest),
+        &at("policy"),
+        4,
+    );
 }

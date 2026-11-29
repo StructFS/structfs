@@ -41,6 +41,7 @@ use structfs_core_store::{
     PathComponent, Record, Value,
 };
 
+use crate::observe::{Observation, Observe, WeakObservation};
 use crate::schema::{
     action_read, count, default_options, handle_of, map, ready_is_empty, ready_value, BindRequest,
     ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready,
@@ -696,6 +697,51 @@ impl<N: crate::Release> crate::Release for Resume<N> {
             }
         }
         touch(&self.table, &self.gate);
+    }
+}
+
+/// The inner observation under the guest's ids — only handles the guest
+/// has an id for (observing mints none) — and every handle the live world
+/// does not hold, as it reads.
+fn observe_resume(inner: Observation, table: &Table) -> Observation {
+    let mut out = Observation {
+        retired: inner.retired,
+        ..Observation::default()
+    };
+    for (kind, ids, items) in [
+        (Kind::Listener, &table.listeners, &inner.listeners),
+        (Kind::Conn, &table.conns, &inner.conns),
+        (Kind::Socket, &table.sockets, &inner.sockets),
+    ] {
+        let section = out.of(kind);
+        for (id, node) in items {
+            if let Some(guest) = ids.guest_of.get(id) {
+                section.insert(*guest, node.clone());
+            }
+        }
+        for (guest, slot) in &ids.slots {
+            if let Slot::Gone(node) = slot {
+                section.insert(*guest, node.clone());
+            }
+        }
+    }
+    out
+}
+
+impl<N: Observe> Observe for Resume<N> {
+    fn observe(&self) -> Observation {
+        let inner = self.inner.observe();
+        observe_resume(inner, &self.lock())
+    }
+
+    fn observe_weakly(&self) -> WeakObservation {
+        let (inner, table) = (Arc::downgrade(&self.inner), Arc::downgrade(&self.table));
+        Arc::new(move || {
+            let (inner, table) = (inner.upgrade()?, table.upgrade()?);
+            let observed = inner.observe();
+            let table = table.lock().unwrap_or_else(|e| e.into_inner());
+            Some(observe_resume(observed, &table))
+        })
     }
 }
 

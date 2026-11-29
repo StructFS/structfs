@@ -4,6 +4,7 @@
 //! every park goes through a [`Gate`], never with a lock held.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 use structfs_core_store::{DetachedFuture, Error, Value};
@@ -173,6 +174,72 @@ pub(crate) trait Control: Send + Sync {
     fn set_option(&self, key: &str, value: &Value) -> Result<(), Error>;
 }
 
+/// A handle's byte and datagram counters, for the host's
+/// [`Observer`](crate::Observer): what the guest moved through it. Relaxed
+/// atomics, bumped where the data moves; never read by the guest's paths.
+#[derive(Default)]
+pub(crate) struct Traffic {
+    rx_bytes: AtomicU64,
+    tx_bytes: AtomicU64,
+    rx_datagrams: AtomicU64,
+    tx_datagrams: AtomicU64,
+}
+
+impl Traffic {
+    fn add(counter: &AtomicU64, n: usize) {
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    fn received(&self, bytes: usize) {
+        Self::add(&self.rx_bytes, bytes);
+    }
+
+    fn sent(&self, bytes: usize) {
+        Self::add(&self.tx_bytes, bytes);
+    }
+
+    fn counts(&self) -> crate::observe::Counts {
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        crate::observe::Counts {
+            rx_bytes: get(&self.rx_bytes),
+            tx_bytes: get(&self.tx_bytes),
+            rx_datagrams: get(&self.rx_datagrams),
+            tx_datagrams: get(&self.tx_datagrams),
+            closed: 0,
+        }
+    }
+
+    /// Insert the counters into an observed node; the datagram counts only
+    /// for a socket.
+    fn record(&self, node: &mut BTreeMap<String, Value>, datagrams: bool) {
+        let get = |counter: &AtomicU64| Value::Unsigned(counter.load(Ordering::Relaxed));
+        node.insert("rx_bytes".into(), get(&self.rx_bytes));
+        node.insert("tx_bytes".into(), get(&self.tx_bytes));
+        if datagrams {
+            node.insert("rx_datagrams".into(), get(&self.rx_datagrams));
+            node.insert("tx_datagrams".into(), get(&self.tx_datagrams));
+        }
+    }
+}
+
+/// A node as the host observes it: the node, its address fields copied
+/// under `host` (what a policy above leaves alone when it rewrites the
+/// guest's view), and the counters.
+fn observed(node: Value, traffic: Option<(&Traffic, bool)>) -> Value {
+    let Value::Map(mut node) = node else {
+        return node;
+    };
+    let host: BTreeMap<String, Value> = ["local", "remote"]
+        .iter()
+        .filter_map(|key| node.get(*key).map(|v| (key.to_string(), v.clone())))
+        .collect();
+    node.insert("host".into(), Value::Map(host));
+    if let Some((traffic, datagrams)) = traffic {
+        traffic.record(&mut node, datagrams);
+    }
+    Value::Map(node)
+}
+
 // ── Listeners ───────────────────────────────────────────────────────
 
 /// A connection a listener holds for `accept`.
@@ -198,6 +265,8 @@ pub(crate) struct Listener {
     observer: Observer,
     cancel: CancelToken,
     closer: Mutex<Option<Closer>>,
+    /// Connections accepted, for the host's observer.
+    accepted: AtomicU64,
 }
 
 impl Listener {
@@ -214,7 +283,20 @@ impl Listener {
             observer: Observer::default(),
             cancel: CancelToken::new(),
             closer: Mutex::new(None),
+            accepted: AtomicU64::new(0),
         }
+    }
+
+    /// The node as the host observes it: with `host` and `accepted`.
+    pub fn observed(&self) -> Value {
+        let mut node = observed(self.node(), None);
+        if let Value::Map(fields) = &mut node {
+            fields.insert(
+                "accepted".into(),
+                Value::Unsigned(self.accepted.load(Ordering::Relaxed)),
+            );
+        }
+        node
     }
 
     /// Run `closer` when the listener closes.
@@ -261,6 +343,7 @@ impl Listener {
     pub fn take(&self) -> Option<Incoming> {
         let taken = lock(&self.queue).pending.pop_front();
         if taken.is_some() {
+            self.accepted.fetch_add(1, Ordering::Relaxed);
             self.changed();
         }
         taken
@@ -379,6 +462,7 @@ pub(crate) struct Conn {
     gate: Gate,
     observer: Observer,
     cancel: CancelToken,
+    traffic: Traffic,
 }
 
 /// The state an open connection's stream reads as.
@@ -426,7 +510,19 @@ impl Conn {
             gate: Gate::new(),
             observer: Observer::default(),
             cancel: CancelToken::new(),
+            traffic: Traffic::default(),
         })
+    }
+
+    /// The node as the host observes it: with `host` and the byte
+    /// counters.
+    pub fn observed(&self) -> Value {
+        observed(self.node(), Some((&self.traffic, false)))
+    }
+
+    /// What the connection moved.
+    pub fn moved(&self) -> crate::observe::Counts {
+        self.traffic.counts()
     }
 
     /// An accepted connection; its interest is `read`.
@@ -614,9 +710,13 @@ impl Conn {
         let Some(stream) = self.stream()? else {
             return Ok(None);
         };
-        stream
+        let read = stream
             .try_read(max)
-            .map_err(|_| Error::conflict("connection reset"))
+            .map_err(|_| Error::conflict("connection reset"))?;
+        if let Some(bytes) = &read {
+            self.traffic.received(bytes.len());
+        }
+        Ok(read)
     }
 
     /// `tx`: the whole chunk or nothing.
@@ -631,7 +731,9 @@ impl Conn {
         stream.try_write(bytes).map_err(|e| match e {
             Error::Overloaded { .. } => e,
             _ => Error::conflict("the peer closed the connection"),
-        })
+        })?;
+        self.traffic.sent(bytes.len());
+        Ok(())
     }
 
     /// `shutdown`: half-close transmit. Idempotent once open.
@@ -738,6 +840,7 @@ pub(crate) struct Socket {
     cancel: CancelToken,
     pub sender: Arc<dyn Sender>,
     closer: Mutex<Option<Closer>>,
+    traffic: Traffic,
 }
 
 impl Socket {
@@ -763,7 +866,25 @@ impl Socket {
             cancel: CancelToken::new(),
             sender,
             closer: Mutex::new(None),
+            traffic: Traffic::default(),
         }
+    }
+
+    /// The guest sent a datagram of `bytes` through the socket.
+    pub fn sent(&self, bytes: usize) {
+        self.traffic.sent(bytes);
+        Traffic::add(&self.traffic.tx_datagrams, 1);
+    }
+
+    /// The node as the host observes it: with `host` and the byte and
+    /// datagram counters.
+    pub fn observed(&self) -> Value {
+        observed(self.node(), Some((&self.traffic, true)))
+    }
+
+    /// What the socket moved.
+    pub fn moved(&self) -> crate::observe::Counts {
+        self.traffic.counts()
     }
 
     pub fn on_close(&self, closer: Closer) {
@@ -806,7 +927,9 @@ impl Socket {
             }
             datagram
         };
-        if datagram.is_some() {
+        if let Some(datagram) = &datagram {
+            self.traffic.received(datagram.bytes.len());
+            Traffic::add(&self.traffic.rx_datagrams, 1);
             self.observer.notify();
         }
         datagram

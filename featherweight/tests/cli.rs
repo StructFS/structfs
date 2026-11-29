@@ -239,6 +239,69 @@ fn network_and_memory_flags_parse_and_apply() {
     }
 }
 
+/// A block's declared network needs bound what the host may grant it: a
+/// `-p` for a guest port it does not `expose` is a usage error (exit 2)
+/// naming the port, one it exposes runs, and a malformed declaration or a
+/// link to no peer is a usage error too.
+#[test]
+fn publishing_an_unexposed_port_is_a_usage_error() {
+    let dir = tempfile::tempdir().unwrap();
+    fixture(dir.path());
+    std::fs::write(
+        dir.path().join("exposed.json"),
+        r#"{"assembly":"exposed","blocks":{"main":{"artifact":"guest.wasm",
+            "network":{"expose":[80],"connect":["api.example:443"]}}},"public":"main",
+            "imports":{"net":"the network"},"wiring":["main:/services/network -> $net"]}"#,
+    )
+    .unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let unexposed = run(
+        dir.path(),
+        &["run", "exposed.json", "-p", &format!("{port}:81")],
+    );
+    assert_eq!(unexposed.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&unexposed.stderr);
+    assert!(stderr.contains("does not expose guest port 81"), "{stderr}");
+    success(run(
+        dir.path(),
+        &[
+            "run",
+            "exposed.json",
+            "-p",
+            &format!("{port}:80"),
+            "--allow-connect",
+            "*:443",
+        ],
+    ));
+    for (name, network) in [
+        ("bad-field", r#"{"exposes":[80]}"#),
+        ("bad-port", r#"{"expose":[0]}"#),
+        ("bad-pattern", r#"{"connect":["nope"]}"#),
+        ("bad-link", r#"{"links":{"db":"ghost"}}"#),
+    ] {
+        std::fs::write(
+            dir.path().join(format!("{name}.json")),
+            format!(
+                r#"{{"assembly":"{name}","blocks":{{"main":{{"artifact":"guest.wasm",
+                    "network":{network}}}}},"public":"main","imports":{{"net":"n"}},
+                    "wiring":["main:/services/network -> $net"]}}"#
+            ),
+        )
+        .unwrap();
+        let output = run(dir.path(), &["run", &format!("{name}.json")]);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
 /// `fw run` exits with the public block's exit code.
 #[test]
 fn the_public_blocks_exit_code_is_the_process_exit_code() {

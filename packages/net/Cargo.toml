@@ -20,6 +20,8 @@ edge = ["dep:tokio", "dep:socket2"]
 [dependencies]
 structfs-core-store = { workspace = true, features = ["async"] }
 structfs-service.workspace = true
+# `PolicyConfig` and `Limits` are plain serde values.
+serde.workspace = true
 # Socket options on the edge's host sockets (already in Tokio's graph).
 socket2 = { version = "0.6", optional = true }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"], optional = true }

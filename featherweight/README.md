@@ -126,6 +126,27 @@ its listeners and published ports at once. `--replay` runs with the
 network unmounted; `--seek` hands off with open connections `reset`,
 listeners re-bound (or `lost`), and armed watches re-armed.
 
+A block may declare what it needs, so the host grants no more (a
+declaration narrows, never grants):
+
+```yaml
+blocks:
+  web:
+    artifact: web.wasm
+    network:
+      expose: [80]                  # -p may publish only these
+      connect: ["api.example:443"]  # and --allow-connect must admit it too
+      links: {database: db}         # another name for peer `db`; no grant needed
+```
+
+With that, `-p 8080:81` is a usage error, and `--allow-connect '*:443'`
+still refuses `other.example:443`. A block reads its effective policy at
+`services/network/policy` (link names, allowed patterns, its ports and
+whether they are published — never a host address). The host sees what
+blocks do with the network through `NetworkGrant::observer()`, a read-only
+store (`endpoints/{block}/tcp/conns/{id}`, `.../totals` with byte counts);
+the REPL's network mount serves the same at `observe`.
+
 ## What's implemented
 
 - **Blocks** (native Rust or core-wasm; WIT components through the

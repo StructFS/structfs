@@ -679,6 +679,9 @@ pub enum Class {
     Input,
     /// An action on the world: tx, send, shutdown, close, listen, connect, bind.
     Effect,
+    /// Looking without touching, outside any recording: the host's
+    /// [`Observer`](crate::Observer). No path of the profile is one.
+    Observation,
 }
 
 impl Class {
@@ -687,6 +690,7 @@ impl Class {
         match self {
             Class::Input => "input",
             Class::Effect => "effect",
+            Class::Observation => "observation",
         }
     }
 }
@@ -933,6 +937,14 @@ pub const TEMPLATES: &[Template] = &[
         "Park until recv has a datagram",
     ),
     ready("udp/sockets/{id}/ready/write", "Park until send has room"),
+    node(
+        "policy",
+        false,
+        "The effective policy, read-only, in the guest's own terms: {links: {name -> true}, \
+         allow: [host:port patterns], tcp: {port -> {published}}, udp: {port -> {published, \
+         replies}}, allow_unpublished}; a field a provider does not serve is a restriction \
+         it does not impose",
+    ),
     node("docs", false, "This documentation"),
     node(
         "meta",
@@ -993,7 +1005,7 @@ impl Template {
     /// take canonical decimals, `{key}` the option names, and `{name}` any
     /// component but a descriptor field name — so beneath `meta/resolve` the
     /// descriptor's own fields read back (`meta/resolve/blocking`).
-    fn matches(&self, parts: &[&str]) -> bool {
+    pub(crate) fn matches(&self, parts: &[&str]) -> bool {
         let template: Vec<&str> = self.path.split('/').collect();
         template.len() == parts.len()
             && template.iter().zip(parts).all(|(t, p)| match *t {
@@ -1143,6 +1155,7 @@ pub(crate) fn root() -> Value {
         ("resolve", link("resolve", "names")),
         ("tcp", link("tcp", "directory")),
         ("udp", link("udp", "directory")),
+        ("policy", link("policy", "policy")),
         ("docs", link("docs", "docs")),
         ("meta", link("meta", "meta")),
     ])
@@ -1184,12 +1197,70 @@ pub(crate) fn read_static(path: &Path) -> Option<Option<Value>> {
         ["tcp", "listen", ..] => action_read("tcp/listen", &rest(2)),
         ["tcp", "connect", ..] => action_read("tcp/connect", &rest(2)),
         ["udp", "bind", ..] => action_read("udp/bind", &rest(2)),
-        ["interfaces", ..] | ["resolve", ..] => return None,
+        ["interfaces", ..] | ["resolve", ..] | ["policy", ..] => return None,
         ["tcp", "listeners" | "conns" | "ready", ..] | ["udp", "sockets" | "ready", ..] => {
             return None
         }
         _ => None,
     })
+}
+
+/// A write at or beneath `policy` is refused: a guest reads its policy, it
+/// never writes it. `None` for every other path.
+pub(crate) fn policy_write(path: &Path) -> Option<Error> {
+    (path.iter().next() == Some("policy")).then(|| {
+        Error::permission_denied(format!(
+            "{path} is read-only: the policy is the host's to change"
+        ))
+    })
+}
+
+/// The `policy` node of a provider that imposes nothing but its links
+/// (names → `true`).
+pub(crate) fn links_policy(links: impl IntoIterator<Item = String>) -> Value {
+    map([(
+        "links",
+        Value::Map(
+            links
+                .into_iter()
+                .map(|name| (name, Value::Bool(true)))
+                .collect(),
+        ),
+    )])
+}
+
+/// Two `policy` nodes as one (a union's sides): maps merge key by key,
+/// arrays concatenate without repeats, booleans are true when either is
+/// (`published`, `allow_unpublished`), and `a` wins any other scalar.
+pub(crate) fn merge_policy(a: Option<Value>, b: Option<Value>) -> Option<Value> {
+    fn merge(a: Value, b: Value) -> Value {
+        match (a, b) {
+            (Value::Map(mut a), Value::Map(b)) => {
+                for (key, value) in b {
+                    let merged = match a.remove(&key) {
+                        Some(mine) => merge(mine, value),
+                        None => value,
+                    };
+                    a.insert(key, merged);
+                }
+                Value::Map(a)
+            }
+            (Value::Array(mut a), Value::Array(b)) => {
+                for item in b {
+                    if !a.contains(&item) {
+                        a.push(item);
+                    }
+                }
+                Value::Array(a)
+            }
+            (Value::Bool(a), Value::Bool(b)) => Value::Bool(a || b),
+            (a, _) => a,
+        }
+    }
+    match (a, b) {
+        (Some(a), Some(b)) => Some(merge(a, b)),
+        (a, b) => a.or(b),
+    }
 }
 
 /// The interface map entry for a set of addresses.

@@ -32,6 +32,11 @@ pub struct BlockDef {
     pub stdio: String,
     /// Whether `iso/proc` (spawn/wait/kill) is granted.
     pub spawn: bool,
+    /// What the block declares it needs of the network (a map, interpreted
+    /// by whoever provides the network import: `fw` reads `expose`,
+    /// `connect` and `links`, Isotope spec 15). A declaration narrows what
+    /// the host grants; it never grants anything itself.
+    pub network: Option<Value>,
 }
 
 impl BlockDef {
@@ -44,6 +49,7 @@ impl BlockDef {
             args: Vec::new(),
             stdio: "null".to_string(),
             spawn: false,
+            network: None,
         }
     }
 }
@@ -193,6 +199,7 @@ impl AssemblyDef {
                                     "args",
                                     "stdio",
                                     "spawn",
+                                    "network",
                                 ],
                                 &location,
                             )?;
@@ -215,6 +222,13 @@ impl AssemblyDef {
                                         .get("spawn")
                                         .is_none_or(|v| matches!(v, Value::Bool(_))),
                                     "a boolean",
+                                ),
+                                (
+                                    "network",
+                                    fields
+                                        .get("network")
+                                        .is_none_or(|v| matches!(v, Value::Map(_))),
+                                    "a map",
                                 ),
                             ] {
                                 if !valid {
@@ -268,6 +282,7 @@ impl AssemblyDef {
                             if let Some(Value::Bool(spawn)) = fields.get("spawn") {
                                 def.spawn = *spawn;
                             }
+                            def.network = fields.get("network").cloned();
                             def
                         }
                         _ => {
@@ -578,6 +593,7 @@ mod validation_regressions {
             ("args", json!({})),
             ("spawn", json!("false")),
             ("spwan", json!(false)),
+            ("network", json!(["connect"])),
         ] {
             let mut definition =
                 json!({"assembly":"example","blocks":{"a":{"artifact":"embedded:a"}},"public":"a"});
@@ -672,6 +688,30 @@ config:
         .unwrap();
         def.wiring.push(def.wiring[0].clone());
         assert!(def.validate_wiring().is_err());
+    }
+
+    /// A block's network declaration is kept as written, for the network
+    /// provider to read.
+    #[test]
+    fn network_declarations_are_kept() {
+        let def = AssemblyDef::from_str(
+            &json!({"assembly":"x","blocks":{"a":{"artifact":"builtin:echo",
+                "network":{"expose":[80],"connect":["api.example:443"]}}},"public":"a"})
+            .to_string(),
+        )
+        .unwrap();
+        let network = def.blocks["a"].network.clone().unwrap();
+        assert_eq!(
+            network.get(&structfs_core_store::path!("connect/0")),
+            Some(&Value::from("api.example:443"))
+        );
+        assert!(AssemblyDef::from_str(
+            r#"{"assembly": "x", "blocks": {"a": "builtin:echo"}, "public": "a"}"#
+        )
+        .unwrap()
+        .blocks["a"]
+            .network
+            .is_none());
     }
 
     #[test]

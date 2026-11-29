@@ -12,12 +12,14 @@ use structfs_core_store::{
 use structfs_service::handles::Gate;
 
 use crate::cells::Interest;
+use crate::config::{PolicyConfig, Replies};
 use crate::engine::Limits;
 use crate::fabric::{EphemeralPorts, PortLease};
+use crate::observe::{Observation, Observe, WeakObservation};
 use crate::schema::{
     action_read, bytes_of, check_option, count, handle_of, is_local_host, is_local_ip, map,
-    parse_ip, ready_is_empty, ready_value, resolved, template_of, BindRequest, ConnectRequest,
-    Endpoint, Kind, Lens, ListenRequest, Ready, SendRequest, WILDCARD,
+    merge_policy, parse_ip, policy_write, ready_is_empty, ready_value, resolved, template_of,
+    BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready, SendRequest, WILDCARD,
 };
 use crate::util::{any, first, poll_once, yield_now, Held, Pinned};
 
@@ -90,6 +92,42 @@ impl Pattern {
     /// Whether this is a rule naming a local host.
     fn is_local_rule(&self) -> bool {
         self.host.as_deref().is_some_and(is_local_host)
+    }
+
+    /// What both patterns admit, as one pattern (`None`: nothing). A
+    /// wildcard host meets a named one as the name — unless it is a local
+    /// host, which a wildcard never admits; two named hosts meet when they
+    /// are the same host however spelled.
+    fn intersect(&self, other: &Pattern) -> Option<Pattern> {
+        let host = match (&self.host, &other.host) {
+            (None, None) => None,
+            (None, Some(host)) | (Some(host), None) => {
+                if is_local_host(host) {
+                    return None;
+                }
+                Some(host.clone())
+            }
+            (Some(a), Some(b)) if same_host(a, b) => Some(a.clone()),
+            _ => return None,
+        };
+        let port = match (self.port, other.port) {
+            (None, port) | (port, None) => port,
+            (Some(a), Some(b)) if a == b => Some(a),
+            _ => return None,
+        };
+        Some(Pattern { host, port })
+    }
+
+    /// The pattern as written: `host:port`, either part `*`, an IPv6 host
+    /// bracketed.
+    fn text(&self) -> String {
+        let host = match &self.host {
+            None => "*".to_string(),
+            Some(host) if host.contains(':') => format!("[{host}]"),
+            Some(host) => host.clone(),
+        };
+        let port = self.port.map_or("*".to_string(), |p| p.to_string());
+        format!("{host}:{port}")
     }
 }
 
@@ -262,7 +300,15 @@ struct Route {
 #[derive(Clone, Debug, Default)]
 struct Rules {
     links: BTreeMap<String, String>,
+    /// The host's grant.
+    granted: Vec<Pattern>,
+    /// The guest's declared destinations, when it declared any.
+    declared: Option<Vec<Pattern>>,
+    /// The effective allowlist: what both the grant and the declaration
+    /// admit ([`refresh`](Self::refresh)).
     allow: Vec<Pattern>,
+    /// The guest's declared TCP ports, when it declared any.
+    expose: Option<std::collections::BTreeSet<u16>>,
     publish_tcp: BTreeMap<u16, Endpoint>,
     publish_udp: BTreeMap<u16, Endpoint>,
     /// Guest UDP ports whose publication limits replies to the allowlist.
@@ -276,6 +322,78 @@ fn denied(what: impl std::fmt::Display) -> Error {
 }
 
 impl Rules {
+    /// Recompute the effective allowlist: the grant, narrowed to the
+    /// declaration when there is one (each granted pattern met with each
+    /// declared one), without repeats.
+    fn refresh(&mut self) {
+        let effective: Vec<Pattern> = match &self.declared {
+            None => self.granted.clone(),
+            Some(declared) => self
+                .granted
+                .iter()
+                .flat_map(|granted| declared.iter().filter_map(|d| granted.intersect(d)))
+                .collect(),
+        };
+        let mut allow: Vec<Pattern> = Vec::new();
+        for pattern in effective {
+            if !allow.contains(&pattern) {
+                allow.push(pattern);
+            }
+        }
+        self.allow = allow;
+    }
+
+    /// The guest's `policy` node: link names, the effective allowlist, the
+    /// guest ports the policy knows (published, or declared and not), and
+    /// the listen rule — never a host address or port.
+    fn guest_view(&self) -> Value {
+        let mut tcp: BTreeMap<String, Value> = self
+            .expose
+            .iter()
+            .flatten()
+            .map(|port| (port.to_string(), map([("published", Value::Bool(false))])))
+            .collect();
+        for port in self.publish_tcp.keys() {
+            tcp.insert(port.to_string(), map([("published", Value::Bool(true))]));
+        }
+        let udp = self
+            .publish_udp
+            .keys()
+            .map(|port| {
+                let replies = if self.publish_udp_strict.contains(port) {
+                    Replies::Allowlisted
+                } else {
+                    Replies::Any
+                };
+                (
+                    port.to_string(),
+                    map([
+                        ("published", Value::Bool(true)),
+                        ("replies", Value::from(replies.as_str())),
+                    ]),
+                )
+            })
+            .collect();
+        map([
+            (
+                "links",
+                Value::Map(
+                    self.links
+                        .keys()
+                        .map(|name| (name.clone(), Value::Bool(true)))
+                        .collect(),
+                ),
+            ),
+            (
+                "allow",
+                Value::Array(self.allow.iter().map(|p| Value::from(p.text())).collect()),
+            ),
+            ("tcp", Value::Map(tcp)),
+            ("udp", Value::Map(udp)),
+            ("allow_unpublished", Value::Bool(self.listen_unpublished)),
+        ])
+    }
+
     /// The destination a guest's `to` reaches: a link's target, or `to`
     /// itself when the allowlist admits it.
     #[cfg(test)]
@@ -483,6 +601,29 @@ impl Rules {
 ///   name: an inbound connection on a published port shows the real
 ///   client's address, as a published container port does.
 ///
+/// - **Declared needs** ([`declare_connect`](Self::declare_connect),
+///   [`expose`](Self::expose)): least privilege, in the guest's own
+///   words. With a declaration, a destination must be admitted by both
+///   the allowlist (the host's grant) and the declared `connect` patterns
+///   — the effective allowlist is their intersection — and only declared
+///   ports may be published.
+///
+/// The whole of it is a value: [`from_config`](Self::from_config) builds
+/// a policy from a [`PolicyConfig`], [`config`](Self::config) reports it.
+/// The guest reads its effective policy, read-only, at `policy` (writes
+/// are `PermissionDenied`): link names, the effective allowlist, the
+/// guest ports it knows (`published` or not) and the listen rule — never a
+/// host address or port.
+///
+/// **The inner provider's connect.** A `tcp/connect` the policy hands its
+/// inner provider must answer on its first poll — the connect is issued,
+/// never awaited — as every provider of this crate's does (the
+/// conformance suite checks it). Over a provider whose connect parks, a
+/// guest operation dropped while it parks would leave the inner
+/// connection open with no guest id (the policy learns the id only from
+/// the answer); such a provider should be wrapped so its connect answers
+/// at once.
+///
 /// Everything else passes through unchanged.
 pub struct Policy<N> {
     inner: Arc<N>,
@@ -491,6 +632,7 @@ pub struct Policy<N> {
     gate: Arc<Gate>,
     ports: Option<EphemeralPorts>,
     limits: Limits,
+    config: Arc<PolicyConfig>,
 }
 
 impl<N> Clone for Policy<N> {
@@ -502,6 +644,7 @@ impl<N> Clone for Policy<N> {
             gate: self.gate.clone(),
             ports: self.ports.clone(),
             limits: self.limits.clone(),
+            config: self.config.clone(),
         }
     }
 }
@@ -516,7 +659,59 @@ impl<N> Policy<N> {
             gate: Arc::default(),
             ports: None,
             limits: Limits::default(),
+            config: Arc::default(),
         }
+    }
+
+    /// The policy `config` describes, over `inner`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a malformed link, pattern, publication or
+    /// address, a guest port published twice, or a publication of a port
+    /// the declared `expose` leaves out.
+    pub fn from_config(inner: N, config: &PolicyConfig) -> Result<Self, Error> {
+        let mut policy = Self::new(inner);
+        for (name, target) in &config.links {
+            policy = policy.link(name, target)?;
+        }
+        for pattern in &config.allow {
+            policy = policy.allow(pattern)?;
+        }
+        if let Some(declared) = &config.connect {
+            policy = policy.declare_connect(declared.iter().map(String::as_str))?;
+        }
+        if let Some(ports) = &config.expose {
+            policy = policy.expose(ports.iter().copied())?;
+        }
+        for publication in &config.publish {
+            policy = policy.publish(publication.guest, &publication.host)?;
+        }
+        for publication in &config.publish_udp {
+            policy = policy.publish_udp_with(
+                publication.guest,
+                &publication.host,
+                publication.replies,
+            )?;
+        }
+        policy = policy.allow_unpublished(config.allow_unpublished);
+        if let Some(addr) = &config.guest_addr {
+            policy = policy.guest_addr(addr)?;
+        }
+        if let Some(limits) = &config.limits {
+            policy = policy.limits(limits.clone());
+        }
+        Ok(policy)
+    }
+
+    /// What the policy decides, as the value [`from_config`](Self::from_config)
+    /// builds the same policy from.
+    pub fn config(&self) -> PolicyConfig {
+        (*self.config).clone()
+    }
+
+    fn config_mut(&mut self) -> &mut PolicyConfig {
+        Arc::make_mut(&mut self.config)
     }
 
     /// Show outbound connections' `local` port from `ports` in place of
@@ -535,6 +730,7 @@ impl<N> Policy<N> {
     /// also how many it takes from the inner socket per read).
     #[must_use]
     pub fn limits(mut self, limits: Limits) -> Self {
+        self.config_mut().limits = Some(limits.clone());
         self.limits = limits;
         self
     }
@@ -548,26 +744,79 @@ impl<N> Policy<N> {
         crate::schema::check_host(name)?;
         crate::schema::check_host(target)?;
         self.rules().links.insert(name.into(), target.into());
+        self.config_mut().links.insert(name.into(), target.into());
         Ok(self)
     }
 
     /// Allow outbound connections and datagrams matching `pattern`
     /// (`*:*`, `*:443`, `example.com:*`, `[::1]:80`).
     pub fn allow(mut self, pattern: &str) -> Result<Self, Error> {
-        let pattern = Pattern::parse(pattern)?;
-        self.rules().allow.push(pattern);
+        let parsed = Pattern::parse(pattern)?;
+        let rules = self.rules();
+        rules.granted.push(parsed);
+        rules.refresh();
+        self.config_mut().allow.push(pattern.into());
+        Ok(self)
+    }
+
+    /// Declare the destinations the guest needs (`host:port` patterns, as
+    /// [`allow`](Self::allow) takes), replacing any declared before: from
+    /// now on a destination must be admitted by both the allowlist and
+    /// one of these. An empty declaration admits nothing beyond links.
+    pub fn declare_connect<'a>(
+        mut self,
+        patterns: impl IntoIterator<Item = &'a str>,
+    ) -> Result<Self, Error> {
+        let texts: Vec<String> = patterns.into_iter().map(str::to_string).collect();
+        let parsed = texts
+            .iter()
+            .map(|text| Pattern::parse(text))
+            .collect::<Result<Vec<_>, _>>()?;
+        let rules = self.rules();
+        rules.declared = Some(parsed);
+        rules.refresh();
+        self.config_mut().connect = Some(texts);
+        Ok(self)
+    }
+
+    /// Declare the guest TCP ports the guest serves, replacing any
+    /// declared before: only these may be [`publish`](Self::publish)ed,
+    /// and the guest's `policy` lists them, published or not.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` when a port already published is not among them.
+    pub fn expose(mut self, ports: impl IntoIterator<Item = u16>) -> Result<Self, Error> {
+        let ports: std::collections::BTreeSet<u16> = ports.into_iter().collect();
+        if let Some(port) = self.rules.publish_tcp.keys().find(|p| !ports.contains(p)) {
+            return Err(not_exposed(*port, &ports));
+        }
+        self.config_mut().expose = Some(ports.iter().copied().collect());
+        self.rules().expose = Some(ports);
         Ok(self)
     }
 
     /// Publish guest TCP port `guest` at host address `host` (`addr:port`,
     /// port nonzero).
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` for a malformed address or a zero port, a port
+    /// already published, or one the declared [`expose`](Self::expose)
+    /// leaves out.
     pub fn publish(mut self, guest: u16, host: &str) -> Result<Self, Error> {
-        let host = publication(guest, host)?;
-        if self.rules().publish_tcp.insert(guest, host).is_some() {
+        let endpoint = publication(guest, host)?;
+        if let Some(exposed) = self.rules.expose.as_ref().filter(|e| !e.contains(&guest)) {
+            return Err(not_exposed(guest, exposed));
+        }
+        if self.rules().publish_tcp.insert(guest, endpoint).is_some() {
             return Err(Error::invalid_argument(format!(
                 "guest TCP port {guest} is already published"
             )));
         }
+        self.config_mut()
+            .publish
+            .push(crate::config::Publication::new(guest, host));
         Ok(self)
     }
 
@@ -579,29 +828,43 @@ impl<N> Policy<N> {
     /// to the published port can name (spoof) a source the block will
     /// then send to. Use [`publish_udp_allowlisted`](Self::publish_udp_allowlisted)
     /// to limit replies to the allowlist.
-    pub fn publish_udp(mut self, guest: u16, host: &str) -> Result<Self, Error> {
-        let host = publication(guest, host)?;
-        if self.rules().publish_udp.insert(guest, host).is_some() {
-            return Err(Error::invalid_argument(format!(
-                "guest UDP port {guest} is already published"
-            )));
-        }
-        Ok(self)
+    pub fn publish_udp(self, guest: u16, host: &str) -> Result<Self, Error> {
+        self.publish_udp_with(guest, host, Replies::Any)
     }
 
     /// [`publish_udp`](Self::publish_udp), with replies limited to the
     /// allowlist: a datagram's source earns no reply the rules would not
     /// admit as a send.
     pub fn publish_udp_allowlisted(self, guest: u16, host: &str) -> Result<Self, Error> {
-        let mut policy = self.publish_udp(guest, host)?;
-        policy.rules().publish_udp_strict.insert(guest);
-        Ok(policy)
+        self.publish_udp_with(guest, host, Replies::Allowlisted)
+    }
+
+    fn publish_udp_with(mut self, guest: u16, host: &str, replies: Replies) -> Result<Self, Error> {
+        let endpoint = publication(guest, host)?;
+        let rules = self.rules();
+        if rules.publish_udp.insert(guest, endpoint).is_some() {
+            return Err(Error::invalid_argument(format!(
+                "guest UDP port {guest} is already published"
+            )));
+        }
+        if replies == Replies::Allowlisted {
+            rules.publish_udp_strict.insert(guest);
+        }
+        self.config_mut()
+            .publish_udp
+            .push(crate::config::UdpPublication {
+                guest,
+                host: host.into(),
+                replies,
+            });
+        Ok(self)
     }
 
     /// Whether listens and binds on unpublished ports pass through.
     #[must_use]
     pub fn allow_unpublished(mut self, allow: bool) -> Self {
         self.rules().listen_unpublished = allow;
+        self.config_mut().allow_unpublished = allow;
         self
     }
 
@@ -609,6 +872,7 @@ impl<N> Policy<N> {
     pub fn guest_addr(mut self, addr: &str) -> Result<Self, Error> {
         crate::schema::check_host(addr)?;
         self.rules().guest_addr = Some(addr.into());
+        self.config_mut().guest_addr = Some(addr.into());
         Ok(self)
     }
 
@@ -616,6 +880,14 @@ impl<N> Policy<N> {
     pub fn inner(&self) -> &N {
         &self.inner
     }
+}
+
+fn not_exposed(port: u16, exposed: &std::collections::BTreeSet<u16>) -> Error {
+    let ports: Vec<String> = exposed.iter().map(u16::to_string).collect();
+    Error::invalid_argument(format!(
+        "guest TCP port {port} cannot be published: the guest exposes only [{}]",
+        ports.join(", ")
+    ))
 }
 
 fn publication(guest: u16, host: &str) -> Result<Endpoint, Error> {
@@ -677,6 +949,123 @@ fn lock(state: &Mutex<PolicyState>) -> std::sync::MutexGuard<'_, PolicyState> {
 
 fn conn_path(id: u64, rest: &Path) -> Path {
     Kind::Conn.path(id).join(rest)
+}
+
+/// Rewrite a node (or datagram) of inner handle `id` of `kind` into the
+/// guest's view.
+fn rewrite_in(rules: &Rules, state: &PolicyState, kind: Kind, id: u64, value: Value) -> Value {
+    let (guest_port, shown, names) = match kind {
+        Kind::Socket => (
+            state.sockets.get(&id).and_then(|s| s.guest_port),
+            None,
+            state.socket_names.get(&id),
+        ),
+        Kind::Conn => match state.outbound.get(&id) {
+            Some(out) => (
+                out.lease.as_ref().map(PortLease::port),
+                out.shown.as_deref(),
+                None,
+            ),
+            None => (None, None, None),
+        },
+        Kind::Listener => (None, None, None),
+    };
+    rules.rewrite(kind, guest_port, shown, names, value)
+}
+
+/// The node of a connection the policy holds that failed.
+fn failed_node(p: &Resolving, reason: &str) -> Value {
+    map([
+        ("state", Value::from("failed")),
+        ("reason", Value::from(reason)),
+        ("remote", Value::from(p.shown.to_string())),
+        ("readable", count(0)),
+        ("room", count(0)),
+        ("options", Value::Map(p.request.options.clone())),
+        (
+            "interest",
+            p.interest.clone().unwrap_or_else(|| Value::from("write")),
+        ),
+    ])
+}
+
+/// The node of a connection whose lookup runs.
+fn resolving_node(p: &Resolving) -> Value {
+    map([
+        ("state", Value::from("connecting")),
+        ("remote", Value::from(p.shown.to_string())),
+        ("readable", count(0)),
+        ("room", count(0)),
+        ("options", Value::Map(p.request.options.clone())),
+        (
+            "interest",
+            p.interest.clone().unwrap_or_else(|| Value::from("write")),
+        ),
+    ])
+}
+
+/// The inner observation in the guest's view: connections under the
+/// guest's ids, every node's `local` and `remote` rewritten (its `host`
+/// left as the inner provider has it), an ephemeral socket's `pending`
+/// what it would deliver, and the connections the policy holds itself.
+fn observe_policy(inner: Observation, rules: &Rules, state: &PolicyState) -> Observation {
+    let mut out = Observation {
+        retired: inner.retired,
+        ..Observation::default()
+    };
+    for (id, node) in inner.listeners {
+        out.listeners
+            .insert(id, rewrite_in(rules, state, Kind::Listener, id, node));
+    }
+    for (id, node) in inner.sockets {
+        let mut node = rewrite_in(rules, state, Kind::Socket, id, node);
+        if let (Some(socket), Value::Map(fields)) = (state.sockets.get(&id), &mut node) {
+            fields.insert("pending".into(), count(socket.queue.len()));
+        }
+        out.sockets.insert(id, node);
+    }
+    for (id, node) in inner.conns {
+        if let Some(guest) = state.guest_conn(id) {
+            out.conns
+                .insert(guest, rewrite_in(rules, state, Kind::Conn, id, node));
+        }
+    }
+    for (k, slot) in &state.slots {
+        let node = match slot {
+            Slot::Resolving(p) => resolving_node(p),
+            Slot::Failed(node) => node.clone(),
+            Slot::Live(_) => continue,
+        };
+        let Value::Map(mut node) = node else {
+            continue;
+        };
+        node.insert("host".into(), Value::Map(BTreeMap::new()));
+        if let Some(guest) = k.checked_mul(2).and_then(|k| k.checked_add(1)) {
+            out.conns.insert(guest, Value::Map(node));
+        }
+    }
+    out
+}
+
+impl<N: Observe> Observe for Policy<N> {
+    fn observe(&self) -> Observation {
+        let inner = self.inner.observe();
+        observe_policy(inner, &self.rules, &lock(&self.state))
+    }
+
+    fn observe_weakly(&self) -> WeakObservation {
+        let (inner, state, rules) = (
+            Arc::downgrade(&self.inner),
+            Arc::downgrade(&self.state),
+            self.rules.clone(),
+        );
+        Arc::new(move || {
+            let (inner, state) = (inner.upgrade()?, state.upgrade()?);
+            let observed = inner.observe();
+            let state = lock(&state);
+            Some(observe_policy(observed, &rules, &state))
+        })
+    }
 }
 
 /// What a lookup has found now.
@@ -767,24 +1156,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
 
     /// Rewrite a node (or datagram) of handle `id` of `kind`.
     fn rewrite(&self, kind: Kind, id: u64, value: Value) -> Value {
-        let state = self.lock();
-        let (guest_port, shown, names) = match kind {
-            Kind::Socket => (
-                state.sockets.get(&id).and_then(|s| s.guest_port),
-                None,
-                state.socket_names.get(&id),
-            ),
-            Kind::Conn => match state.outbound.get(&id) {
-                Some(out) => (
-                    out.lease.as_ref().map(PortLease::port),
-                    out.shown.as_deref(),
-                    None,
-                ),
-                None => (None, None, None),
-            },
-            Kind::Listener => (None, None, None),
-        };
-        self.rules.rewrite(kind, guest_port, shown, names, value)
+        rewrite_in(&self.rules, &self.lock(), kind, id, value)
     }
 
     // ── Names ───────────────────────────────────────────────────────
@@ -975,37 +1347,6 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
         Ok(id)
     }
 
-    /// The node of a connection the policy holds that failed.
-    fn failed_node(p: &Resolving, reason: &str) -> Value {
-        map([
-            ("state", Value::from("failed")),
-            ("reason", Value::from(reason)),
-            ("remote", Value::from(p.shown.to_string())),
-            ("readable", count(0)),
-            ("room", count(0)),
-            ("options", Value::Map(p.request.options.clone())),
-            (
-                "interest",
-                p.interest.clone().unwrap_or_else(|| Value::from("write")),
-            ),
-        ])
-    }
-
-    /// The node of a connection whose lookup runs.
-    fn resolving_node(p: &Resolving) -> Value {
-        map([
-            ("state", Value::from("connecting")),
-            ("remote", Value::from(p.shown.to_string())),
-            ("readable", count(0)),
-            ("room", count(0)),
-            ("options", Value::Map(p.request.options.clone())),
-            (
-                "interest",
-                p.interest.clone().unwrap_or_else(|| Value::from("write")),
-            ),
-        ])
-    }
-
     /// Move slot `k` on if its lookup is done (`done`: the addresses a
     /// parked lookup answered; otherwise probed): connect to the admitted
     /// address, or fail it.
@@ -1032,7 +1373,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 };
                 self.change_slots(|state| {
                     if let Some(slot @ Slot::Resolving(_)) = state.slots.get_mut(&k) {
-                        *slot = Slot::Failed(Self::failed_node(&p, reason));
+                        *slot = Slot::Failed(failed_node(&p, reason));
                     }
                 });
                 return;
@@ -1065,7 +1406,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 claim.k = u64::MAX;
                 self.change_slots(|state| {
                     if let Some(slot) = state.slots.get_mut(&k) {
-                        *slot = Slot::Failed(Self::failed_node(&p, "unreachable"));
+                        *slot = Slot::Failed(failed_node(&p, "unreachable"));
                     }
                 });
                 return;
@@ -1156,7 +1497,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 }
                 None => {
                     let p = self.resolving(request, route);
-                    Ok(self.hold(Slot::Failed(Self::failed_node(&p, "unreachable"))))
+                    Ok(self.hold(Slot::Failed(failed_node(&p, "unreachable"))))
                 }
             },
             Lookup::Pending => {
@@ -1252,7 +1593,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                             &rest.slice(1, rest.len()),
                         ))
                     }
-                    _ => return Ok(Self::resolving_node(&p).get(rest).cloned()),
+                    _ => return Ok(resolving_node(&p).get(rest).cloned()),
                 },
             }
         }
@@ -1487,6 +1828,13 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
     async fn read(&self, path: Path) -> Result<Option<Value>, Error> {
         let parts: Vec<&str> = path.iter().collect();
         match parts.as_slice() {
+            // The guest's own view of its policy, with the inner
+            // provider's links (a switch endpoint's) beside its own.
+            ["policy", ..] => {
+                let inner = self.inner.value(&path.slice(0, 1)).await?;
+                let node = merge_policy(Some(self.rules.guest_view()), inner);
+                return Ok(node.and_then(|node| node.get(&path.slice(1, path.len())).cloned()));
+            }
             ["resolve"] => {
                 // What the guest may look up, and the links.
                 let mut names = match self.inner.value(&path).await? {
@@ -1595,6 +1943,9 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
     }
 
     async fn write(&self, path: Path, value: Value) -> Result<Path, Error> {
+        if let Some(refused) = policy_write(&path) {
+            return Err(refused);
+        }
         let parts: Vec<&str> = path.iter().collect();
         let value = match parts.as_slice() {
             ["tcp", "connect"] => return self.connect(value).await,

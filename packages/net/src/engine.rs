@@ -9,15 +9,20 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use structfs_core_store::{DetachedFuture, Error, Path, PathComponent, Value};
 
 use crate::cells::{Conn, Interest, Listener, Mark, ReadySet, Socket};
+use crate::observe::{Counts, Observation};
 use crate::schema::{
-    action_read, bytes_of, check_option, handle_of, read_static, ready_is_empty, ready_value,
-    resolved, template_of, BindRequest, ConnectRequest, Kind, Lens, ListenRequest, Ready,
-    SendRequest,
+    action_read, bytes_of, check_option, handle_of, links_policy, policy_write, read_static,
+    ready_is_empty, ready_value, resolved, template_of, BindRequest, ConnectRequest, Kind, Lens,
+    ListenRequest, Ready, SendRequest,
 };
 
 /// Bounds on one provider view: handle budgets (exhausted: `ResourceLimit`)
 /// and buffer sizes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// A serde value: every field is optional (the default fills the rest),
+/// and an unknown one is refused.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Limits {
     /// Live listeners.
@@ -132,6 +137,11 @@ pub(crate) trait Backend: Send + Sync + 'static {
     fn resolve_ready(&self, _name: &str) -> DetachedFuture<()> {
         Box::pin(async { Ok(()) })
     }
+    /// The link names the view's `policy` lists (a switch endpoint's
+    /// links); a backend imposes nothing else.
+    fn links(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Open a listener with the given (clamped) backlog.
     fn listen(
         &self,
@@ -195,6 +205,8 @@ pub(crate) struct Engine {
     ready: Arc<ReadySet>,
     /// Counts releases, so a parked aggregate wait fails on one.
     releases: AtomicU64,
+    /// What the view's closed handles moved, for the host's observer.
+    retired: Mutex<Counts>,
 }
 
 impl Drop for Engine {
@@ -215,6 +227,7 @@ impl Engine {
             tables: Mutex::new(Tables::default()),
             ready: Arc::default(),
             releases: AtomicU64::new(0),
+            retired: Mutex::default(),
         })
     }
 
@@ -222,16 +235,60 @@ impl Engine {
         self.tables.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Count a closed handle and what it moved.
+    fn retire(&self, moved: Counts) {
+        let mut retired = self.retired.lock().unwrap_or_else(|e| e.into_inner());
+        *retired = retired.plus(Counts { closed: 1, ..moved });
+    }
+
+    /// The view's handles as the host observes them (see
+    /// [`Observe`](crate::Observe)): reads state, changes nothing.
+    pub fn observe(&self) -> Observation {
+        let tables = self.lock();
+        let mut observation = Observation {
+            retired: *self.retired.lock().unwrap_or_else(|e| e.into_inner()),
+            ..Observation::default()
+        };
+        observation.listeners = tables
+            .listeners
+            .items
+            .iter()
+            .map(|(id, listener)| (*id, listener.observed()))
+            .collect();
+        observation.conns = tables
+            .conns
+            .items
+            .iter()
+            .map(|(id, conn)| (*id, conn.observed()))
+            .collect();
+        observation.sockets = tables
+            .sockets
+            .items
+            .iter()
+            .map(|(id, socket)| (*id, socket.observed()))
+            .collect();
+        observation
+    }
+
     /// Close every handle of this view (see [`Release`]). Ids keep
     /// counting: a later handle never reuses a released one's.
     pub fn release(&self) {
         let (listeners, conns, sockets) = {
             let mut tables = self.lock();
-            (
+            let taken = (
                 std::mem::take(&mut tables.listeners.items),
                 std::mem::take(&mut tables.conns.items),
                 std::mem::take(&mut tables.sockets.items),
-            )
+            );
+            // Counted with the tables held, before anything closes: an
+            // observer sees each handle or its count, never neither.
+            taken
+                .0
+                .values()
+                .for_each(|_| self.retire(Counts::default()));
+            taken.1.values().for_each(|c| self.retire(c.moved()));
+            taken.2.values().for_each(|s| self.retire(s.moved()));
+            taken
         };
         listeners.values().for_each(|l| l.close());
         conns.values().for_each(|c| c.close());
@@ -398,6 +455,7 @@ impl Engine {
         let rest = |n: usize| path.slice(n, path.len());
         match parts.as_slice() {
             ["interfaces", ..] => return Ok(self.backend.interfaces().get(&rest(1)).cloned()),
+            ["policy", ..] => return Ok(links_policy(self.backend.links()).get(&rest(1)).cloned()),
             ["resolve"] => {
                 return Ok(Some(Value::Map(
                     self.backend
@@ -522,6 +580,9 @@ impl Engine {
 
     /// Serve a write.
     pub async fn write(self: Arc<Self>, path: Path, value: Value) -> Result<Path, Error> {
+        if let Some(refused) = policy_write(&path) {
+            return Err(refused);
+        }
         let parts: Vec<&str> = path.iter().collect();
         match parts.as_slice() {
             ["tcp", "listen"] => {
@@ -602,7 +663,9 @@ impl Engine {
                 };
                 let request = SendRequest::from_value(value)?;
                 drop(self);
+                let len = request.bytes.len();
                 socket.sender.send(request.to, request.bytes).await?;
+                socket.sent(len);
             }
             Kind::Listener => {
                 self.listener(id)
@@ -626,20 +689,25 @@ impl Engine {
         let mut tables = self.lock();
         if value.is_null() {
             match kind {
+                // Counted with the tables held, before the close: an
+                // observer sees the handle or its count, never neither.
                 Kind::Listener => {
                     if let Some(l) = tables.listeners.items.remove(&id) {
+                        self.retire(Counts::default());
                         drop(tables);
                         l.close();
                     }
                 }
                 Kind::Conn => {
                     if let Some(c) = tables.conns.items.remove(&id) {
+                        self.retire(c.moved());
                         drop(tables);
                         c.close();
                     }
                 }
                 Kind::Socket => {
                     if let Some(s) = tables.sockets.items.remove(&id) {
+                        self.retire(s.moved());
                         drop(tables);
                         s.close();
                     }
@@ -669,6 +737,15 @@ macro_rules! engine_store {
         impl $crate::engine::Release for $ty {
             fn release(&self) {
                 self.engine.release();
+            }
+        }
+        impl $crate::observe::Observe for $ty {
+            fn observe(&self) -> $crate::observe::Observation {
+                self.engine.observe()
+            }
+            fn observe_weakly(&self) -> $crate::observe::WeakObservation {
+                let engine = ::std::sync::Arc::downgrade(&self.engine);
+                ::std::sync::Arc::new(move || engine.upgrade().map(|engine| engine.observe()))
             }
         }
         impl ::structfs_core_store::DetachedReader for $ty {

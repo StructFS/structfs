@@ -37,6 +37,8 @@
 //! udp/sockets/{id}/recv            read {from, bytes}, or absent (consuming)
 //! udp/sockets/{id}/send            write {to, bytes}
 //! udp/sockets/{id}/ready/{read,write}  parks for readiness
+//! policy                           read {links, allow, tcp, udp, allow_unpublished}: the
+//!                                  guest's effective policy, read-only
 //! docs, meta                       documentation; per-path descriptors
 //! ```
 //!
@@ -76,6 +78,11 @@
 //! implements [`Release`]: an embedder releases a guest's view when the
 //! guest stops, closing its handles (and freeing host ports) whoever still
 //! holds the view or a parked read on it.
+//!
+//! A [`Policy`] is a value, [`PolicyConfig`]; and every provider and
+//! combinator implements [`Observe`], so a host reads the live state of
+//! the views it registers with an [`Observer`] — a read-only store of
+//! class `observation`, never part of a guest's namespace.
 //!
 //! ## Error taxonomy
 //!
@@ -257,13 +264,38 @@
 //!   listening ([`conformance::Target::with_refused_port`]; the crate holds
 //!   an outbound connection's local port, since some hosts drop rather than
 //!   refuse a SYN to a bound, unlistened socket).
+//! - **Authority as a value.** [`PolicyConfig`] is everything a policy
+//!   decides; `Policy::from_config(inner, &c).config() == c`. The guest's
+//!   declared needs narrow, never widen: the effective allowlist is the
+//!   intersection of the grant and the declared `connect` patterns,
+//!   computed pattern by pattern (a wildcard host meets a name as the
+//!   name, never a local host; two names meet when they are the same host
+//!   however spelled), and a declared `expose` refuses other publications.
+//! - **`policy` is discovery, not authority.** Every provider serves it,
+//!   read-only (`PermissionDenied` at and beneath it), as an `input`:
+//!   links as `name -> true` (listings keyed by name are maps), the
+//!   effective allowlist as written patterns, guest ports with `published`,
+//!   and nothing of the host's. A provider with no authority serves its
+//!   links only (a switch endpoint's [`SwitchEndpoint::link`]s); a
+//!   [`Union`] merges its sides (maps by key, arrays without repeats,
+//!   booleans or-ed); a policy adds its inner provider's links.
+//! - **Observation is invisible.** [`Observe`] reads state only: it moves
+//!   no data, mints no id ([`Resume`] reports only handles the guest has
+//!   an id for) and marks nothing ready. Counters are relaxed atomics
+//!   bumped where data moves (`rx`, `tx`, `recv`, `send`, `accept`); a
+//!   view adds a closed handle's to its totals. An [`Observer`] holds its
+//!   views weakly, so it never keeps a guest's sockets alive. A union's
+//!   listener or socket pair observes as one node whose `host` is the
+//!   second (edge) side's half when there is one.
 //! - **Runtime-free core.** The portable crate uses no executor, timers or
 //!   sockets; it parks only through `structfs_service::handles::Gate`, and
 //!   builds for `wasm32-unknown-unknown`.
 
 mod cells;
+mod config;
 mod engine;
 mod fabric;
+mod observe;
 mod policy;
 mod resume;
 mod schema;
@@ -278,10 +310,12 @@ mod edge;
 #[cfg(test)]
 mod certify;
 
+pub use config::{PolicyConfig, Publication, Replies, UdpPublication};
 pub use engine::{Limits, Release};
 pub use fabric::{
     EphemeralPorts, MemoryNetwork, PortLease, Switch, SwitchEndpoint, EPHEMERAL_PORTS,
 };
+pub use observe::{Observation, Observe, Observer, WeakObservation};
 pub use policy::Policy;
 pub use resume::Resume;
 pub use schema::{

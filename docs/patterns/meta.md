@@ -178,8 +178,9 @@ what its characteristic operation means to a recording.
   recorded and replayed, its payload optional, and it is never
   re-executed on replay (`listen`, `connect`, `tx`, `send`, `shutdown`,
   close).
-- `observation`: looking without touching; outside the recording (no
-  store declares this today — see spec 12 for the proof obligation).
+- `observation`: looking without touching; outside the recording (the
+  network's host-side `structfs_net::Observer` declares it, and is never
+  mounted in a Block's namespace — see spec 12 for the proof obligation).
 
 The class is load-bearing: the store declares, the recording runtime
 obeys (spec 12, *Classes Declared by Stores*). Featherweight reads the

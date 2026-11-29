@@ -42,8 +42,14 @@
 //! ephemeral counter, never the host's. When a block
 //! stops, its view is released: its listeners close and its published
 //! host ports are freed while the assembly runs on.
+//!
+//! A block may declare what it needs ([`BlockNeeds`]: `expose`, `connect`,
+//! `links` under `blocks.<name>.network`); the declaration narrows the
+//! command line's grant, never widens it, and the block reads the result
+//! at `services/network/policy`. The host reads what every block does
+//! with the network through [`NetworkGrant::observer`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -55,8 +61,8 @@ use structfs_core_store::{
     DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record, Value,
 };
 use structfs_net::{
-    is_local_host, Edge, EdgeConfig, Endpoint, MemoryNetwork, Policy, Release, Resume, Switch,
-    Union,
+    is_local_host, Edge, EdgeConfig, Endpoint, MemoryNetwork, Observer, Policy, PolicyConfig,
+    Release, Resume, Switch, Union,
 };
 
 /// The import name `fw` provides the network as.
@@ -145,17 +151,140 @@ impl FromStr for ConnectRule {
     }
 }
 
+/// What a block declares it needs of the network, in its assembly
+/// definition (`blocks.<name>.network`) — least privilege, in the guest's
+/// own terms:
+///
+/// ```yaml
+/// blocks:
+///   web:
+///     artifact: web.wasm
+///     network:
+///       expose: [80]                 # guest TCP ports it serves
+///       connect: ["api.example:443"] # destinations beyond the assembly
+///       links: {database: db}        # names for peers of its assembly
+/// ```
+///
+/// A declaration never grants: the host keeps its authority. A `-p` may
+/// publish only an exposed port (when the block declares `expose`); a
+/// connect leaves the host only when both `--allow-connect` and the
+/// block's `connect` (when declared) admit it; a link names a peer block of
+/// the same assembly, wired to the same network, and needs no grant — it
+/// never leaves the switch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlockNeeds {
+    /// `expose`: the guest TCP ports the block serves.
+    pub expose: Option<Vec<u16>>,
+    /// `connect`: `host:port` patterns (either part `*`) the block reaches.
+    pub connect: Option<Vec<String>>,
+    /// `links`: name → a peer block of the same assembly.
+    pub links: BTreeMap<String, String>,
+}
+
+impl BlockNeeds {
+    /// Parse a block's `network` declaration (`at` names it in errors:
+    /// `blocks.web.network`).
+    pub fn from_value(value: &Value, at: &str) -> Result<Self, String> {
+        let Value::Map(fields) = value else {
+            return Err(format!("{at} must be a map"));
+        };
+        let mut needs = Self::default();
+        for (field, value) in fields {
+            let list = |what: &str| match value {
+                Value::Array(items) => Ok(items),
+                _ => Err(format!("{at}.{field} must be an array of {what}")),
+            };
+            match field.as_str() {
+                "expose" => {
+                    let mut ports = Vec::new();
+                    for item in list("ports")? {
+                        let port = match item {
+                            Value::Integer(n) => u16::try_from(*n).ok(),
+                            Value::Unsigned(n) => u16::try_from(*n).ok(),
+                            _ => None,
+                        }
+                        .filter(|port| *port != 0)
+                        .ok_or_else(|| {
+                            format!("{at}.expose: {item:?} is not a port in 1..=65535")
+                        })?;
+                        ports.push(port);
+                    }
+                    needs.expose = Some(ports);
+                }
+                "connect" => {
+                    let mut patterns = Vec::new();
+                    for item in list("host:port patterns")? {
+                        let Value::String(pattern) = item else {
+                            return Err(format!("{at}.connect: {item:?} is not a string"));
+                        };
+                        // The policy is the one parser of patterns.
+                        Policy::new(MemoryNetwork::new())
+                            .allow(pattern)
+                            .map_err(|_| {
+                                format!(
+                                    "{at}.connect: '{pattern}' is not HOST:PORT (either part may be *)"
+                                )
+                            })?;
+                        patterns.push(pattern.clone());
+                    }
+                    needs.connect = Some(patterns);
+                }
+                "links" => {
+                    let Value::Map(links) = value else {
+                        return Err(format!("{at}.links must be a map of name -> block"));
+                    };
+                    for (name, peer) in links {
+                        let Value::String(peer) = peer else {
+                            return Err(format!("{at}.links.{name} must name a block"));
+                        };
+                        needs.links.insert(name.clone(), peer.clone());
+                    }
+                }
+                other if other.starts_with("x-") => {}
+                other => {
+                    return Err(format!(
+                        "{at}.{other}: unknown field (expose, connect, links; extensions start with x-)"
+                    ))
+                }
+            }
+        }
+        Ok(needs)
+    }
+}
+
 /// What `fw` grants an assembly's blocks: publications and an outbound
-/// allowlist over one switch and the host edge.
+/// allowlist over one switch and the host edge — and the host's
+/// [`Observer`] of what they do with it.
 #[derive(Clone, Debug, Default)]
 pub struct NetworkGrant {
     /// `--publish` rules.
     pub publish: Vec<Publication>,
     /// `--allow-connect` rules.
     pub allow: Vec<ConnectRule>,
+    observer: Observer,
 }
 
 impl NetworkGrant {
+    /// The grant of these `--publish` and `--allow-connect` rules.
+    pub fn new(publish: Vec<Publication>, allow: Vec<ConnectRule>) -> Self {
+        Self {
+            publish,
+            allow,
+            observer: Observer::new(),
+        }
+    }
+
+    /// The host's read-only view of every block's network: one endpoint
+    /// per block view the grant's imports made, named by the block's path
+    /// from the top assembly (`web`, `svc/web`), with its listeners,
+    /// connections and sockets under the block's ids, both the block's
+    /// addresses and the host's, interest, and byte counters
+    /// ([`structfs_net::Observer`]). Never part of a block's namespace.
+    /// Clones of the grant share it.
+    pub fn observer(&self) -> Observer {
+        self.observer.clone()
+    }
+
     /// Whether any rule was given.
     pub fn is_empty(&self) -> bool {
         self.publish.is_empty() && self.allow.is_empty()
@@ -179,9 +308,9 @@ impl NetworkGrant {
             ));
         }
         let networked = if imports {
-            networked_blocks(def, base_dir)?
+            networked(def, base_dir)?
         } else {
-            BTreeSet::new()
+            BTreeMap::new()
         };
         let blocks = self
             .publish
@@ -189,8 +318,8 @@ impl NetworkGrant {
             .map(|p| p.block.as_deref().unwrap_or(def.public.as_str()))
             .chain(self.allow.iter().filter_map(|a| a.block.as_deref()));
         for block in blocks {
-            if !networked.contains(block) {
-                let known: Vec<&str> = networked.iter().map(String::as_str).collect();
+            if !networked.contains_key(block) {
+                let known: Vec<&str> = networked.keys().map(String::as_str).collect();
                 return Err(format!(
                     "block '{block}' does not receive ${IMPORT} in assembly '{}', so it has \
                      no network to publish or connect from (blocks that do: {})",
@@ -212,6 +341,18 @@ impl NetworkGrant {
                     publication.guest
                 ));
             }
+            // The block says what it serves; the host maps only that.
+            if let Some(exposed) = networked.get(block).and_then(|n| n.expose.as_ref()) {
+                if !exposed.contains(&publication.guest) {
+                    let ports: Vec<String> = exposed.iter().map(u16::to_string).collect();
+                    return Err(format!(
+                        "block '{block}' does not expose guest port {} (its network.expose \
+                         is [{}]), so it cannot be published",
+                        publication.guest,
+                        ports.join(", ")
+                    ));
+                }
+            }
         }
         for (i, a) in self.publish.iter().enumerate() {
             for b in &self.publish[i + 1..] {
@@ -223,26 +364,70 @@ impl NetworkGrant {
         Ok(())
     }
 
-    /// The `$net` import for the top assembly `assembly` (whose public
-    /// block, `public`, unqualified `--publish` rules apply to): one switch
-    /// for the run, and for each block a [`Policy`]-wrapped [`Edge`] running
-    /// its sockets on `runtime`.
+    /// The block `path`'s policy: the grant's rules for it, narrowed by
+    /// what it declares (`needs`), seeing itself as `block`.
+    pub fn policy_config(
+        &self,
+        def: &AssemblyDef,
+        path: &str,
+        block: &str,
+        needs: &BlockNeeds,
+    ) -> PolicyConfig {
+        let mut config = PolicyConfig::new().guest_addr(block);
+        for publication in &self.publish {
+            if publication.block.as_deref().unwrap_or(def.public.as_str()) == path {
+                config = config.publish(publication.guest, publication.host.clone());
+            }
+        }
+        for rule in &self.allow {
+            if rule.block.as_deref().is_none_or(|only| only == path) {
+                config = config.allow(rule.pattern.clone());
+            }
+        }
+        config.connect = needs.connect.clone();
+        config.expose = needs.expose.clone();
+        config
+    }
+
+    /// The `$net` import for the top assembly `def` (whose public block
+    /// unqualified `--publish` rules apply to; nested definitions are read
+    /// from `base_dir`): one switch for the run, and for each block a
+    /// [`Policy`]-wrapped [`Edge`] running its sockets on `runtime` — the
+    /// grant's rules narrowed by the block's declared [`BlockNeeds`], its
+    /// declared links set on its switch endpoint. Every view is registered
+    /// with the grant's [`observer`](Self::observer).
+    ///
+    /// # Errors
+    ///
+    /// What [`check`](Self::check) refuses.
     pub fn import(
         &self,
         runtime: tokio::runtime::Handle,
-        assembly: &str,
-        public: &str,
-    ) -> HostStore {
+        def: &AssemblyDef,
+        base_dir: &std::path::Path,
+    ) -> Result<HostStore, String> {
+        self.check(def, base_dir)?;
+        let needs = if def.imports.contains_key(IMPORT) {
+            networked(def, base_dir)?
+        } else {
+            BTreeMap::new()
+        };
         let switch = Switch::new();
         let grant = self.clone();
-        let (top, public) = (format!("{assembly}/"), public.to_string());
-        instanced_host_store(move |block: &str, key: &str| {
+        let def = def.clone();
+        let top = format!("{}/", def.name);
+        Ok(instanced_host_store(move |block: &str, key: &str| {
             // The block's path from the top assembly names it in rules;
             // its scope (its assembly instance) bounds whom it reaches by
             // name.
             let path = key.strip_prefix(&top).unwrap_or(key);
             let scope = key.rsplit_once('/').map(|(scope, _)| scope).unwrap_or("");
+            let declared = needs.get(path).cloned().unwrap_or_default();
             let endpoint = switch.scoped_endpoint(scope, block)?;
+            // Links never leave the switch: the assembly's own business.
+            for (name, peer) in &declared.links {
+                endpoint.link(name, peer)?;
+            }
             // The host's loopback is never the guest's; every `local` reads
             // with the guest's own (switch) address.
             let host = Edge::with_config(
@@ -251,24 +436,15 @@ impl NetworkGrant {
             );
             // Outbound host connections show local ports from the
             // endpoint's own counter: one port space for the block.
-            let mut edge = Policy::new(host)
-                .guest_addr(block)?
-                .ephemeral_ports(endpoint.ephemeral_ports());
-            for publication in &grant.publish {
-                if publication.block.as_deref().unwrap_or(public.as_str()) == path {
-                    edge = edge.publish(publication.guest, &publication.host)?;
-                }
-            }
-            for rule in &grant.allow {
-                if rule.block.as_deref().is_none_or(|only| only == path) {
-                    edge = edge.allow(&rule.pattern)?;
-                }
-            }
+            let config = grant.policy_config(&def, path, block, &declared);
+            let edge =
+                Policy::from_config(host, &config)?.ephemeral_ports(endpoint.ephemeral_ports());
             let view = Resume::new(Union::new(endpoint, edge));
+            grant.observer.register(path, &view);
             // Every provider serves the profile's meta lens: its
             // descriptors decide watches and transcript classes.
             Ok(resumable_host_store(view.clone(), Arc::new(NetResume(view))).with_meta_lens())
-        })
+        }))
     }
 }
 
@@ -290,17 +466,36 @@ pub fn networked_blocks(
     def: &AssemblyDef,
     base_dir: &std::path::Path,
 ) -> Result<BTreeSet<String>, String> {
+    networked(def, base_dir).map(|found| found.into_keys().collect())
+}
+
+/// [`networked_blocks`], each with what it declares ([`BlockNeeds`]),
+/// checked: a link names a peer of the block's own assembly that receives
+/// the same network, under a name no block of that assembly has.
+pub fn networked(
+    def: &AssemblyDef,
+    base_dir: &std::path::Path,
+) -> Result<BTreeMap<String, BlockNeeds>, String> {
     fn walk(
         def: &AssemblyDef,
         import: &str,
         prefix: &str,
         base_dir: &std::path::Path,
         depth: usize,
-        found: &mut BTreeSet<String>,
+        found: &mut BTreeMap<String, BlockNeeds>,
     ) -> Result<(), String> {
         if depth > 32 {
             return Err(format!("assemblies nest too deeply at '{prefix}'"));
         }
+        // The hosts of this assembly on this network: blocks (not nested
+        // assemblies) wired to the import.
+        let hosts: BTreeSet<&str> = def
+            .wiring
+            .iter()
+            .filter(|wire| matches!(&wire.target, featherweight_runtime::WireTarget::Import(name) if name == import))
+            .filter(|wire| def.blocks.get(&wire.block).is_some_and(|b| !is_assembly(&b.artifact)))
+            .map(|wire| wire.block.as_str())
+            .collect();
         for wire in &def.wiring {
             let featherweight_runtime::WireTarget::Import(name) = &wire.target else {
                 continue;
@@ -310,10 +505,7 @@ pub fn networked_blocks(
             };
             let path = format!("{prefix}{}", wire.block);
             let artifact = block.artifact.as_str();
-            if [".json", ".yaml", ".yml"]
-                .iter()
-                .any(|suffix| artifact.ends_with(suffix))
-            {
+            if is_assembly(artifact) {
                 let source = std::fs::read_to_string(base_dir.join(artifact))
                     .map_err(|e| format!("cannot read nested assembly '{artifact}': {e}"))?;
                 let child = AssemblyDef::from_str(&source)
@@ -329,14 +521,53 @@ pub fn networked_blocks(
                     found,
                 )?;
             } else {
-                found.insert(path);
+                let at = format!("blocks.{}.network", wire.block);
+                let needs = match &block.network {
+                    Some(value) => BlockNeeds::from_value(value, &at)
+                        .map_err(|e| format!("assembly '{}': {e}", def.name))?,
+                    None => BlockNeeds::default(),
+                };
+                for (name, peer) in &needs.links {
+                    if def.blocks.contains_key(name) {
+                        return Err(format!(
+                            "assembly '{}': {at}.links.{name}: '{name}' is a block of the \
+                             assembly already (a link is another name for a peer)",
+                            def.name
+                        ));
+                    }
+                    if peer == &wire.block || !hosts.contains(peer.as_str()) {
+                        let known: Vec<&str> = hosts
+                            .iter()
+                            .copied()
+                            .filter(|host| *host != wire.block)
+                            .collect();
+                        return Err(format!(
+                            "assembly '{}': {at}.links.{name}: '{peer}' is not a peer on the \
+                             block's network (peers: {})",
+                            def.name,
+                            if known.is_empty() {
+                                "none".to_string()
+                            } else {
+                                known.join(", ")
+                            }
+                        ));
+                    }
+                }
+                found.insert(path, needs);
             }
         }
         Ok(())
     }
-    let mut found = BTreeSet::new();
+    let mut found = BTreeMap::new();
     walk(def, IMPORT, "", base_dir, 0, &mut found)?;
     Ok(found)
+}
+
+/// Whether an artifact is a nested assembly definition.
+fn is_assembly(artifact: &str) -> bool {
+    [".json", ".yaml", ".yml"]
+        .iter()
+        .any(|suffix| artifact.ends_with(suffix))
 }
 
 /// `$net` for a whole-run replay: the transcript answers every operation,
@@ -537,9 +768,11 @@ mod tests {
                 "wiring": ["web:/services/network -> $net", "db:/services/network -> $net"]}"#,
         )
         .unwrap();
-        let grant = |publish: &[&str], allow: &[&str]| NetworkGrant {
-            publish: publish.iter().map(|p| p.parse().unwrap()).collect(),
-            allow: allow.iter().map(|a| a.parse().unwrap()).collect(),
+        let grant = |publish: &[&str], allow: &[&str]| {
+            NetworkGrant::new(
+                publish.iter().map(|p| p.parse().unwrap()).collect(),
+                allow.iter().map(|a| a.parse().unwrap()).collect(),
+            )
         };
         let here = std::path::Path::new(".");
         grant(
@@ -587,6 +820,102 @@ mod tests {
         assert!(overlaps("x", "x") && !overlaps("x", "y"));
     }
 
+    /// Declarations parse strictly; links name peers of the block's own
+    /// assembly on its network; a publication must be exposed; and a
+    /// block's policy is the grant narrowed by its declaration.
+    #[test]
+    fn declared_needs_are_checked_and_narrow_the_policy() {
+        // A declaration as an assembly carries it.
+        let parse = |json: &str| {
+            let value = AssemblyDef::from_str(&format!(
+                r#"{{"assembly": "p", "blocks": {{"a": {{"artifact": "builtin:echo",
+                    "network": {json}}}}}, "public": "a"}}"#
+            ))
+            .map(|def| def.blocks["a"].network.clone().unwrap())
+            .unwrap_or(Value::Array(Vec::new()));
+            BlockNeeds::from_value(&value, "blocks.a.network")
+        };
+        assert_eq!(
+            parse(
+                r#"{"expose": [80, 443], "connect": ["*:53"], "links": {"db": "pg"}, "x-note": 1}"#
+            )
+            .unwrap(),
+            BlockNeeds {
+                expose: Some(vec![80, 443]),
+                connect: Some(vec!["*:53".into()]),
+                links: BTreeMap::from([("db".into(), "pg".into())]),
+            }
+        );
+        for (bad, error) in [
+            (r#"[]"#, "must be a map"),
+            (
+                r#"{"exposes": []}"#,
+                "blocks.a.network.exposes: unknown field",
+            ),
+            (r#"{"expose": 80}"#, "must be an array"),
+            (r#"{"expose": [70000]}"#, "not a port"),
+            (r#"{"connect": [1]}"#, "not a string"),
+            (r#"{"connect": ["nope"]}"#, "'nope' is not HOST:PORT"),
+            (r#"{"links": []}"#, "must be a map"),
+            (r#"{"links": {"db": 1}}"#, "must name a block"),
+        ] {
+            let message = parse(bad).unwrap_err();
+            assert!(message.contains(error), "{bad}: {message}");
+        }
+
+        let assembly = |network: &str| {
+            AssemblyDef::from_str(&format!(
+                r#"{{"assembly": "a", "blocks": {{"web": {{"artifact": "builtin:echo",
+                    "network": {network}}}, "db": "builtin:kv", "off": "builtin:echo"}},
+                    "public": "web", "imports": {{"net": "n"}},
+                    "wiring": ["web:/services/network -> $net", "db:/services/network -> $net"]}}"#
+            ))
+            .unwrap()
+        };
+        let here = std::path::Path::new(".");
+        let needs = networked(&assembly(r#"{"links": {"database": "db"}}"#), here).unwrap();
+        assert_eq!(needs["web"].links["database"], "db");
+        assert_eq!(needs["db"], BlockNeeds::default());
+        for (network, error) in [
+            (r#"{"links": {"database": "off"}}"#, "'off' is not a peer"),
+            (r#"{"links": {"database": "web"}}"#, "'web' is not a peer"),
+            (
+                r#"{"links": {"db": "db"}}"#,
+                "is a block of the assembly already",
+            ),
+        ] {
+            let message = networked(&assembly(network), here).unwrap_err();
+            assert!(message.contains(error), "{network}: {message}");
+        }
+
+        let def = assembly(r#"{"expose": [80], "connect": ["api.example:443"]}"#);
+        let grant = NetworkGrant::new(
+            vec!["8080:80".parse().unwrap(), "db=8081:81".parse().unwrap()],
+            vec!["*:443".parse().unwrap()],
+        );
+        grant.check(&def, here).unwrap();
+        let unexposed = NetworkGrant::new(vec!["8080:81".parse().unwrap()], Vec::new());
+        assert!(unexposed
+            .check(&def, here)
+            .unwrap_err()
+            .contains("does not expose guest port 81"));
+        let needs = networked(&def, here).unwrap();
+        let config = grant.policy_config(&def, "web", "web", &needs["web"]);
+        assert_eq!(
+            config,
+            PolicyConfig::new()
+                .guest_addr("web")
+                .publish(80, "127.0.0.1:8080")
+                .allow("*:443")
+                .connect("api.example:443")
+                .expose(80)
+        );
+        // `db` declares nothing: the grant alone.
+        let config = grant.policy_config(&def, "db", "db", &needs["db"]);
+        assert_eq!(config.connect, None);
+        assert_eq!(config.publish.len(), 1);
+    }
+
     /// Rules name blocks by path, nested assemblies included; a nesting
     /// block is not itself networked, and an unreadable nested file is an
     /// error.
@@ -620,10 +949,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["svc/deep/leaf", "svc/web", "web"]
         );
-        let grant = |publish: &str| NetworkGrant {
-            publish: vec![publish.parse().unwrap()],
-            allow: Vec::new(),
-        };
+        let grant = |publish: &str| NetworkGrant::new(vec![publish.parse().unwrap()], Vec::new());
         grant("svc/web=8080:80").check(&def, dir.path()).unwrap();
         grant("svc/deep/leaf=8080:80")
             .check(&def, dir.path())

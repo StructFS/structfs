@@ -163,6 +163,37 @@ change observable behaviour.
   `Limits::conns` and the new `Limits::lookups`;
   `Policy::publish_udp_allowlisted` limits a published socket's replies
   to the allowlist (by default it replies to recent sources).
+- net: authority and state as stores. `PolicyConfig` (serde: `links`,
+  `allow`, `connect`, `publish`, `publish_udp` with `replies: any |
+  allowlisted`, `expose`, `allow_unpublished`, `guest_addr`, `limits`;
+  unknown fields refused) with `Policy::from_config`/`Policy::config`;
+  `Limits` is serde too. Declared needs, least privilege:
+  `Policy::declare_connect` (a destination must match the host's `allow`
+  and the declaration: the effective allowlist is their intersection) and
+  `Policy::expose` (only declared ports publish). Every provider serves
+  `policy`, read-only (`PermissionDenied` at and beneath it), declared in
+  `meta` as a non-blocking `input`: the guest's effective policy in its own
+  terms — link names, the effective allowlist, guest ports with
+  `published`, UDP `replies`, `allow_unpublished`, never a host address or
+  port; engines serve their links only, a `Union` merges both sides',
+  `Resume` passes it through; `conformance::check_policy` certifies it, and
+  `check_nothing_parks` now also checks that a connect answers on its first
+  poll (what `Policy` relies on; documented on `Policy`).
+  `SwitchEndpoint::link(name, peer)`: another name for a peer of the
+  endpoint's scope, never leaving the switch. Host-side observation:
+  `Observe` (every provider and combinator; weakly, `observe_weakly`) and
+  `Observer`, a read-only store of named views (`endpoints/{name}` →
+  `{tcp: {listeners, conns}, udp: {sockets}, totals}`: each handle under
+  its guest id with the guest's addresses, the host's under `host`,
+  `interest`, and `rx_bytes`/`tx_bytes` — datagram counts for sockets,
+  `accepted` for listeners — kept for closed handles in the totals), with
+  `meta` descriptors of class `observation` (`Class::Observation`) and
+  read consistency; counters are relaxed atomics in the cells.
+- repl: the `network` mount's edge fields are a `PolicyConfig`'s (the old
+  spelling still parses; `publish_udp`, `links` and `allow_unpublished`
+  are new, `Publication` is `structfs_net::Publication`), and every network
+  mount serves `observe`, the host's `Observer` of its own view (endpoint
+  `self`).
   `conformance::Target::with_refused_port` and
   `check_aggregate_readiness`. service: `DuplexStream::observe` and
   `StreamObserver`; `DuplexStream` reads copy slices instead of draining
@@ -329,6 +360,20 @@ change observable behaviour.
   own name, and a networked block that stops releases its view (its
   published ports free at once). `NetworkGrant::import` takes the top
   assembly's name and `check` its base directory.
+- fw: assembly-declared network needs. A block may declare
+  `network: {expose: [ports], connect: [host:port patterns], links: {name:
+  peer}}` (`BlockDef::network` in the runtime, kept as a value;
+  `featherweight::network::BlockNeeds` parses it strictly): a `-p` for a
+  guest port the block does not expose is a usage error, a connect leaves
+  the host only when both `--allow-connect` and the declared `connect`
+  admit it, and a link names a peer of the same assembly on the same
+  network with no grant. Each block's policy is a `PolicyConfig`
+  (`NetworkGrant::policy_config`); `NetworkGrant::new` and
+  `NetworkGrant::observer()` (the host's `structfs_net::Observer` of every
+  block view the import made, by block path). **Breaking**:
+  `NetworkGrant::import(runtime, &def, base_dir)` takes the definition,
+  checks the grant and returns `Result`; `NetworkGrant` gained a private
+  field (build it with `new`).
 - browser host: `block-store.ts` (`createBlockStore`, the store
   construction the worker uses), `preambleProfile`, `canonicalText`.
 - browser host: `iso/watches` on `iso/time/after/{ms}` (the only target a

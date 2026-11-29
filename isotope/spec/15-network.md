@@ -42,6 +42,7 @@ never `03`); a non-canonical id names nothing.
 | `udp/sockets/{id}/recv` | `{from, bytes}`, or absent | — |
 | `udp/sockets/{id}/send` | its schema | `{to, bytes}` |
 | `udp/sockets/{id}/ready/{read,write}` | parks for readiness | — |
+| `policy` | the Block's effective policy, in its own terms (below) | — (`forbidden`, at and beneath it) |
 | `docs` | the profile's documentation (docs protocol) | — |
 | `meta`, `meta/{path}` | descriptors (below) | — |
 
@@ -109,6 +110,17 @@ descriptor: `read tcp/listen` equals `read meta/tcp/listen`.
 - **Datagrams** are bounded (65,507 bytes); a socket queues a bounded
   number and drops arrivals beyond it, and datagrams to unreachable
   destinations are dropped, as UDP does.
+- **A Block can read its authority, never write it.** `policy` is
+  discovery without authority: `{links: {name: true}, allow: ["host:port",
+  ..], tcp: {port: {published}}, udp: {port: {published, replies}},
+  allow_unpublished}` — the names it may use, the destinations beyond its
+  network it may reach (the effective allowlist), the guest ports a
+  policy knows (published, or declared and not) and whether a listen on
+  another port is admitted. It never shows a host address or port. A
+  field a provider does not serve is a restriction it does not impose: a
+  provider with no authority of its own serves only its links; a union
+  serves both sides' (links of both, the rest from whichever side
+  imposes it). Every write at or beneath it is `forbidden`.
 
 ### States
 
@@ -153,7 +165,7 @@ every blocking path is watchable — because its descriptor says so
 (spec 09 reads the descriptor, never the name).
 `class` is the path's determinism class (spec 12), and a recording
 runtime records by it: `input` for reads of the world (`accept`, `rx`,
-`recv`, `resolve`, `interfaces`, every node and its state), `effect` for
+`recv`, `resolve`, `interfaces`, `policy`, every node and its state), `effect` for
 actions (`listen`, `connect`, `bind`, `tx`, `send`, `shutdown`). Close —
 a Null write to a node — is a write to an `input` node, recorded whole
 (it carries no payload). See `docs/patterns/meta.md`.
@@ -167,7 +179,9 @@ Every provider serves the same interface, so they compose:
   interfaces, a scripted name table. The reference for tests.
 - **Switch** (`Switch`): one network for an Assembly's Blocks, with no
   sockets. Each Block's endpoint, named for it, listens on its own ports
-  and reaches the others as `{name}:{port}`.
+  and reaches the others as `{name}:{port}` — and by its *links*, other
+  names for its peers (`database` → `db`), which never leave the switch
+  and so need no grant.
 - **Edge** (`Edge`): host TCP and UDP, terminated at the host: each host
   connection is pumped into a bounded duplex stream, so backpressure
   reaches the remote peer. No packets, no netstack.
@@ -194,6 +208,12 @@ Every provider serves the same interface, so they compose:
   the lookup runs the guest holds a `connecting` handle the policy keeps.
   The connections a policy answers for, and the lookups it waits on at
   once, are budgeted (`resource_limit` beyond). Refusals are `forbidden`.
+  A policy may also carry the guest's *declared needs* — least privilege
+  in the guest's own words: `connect` patterns, so a destination is
+  admitted only when both the host's allowlist and the declaration admit
+  it (the effective allowlist is their intersection), and `expose`d
+  ports, so only those may be published. The whole policy is a value
+  (`PolicyConfig`): what a host builds it from and what it reports.
   Every `local` address is the guest's own view — given a guest-side
   ephemeral range, an outbound connection's port too, reserved there for
   the connection's life; a `remote` is rewritten only to the name the
@@ -213,8 +233,10 @@ and parked `ready` reads failed, whoever still holds the view. A host
 releases a Block's view when the Block stops.
 
 A conformance suite (`structfs_net::conformance::check_network`)
-certifies any provider: store conventions and read consistency, nothing
-parking outside `ready`, the aggregate lenses and interest, the connect
+certifies any provider: store conventions and read consistency, `policy`
+(read-only, a non-blocking `input`), nothing parking outside `ready` and
+a connect answering at once (a policy relies on its inner provider's
+connect never parking), the aggregate lenses and interest, the connect
 state machine, EOF and half-close, the error taxonomy, budgets, and UDP.
 
 ### Featherweight's grant
@@ -242,9 +264,8 @@ within their own Assembly instance, so a nested Assembly's `web` and the
 top one's are two hosts. The edge never reaches the host's loopback, and
 each Block's `local` addresses read with its own name — and, for an
 outbound host connection, a port from its switch endpoint's own
-ephemeral counter, so the Block sees one port space. The policy comes
-from the command line, not the Assembly — what the host exposes is the
-host's decision:
+ephemeral counter, so the Block sees one port space. Authority comes
+from the command line — what the host exposes is the host's decision:
 
 - `-p/--publish [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` publishes a guest
   TCP port on the host (`ADDR` defaults to `127.0.0.1`, `BLOCK` to the
@@ -260,8 +281,51 @@ host's decision:
   publications whose host addresses overlap (the same port on the same
   address, or on a wildcard address and any other), are usage errors.
 
+An Assembly may say what each Block *needs*, so the host grants no more
+than that (least privilege). A declaration narrows; it never grants:
+
+```yaml
+blocks:
+  web:
+    artifact: web.wasm
+    network:
+      expose: [80]                  # guest TCP ports it serves
+      connect: ["api.example:443"]  # destinations beyond the Assembly
+      links: {database: db}         # other names for its peers
+```
+
+- `expose`: a `-p` for a guest port the Block does not expose is a usage
+  error (when it declares `expose`); the Block's `policy` lists every
+  exposed port, `published` or not.
+- `connect`: a connect, datagram or lookup leaves the host only when both
+  `--allow-connect` and the declaration admit it (when it declares
+  `connect`): with `connect: ["api.example:443"]`, `--allow-connect
+  '*:443'` still refuses `other.example:443`.
+- `links`: a name for a peer Block of the same Assembly that receives the
+  same network, under a name no Block of the Assembly has. A link never
+  leaves the switch, so it needs no grant; its connections read `remote`
+  with the peer's own name.
+
+Unknown fields are usage errors (`x-` extensions excepted). The Block
+reads the result at `policy`.
+
 When a networked Block stops, its view is released — its listeners close
 and its published host ports are freed while the Assembly runs on.
+
+#### Observation
+
+The host sees what its Blocks do with the network through an
+*observation* store (`structfs_net::Observer`; `fw`'s
+`NetworkGrant::observer()`, the REPL network mount's `observe`):
+`endpoints/{block}` holds each live listener, connection and socket under
+the Block's own ids — its `local` and `remote` as the Block reads them,
+the host's under `host`, its `interest`, `readable`/`room`, and byte
+counters (`rx_bytes`, `tx_bytes`; datagrams for sockets; `accepted` for
+listeners) — and `totals`, which keep what closed handles moved. Its
+descriptors declare class `observation`: reading it touches nothing the
+Block can see (no data moves, no id is minted, no handle is marked
+ready), so it is outside any recording. It is the host's alone: never
+mounted in a Block's namespace.
 
 A Block wired to an instanced import starts with its Assembly rather
 than lazily (spec 05): peers reach it through the network, which lazy
@@ -277,7 +341,8 @@ records by them (spec 12, *Classes Declared by Stores*): `accept`, `rx`,
 `connect`, `tx`, `send` and `shutdown` as acknowledgements with a
 payload digest — their payloads too under `fw --record-effects`, for
 inspection — and a `ready` event delivered by a watch is a mailbox input.
-The profile declares no `observation` path, so a replay is answered
+The profile declares no `observation` path (the host's observer is not a
+path of the profile), so a replay is answered
 entirely from the transcript and runs **with no network mounted**:
 `fw --replay` provides `$net` unmounted — no switch, no host sockets, no
 published ports — serving only the profile's descriptors (`meta`; the

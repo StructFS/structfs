@@ -2223,6 +2223,7 @@ dependencies = [
 name = "structfs-net"
 version = "0.5.0"
 dependencies = [
+ "serde",
  "socket2",
  "structfs-core-store",
  "structfs-service",

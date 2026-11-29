@@ -113,6 +113,9 @@ struct Host {
     /// A switch endpoint's scope (its assembly instance): hosts reach by
     /// name, and by address, only hosts of the same scope.
     scope: Option<String>,
+    /// A switch endpoint's links: name → the local name of a peer in its
+    /// scope ([`SwitchEndpoint::link`]).
+    links: BTreeMap<String, String>,
 }
 
 impl Host {
@@ -125,6 +128,7 @@ impl Host {
             incarnation: 0,
             next_ephemeral: *EPHEMERAL_PORTS.start(),
             scope: None,
+            links: BTreeMap::new(),
         }
     }
 
@@ -210,8 +214,10 @@ impl FabricState {
             return Some((from.into(), target.into()));
         }
         if let Some(scope) = &here.scope {
-            if let Some(key) = self.scoped.get(&(scope.clone(), target.to_string())) {
-                return Some((key.clone(), target.into()));
+            // A link names a peer by another name; it is reached by its own.
+            let name = here.links.get(target).map_or(target, String::as_str);
+            if let Some(key) = self.scoped.get(&(scope.clone(), name.to_string())) {
+                return Some((key.clone(), name.into()));
             }
         }
         let addrs = self
@@ -301,10 +307,18 @@ impl Backend for FabricBackend {
         let state = self.fabric.lock();
         let mut names = state.names.clone();
         // The endpoints of this host's own scope, by local name.
-        if let Some(scope) = state.hosts.get(&self.host).and_then(|h| h.scope.clone()) {
-            for (scope_of, name) in state.scoped.keys() {
-                if *scope_of == scope {
-                    names.insert(name.clone(), vec![name.clone()]);
+        if let Some(host) = state.hosts.get(&self.host) {
+            if let Some(scope) = &host.scope {
+                for (scope_of, name) in state.scoped.keys() {
+                    if scope_of == scope {
+                        names.insert(name.clone(), vec![name.clone()]);
+                    }
+                }
+                // A link resolves to its peer while the peer is there.
+                for (link, peer) in &host.links {
+                    if state.scoped.contains_key(&(scope.clone(), peer.clone())) {
+                        names.insert(link.clone(), vec![peer.clone()]);
+                    }
                 }
             }
         }
@@ -323,6 +337,15 @@ impl Backend for FabricBackend {
                     .any(|host| Some(&host.scope) == scope.as_ref() && host.owns(name)))
             .then(|| vec![name.to_string()])
         })
+    }
+
+    fn links(&self) -> Vec<String> {
+        let state = self.fabric.lock();
+        state
+            .hosts
+            .get(&self.host)
+            .map(|host| host.links.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     fn listen(
@@ -680,6 +703,44 @@ impl SwitchEndpoint {
     /// The endpoint's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Link `name` to the peer `peer` of this endpoint's scope: connects
+    /// and datagrams to `name` reach `peer` (and read back with the peer's
+    /// own name), `resolve/{name}` answers the peer's while it is there,
+    /// and the view's `policy` lists the link. A link never leaves the
+    /// switch, so it needs no grant. It shadows a peer called `name`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidArgument` when either name cannot name a switch endpoint,
+    /// or `name` is the endpoint's own; `Conflict` once the endpoint is
+    /// gone.
+    pub fn link(&self, name: &str, peer: &str) -> Result<(), Error> {
+        for host in [name, peer] {
+            crate::schema::check_host(host)?;
+            if host.contains(':') || is_local_host(host) || WILDCARD.contains(&host) {
+                return Err(Error::invalid_argument(format!(
+                    "'{host}' cannot name a switch endpoint"
+                )));
+            }
+        }
+        if name == self.name {
+            return Err(Error::invalid_argument(format!(
+                "'{name}' is the endpoint's own name"
+            )));
+        }
+        let fabric = self
+            .fabric
+            .upgrade()
+            .ok_or_else(|| Error::conflict("the switch is gone"))?;
+        let mut state = fabric.lock();
+        let host = state
+            .hosts
+            .get_mut(&self.key)
+            .ok_or_else(|| Error::conflict("the endpoint is gone"))?;
+        host.links.insert(name.to_string(), peer.to_string());
+        Ok(())
     }
 
     /// Ports from this endpoint's own ephemeral counter (the one its
@@ -1076,5 +1137,62 @@ mod tests {
         socket.close();
         let sent = crate::util::block_on(socket.sender.send(Endpoint::new("h", 1), vec![1]));
         assert!(sent.is_ok());
+    }
+
+    /// A link names a peer of the endpoint's scope by another name: it
+    /// connects, resolves while the peer is there, is listed in the view's
+    /// `policy`, and reads back with the peer's own name; a union keeps it
+    /// on the switch.
+    #[tokio::test]
+    async fn links_name_peers() {
+        let switch = Switch::new();
+        let mut db = switch.scoped_endpoint("app", "postgres").unwrap();
+        let mut web = switch.scoped_endpoint("app", "web").unwrap();
+        let other = switch.scoped_endpoint("other", "web").unwrap();
+        web.link("database", "postgres").unwrap();
+        other.link("database", "postgres").unwrap();
+        write(&mut db, "tcp/listen", listen(5432)).await.unwrap();
+        let conn = write(&mut web, "tcp/connect", connect("database:5432"))
+            .await
+            .unwrap();
+        assert_eq!(state(&mut web, &conn).await, Value::from("open"));
+        assert_eq!(
+            read(&mut web, &format!("{conn}/remote")).await,
+            Some(Value::from("postgres:5432"))
+        );
+        assert!(read(&mut web, "resolve/database").await.is_some());
+        assert_eq!(
+            read(&mut web, "policy/links/database").await,
+            Some(Value::Bool(true))
+        );
+        assert_eq!(
+            read(&mut db, "policy").await,
+            Some(crate::schema::map([("links", Value::Map(BTreeMap::new()))]))
+        );
+        // Another scope's link names that scope's peer: none there.
+        let mut other_view = other.clone();
+        assert_eq!(read(&mut other_view, "resolve/database").await, None);
+        let mut union = crate::Union::new(web.clone(), crate::Policy::new(MemoryNetwork::new()));
+        let through = write(&mut union, "tcp/connect", connect("database:5432"))
+            .await
+            .unwrap();
+        assert_eq!(state(&mut union, &through).await, Value::from("open"));
+        assert_eq!(
+            read(&mut union, "policy/links").await,
+            Some(crate::schema::map([("database", Value::Bool(true))]))
+        );
+        for (name, peer) in [
+            ("web", "postgres"),
+            ("a:b", "postgres"),
+            ("x", "localhost"),
+            ("x", ""),
+        ] {
+            assert!(web.link(name, peer).is_err(), "{name} -> {peer}");
+        }
+        // Writes beneath `policy` are refused.
+        assert!(matches!(
+            write(&mut web, "policy/links", Value::Null).await,
+            Err(Error::PermissionDenied { .. })
+        ));
     }
 }

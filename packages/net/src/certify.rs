@@ -84,6 +84,50 @@ async fn resume_over_a_union() {
     check_network(&resume, &resume, &Target::new("127.0.0.1")).await;
 }
 
+/// A block's full view (`Resume(Union(endpoint, Policy))`) serves one
+/// `policy`: the policy's guest view with the endpoint's links beside its
+/// own, at every layer alike.
+#[tokio::test]
+async fn every_layer_serves_one_policy() {
+    use structfs_core_store::{DetachedReader, NoCodec, Path, Value};
+    async fn policy<S: DetachedReader>(s: &mut S) -> Value {
+        s.read_detached(&Path::parse("policy").unwrap())
+            .await
+            .unwrap()
+            .unwrap()
+            .into_value(&NoCodec)
+            .unwrap()
+    }
+    let switch = Switch::new();
+    let endpoint = switch.endpoint("web").unwrap();
+    endpoint.link("database", "db").unwrap();
+    let _db = switch.endpoint("db").unwrap();
+    let edge = Policy::new(MemoryNetwork::new())
+        .allow("*:443")
+        .unwrap()
+        .link("cache", "10.0.0.9")
+        .unwrap()
+        .publish(80, "127.0.0.1:8080")
+        .unwrap();
+    let mut alone = edge.clone();
+    let mut union = Union::new(endpoint, edge);
+    let mut resume = crate::Resume::new(union.clone());
+    let expected = policy(&mut alone).await;
+    let Value::Map(mut expected) = expected else {
+        panic!()
+    };
+    expected.insert(
+        "links".into(),
+        crate::schema::map([
+            ("cache", Value::Bool(true)),
+            ("database", Value::Bool(true)),
+        ]),
+    );
+    let expected = Value::Map(expected);
+    assert_eq!(policy(&mut union).await, expected);
+    assert_eq!(policy(&mut resume).await, expected);
+}
+
 #[cfg(feature = "edge")]
 mod edge {
     use super::*;

@@ -156,7 +156,13 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   (`udp/ready`) lists every handle with something to do, a connection by
   its `tcp/conns/{id}/interest` (`read`/`write`/`both`/`none`); one watch
   on `tcp/ready/wait` serves a whole server. `Policy` resolves names
-  itself and checks the address reached
+  itself and checks the address reached. A policy is a serde
+  `PolicyConfig` (`Policy::from_config`/`config`; the guest's declared
+  `connect`/`expose` narrow the host's `allow`/`publish`), and every
+  provider serves the guest's effective policy read-only at `policy`. The
+  host's `Observer` (class `observation`, never in a guest namespace)
+  reads live handles and byte counters of views registered by name
+  (`Observe`, held weakly)
 - **fw's network grant** (`featherweight::network`): an assembly that
   imports `$net` and wires `web:/services/network -> $net` gets an
   *instanced* import (`instanced_host_store`: one store per wired block,
@@ -171,7 +177,12 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `Switch::scoped_endpoint(scope, block)` (unique, names scoped per
   assembly); `BLOCK` is a path from the top assembly; loopback is always
   the block's own (`is_local_host`); a stopped block's view is released
-  (`Release`, via `SeekResume::stopped`)
+  (`Release`, via `SeekResume::stopped`). A block may declare
+  `network: {expose, connect, links}` in the assembly (`BlockNeeds`): `-p`
+  of an unexposed port is a usage error, connects need both the grant and
+  the declaration, links name peers with no grant.
+  `NetworkGrant::observer()` (and the REPL mount's `observe`) is the
+  host's view
 - **Page envelope**: `structfs_service::Page<T, C>` (`items`/`next`/`done`)
   for every paged read — `OwnedTail`, state snapshots and changes
 - **Isotope runtime** (`featherweight/`): blocks serve stores via the

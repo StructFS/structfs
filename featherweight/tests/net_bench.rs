@@ -278,17 +278,23 @@ async fn fw_echo(block: fn() -> Box<dyn NativeBlock>) -> (Arc<AssemblyInstance>,
     config.register_builtin("echo", Arc::new(block));
     let runtime = Runtime::new(config);
     let def = AssemblyDef::from_str(ECHO).unwrap();
-    let grant = NetworkGrant {
-        publish: vec![Publication {
+    let grant = NetworkGrant::new(
+        vec![Publication {
             block: None,
             guest: 80,
             host: format!("127.0.0.1:{port}"),
         }],
-        allow: Vec::new(),
-    };
+        Vec::new(),
+    );
     let imports: HashMap<String, HostStore> = HashMap::from([(
         network::IMPORT.to_string(),
-        grant.import(tokio::runtime::Handle::current(), &def.name, &def.public),
+        grant
+            .import(
+                tokio::runtime::Handle::current(),
+                &def,
+                &std::env::temp_dir(),
+            )
+            .unwrap(),
     )]);
     let assembly = runtime
         .instantiate(&def, imports, &std::env::temp_dir())

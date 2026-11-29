@@ -285,6 +285,7 @@ fn runtime_with(seen: &Seen, mode: TranscriptMode, effect_payloads: bool) -> Run
         "namer",
         "prober",
         "onewatch",
+        "needy",
     ] {
         let seen = seen.clone();
         config.register_builtin(
@@ -302,6 +303,7 @@ fn runtime_with(seen: &Seen, mode: TranscriptMode, effect_payloads: bool) -> Run
                     "waiter" => Box::new(Waiter { seen }),
                     "namer" => Box::new(Namer { seen }),
                     "onewatch" => Box::new(OneWatchEcho { seen }),
+                    "needy" => Box::new(Needy { seen }),
                     _ => Box::new(Prober { seen }),
                 }
             }),
@@ -387,8 +389,8 @@ fn free_port() -> u16 {
 }
 
 fn grant(publish: &[(u16, u16)]) -> NetworkGrant {
-    NetworkGrant {
-        publish: publish
+    NetworkGrant::new(
+        publish
             .iter()
             .map(|(guest, host)| Publication {
                 block: None,
@@ -396,16 +398,22 @@ fn grant(publish: &[(u16, u16)]) -> NetworkGrant {
                 host: format!("127.0.0.1:{host}"),
             })
             .collect(),
-        allow: Vec::new(),
-    }
+        Vec::new(),
+    )
 }
 
-/// `$net` for the assembly `def` (its name and public block).
+/// `$net` for the assembly `def`.
 fn net_import(grant: &NetworkGrant, def: &str) -> HashMap<String, HostStore> {
     let def = AssemblyDef::from_str(def).unwrap();
     HashMap::from([(
         network::IMPORT.to_string(),
-        grant.import(tokio::runtime::Handle::current(), &def.name, &def.public),
+        grant
+            .import(
+                tokio::runtime::Handle::current(),
+                &def,
+                &std::env::temp_dir(),
+            )
+            .unwrap(),
     )])
 }
 
@@ -993,14 +1001,14 @@ const QUITTING: &str = r#"{
 async fn a_stopped_block_frees_its_published_port() {
     let port = free_port();
     let seen: Seen = Arc::default();
-    let grant = NetworkGrant {
-        publish: vec![Publication {
+    let grant = NetworkGrant::new(
+        vec![Publication {
             block: Some("srv".into()),
             guest: 80,
             host: format!("127.0.0.1:{port}"),
         }],
-        allow: Vec::new(),
-    };
+        Vec::new(),
+    );
     let def = AssemblyDef::from_str(QUITTING).unwrap();
     let assembly = runtime(&seen, TranscriptMode::Off)
         .instantiate(&def, net_import(&grant, QUITTING), &std::env::temp_dir())
@@ -1077,8 +1085,15 @@ async fn same_named_blocks_in_nested_assemblies_stay_apart() {
         ["svc/web", "web"]
     );
     let seen: Seen = Arc::default();
+    let import = grant
+        .import(tokio::runtime::Handle::current(), &def, dir.path())
+        .unwrap();
     let assembly = runtime(&seen, TranscriptMode::Off)
-        .instantiate(&def, net_import(&grant, text), dir.path())
+        .instantiate(
+            &def,
+            HashMap::from([(network::IMPORT.to_string(), import)]),
+            dir.path(),
+        )
         .unwrap();
     tokio::time::timeout(Duration::from_secs(10), async {
         while seen.lock().unwrap().len() < 2 {
@@ -1182,8 +1197,15 @@ async fn a_block_the_switch_cannot_name_fails_instantiation() {
 /// The instanced imports are never called directly, only per block.
 #[tokio::test]
 async fn the_imports_themselves_serve_nothing() {
+    let def = AssemblyDef::from_str(SERVED).unwrap();
     for import in [
-        grant(&[]).import(tokio::runtime::Handle::current(), "a", "x"),
+        grant(&[])
+            .import(
+                tokio::runtime::Handle::current(),
+                &def,
+                &std::env::temp_dir(),
+            )
+            .unwrap(),
         network::unmounted(),
     ] {
         assert!(matches!(
@@ -1197,4 +1219,198 @@ async fn the_imports_themselves_serve_nothing() {
             Err(Error::PermissionDenied { .. })
         ));
     }
+}
+
+/// Reads its effective policy, tries to write it, connects where its
+/// declaration leaves out (refused) and to a peer by its link (open).
+struct Needy {
+    seen: Seen,
+}
+
+impl NativeBlock for Needy {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        let note = |line: String| self.seen.lock().unwrap().push(line);
+        note(format!("policy {:?}", read(ns, &net("policy"))?));
+        note(format!(
+            "policy write: {}",
+            write(ns, &net("policy"), Value::Null)
+                .err()
+                .map_or("ok", |e| label(&e))
+        ));
+        let refused = write(
+            ns,
+            &net("tcp/connect"),
+            map([("to", Value::from("other.example:443"))]),
+        );
+        note(format!(
+            "other.example:443: {}",
+            refused.err().map_or("connected", |e| label(&e))
+        ));
+        let conn = loop {
+            let conn = write(
+                ns,
+                &net("tcp/connect"),
+                map([("to", Value::from("database:7"))]),
+            )?
+            .to_string();
+            if field(&read(ns, &format!("{conn}/ready/write"))?, "state") == "open" {
+                break conn;
+            }
+            write(ns, &conn, Value::Null)?;
+            read(ns, "iso/time/after/10")?;
+        };
+        note(format!(
+            "database: open to {}",
+            field(&read(ns, &conn)?, "remote")
+        ));
+        write(ns, &conn, Value::Null)?;
+        Ok(())
+    }
+}
+
+/// A block's declared needs narrow the host's grant: declaring
+/// `connect: ["api.example:443"]`, it is refused another host even under
+/// `--allow-connect '*:443'`; it reads its effective policy in its own
+/// terms (no host port), cannot write it, and reaches a peer by a declared
+/// link without any grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declared_needs_narrow_the_grant_and_the_guest_reads_its_policy() {
+    let seen: Seen = Arc::default();
+    let port = free_port();
+    let def = r#"{
+        "assembly": "needs",
+        "blocks": {
+            "needy": {"artifact": "builtin:needy",
+                      "network": {"expose": [80], "connect": ["api.example:443"],
+                                  "links": {"database": "echo"}}},
+            "echo": "builtin:echo"
+        },
+        "public": "needy",
+        "imports": {"net": "the network"},
+        "wiring": ["needy:/services/network -> $net", "echo:/services/network -> $net"],
+        "config": {"echo": {"port": 7, "conns": 1}}
+    }"#;
+    let grant = NetworkGrant::new(
+        vec![format!("{port}:80").parse().unwrap()],
+        vec!["*:443".parse().unwrap()],
+    );
+    run(
+        &runtime(&seen, TranscriptMode::Off),
+        def,
+        net_import(&grant, def),
+    )
+    .await;
+    // What the needy block noted (the echo notes its own lines).
+    let seen: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| !line.starts_with("listening") && !line.starts_with("accepted"))
+        .filter(|line| *line != "eof")
+        .cloned()
+        .collect();
+    let policy = map([
+        ("allow", Value::Array(vec![Value::from("api.example:443")])),
+        ("allow_unpublished", Value::Bool(false)),
+        ("links", map([("database", Value::Bool(true))])),
+        (
+            "tcp",
+            map([("80", map([("published", Value::Bool(true))]))]),
+        ),
+        ("udp", Value::map()),
+    ]);
+    assert_eq!(
+        seen,
+        [
+            format!("policy {:?}", Some(policy)),
+            "policy write: permission_denied".to_string(),
+            "other.example:443: permission_denied".to_string(),
+            "database: open to echo:7".to_string(),
+        ]
+    );
+    assert!(!seen[0].contains(&port.to_string()), "{}", seen[0]);
+
+    // An unexposed port is the host's usage error, before anything runs.
+    let unexposed = NetworkGrant::new(vec![format!("{port}:81").parse().unwrap()], Vec::new());
+    let def = AssemblyDef::from_str(def).unwrap();
+    let error = unexposed
+        .import(
+            tokio::runtime::Handle::current(),
+            &def,
+            &std::env::temp_dir(),
+        )
+        .err()
+        .expect("refused");
+    assert!(error.contains("does not expose guest port 81"), "{error}");
+}
+
+/// The host observes a block's network: after a host client's echo
+/// through the published port, the block's endpoint shows its listener
+/// with the host's address beside the guest's, and byte counts — of the
+/// closed connection, too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_host_observes_byte_counts_after_an_echo() {
+    let port = free_port();
+    let seen: Seen = Arc::default();
+    let text = SERVED.replace("\"conns\": 1", "\"conns\": 2");
+    let grant = grant(&[(80, port)]);
+    let observer = grant.observer();
+    let def = AssemblyDef::from_str(&text).unwrap();
+    let assembly = runtime(&seen, TranscriptMode::Off)
+        .instantiate(&def, net_import(&grant, &text), &std::env::temp_dir())
+        .unwrap();
+    let echo = |payload: &'static [u8]| async move {
+        let mut stream = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(stream) => return stream,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the block listens on its published port");
+        stream.write_all(payload).await.unwrap();
+        let mut echoed = vec![0u8; payload.len()];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(echoed, payload);
+        stream.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+    };
+    echo(b"hello").await;
+
+    let mut store = observer.clone();
+    let read_observer = |store: &mut structfs_net::Observer, path: &str| {
+        store
+            .read(&at(path))
+            .unwrap()
+            .map(|r| r.into_value(&structfs_core_store::NoCodec).unwrap())
+    };
+    let listing = read_observer(&mut store, "endpoints").unwrap();
+    assert!(listing.get(&at("echo")).is_some(), "{listing:?}");
+    // The block closed the connection at EOF: its bytes are in the totals.
+    let totals = read_observer(&mut store, "endpoints/echo/totals").unwrap();
+    assert_eq!(totals.get(&at("rx_bytes")), Some(&Value::Unsigned(5)));
+    assert_eq!(totals.get(&at("tx_bytes")), Some(&Value::Unsigned(5)));
+    assert_eq!(totals.get(&at("listeners")), Some(&Value::Unsigned(1)));
+    let listener = read_observer(&mut store, "endpoints/echo/tcp/listeners/0").unwrap();
+    assert_eq!(
+        listener.get(&at("host/local")),
+        Some(&Value::from(format!("127.0.0.1:{port}")))
+    );
+    assert_eq!(listener.get(&at("accepted")), Some(&Value::Unsigned(1)));
+    assert_eq!(
+        read_observer(&mut store, "meta/endpoints/echo/class"),
+        Some(Value::from("observation"))
+    );
+    structfs_core_store::conformance::check_read_consistency(&mut store, &at(""), 8);
+
+    echo(b"again").await;
+    tokio::time::timeout(Duration::from_secs(10), assembly.wait_public_terminal())
+        .await
+        .expect("the echo block finished");
+    assembly.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(assembly.public_cell().state(), BlockState::Stopped);
+    assert!(seen.lock().unwrap().contains(&"echo again".to_string()));
 }

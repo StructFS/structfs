@@ -8,10 +8,11 @@ use structfs_core_store::{
     PathComponent, Record, Value,
 };
 
+use crate::observe::{sum_into, Observation, Observe, WeakObservation};
 use crate::schema::{
-    action_read, count, handle_of, is_local_host, pending_of, read_static, ready_is_empty,
-    ready_value, BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready,
-    SendRequest,
+    action_read, count, handle_of, is_local_host, merge_policy, pending_of, policy_write,
+    read_static, ready_is_empty, ready_value, BindRequest, ConnectRequest, Endpoint, Kind, Lens,
+    ListenRequest, Ready, SendRequest,
 };
 use crate::util::{Held, Pinned};
 use structfs_service::handles::Gate;
@@ -493,6 +494,16 @@ where
                 let b = self.read_side(Side::B, &section).await?;
                 return Ok(merge(a, b).get(&path.slice(1, path.len())).cloned());
             }
+            // Both sides' policies as one: the links of both, everything
+            // else from whichever side imposes it.
+            ["policy", ..] => {
+                let section = path.slice(0, 1);
+                let a = self.read_side(Side::A, &section).await?;
+                let b = self.read_side(Side::B, &section).await?;
+                return Ok(
+                    merge_policy(a, b).and_then(|p| p.get(&path.slice(1, path.len())).cloned())
+                );
+            }
             // A lookup's readiness is the side that would answer it.
             ["resolve", name, "ready"] => {
                 let side = match PathComponent::key_of(name) {
@@ -665,6 +676,9 @@ where
     }
 
     async fn write(self, path: Path, value: Value) -> Result<Path, Error> {
+        if let Some(refused) = policy_write(&path) {
+            return Err(refused);
+        }
         let parts: Vec<&str> = path.iter().collect();
         match parts.as_slice() {
             ["tcp", "connect"] => {
@@ -773,6 +787,82 @@ impl<A: crate::Release, B: crate::Release> crate::Release for Union<A, B> {
             pairs.touch();
         }
         self.gate.notify();
+    }
+}
+
+/// Both sides' observations under the union's ids: `A`'s connection `i`
+/// as `2i`, `B`'s as `2i + 1`; a listener or socket pair as one node —
+/// `A`'s fields over `B`'s, counters and `pending` summed, `published`
+/// when either half is, and `host` the edge half's (`B`) when it has one.
+fn observe_union(a: Observation, b: Observation, pairs: &Pairs) -> Observation {
+    let mut out = Observation {
+        retired: a.retired.plus(b.retired),
+        ..Observation::default()
+    };
+    for (side, observed) in [(Side::A, &a), (Side::B, &b)] {
+        for (id, node) in &observed.conns {
+            if let Some(id) = union_conn(side, *id) {
+                out.conns.insert(id, node.clone());
+            }
+        }
+    }
+    for kind in [Kind::Listener, Kind::Socket] {
+        let (a_items, b_items, table) = match kind {
+            Kind::Socket => (&a.sockets, &b.sockets, &pairs.sockets),
+            _ => (&a.listeners, &b.listeners, &pairs.listeners),
+        };
+        for (id, pair) in table {
+            let halves = (
+                pair.a.and_then(|i| a_items.get(&i)),
+                pair.b.and_then(|i| b_items.get(&i)),
+            );
+            let node = match halves {
+                (Some(Value::Map(a_node)), Some(b_node @ Value::Map(b_fields))) => {
+                    let mut node = b_fields.clone();
+                    node.extend(a_node.clone());
+                    for key in ["rx_bytes", "tx_bytes", "rx_datagrams", "tx_datagrams"] {
+                        node.remove(key);
+                    }
+                    node.remove("pending");
+                    node.remove("accepted");
+                    sum_into(&mut node, &Value::Map(a_node.clone()));
+                    sum_into(&mut node, b_node);
+                    if let Some(host) = b_fields.get("host") {
+                        node.insert("host".into(), host.clone());
+                    }
+                    if kind == Kind::Listener {
+                        let published = [a_node, b_fields]
+                            .iter()
+                            .any(|n| n.get("published") == Some(&Value::Bool(true)));
+                        node.insert("published".into(), Value::Bool(published));
+                    }
+                    Value::Map(node)
+                }
+                (Some(only), None) | (None, Some(only)) => only.clone(),
+                _ => continue,
+            };
+            out.of(kind).insert(*id, node);
+        }
+    }
+    out
+}
+
+impl<A: Observe, B: Observe> Observe for Union<A, B> {
+    fn observe(&self) -> Observation {
+        observe_union(self.a.observe(), self.b.observe(), &self.lock())
+    }
+
+    fn observe_weakly(&self) -> WeakObservation {
+        let (a, b, pairs) = (
+            Arc::downgrade(&self.a),
+            Arc::downgrade(&self.b),
+            Arc::downgrade(&self.pairs),
+        );
+        Arc::new(move || {
+            let (a, b, pairs) = (a.upgrade()?, b.upgrade()?, pairs.upgrade()?);
+            let pairs = pairs.lock().unwrap_or_else(|e| e.into_inner());
+            Some(observe_union(a.observe(), b.observe(), &pairs))
+        })
     }
 }
 

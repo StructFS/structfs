@@ -48,6 +48,28 @@ Featherweight's `fw` grants each block
 `Resume::new(Union::new(switch.endpoint(block)?, Policy::new(Edge::new(rt))))`
 as its `$net` import (Isotope spec 15).
 
+## Authority and state as stores
+
+A policy is a value: `PolicyConfig` (serde) holds the host's grant —
+`links`, `allow`, `publish`, `publish_udp`, `allow_unpublished`,
+`guest_addr`, `limits` — and the guest's declared needs, `connect` and
+`expose`; `Policy::from_config` builds from it and `Policy::config`
+reports it. With a declaration, a destination must be admitted by both
+the grant and the declaration, and only exposed ports publish.
+
+The guest reads its effective policy, read-only, at `policy`: link names,
+the effective allowlist, its guest ports (`published` or not), UDP
+`replies` and `allow_unpublished` — never a host address or port. Every
+provider serves it (an engine its links only; a `Union` merges its sides).
+
+The host reads live state through an `Observer`: register views by name
+(`observer.register("web", &view)`, held weakly), then read
+`endpoints/{name}` — every listener, connection and socket under the
+guest's ids with both address views, `interest`, `readable`/`room` and
+byte counters, and `totals` that keep what closed handles moved. Its
+descriptors are class `observation`; it is read-only and never part of a
+guest's namespace.
+
 ## Conformance
 
 `structfs_net::conformance::check_network(server, client, &Target)` certifies

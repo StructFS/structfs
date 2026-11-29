@@ -9,7 +9,14 @@
 //! write /net/tcp/conns/0/tx "hello"
 //! read  *@s/rx/64                                    -> bytes (on tcp/conns/1)
 //! write /net/tcp/conns/0 null                        # close
+//! read  /net/policy                                  -> what the mount may reach
+//! read  /net/observe/endpoints/self/totals           -> {rx_bytes, tx_bytes, ...}
 //! ```
+//!
+//! Beside the profile, the mount serves `observe`: the host's read-only
+//! [`Observer`] of its own view (one endpoint, `self`) — every handle with
+//! the host-side addresses, interest and byte counters, and totals that
+//! keep what closed handles moved (`structfs_net::Observer`).
 //!
 //! Two providers, chosen by the [`NetworkConfig`]:
 //!
@@ -21,8 +28,10 @@
 //!   the REPL forever.
 //! - **Edge** (`"edge": true`): host TCP/UDP ([`Edge`]) behind a [`Policy`]
 //!   that refuses everything but its `allow` (outbound `host:port`
-//!   patterns) and `publish` (guest TCP port → host `addr:port`) rules — the
-//!   policy surface `fw`'s `--allow-connect` and `--publish` use. Its socket
+//!   patterns), `publish` (guest TCP port → host `addr:port`),
+//!   `publish_udp`, `links` and `allow_unpublished` rules — a
+//!   [`PolicyConfig`]'s fields, spelt the same, and the policy surface
+//!   `fw`'s `--allow-connect` and `--publish` use. Its socket
 //!   tasks run on a small Tokio runtime the mount owns. A `ready` read
 //!   blocks the REPL command until the host socket is ready, for at most
 //!   `wait_ms` (30 s by default); then it fails `DeadlineExceeded`.
@@ -54,11 +63,24 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use structfs_core_store::{DetachedStore, Error, Path, Reader, Record, Writer};
-use structfs_net::{block_on, poll_once, Edge, EdgeConfig, MemoryNetwork, Policy, Release};
+use structfs_core_store::{DetachedStore, Error, Path, Reader, Record, Value, Writer};
+use structfs_net::{
+    block_on, poll_once, Edge, EdgeConfig, MemoryNetwork, Observe, Observer, Policy, PolicyConfig,
+    Release, UdpPublication,
+};
+
+/// A published port: a listen on guest TCP port `guest` opens on the host
+/// at `host` (`addr:port`, port nonzero). The policy's own type.
+pub use structfs_net::Publication;
+
+/// Where the mount serves its host-side observer.
+const OBSERVE: &str = "observe";
 
 /// The fields of a `{"type": "network"}` mount. Unknown fields are
 /// refused, so a misspelt policy rule is an error rather than ignored.
+///
+/// The edge's fields are a [`PolicyConfig`]'s, spelt the same
+/// ([`policy_config`](Self::policy_config)).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -81,6 +103,18 @@ pub struct NetworkConfig {
     /// address.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publish: Vec<Publication>,
+    /// Edge only: binds allowed, each guest UDP port bound at its host
+    /// address (`{guest, host, replies?}`, replies `any` or
+    /// `allowlisted`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub publish_udp: Vec<UdpPublication>,
+    /// Edge only: names → hosts; connecting to a linked name reaches its
+    /// target and is always allowed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub links: BTreeMap<String, String>,
+    /// Edge only: listens and binds on unpublished ports pass through.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_unpublished: bool,
     /// Edge only: how long one operation (in practice a `ready` read) may
     /// block the REPL before it fails `DeadlineExceeded`, in milliseconds
     /// (positive; [`DEFAULT_WAIT_MS`] when absent).
@@ -100,28 +134,22 @@ pub const DEFAULT_WAIT_MS: u64 = 30_000;
 /// `spawn_blocking` closure: those take the non-waiting path too.
 pub const UNMOUNT_DRAIN: Duration = Duration::from_secs(1);
 
-/// A published port: a listen on guest TCP port `guest` opens on the host
-/// at `host` (`addr:port`, port nonzero).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
-pub struct Publication {
-    /// The port the REPL user listens on.
-    pub guest: u16,
-    /// The host address it opens at, `addr:port`.
-    pub host: String,
-}
-
-impl Publication {
-    /// Publish guest TCP port `guest` at host address `host`.
-    pub fn new(guest: u16, host: impl Into<String>) -> Self {
-        Self {
-            guest,
-            host: host.into(),
-        }
-    }
-}
-
 impl NetworkConfig {
+    /// The edge's policy: the policy fields as a [`PolicyConfig`].
+    pub fn policy_config(&self) -> PolicyConfig {
+        let mut config = PolicyConfig::new().allow_unpublished(self.allow_unpublished);
+        config.links = self.links.clone();
+        config.allow = self.allow.clone();
+        config.publish = self.publish.clone();
+        config.publish_udp = self.publish_udp.clone();
+        config
+    }
+
+    /// Whether any policy field is set.
+    fn has_policy(&self) -> bool {
+        self.policy_config() != PolicyConfig::new()
+    }
+
     /// The in-memory network with only loopback.
     pub fn memory() -> Self {
         Self::default()
@@ -171,9 +199,10 @@ impl NetworkConfig {
     }
 }
 
-/// A provider view the store drives: the profile plus [`Release`].
-trait View: DetachedStore + Release + Sync {}
-impl<T: DetachedStore + Release + Sync> View for T {}
+/// A provider view the store drives: the profile plus [`Release`] and
+/// [`Observe`].
+trait View: DetachedStore + Release + Observe + Sync {}
+impl<T: DetachedStore + Release + Observe + Sync> View for T {}
 
 /// How operations are driven to completion.
 enum Driver {
@@ -192,6 +221,8 @@ enum Driver {
 pub struct NetworkStore {
     view: Box<dyn View>,
     driver: Driver,
+    /// The view as the host observes it, served at `observe`.
+    observer: Observer,
 }
 
 impl NetworkStore {
@@ -211,11 +242,22 @@ impl NetworkStore {
         }
     }
 
+    /// The store over `view`, observing it as `self`.
+    fn over(view: impl View + 'static, driver: Driver) -> Self {
+        let observer = Observer::new();
+        observer.register("self", &view);
+        Self {
+            view: Box::new(view),
+            driver,
+            observer: observer.with_base(OBSERVE),
+        }
+    }
+
     fn memory(config: &NetworkConfig) -> Result<Self, Error> {
-        if !config.allow.is_empty() || !config.publish.is_empty() || config.wait_ms.is_some() {
+        if config.has_policy() || config.wait_ms.is_some() {
             return Err(Error::invalid_argument(
-                "allow, publish and wait_ms configure the host edge; \
-                 add \"edge\": true (the in-memory network reaches only itself)",
+                "allow, publish, publish_udp, links, allow_unpublished and wait_ms configure \
+                 the host edge; add \"edge\": true (the in-memory network reaches only itself)",
             ));
         }
         let mut network = MemoryNetwork::new();
@@ -225,10 +267,7 @@ impl NetworkStore {
         for (name, addrs) in &config.names {
             network = network.with_name(name.clone(), addrs.clone());
         }
-        Ok(Self {
-            view: Box::new(network),
-            driver: Driver::Inline,
-        })
+        Ok(Self::over(network, Driver::Inline))
     }
 
     fn edge(config: &NetworkConfig) -> Result<Self, Error> {
@@ -254,20 +293,29 @@ impl NetworkStore {
             runtime.handle().clone(),
             EdgeConfig::default().with_close_drain(UNMOUNT_DRAIN),
         );
-        let mut policy = Policy::new(edge);
-        for pattern in &config.allow {
-            policy = policy.allow(pattern)?;
-        }
-        for publication in &config.publish {
-            policy = policy.publish(publication.guest, &publication.host)?;
-        }
-        Ok(Self {
-            view: Box::new(policy),
-            driver: Driver::Edge {
+        let policy = Policy::from_config(edge, &config.policy_config())?;
+        Ok(Self::over(
+            policy,
+            Driver::Edge {
                 runtime: Some(runtime),
                 wait,
             },
-        })
+        ))
+    }
+
+    /// The store's root: the profile's, and `observe`.
+    fn root(&self, node: Option<Record>) -> Result<Option<Record>, Error> {
+        let Some(Value::Map(mut root)) = node
+            .map(|record| record.into_value(&structfs_core_store::NoCodec))
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        root.insert(
+            OBSERVE.into(),
+            structfs_core_store::Reference::with_type(OBSERVE, "observer").to_value(),
+        );
+        Ok(Some(Record::parsed(Value::Map(root))))
     }
 
     /// Drive one operation's future to completion.
@@ -304,13 +352,28 @@ impl NetworkStore {
 
 impl Reader for NetworkStore {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        if from.iter().next() == Some(OBSERVE) {
+            return Ok(self
+                .observer
+                .read_value(&from.slice(1, from.len()))
+                .map(Record::parsed));
+        }
         let future = self.view.read_detached(from);
-        self.drive(future, from)
+        let node = self.drive(future, from)?;
+        if from.is_empty() {
+            return self.root(node);
+        }
+        Ok(node)
     }
 }
 
 impl Writer for NetworkStore {
     fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
+        if to.iter().next() == Some(OBSERVE) {
+            return Err(Error::permission_denied(format!(
+                "{to}: the network observer is read-only"
+            )));
+        }
         let future = self.view.write_detached(to, data);
         self.drive(future, to)
     }
@@ -402,6 +465,96 @@ mod tests {
         assert_eq!(read(&mut net, &server.join(&path!("rx/64"))), None);
         let err = net.read(&server.join(&path!("ready/read"))).unwrap_err();
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
+    }
+
+    /// `observe` serves the host's view of the mount: byte counts after an
+    /// exchange, read-only, read-consistent with the whole store.
+    #[test]
+    fn the_mount_observes_itself() {
+        let mut net = NetworkStore::new(&NetworkConfig::memory()).unwrap();
+        let root = read(&mut net, &Path::parse("").unwrap()).unwrap();
+        assert!(root.get(&path!("observe")).is_some(), "{root:?}");
+        write(
+            &mut net,
+            &path!("tcp/listen"),
+            map(&[("port", Value::Integer(7))]),
+        )
+        .unwrap();
+        let client = write(
+            &mut net,
+            &path!("tcp/connect"),
+            map(&[("to", Value::from("127.0.0.1:7"))]),
+        )
+        .unwrap();
+        write(&mut net, &client.join(&path!("tx")), Value::from("hello")).unwrap();
+        let observed = read(&mut net, &path!("observe/endpoints/self/totals")).unwrap();
+        assert_eq!(
+            observed.get(&path!("tx_bytes")),
+            Some(&Value::Unsigned(5)),
+            "{observed:?}"
+        );
+        assert_eq!(
+            read(&mut net, &path!("observe/endpoints/self/totals/conns")),
+            Some(Value::Unsigned(1))
+        );
+        assert!(matches!(
+            net.write(&path!("observe/endpoints"), Record::parsed(Value::Null)),
+            Err(Error::PermissionDenied { .. })
+        ));
+        // The policy a bare memory network serves: nothing but links.
+        assert_eq!(
+            read(&mut net, &path!("policy")),
+            Some(map(&[("links", Value::map())]))
+        );
+        structfs_core_store::conformance::check_read_consistency(
+            &mut net,
+            &Path::parse("").unwrap(),
+            6,
+        );
+    }
+
+    /// The edge's fields are a `PolicyConfig`'s: the old spelling works,
+    /// the new fields reach the policy, and the guest reads it back.
+    #[test]
+    fn the_edge_config_is_a_policy_config() {
+        let config: NetworkConfig = serde_json::from_value(serde_json::json!({
+            "edge": true,
+            "allow": ["*:443"],
+            "publish": [{"guest": 80, "host": "127.0.0.1:0"}],
+            "publish_udp": [{"guest": 53, "host": "127.0.0.1:0", "replies": "allowlisted"}],
+            "links": {"db": "10.0.0.5"},
+            "allow_unpublished": true
+        }))
+        .unwrap();
+        assert_eq!(
+            config.policy_config(),
+            PolicyConfig::new()
+                .allow("*:443")
+                .publish(80, "127.0.0.1:0")
+                .publish_udp(53, "127.0.0.1:0", structfs_net::Replies::Allowlisted)
+                .link("db", "10.0.0.5")
+                .allow_unpublished(true)
+        );
+        // A zero host port is refused by the policy.
+        assert!(NetworkStore::new(&config).is_err());
+        let mut net = NetworkStore::new(
+            &NetworkConfig::edge()
+                .allow("*:443")
+                .publish(80, "127.0.0.1:8080"),
+        )
+        .unwrap();
+        assert_eq!(
+            read(&mut net, &path!("policy/tcp/80/published")),
+            Some(Value::Bool(true))
+        );
+        assert_eq!(
+            read(&mut net, &path!("policy/allow")),
+            Some(Value::Array(vec![Value::from("*:443")]))
+        );
+        let misspelt = serde_json::from_value::<NetworkConfig>(
+            serde_json::json!({"edge": true, "publish_udp": [{"guest": 1, "host": "h:1", "reply": "any"}]}),
+        );
+        assert!(misspelt.is_err());
     }
 
     #[test]

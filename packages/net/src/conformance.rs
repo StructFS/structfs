@@ -21,7 +21,10 @@
 //!   nothing, read-only paths refuse writes, and the whole tree is
 //!   read-consistent (`structfs_core_store::conformance::check_read_consistency`,
 //!   through [`BlockingReader`]);
-//! - nothing parks outside `ready`;
+//! - `policy` ([`check_policy`]): read-only, a non-blocking `input`, a
+//!   map whatever it holds;
+//! - nothing parks outside `ready`, and a `tcp/connect` answers on its
+//!   first poll;
 //! - the aggregate lenses (`tcp/ready`, `udp/ready`): exactly the handles
 //!   with something to do, connections by their `interest`; `*/ready/wait`
 //!   parks until they list something;
@@ -301,9 +304,18 @@ pub async fn check_skeleton<S: DetachedStore + Clone>(store: &S) {
     let Some(Value::Map(root)) = read(&mut s, "").await else {
         panic!("the root must read as a map")
     };
-    for section in ["interfaces", "resolve", "tcp", "udp", "docs", "meta"] {
+    for section in [
+        "interfaces",
+        "resolve",
+        "tcp",
+        "udp",
+        "policy",
+        "docs",
+        "meta",
+    ] {
         assert!(root.contains_key(section), "the root must list {section}");
     }
+    check_policy(&mut s).await;
     assert!(
         matches!(read(&mut s, "docs/title").await, Some(Value::String(_))),
         "docs must have a title"
@@ -362,6 +374,42 @@ pub async fn check_skeleton<S: DetachedStore + Clone>(store: &S) {
             read(&mut s, action).await,
             read(&mut s, &format!("meta/{action}")).await,
             "{action} must read as its descriptor"
+        );
+    }
+}
+
+/// `policy`: the guest's effective policy reads as a map (whatever it
+/// holds), is described as a non-blocking `input`, and refuses writes at
+/// and beneath it.
+pub async fn check_policy<S: DetachedStore>(s: &mut S) {
+    let Some(Value::Map(policy)) = read(s, "policy").await else {
+        panic!("policy must read as a map")
+    };
+    if let Some(links) = policy.get("links") {
+        assert!(
+            matches!(links, Value::Map(_)),
+            "policy/links is a map of names"
+        );
+    }
+    let descriptor = read(s, "meta/policy").await;
+    for (flag, expected) in [
+        ("readable", Value::Bool(true)),
+        ("writable", Value::Bool(false)),
+        ("blocking", Value::Bool(false)),
+        ("consuming", Value::Bool(false)),
+        ("class", Value::from("input")),
+    ] {
+        assert_eq!(
+            descriptor.as_ref().and_then(|d| d.get(&at(flag))),
+            Some(&expected),
+            "meta/policy {flag}"
+        );
+    }
+    for path in ["policy", "policy/allow", "policy/links/x"] {
+        assert_err(
+            write(s, path, Value::Null).await,
+            "PermissionDenied",
+            &format!("writing {path}"),
         );
     }
 }
@@ -648,6 +696,7 @@ where
         "resolve".to_string(),
         "tcp/ready".to_string(),
         "udp/ready".to_string(),
+        "policy".to_string(),
     ];
     for path in &immediate {
         match poll_once(s.read_detached(&at(path))) {
@@ -673,6 +722,21 @@ where
             "{path} must park with nothing to report"
         );
     }
+    // A connect is issued, never awaited: it answers its handle on the
+    // first poll (what a `Policy` over the provider relies on).
+    let port = Endpoint::parse(&string(
+        read(&mut s, &format!("{listener}/local")).await,
+        "local",
+    ))
+    .expect("host:port")
+    .port;
+    let request = Record::parsed(map([("to", target.to(port))]));
+    let issued = match poll_once(c.write_detached(&at("tcp/connect"), request)) {
+        Poll::Ready(Ok(issued)) => issued,
+        Poll::Ready(Err(e)) => panic!("tcp/connect failed: {e}"),
+        Poll::Pending => panic!("tcp/connect parked; a connect answers on its first poll"),
+    };
+    close(&mut c, &issued).await;
     close(&mut c, &conn).await;
     close(&mut s, &accepted).await;
     close(&mut s, &listener).await;

@@ -293,10 +293,7 @@ fn main() {
         }
     };
     let def = AssemblyDef::from_str(&source).unwrap_or_else(|e| failure(e));
-    let grant = NetworkGrant {
-        publish: cli.grants.publish.clone(),
-        allow: cli.grants.allow_connect.clone(),
-    };
+    let grant = NetworkGrant::new(cli.grants.publish.clone(), cli.grants.allow_connect.clone());
     grant
         .check(&def, &base_dir)
         .unwrap_or_else(|e| usage_error(e));
@@ -315,7 +312,9 @@ fn main() {
     if def.imports.contains_key(network::IMPORT) {
         let net = match modes.replay {
             Some(_) => network::unmounted(),
-            None => grant.import(rt.handle().clone(), &def.name, &def.public),
+            None => grant
+                .import(rt.handle().clone(), &def, &base_dir)
+                .unwrap_or_else(|e| usage_error(e)),
         };
         imports.insert(network::IMPORT.to_string(), net);
     }
