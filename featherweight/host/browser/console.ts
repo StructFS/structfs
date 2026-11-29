@@ -805,13 +805,16 @@ export class GuestConsole implements ConsoleSide {
   private state(): { finished: boolean; available: number; mark: number | undefined } {
     const finished = Atomics.load(this.control, FINISHED) === 1;
     let available: number;
+    let marked: number;
     for (;;) {
-      const marked = Atomics.load(this.control, MARK_W);
+      marked = Atomics.load(this.control, MARK_W);
       available = this.input.available();
       if (Atomics.load(this.control, MARK_W) === marked) break;
     }
+    // Only the marks of that snapshot count: one written since (with bytes
+    // before it this snapshot does not hold) is the next read's.
     const read = Atomics.load(this.control, MARK_R);
-    const marks = (Atomics.load(this.control, MARK_W) - read) >>> 0;
+    const marks = (marked - read) >>> 0;
     const mark =
       marks === 0 ? undefined : Atomics.load(this.control, MARKS + ((read >>> 0) % MARK_CAP)) >>> 0;
     return { finished, available, mark };

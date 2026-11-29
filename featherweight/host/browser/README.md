@@ -357,7 +357,9 @@ for await (const { bytes } of terminal.output) {
   (`droppedErrBytes`) and dropped. `iso/stdio/stdout` lines go through the
   same queue (parking for room, never cancelled); `iso/stdio/stderr`, and
   `iso/log/{level}` lines (`[level] block: text`, `\r\n` while raw, as
-  natively; `onLog` is told too), take stderr's lane.
+  natively), take stderr's lane. With a console attached a log line
+  therefore appears twice to a page that renders both: once on `onLog`
+  (the structured value) and once on the console's stderr (the text).
 - **A closed terminal**: cancelling `output` discards the block's output
   from then on — `tx` always has room, a stdout line never stays parked —
   as natively a failed terminal write is not the block's concern.

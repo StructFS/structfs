@@ -384,6 +384,34 @@ test("input that lands between the guest's loads is never misread as an EOF", ()
   assert.equal(guest.tryLine(), undefined);
 });
 
+test("input that lands after the guest's snapshot, before it reads the marks, waits for the next read", () => {
+  // The other interleaving: the guest has its (marks, bytes) snapshot —
+  // nothing — and the page types `abc` and an EOF just as it loads the
+  // marks' read count. That mark is not the snapshot's: nothing is there
+  // yet, then `abc`, then EOF.
+  const { page, guest } = pair({ tty: { rows: 1, cols: 1 } });
+  const load = Atomics.load;
+  let typed = false;
+  const MARK_R = 3;
+  Atomics.load = ((array: Int32Array, index: number) => {
+    if (!typed && index === MARK_R && array.length === 16 + 256) {
+      typed = true;
+      void page.write("abc");
+      page.eof();
+    }
+    return load(array, index);
+  }) as typeof Atomics.load;
+  try {
+    assert.equal(guest.tryLine(), undefined);
+    assert.equal(typed, true);
+    assert.equal(guest.tryLine(), "abc");
+    assert.equal(guest.tryLine(), null);
+    assert.equal(guest.tryLine(), undefined);
+  } finally {
+    Atomics.load = load;
+  }
+});
+
 test("a parked stdout line is never cancelled; room for it, from the page reading, is what wakes it", async (t) => {
   const page = new BrowserConsole();
   const init = page.attach(() => {});
