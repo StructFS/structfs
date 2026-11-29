@@ -179,10 +179,10 @@ change observable behaviour.
   `with_network`; the in-memory one holds no host resources.
 - repl: `*@reg` dereferences a register holding a Reference: captured
   from a read, its `path` is rebased on the mount point of the store it
-  was read from (following docs redirects); a link the overlay listed for
-  a mount or redirect beneath the path read (read out of a captured
-  listing, `@t read @l/odd`) stays root-relative, as does a hand-written
-  one. Copying a register (`write @b @a`) keeps its origin
+  was read from (following docs redirects), resolved and frozen at
+  capture; a link the overlay listed for an entry with a mount or
+  redirect at or beneath it (read out of a captured listing, `@t read
+  @l/odd`) stays root-relative, as does a hand-written one. Copying a register (`write @b @a`) keeps its origin
   (`StoreContext::{set_register_from, write_from, dereference}`). String
   registers are unchanged.
 - structfs facade: the portable `service` feature (handles and `Page`)

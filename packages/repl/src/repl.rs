@@ -360,6 +360,14 @@ mod tests {
             "@a read *@ln/accept",
             "write @b @a",
             "read *@b/state",
+            // A mount deeper beneath a listing entry makes it an overlay
+            // link too (`deep` lists `x` as `{path: "deep/x"}`).
+            "write /ctx/mounts/deep/x/y {\"type\": \"memory\"}",
+            "write /ctx/mounts/deep {\"type\": \"memory\"}",
+            "write /deep/x/y/v \"deep-v\"",
+            "@dl read /deep",
+            "@dx read @dl/x",
+            "read *@dx/y/v",
             "exit",
         ]);
         assert_eq!(core.run(&mut host).unwrap(), ExitReason::UserExit);
@@ -369,7 +377,12 @@ mod tests {
             .into_iter()
             .map(crate::commands::strip_ansi_codes)
             .collect();
-        for expected in ["\"in-odd\"", "\"structfs.network\"", "\"open\""] {
+        for expected in [
+            "\"in-odd\"",
+            "\"structfs.network\"",
+            "\"open\"",
+            "\"deep-v\"",
+        ] {
             assert!(
                 normal.iter().any(|line| line.trim() == expected),
                 "{expected}: {normal:?}"

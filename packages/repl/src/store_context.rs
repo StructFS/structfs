@@ -215,15 +215,19 @@ pub struct StoreContext<F: StoreFactory = CoreReplStoreFactory> {
     register_sources: BTreeMap<String, RegisterSource>,
 }
 
-/// Where a register's value was read from.
+/// Where a register's value was read from, resolved when it was captured
+/// (later mounts and unmounts do not change what a captured Reference
+/// means).
 #[derive(Debug, Clone)]
 struct RegisterSource {
     /// The path read (for a read inside a register, the path the value
     /// would have had: its register's source joined with the rest).
     path: Path,
-    /// The value is a link the mount overlay minted in a listing (a mount
-    /// point or redirect beneath the path read), so it is root-relative.
-    overlay_link: bool,
+    /// What a Reference in the value is relative to: the mount point of
+    /// the store that minted it, or the root for a link the mount overlay
+    /// minted in a listing (an entry with a mount or redirect at or
+    /// beneath it).
+    base: Path,
 }
 
 impl StoreContext<CoreReplStoreFactory> {
@@ -523,43 +527,51 @@ impl<F: StoreFactory> StoreContext<F> {
         Ok(written)
     }
 
-    /// Where a value read at `read` came from: the path itself, or, inside
-    /// a register, that register's source joined with the rest — marked
-    /// an overlay link when the rest lands on a mount point or redirect
-    /// beneath the source (the overlay lists those as root-relative
-    /// links). `None` inside a register with no recorded source.
+    /// Where a value read at `read` came from, its base resolved now: the
+    /// path itself, based on its store's mount point; or, inside a
+    /// register, that register's source joined with the rest, keeping the
+    /// register's base — unless the rest lands on an entry with a mount or
+    /// redirect at or beneath it, which the overlay lists as a
+    /// root-relative link. `None` inside a register with no recorded
+    /// source.
     fn source_of(&self, read: &Path) -> Option<RegisterSource> {
         let Some(key) = register_key(read) else {
             return Some(RegisterSource {
                 path: read.clone(),
-                overlay_link: false,
+                base: self.minting_root(read),
             });
         };
         let origin = self.register_sources.get(&key)?;
         let rest = read.slice(registers_root().len() + 1, read.len());
         let path = origin.path.join(&rest);
-        let overlay_link = origin.overlay_link || (!rest.is_empty() && self.is_route(&path));
-        Some(RegisterSource { path, overlay_link })
+        let base = if !rest.is_empty() && self.routes_beneath(&path) {
+            path!("")
+        } else {
+            origin.base.clone()
+        };
+        Some(RegisterSource { path, base })
     }
 
-    /// Whether the mount overlay routes `path` itself: a mount point or a
-    /// redirect's source.
-    fn is_route(&self, path: &Path) -> bool {
+    /// Whether the mount overlay routes `path` or anything beneath it (a
+    /// mount point or a redirect's source), so a listing above shows `path`
+    /// as the overlay's own link.
+    fn routes_beneath(&self, path: &Path) -> bool {
         self.store
             .list_mounts()
             .iter()
-            .any(|(name, _)| Path::parse(name).is_ok_and(|mount| &mount == path))
+            .any(|(name, _)| Path::parse(name).is_ok_and(|mount| mount.has_prefix(path)))
             || self
                 .store
                 .list_redirects()
                 .iter()
-                .any(|(from, _, _)| from == path)
+                .any(|(from, _, _)| from.has_prefix(path))
     }
 
     /// The path a register's value names, as `*@name` uses it: a string is
     /// the path itself; a Reference (`{path, type?}`) is its path rebased
-    /// on the mount point of the store it was read from (the root when the
-    /// register was not captured from a read). `None` for anything else.
+    /// on the mount point of the store it was read from, as resolved when
+    /// the register was captured (the root when it was not captured from a
+    /// read). `None` for anything else.
     pub fn dereference(&self, name: &str, value: &Value) -> Option<String> {
         if let Value::String(s) = value {
             return Some(s.clone());
@@ -571,8 +583,7 @@ impl<F: StoreFactory> StoreContext<F> {
             .as_ref()
             .and_then(register_key)
             .and_then(|key| self.register_sources.get(&key))
-            .filter(|origin| !origin.overlay_link)
-            .map(|origin| self.minting_root(&origin.path))
+            .map(|origin| origin.base.clone())
             .unwrap_or_else(|| path!(""));
         Some(format!("/{}", base.join(&target)))
     }
@@ -1607,6 +1618,14 @@ mod tests {
             ctx.dereference("copy", &link).as_deref(),
             Some("/data/odd/x/y")
         );
+        // The base is frozen at capture: mounting something deeper later
+        // does not change what the Reference means.
+        ctx.mount("data/odd/a", MountConfig::Memory).unwrap();
+        assert_eq!(
+            ctx.dereference("r", &link).as_deref(),
+            Some("/data/odd/x/y")
+        );
+        ctx.unmount("data/odd/a").unwrap();
         // Rewritten any other way: root-relative again.
         ctx.write_register("@r", link.clone()).unwrap();
         assert_eq!(ctx.dereference("r", &link).as_deref(), Some("/x/y"));

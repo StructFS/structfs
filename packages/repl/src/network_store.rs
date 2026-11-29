@@ -44,8 +44,10 @@
 //! workers. Unmounting releases the view: its listeners, connections and
 //! sockets close, the socket tasks get at most [`UNMOUNT_DRAIN`] in all to
 //! finish (connections drain) and are then shut down, so host ports are
-//! free when the unmount returns. Dropped inside an async context, it
-//! shuts down without waiting instead.
+//! free when the unmount returns. Dropped inside an async context (any
+//! thread where `Handle::try_current()` succeeds, including one holding an
+//! `EnterGuard` or running `spawn_blocking`), it shuts down without
+//! waiting instead.
 
 use std::collections::BTreeMap;
 use std::task::Poll;
@@ -92,7 +94,10 @@ pub const DEFAULT_WAIT_MS: u64 = 30_000;
 /// How long unmounting an edge waits, in all, for its released
 /// connections to drain and its socket tasks to stop. Dropped inside an
 /// async context it does not wait (blocking there would panic); the
-/// ports close when the tasks are gone.
+/// ports close when the tasks are gone. "Inside an async context" is
+/// whenever `tokio::runtime::Handle::try_current()` succeeds, which
+/// includes a thread holding a runtime's `EnterGuard` and a
+/// `spawn_blocking` closure: those take the non-waiting path too.
 pub const UNMOUNT_DRAIN: Duration = Duration::from_secs(1);
 
 /// A published port: a listen on guest TCP port `guest` opens on the host
@@ -327,6 +332,8 @@ impl Drop for NetworkStore {
         if tokio::runtime::Handle::try_current().is_ok() {
             // Inside an async context a blocking shutdown would panic;
             // stop without waiting (ports close when the tasks are gone).
+            // This also covers an `EnterGuard` holder and `spawn_blocking`,
+            // where waiting would be allowed: they skip the drain too.
             runtime.shutdown_background();
             return;
         }
