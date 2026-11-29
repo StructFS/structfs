@@ -158,7 +158,10 @@ change observable behaviour.
   IPv4 forms a resolver accepts, which `is_local_host` now also treats as
   local). A `Policy` resolves the names it admits itself and checks the
   address found (a loopback result needs a rule naming a local host),
-  holding a `connecting` handle while a lookup runs.
+  holding a `connecting` handle while a lookup runs, budgeted by
+  `Limits::conns` and the new `Limits::lookups`;
+  `Policy::publish_udp_allowlisted` limits a published socket's replies
+  to the allowlist (by default it replies to recent sources).
   `conformance::Target::with_refused_port` and
   `check_aggregate_readiness`. service: `DuplexStream::observe` and
   `StreamObserver`; `DuplexStream` reads copy slices instead of draining

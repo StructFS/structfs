@@ -180,10 +180,16 @@ Every provider serves the same interface, so they compose:
   that accepts datagrams only from destinations it has sent to (as a NAT
   keeps a client socket); its `pending`, `ready/read` and `udp/ready`
   entry count only those, never a datagram the filter drops, and a
-  datagram any read queues wakes what waits; a reply to a recent source
-  is admitted. A connect or send to a name is resolved by the policy and
-  checked by the address found (above); while the lookup runs the guest
-  holds a `connecting` handle the policy keeps. Refusals are `forbidden`.
+  datagram any read queues wakes what waits. A published UDP socket is a
+  server: it may reply to a recent source of what it received, beyond
+  the allowlist, as a published container port does. That is a
+  reflection path — whoever can reach the published port can name (spoof)
+  a source the Block then sends to — and a publication may opt out,
+  limiting replies to the allowlist. A connect or send to a name is
+  resolved by the policy and checked by the address found (above); while
+  the lookup runs the guest holds a `connecting` handle the policy keeps.
+  The connections a policy answers for, and the lookups it waits on at
+  once, are budgeted (`resource_limit` beyond). Refusals are `forbidden`.
   Every `local` address is the guest's own view — given a guest-side
   ephemeral range, an outbound connection's port too, reserved there for
   the connection's life; a `remote` is rewritten only to the name the

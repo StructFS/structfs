@@ -106,6 +106,9 @@ struct Host {
     /// TCP ports leased to connections that leave by another side
     /// ([`SwitchEndpoint::ephemeral_ports`]).
     reserved: std::collections::BTreeSet<u16>,
+    /// Which host this is among those its key has named: a lease frees
+    /// its port only on the host that granted it.
+    incarnation: u64,
     next_ephemeral: u16,
     /// A switch endpoint's scope (its assembly instance): hosts reach by
     /// name, and by address, only hosts of the same scope.
@@ -119,6 +122,7 @@ impl Host {
             tcp: BTreeMap::new(),
             udp: BTreeMap::new(),
             reserved: Default::default(),
+            incarnation: 0,
             next_ephemeral: *EPHEMERAL_PORTS.start(),
             scope: None,
         }
@@ -176,6 +180,8 @@ struct FabricState {
     names: BTreeMap<String, Vec<String>>,
     /// Switch endpoints by (scope, local name) → key.
     scoped: BTreeMap<(String, String), String>,
+    /// The last host incarnation handed out.
+    incarnations: u64,
 }
 
 /// Hosts with ports, linked in-process.
@@ -633,6 +639,8 @@ impl Switch {
                 ("switch".to_string(), vec![name.to_string()]),
             ]));
             host.scope = Some(scope.to_string());
+            state.incarnations += 1;
+            host.incarnation = state.incarnations;
             state.hosts.insert(key.clone(), host);
             state
                 .scoped
@@ -688,12 +696,20 @@ impl SwitchEndpoint {
             let host = state.hosts.get_mut(&key)?;
             let port = host.ephemeral(tcp_taken).ok()?;
             host.reserved.insert(port);
+            let incarnation = host.incarnation;
             let (fabric, key) = (fabric.clone(), key.clone());
             Some(PortLease {
                 port,
                 release: Some(Box::new(move || {
                     if let Some(fabric) = fabric.upgrade() {
-                        if let Some(host) = fabric.lock().hosts.get_mut(&key) {
+                        // Only the host that granted it: a later endpoint
+                        // under the same key holds its own reservations.
+                        if let Some(host) = fabric
+                            .lock()
+                            .hosts
+                            .get_mut(&key)
+                            .filter(|host| host.incarnation == incarnation)
+                        {
                             host.reserved.remove(&port);
                         }
                     }
@@ -963,6 +979,71 @@ mod tests {
         // A dropped view frees its key.
         drop(b_web);
         switch.scoped_endpoint("a/b", "web").unwrap();
+    }
+
+    /// A guest that never reads the aggregate lens (one that watches each
+    /// connection's own `ready`) does not grow the ready set: closed
+    /// handles leave it, and a release empties it.
+    #[tokio::test]
+    async fn closed_handles_leave_the_ready_set() {
+        let mut net = MemoryNetwork::new();
+        write(&mut net, "tcp/listen", listen(7)).await.unwrap();
+        for _ in 0..500 {
+            let conn = write(&mut net, "tcp/connect", connect("127.0.0.1:7"))
+                .await
+                .unwrap();
+            write(&mut net, &format!("{conn}/tx"), Value::from("x"))
+                .await
+                .unwrap();
+            let link = read(&mut net, "tcp/listeners/0/accept").await.unwrap();
+            let accepted = crate::schema::Kind::Conn
+                .id_of_link(&link)
+                .map(|id| crate::schema::Kind::Conn.path(id))
+                .unwrap();
+            write(&mut net, &conn.to_string(), Value::Null)
+                .await
+                .unwrap();
+            write(&mut net, &accepted.to_string(), Value::Null)
+                .await
+                .unwrap();
+        }
+        assert!(net.engine.candidates() <= 1, "{}", net.engine.candidates());
+        let socket = write(&mut net, "udp/bind", listen(9)).await.unwrap();
+        write(
+            &mut net,
+            &format!("{socket}/send"),
+            crate::schema::map([
+                ("to", Value::from("127.0.0.1:9")),
+                ("bytes", Value::from("q")),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert!(net.engine.candidates() >= 1);
+        crate::Release::release(&net);
+        assert_eq!(net.engine.candidates(), 0);
+    }
+
+    /// A lease frees its port on the endpoint that granted it, not on a
+    /// later endpoint under the same key holding the same port.
+    #[tokio::test]
+    async fn a_lease_frees_only_its_own_endpoints_port() {
+        let switch = Switch::new();
+        let first = switch.endpoint("web").unwrap();
+        let stale = first.ephemeral_ports().next().unwrap();
+        drop(first);
+        let mut second = switch.endpoint("web").unwrap();
+        let held = second.ephemeral_ports().next().unwrap();
+        assert_eq!(stale.port(), held.port(), "the same port, two hosts");
+        drop(stale);
+        assert!(matches!(
+            write(&mut second, "tcp/listen", listen(held.port() as i64)).await,
+            Err(Error::Conflict { .. })
+        ));
+        drop(held);
+        write(&mut second, "tcp/listen", listen(49_152))
+            .await
+            .unwrap();
     }
 
     #[test]

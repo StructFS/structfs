@@ -38,14 +38,27 @@ impl ReadySet {
     pub fn candidates(&self) -> MutexGuard<'_, BTreeSet<(Kind, u64)>> {
         lock(&self.candidates)
     }
+
+    /// Handle `id` of `kind` is closed: no longer a candidate.
+    pub fn forget(&self, kind: Kind, id: u64) {
+        lock(&self.candidates).remove(&(kind, id));
+    }
+
+    /// Every handle is closed (a release).
+    pub fn clear(&self) {
+        lock(&self.candidates).clear();
+    }
 }
 
 /// What a handle (and its stream) tells of every change: its own entry in
-/// its view's [`ReadySet`]. Held by the handle; the set weakly.
+/// its view's [`ReadySet`]. Held by the handle; the set weakly. Retired
+/// when the handle closes, so what a closed handle's stream still does
+/// (a peer's last writes, a parked read ending) marks nothing.
 pub(crate) struct Mark {
     set: Weak<ReadySet>,
     kind: Kind,
     id: u64,
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl Mark {
@@ -54,12 +67,25 @@ impl Mark {
             set: Arc::downgrade(set),
             kind,
             id,
+            retired: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// The handle closed: mark nothing more, and leave the candidates.
+    fn retire(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(set) = self.set.upgrade() {
+            set.forget(self.kind, self.id);
+        }
     }
 }
 
 impl StreamObserver for Mark {
     fn changed(&self) {
+        if self.retired.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
         if let Some(set) = self.set.upgrade() {
             set.mark(self.kind, self.id);
         }
@@ -80,6 +106,13 @@ impl Observer {
 
     fn mark(&self) -> Option<&Arc<Mark>> {
         self.0.get()
+    }
+
+    /// The handle closed (see [`Mark::retire`]).
+    fn retire(&self) {
+        if let Some(mark) = self.0.get() {
+            mark.retire();
+        }
     }
 
     fn notify(&self) {
@@ -261,6 +294,7 @@ impl Listener {
     /// Close: refuse new connections, drop (reset) the pending ones, fail
     /// parked readiness, and run the closer. Idempotent.
     pub fn close(&self) {
+        self.observer.retire();
         let pending = {
             let mut queue = lock(&self.queue);
             queue.closed = true;
@@ -631,6 +665,7 @@ impl Conn {
     /// Close and release: transmit finishes gracefully (the peer drains,
     /// then reads EOF), receive is discarded, parked readiness fails.
     pub fn close(&self) {
+        self.observer.retire();
         let (stream, control) = {
             let mut state = lock(&self.state);
             state.closed = true;
@@ -811,6 +846,7 @@ impl Socket {
     }
 
     pub fn close(&self) {
+        self.observer.retire();
         {
             let mut inbox = lock(&self.inbox);
             inbox.closed = true;

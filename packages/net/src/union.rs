@@ -329,8 +329,18 @@ where
             // Taken before the lenses are read: a pair registered after it
             // wakes the park below.
             let seen = self.lock().generation;
-            let Some((side, answer)) = either(self.a.read(&wait), self.b.read(&wait)).await? else {
-                return Ok(None);
+            // Both sides' waits, raced with the pairs changing (a pair
+            // opened after this parked re-reads).
+            let sides = async {
+                either(self.a.read(&wait), self.b.read(&wait))
+                    .await
+                    .map(Some)
+            };
+            let changed = async { self.changed(seen).await.map(|_| None) };
+            let (side, answer) = match crate::util::first(sides, changed).await? {
+                None => continue,
+                Some(None) => return Ok(None),
+                Some(Some(answered)) => answered,
             };
             let answered = lens.parse(Some(answer.into_value(&NoCodec)?));
             let ready = match side {

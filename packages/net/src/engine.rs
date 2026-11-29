@@ -35,6 +35,9 @@ pub struct Limits {
     /// Bytes of datagrams queued per socket; beyond it, arrivals are
     /// dropped.
     pub datagram_bytes: usize,
+    /// Name lookups a [`Policy`](crate::Policy) waits on at once for
+    /// connects (exhausted: `ResourceLimit`).
+    pub lookups: usize,
 }
 
 impl Default for Limits {
@@ -47,6 +50,7 @@ impl Default for Limits {
             stream_capacity: 64 * 1024,
             datagram_queue: 256,
             datagram_bytes: 1024 * 1024,
+            lookups: 64,
         }
     }
 }
@@ -92,6 +96,12 @@ impl Limits {
     #[must_use]
     pub fn with_datagram_bytes(mut self, n: usize) -> Self {
         self.datagram_bytes = n.max(1);
+        self
+    }
+    /// Set [`lookups`](Self::lookups).
+    #[must_use]
+    pub fn with_lookups(mut self, n: usize) -> Self {
+        self.lookups = n;
         self
     }
 }
@@ -226,8 +236,15 @@ impl Engine {
         listeners.values().for_each(|l| l.close());
         conns.values().for_each(|c| c.close());
         sockets.values().for_each(|s| s.close());
+        self.ready.clear();
         self.releases.fetch_add(1, Ordering::SeqCst);
         self.ready.gate.notify();
+    }
+
+    /// How many handles the ready set holds as candidates.
+    #[cfg(test)]
+    pub fn candidates(&self) -> usize {
+        self.ready.candidates().len()
     }
 
     /// Examine the lens's candidates: drop those with nothing to do (they

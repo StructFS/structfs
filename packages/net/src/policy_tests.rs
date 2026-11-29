@@ -986,6 +986,25 @@ struct SlowNames {
     inner: MemoryNetwork,
     released: Arc<(std::sync::atomic::AtomicBool, Gate)>,
     addrs: BTreeMap<String, String>,
+    /// When set, `tcp/connect` writes park until it is released too.
+    connects: Option<Arc<(std::sync::atomic::AtomicBool, Gate)>>,
+    /// Whether it serves the aggregate lenses.
+    lens: bool,
+}
+
+impl SlowNames {
+    fn new(inner: MemoryNetwork, addrs: &[(&str, &str)]) -> Self {
+        Self {
+            inner,
+            released: Arc::default(),
+            addrs: addrs
+                .iter()
+                .map(|(name, addr)| (name.to_string(), addr.to_string()))
+                .collect(),
+            connects: None,
+            lens: true,
+        }
+    }
 }
 
 impl SlowNames {
@@ -1000,6 +1019,9 @@ impl SlowNames {
 impl DetachedReader for SlowNames {
     fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
         let parts: Vec<String> = from.iter().map(str::to_string).collect();
+        if !self.lens && parts.len() >= 2 && parts[1] == "ready" {
+            return Box::pin(async { Ok(None) });
+        }
         let slow = match parts.as_slice() {
             [resolve, name, ..] if resolve == "resolve" => {
                 PathComponent::key_of(name).and_then(|name| self.addrs.get(name.as_ref()).cloned())
@@ -1040,7 +1062,20 @@ impl crate::Release for SlowNames {
 
 impl DetachedWriter for SlowNames {
     fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
-        self.inner.write_detached(to, data)
+        let (Some(held), true) = (self.connects.clone(), *to == at("tcp/connect")) else {
+            return self.inner.write_detached(to, data);
+        };
+        let (mut inner, to) = (self.inner.clone(), to.clone());
+        Box::pin(async move {
+            held.1
+                .wait_until(|| {
+                    held.0
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        .then_some(())
+                })
+                .await;
+            inner.write_detached(&to, data).await
+        })
     }
 }
 
@@ -1058,14 +1093,10 @@ async fn held_connections_connect_when_their_lookup_is_done() {
     )
     .await
     .unwrap();
-    let slow = SlowNames {
-        inner: memory,
-        released: Arc::default(),
-        addrs: BTreeMap::from([
-            ("db.slow".to_string(), "192.0.2.1".to_string()),
-            ("rebound.slow".to_string(), "127.0.0.1".to_string()),
-        ]),
-    };
+    let slow = SlowNames::new(
+        memory,
+        &[("db.slow", "192.0.2.1"), ("rebound.slow", "127.0.0.1")],
+    );
     let mut guest = Policy::new(slow.clone()).allow("*:5432").unwrap();
     let by_wait = write(&mut guest, "tcp/connect", to("db.slow:5432"))
         .await
@@ -1137,6 +1168,309 @@ async fn held_connections_connect_when_their_lookup_is_done() {
     assert!(lock(&guest.state).live_of.is_empty());
     use crate::Release;
     guest.release();
+}
+
+/// The watch re-arm pattern: `tcp/ready/wait` parked first (as a block's
+/// one watch is), then a connect to a name not cached yet — through the
+/// whole fw stack, `Resume(Union(switch, Policy(..)))`. The held
+/// connection's lookup must wake the parked wait when it completes.
+#[tokio::test]
+async fn a_connect_held_after_the_wait_parked_wakes_it() {
+    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let mut server = memory.clone();
+    write(
+        &mut server,
+        "tcp/listen",
+        map([("port", Value::from(5432i64))]),
+    )
+    .await
+    .unwrap();
+    let slow = SlowNames::new(memory, &[("db.slow", "192.0.2.1")]);
+    let switch = crate::Switch::new();
+    let policy = Policy::new(slow.clone()).allow("*:5432").unwrap();
+    for stack in ["policy", "resume", "union", "fw"] {
+        let mut view: Box<dyn DetachedStoreClone> = match stack {
+            "policy" => Box::new(policy.clone()),
+            "resume" => Box::new(crate::Resume::new(policy.clone())),
+            "union" => Box::new(crate::Union::new(
+                switch.endpoint("u").unwrap(),
+                policy.clone(),
+            )),
+            _ => Box::new(crate::Resume::new(crate::Union::new(
+                switch.endpoint("web").unwrap(),
+                policy.clone(),
+            ))),
+        };
+        let direct = stack;
+        let parked = tokio::spawn(view.read_detached(&at("tcp/ready/wait")));
+        tokio::task::yield_now().await;
+        assert!(!parked.is_finished(), "{direct}: nothing is ready");
+        let conn = view
+            .write_detached(&at("tcp/connect"), Record::parsed(to("db.slow:5432")))
+            .await
+            .unwrap();
+        tokio::task::yield_now().await;
+        assert!(!parked.is_finished(), "{direct}: the lookup runs");
+        slow.release();
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .unwrap_or_else(|_| {
+                panic!("direct={direct}: the held connect's lookup woke the parked wait")
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_value(&NoCodec)
+            .unwrap();
+        assert!(
+            ready.get(&at(&format!("conns/{}", &conn[2]))).is_some(),
+            "{direct}: {ready:?}"
+        );
+        view.write_detached(&conn, Record::parsed(Value::Null))
+            .await
+            .unwrap();
+        // The server shares the inner network: leave nothing ready there.
+        let accepted = read(&mut server, "tcp/listeners/0/accept").await.unwrap();
+        let accepted = Kind::Conn.path(Kind::Conn.id_of_link(&accepted).unwrap());
+        write(&mut server, &accepted.to_string(), Value::Null)
+            .await
+            .unwrap();
+        slow.released
+            .0
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Over a provider serving no lens, a wait on a held connection parks
+/// on its lookup — on a single-threaded executor, other tasks run (it used
+/// to retry without parking).
+#[tokio::test(flavor = "current_thread")]
+async fn a_wait_without_an_inner_lens_parks_on_lookups() {
+    let mut slow = SlowNames::new(MemoryNetwork::new(), &[("rebound.slow", "127.0.0.1")]);
+    slow.lens = false;
+    let mut guest = Policy::new(slow.clone()).allow("*:5432").unwrap();
+    assert_eq!(
+        read(&mut guest, "tcp/ready/wait").await,
+        None,
+        "nothing held"
+    );
+    let conn = write(&mut guest, "tcp/connect", to("rebound.slow:5432"))
+        .await
+        .unwrap();
+    let parked = tokio::spawn(guest.clone().read_detached(&at("tcp/ready/wait")));
+    tokio::task::yield_now().await;
+    assert!(!parked.is_finished());
+    slow.release();
+    let ready = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+        .await
+        .expect("the lookup woke the wait")
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_value(&NoCodec)
+        .unwrap();
+    assert_eq!(
+        ready.get(&at(&format!("conns/{}/state", &conn[2]))),
+        Some(&Value::from("failed")),
+        "denied: it resolves to loopback"
+    );
+}
+
+/// A store the test can hold both kinds of view behind.
+trait DetachedStoreClone: DetachedReader + DetachedWriter {}
+impl<T: DetachedReader + DetachedWriter> DetachedStoreClone for T {}
+
+/// `udp/ready/wait` parked before any ephemeral socket existed still
+/// wakes for a datagram a later read queued in the policy.
+#[tokio::test]
+async fn a_udp_wait_parked_before_any_socket_sees_the_policy_queue() {
+    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let mut server = memory.clone();
+    let served = write(&mut server, "udp/bind", map([("port", Value::from(53i64))]))
+        .await
+        .unwrap();
+    let mut guest = Policy::new(memory).allow("192.0.2.1:53").unwrap();
+    let parked = tokio::spawn(guest.clone().read_detached(&at("udp/ready/wait")));
+    tokio::task::yield_now().await;
+    let client = write(&mut guest, "udp/bind", map([("port", Value::from(0i64))]))
+        .await
+        .unwrap();
+    write(
+        &mut guest,
+        &format!("{client}/send"),
+        map([
+            ("to", Value::from("192.0.2.1:53")),
+            ("bytes", Value::from("q")),
+        ]),
+    )
+    .await
+    .unwrap();
+    let from = read(&mut server, &format!("{served}/recv"))
+        .await
+        .unwrap()
+        .get(&at("from"))
+        .cloned()
+        .unwrap();
+    write(
+        &mut server,
+        &format!("{served}/send"),
+        map([("to", from), ("bytes", Value::from("a"))]),
+    )
+    .await
+    .unwrap();
+    // A non-parking read takes the reply into the policy's queue.
+    assert_eq!(
+        read(&mut guest, &format!("{client}/pending")).await,
+        Some(Value::Integer(1))
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+        .await
+        .expect("the queued reply woke the wait")
+        .unwrap()
+        .unwrap();
+}
+
+/// What a policy answers for counts against its limits: connections it
+/// opened or holds (`Limits::conns`), lookups it waits on at once
+/// (`Limits::lookups`).
+#[tokio::test]
+async fn held_connections_and_lookups_are_budgeted() {
+    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let mut server = memory.clone();
+    write(
+        &mut server,
+        "tcp/listen",
+        map([("port", Value::from(5432i64))]),
+    )
+    .await
+    .unwrap();
+    let slow = SlowNames::new(memory, &[("db.slow", "192.0.2.1")]);
+    let mut guest = Policy::new(slow)
+        .allow("*:5432")
+        .unwrap()
+        .limits(Limits::default().with_conns(3).with_lookups(1));
+    let first = write(&mut guest, "tcp/connect", to("db.slow:5432"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            write(&mut guest, "tcp/connect", to("db.slow:5432")).await,
+            Err(Error::ResourceLimit { .. })
+        ),
+        "one lookup at a time"
+    );
+    write(&mut guest, "tcp/connect", to("192.0.2.1:5432"))
+        .await
+        .unwrap();
+    write(&mut guest, "tcp/connect", to("192.0.2.1:5432"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            write(&mut guest, "tcp/connect", to("192.0.2.1:5432")).await,
+            Err(Error::ResourceLimit { .. })
+        ),
+        "three connections at most"
+    );
+    write(&mut guest, &first.to_string(), Value::Null)
+        .await
+        .unwrap();
+    write(&mut guest, "tcp/connect", to("192.0.2.1:5432"))
+        .await
+        .unwrap();
+}
+
+/// An advance cancelled while it connects leaves no claimed slot: the
+/// slot goes back to resolving and a later advance connects it.
+#[tokio::test]
+async fn a_cancelled_advance_leaves_the_slot_to_advance_again() {
+    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let mut server = memory.clone();
+    write(
+        &mut server,
+        "tcp/listen",
+        map([("port", Value::from(5432i64))]),
+    )
+    .await
+    .unwrap();
+    let mut slow = SlowNames::new(memory, &[("db.slow", "192.0.2.1")]);
+    let connects: Arc<(std::sync::atomic::AtomicBool, Gate)> = Arc::default();
+    slow.connects = Some(connects.clone());
+    let policy = Policy::new(slow).allow("*:5432").unwrap();
+    let view = policy.view();
+    let p = view.resolving(
+        ConnectRequest::from_value(&to("db.slow:5432")).unwrap(),
+        policy
+            .rules
+            .route(&Endpoint::parse("db.slow:5432").unwrap())
+            .unwrap(),
+    );
+    let held = view.hold(Slot::Resolving(p));
+    let k = PathComponent::id_of(&held[2]).unwrap() / 2;
+    let addrs = vec!["192.0.2.1".to_string()];
+    // The connect parks; the advance is dropped mid-way.
+    assert!(poll_once(view.advance(k, Some(addrs.clone()))).is_pending());
+    assert!(matches!(
+        lock(&policy.state).slots.get(&k),
+        Some(Slot::Resolving(p)) if !p.starting
+    ));
+    connects.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    connects.1.notify();
+    view.advance(k, Some(addrs)).await;
+    assert!(matches!(
+        lock(&policy.state).slots.get(&k),
+        Some(Slot::Live(_))
+    ));
+}
+
+/// A published socket replies to any recent source by default (server
+/// semantics); one published allowlisted replies only where the rules
+/// admit.
+#[tokio::test]
+async fn allowlisted_publications_reply_only_where_the_rules_admit() {
+    let memory = MemoryNetwork::new().with_interface("eth0", ["192.0.2.1"]);
+    let mut outside = memory.clone();
+    let stranger = write(&mut outside, "udp/bind", map([("port", Value::from(0i64))]))
+        .await
+        .unwrap();
+    for (strict, port) in [(false, 5353i64), (true, 5354)] {
+        let base = Policy::new(memory.clone());
+        let mut guest = if strict {
+            base.publish_udp_allowlisted(53, &format!("192.0.2.1:{port}"))
+        } else {
+            base.publish_udp(53, &format!("192.0.2.1:{port}"))
+        }
+        .unwrap();
+        let server = write(&mut guest, "udp/bind", map([("port", Value::from(53i64))]))
+            .await
+            .unwrap();
+        write(
+            &mut outside,
+            &format!("{stranger}/send"),
+            map([
+                ("to", Value::from(format!("192.0.2.1:{port}"))),
+                ("bytes", Value::from("q")),
+            ]),
+        )
+        .await
+        .unwrap();
+        let request = read(&mut guest, &format!("{server}/recv")).await.unwrap();
+        let from = request.get(&at("from")).cloned().unwrap();
+        let reply = write(
+            &mut guest,
+            &format!("{server}/send"),
+            map([("to", from), ("bytes", Value::from("a"))]),
+        )
+        .await;
+        assert_eq!(
+            matches!(reply, Err(Error::PermissionDenied { .. })),
+            strict,
+            "{strict}: {reply:?}"
+        );
+        write(&mut guest, &server.to_string(), Value::Null)
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]

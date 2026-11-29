@@ -787,6 +787,7 @@ against earlier 0.5 snapshots of it:
 | `EphemeralPorts::next() -> Option<u16>` | `-> Option<PortLease>` (`lease.port()`; dropping frees a switch reservation) |
 | `DuplexStream::observe(&Arc<Gate>)` | `observe(&Arc<O>)` for any `O: StreamObserver` (a `Gate` is one) |
 | `Socket` datagram queues bounded by count | also by bytes: `Limits::datagram_bytes` (1 MiB) |
+| `Policy` connects were unbudgeted by the policy | counted against `Limits::conns` (opened and held) and `Limits::lookups` (64 concurrent): `ResourceLimit` beyond |
 
 ## Featherweight
 

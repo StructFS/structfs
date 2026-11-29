@@ -34,6 +34,8 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use structfs_service::handles::Gate;
+
 use structfs_core_store::{
     DetachedFuture, DetachedReader, DetachedStore, DetachedWriter, Error, NoCodec, Path,
     PathComponent, Record, Value,
@@ -106,6 +108,9 @@ struct Table {
     listeners: Ids,
     conns: Ids,
     sockets: Ids,
+    /// Counts changes to the handles the live world does not hold (a
+    /// reconcile, a close, an interest): a parked wait re-reads on one.
+    generation: u64,
 }
 
 impl Table {
@@ -127,6 +132,8 @@ impl Table {
 pub struct Resume<N> {
     inner: Arc<N>,
     table: Arc<Mutex<Table>>,
+    /// Notified on every change to the table's generation.
+    gate: Arc<Gate>,
 }
 
 impl<N> Clone for Resume<N> {
@@ -134,6 +141,7 @@ impl<N> Clone for Resume<N> {
         Self {
             inner: self.inner.clone(),
             table: self.table.clone(),
+            gate: self.gate.clone(),
         }
     }
 }
@@ -142,11 +150,31 @@ impl<N> Clone for Resume<N> {
 struct View<N> {
     inner: Held<N>,
     table: Arc<Mutex<Table>>,
+    gate: Arc<Gate>,
+}
+
+/// Note a change to the gone handles, and wake a parked wait.
+fn touch(table: &Mutex<Table>, gate: &Gate) {
+    table.lock().unwrap_or_else(|e| e.into_inner()).generation += 1;
+    gate.notify();
 }
 
 impl<N> View<N> {
     fn lock(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Resolves once the table changes after generation `seen`.
+    fn changed(&self, seen: u64) -> DetachedFuture<Option<Record>> {
+        let (gate, table) = (self.gate.clone(), self.table.clone());
+        Box::pin(async move {
+            gate.wait_until(|| {
+                let generation = table.lock().unwrap_or_else(|e| e.into_inner()).generation;
+                (generation != seen).then_some(())
+            })
+            .await;
+            Ok(Some(Record::parsed(Value::Null)))
+        })
     }
 }
 
@@ -156,6 +184,7 @@ impl<N> Resume<N> {
         Self {
             inner: Arc::new(inner),
             table: Arc::default(),
+            gate: Arc::default(),
         }
     }
 
@@ -416,6 +445,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> Resume<N> {
                     }
                 }
             }
+            touch(&this.table, &this.gate);
         }
     }
 
@@ -423,6 +453,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> Resume<N> {
         View {
             inner: Held::of(&self.inner, &crate::util::Pinned::default()),
             table: self.table.clone(),
+            gate: self.gate.clone(),
         }
     }
 }
@@ -466,27 +497,46 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
         ready
     }
 
-    /// Answer at once when a gone handle is held (it is always ready);
-    /// otherwise park on the inner wait and answer its lens under the
-    /// guest's ids.
+    /// Answer at once when a listed gone handle is held (it is always
+    /// ready — unless its interest silences it); otherwise park on the
+    /// inner wait, and on the gone handles changing (an interest written, a
+    /// close, a reconcile), and answer the guest's lens when it lists
+    /// something.
     async fn wait(&self, lens: Lens) -> Result<Option<Value>, Error> {
-        let gone = {
-            let mut table = self.lock();
-            lens.kinds().iter().any(|kind| {
-                table
-                    .of(*kind)
-                    .slots
-                    .values()
-                    .any(|slot| matches!(slot, Slot::Gone(_)))
-            })
-        };
-        if gone {
-            return Ok(Some(ready_value(self.lens(lens).await?)));
-        }
         let at = Path::parse(&format!("{}/wait", lens.path())).expect("valid");
+        let mut inner_serves = true;
         loop {
-            let Some(answer) = self.inner.value(&at).await? else {
-                return Ok(None);
+            let seen = self.lock().generation;
+            let gone = self.guest_lens(lens, &lens.empty());
+            if !ready_is_empty(&gone) {
+                return Ok(Some(ready_value(self.lens(lens).await?)));
+            }
+            let changed = self.changed(seen);
+            if !inner_serves {
+                let held = {
+                    let mut table = self.lock();
+                    lens.kinds()
+                        .iter()
+                        .any(|kind| !table.of(*kind).slots.is_empty())
+                };
+                if !held {
+                    return Ok(None);
+                }
+                changed.await?;
+                continue;
+            }
+            let inner = self.inner.read(&at);
+            let answer = match crate::util::first(async { inner.await.map(Some) }, async {
+                changed.await.map(|_| None)
+            })
+            .await?
+            {
+                None => continue,
+                Some(None) => {
+                    inner_serves = false;
+                    continue;
+                }
+                Some(Some(record)) => record.into_value(&NoCodec)?,
             };
             let ready = self.guest_lens(lens, &lens.parse(Some(answer)));
             if !ready_is_empty(&ready) {
@@ -604,6 +654,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             }
             Some(Slot::Gone(_)) if rest.is_empty() && value.is_null() => {
                 self.lock().of(kind).slots.remove(&guest);
+                touch(&self.table, &self.gate);
                 Ok(path)
             }
             Some(Slot::Gone(_)) if rest.is_empty() => Err(Error::conflict(format!(
@@ -618,6 +669,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 {
                     node.insert("interest".into(), value);
                 }
+                touch(&self.table, &self.gate);
                 Ok(path)
             }
             Some(Slot::Gone(_)) => Err(Error::conflict(match kind {
@@ -635,12 +687,15 @@ impl<N: crate::Release> crate::Release for Resume<N> {
     /// reset); new ids still count up past them.
     fn release(&self) {
         self.inner.release();
-        let mut table = self.lock();
-        for kind in [Kind::Listener, Kind::Conn, Kind::Socket] {
-            let ids = table.of(kind);
-            ids.slots.clear();
-            ids.guest_of.clear();
+        {
+            let mut table = self.lock();
+            for kind in [Kind::Listener, Kind::Conn, Kind::Socket] {
+                let ids = table.of(kind);
+                ids.slots.clear();
+                ids.guest_of.clear();
+            }
         }
+        touch(&self.table, &self.gate);
     }
 }
 
@@ -1023,6 +1078,41 @@ mod tests {
             assert!(ended.is_err(), "{ended:?}");
         }
         assert!(switch.endpoints().is_empty(), "the endpoint was freed");
+    }
+
+    /// After a seek, reset connections the guest silenced (`interest:
+    /// none`) do not make the wait answer an empty lens: it parks, and
+    /// wakes when an interest changes again.
+    #[tokio::test]
+    async fn silenced_reset_connections_park_the_wait() {
+        let mut resume = Resume::new(MemoryNetwork::new());
+        replay_prefix(&resume);
+        resume.resume().await;
+        for conn in ["tcp/conns/0", "tcp/conns/1"] {
+            write(
+                &mut resume,
+                &format!("{conn}/interest"),
+                Value::from("none"),
+            )
+            .await
+            .unwrap();
+        }
+        let parked = tokio::spawn(resume.clone().read_detached(&p("tcp/ready/wait")));
+        tokio::task::yield_now().await;
+        assert!(!parked.is_finished(), "nothing listed: it parks");
+        write(&mut resume, "tcp/conns/0/interest", Value::from("read"))
+            .await
+            .unwrap();
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), parked)
+            .await
+            .expect("the interest change woke the wait")
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_value(&NoCodec)
+            .unwrap();
+        assert!(ready.get(&p("conns/0")).is_some(), "{ready:?}");
+        assert!(ready.get(&p("conns/1")).is_none(), "{ready:?}");
     }
 
     /// Over a provider that serves no lens, the lens is empty and its wait

@@ -149,8 +149,19 @@
 //!   (the policy takes arrivals through the filter into its own queue,
 //!   bounded by its [`Limits`], at most a queue's worth per read), so no
 //!   count or readiness promises a `recv` that answers absent; a datagram
-//!   any read queues wakes the parked waits. A send to a recent source of
-//!   the socket (a reply) is admitted as the flow it received.
+//!   any read queues wakes the parked waits. A send from a published (or
+//!   passed-through) socket to a recent source of it (a reply) is admitted
+//!   as the flow it received — server semantics, and a reflection path for
+//!   whoever can spoof a source; `Policy::publish_udp_allowlisted` limits
+//!   a publication's replies to the allowlist.
+//! - **Budgets.** A [`Policy`] counts the connections it answers for
+//!   (opened, or held while a lookup runs or after one failed) against
+//!   [`Limits::conns`] and its concurrent lookups against
+//!   [`Limits::lookups`]: beyond either, a connect is `ResourceLimit`. Its
+//!   waits park on every change to what it holds, so a connect made after
+//!   a `tcp/ready/wait` parked is waited on too; an advance cancelled
+//!   mid-connect leaves nothing claimed. A view's ready set forgets a
+//!   handle when it closes, and empties on a release.
 //! - **Options** are validated and recorded on every provider; the edge
 //!   applies all of them to the host socket (the host may round buffer
 //!   sizes; a value it refuses fails the write).

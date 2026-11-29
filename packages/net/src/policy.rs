@@ -165,6 +165,12 @@ struct PolicyState {
     next_slot: u64,
     /// Inner connection id → the slot it went live in.
     live_of: BTreeMap<u64, u64>,
+    /// Counts changes to the slots: a parked `tcp/ready/wait` re-reads on
+    /// one (a slot held after it parked has a lookup it must wait on).
+    slot_generation: u64,
+    /// Inner sockets bound at a publication whose replies are limited to
+    /// the allowlist ([`Policy::publish_udp_allowlisted`]).
+    strict: std::collections::BTreeSet<u64>,
 }
 
 /// What a guest connection id names: an inner connection (`2i`, or a live
@@ -199,7 +205,26 @@ impl PolicyState {
         self.outbound.remove(&inner);
         if let Some(k) = self.live_of.remove(&inner) {
             self.slots.remove(&k);
+            self.slot_generation += 1;
         }
+    }
+
+    /// Connections the policy answers for: those it opened, and those it
+    /// holds (resolving or failed).
+    fn conns_held(&self) -> usize {
+        self.outbound.len()
+            + self
+                .slots
+                .values()
+                .filter(|slot| !matches!(slot, Slot::Live(_)))
+                .count()
+    }
+
+    fn lookups(&self) -> usize {
+        self.slots
+            .values()
+            .filter(|slot| matches!(slot, Slot::Resolving(_)))
+            .count()
     }
 
     /// A datagram socket `socket` received: its source may be replied to.
@@ -240,6 +265,8 @@ struct Rules {
     allow: Vec<Pattern>,
     publish_tcp: BTreeMap<u16, Endpoint>,
     publish_udp: BTreeMap<u16, Endpoint>,
+    /// Guest UDP ports whose publication limits replies to the allowlist.
+    publish_udp_strict: std::collections::BTreeSet<u16>,
     listen_unpublished: bool,
     guest_addr: Option<String>,
 }
@@ -430,7 +457,15 @@ impl Rules {
 ///   guest port 80 → host `127.0.0.1:8080`, one host address per guest
 ///   port (publishing a port twice is `InvalidArgument`). A listen on 80
 ///   opens the inner listener at the host address, while the guest sees
-///   local port 80.
+///   local port 80. A socket bound at a publication (or passed through by
+///   `allow_unpublished`) may reply to the recent sources of what it
+///   received, beyond the allowlist — server semantics, and a reflection
+///   path for whoever can spoof a source; [`publish_udp_allowlisted`](Self::publish_udp_allowlisted)
+///   opts out.
+/// - **Budgets**: the connections the policy answers for (opened, or
+///   held while a lookup runs or after one failed) count against
+///   [`Limits::conns`], and the lookups it waits on concurrently against
+///   [`Limits::lookups`]: beyond either, a connect is `ResourceLimit`.
 /// - **Listen rules**: a listen on an unpublished port is `PermissionDenied`
 ///   unless [`allow_unpublished`](Self::allow_unpublished) (the switch side
 ///   of a [`Union`](crate::Union) allows it; an edge does not). A UDP bind
@@ -537,6 +572,13 @@ impl<N> Policy<N> {
     }
 
     /// Publish guest UDP port `guest` at host address `host`.
+    ///
+    /// A published socket is a server: it may reply to any recent source
+    /// of a datagram it received, allowlisted or not, as a published
+    /// container port does. That is a reflection path — whoever can send
+    /// to the published port can name (spoof) a source the block will
+    /// then send to. Use [`publish_udp_allowlisted`](Self::publish_udp_allowlisted)
+    /// to limit replies to the allowlist.
     pub fn publish_udp(mut self, guest: u16, host: &str) -> Result<Self, Error> {
         let host = publication(guest, host)?;
         if self.rules().publish_udp.insert(guest, host).is_some() {
@@ -545,6 +587,15 @@ impl<N> Policy<N> {
             )));
         }
         Ok(self)
+    }
+
+    /// [`publish_udp`](Self::publish_udp), with replies limited to the
+    /// allowlist: a datagram's source earns no reply the rules would not
+    /// admit as a send.
+    pub fn publish_udp_allowlisted(self, guest: u16, host: &str) -> Result<Self, Error> {
+        let mut policy = self.publish_udp(guest, host)?;
+        policy.rules().publish_udp_strict.insert(guest);
+        Ok(policy)
     }
 
     /// Whether listens and binds on unpublished ports pass through.
@@ -632,6 +683,58 @@ fn conn_path(id: u64, rest: &Path) -> Path {
 enum Lookup {
     Done(Vec<String>),
     Pending,
+}
+
+/// An advance's claim on slot `k` (marked `starting`): settled when the
+/// connect is done; dropped unsettled (the advance cancelled), it puts the
+/// slot back to resolving, or makes it live when the connection was
+/// already opened — never leaves it claimed.
+struct Claim<'a, N: DetachedStore + Clone + Sync + 'static> {
+    view: &'a View<N>,
+    /// `u64::MAX` once settled.
+    k: u64,
+    opened: Option<u64>,
+}
+
+impl<N: DetachedStore + Clone + Sync + 'static> Claim<'_, N> {
+    /// Make the slot live on the opened connection: `false` (and the
+    /// connection forgotten) when the slot was closed meanwhile.
+    fn settle(&mut self) -> bool {
+        let k = std::mem::replace(&mut self.k, u64::MAX);
+        let Some(id) = self.opened else {
+            return false;
+        };
+        self.view
+            .change_slots(|state| match state.slots.get_mut(&k) {
+                Some(slot @ Slot::Resolving(_)) => {
+                    *slot = Slot::Live(id);
+                    state.live_of.insert(id, k);
+                    true
+                }
+                _ => {
+                    state.outbound.remove(&id);
+                    false
+                }
+            })
+    }
+}
+
+impl<N: DetachedStore + Clone + Sync + 'static> Drop for Claim<'_, N> {
+    fn drop(&mut self) {
+        if self.k == u64::MAX {
+            return;
+        }
+        if self.opened.is_some() {
+            self.settle();
+            return;
+        }
+        let k = self.k;
+        self.view.change_slots(|state| {
+            if let Some(Slot::Resolving(p)) = state.slots.get_mut(&k) {
+                p.starting = false;
+            }
+        });
+    }
 }
 
 /// A policy as one operation holds it.
@@ -835,15 +938,13 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             if !ready_is_empty(&ready) {
                 return Ok(Some(ready_value(ready)));
             }
+            // Always raced with the policy's queues: an ephemeral socket
+            // bound after this parked queues there too.
             let inner = self.inner.read(&wait);
-            let filtered = !self.lock().sockets.is_empty();
-            if !filtered {
-                if inner.await?.is_none() {
-                    return Ok(None);
-                }
-                continue;
+            if first(inner, self.queue_ready(None)).await?.is_none() {
+                // The inner provider serves no lens: only the queues.
+                self.queue_ready(None).await?;
             }
-            first(inner, self.queue_ready(None)).await?;
         }
     }
 
@@ -929,28 +1030,55 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 } else {
                     "unreachable"
                 };
-                if let Some(slot @ Slot::Resolving(_)) = self.lock().slots.get_mut(&k) {
-                    *slot = Slot::Failed(Self::failed_node(&p, reason));
-                }
+                self.change_slots(|state| {
+                    if let Some(slot @ Slot::Resolving(_)) = state.slots.get_mut(&k) {
+                        *slot = Slot::Failed(Self::failed_node(&p, reason));
+                    }
+                });
                 return;
             }
         };
-        match self.lock().slots.get_mut(&k) {
-            Some(Slot::Resolving(p)) if !p.starting => p.starting = true,
-            _ => return,
+        let claimed = self.change_slots(|state| match state.slots.get_mut(&k) {
+            Some(Slot::Resolving(p)) if !p.starting => {
+                p.starting = true;
+                true
+            }
+            _ => false,
+        });
+        if !claimed {
+            return;
         }
+        // Dropped while it connects, the slot is not left claimed: it goes
+        // back to resolving (to be advanced again), or live when the
+        // connection was opened.
+        let mut claim = Claim {
+            view: self,
+            k,
+            opened: None,
+        };
         let to = Endpoint::new(addr, p.request.to.port);
         let shown = Some(p.shown.host.clone()).filter(|host| !same_host(host, &to.host));
         let opened = self.open(to, p.request.options.clone(), shown).await;
         let id = match opened {
             Ok(id) => id,
             Err(_) => {
-                if let Some(slot) = self.lock().slots.get_mut(&k) {
-                    *slot = Slot::Failed(Self::failed_node(&p, "unreachable"));
-                }
+                claim.k = u64::MAX;
+                self.change_slots(|state| {
+                    if let Some(slot) = state.slots.get_mut(&k) {
+                        *slot = Slot::Failed(Self::failed_node(&p, "unreachable"));
+                    }
+                });
                 return;
             }
         };
+        claim.opened = Some(id);
+        // Live at once, so nothing that interrupts what follows loses it.
+        let live = claim.settle();
+        if !live {
+            // Closed while it connected.
+            let _ = self.inner.write(&Kind::Conn.path(id), Value::Null).await;
+            return;
+        }
         if let Some(interest) = &p.interest {
             let _ = self
                 .inner
@@ -960,24 +1088,28 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 )
                 .await;
         }
-        let live = {
+    }
+
+    /// Change the slots, and wake a parked `tcp/ready/wait` to re-read.
+    fn change_slots<T>(&self, f: impl FnOnce(&mut PolicyState) -> T) -> T {
+        let out = {
             let mut state = self.lock();
-            match state.slots.get_mut(&k) {
-                Some(slot @ Slot::Resolving(_)) => {
-                    *slot = Slot::Live(id);
-                    state.live_of.insert(id, k);
-                    true
-                }
-                _ => {
-                    state.outbound.remove(&id);
-                    false
-                }
-            }
+            let out = f(&mut state);
+            state.slot_generation += 1;
+            out
         };
-        if !live {
-            // Closed while it connected.
-            let _ = self.inner.write(&Kind::Conn.path(id), Value::Null).await;
-        }
+        self.gate.notify();
+        out
+    }
+
+    /// Resolves once the slots change after generation `seen`.
+    fn slots_changed(&self, seen: u64) -> DetachedFuture<Option<Record>> {
+        let (gate, state) = (self.gate.clone(), self.state.clone());
+        Box::pin(async move {
+            gate.wait_until(|| (lock(&state).slot_generation != seen).then_some(()))
+                .await;
+            Ok(Some(Record::parsed(Value::Null)))
+        })
     }
 
     /// Advance every slot whose lookup is done.
@@ -1000,6 +1132,12 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
     async fn connect(&self, value: Value) -> Result<Path, Error> {
         let request = ConnectRequest::from_value(&value)?;
         let route = self.rules.route(&request.to)?;
+        if self.lock().conns_held() >= self.limits.conns {
+            return Err(Error::resource_limit(format!(
+                "connection budget of {} exhausted",
+                self.limits.conns
+            )));
+        }
         let lookup = match parse_ip(&route.target.host) {
             Some(ip) => Lookup::Done(vec![ip.to_string()]),
             None => self.probe(&route.target.host),
@@ -1022,6 +1160,12 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 }
             },
             Lookup::Pending => {
+                if self.lock().lookups() >= self.limits.lookups {
+                    return Err(Error::resource_limit(format!(
+                        "lookup budget of {} exhausted",
+                        self.limits.lookups
+                    )));
+                }
                 let p = self.resolving(request, route);
                 Ok(self.hold(Slot::Resolving(p)))
             }
@@ -1043,10 +1187,12 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
 
     /// Hold a slot; the guest's handle path.
     fn hold(&self, slot: Slot) -> Path {
-        let mut state = self.lock();
-        let k = state.next_slot;
-        state.next_slot += 1;
-        state.slots.insert(k, slot);
+        let k = self.change_slots(|state| {
+            let k = state.next_slot;
+            state.next_slot += 1;
+            state.slots.insert(k, slot);
+            k
+        });
         Kind::Conn.path(k * 2 + 1)
     }
 
@@ -1199,11 +1345,19 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
         Ok(ready)
     }
 
-    /// Park until `tcp/ready` lists something: on the inner wait, and on
-    /// the lookups of the connections the policy holds.
+    /// Park until `tcp/ready` lists something: on the inner wait, on the
+    /// lookups of the connections the policy holds, and on its slots
+    /// changing (a connect held after this parked brings a lookup to wait
+    /// on, a slot moved by another read may be listed now).
     async fn tcp_wait(&self) -> Result<Option<Value>, Error> {
         let wait = Path::parse("tcp/ready/wait").expect("valid");
+        // Whether the inner provider serves the lens: once it answers
+        // absent, it is not asked again (it would answer at once).
+        let mut inner_serves = true;
         loop {
+            // Taken before the lens is read: a change after it wakes the
+            // park below.
+            let seen = self.lock().slot_generation;
             let ready = self.tcp_lens().await?;
             if !ready_is_empty(&ready) {
                 return Ok(Some(ready_value(ready)));
@@ -1217,18 +1371,26 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                     _ => None,
                 })
                 .collect();
-            let mut futures = vec![self.inner.read(&wait)];
+            if !inner_serves && lookups.is_empty() && self.lock().slots.is_empty() {
+                return Ok(None);
+            }
+            let mut futures = vec![self.slots_changed(seen)];
             futures.extend(
                 lookups
                     .iter()
                     .map(|(_, host)| self.inner.read(&resolve_path(host, true))),
             );
+            if inner_serves {
+                futures.push(self.inner.read(&wait));
+            }
+            let inner_at = futures.len() - 1;
             match any(futures).await {
-                (0, Ok(None)) if lookups.is_empty() => return Ok(None),
-                (0, Err(e)) => return Err(e),
+                (0, _) => {}
+                (i, Ok(None)) if inner_serves && i == inner_at => inner_serves = false,
+                (i, Err(e)) if inner_serves && i == inner_at => return Err(e),
                 // The inner wait answered: re-read (a mapped lens never
                 // drops what the inner one lists, but yield in case).
-                (0, _) => yield_now().await,
+                (i, _) if inner_serves && i == inner_at => yield_now().await,
                 (i, answer) => {
                     let node = answer
                         .ok()
@@ -1257,18 +1419,29 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             Some(ConnRef::Inner(id)) => {
                 self.inner.write(&conn_path(id, &rest), value).await?;
                 if close {
-                    self.lock().forget_conn(id);
+                    self.change_slots(|state| state.forget_conn(id));
                 }
                 return Ok(path);
             }
             Some(ConnRef::Slot(k)) => k,
         };
         let sub: Vec<&str> = rest.iter().collect();
-        let mut state = self.lock();
+        self.change_slots(|state| Self::slot_write(state, k, &path, &sub, value))
+    }
+
+    /// A write to slot `k` (see [`conn_write`](Self::conn_write)).
+    fn slot_write(
+        state: &mut PolicyState,
+        k: u64,
+        path: &Path,
+        sub: &[&str],
+        value: Value,
+    ) -> Result<Path, Error> {
+        let path = path.clone();
         let Some(slot) = state.slots.get_mut(&k) else {
             return Ok(path);
         };
-        match (slot, sub.as_slice()) {
+        match (slot, sub) {
             (_, []) if value.is_null() => {
                 state.slots.remove(&k);
                 Ok(path)
@@ -1442,8 +1615,14 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 self.warm_links();
                 match self.rules.publish_udp.get(&request.port) {
                     Some(host) => {
+                        let strict = self.rules.publish_udp_strict.contains(&request.port);
                         request.port = host.port;
                         request.addr = Some(host.host.clone());
+                        let opened = self.inner.write(&path, request.to_value()).await?;
+                        if let (true, Some(id)) = (strict, Kind::Socket.id_of_path(&opened)) {
+                            self.lock().strict.insert(id);
+                        }
+                        return Ok(opened);
                     }
                     None if self.rules.listen_unpublished => {}
                     // Unpublished: an ephemeral inner port, shown to the
@@ -1476,9 +1655,11 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 // A reply to a recent source of this socket is the flow it
                 // received: admitted as it came, as a NAT keeps it.
                 let reply = socket.is_some_and(|socket| {
-                    self.lock().peers.get(&socket).is_some_and(|peers| {
-                        peers.iter().any(|peer| same_endpoint(peer, &request.to))
-                    })
+                    let state = self.lock();
+                    !state.strict.contains(&socket)
+                        && state.peers.get(&socket).is_some_and(|peers| {
+                            peers.iter().any(|peer| same_endpoint(peer, &request.to))
+                        })
                 });
                 let addr = if reply {
                     request.to.host.clone()
@@ -1527,6 +1708,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                     state.sockets.remove(&id);
                     state.socket_names.remove(&id);
                     state.peers.remove(&id);
+                    state.strict.remove(&id);
                 }
                 return Ok(written);
             }
@@ -1549,6 +1731,8 @@ impl<N: crate::Release> crate::Release for Policy<N> {
         state.outbound.clear();
         state.slots.clear();
         state.live_of.clear();
+        state.strict.clear();
+        state.slot_generation += 1;
         drop(state);
         self.gate.notify();
     }
