@@ -264,7 +264,16 @@ async fn drive(
         None => None,
     };
     let unconsumed = transcript.as_ref().and_then(BlockTranscript::unconsumed);
+    let divergence = transcript.as_ref().and_then(BlockTranscript::divergence);
     let outcome = run_namespace(ctx, block, iso, transcript, session).await;
+    // A replay that left its transcript failed, whatever the block made of
+    // the error its operation returned — a block that swallowed it and
+    // finished must not pass for a reproduction (spec 12).
+    if let Some(diverged) = divergence {
+        if let Some(message) = diverged.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Err(message);
+        }
+    }
     // A replay that ends on its own short of its transcript did not
     // reproduce the recorded run (spec 12): that is a failure, not a
     // warning. A replayed block the runtime stopped (its assembly shut

@@ -17,6 +17,19 @@ EXCLUDED_FILES=(
     "featherweight/guest"
 )
 
+# featherweight/tests/kernel.rs builds a wasm guest: the target must be
+# installed, or the tests fail. Say so up front, with the fix.
+printf "wasm32 target: "
+if command -v rustup &> /dev/null &&
+    ! rustup target list --installed | grep -qx wasm32-unknown-unknown; then
+    echo "MISSING"
+    echo ""
+    echo "featherweight's kernel tests build a guest for wasm32-unknown-unknown."
+    echo "Install it with: rustup target add wasm32-unknown-unknown"
+    exit 1
+fi
+echo "ok"
+
 printf "fmt: "
 if cargo fmt --all -- --check >/dev/null 2>&1; then
     echo "ok"

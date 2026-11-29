@@ -204,6 +204,57 @@ async fn a_replay_that_asks_a_different_question_diverges_loudly() {
     assert!(error.contains("diverged"), "{error}");
 }
 
+/// Divergence is the run's failure, not the operation's: a block that
+/// swallows the diverged error and carries on — even asking the recorded
+/// question next — still fails, with the divergence, and every operation
+/// after it fails the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tolerant_block_cannot_finish_a_diverged_replay() {
+    let (_transcripts, provider) = shared_transcripts();
+    let seen: Seen = Arc::default();
+    let runtime = probe_runtime(&seen, TranscriptMode::Record(provider.clone()));
+    run_assembly(&runtime, WIRED).await;
+
+    struct Tolerant {
+        seen: Seen,
+    }
+    impl NativeBlock for Tolerant {
+        fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+            for at in [path!("iso/time/now"), path!("iso/random/uuid")] {
+                let answer = match ns.read(&at) {
+                    Ok(_) => "ok".to_string(),
+                    Err(error) => error.to_string(),
+                };
+                self.seen.lock().unwrap().push(answer);
+            }
+            Ok(())
+        }
+    }
+    let tolerant: Seen = Arc::default();
+    let noted = tolerant.clone();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Replay(provider)),
+        "probe",
+        Arc::new(move || {
+            Box::new(Tolerant {
+                seen: noted.clone(),
+            }) as Box<dyn NativeBlock>
+        }),
+    );
+    let cell = run_assembly(&runtime, UNWIRED).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let error = cell.last_error().unwrap_or_default();
+    assert!(error.contains("replay diverged at entry 0"), "{error}");
+    let tolerant = tolerant.lock().unwrap().clone();
+    assert_eq!(tolerant.len(), 2);
+    assert!(
+        tolerant
+            .iter()
+            .all(|e| e.contains("replay diverged at entry 0")),
+        "{tolerant:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replay_that_asks_more_than_the_transcript_holds_runs_out() {
     let (_transcripts, provider) = shared_transcripts();

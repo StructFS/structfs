@@ -40,6 +40,26 @@ operations:
   `ready` event with an `error` field — the protocol error map of spec 07
   (`{type, message, retryable, ...}`) — so the Block learns the watch died.
 
+Every event a mailbox read returns — a request, a watch's `ready`, a
+signal, a timer, the shutdown Null — and every `requests/pending` drain
+is an input (spec 12): recorded as the read's answer and replayed from the
+transcript, never regenerated, so a Block that parks only on its mailbox
+replays exactly. (A guest that treated `pending` answers or watch events
+as unrecorded — zaqaru's server loop did — needs no change to its reads,
+only to that assumption: a replay hands it the recorded events in their
+recorded order, including the empty drains.)
+
+That has a cost: a drain is a transcript entry whether or not it found
+anything, so a Block that polls `pending` in a loop records one entry per
+poll and its transcript grows with compute time, not with what happened
+(the reference kernel's never-parking variant recorded about 1,400 drains,
+nearly all empty, in a few hundred milliseconds of four short clients). Drain only while there is runnable work, and park when idle:
+then drains are bounded by the work done — the reference kernel recorded
+51 drains, none empty, for 416 data reads of a connection streaming
+without pause, and none at all serving 64 bursty clients. A Block whose
+work never runs out checks `iso/shutdown/requested` in its drain rounds,
+since a drain never carries the shutdown.
+
 A Block that only serves requests ignores events with other ops. A Block
 that needs `poll` semantics has them for free: one blocking read yields
 whatever happens next. `requests/pending` returns all queued events
@@ -84,9 +104,16 @@ does all its I/O through its namespace.
                                   #   Never parks; consuming
 /iso/console/ready                # Read: park until rx would answer;
                                   #   {readable, eof}. Watchable
-/iso/console/tx                   # Write Bytes (or a string): stdout, whole.
-                                  #   Read: its description
-/iso/console/err                  # Write Bytes (or a string): stderr, whole.
+/iso/console/tx                   # Write Bytes (or a string), at most 65536:
+                                  #   stdout, whole, or unavailable beyond
+                                  #   tx/room. Read: its description
+/iso/console/tx/room              # Read: the bytes a tx write takes now;
+                                  #   never parks
+/iso/console/tx/ready             # Read: park until tx has room; {room}.
+                                  #   Watchable
+/iso/console/err                  # Write Bytes (or a string): stderr, whole,
+                                  #   after earlier stdout (up to 64 KiB
+                                  #   waiting). May park.
                                   #   Read: its description
 /iso/console/tty                  # Read: {tty, mode, rows?, cols?}
 /iso/console/tty/mode             # Read/write: "raw" | "cooked"
@@ -127,6 +154,22 @@ terminal raw and reads bytes as typed.
   that returned within 5 ms of being issued as untyped, and ends the
   input at the second such read running after an EOF (one buffered
   double press stays an EOF).
+- **Output is bounded too.** Standard output is a bounded queue the host
+  drains, shaped like a connection's transmit (spec 15): a `tx` write
+  moves the whole chunk or answers `unavailable` (`Overloaded`) and moves
+  nothing, so a slow terminal or a full pipe never parks a
+  single-threaded Block. A chunk is at most 65536 bytes (the queue's
+  size; beyond is `invalid_argument`, as it could never fit). `tx/room`
+  is what fits now; `tx/ready` parks until something does, and a watch on
+  it wakes the Block (the network's `room` and `ready/write`). Line
+  writes to `stdio/stdout` share the queue and park for room in the order
+  they came; while one waits, `tx` yields to it (`room` reads 0), so a
+  parked line is never starved. A host without a bounded output reports a
+  room that never runs out. `err` waits behind the stdout written before
+  it, up to 64 KiB of it; past that (behind a stuck stdout) it goes out
+  at once, ahead of the stdout still queued — out of order, but never
+  lost. It may park; keep it short. `tx/room` and `tx/ready` are
+  inputs (spec 12), so a replay answers the room the Block saw.
 - **Who has a terminal.** Only a Block granted the host terminal
   (`stdio: host`) has one: `tty` reads `tty: true` with its size. Every
   other Block reads `{tty: false, mode: "cooked"}` and an input at EOF

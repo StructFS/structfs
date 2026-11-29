@@ -10,8 +10,10 @@ readme = "README.md"
 keywords = ["isotope", "wasm", "runtime", "cli", "store"]
 categories = ["command-line-utilities", "wasm", "virtualization"]
 # The JS browser host, AssemblyScript SDK and Eleventy site live in this
-# directory but are not part of the CLI crate's package.
-exclude = ["host/", "sdk/", "site/"]
+# directory but are not part of the CLI crate's package. The kernel test
+# builds a workspace example (featherweight-guest's `kernel`) for wasm32,
+# which only the checkout has.
+exclude = ["host/", "sdk/", "site/", "tests/kernel.rs"]
 
 [[bin]]
 name = "fw"

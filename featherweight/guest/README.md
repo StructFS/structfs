@@ -74,6 +74,52 @@ cargo build -p featherweight-guest --features reference-guest \
 Do not enable `reference-guest` in a crate that defines its own `manifest`
 or `run`: both would export the same symbols.
 
+## Single-threaded event loops
+
+`value-codecs` also adds the primitives of a block that multiplexes many
+sources on one thread (spec 09's unified mailbox and watches, spec 15's
+readiness), in three modules:
+
+- `mailbox`: `next_event(codec)` parks on `iso/server/requests` and
+  decodes the event (`Event::Request`, `Ready`, `Timer`, `Signal`,
+  `Shutdown`; `Event::tag()` for a string tag); `pending(codec)` drains
+  `iso/server/requests/pending` without parking — drain while work is
+  runnable, park only when idle (every drain is a recorded input, empty
+  or not). A drain never carries the shutdown: ask
+  `shutdown_requested(codec)` in drain rounds. `respond_read(request, value)`,
+  `respond_write(request, path)` (the path the write resolved to: a submit
+  answers the handle it opened, `outstanding/42`) and
+  `respond_error(request, status, message)`, the error sent as the spec 07
+  type of an `sdk::status` code (`wire_type`: `PERMISSION_DENIED` travels
+  as `forbidden`; a `NOT_FOUND` names the request's path).
+- `watch`: `arm(path, &tag, codec)` arms a one-shot watch on a blocking,
+  non-consuming path (`tcp/ready/wait`, `iso/console/ready`,
+  `iso/console/tx/ready`, `iso/time/after/{ms}`), any value as its tag, and
+  returns its `iso/watches/{id}`; `cancel` cancels it.
+- `stream`: a connection's and the console's byte shape. `read` an
+  `rx/{max}` (`None` for nothing yet, empty at EOF), `write` a `tx`, read
+  its `room`, and `send(tx, room, bytes)` — the whole chunk, or, refused,
+  at most the room; it answers how much went (0 when none fit), so wait
+  on write readiness for the rest.
+
+`sdk::status::name(code)` names a status as the runtime's error labels do
+(`permission_denied`, `overloaded`); `ValueError::host_status()` gives a
+failure's status. The codec must carry bytes: declare tagged Value JSON,
+CBOR or FlexBuffers, not plain JSON.
+
+The `kernel` example is the worked loop: a TCP line server, the console
+(raw on a terminal, with its own line discipline) and a timer on one wasm
+thread — one watch each, the scheduler draining `pending` while work its
+per-round budget left is runnable and parking when idle, per-connection
+`interest` and console `tx/room` for backpressure. `featherweight`'s
+`tests/kernel.rs` builds it and runs it under the runtime and the `fw`
+binary:
+
+```bash
+cargo build -p featherweight-guest --example kernel --features value-codecs \
+    --target wasm32-unknown-unknown --release
+```
+
 The optional `state` feature adds `state::Client`, using the selected Value codec
 and the portable `structfs-state` protocol for batches, snapshots, and observation.
 State faults remain typed reply values. The host owns handles across guest traps;

@@ -30,6 +30,12 @@ scripts/release.sh --plan
 scripts/release.sh --dry-run
 ```
 
+The wasm32 target is required twice over: the archive gate builds guests
+for it, and `featherweight/tests/kernel.rs` (a checkout-only test, left out
+of the `featherweight` package) builds the guest SDK's `kernel` example for
+it inside `cargo test` — `scripts/quality_gates.sh` checks for the target
+first and names the `rustup` fix.
+
 The plan is read-only and offline. The gate runs release-driver regressions,
 formatting (including external consumers), all-feature workspace tests and Clippy,
 strict workspace docs, isolated facade feature checks, and actual extracted-archive

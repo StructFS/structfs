@@ -395,6 +395,39 @@ change observable behaviour.
   so nobody typed them.
   `StderrLog` ends its lines `\r\n` while a block holds the host
   terminal raw and stderr is a terminal.
+- featherweight-runtime: bounded console output, shaped like a
+  connection's transmit (spec 09, *Output is bounded too*): `console/tx`
+  moves a whole chunk (at most 64 KiB; larger is `InvalidArgument`) or
+  answers `Overloaded`, `console/tx/room` reads what fits and
+  `console/tx/ready` parks until there is room (watchable) — so a slow
+  stdout never parks a single-threaded block. `ConsoleOutput` is the
+  queue (`try_write`, `write_blocking`, `write_err`, `ready`, `hold`,
+  `drain`; a sink or a writer thread): `stdio/stdout` lines share it and
+  park in turn (a parked line is never starved by `tx` writes), and
+  stderr — `console/err`, `stdio/stderr` and `StderrLog` — is its own
+  lane, so it does not overtake earlier stdout; past 64 KiB of it
+  waiting behind a stuck stdout it goes straight out (out of order,
+  never lost). A panicking sink cannot wedge parked writers.
+  `Stdio::console_output` supplies it. **Breaking — embedders.**
+  `HostStdio` stdout is now asynchronous, written by one `fw-stdout`
+  thread: call `console::flush_host_output(timeout)` before the process
+  exits (`fw` does, on every exit path and on a fatal panic; `host_err`
+  writes a diagnostic in order). `ScriptedStdio::stall_output`/
+  `resume_output` script a stalled terminal. `tx/room` and `tx/ready` are
+  inputs.
+- featherweight-runtime: a replay that diverges fails its run (spec 12):
+  the first divergence is sticky — every later operation fails with it —
+  and the run ends failed with it whatever the block did with the error.
+  A transcript that runs out after the block's shutdown was requested
+  answers `Cancelled` instead, as the live run would.
+- featherweight-guest: `mailbox` (`next_event`, `pending`,
+  `shutdown_requested`, `respond_read`,
+  `respond_write`, `respond_error`, `wire_type`), `watch` (`arm`,
+  `cancel`), `stream` (`read`, `write`, `room`, `send`) and
+  `sdk::status::name`, under
+  `value-codecs`; `ValueError::host_status` and `Display`/`Error` for
+  `ValueError`. The `kernel` example is a single-threaded event loop over
+  them (a TCP line server, the console and a timer).
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),

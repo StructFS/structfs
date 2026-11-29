@@ -517,7 +517,9 @@ asked against the operation and path the transcript recorded:
   divergence is the feature; a replay that quietly goes somewhere else
   is worse than none.
 - **A transcript that runs out** while the Block still asks is the same
-  failure with the same reporting.
+  failure with the same reporting — except once the Block's shutdown has
+  been requested: the recorded run ended there, so the operation is
+  cancelled, as it would be live, and nothing has diverged.
 
 A runtime may additionally record a **digest of each write's payload**
 and check it on replay. The payload itself is an output and stays off
@@ -525,6 +527,14 @@ the transcript, but a run that writes *different data* to the recorded
 path has diverged just as surely as one that asks a different question —
 without the digest, the replay would acknowledge data the recorded world
 never saw.
+
+**A divergence fails the run, not just the operation.** The operation
+that diverged answers an error, but that error is not the verdict: a
+Block that catches it and carries on — retries, asks the recorded
+question next, exits 0 — has still left its transcript. From the first
+divergence every later operation fails with that same error, and the
+run ends failed with it, whatever the Block returned. A tolerant guest
+can never finish a desynchronized replay as a success.
 
 A replay needs no capabilities. A Block replayed from a transcript can be run
 with nothing mounted but the transcript and its observation paths — no network,
@@ -829,3 +839,16 @@ Properties that make it sound:
    stores' own descriptors, and transcription is a per-run host choice;
    `x-` extension fields carry any declarations a tool wants to keep
    beside the definition.
+
+8. **Repeated empty drains.** Every `iso/server/requests/pending` drain
+   is a recorded input, empty or not (spec 09), so a Block that polls
+   its mailbox instead of parking records a transcript that grows with
+   its compute time, not with what happened. A Block that drains only
+   while it has runnable work keeps drains bounded by that work (spec 09
+   gives the reference kernel's numbers), and that is the advice today.
+   Should the transcript format compact consecutive identical answers to
+   one read — a run-length entry — so even a polling Block's recording
+   stays proportional to events? The cost is in every consumer of line
+   indexes: seek horizons count operations, session-log entries link
+   lines, and every host's reader (the browser host's included) would
+   have to expand the runs identically.

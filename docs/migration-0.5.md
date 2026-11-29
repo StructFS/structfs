@@ -855,6 +855,9 @@ let runtime = Runtime::new(config);
 | `ErrorKind::from_wire("not_readable" / "not_writable")` → `PermissionDenied` | no longer mapped |
 | `SessionEntry::cursors_at(&entries, seq)` → `HashMap<String, u64>` | → `Result<HashMap<String, u64>, Error>`; refuses a `seq` past a gap or the end of the log |
 | reading a transcript/session log root as an array | `transcript::read_log(&store).await` (or `read_log_sync` for a synchronous store); the root is `{len, entries}` |
+| `HostStdio` wrote stdout synchronously | stdout and stderr go through one queue a `fw-stdout` thread writes, in order: call `console::flush_host_output(timeout)` before the process exits, and `console::host_err` for host diagnostics (`fw` flushes on every exit and on a fatal panic) |
+| `iso/console/tx` wrote any length, parking on a slow terminal | at most 64 KiB a write (`InvalidArgument` beyond), whole or `Overloaded`; read `tx/room`, watch `tx/ready` |
+| a diverged replay failed the operation (a block could swallow it and exit 0) | the run fails with the divergence, and every later operation fails with it |
 
 `ExecutionScope::cancel` and `AssemblyRequest::cancel` are unchanged — they
 cancel in-flight calls and own nothing to close. `AssemblyInstance` is

@@ -42,6 +42,28 @@ pub mod sdk {
         pub const OTHER: i32 = -9;
         /// The request is malformed independent of store state.
         pub const INVALID_ARGUMENT: i32 = -10;
+
+        /// A status's name, as transcripts and session logs label the
+        /// error kind (`permission_denied`, `overloaded`, ...): `ok` and
+        /// `absent` for the two successes, `unknown` for a code spec 11
+        /// does not define.
+        pub fn name(code: i32) -> &'static str {
+            match code {
+                OK => "ok",
+                ABSENT => "absent",
+                NOT_FOUND => "not_found",
+                PERMISSION_DENIED => "permission_denied",
+                CONFLICT => "conflict",
+                OVERLOADED => "overloaded",
+                DEADLINE_EXCEEDED => "deadline_exceeded",
+                CANCELLED => "cancelled",
+                INVALID_PATH => "invalid_path",
+                RESOURCE_LIMIT => "resource_limit",
+                OTHER => "other",
+                INVALID_ARGUMENT => "invalid_argument",
+                _ => "unknown",
+            }
+        }
     }
 
     /// Local value errors retain their category; the v1 ABI carries host diagnostics.
@@ -53,6 +75,32 @@ pub mod sdk {
         Protocol(String),
         Codec(structfs_serde_store::Error),
     }
+
+    #[cfg(feature = "value-codecs")]
+    impl ValueError {
+        /// The host's spec 11 status ([`status`]) when the host refused the
+        /// operation; `None` for a local protocol or codec failure.
+        pub fn host_status(&self) -> Option<i32> {
+            match self {
+                ValueError::Host(error) => Some(error.status),
+                _ => None,
+            }
+        }
+    }
+
+    #[cfg(feature = "value-codecs")]
+    impl std::fmt::Display for ValueError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self {
+                ValueError::Host(error) => error.fmt(f),
+                ValueError::Protocol(message) => write!(f, "protocol: {message}"),
+                ValueError::Codec(error) => write!(f, "codec: {error}"),
+            }
+        }
+    }
+
+    #[cfg(feature = "value-codecs")]
+    impl std::error::Error for ValueError {}
 
     /// Side-effect-free capability discovery; declarations do not grant authority.
     #[cfg(feature = "state")]
@@ -331,6 +379,13 @@ mod reference {
     }
 }
 
+#[cfg(feature = "value-codecs")]
+pub mod mailbox;
+#[cfg(feature = "value-codecs")]
+pub mod stream;
+#[cfg(feature = "value-codecs")]
+pub mod watch;
+
 /// Typed revisioned-state client for the guest ABI.
 #[cfg(feature = "state")]
 pub mod state;
@@ -380,5 +435,30 @@ mod codec_diagnostic_tests {
             [-1, -2, -3, -4, -5, -6, -7, -8, -9, -10]
         );
         assert_eq!((OK, ABSENT), (0, 1));
+    }
+
+    /// The names are the runtime's error labels (`ErrorKind::label`).
+    #[test]
+    fn status_names_are_the_error_labels() {
+        use super::sdk::status::*;
+        let names: Vec<&str> = (-11..=1).map(name).collect();
+        assert_eq!(
+            names,
+            [
+                "unknown",
+                "invalid_argument",
+                "other",
+                "resource_limit",
+                "invalid_path",
+                "cancelled",
+                "deadline_exceeded",
+                "overloaded",
+                "conflict",
+                "permission_denied",
+                "not_found",
+                "ok",
+                "absent"
+            ]
+        );
     }
 }

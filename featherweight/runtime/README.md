@@ -169,6 +169,14 @@ The synchronous `Namespace` `Reader`/`Writer` facade exists for native
 blocks, which run on the blocking pool. Providers remain responsible for
 their I/O cancellation and deadlines.
 
+`HostStdio` output is asynchronous: blocks' stdout (`iso/console/tx`,
+`iso/stdio/stdout`) and stderr (`iso/console/err`, `stdio/stderr`,
+`StderrLog`) go through one bounded queue written by a `fw-stdout` thread,
+in order. An embedder whose blocks write to the host's terminal calls
+`console::flush_host_output(timeout)` before its process exits (and
+`console::host_err` for its own diagnostics, so they keep their place);
+`restore_host_terminal_on_fatal_panic` flushes too.
+
 Core-binding transfers validate memory ranges before copying and reject
 individual payloads larger than 64 MiB. This is a host transfer limit, not
 a limit on guest memory or provider-side encoding allocations.
