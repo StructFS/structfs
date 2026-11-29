@@ -572,40 +572,82 @@ pub(crate) fn host_console() -> Arc<Console> {
             let terminal = host::stdin_is_terminal();
             let _ = std::thread::Builder::new()
                 .name("fw-stdin".into())
-                .spawn(move || pump(&pumped, &mut std::io::stdin(), terminal));
+                .spawn(move || {
+                    let tty = terminal.then(|| TtySource {
+                        now: Box::new(std::time::Instant::now),
+                        still_terminal: Box::new(host::stdin_is_terminal),
+                    });
+                    pump(&pumped, &mut std::io::stdin(), tty)
+                });
         });
         console
     })
     .clone()
 }
 
+/// A 0-byte read from a terminal that returned within this long of being
+/// issued did not wait for anyone to type: a human's Ctrl-D blocks the
+/// read until it is pressed, a hung-up terminal answers at once.
+pub const HANGUP_WINDOW: Duration = Duration::from_millis(5);
+
+/// What the pump needs, for a source that is a terminal, to tell an EOF
+/// someone typed from a terminal that hung up.
+pub(crate) struct TtySource {
+    /// The clock reads are timed by.
+    pub(crate) now: Box<dyn FnMut() -> std::time::Instant + Send>,
+    /// Whether the source is still a terminal.
+    pub(crate) still_terminal: Box<dyn Fn() -> bool + Send>,
+}
+
 /// Read `source` into `console`, never holding more than the queue's room:
-/// while the queue is full, nothing is read. A source that is a terminal
-/// reads 0 for each EOF typed and then reads on, so each is a one-shot EOF
-/// (and the pump waits for it to be read before reading again) — but two
-/// 0-byte reads with nothing between end the input for good: a terminal
-/// that hung up reads 0 forever, and a block that reads on past EOF must
-/// not spin on it. Any other source's EOF, or a read error (a hung-up
-/// terminal's `EIO`), ends the input.
-fn pump(console: &Console, source: &mut impl std::io::Read, terminal: bool) {
+/// while the queue is full, nothing is read.
+///
+/// A source that is a terminal (`tty`) reads 0 for each EOF typed and then
+/// reads on, so each is a one-shot EOF, and the pump waits for it to be
+/// read before reading again — Ctrl-D pressed any number of times, a beat
+/// apart, is that many EOFs. A hung-up terminal reads 0 forever, though,
+/// and a block that reads on past EOF must not spin on it: the input ends
+/// for good when the source is no longer a terminal, or when two 0-byte
+/// reads running, after an EOF already delivered, each returned within
+/// [`HANGUP_WINDOW`] (nobody typed them; Ctrl-D pressed twice in quick
+/// succession, buffered, gives one such read, which is still an EOF). Any
+/// other source's EOF, or a read error (a hung-up terminal's `EIO`), ends
+/// the input.
+fn pump(console: &Console, source: &mut impl std::io::Read, mut tty: Option<TtySource>) {
     let mut buf = vec![0u8; 4096];
     let mut after_eof = false;
+    let mut unblocked = 0;
     // Ended by someone else: nothing more is wanted.
     while let Some(room) = console.wait_for_room() {
         let want = room.min(buf.len());
-        match source.read(&mut buf[..want]) {
-            Ok(0) if terminal && !after_eof => {
+        let started = tty.as_mut().map(|tty| (tty.now)());
+        let read = source.read(&mut buf[..want]);
+        match (read, tty.as_mut()) {
+            (Ok(0), Some(tty)) => {
+                if !(tty.still_terminal)() {
+                    break;
+                }
+                let took = started.map(|at| (tty.now)().saturating_duration_since(at));
+                if after_eof && took.is_some_and(|took| took < HANGUP_WINDOW) {
+                    unblocked += 1;
+                    if unblocked >= 2 {
+                        break;
+                    }
+                } else {
+                    unblocked = 0;
+                }
                 after_eof = true;
                 console.push_eof();
                 console.wait_for_eof_read();
             }
-            Ok(0) => break,
-            Ok(n) => {
+            (Ok(0), None) => break,
+            (Ok(n), _) => {
                 after_eof = false;
+                unblocked = 0;
                 console.push(&buf[..n]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            (Err(e), _) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            (Err(_), _) => break,
         }
     }
     console.finish();
@@ -908,7 +950,7 @@ mod tests {
                 pump(
                     &console,
                     &mut std::io::Cursor::new(b"abcdefgh".to_vec()),
-                    false,
+                    None,
                 )
             })
         };
@@ -929,37 +971,142 @@ mod tests {
 
     /// A terminal's reads: a line, an EOF (Ctrl-D), another line, EOF, and
     /// then a failure (the terminal went away).
-    struct Typed(Vec<&'static [u8]>);
+    /// Each read answers the next chunk after blocking for its duration on
+    /// a virtual clock, the one its [`TtySource`] times reads by.
+    struct Typed {
+        chunks: Vec<(&'static [u8], Duration)>,
+        clock: Arc<Mutex<std::time::Instant>>,
+    }
+
+    /// A pause a human makes: long past [`HANGUP_WINDOW`].
+    const TYPED: Duration = Duration::from_secs(1);
+    /// A read that did not block.
+    const AT_ONCE: Duration = Duration::from_micros(10);
+
+    /// A terminal source reading `chunks`, still a terminal while
+    /// `terminal` says so.
+    fn typed(
+        chunks: Vec<(&'static [u8], Duration)>,
+        terminal: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (Typed, TtySource) {
+        let clock = Arc::new(Mutex::new(std::time::Instant::now()));
+        let now = clock.clone();
+        let tty = TtySource {
+            now: Box::new(move || *now.lock().unwrap()),
+            still_terminal: Box::new(move || terminal.load(std::sync::atomic::Ordering::SeqCst)),
+        };
+        (Typed { chunks, clock }, tty)
+    }
+
+    /// Chunks a human typed, a beat apart.
+    fn human(chunks: Vec<&'static [u8]>) -> (Typed, TtySource) {
+        typed(
+            chunks.into_iter().map(|c| (c, TYPED)).collect(),
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        )
+    }
 
     impl std::io::Read for Typed {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            if self.0.is_empty() {
+            if self.chunks.is_empty() {
                 return Err(std::io::ErrorKind::BrokenPipe.into());
             }
-            let chunk = self.0.remove(0);
+            let (chunk, blocked) = self.chunks.remove(0);
+            *self.clock.lock().unwrap() += blocked;
             buf[..chunk.len()].copy_from_slice(chunk);
             Ok(chunk.len())
         }
     }
 
+    /// Pump `source` on a thread; the handle to join.
+    fn pumping(
+        console: &Arc<Console>,
+        (mut source, tty): (Typed, TtySource),
+    ) -> std::thread::JoinHandle<()> {
+        let console = console.clone();
+        std::thread::spawn(move || pump(&console, &mut source, Some(tty)))
+    }
+
+    /// Ctrl-D pressed twice, and again after a buffered double press: every
+    /// one is an EOF, and input goes on after them.
+    #[test]
+    fn ctrl_d_pressed_repeatedly_never_ends_stdin() {
+        let console = Arc::new(Console::new(64, None));
+        let (source, tty) = typed(
+            vec![
+                (b"a\n", TYPED),
+                (b"", TYPED),
+                (b"", TYPED),
+                // Pressed twice quickly: the second was buffered.
+                (b"", TYPED),
+                (b"", AT_ONCE),
+                (b"b\n", TYPED),
+            ],
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let pump = pumping(&console, (source, tty));
+        let lines: Vec<_> = (0..7).map(|_| console.read_line_blocking()).collect();
+        pump.join().unwrap();
+        assert_eq!(
+            lines,
+            [
+                Some("a".to_string()),
+                None,
+                None,
+                None,
+                None,
+                Some("b".to_string()),
+                // The source then failed: ended for good.
+                None,
+            ]
+        );
+    }
+
+    /// A hung-up terminal answers 0 at once, read after read: two such
+    /// reads past an EOF end the input, and nothing after is read.
+    #[test]
+    fn a_terminal_answering_eof_without_blocking_has_hung_up() {
+        let console = Arc::new(Console::new(64, None));
+        let (source, tty) = typed(
+            vec![
+                (b"a", TYPED),
+                (b"", AT_ONCE),
+                (b"", AT_ONCE),
+                (b"", AT_ONCE),
+                (b"never", TYPED),
+            ],
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        let pump = pumping(&console, (source, tty));
+        assert_eq!(console.read_line_blocking().as_deref(), Some("a"));
+        assert_eq!(console.read_line_blocking(), None);
+        assert_eq!(console.read_line_blocking(), None);
+        pump.join().unwrap();
+        for _ in 0..3 {
+            assert_eq!(console.try_read(8), Some(Vec::new()));
+        }
+    }
+
+    /// A source that is no longer a terminal ends at its next EOF.
+    #[test]
+    fn an_eof_from_what_is_no_longer_a_terminal_is_final() {
+        let console = Arc::new(Console::new(64, None));
+        let terminal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (source, tty) = typed(vec![(b"", TYPED), (b"never", TYPED)], terminal);
+        pumping(&console, (source, tty)).join().unwrap();
+        assert_eq!(console.try_read(8), Some(Vec::new()));
+        assert_eq!(console.try_read(8), Some(Vec::new()));
+    }
+
     #[test]
     fn a_terminals_eof_is_one_shot_and_the_pump_reads_on() {
         let console = Arc::new(Console::new(64, None));
-        let pumping = {
-            let console = console.clone();
-            std::thread::spawn(move || {
-                pump(
-                    &console,
-                    &mut Typed(vec![b"one\n", b"", b"two\n", b""]),
-                    true,
-                )
-            })
-        };
+        let pump = pumping(&console, human(vec![b"one\n", b"", b"two\n", b""]));
         let mut lines = Vec::new();
         while lines.len() < 5 {
             lines.push(console.read_line_blocking());
         }
-        pumping.join().unwrap();
+        pump.join().unwrap();
         assert_eq!(
             lines,
             [
@@ -992,13 +1139,13 @@ mod tests {
     fn a_read_error_ends_the_input_and_an_interruption_does_not() {
         let console = Console::new(4, None);
         let mut source = Flaky(0);
-        pump(&console, &mut source, false);
+        pump(&console, &mut source, None);
         assert_eq!(source.0, 2);
         assert_eq!(console.try_read(1), Some(Vec::new()));
         // An ended queue wants nothing more.
         assert_eq!(console.wait_for_room(), None);
         console.wait_for_eof_read();
-        pump(&console, &mut std::io::Cursor::new(b"late".to_vec()), false);
+        pump(&console, &mut std::io::Cursor::new(b"late".to_vec()), None);
         assert_eq!(console.try_read(4), Some(Vec::new()));
     }
 
@@ -1160,25 +1307,6 @@ mod tests {
         assert!(panic_on("hook-test-after"));
         assert_eq!(restored.load(Ordering::SeqCst), 1);
         assert_eq!(reported.load(Ordering::SeqCst), 2);
-    }
-
-    /// Two EOFs read with nothing between end a terminal's input for good
-    /// (a hung-up terminal reads 0 forever); what follows is never read.
-    #[test]
-    fn a_terminal_reading_eof_twice_running_has_hung_up() {
-        let console = Arc::new(Console::new(64, None));
-        let pumping = {
-            let console = console.clone();
-            std::thread::spawn(move || {
-                pump(&console, &mut Typed(vec![b"a", b"", b"", b"never"]), true)
-            })
-        };
-        assert_eq!(console.read_line_blocking().as_deref(), Some("a"));
-        assert_eq!(console.read_line_blocking(), None);
-        pumping.join().unwrap();
-        for _ in 0..3 {
-            assert_eq!(console.try_read(8), Some(Vec::new()));
-        }
     }
 
     #[test]

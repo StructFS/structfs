@@ -388,8 +388,11 @@ change observable behaviour.
   hook that restores it only for a panic the predicate says ends the
   process, never for one a block's run catches — `fw` passes
   `panic_ends_process` (the main thread's), as its blocks run only on
-  runtime workers. Two terminal EOFs read with nothing between (a
-  hung-up terminal), or a read error, end the host input for good.
+  runtime workers. Ctrl-D pressed repeatedly stays that many one-shot
+  EOFs; the host input ends for good on a read error, when stdin is no
+  longer a terminal, or on a hang-up — two 0-byte reads running, past an
+  EOF, that each returned within `HANGUP_WINDOW` (5 ms) of being issued,
+  so nobody typed them.
   `StderrLog` ends its lines `\r\n` while a block holds the host
   terminal raw and stderr is a terminal.
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and

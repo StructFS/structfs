@@ -118,9 +118,15 @@ terminal raw and reads bytes as typed.
   queue where it was typed, the next read — a byte read's empty answer or
   a line read's end of input — consumes it, and input typed afterwards
   reads after it. Bytes typed before it on the same line are a read (or
-  line) of their own. Two EOFs with nothing between, or a read error,
-  end a terminal's input for good: a hung-up terminal reads EOF forever,
-  and a Block that reads on past EOF must not spin on it.
+  line) of their own. Ctrl-D pressed any number of times is that many
+  EOFs (an EOF to a child, then one to the shell reading next). A
+  hung-up terminal reads EOF forever, though, and a Block that reads on
+  past EOF must not spin on it: a host ends a terminal's input for good
+  when stdin is no longer a terminal, on a read error (`EIO`), or when
+  EOFs arrive without anyone typing them — `fw` counts a 0-byte read
+  that returned within 5 ms of being issued as untyped, and ends the
+  input at the second such read running after an EOF (one buffered
+  double press stays an EOF).
 - **Who has a terminal.** Only a Block granted the host terminal
   (`stdio: host`) has one: `tty` reads `tty: true` with its size. Every
   other Block reads `{tty: false, mode: "cooked"}` and an input at EOF
