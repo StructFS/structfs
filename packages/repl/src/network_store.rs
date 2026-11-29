@@ -39,16 +39,17 @@
 //!
 //! The providers are [`DetachedStore`]s; this store drives each operation
 //! to completion on the calling thread (`structfs_net::block_on` parks the
-//! thread). So, like the background HTTP broker, it must not be driven —
-//! nor an edge mount dropped — from inside an async executor: `block_on`
-//! would park one of its workers. Unmounting releases the view: its
-//! listeners, connections and sockets close, connections get a bounded
-//! chance to drain ([`UNMOUNT_DRAIN`]), and the socket tasks are shut down,
-//! so host ports are free when the unmount returns.
+//! thread). So, like the background HTTP broker, it must not be driven
+//! from inside an async executor: `block_on` would park one of its
+//! workers. Unmounting releases the view: its listeners, connections and
+//! sockets close, the socket tasks get at most [`UNMOUNT_DRAIN`] in all to
+//! finish (connections drain) and are then shut down, so host ports are
+//! free when the unmount returns. Dropped inside an async context, it
+//! shuts down without waiting instead.
 
 use std::collections::BTreeMap;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use structfs_core_store::{DetachedStore, Error, Path, Reader, Record, Writer};
@@ -88,8 +89,10 @@ pub struct NetworkConfig {
 /// How long an edge operation blocks the REPL by default: 30 seconds.
 pub const DEFAULT_WAIT_MS: u64 = 30_000;
 
-/// How long unmounting an edge waits for its released connections to
-/// drain and its socket tasks to stop.
+/// How long unmounting an edge waits, in all, for its released
+/// connections to drain and its socket tasks to stop. Dropped inside an
+/// async context it does not wait (blocking there would panic); the
+/// ports close when the tasks are gone.
 pub const UNMOUNT_DRAIN: Duration = Duration::from_secs(1);
 
 /// A published port: a listen on guest TCP port `guest` opens on the host
@@ -313,17 +316,26 @@ impl Drop for NetworkStore {
         // Close every handle, give the socket tasks a bounded chance to
         // finish (listeners close at once; connections drain), then shut
         // the rest down, so host ports are free once the unmount returns.
+        // The whole wait is at most UNMOUNT_DRAIN.
         self.view.release();
-        if let Driver::Edge { runtime, .. } = &mut self.driver {
-            if let Some(runtime) = runtime.take() {
-                let deadline = std::time::Instant::now() + UNMOUNT_DRAIN;
-                let metrics = runtime.metrics();
-                while metrics.num_alive_tasks() > 0 && std::time::Instant::now() < deadline {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                runtime.shutdown_timeout(UNMOUNT_DRAIN);
-            }
+        let Driver::Edge { runtime, .. } = &mut self.driver else {
+            return;
+        };
+        let Some(runtime) = runtime.take() else {
+            return;
+        };
+        if tokio::runtime::Handle::try_current().is_ok() {
+            // Inside an async context a blocking shutdown would panic;
+            // stop without waiting (ports close when the tasks are gone).
+            runtime.shutdown_background();
+            return;
         }
+        let deadline = Instant::now() + UNMOUNT_DRAIN;
+        let metrics = runtime.metrics();
+        while metrics.num_alive_tasks() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        runtime.shutdown_timeout(deadline.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -473,6 +485,15 @@ mod tests {
     }
 
     #[test]
+    fn an_edge_dropped_inside_an_async_context_does_not_panic() {
+        let net = NetworkStore::new(&NetworkConfig::edge()).unwrap();
+        let outer = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        outer.block_on(async move { drop(net) });
+    }
+
+    #[test]
     fn a_wait_ms_is_edge_only_and_positive() {
         for config in [
             NetworkConfig::memory().wait_ms(10),
@@ -555,12 +576,25 @@ mod tests {
         let _client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
         read(&mut net, &listener.join(&path!("ready"))).unwrap();
         assert!(read(&mut net, &listener.join(&path!("accept"))).is_some());
+        // Keep the runtime's one worker busy, so the listener task cannot
+        // close its socket until it is free: only a Drop that waits for the
+        // tasks frees the port before it returns.
+        let Driver::Edge {
+            runtime: Some(runtime),
+            ..
+        } = &net.driver
+        else {
+            panic!("an edge mount owns its runtime");
+        };
+        runtime.spawn(async { std::thread::sleep(Duration::from_millis(300)) });
+        std::thread::sleep(Duration::from_millis(50));
         let started = std::time::Instant::now();
         drop(net);
+        let elapsed = started.elapsed();
+        // The whole unmount stays within the drain bound (plus scheduling).
         assert!(
-            started.elapsed() <= UNMOUNT_DRAIN * 3,
-            "{:?}",
-            started.elapsed()
+            elapsed <= UNMOUNT_DRAIN + Duration::from_millis(250),
+            "{elapsed:?}"
         );
 
         let mut again = NetworkStore::new(&config).unwrap();

@@ -140,8 +140,8 @@ matches a loopback or unspecified name or literal (`localhost`,
 `localtest.me:443` reach the host's `127.0.0.1:443`. The REPL edge keeps
 the host's loopback reachable (the REPL user is the host); an edge mount,
 and so `with_network(true)` in a confined REPL, grants that too.
-Unmounting closes every handle, gives connections a bounded drain
-(1 s), and returns with host ports free.
+Unmounting closes every handle, waits at most 1 s in all for connections
+to drain and the socket tasks to stop, and returns with host ports free.
 
 ```bash
 > write /ctx/mounts/net {"type": "network"}
@@ -156,9 +156,12 @@ Unmounting closes every handle, gives connections a bounded drain
 
 `*@s` dereferences the Reference `accept` returned. A Reference is
 relative to the store that minted it, so a register captured from a read
-remembers the mount it was read from and `*@reg` rebases the Reference's
-`path` there (`/net/tcp/conns/1`); a Reference written into a register by
-hand is relative to the root. String registers name the path as written.
+remembers the path it was read from and `*@reg` rebases the Reference's
+`path` on that store's mount (`/net/tcp/conns/1`). The overlay's own
+links (a listing's entry for a mount or help topic beneath it, read out
+of a captured listing with `@t read @l/odd`) and References written by
+hand are relative to the root; `write @b @a` keeps `@a`'s origin. String
+registers name the path as written.
 
 ## Examples
 

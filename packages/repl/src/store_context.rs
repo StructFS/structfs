@@ -207,12 +207,23 @@ pub struct StoreContext<F: StoreFactory = CoreReplStoreFactory> {
     help_state: Option<HelpStoreHandle>,
     /// Problems met while setting up, for the caller to report.
     warnings: Vec<String>,
-    /// For registers captured from a read: the mount point of the store
-    /// the value came from, keyed by the register's store component. A
-    /// Reference is relative to the root of the store that minted it, so
-    /// dereferencing one rebases it here. Any other write to the register
+    /// For registers captured from a read: where the value came from,
+    /// keyed by the register's store component. A Reference is relative to
+    /// the root of the store that minted it, so dereferencing one rebases
+    /// it on that store's mount point. Any other write to the register
     /// forgets the entry.
-    register_bases: BTreeMap<String, Path>,
+    register_sources: BTreeMap<String, RegisterSource>,
+}
+
+/// Where a register's value was read from.
+#[derive(Debug, Clone)]
+struct RegisterSource {
+    /// The path read (for a read inside a register, the path the value
+    /// would have had: its register's source joined with the rest).
+    path: Path,
+    /// The value is a link the mount overlay minted in a listing (a mount
+    /// point or redirect beneath the path read), so it is root-relative.
+    overlay_link: bool,
 }
 
 impl StoreContext<CoreReplStoreFactory> {
@@ -344,7 +355,7 @@ impl<F: StoreFactory> StoreContext<F> {
             current_path: path!(""),
             help_state: None,
             warnings: Vec::new(),
-            register_bases: BTreeMap::new(),
+            register_sources: BTreeMap::new(),
         }
     }
 
@@ -480,21 +491,69 @@ impl<F: StoreFactory> StoreContext<F> {
         self.read_register(&format!("@{name}"))
     }
 
-    /// Store `value`, read from `source`, in a register, remembering the
-    /// mount point of the store that served `source` so a Reference in it
-    /// dereferences correctly ([`dereference`](Self::dereference)).
+    /// Store `value`, read from `source`, in a register, remembering where
+    /// it came from so a Reference in it dereferences correctly
+    /// ([`dereference`](Self::dereference)).
     pub fn set_register_from(
         &mut self,
         name: &str,
         value: Value,
         source: &Path,
     ) -> Result<(), ContextError> {
-        let base = self.minting_root(source);
-        self.set_register(name, value)?;
-        if let Some(key) = register_key(&register_store_path(&format!("@{name}"))?) {
-            self.register_bases.insert(key, base);
+        let register = register_store_path(&format!("@{name}"))?;
+        self.write_from(&register, value, source).map(|_| ())
+    }
+
+    /// [`write`](Self::write) `value`, read from `source`, to `path`. When
+    /// `path` is a whole register, it remembers where the value came from
+    /// (`source` inside another register carries that register's origin),
+    /// as [`set_register_from`](Self::set_register_from) does.
+    pub fn write_from(
+        &mut self,
+        path: &Path,
+        value: Value,
+        source: &Path,
+    ) -> Result<Path, ContextError> {
+        let origin = self.source_of(source);
+        let written = self.write(path, value)?;
+        let whole_register = path.len() == registers_root().len() + 1;
+        if let (true, Some(key), Some(origin)) = (whole_register, register_key(path), origin) {
+            self.register_sources.insert(key, origin);
         }
-        Ok(())
+        Ok(written)
+    }
+
+    /// Where a value read at `read` came from: the path itself, or, inside
+    /// a register, that register's source joined with the rest — marked
+    /// an overlay link when the rest lands on a mount point or redirect
+    /// beneath the source (the overlay lists those as root-relative
+    /// links). `None` inside a register with no recorded source.
+    fn source_of(&self, read: &Path) -> Option<RegisterSource> {
+        let Some(key) = register_key(read) else {
+            return Some(RegisterSource {
+                path: read.clone(),
+                overlay_link: false,
+            });
+        };
+        let origin = self.register_sources.get(&key)?;
+        let rest = read.slice(registers_root().len() + 1, read.len());
+        let path = origin.path.join(&rest);
+        let overlay_link = origin.overlay_link || (!rest.is_empty() && self.is_route(&path));
+        Some(RegisterSource { path, overlay_link })
+    }
+
+    /// Whether the mount overlay routes `path` itself: a mount point or a
+    /// redirect's source.
+    fn is_route(&self, path: &Path) -> bool {
+        self.store
+            .list_mounts()
+            .iter()
+            .any(|(name, _)| Path::parse(name).is_ok_and(|mount| &mount == path))
+            || self
+                .store
+                .list_redirects()
+                .iter()
+                .any(|(from, _, _)| from == path)
     }
 
     /// The path a register's value names, as `*@name` uses it: a string is
@@ -511,24 +570,18 @@ impl<F: StoreFactory> StoreContext<F> {
             .ok()
             .as_ref()
             .and_then(register_key)
-            .and_then(|key| self.register_bases.get(&key).cloned())
+            .and_then(|key| self.register_sources.get(&key))
+            .filter(|origin| !origin.overlay_link)
+            .map(|origin| self.minting_root(&origin.path))
             .unwrap_or_else(|| path!(""));
         Some(format!("/{}", base.join(&target)))
     }
 
     /// The mount point of the store that serves `path`: the longest
     /// mounted prefix, after following a docs redirect (`ctx/help/x` reads
-    /// the docs of the store at `x`). A register's own base when `path` is
-    /// in a captured register; the root when no mount covers it (the
-    /// overlay's own listings are root-relative).
+    /// the docs of the store at `x`); the root when no mount covers it
+    /// (the overlay's own listings are root-relative).
     fn minting_root(&self, path: &Path) -> Path {
-        if let Some(key) = register_key(path) {
-            return self
-                .register_bases
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(|| path!(""));
-        }
         let mut path = path.clone();
         for (from, to, _) in self.store.list_redirects() {
             if path.has_prefix(&from) {
@@ -627,9 +680,9 @@ impl<F: StoreFactory> StoreContext<F> {
         let written = self.store.write(path, Record::parsed(value))?;
         // A register rewritten any other way no longer holds what was read.
         if path == &registers_root() {
-            self.register_bases.clear();
+            self.register_sources.clear();
         } else if let Some(key) = register_key(path) {
-            self.register_bases.remove(&key);
+            self.register_sources.remove(&key);
         }
         if let Some(name) = mount_name {
             if unmounting {

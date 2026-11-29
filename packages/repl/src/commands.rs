@@ -408,6 +408,12 @@ fn cmd_write<F: StoreFactory>(args: &str, ctx: &mut StoreContext<F>) -> CommandR
         Err(e) => return CommandResult::Error(e),
     };
 
+    // A register's value keeps the register's origin, so a Reference in
+    // it still dereferences from the store it was read from.
+    let source = value_str
+        .starts_with('@')
+        .then(|| register_store_path(&value_str).ok())
+        .flatten();
     // Get the value - either from JSON or from a register
     let value: Value = if let Some(register_name) = value_str.strip_prefix('@') {
         match ctx.read_register(&value_str) {
@@ -427,7 +433,11 @@ fn cmd_write<F: StoreFactory>(args: &str, ctx: &mut StoreContext<F>) -> CommandR
         }
     };
 
-    match ctx.write(&arg.path, value) {
+    let written = match &source {
+        Some(source) => ctx.write_from(&arg.path, value, source),
+        None => ctx.write(&arg.path, value),
+    };
+    match written {
         Ok(result_path) => {
             // OverlayStore already returns the full path with mount prefix
             let path_string = format_path(&result_path);

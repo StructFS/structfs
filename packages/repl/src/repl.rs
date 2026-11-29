@@ -335,6 +335,49 @@ mod tests {
     }
 
     #[test]
+    fn overlay_links_and_copied_registers_dereference_to_their_targets() {
+        let mut core = ReplCore::new();
+        let mut host = TestHost::new();
+        host.queue_inputs([
+            // `data/odd` first: once `data` is mounted, `ctx/mounts/data/odd`
+            // addresses its config.
+            "write /ctx/mounts/data/odd {\"type\": \"memory\"}",
+            "write /ctx/mounts/data {\"type\": \"memory\"}",
+            "write /data/odd/marker \"in-odd\"",
+            // The overlay lists the mount beneath /data as a root-relative
+            // link, not one relative to the store at /data.
+            "@l read /data",
+            "@t read @l/odd",
+            "read *@t/marker",
+            // Help topics are overlay links too.
+            "write /ctx/mounts/net {\"type\": \"network\"}",
+            "@hl read /ctx/help",
+            "@ht read @hl/net",
+            "read *@ht/title",
+            // A copied register keeps its origin.
+            "@ln write /net/tcp/listen {\"port\": 7}",
+            "write /net/tcp/connect {\"to\": \"127.0.0.1:7\"}",
+            "@a read *@ln/accept",
+            "write @b @a",
+            "read *@b/state",
+            "exit",
+        ]);
+        assert_eq!(core.run(&mut host).unwrap(), ExitReason::UserExit);
+        assert!(host.errors().is_empty(), "{:?}", host.errors());
+        let normal: Vec<String> = host
+            .output_with_style(crate::io::OutputStyle::Normal)
+            .into_iter()
+            .map(crate::commands::strip_ansi_codes)
+            .collect();
+        for expected in ["\"in-odd\"", "\"structfs.network\"", "\"open\""] {
+            assert!(
+                normal.iter().any(|line| line.trim() == expected),
+                "{expected}: {normal:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_hand_written_reference_dereferences_from_the_root() {
         let mut core = ReplCore::new();
         let mut host = TestHost::new();
