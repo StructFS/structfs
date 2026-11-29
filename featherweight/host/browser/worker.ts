@@ -51,6 +51,10 @@ export interface WorkerInit {
   /// The network profile is granted: the ring its answers arrive on
   /// (net-client.ts); operations go to the main thread as `net` messages.
   net?: SharedArrayBuffer;
+  /// With `net`: a port straight to the network's own worker, when it
+  /// lives in one (net-worker.ts); otherwise requests go via the main
+  /// thread.
+  netPort?: { postMessage(message: unknown): void };
   /// With `record`: keep effect payloads; the recorded line format.
   recordEffects?: boolean;
   format?: LineFormat;
@@ -120,11 +124,19 @@ onMessage(async (init) => {
     if (init.recordEffects !== undefined) config.recordEffects = init.recordEffects;
     if (init.format !== undefined) config.format = init.format;
     if (init.net !== undefined) {
-      const send = (request: NetRequest): void => post({ type: "net", request });
+      // Requests go straight to the network's thread when it has a port
+      // of its own (a network worker), else through the main thread.
+      const port = init.netPort;
+      const send = (request: NetRequest): void =>
+        port === undefined ? post({ type: "net", request }) : port.postMessage(request);
+      const client = new NetClient(new ByteRing(init.net), send);
       config.network = {
-        store: new NetClient(new ByteRing(init.net), send),
+        store: client,
         watch: (id, path, at) => send({ type: "watch", id, path, at }),
         unwatch: (id) => send({ type: "unwatch", id }),
+        replayedRead: (path, found) => client.replayedRead(path, found),
+        replayedWrite: (path, data, written) => client.replayedWrite(path, data, written),
+        resume: () => client.resume(),
       };
     }
     const { iso, store, recording, replaying } = createBlockStore(config);

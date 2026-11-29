@@ -383,6 +383,27 @@ export class IsoStore implements HostStore {
     return `iso/watches/${id}`;
   }
 
+  /// A seek's handoff: re-arm the watches its prefix left armed, under the
+  /// ids the block holds (spec 12, *Seek*) — a timer target for its full
+  /// span again, a granted store's judged by the pinned descriptors (one
+  /// no longer watchable is dropped). New ids count past them.
+  rearm(watches: ReadonlyMap<number, { path: string; tag: unknown }>): void {
+    for (const [id, { path, tag }] of watches) {
+      this.nextWatch = Math.max(this.nextWatch, id + 1);
+      const parts = path.split("/");
+      if (parts[0] === "iso") {
+        const ms = /^iso\/time\/after\/(\d+)$/.exec(path)?.[1];
+        if (ms === undefined || BigInt(ms) > MAX_AFTER_MS) continue;
+        this.watches.set(id, { path, tag, deadline: performance.now() + Number(ms) });
+        continue;
+      }
+      const described = this.watchRoute?.lens.describe(path);
+      if (described?.kind !== "found" || unwatchable(described.descriptor) !== undefined) continue;
+      this.watches.set(id, { path, tag });
+      this.watchRoute?.arm(id, path);
+    }
+  }
+
   /// The armed timed watch due first, if any.
   private nextDue(): [number, ArmedWatch & { deadline: number }] | undefined {
     let first: [number, ArmedWatch & { deadline: number }] | undefined;

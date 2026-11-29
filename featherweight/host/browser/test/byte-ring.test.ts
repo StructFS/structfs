@@ -12,15 +12,15 @@ import { JsonFloat, RawJson, StoreError } from "../structfs-host.ts";
 const bytes = (...values: number[]): Uint8Array => Uint8Array.from(values);
 
 test("a ring takes what fits, never more, and wraps", () => {
-  const ring = new ByteRing(createRing(5));
-  assert.equal(ring.room(), 5);
+  const ring = new ByteRing(createRing(4));
+  assert.equal(ring.room(), 4);
   assert.equal(ring.tryWrite(bytes(1, 2, 3)), 3);
   assert.equal(ring.writeAll(bytes(4, 5, 6)), false, "all or nothing");
-  assert.equal(ring.tryWrite(bytes(4, 5, 6)), 2, "what fits");
+  assert.equal(ring.tryWrite(bytes(4, 5, 6)), 1, "what fits");
   assert.equal(ring.room(), 0);
-  assert.deepEqual(ring.tryRead(4), bytes(1, 2, 3, 4));
+  assert.deepEqual(ring.tryRead(3), bytes(1, 2, 3));
   assert.equal(ring.writeAll(bytes(7, 8, 9)), true);
-  assert.deepEqual(ring.tryRead(10), bytes(5, 7, 8, 9), "across the wrap");
+  assert.deepEqual(ring.tryRead(10), bytes(4, 7, 8, 9), "across the wrap");
   assert.equal(ring.tryRead(1), undefined, "nothing yet");
   ring.tryWrite(bytes(1));
   ring.close();
@@ -28,7 +28,53 @@ test("a ring takes what fits, never more, and wraps", () => {
   assert.deepEqual(ring.tryRead(4), bytes(1), "drains before EOF");
   assert.deepEqual(ring.tryRead(4), new Uint8Array(0), "EOF");
   assert.equal(ring.read(4, 0)?.length, 0);
-  assert.throws(() => createRing(0), RangeError);
+  for (const bad of [0, 5, 12, 2 ** 31]) assert.throws(() => createRing(bad), RangeError);
+});
+
+test("positions stay right across the counts' 2^32 wrap", () => {
+  const sab = createRing(8);
+  // Start both counts three bytes short of 2^32.
+  const header = new Int32Array(sab, 0, 4);
+  header[0] = -3;
+  header[1] = -3;
+  const ring = new ByteRing(sab);
+  for (let round = 0; round < 4; round += 1) {
+    const chunk = bytes(round, round + 1, round + 2, round + 3, round + 4);
+    assert.equal(ring.room(), 8);
+    assert.equal(ring.writeAll(chunk), true);
+    assert.equal(ring.available(), 5);
+    assert.deepEqual(ring.tryRead(8), chunk, `round ${round}`);
+  }
+});
+
+test("a close wakes a parked reader: no lost wakeup", async () => {
+  for (let i = 0; i < 20; i += 1) {
+    const sab = createRing(4);
+    const ring = new ByteRing(sab);
+    const module = new URL("../byte-ring.ts", import.meta.url).href;
+    const worker = new Worker(
+      `import { ByteRing } from ${JSON.stringify(module)};
+       import { parentPort, workerData } from "node:worker_threads";
+       const ring = new ByteRing(workerData);
+       parentPort.postMessage("parking");
+       const got = ring.read(4, 5000);
+       parentPort.postMessage(got === undefined ? "timed out" : got.length);`,
+      { eval: true, workerData: sab },
+    );
+    const answers: unknown[] = [];
+    const done = new Promise<void>((resolve) =>
+      worker.on("message", (m) => {
+        answers.push(m);
+        if (answers.length === 2) resolve();
+      }),
+    );
+    // Close right as the reader parks (or just before): it must see EOF.
+    await new Promise((resolve) => worker.once("message", resolve));
+    ring.close();
+    await done;
+    assert.deepEqual(answers, ["parking", 0]);
+    await worker.terminate();
+  }
 });
 
 test("a parked reader wakes on a write; a full writer on a read", async () => {

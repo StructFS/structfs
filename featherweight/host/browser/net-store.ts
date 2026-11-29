@@ -751,9 +751,12 @@ export class Charge {
 
 // ── Change notification: the Gate, single-threaded ────────────────────
 
-/// Every change anywhere on a network notifies here; each parked wait
-/// re-checks its condition. Single-threaded, so a check and its
-/// registration are never split by a change (no lost wakeup).
+/// A gate: what changes notifies it, and each wait parked on it re-checks
+/// its condition. As in the crate, every handle has its own (a `ready`
+/// read parks on its handle's), and a view's ready set has one (the
+/// aggregate waits park on it, notified by every handle's mark): a change
+/// re-runs only the waits that can care. Single-threaded, so a check and
+/// its registration are never split by a change (no lost wakeup).
 export class Changes {
   private readonly waiters = new Set<() => void>();
   private pending = false;
@@ -794,15 +797,12 @@ class Pipe {
   released = false;
   /// The observers of the endpoints reading and writing this pipe.
   readonly observers: [(() => void) | undefined, (() => void) | undefined] = [undefined, undefined];
-  private readonly changes: Changes;
 
-  constructor(capacity: number, changes: Changes) {
+  constructor(capacity: number) {
     this.capacity = capacity;
-    this.changes = changes;
   }
 
   notify(): void {
-    this.changes.notify();
     for (const observer of this.observers) observer?.();
   }
 
@@ -866,10 +866,10 @@ export class Duplex {
   }
 
   /// Two connected endpoints, `capacity` bytes per direction.
-  static pair(capacity: number, changes: Changes): [Duplex, Duplex] {
+  static pair(capacity: number): [Duplex, Duplex] {
     if (capacity <= 0) throw invalid("stream capacity must be positive");
-    const a = new Pipe(capacity, changes);
-    const b = new Pipe(capacity, changes);
+    const a = new Pipe(capacity);
+    const b = new Pipe(capacity);
     return [new Duplex(a, b), new Duplex(b, a)];
   }
 
@@ -904,6 +904,12 @@ export class Duplex {
 
   shutdownWrite(): void {
     this.tx.close(false);
+  }
+
+  /// Tear down receive only (its queue discarded, the peer's further
+  /// writes failing); transmit stays open.
+  shutdownRead(): void {
+    this.rx.close(true);
   }
 
   finish(): void {
@@ -996,13 +1002,13 @@ export class Listener {
   closed = false;
   private mark: Mark | undefined;
   private closer: (() => void) | undefined;
-  private readonly changes: Changes;
+  /// The listener's own gate: its `ready` parks here.
+  readonly gate = new Changes();
 
-  constructor(local: string, published: boolean, backlog: number, changes: Changes) {
+  constructor(local: string, published: boolean, backlog: number) {
     this.local = local;
     this.published = published;
     this.backlog = Math.max(1, backlog);
-    this.changes = changes;
   }
 
   onClose(closer: () => void): void {
@@ -1015,7 +1021,7 @@ export class Listener {
   }
 
   private changed(): void {
-    this.changes.notify();
+    this.gate.notify();
     this.mark?.changed();
   }
 
@@ -1106,16 +1112,17 @@ export class Conn {
   private explicit = false;
   inbound = false;
   private mark: Mark | undefined;
-  private readonly changes: Changes;
+  /// The connection's own gate: its `ready/*` park here; its stream's
+  /// changes notify it.
+  readonly gate = new Changes();
 
-  constructor(remote: string, options: Map_, changes: Changes) {
+  constructor(remote: string, options: Map_) {
     this.remote = remote;
     this.options = options;
-    this.changes = changes;
   }
 
-  static accepted(incoming: Incoming, changes: Changes): Conn {
-    const conn = new Conn(incoming.remote, defaultOptions(), changes);
+  static accepted(incoming: Incoming): Conn {
+    const conn = new Conn(incoming.remote, defaultOptions());
     conn.interest = "read";
     conn.inbound = true;
     conn.open(incoming.stream, incoming.local, undefined);
@@ -1129,14 +1136,10 @@ export class Conn {
   observe(mark: Mark): void {
     this.mark ??= mark;
     this.mark.changed();
-    if (this.phase.name === "open") {
-      const m = this.mark;
-      this.phase.stream.observe(() => m.changed());
-    }
   }
 
   private changed(): void {
-    this.changes.notify();
+    this.gate.notify();
     this.mark?.changed();
   }
 
@@ -1150,7 +1153,7 @@ export class Conn {
   private useIt(): void {
     const before = this.interest;
     if (!this.explicit && this.phase.name !== "connecting") this.interest = "read";
-    if (before !== this.interest) this.mark?.changed();
+    if (before !== this.interest) this.changed();
   }
 
   /// `(state, readable, room)` when the interest is met.
@@ -1194,10 +1197,9 @@ export class Conn {
       return;
     }
     if (remote !== undefined) this.remote = remote;
-    if (this.mark !== undefined) {
-      const m = this.mark;
-      stream.observe(() => m.changed());
-    }
+    // The stream's changes are the connection's (its gate, and its mark
+    // once the view observes it).
+    stream.observe(() => this.changed());
     this.phase = { name: "open", stream };
     this.local = local;
     this.changed();
@@ -1335,14 +1337,14 @@ export class Socket {
   private mark: Mark | undefined;
   private closer: (() => void) | undefined;
   readonly send: Sender;
-  private readonly changes: Changes;
+  /// The socket's own gate: its `ready/*` park here.
+  readonly gate = new Changes();
 
-  constructor(local: string, capacity: number, byteCapacity: number, send: Sender, changes: Changes) {
+  constructor(local: string, capacity: number, byteCapacity: number, send: Sender) {
     this.local = local;
     this.capacity = Math.max(1, capacity);
     this.byteCapacity = Math.max(1, byteCapacity);
     this.send = send;
-    this.changes = changes;
   }
 
   onClose(closer: () => void): void {
@@ -1355,7 +1357,7 @@ export class Socket {
   }
 
   private changed(): void {
-    this.changes.notify();
+    this.gate.notify();
     this.mark?.changed();
   }
 
@@ -1478,7 +1480,9 @@ export class Engine {
   readonly backend: Backend;
   readonly limits: Limits;
   readonly budget: BufferBudget;
-  readonly changes: Changes;
+  /// The ready set's gate: every handle's mark notifies it, and the
+  /// aggregate waits (`tcp/ready/wait`, `udp/ready/wait`) park on it.
+  readonly changes = new Changes();
   private readonly listeners = new Table<Listener>();
   private readonly conns = new Table<Conn>();
   private readonly sockets = new Table<Socket>();
@@ -1487,10 +1491,9 @@ export class Engine {
   readonly candidates = new Set<string>();
   private releases = 0;
 
-  constructor(backend: Backend, limits: Limits, changes: Changes, budget?: BufferBudget) {
+  constructor(backend: Backend, limits: Limits, budget?: BufferBudget) {
     this.backend = backend;
     this.limits = limits;
-    this.changes = changes;
     this.budget = budget ?? new BufferBudget(limits.buffer_bytes);
   }
 
@@ -1581,7 +1584,7 @@ export class Engine {
       charge.refund();
       return undefined;
     }
-    const conn = Conn.accepted(incoming, this.changes);
+    const conn = Conn.accepted(incoming);
     const id = this.conns.insert(conn);
     this.charges.set(`conn/${id}`, charge);
     conn.observe(this.mark("conn", id));
@@ -1743,7 +1746,15 @@ export class Engine {
         resolve(first.value);
         return;
       }
-      const stop = this.changes.subscribe(() => {
+      // A handle's wait parks on its handle's gate; an aggregate wait on
+      // the view's ready set — so a change re-checks only the waits it can
+      // concern, as the crate's per-handle gates do.
+      const gate = held?.gate ?? this.changes;
+      const aborted = (): void => {
+        stop();
+        reject(cancelled("the wait was cancelled"));
+      };
+      const unsubscribe = gate.subscribe(() => {
         try {
           const now = check();
           if ("parked" in now) return;
@@ -1754,10 +1765,12 @@ export class Engine {
           reject(error);
         }
       });
-      signal?.addEventListener("abort", () => {
-        stop();
-        reject(cancelled("the wait was cancelled"));
-      });
+      const stop = (): void => {
+        unsubscribe();
+        signal?.removeEventListener("abort", aborted);
+      };
+      if (signal?.aborted === true) aborted();
+      else signal?.addEventListener("abort", aborted, { once: true });
     });
   }
 
@@ -1785,7 +1798,7 @@ export class Engine {
     }
     if (joined === "tcp/connect") {
       const request = connectRequest(value);
-      const conn = new Conn(endpointText(request.to), { ...request.options }, this.changes);
+      const conn = new Conn(endpointText(request.to), { ...request.options });
       let outbound = 0;
       let connecting = 0;
       for (const held of this.conns.items.values()) {
@@ -1983,11 +1996,10 @@ export class Fabric {
   readonly names = new Map<string, string[]>();
   /// Switch endpoints by `scope\u0000name` → key.
   readonly scoped = new Map<string, string>();
-  readonly changes: Changes;
-
-  constructor(changes = new Changes()) {
-    this.changes = changes;
-  }
+  /// The fabric's topology gate: notified when a listener opens or
+  /// closes, or a host joins or leaves (what a page waits on to find a
+  /// listener).
+  readonly changes = new Changes();
 
   endpoint(scope: string, name: string): [string, string] | undefined {
     const key = nameKey(name);
@@ -2122,13 +2134,14 @@ class FabricBackend implements Backend {
       endpointText({ host: addr, port }),
       request.port !== 0 && host.published(port),
       backlog,
-      this.fabric.changes,
     );
     host.tcp.set(port, listener);
     listener.onClose(() => {
       const current = this.fabric.hosts.get(this.host);
       if (current?.tcp.get(port) === listener) current.tcp.delete(port);
+      this.fabric.changes.notify();
     });
+    this.fabric.changes.notify();
     return listener;
   }
 
@@ -2154,7 +2167,7 @@ class FabricBackend implements Backend {
     }
     const local = endpointText({ host: localAddr, port });
     const remote = endpointText({ host: addr, port: request.to.port });
-    const [ours, theirs] = Duplex.pair(limits.stream_capacity, this.fabric.changes);
+    const [ours, theirs] = Duplex.pair(limits.stream_capacity);
     if (listener.offer({ stream: theirs, local: remote, remote: local })) {
       conn.open(ours, local, remote);
     } else {
@@ -2187,7 +2200,6 @@ class FabricBackend implements Backend {
       limits.datagram_queue,
       limits.datagram_bytes,
       send,
-      this.fabric.changes,
     );
     host.udp.set(port, socket);
     socket.onClose(() => {
@@ -2217,7 +2229,7 @@ export class MemoryNetwork implements NetView {
   constructor(overrides: Partial<Limits> = {}) {
     this.fabric = new Fabric();
     this.fabric.hosts.set("memory", new Host(new Map([loopback()])));
-    this.engine = new Engine(new FabricBackend(this.fabric, "memory"), limits(overrides), this.fabric.changes);
+    this.engine = new Engine(new FabricBackend(this.fabric, "memory"), limits(overrides));
   }
 
   withInterface(name: string, addrs: string[]): this {
@@ -2268,18 +2280,23 @@ export class Switch {
   readonly fabric: Fabric;
   readonly limits: Limits;
 
-  constructor(overrides: Partial<Limits> = {}, changes?: Changes) {
-    this.fabric = new Fabric(changes);
+  constructor(overrides: Partial<Limits> = {}) {
+    this.fabric = new Fabric();
     this.limits = limits(overrides);
   }
 
+  /// The topology gate (listeners opening and closing, endpoints joining
+  /// and leaving).
   get changes(): Changes {
     return this.fabric.changes;
   }
 
   /// The view for block `name` of scope `scope` (`""`: the top); its key —
   /// `{scope}/{name}`, or `name` at the top — is unique while it lives.
-  endpoint(name: string, scope = "", budget?: BufferBudget): SwitchEndpoint {
+  /// Bounded by `bounds` (the switch's limits by default) and charging
+  /// `budget`.
+  endpoint(name: string, scope = "", budget?: BufferBudget, bounds?: Limits): SwitchEndpoint {
+    const viewLimits = bounds ?? this.limits;
     checkEndpointName(name);
     const key = scope === "" ? name : `${scope}/${name}`;
     if (this.fabric.hosts.has(key) || this.fabric.endpoint(scope, name) !== undefined) {
@@ -2292,10 +2309,10 @@ export class Switch {
     this.fabric.scoped.set(`${scope}\u0000${name}`, key);
     const engine = new Engine(
       new FabricBackend(this.fabric, key),
-      this.limits,
-      this.fabric.changes,
-      budget ?? new BufferBudget(this.limits.buffer_bytes),
+      viewLimits,
+      budget ?? new BufferBudget(viewLimits.buffer_bytes),
     );
+    this.fabric.changes.notify();
     return new SwitchEndpoint(this, engine, name, key, scope);
   }
 
@@ -2394,7 +2411,7 @@ export class SwitchEndpoint implements NetView {
     const host = this.owner.fabric.hosts.get(this.key);
     const listener = host?.tcp.get(port);
     if (listener === undefined || this.dropped) return undefined;
-    const [ours, theirs] = Duplex.pair(this.engine.limits.stream_capacity, this.owner.fabric.changes);
+    const [ours, theirs] = Duplex.pair(this.engine.limits.stream_capacity);
     const local = endpointText({ host: this.name, port });
     if (!listener.offer({ stream: theirs, local, remote })) {
       ours.drop();

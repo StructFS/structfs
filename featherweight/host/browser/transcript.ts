@@ -384,6 +384,17 @@ export function preambleProfile(
 export interface ReplayOptions {
   until?: number;
   live?: HostStore;
+  /// A seek: the paths of resumable mounts, whose writes the prefix may
+  /// hold (they are shown the prefix and reconcile at the handoff).
+  resumable?: (path: string) => boolean;
+  /// Told of every operation the replay answers (what a resumable mount
+  /// and the prefix's watches are shown).
+  witness?: (replayed: Replayed) => void;
+  /// Run once, before a seek's first live operation.
+  onHandoff?: () => void;
+  /// The namespace's meta lens: the transcript's class records are
+  /// adopted into it (up to the horizon).
+  lens?: MetaLens;
 }
 
 /// Answer every operation from the transcript. The inner store does
@@ -399,30 +410,42 @@ export class ReplayingStore implements HostStore {
   /// records occupy lines too, so indexes reported and linked are lines.
   private readonly lines: readonly number[];
   private readonly live: HostStore | undefined;
+  private readonly witness: ReplayOptions["witness"];
+  private readonly onHandoff: ReplayOptions["onHandoff"];
+  private handed = false;
 
   constructor(entries: readonly TranscriptEntry[], options: ReplayOptions = {}) {
     // Class records (`op: "class"`, spec 12) pin descriptors for wired
-    // mounts; this host wires none and classifies nothing, so it skips
-    // them. They are not operations (a seek's `until` counts operations),
-    // but they are lines of the log.
+    // mounts: they are adopted into the lens (so a seek's handoff judges
+    // re-armed watches by what was recorded) and skipped as operations (a
+    // seek's `until` counts operations), but they are lines of the log.
     const operations: TranscriptEntry[] = [];
     const lines: number[] = [];
+    const pins: ClassRecord[] = [];
     entries.forEach((entry, line) => {
       if ((entry.op as string) !== "class") {
         operations.push(entry);
         lines.push(line);
+      } else if (operations.length < (options.until ?? Infinity)) {
+        pins.push(entry as unknown as ClassRecord);
       }
     });
+    for (const pin of pins) options.lens?.adopt(pin);
     const until = options.until ?? operations.length;
     this.entries = operations.slice(0, until);
     this.lines = lines.slice(0, until);
     this.live = options.live;
+    this.witness = options.witness;
+    this.onHandoff = options.onHandoff;
     if (this.live !== undefined) {
       // A seek's prefix must be reconstructible: an effect into a
       // non-iso target was suppressed during replay, and a live world
-      // missing the block's own effects is refused up front.
+      // missing the block's own effects is refused up front — unless the
+      // target is a resumable mount, shown the prefix and reconciled at
+      // the handoff (spec 12, *Seek*; the network: net-resume.ts).
+      const resumable = options.resumable ?? (() => false);
       const peerWrite = this.entries.findIndex(
-        (entry) => entry.op === "write" && !entry.path.startsWith("iso/"),
+        (entry) => entry.op === "write" && !entry.path.startsWith("iso/") && !resumable(entry.path),
       );
       if (peerWrite >= 0) {
         throw new StoreError(
@@ -476,8 +499,30 @@ export class ReplayingStore implements HostStore {
     return entry;
   }
 
+  /// Before the first live operation of a seek: the hand-off hook runs
+  /// once (resumable mounts reconcile, the prefix's watches re-arm).
+  private liveStore(): HostStore {
+    if (!this.handed) {
+      this.handed = true;
+      this.onHandoff?.();
+    }
+    return this.live as HostStore;
+  }
+
   read(path: string): StoreValue | undefined {
-    if (this.handedOff()) return (this.live as HostStore).read(path);
+    if (this.handedOff()) return this.liveStore().read(path);
+    let found: StoreValue | undefined;
+    try {
+      found = this.replayRead(path);
+    } catch (error) {
+      this.witness?.({ op: "read", path });
+      throw error;
+    }
+    this.witness?.(found === undefined ? { op: "read", path } : { op: "read", path, found });
+    return found;
+  }
+
+  private replayRead(path: string): StoreValue | undefined {
     const { answer } = this.next("read", path);
     if (answer === "absent") return undefined;
     if ("found" in answer) {
@@ -500,7 +545,19 @@ export class ReplayingStore implements HostStore {
   }
 
   write(path: string, value: StoreValue): string {
-    if (this.handedOff()) return (this.live as HostStore).write(path, value);
+    if (this.handedOff()) return this.liveStore().write(path, value);
+    let written: string;
+    try {
+      written = this.replayWrite(path, value);
+    } catch (error) {
+      this.witness?.({ op: "write", path, data: value });
+      throw error;
+    }
+    this.witness?.({ op: "write", path, data: value, written });
+    return written;
+  }
+
+  private replayWrite(path: string, value: StoreValue): string {
     const entry = this.next("write", path);
     const actual = digestOf(value);
     if (entry.wrote !== undefined && actual !== undefined && entry.wrote !== actual) {
@@ -519,5 +576,49 @@ export class ReplayingStore implements HostStore {
       status.CONFLICT,
       `the transcript holds a read answer where the run wrote ${path}`,
     );
+  }
+}
+
+/// One operation a replay answered, as a seek's witness sees it: a read's
+/// answer (`found` absent for absent or a refusal), a write's payload and
+/// acknowledgement (`written` absent for a refusal).
+export type Replayed =
+  | { op: "read"; path: string; found?: StoreValue }
+  | { op: "write"; path: string; data: StoreValue; written?: string };
+
+/// The watches a seek's prefix left armed (the native `PrefixArms`):
+/// arms acknowledged, minus cancels, minus fired ready events (matched by
+/// path and tag).
+export class PrefixArms {
+  readonly watches = new Map<number, { path: string; tag: unknown }>();
+
+  observe(replayed: Replayed): void {
+    if (replayed.op === "write") {
+      if (replayed.written === undefined) return;
+      if (replayed.path === "iso/watches") {
+        const id = /^iso\/watches\/(0|[1-9]\d*)$/.exec(replayed.written)?.[1];
+        const data = replayed.data as Record<string, unknown> | null;
+        if (id !== undefined && data !== null && typeof data === "object" && typeof data["path"] === "string") {
+          this.watches.set(Number(id), {
+            path: data["path"].split("/").filter((p) => p !== "").join("/"),
+            tag: data["tag"] ?? null,
+          });
+        }
+      } else if (replayed.data === null) {
+        const id = /^iso\/watches\/(0|[1-9]\d*)$/.exec(replayed.path)?.[1];
+        if (id !== undefined) this.watches.delete(Number(id));
+      }
+      return;
+    }
+    if (replayed.path !== "iso/server/requests" || replayed.found === undefined) return;
+    const event = replayed.found as Record<string, unknown> | null;
+    if (event === null || typeof event !== "object" || event["op"] !== "ready") return;
+    const tag = canonicalText(event["tag"] ?? null);
+    for (const [id, armed] of this.watches) {
+      if (armed.path === event["path"] && canonicalText(armed.tag) === tag) {
+        this.watches.delete(id);
+        return;
+      }
+    }
   }
 }

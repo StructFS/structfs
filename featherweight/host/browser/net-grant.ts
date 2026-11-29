@@ -3,16 +3,26 @@
 // grant*), and the page itself as the host — reaching a block's listener
 // through a published port, as a host client reaches one through `fw -p`.
 //
-// A block's view behaves as `fw`'s `Union(switch endpoint, Policy(Edge))`
-// with no outbound rules: everything the switch names (the block's own
-// loopback, its peers by name, its links) is the switch's; any other
-// destination is the policy's, which admits none — a connect or datagram
-// to it is `forbidden` ("policy refuses a connection to …") and a lookup
-// of it `forbidden` ("policy refuses resolving '…'"), the native refusals.
-// The block reads its policy as the native union merges it: its links, an
-// empty allowlist, its guest ports (`published` or exposed), and
-// `allow_unpublished: true` (an unpublished listen opens on the switch).
-// A listener on a published port reads `published: true`.
+// A block's view behaves as `fw`'s `Resume(Union(switch endpoint,
+// Policy(Edge)))` with no outbound rules (featherweight/src/network.rs
+// `NetworkGrant::import`): everything the switch names (the block's own
+// loopback, its peers by name, its links, and every name of the roster,
+// live or not) is the switch's; any other destination is the policy's,
+// which admits none — a connect or datagram to it is `forbidden` ("policy
+// refuses a connection to …") and a lookup of it `forbidden` ("policy
+// refuses resolving '…'"), the native refusals. The block reads its policy
+// as the native union merges it: its links, an empty allowlist, its guest
+// ports (`published` or exposed), and `allow_unpublished: true` (an
+// unpublished listen opens on the switch). A listener on a published port
+// reads `published: true`. Each view is bounded by `fw`'s
+// `block_limits()` (net-schema.ts `BLOCK_LIMITS`), overridden per grant.
+//
+// One `BrowserNetwork` is one switch scope: its blocks reach each other by
+// name, and every name it has handed a view (and every name of the roster
+// it was given) is reserved on every endpoint, as `fw` reserves every
+// block name of an assembly — so a peer not started yet, or stopped,
+// refuses a connect (`failed`, reason `refused`) rather than reaching
+// anything else, whatever the start order.
 //
 // The page edge (`BrowserNetwork.connect`) is the publication direction:
 // the page connects to a published host address and the block accepts the
@@ -21,18 +31,25 @@
 // answers a duplex of WHATWG streams. No real sockets, no fetch; a block
 // cannot connect out to the page (there is no outbound edge).
 //
-// Everything here runs on the main thread. A block's worker reaches its
-// view by `NetServer` (below): operations arrive as messages and are
-// answered through a `ByteRing` the parked worker reads; a `ready` read
-// is answered when it would answer; watch firings go into the block's
-// mailbox channel.
+// A block's worker reaches its view through `NetServer` (below), on
+// whatever thread the network lives — the page's main thread, or a
+// dedicated network worker (net-worker.ts): operations arrive as messages
+// and are answered through a `ByteRing` the parked worker reads; a
+// `ready` read is answered when it would answer; watch firings go into
+// the block's mailbox.
 
 import { ByteRing } from "./byte-ring.ts";
 import { errorKinds } from "./errors.ts";
+import { ResumeView } from "./net-resume.ts";
+import { BLOCK_LIMITS, LIMITS } from "./net-schema.ts";
 import {
   BufferBudget,
+  Changes,
   checkEndpointName,
   endpointText,
+  getPath,
+  idOf,
+  keyOf,
   linksPolicy,
   mergePolicy,
   parseEndpoint,
@@ -44,7 +61,6 @@ import {
   type Now,
   type SwitchEndpoint,
 } from "./net-store.ts";
-import { getPath, idOf, keyOf } from "./net-store.ts";
 import { status, StoreError, type StoreValue } from "./structfs-host.ts";
 import { kindOf } from "./transcript.ts";
 import { decodeValueJson, encodeValueJsonBytes } from "./value-json.ts";
@@ -65,7 +81,13 @@ export interface NetworkGrant {
   links?: Record<string, string>;
   reserved?: string[];
   allow?: string[];
+  /// Listens on unpublished ports pass through to the host (the page)
+  /// too: the page reaches them at any address, on the guest's port — as
+  /// natively, where the edge binds them on every host address. A declared
+  /// `expose` still bounds them (port 0 excepted, which the page cannot
+  /// name).
   allow_unpublished?: boolean;
+  /// Overrides of the view's bounds (`structfs_net::Limits` fields).
   limits?: Partial<Limits>;
 }
 
@@ -75,33 +97,98 @@ const invalid = (message: string): StoreError => new StoreError(status.INVALID_A
 const policyRefuses = (what: string): StoreError =>
   new StoreError(status.PERMISSION_DENIED, `policy refuses ${what}`);
 
-/// A host address as the page names one: `127.0.0.1` for `localhost`.
-function hostAddress(text: string): string {
-  const endpoint = parseEndpoint(text);
-  if (endpoint.port === 0) throw invalid(`publication host '${text}' needs a nonzero port`);
-  const host = endpoint.host.toLowerCase() === "localhost" ? "127.0.0.1" : endpoint.host;
-  if (parseIp(host) === undefined) throw invalid(`publication host '${text}' is not an address`);
-  return endpointText({ host, port: endpoint.port });
+/// `structfs_net::Limits` overrides, refused when they name no limit or
+/// are not non-negative integers.
+function checkLimits(overrides: Partial<Limits> | undefined): Partial<Limits> {
+  for (const [key, value] of Object.entries(overrides ?? {})) {
+    if (!Object.hasOwn(LIMITS, key)) throw invalid(`the network limits have no field '${key}'`);
+    if (!Number.isSafeInteger(value) || (value as number) < 0) {
+      throw invalid(`network limit '${key}' must be a non-negative integer`);
+    }
+  }
+  return overrides ?? {};
 }
+
+/// An IP address in its canonical spelling (IPv4-mapped IPv6 as IPv4),
+/// with whether it is the unspecified (wildcard) address.
+function canonicalIp(text: string): { text: string; wildcard: boolean } | undefined {
+  const ip = parseIp(text);
+  if (ip === undefined) return undefined;
+  let v4: number | undefined;
+  if ("v4" in ip) v4 = ip.v4;
+  else if (ip.v6 >> 32n === 0xffffn) v4 = Number(ip.v6 & 0xffffffffn);
+  if (v4 !== undefined) {
+    return { text: [24, 16, 8, 0].map((s) => (v4 >>> s) & 255).join("."), wildcard: v4 === 0 };
+  }
+  const v6 = (ip as { v6: bigint }).v6;
+  const groups = Array.from({ length: 8 }, (_, i) => Number((v6 >> BigInt(112 - 16 * i)) & 0xffffn));
+  // The longest run of zero groups (two or more) as `::`, as Rust prints.
+  let best = [-1, 0];
+  for (let i = 0; i < 8; ) {
+    if (groups[i] !== 0) {
+      i += 1;
+      continue;
+    }
+    let j = i;
+    while (j < 8 && groups[j] === 0) j += 1;
+    if (j - i > (best[1] ?? 0) && j - i >= 2) best = [i, j - i];
+    i = j;
+  }
+  const hex = groups.map((g) => g.toString(16));
+  const [start = -1, length = 0] = best;
+  const text6 =
+    start < 0 ? hex.join(":") : `${hex.slice(0, start).join(":")}::${hex.slice(start + length).join(":")}`;
+  return { text: text6, wildcard: v6 === 0n };
+}
+
+/// A host address as a publication or the page names one: an address
+/// literal (`localhost` is `127.0.0.1`) and a nonzero port, canonical.
+function hostAddress(text: string): { host: string; port: number; wildcard: boolean } {
+  const endpoint = parseEndpoint(text);
+  if (endpoint.port === 0) throw invalid(`host address '${text}' needs a nonzero port`);
+  const ip = canonicalIp(endpoint.host.toLowerCase() === "localhost" ? "127.0.0.1" : endpoint.host);
+  if (ip === undefined) throw invalid(`host address '${text}' is not an IP address literal (or localhost)`);
+  return { host: ip.text, port: endpoint.port, wildcard: ip.wildcard };
+}
+
+/// Whether two host addresses claim the same socket: the same port on the
+/// same address, or on a wildcard and any other (`network::overlaps`).
+const overlaps = (a: ReturnType<typeof hostAddress>, b: ReturnType<typeof hostAddress>): boolean =>
+  a.port === b.port && (a.host === b.host || a.wildcard || b.wildcard);
 
 /// One block's view: its switch endpoint, behind the grant's policy.
 export class GrantedView implements NetView {
   readonly endpoint: SwitchEndpoint;
   readonly block: string;
   /// Guest port → the host address it is published at.
-  readonly published: Map<number, string>;
-  private readonly exposed: readonly number[];
+  readonly published: Map<number, ReturnType<typeof hostAddress>>;
+  private readonly exposed: readonly number[] | undefined;
+  readonly allowUnpublished: boolean;
 
-  constructor(endpoint: SwitchEndpoint, published: Map<number, string>, exposed: readonly number[]) {
+  constructor(
+    endpoint: SwitchEndpoint,
+    published: Map<number, ReturnType<typeof hostAddress>>,
+    exposed: readonly number[] | undefined,
+    allowUnpublished: boolean,
+  ) {
     this.endpoint = endpoint;
     this.block = endpoint.name;
     this.published = published;
     this.exposed = exposed;
+    this.allowUnpublished = allowUnpublished;
+  }
+
+  /// Whether a listen on guest `port` is reachable from the page: it is
+  /// published, or unpublished listens pass through (and `expose`, when
+  /// declared, names it).
+  reachable(port: number): boolean {
+    if (this.published.has(port)) return true;
+    return this.allowUnpublished && port !== 0 && (this.exposed === undefined || this.exposed.includes(port));
   }
 
   /// The guest's `policy`, merged as the native union merges its sides.
   private policy(): StoreValue {
-    const tcp: [string, StoreValue][] = this.exposed.map((port) => [String(port), { published: false }]);
+    const tcp: [string, StoreValue][] = (this.exposed ?? []).map((port) => [String(port), { published: false }]);
     for (const port of this.published.keys()) {
       const at = tcp.findIndex(([p]) => p === String(port));
       const entry: [string, StoreValue] = [String(port), { published: true }];
@@ -110,7 +197,7 @@ export class GrantedView implements NetView {
     }
     const guestView = {
       allow: [],
-      allow_unpublished: false,
+      allow_unpublished: this.allowUnpublished,
       links: {},
       tcp: Object.fromEntries(tcp),
       udp: {},
@@ -198,8 +285,16 @@ function destination(value: StoreValue, what: "connect" | "send"): { host: strin
 }
 
 /// A page-side connection to a block: the bytes the block sends arrive on
-/// `readable`, what is written to `writable` reaches the block. Closing
-/// `writable` half-closes (the block reads EOF); `close()` ends both.
+/// `readable`, what is written to `writable` reaches the block.
+///
+/// Closing `writable` half-closes (the block reads EOF); cancelling
+/// `readable` shuts the receive side only (what the block sends next
+/// fails); `close()` ends both gracefully (the block drains, then reads
+/// EOF) and ends a pending read cleanly; aborting `writable` resets the
+/// connection. Call `close()` (or abort) when done: a connection holds a
+/// place in the block's backlog and buffers until it is ended. A
+/// connection abandoned without either is reset when it is garbage
+/// collected, as a backstop only (collection may come late or never).
 export interface PageConnection {
   readonly readable: ReadableStream<Uint8Array>;
   readonly writable: WritableStream<Uint8Array>;
@@ -209,21 +304,46 @@ export interface PageConnection {
   close(): void;
 }
 
+/// Resets connections the page dropped without closing.
+const abandoned =
+  typeof FinalizationRegistry === "function"
+    ? new FinalizationRegistry<Duplex>((duplex) => duplex.close())
+    : undefined;
+
+/// Options for a `BrowserNetwork`.
+export interface BrowserNetworkOptions {
+  /// Overrides of every view's bounds (default: `fw`'s `block_limits()`).
+  limits?: Partial<Limits>;
+  /// Every block name the page will run (an assembly's roster), reserved
+  /// on every endpoint from the start, live or not: a connect to one not
+  /// started yet is `refused`, as natively. Names handed views are added.
+  roster?: string[];
+}
+
 /// The page's network: the switch every block shares, the blocks'
 /// granted views, and the page edge.
 export class BrowserNetwork {
   readonly switch: Switch;
-  private readonly views = new Map<string, GrantedView>();
+  private readonly views = new Map<string, { granted: GrantedView; view: ResumeView }>();
+  /// Every name reserved on every endpoint: the roster and the blocks.
+  private readonly names = new Set<string>();
+  private readonly base: Limits;
   private nextPagePort = 49_152;
 
-  constructor(limits: Partial<Limits> = {}) {
-    this.switch = new Switch(limits);
+  constructor(options: BrowserNetworkOptions = {}) {
+    this.base = { ...BLOCK_LIMITS, ...checkLimits(options.limits) } as Limits;
+    this.switch = new Switch(this.base);
+    for (const name of options.roster ?? []) {
+      checkEndpointName(name);
+      this.names.add(name);
+    }
   }
 
   /// Grant block `block` its view (one per block, while it runs): its
-  /// switch endpoint, its links, and the page's publications. Refused
+  /// switch endpoint, its links, and the page's publications, wrapped (as
+  /// natively) so its handle ids survive a seek. Refused
   /// (`invalid_argument`, `conflict`) as `fw` refuses a bad grant.
-  view(block: string, grant: NetworkGrant = {}): GrantedView {
+  view(block: string, grant: NetworkGrant = {}): ResumeView {
     for (const key of Object.keys(grant)) {
       if (!GRANT_FIELDS.includes(key)) throw invalid(`the network grant has no field '${key}'`);
     }
@@ -231,39 +351,69 @@ export class BrowserNetwork {
       throw invalid("this host has no outbound edge: a block can reach only the switch");
     }
     checkEndpointName(block);
-    const published = new Map<number, string>();
+    const limits = { ...this.base, ...checkLimits(grant.limits) } as Limits;
+    const published = new Map<number, ReturnType<typeof hostAddress>>();
     for (const publication of grant.publish ?? []) {
       if (!Number.isInteger(publication.guest) || publication.guest <= 0 || publication.guest > 65535) {
-        throw invalid(`guest port ${publication.guest} cannot be published`);
+        throw invalid(`guest port ${publication.guest} is not a port in 1..=65535`);
       }
       if (grant.expose !== undefined && !grant.expose.includes(publication.guest)) {
-        throw invalid(`guest port ${publication.guest} is not exposed`);
+        throw invalid(
+          `block '${block}' does not expose guest port ${publication.guest} (its network.expose is [${grant.expose.join(", ")}]), so it cannot be published`,
+        );
       }
       if (published.has(publication.guest)) {
-        throw invalid(`guest port ${publication.guest} is published twice`);
+        throw invalid(`guest port ${publication.guest} of block '${block}' is published twice`);
       }
       const host = hostAddress(publication.host);
-      for (const view of this.views.values()) {
-        for (const other of view.published.values()) {
-          if (other === host) throw invalid(`host address ${host} is published already`);
-        }
+      const taken = [...published.values(), ...[...this.views.values()].flatMap((v) => [...v.granted.published.values()])];
+      const clash = taken.find((other) => overlaps(other, host));
+      if (clash !== undefined) {
+        throw invalid(
+          `${endpointText(clash)} and ${endpointText(host)} are the same host port`,
+        );
       }
       published.set(publication.guest, host);
     }
-    const limits = { ...this.switch.limits, ...(grant.limits ?? {}) };
-    const endpoint = this.switch.endpoint(block, "", new BufferBudget(limits.buffer_bytes));
-    endpoint.publishing((port) => published.has(port));
+    const endpoint = this.switch.endpoint(block, "", new BufferBudget(limits.buffer_bytes), limits);
+    const granted = new GrantedView(endpoint, published, grant.expose, grant.allow_unpublished ?? false);
+    endpoint.publishing((port) => granted.reachable(port));
     for (const [name, peer] of Object.entries(grant.links ?? {})) endpoint.link(name, peer);
-    endpoint.reserve(grant.reserved ?? []);
-    const view = new GrantedView(endpoint, published, grant.expose ?? []);
-    this.views.set(block, view);
+    // Every name of the scope is the switch's, live or not, on every
+    // endpoint — and this block's name on every other's.
+    for (const name of grant.reserved ?? []) checkEndpointName(name);
+    this.names.add(block);
+    for (const name of grant.reserved ?? []) this.names.add(name);
+    endpoint.reserve([...this.names]);
+    for (const other of this.views.values()) other.granted.endpoint.reserve([...this.names]);
+    const view = new ResumeView(granted);
+    this.views.set(block, { granted, view });
     return view;
   }
 
-  /// A block stopped: its view is released and it leaves the switch.
+  /// A block stopped: its view is released and it leaves the switch. Its
+  /// name stays reserved, so peers' connects to it are `refused`.
   drop(block: string): void {
-    this.views.get(block)?.endpoint.drop();
+    this.views.get(block)?.granted.endpoint.drop();
     this.views.delete(block);
+  }
+
+  /// The view (and its guest port) a host address reaches, if any.
+  private route(to: ReturnType<typeof hostAddress>): { granted: GrantedView; guest: number } | undefined {
+    for (const { granted } of this.views.values()) {
+      for (const [guest, published] of granted.published) {
+        if (overlaps(published, to) && (published.host === to.host || published.wildcard)) {
+          return { granted, guest };
+        }
+      }
+    }
+    // Pass-through listens answer on every host address, at their port.
+    for (const { granted } of this.views.values()) {
+      if (granted.allowUnpublished && granted.reachable(to.port) && granted.endpoint.listening(to.port)) {
+        return { granted, guest: to.port };
+      }
+    }
+    return undefined;
   }
 
   /// Connect to a published host address (`8080` is `127.0.0.1:8080`):
@@ -272,30 +422,70 @@ export class BrowserNetwork {
   /// published there, nothing listens, or the listener's backlog is full.
   connect(to: number | string): PageConnection {
     const host = hostAddress(typeof to === "number" ? `127.0.0.1:${to}` : to);
-    for (const view of this.views.values()) {
-      for (const [guest, published] of view.published) {
-        if (published !== host) continue;
-        const remote = `127.0.0.1:${this.nextPagePort}`;
-        const duplex = view.endpoint.offer(guest, remote);
-        if (duplex === undefined) break;
+    const routed = this.route(host);
+    if (routed !== undefined) {
+      const remote = `127.0.0.1:${this.nextPagePort}`;
+      const duplex = routed.granted.endpoint.offer(routed.guest, remote);
+      if (duplex !== undefined) {
         this.nextPagePort = this.nextPagePort === 65_535 ? 49_152 : this.nextPagePort + 1;
-        return pageConnection(duplex, this.switch, `${view.block}:${guest}`, remote);
+        return pageConnection(duplex, `${routed.granted.block}:${routed.guest}`, remote);
       }
     }
-    throw new StoreError(status.CONFLICT, `connection refused: ${host}`);
+    throw new StoreError(status.CONFLICT, `connection refused: ${endpointText(host)}`);
+  }
+
+  /// Resolves once a connect to `to` would reach a listener; rejects
+  /// (`invalid_argument`) when no grant publishes `to`, and (`cancelled`)
+  /// when `signal` aborts.
+  whenListening(to: number | string, signal?: AbortSignal): Promise<void> {
+    const host = hostAddress(typeof to === "number" ? `127.0.0.1:${to}` : to);
+    const listening = (): boolean | undefined => {
+      const routed = this.route(host);
+      if (routed !== undefined) return routed.granted.endpoint.listening(routed.guest);
+      const granted = [...this.views.values()].some(({ granted }) =>
+        [...granted.published.values()].some((p) => overlaps(p, host)) || granted.allowUnpublished,
+      );
+      return granted ? false : undefined;
+    };
+    return new Promise((resolve, reject) => {
+      const check = (): boolean => {
+        const now = listening();
+        if (now === true) resolve();
+        else if (now === undefined) {
+          reject(invalid(`no grant publishes ${endpointText(host)}`));
+        } else return false;
+        return true;
+      };
+      if (check()) return;
+      const aborted = (): void => {
+        stop();
+        reject(new StoreError(status.CANCELLED, "the wait was cancelled"));
+      };
+      const unsubscribe = this.switch.changes.subscribe(() => {
+        if (check()) stop();
+      });
+      const stop = (): void => {
+        unsubscribe();
+        signal?.removeEventListener("abort", aborted);
+      };
+      if (signal?.aborted === true) aborted();
+      else signal?.addEventListener("abort", aborted, { once: true });
+    });
   }
 }
 
-/// Resolves on the next change anywhere on the network.
-const changed = (network: Switch): Promise<void> =>
-  new Promise((resolve) => {
-    const stop = network.changes.subscribe(() => {
-      stop();
-      resolve();
+function pageConnection(duplex: Duplex, local: string, remote: string): PageConnection {
+  // The page's end has its own gate: only its stream's changes wake it.
+  const gate = new Changes();
+  duplex.observe(() => gate.notify());
+  const changed = (): Promise<void> =>
+    new Promise((resolve) => {
+      const stop = gate.subscribe(() => {
+        stop();
+        resolve();
+      });
     });
-  });
-
-function pageConnection(duplex: Duplex, network: Switch, local: string, remote: string): PageConnection {
+  let ended = false;
   const readable = new ReadableStream<Uint8Array>({
     async pull(controller) {
       for (;;) {
@@ -303,11 +493,14 @@ function pageConnection(duplex: Duplex, network: Switch, local: string, remote: 
         try {
           bytes = duplex.tryRead(64 * 1024);
         } catch {
-          controller.error(new Error("connection reset"));
+          // The page's own close ends its reads; anything else tore the
+          // receive side down from the block's end.
+          if (ended) controller.close();
+          else controller.error(new Error("connection reset"));
           return;
         }
         if (bytes === undefined) {
-          await changed(network);
+          await changed();
           continue;
         }
         if (bytes.length === 0) controller.close();
@@ -316,7 +509,8 @@ function pageConnection(duplex: Duplex, network: Switch, local: string, remote: 
       }
     },
     cancel() {
-      duplex.finish();
+      // Stop receiving; transmit stays open.
+      duplex.shutdownRead();
     },
   });
   const writable = new WritableStream<Uint8Array>({
@@ -324,9 +518,10 @@ function pageConnection(duplex: Duplex, network: Switch, local: string, remote: 
       let at = 0;
       while (at < chunk.length) {
         const ready = duplex.readiness();
-        if (ready.writeClosed || ready.closed) throw new Error("the block closed the connection");
+        // Only the transmit side matters (a cancelled readable leaves it open).
+        if (ready.writeClosed) throw new Error("the block closed the connection");
         if (ready.writable === 0) {
-          await changed(network);
+          await changed();
           continue;
         }
         const n = Math.min(ready.writable, chunk.length - at);
@@ -338,10 +533,23 @@ function pageConnection(duplex: Duplex, network: Switch, local: string, remote: 
       duplex.shutdownWrite();
     },
     abort() {
+      ended = true;
       duplex.close();
     },
   });
-  return { readable, writable, local, remote, close: () => duplex.finish() };
+  const connection: PageConnection = {
+    readable,
+    writable,
+    local,
+    remote,
+    close: () => {
+      ended = true;
+      duplex.finish();
+      abandoned?.unregister(connection);
+    },
+  };
+  abandoned?.register(connection, duplex, connection);
+  return connection;
 }
 
 // ── Serving a block's worker ──────────────────────────────────────────
@@ -350,6 +558,9 @@ function pageConnection(duplex: Duplex, network: Switch, local: string, remote: 
 export type NetRequest =
   | { type: "net"; op: "read"; path: string }
   | { type: "net"; op: "write"; path: string; data: string }
+  | { type: "net"; op: "resume" }
+  | { type: "replayed"; op: "read"; path: string; found?: string }
+  | { type: "replayed"; op: "write"; path: string; data: string; written?: string }
   | { type: "watch"; id: number; path: string; at: string }
   | { type: "unwatch"; id: number };
 
@@ -383,19 +594,26 @@ function frame(answer: StoreValue): Uint8Array {
 const errorAnswer = (error: unknown): StoreValue => {
   const message = error instanceof Error ? error.message : String(error);
   const code = error instanceof StoreError ? error.code : status.OTHER;
-  const detail = error instanceof StoreError ? error.detail : {};
+  const detail = error instanceof StoreError ? { ...error.detail } : {};
   return { error: { code, detail, message } };
 };
 
+/// The frame a parked read sends first, so the worker knows the wait is
+/// the profile's (unbounded) and not a lost server.
+const PARKED_FRAME = frame({ parked: true });
+
 /// Serves one block's worker from its view: each operation answered into
 /// `ring` (in order: the worker asks one at a time), watches fired into
-/// the block's mailbox by `deliver`.
+/// the block's mailbox by `deliver`. Nothing it does can leave the worker
+/// waiting forever: any failure is framed as an error answer, and `close`
+/// closes the ring (the worker reads the channel's end as unavailable).
 export class NetServer {
   private readonly view: NetView;
   private readonly ring: ByteRing;
   private readonly deliver: (event: unknown) => void;
   private readonly watches = new Map<number, AbortController>();
   private queue: Promise<void> = Promise.resolve();
+  private closed = false;
 
   constructor(view: NetView, ring: ByteRing, deliver: (event: unknown) => void) {
     this.view = view;
@@ -404,9 +622,13 @@ export class NetServer {
   }
 
   handle(request: NetRequest): void {
+    if (this.closed) return;
     switch (request.type) {
       case "net":
-        this.queue = this.queue.then(() => this.answer(request));
+        this.queue = this.queue.then(() => this.answer(request)).catch(() => this.fail());
+        return;
+      case "replayed":
+        this.replayed(request);
         return;
       case "watch":
         this.watch(request.id, request.path, request.at);
@@ -418,12 +640,46 @@ export class NetServer {
     }
   }
 
+  /// A seek's replayed operation, shown to a resumable view.
+  private replayed(request: Extract<NetRequest, { type: "replayed" }>): void {
+    if (!(this.view instanceof ResumeView)) return;
+    try {
+      if (request.op === "read") {
+        this.view.observeRead(request.path, request.found === undefined ? undefined : decodeValueJson(request.found));
+      } else {
+        this.view.observeWrite(request.path, decodeValueJson(request.data), request.written);
+      }
+    } catch {
+      // A malformed observation shows nothing.
+    }
+  }
+
+  /// Send `bytes` (waiting for room); an answer too large for the ring is
+  /// refused as a resource limit instead.
+  private async send(bytes: Uint8Array): Promise<void> {
+    let out = bytes;
+    if (out.length > this.ring.capacity) {
+      out = frame(errorAnswer(new StoreError(status.RESOURCE_LIMIT, "answer exceeds the network channel")));
+    }
+    await this.ring.waitRoom(out.length);
+    if (!this.ring.closed()) this.ring.writeAll(out);
+  }
+
   private async answer(request: Extract<NetRequest, { type: "net" }>): Promise<void> {
     let answer: StoreValue;
     try {
-      if (request.op === "read") {
+      if (request.op === "resume") {
+        if (this.view instanceof ResumeView) this.view.resume();
+        answer = { absent: true };
+      } else if (request.op === "read") {
         const now = this.view.now(request.path);
-        const value = "parked" in now ? await this.view.wait(request.path) : now.value;
+        let value: StoreValue | undefined;
+        if ("parked" in now) {
+          await this.send(PARKED_FRAME);
+          value = await this.view.wait(request.path);
+        } else {
+          value = now.value;
+        }
         answer = value === undefined ? { absent: true } : { ok: value };
       } else {
         answer = { ok: this.view.write(request.path, decodeValueJson(request.data)) };
@@ -431,12 +687,22 @@ export class NetServer {
     } catch (error) {
       answer = errorAnswer(error);
     }
-    let bytes = frame(answer);
-    if (bytes.length > this.ring.capacity) {
-      bytes = frame(errorAnswer(new StoreError(status.RESOURCE_LIMIT, "answer exceeds the network channel")));
+    let bytes: Uint8Array;
+    try {
+      bytes = frame(answer);
+    } catch (error) {
+      bytes = frame(errorAnswer(error));
     }
-    await this.ring.waitRoom(bytes.length);
-    this.ring.writeAll(bytes);
+    await this.send(bytes);
+  }
+
+  /// Something failed outside any answer: the worker must not wait on.
+  private fail(): void {
+    try {
+      this.ring.writeAll(frame(errorAnswer(new StoreError(status.OVERLOADED, "store temporarily unavailable"))));
+    } catch {
+      this.ring.close();
+    }
   }
 
   /// Wait on `path` for watch `id` (its namespace path `at`): one event,
@@ -462,9 +728,11 @@ export class NetServer {
     );
   }
 
-  /// The block stopped: its watches end unfired.
+  /// The block stopped: its watches end unfired, and the channel closes.
   close(): void {
+    this.closed = true;
     for (const abort of this.watches.values()) abort.abort();
     this.watches.clear();
+    this.ring.close();
   }
 }

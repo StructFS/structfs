@@ -437,10 +437,25 @@ change observable behaviour.
   payloads, `transcriptFormat: "value-json"` writes `fw --record`'s tagged
   lines (and `fromJsonl` reads them). Guests may declare
   `application/vnd.structfs.value+json;version=1` (`value-json.ts`).
-  Pinned by `net-parity.jsonl` (a 290-operation script run against the
-  crate), the networked `net-probe.wat`'s native recording (replayed here,
-  and reproduced byte for byte) and its browser recording (replayed
-  natively) — featherweight/tests/browser_network.rs.
+  Views are `fw`'s `block_limits()` by default (`BLOCK_LIMITS`, grant
+  overrides validated), reserve every block name of the network (and a
+  `roster`) on every endpoint, wrap in a `Resume` port (`net-resume.ts`)
+  so a seek past network writes hands off as natively (connections reset,
+  listeners re-bound or lost, watches re-armed), and honour
+  `allow_unpublished`; publications compare as parsed addresses. The
+  network can run in its own worker (`net-worker.ts`: `serveNetwork`,
+  `RemoteNetwork`); waits park on per-handle gates; the channel bounds a
+  guest's park (an unanswered or closed channel is `unavailable`); page
+  streams' cancel and close end cleanly, with `whenListening` and a
+  FinalizationRegistry backstop; a whole-run replay creates no view.
+  `byte-ring.ts` wakes its consumer on an epoch word (a `close` cannot be
+  missed) and requires power-of-two capacities. Pinned by
+  `net-parity.jsonl` (a 290-operation script run against the crate),
+  `net-scenarios.jsonl` (parked waits, teardown, exhaustion, and views
+  built as `fw` builds them), the networked `net-probe.wat`'s native
+  recording (replayed here, reproduced byte for byte, and sought) and its
+  browser recording (replayed and sought natively) —
+  featherweight/tests/browser_network.rs.
 - Isotope spec: chapter 15, the network profile (paths, rules, states,
   errors, descriptors, providers and composition, Featherweight's grant,
   determinism classes, the seek rule); spec 12's *Classes Declared by

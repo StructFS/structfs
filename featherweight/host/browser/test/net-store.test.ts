@@ -8,8 +8,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-import { MemoryNetwork, Switch, type Limits, type NetView } from "../net-store.ts";
-import { canonicalText, decodePayload, StoreError } from "../structfs-host.ts";
+import { BrowserNetwork, type NetworkGrant, type PageConnection } from "../net-grant.ts";
+import { getPath, MemoryNetwork, Switch, type Limits, type NetView, type SwitchEndpoint } from "../net-store.ts";
+import { canonicalText, decodePayload, StoreError, type StoreValue } from "../structfs-host.ts";
 import { kindOf } from "../transcript.ts";
 import { encodeValueJson } from "../value-json.ts";
 
@@ -82,6 +83,133 @@ test("the port answers the crate's parity script byte for byte", () => {
     const line = canonicalText({ answer, op: op.op, path: op.path, view: op.view });
     assert.equal(line, expected[index], `op ${index}: ${op.view} ${op.op} ${op.path}`);
   });
+});
+
+interface ScenarioHeader {
+  limits: Partial<Limits>;
+  switch: { name: string }[];
+  fw: {
+    limits: Partial<Limits>;
+    roster: string[];
+    blocks: { name: string; publish?: number[]; expose?: number[]; links?: Record<string, string> }[];
+  };
+  memories: { name: string; limits: Partial<Limits> }[];
+}
+
+interface Step {
+  op: string;
+  view?: string;
+  path?: string;
+  data?: string;
+  id?: string;
+  field?: string;
+  guest?: number;
+  repeat?: number;
+}
+
+/// The host address the page reaches a published guest port at, here.
+const pageAddress = (guest: number): string => `127.0.0.1:${18_000 + guest}`;
+
+test("the port answers the crate's scenarios: waits, teardown, exhaustion, fw's views", async () => {
+  const { header, steps } = JSON.parse(fixture("net-scenarios-ops.json")) as { header: ScenarioHeader; steps: Step[] };
+  const expected = fixture("net-scenarios.jsonl").split("\n").filter((line) => line !== "");
+  assert.equal(steps.length, expected.length);
+  const network = new Switch(header.limits);
+  const views = new Map<string, NetView>();
+  const endpoints = new Map<string, SwitchEndpoint>();
+  for (const { name } of header.switch) {
+    const endpoint = network.endpoint(name);
+    views.set(name, endpoint);
+    endpoints.set(name, endpoint);
+  }
+  const fw = new BrowserNetwork({ limits: header.fw.limits, roster: header.fw.roster });
+  for (const block of header.fw.blocks) {
+    const grant: NetworkGrant = {
+      publish: (block.publish ?? []).map((guest) => ({ guest, host: pageAddress(guest) })),
+    };
+    if (block.expose !== undefined) grant.expose = block.expose;
+    if (block.links !== undefined) grant.links = block.links;
+    views.set(block.name, fw.view(block.name, grant));
+  }
+  for (const { name, limits } of header.memories) views.set(name, new MemoryNetwork(limits));
+  const decode = (data: string): StoreValue => decodePayload(new TextEncoder().encode(data));
+  const waits = new Map<string, { done: boolean; value?: StoreValue; error?: unknown }>();
+  const pages = new Map<string, PageConnection>();
+  const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 5));
+  for (const [index, step] of steps.entries()) {
+    const view = step.view === undefined ? undefined : views.get(step.view);
+    let answer: unknown;
+    switch (step.op) {
+      case "read":
+      case "write": {
+        assert.ok(view);
+        for (let i = 0; i < (step.repeat ?? 1); i += 1) {
+          try {
+            if (step.op === "read") {
+              const now = view.now(step.path ?? "");
+              answer = "parked" in now ? "pending" : now.value === undefined ? "absent" : { found: encodeValueJson(now.value) };
+            } else {
+              answer = { wrote: view.write(step.path ?? "", decode(step.data ?? "null")) };
+            }
+          } catch (error) {
+            answer = failed(error);
+          }
+        }
+        break;
+      }
+      case "wait": {
+        assert.ok(view);
+        const state: { done: boolean; value?: StoreValue; error?: unknown } = { done: false };
+        view.wait(step.path ?? "").then(
+          (value) => Object.assign(state, { done: true, value }),
+          (error: unknown) => Object.assign(state, { done: true, error }),
+        );
+        waits.set(step.id ?? "", state);
+        answer = "started";
+        break;
+      }
+      case "await": {
+        await flush();
+        const state = waits.get(step.id ?? "");
+        assert.ok(state);
+        if (!state.done) answer = "pending";
+        else if (state.error !== undefined) answer = failed(state.error);
+        else {
+          const value = step.field === undefined ? state.value : getPath(state.value, step.field.split("/"));
+          answer = value === undefined ? "absent" : { found: encodeValueJson(value) };
+        }
+        break;
+      }
+      case "release":
+        assert.ok(view);
+        view.release();
+        answer = "done";
+        break;
+      case "drop":
+        endpoints.get(step.view ?? "")?.drop();
+        views.delete(step.view ?? "");
+        answer = "done";
+        break;
+      case "host-connect":
+        try {
+          pages.set(step.id ?? "", fw.connect(pageAddress(step.guest === 80 ? 80 : 9999)));
+          answer = "connected";
+        } catch {
+          answer = "refused";
+        }
+        break;
+      case "host-send": {
+        const page = pages.get(step.id ?? "");
+        assert.ok(page);
+        await page.writable.getWriter().write(new TextEncoder().encode(step.data ?? ""));
+        answer = "sent";
+        break;
+      }
+    }
+    const line: Record<string, unknown> = { ...step, answer };
+    delete line["data"];
+    assert.equal(canonicalText(line), expected[index], `step ${index}: ${JSON.stringify(step)}`);
+  }
 });
 
 const map = (o: Record<string, unknown>): unknown => o;

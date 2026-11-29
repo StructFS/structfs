@@ -604,3 +604,21 @@ export const LIMITS = {
   "sockets": 64,
   "stream_capacity": 65536
 };
+
+/// `featherweight::network::block_limits()`: what `fw` bounds each
+/// block's view by — the browser host's default for a granted view.
+export const BLOCK_LIMITS = {
+  "accepted": 512,
+  "backlog": 32,
+  "buffer_bytes": 67108864,
+  "connecting": 32,
+  "conns": 512,
+  "datagram_bytes": 1048576,
+  "datagram_queue": 256,
+  "draining": 16,
+  "lingering": 4,
+  "listeners": 64,
+  "lookups": 32,
+  "sockets": 64,
+  "stream_capacity": 65536
+};

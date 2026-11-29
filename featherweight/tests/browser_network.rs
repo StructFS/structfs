@@ -147,12 +147,17 @@ fn schema_ts() -> String {
          export const DOCS: Record<string, unknown> = {};\n\
          \n\
          /// `structfs_net::Limits::default()`.\n\
-         export const LIMITS = {};\n",
+         export const LIMITS = {};\n\
+         \n\
+         /// `featherweight::network::block_limits()`: what `fw` bounds each\n\
+         /// block's view by — the browser host's default for a granted view.\n\
+         export const BLOCK_LIMITS = {};\n",
         pretty(&serde_json::Value::from(templates)),
         pretty(&serde_json::to_value(options).unwrap()),
         pretty(&serde_json::to_value(fields).unwrap()),
         pretty(&json_of(&docs)),
         pretty(&serde_json::to_value(Limits::default()).unwrap()),
+        pretty(&serde_json::to_value(network::block_limits()).unwrap()),
     )
 }
 
@@ -715,14 +720,506 @@ fn the_network_parity_fixture_is_current() {
     );
 }
 
-/// Regenerates the schema module, the parity fixture and the native
-/// recording of the networked probe (see this file's docs).
+// ── The scenarios: waits, teardown, exhaustion, and fw's own views ───
+
+/// One step of the scenario script.
+#[derive(Clone, Copy)]
+enum Step {
+    /// An operation, as in the parity script.
+    Op(Op),
+    /// The same operation `n` times; the last answer is recorded.
+    Repeat(usize, Op),
+    /// Start a read that may park, under an id (nothing recorded).
+    Wait(&'static str, &'static str, &'static str),
+    /// The started read's answer by now — `pending` while it parks.
+    Await(&'static str),
+    /// `Await`, recording one field of the answer (a host client's
+    /// address, which the host picks, is no part of the record).
+    AwaitField(&'static str, &'static str),
+    /// Release a view (every handle closed; parked waits fail).
+    Release(&'static str),
+    /// Drop a switch view: it leaves the switch, its handles closed.
+    Drop(&'static str),
+    /// A host client (the page, in the browser host) connects to the host
+    /// address the view's guest port is published at.
+    HostConnect(&'static str, &'static str, u16),
+    /// The host client sends text.
+    HostSend(&'static str, &'static str),
+}
+
+use Step::{
+    Await, AwaitField, Drop as DropView, HostConnect, HostSend, Op as Do, Release, Repeat, Wait,
+};
+
+/// The limits of `fw`'s grant, as the scenario's `fw` views have them: its
+/// `block_limits()`, with two outbound connections (so the budget meets
+/// the policy).
+fn fw_limits() -> Limits {
+    network::block_limits().with_conns(2)
+}
+
+/// The memory views' limits: `eph` holds every ephemeral port in UDP
+/// sockets; `buf` has a buffer budget of a few handles.
+fn eph_limits() -> Limits {
+    Limits::default()
+        .with_sockets(20_000)
+        .with_datagram_bytes(1)
+        .with_buffer_bytes(1 << 20)
+}
+
+fn buf_limits() -> Limits {
+    Limits::default()
+        .with_datagram_bytes(100)
+        .with_stream_capacity(16)
+        .with_backlog(1)
+        .with_buffer_bytes(300)
+}
+
+/// Views `a` and `b` are endpoints of one switch (the parity limits);
+/// `api` and `cache` are built as `fw` builds a block's `$net` —
+/// `Resume(Union(switch endpoint, Policy(Edge)))`, the roster's names
+/// reserved, `api` publishing guest port 80 (exposing 80 and 81) and
+/// linking `store` to `cache`; `eph` and `buf` are memory networks.
+const STEPS: &[Step] = &[
+    // Parked waits, answered by the wait itself.
+    Do(w("a", "tcp/listen", r#"{"port": 1}"#)),
+    Wait("w1", "a", "tcp/listeners/0/ready"),
+    Await("w1"),
+    Do(w("b", "tcp/connect", r#"{"to": "a:1"}"#)),
+    Await("w1"),
+    Wait("w2", "a", "tcp/ready/wait"),
+    Await("w2"),
+    Do(r("a", "tcp/listeners/0/accept")),
+    Wait("w3", "a", "tcp/conns/0/ready/read"),
+    Await("w3"),
+    Do(w("b", "tcp/conns/0/tx", r#""hi""#)),
+    Await("w3"),
+    Wait("w4", "a", "tcp/listeners/0/ready"),
+    Do(w("a", "tcp/listeners/0", "null")),
+    Await("w4"),
+    Wait("w5", "a", "udp/ready/wait"),
+    Wait("w6", "a", "tcp/conns/0/ready/write"),
+    Release("a"),
+    Await("w5"),
+    Await("w6"),
+    Do(r("b", "tcp/conns/0/state")),
+    Do(r("b", "tcp/conns/0/rx/10")),
+    // A listener closed with a connection pending: the connector resets.
+    Do(w("a", "tcp/listen", r#"{"port": 2}"#)),
+    Do(w("b", "tcp/connect", r#"{"to": "a:2"}"#)),
+    Do(r("b", "tcp/conns/1/state")),
+    Do(w("a", "tcp/listeners/1", "null")),
+    Do(r("b", "tcp/conns/1/state")),
+    Do(r("b", "tcp/conns/1/rx/10")),
+    Do(w("b", "tcp/conns/1/tx", r#""x""#)),
+    Do(r("b", "tcp/ready")),
+    // An endpoint dropped mid-connection.
+    Do(w("a", "tcp/listen", r#"{"port": 3}"#)),
+    Do(w("b", "tcp/connect", r#"{"to": "a:3"}"#)),
+    Do(r("a", "tcp/listeners/2/accept")),
+    Do(w("a", "tcp/conns/1/tx", r#""last""#)),
+    Wait("w7", "b", "tcp/conns/2/ready/read"),
+    DropView("a"),
+    Await("w7"),
+    Do(r("b", "tcp/conns/2/rx/10")),
+    Do(r("b", "tcp/conns/2/state")),
+    Do(r("b", "tcp/conns/2/rx/10")),
+    Do(w("b", "tcp/connect", r#"{"to": "a:3"}"#)),
+    Do(r("b", "tcp/conns/3/reason")),
+    // Every ephemeral port, then none.
+    Repeat(16_384, w("eph", "udp/bind", r#"{"port": 0}"#)),
+    Do(w("eph", "udp/bind", r#"{"port": 0}"#)),
+    Do(r("eph", "udp/sockets/16383/local")),
+    Do(w("eph", "udp/sockets/16383", "null")),
+    Do(w("eph", "udp/bind", r#"{"port": 0}"#)),
+    // The buffer budget.
+    Do(w("buf", "udp/bind", r#"{"port": 1}"#)),
+    Do(w("buf", "udp/bind", r#"{"port": 2}"#)),
+    Do(w("buf", "udp/bind", r#"{"port": 3}"#)),
+    Do(w("buf", "udp/bind", r#"{"port": 4}"#)),
+    Do(w("buf", "tcp/listen", r#"{"port": 5}"#)),
+    Do(w("buf", "udp/sockets/0", "null")),
+    Do(w("buf", "tcp/listen", r#"{"port": 5}"#)),
+    Do(w("buf", "tcp/connect", r#"{"to": "localhost:5"}"#)),
+    // fw's views: the merged policy, publication, refusals and budgets.
+    Do(r("api", "policy")),
+    Do(r("cache", "policy")),
+    Do(r("api", "policy/tcp/80")),
+    Do(w("api", "policy", "{}")),
+    Do(w("api", "tcp/listen", r#"{"port": 80}"#)),
+    Do(w("api", "tcp/listen", r#"{"port": 81}"#)),
+    Do(r("api", "tcp/listeners/0")),
+    Do(r("api", "tcp/listeners/1/published")),
+    Do(r("api", "tcp/listeners")),
+    Do(w("api", "tcp/connect", r#"{"to": "example.com:443"}"#)),
+    Do(w("api", "tcp/connect", r#"{"to": "10.0.0.1:5432"}"#)),
+    Do(w("api", "tcp/connect", r#"{"to": "store:6379"}"#)),
+    Do(r("api", "tcp/conns/0/state")),
+    Do(r("api", "tcp/conns/0/reason")),
+    Do(r("api", "tcp/conns/0/remote")),
+    Do(w("api", "tcp/connect", r#"{"to": "later:1"}"#)),
+    Do(r("api", "tcp/conns/1/reason")),
+    Do(w("api", "tcp/connect", r#"{"to": "cache:1"}"#)),
+    Do(w("api", "tcp/connect", r#"{"to": "example.com:443"}"#)),
+    Do(w("api", "tcp/connect", r#"{"to": "example.com:0"}"#)),
+    Do(r("api", "resolve/example")),
+    Do(r("api", "resolve/later")),
+    Do(r("api", "resolve/store")),
+    Do(r("api", "resolve/api")),
+    Do(r("api", "resolve/localhost")),
+    Do(w("api", "udp/bind", r#"{"port": 0}"#)),
+    Do(w(
+        "api",
+        "udp/sockets/0/send",
+        r#"{"to": "example.com:53", "bytes": "q"}"#,
+    )),
+    Do(w(
+        "api",
+        "udp/sockets/0/send",
+        r#"{"to": "cache:53", "bytes": "q"}"#,
+    )),
+    Do(r("api", "tcp/ready")),
+    // The host reaches the published port; the block accepts.
+    HostConnect("h1", "api", 80),
+    HostConnect("h2", "api", 81),
+    Wait("w8", "api", "tcp/listeners/0/ready"),
+    Await("w8"),
+    Do(r("api", "tcp/listeners/0/accept")),
+    Do(r("api", "tcp/conns/2/local")),
+    Do(r("api", "tcp/conns/2/state")),
+    Do(r("api", "tcp/conns/2/interest")),
+    HostSend("h1", "hello"),
+    Wait("w9", "api", "tcp/conns/2/ready/read"),
+    AwaitField("w9", "readable"),
+    Do(r("api", "tcp/conns/2/rx/100")),
+    Do(w("api", "tcp/conns/2/tx", r#""back""#)),
+    Do(w("api", "tcp/conns/2", "null")),
+    Do(r("api", "tcp/conns")),
+];
+
+fn step_json(step: &Step) -> serde_json::Value {
+    let op = |(view, op, path, data): &Op| {
+        let mut entry = serde_json::json!({"view": view, "op": op, "path": path});
+        if let Some(data) = data {
+            entry["data"] = serde_json::Value::from(*data);
+        }
+        entry
+    };
+    match step {
+        Do(o) => op(o),
+        Repeat(n, o) => {
+            let mut entry = op(o);
+            entry["repeat"] = serde_json::Value::from(*n);
+            entry
+        }
+        Wait(id, view, path) => {
+            serde_json::json!({"op": "wait", "id": id, "view": view, "path": path})
+        }
+        Await(id) => serde_json::json!({"op": "await", "id": id}),
+        AwaitField(id, field) => serde_json::json!({"op": "await", "id": id, "field": field}),
+        Release(view) => serde_json::json!({"op": "release", "view": view}),
+        DropView(view) => serde_json::json!({"op": "drop", "view": view}),
+        HostConnect(id, view, guest) => {
+            serde_json::json!({"op": "host-connect", "id": id, "view": view, "guest": guest})
+        }
+        HostSend(id, text) => serde_json::json!({"op": "host-send", "id": id, "data": text}),
+    }
+}
+
+fn scenario_header() -> serde_json::Value {
+    serde_json::json!({
+        "limits": serde_json::to_value(parity_limits()).unwrap(),
+        "switch": [{"name": "a"}, {"name": "b"}],
+        "fw": {
+            "limits": serde_json::to_value(fw_limits()).unwrap(),
+            "roster": ["api", "cache", "later"],
+            "blocks": [
+                {"name": "api", "publish": [80], "expose": [80, 81], "links": {"store": "cache"}},
+                {"name": "cache"},
+            ],
+        },
+        "memories": [
+            {"name": "eph", "limits": serde_json::to_value(eph_limits()).unwrap()},
+            {"name": "buf", "limits": serde_json::to_value(buf_limits()).unwrap()},
+        ],
+    })
+}
+
+fn scenario_ops_json() -> String {
+    let steps: Vec<String> = STEPS.iter().map(|s| canonical(&step_json(s))).collect();
+    format!(
+        "{{\"header\":{},\n\"steps\":[\n{}\n]}}\n",
+        canonical(&scenario_header()),
+        steps.join(",\n")
+    )
+}
+
+type FwView = structfs_net::Resume<
+    structfs_net::Union<SwitchEndpoint, structfs_net::Policy<structfs_net::Edge>>,
+>;
+
+/// A scenario view: any provider, as one store.
+enum AnyView {
+    Endpoint(SwitchEndpoint),
+    Memory(MemoryNetwork),
+    Fw(FwView),
+}
+
+impl AnyView {
+    fn read(&self, path: &Path) -> structfs_core_store::DetachedFuture<Option<Record>> {
+        match self {
+            AnyView::Endpoint(e) => e.clone().read_detached(path),
+            AnyView::Memory(m) => m.clone().read_detached(path),
+            AnyView::Fw(f) => f.clone().read_detached(path),
+        }
+    }
+
+    fn write(&self, path: &Path, value: Value) -> structfs_core_store::DetachedFuture<Path> {
+        match self {
+            AnyView::Endpoint(e) => e.clone().write_detached(path, Record::parsed(value)),
+            AnyView::Memory(m) => m.clone().write_detached(path, Record::parsed(value)),
+            AnyView::Fw(f) => f.clone().write_detached(path, Record::parsed(value)),
+        }
+    }
+
+    fn release(&self) {
+        use structfs_net::Release as _;
+        match self {
+            AnyView::Endpoint(e) => e.release(),
+            AnyView::Memory(m) => m.release(),
+            AnyView::Fw(f) => f.release(),
+        }
+    }
+}
+
+/// `fw`'s view of block `name` (featherweight/src/network.rs `import`):
+/// its host publications at `published` (guest → host address).
+fn fw_view(switch: &Switch, name: &str, published: &[(u16, String)]) -> FwView {
+    use structfs_net::{Edge, EdgeConfig, LookupPool, Policy, PolicyConfig, Resume, Union};
+    let limits = fw_limits();
+    let budget = structfs_net::BufferBudget::new(limits.buffer_bytes);
+    let endpoint = switch.budgeted_endpoint("", name, budget.clone()).unwrap();
+    let roster = ["api", "cache", "later"];
+    if name == "api" {
+        endpoint.link("store", "cache").unwrap();
+    }
+    endpoint.reserve(roster).unwrap();
+    let edge = Edge::with_config(
+        tokio::runtime::Handle::current(),
+        EdgeConfig::default()
+            .without_host_loopback()
+            .with_limits(limits.clone())
+            .with_lookup_pool(LookupPool::new(network::LOOKUPS, network::lookup_share(2)))
+            .with_lookup_key(name)
+            .with_buffer_budget(budget.clone()),
+    );
+    let mut config = PolicyConfig::new().guest_addr(name);
+    for (guest, host) in published {
+        config = config.publish(*guest, host.clone());
+    }
+    if name == "api" {
+        config = config.expose(80).expose(81);
+    }
+    for reserved in roster {
+        config = config.reserve(reserved);
+    }
+    let policy = Policy::from_config(edge, &config)
+        .unwrap()
+        .limits(limits)
+        .buffer_budget(budget)
+        .ephemeral_ports(endpoint.ephemeral_ports());
+    Resume::new(Union::new(endpoint, policy))
+}
+
+/// A host port nothing listens on.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// The answer an operation's outcome records.
+fn read_answer(outcome: Result<Option<Record>, Error>) -> serde_json::Value {
+    match outcome {
+        Ok(None) => serde_json::Value::from("absent"),
+        Ok(Some(record)) => found(&record.into_value(&NoCodec).unwrap()),
+        Err(error) => failed(&error),
+    }
+}
+
+/// Run the scenarios against the crate's providers (and `fw`'s own
+/// views): one canonical line per step.
+async fn scenario_answers() -> String {
+    use tokio::io::AsyncWriteExt;
+    let switch = Switch::with_limits(parity_limits());
+    let fw_switch = Switch::with_limits(fw_limits());
+    let api_host = format!("127.0.0.1:{}", free_port());
+    let mut views: HashMap<&str, AnyView> = HashMap::from([
+        ("a", AnyView::Endpoint(switch.endpoint("a").unwrap())),
+        ("b", AnyView::Endpoint(switch.endpoint("b").unwrap())),
+        (
+            "api",
+            AnyView::Fw(fw_view(&fw_switch, "api", &[(80, api_host.clone())])),
+        ),
+        ("cache", AnyView::Fw(fw_view(&fw_switch, "cache", &[]))),
+        (
+            "eph",
+            AnyView::Memory(MemoryNetwork::with_limits(eph_limits())),
+        ),
+        (
+            "buf",
+            AnyView::Memory(MemoryNetwork::with_limits(buf_limits())),
+        ),
+    ]);
+    let codec = MultiCodec::standard();
+    let decode = |data: &str| {
+        codec
+            .decode(&Bytes::copy_from_slice(data.as_bytes()), &Format::JSON)
+            .unwrap()
+    };
+    type Started = (
+        structfs_core_store::DetachedFuture<Option<Record>>,
+        Poll<Result<Option<Record>, Error>>,
+    );
+    let mut waits: HashMap<&str, Started> = HashMap::new();
+    let mut hosts: HashMap<&str, tokio::net::TcpStream> = HashMap::new();
+    let mut lines = String::new();
+    for step in STEPS {
+        let mut line = step_json(step);
+        line.as_object_mut().unwrap().remove("data");
+        let answer = match step {
+            Do((name, op, path, data)) | Repeat(_, (name, op, path, data)) => {
+                let times = if let Repeat(n, _) = step { *n } else { 1 };
+                let view = &views[name];
+                let at = Path::parse(path).unwrap();
+                let mut answer = serde_json::Value::Null;
+                for _ in 0..times {
+                    let parks = structfs_net::template_of(&at).is_some_and(|t| t.blocking);
+                    answer = if *op == "read" && parks {
+                        // Polled once: a `ready` read that would park
+                        // answers `pending` (scenarios wait explicitly).
+                        match poll_once(view.read(&at)) {
+                            Poll::Pending => serde_json::Value::from("pending"),
+                            Poll::Ready(outcome) => read_answer(outcome),
+                        }
+                    } else if *op == "read" {
+                        // Never parks, but a union's may take a turn.
+                        match tokio::time::timeout(Duration::from_secs(5), view.read(&at)).await {
+                            Err(_) => serde_json::Value::from("pending"),
+                            Ok(outcome) => read_answer(outcome),
+                        }
+                    } else {
+                        let value = decode(data.expect("a write's payload"));
+                        match tokio::time::timeout(Duration::from_secs(5), view.write(&at, value))
+                            .await
+                        {
+                            Err(_) => serde_json::Value::from("pending"),
+                            Ok(Ok(wrote)) => serde_json::json!({"wrote": wrote.to_string()}),
+                            Ok(Err(error)) => failed(&error),
+                        }
+                    };
+                }
+                answer
+            }
+            Wait(id, name, path) => {
+                // Polled once now, so the wait parks on what holds now
+                // (a handle closed later fails it, never reads absent).
+                let mut read = views[name].read(&Path::parse(path).unwrap());
+                let first = poll_once(&mut read);
+                waits.insert(id, (read, first));
+                serde_json::Value::from("started")
+            }
+            Await(id) | AwaitField(id, _) => {
+                let (mut read, first) = waits.remove(id).expect("a started wait");
+                let outcome = match first {
+                    Poll::Ready(outcome) => Some(outcome),
+                    Poll::Pending => tokio::time::timeout(Duration::from_millis(300), &mut read)
+                        .await
+                        .ok(),
+                };
+                match (outcome, step) {
+                    (None, _) => {
+                        waits.insert(id, (read, Poll::Pending));
+                        serde_json::Value::from("pending")
+                    }
+                    (Some(Ok(Some(record))), AwaitField(_, field)) => {
+                        let value = record.into_value(&NoCodec).unwrap();
+                        match value.get(&Path::parse(field).unwrap()) {
+                            Some(field) => found(field),
+                            None => serde_json::Value::from("absent"),
+                        }
+                    }
+                    (Some(outcome), _) => read_answer(outcome),
+                }
+            }
+            Release(name) => {
+                views[name].release();
+                serde_json::Value::from("done")
+            }
+            DropView(name) => {
+                views.remove(name);
+                serde_json::Value::from("done")
+            }
+            HostConnect(id, _, guest) => {
+                let to = if *guest == 80 {
+                    api_host.clone()
+                } else {
+                    format!("127.0.0.1:{}", free_port())
+                };
+                match tokio::net::TcpStream::connect(&to).await {
+                    Ok(stream) => {
+                        hosts.insert(id, stream);
+                        serde_json::Value::from("connected")
+                    }
+                    Err(_) => serde_json::Value::from("refused"),
+                }
+            }
+            HostSend(id, text) => {
+                hosts
+                    .get_mut(id)
+                    .expect("a host connection")
+                    .write_all(text.as_bytes())
+                    .await
+                    .unwrap();
+                serde_json::Value::from("sent")
+            }
+        };
+        line["answer"] = answer;
+        lines.push_str(&canonical(&line));
+        lines.push('\n');
+    }
+    lines
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_network_scenarios_are_current() {
+    if !fixtures_present() {
+        return;
+    }
+    assert_eq!(
+        std::fs::read_to_string(native_fixture("net-scenarios-ops.json")).ok(),
+        Some(scenario_ops_json()),
+        "net-scenarios-ops.json is stale: regenerate it (see this file's docs)"
+    );
+    assert_eq!(
+        std::fs::read_to_string(native_fixture("net-scenarios.jsonl")).ok(),
+        Some(scenario_answers().await),
+        "net-scenarios.jsonl is not what the crate answers: regenerate it"
+    );
+}
+
+/// Regenerates the schema module, the parity and scenario fixtures and
+/// the native recording of the networked probe (see this file's docs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn regenerate() {
     std::fs::write(browser_dir().join("net-schema.ts"), schema_ts()).unwrap();
     publish("net-parity-ops.json", parity_ops_json().as_bytes());
     publish("net-parity.jsonl", parity_answers().as_bytes());
+    publish("net-scenarios-ops.json", scenario_ops_json().as_bytes());
+    publish("net-scenarios.jsonl", scenario_answers().await.as_bytes());
     regenerate_probe().await;
 }
 
@@ -800,7 +1297,46 @@ async fn replay_probe(fixture: &str) {
     let out = tempfile::tempdir().unwrap();
     let file = out.path().join("replayed.jsonl");
     std::fs::copy(native_fixture(fixture), &file).unwrap();
-    run_probe(TranscriptMode::Replay(file_provider(file)), true).await;
+    let cell = run_probe(TranscriptMode::Replay(file_provider(file)), true).await;
+    assert_eq!(
+        cell.exit_code(),
+        0,
+        "the probe's operations answered as recorded"
+    );
+}
+
+/// Seek a committed recording of the probe to `horizon` operations, then
+/// run on live under the grant: its exit code.
+async fn seek_probe(fixture: &str, horizon: u64) -> Option<i64> {
+    if !native_fixture(fixture).exists() {
+        return None;
+    }
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("sought.jsonl");
+    std::fs::copy(native_fixture(fixture), &file).unwrap();
+    let mode = TranscriptMode::Seek {
+        provider: file_provider(file),
+        to: Arc::new(move |_: &str| Some(horizon)),
+    };
+    Some(run_probe(mode, false).await.exit_code())
+}
+
+/// A seek past `tcp/listen` hands off to the resumable view: the listener
+/// is re-bound at its port under its id and the probe runs on (exit 0).
+/// Past the connect and the watch (3 operations), the connection reads
+/// reset and the re-armed watch fires at once; the probe's accept then
+/// finds nothing, so its 6th operation answers otherwise (exit 6). The
+/// browser host's tests seek both recordings to the same horizons and
+/// must exit the same way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seeks_of_either_recording_hand_off_as_the_browser_host_does() {
+    for fixture in ["net-rust-recorded.jsonl", "net-js-recorded.jsonl"] {
+        for (horizon, exit) in [(1, 0), (3, 6)] {
+            if let Some(code) = seek_probe(fixture, horizon).await {
+                assert_eq!(code, exit, "{fixture} sought to {horizon}");
+            }
+        }
+    }
 }
 
 /// The native recording replays here, as it does in the browser host.

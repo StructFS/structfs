@@ -156,10 +156,11 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   them. Every provider serves the guest's effective policy read-only at
   `policy`; the host's `Observer` (class `observation`) reads live handles
   and byte counters, never in a guest namespace. The browser host ports
-  `Switch`/`MemoryNetwork` to TS (`featherweight/host/browser/net-store.ts`,
-  page edge in `net-grant.ts`); `featherweight/tests/browser_network.rs`
-  generates its `net-schema.ts` and parity/transcript fixtures — rerun its
-  ignored `regenerate` after changing the crate's schema or answers
+  `Switch`/`MemoryNetwork`/`Resume` to TS (`featherweight/host/browser/net-store.ts`,
+  `net-resume.ts`; grant and page edge in `net-grant.ts`, network worker in
+  `net-worker.ts`); `featherweight/tests/browser_network.rs` generates its
+  `net-schema.ts` and the parity, scenario and transcript fixtures — rerun
+  its ignored `regenerate` after changing the crate's schema or answers
 - **Watches and classes** (featherweight-runtime, specs 09/12): a store
   declares per path, in its `meta` descriptors, whether a read parks
   (`blocking`), takes something away (`consuming`) and its determinism

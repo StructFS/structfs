@@ -12,7 +12,9 @@ import { Worker } from "node:worker_threads";
 
 import { createBlockStore } from "../block-store.ts";
 import { ByteRing, createRing } from "../byte-ring.ts";
+import { NetClient } from "../net-client.ts";
 import { BrowserNetwork, NetServer, watchError } from "../net-grant.ts";
+import { RemoteNetwork } from "../net-worker.ts";
 import { status, StoreError } from "../structfs-host.ts";
 import { decodeValueJsonBytes } from "../value-json.ts";
 import { WorkerHost, type WorkerHostOptions } from "../worker-host.ts";
@@ -82,9 +84,24 @@ test("grants are checked as fw checks them", () => {
   assert.throws(() => network.view("a", { allow: ["*:443"] } as never), /no outbound edge/);
   assert.throws(() => network.view("a", { nope: 1 } as never), /no field 'nope'/);
   assert.throws(() => network.view("a", { publish: [{ guest: 80, host: "127.0.0.1:0" }] }), /nonzero port/);
-  assert.throws(() => network.view("a", { publish: [{ guest: 80, host: "x:1" }], expose: [81] }), /not exposed/);
+  assert.throws(
+    () => network.view("a", { publish: [{ guest: 80, host: "127.0.0.1:1" }], expose: [81] }),
+    /does not expose guest port 80/,
+  );
+  assert.throws(() => network.view("a", { publish: [{ guest: 80, host: "x:1" }] }), /not an IP address literal/);
   network.view("a", { publish: [{ guest: 80, host: "localhost:8080" }] });
-  assert.throws(() => network.view("b", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] }), /published already/);
+  // Addresses compare as parsed: localhost is 127.0.0.1, a mapped IPv6
+  // address is its IPv4, and a wildcard claims the port on every address.
+  for (const host of ["127.0.0.1:8080", "[::ffff:127.0.0.1]:8080", "0.0.0.0:8080", "[::]:8080"]) {
+    assert.throws(
+      () => network.view("b", { publish: [{ guest: 80, host }] }),
+      /are the same host port/,
+      host,
+    );
+  }
+  network.view("b", { publish: [{ guest: 80, host: "[::1]:8080" }, { guest: 81, host: "127.0.0.1:8081" }] });
+  assert.throws(() => network.view("c", { limits: { nope: 1 } as never }), /network limits have no field 'nope'/);
+  assert.throws(() => network.view("c", { limits: { listeners: -1 } }), /non-negative integer/);
   assert.throws(() => network.view("a"), /already has an endpoint/);
   network.drop("a");
   network.view("a");
@@ -92,7 +109,7 @@ test("grants are checked as fw checks them", () => {
 });
 
 test("the page reaches a published listener; the block accepts, both stream", async () => {
-  const network = new BrowserNetwork({ stream_capacity: 8 });
+  const network = new BrowserNetwork({ limits: { stream_capacity: 8 } });
   const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] });
   assert.throws(() => network.connect(8080), /connection refused/);
   assert.equal(web.write("tcp/listen", map({ port: 80 })), "tcp/listeners/0");
@@ -157,8 +174,10 @@ test("the channel frames answers; watches fire once, unless cancelled", async ()
   server.handle({ type: "watch", id: 1, path: "tcp/ready/wait", at: "services/network/tcp/ready/wait" });
   server.handle({ type: "unwatch", id: 1 });
   server.handle({ type: "watch", id: 2, path: "tcp/listeners/0/ready", at: "services/network/tcp/listeners/0/ready" });
-  // A parked read answers when it would.
+  // A parked read says so first (the worker then waits unbounded), and
+  // answers when it would.
   server.handle({ type: "net", op: "read", path: "tcp/listeners/0/ready" });
+  assert.deepEqual(await answer(), { parked: true });
   network.view("peer").write("tcp/connect", map({ to: "web:7" }));
   assert.equal((await answer() as { ok: Record<string, unknown> }).ok["pending"], 1);
   await new Promise((r) => setTimeout(r, 5));
@@ -226,6 +245,130 @@ test("a watch on a network path is judged by its descriptor, and pinned", () => 
   });
 });
 
+test("a view is bounded by fw's block_limits, overridden per grant", () => {
+  const network = new BrowserNetwork();
+  const web = network.view("web");
+  // block_limits: backlog at most 32 (a listener's backlog is clamped).
+  web.write("tcp/listen", map({ port: 80, backlog: 1000 }));
+  for (let i = 0; i < 33; i += 1) {
+    const peer = network.view(`peer${i}`);
+    peer.write("tcp/connect", map({ to: "web:80" }));
+  }
+  assert.equal(web.read("tcp/listeners/0/pending"), 32);
+  const tight = network.view("tight", { limits: { listeners: 1 } });
+  tight.write("tcp/listen", map({ port: 1 }));
+  assert.throws(() => tight.write("tcp/listen", map({ port: 2 })), /listener budget of 1 exhausted/);
+});
+
+test("every block name is the switch's: a peer not running is refused, whatever the order", () => {
+  const network = new BrowserNetwork({ roster: ["db"] });
+  const web = network.view("web");
+  const state = (conn: string): unknown => [web.read(`${conn}/state`), web.read(`${conn}/reason`)];
+  // db is on the roster, not started: refused (not forbidden).
+  assert.deepEqual(state(web.write("tcp/connect", map({ to: "db:5432" }))), ["failed", "refused"]);
+  assert.deepEqual(web.read("resolve/db"), { addrs: [] });
+  // A block started later reserves its name on those before it, too.
+  const cache = network.view("cache");
+  cache.write("tcp/listen", map({ port: 6379 }));
+  assert.equal(web.read(`${web.write("tcp/connect", map({ to: "cache:6379" }))}/state`), "open");
+  network.drop("cache");
+  assert.deepEqual(state(web.write("tcp/connect", map({ to: "cache:6379" }))), ["failed", "refused"]);
+  // A name no block ever had is the policy's.
+  assert.throws(() => web.write("tcp/connect", map({ to: "elsewhere:1" })), /policy refuses/);
+});
+
+test("a handle's wait parks on its handle alone", async () => {
+  const network = new BrowserNetwork();
+  const web = network.view("web");
+  web.write("tcp/listen", map({ port: 80 }));
+  const endpoint = (web.inner as unknown as { endpoint: { engine: { changes: { parked: number } } } }).endpoint;
+  const parked = web.wait("tcp/listeners/0/ready");
+  assert.equal(endpoint.engine.changes.parked, 0, "not on the view's ready set");
+  const aggregate = web.wait("tcp/ready/wait");
+  assert.equal(endpoint.engine.changes.parked, 1);
+  network.view("peer").write("tcp/connect", map({ to: "web:80" }));
+  await parked;
+  await aggregate;
+  assert.equal(endpoint.engine.changes.parked, 0);
+});
+
+test("unpublished listens pass through to the page with allow_unpublished, bounded by expose", async () => {
+  const network = new BrowserNetwork();
+  const web = network.view("web", { allow_unpublished: true, expose: [3000, 3001] });
+  web.write("tcp/listen", map({ port: 3000 }));
+  web.write("tcp/listen", map({ port: 4000 }));
+  assert.equal(web.read("tcp/listeners/0/published"), true);
+  assert.equal(web.read("tcp/listeners/1/published"), false, "not exposed");
+  assert.equal(web.read("policy/allow_unpublished"), true);
+  const page = network.connect("127.0.0.1:3000");
+  assert.equal(page.local, "web:3000");
+  page.close();
+  assert.throws(() => network.connect(4000), /connection refused/);
+  await network.whenListening(3000);
+  // Not listening yet; listening once it listens.
+  const later = network.whenListening(3001);
+  web.write("tcp/listen", map({ port: 3001 }));
+  await later;
+});
+
+test("the page waits for a published listener; an abort or an ungranted address refuses", async () => {
+  const network = new BrowserNetwork();
+  const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] });
+  await assert.rejects(network.whenListening(9999), /no grant publishes 127.0.0.1:9999/);
+  const abort = new AbortController();
+  const aborted = network.whenListening(8080, abort.signal);
+  abort.abort();
+  await assert.rejects(aborted, /cancelled/);
+  const listening = network.whenListening(8080);
+  web.write("tcp/listen", map({ port: 80 }));
+  await listening;
+  assert.equal(network.switch.changes.parked, 0);
+});
+
+test("page streams: cancel shuts receive only; close ends a pending read cleanly", async () => {
+  const network = new BrowserNetwork();
+  const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] });
+  web.write("tcp/listen", map({ port: 80 }));
+  const page = network.connect(8080);
+  web.read("tcp/listeners/0/accept");
+  const reader = page.readable.getReader();
+  await reader.cancel();
+  // The block can no longer send; the page can still send.
+  assert.throws(() => web.write("tcp/conns/0/tx", "x"), /the peer closed the connection/);
+  const writer = page.writable.getWriter();
+  await writer.write(new TextEncoder().encode("hi"));
+  assert.deepEqual(web.read("tcp/conns/0/rx/10"), new TextEncoder().encode("hi"));
+  // A second connection: a read pending when the page closes ends done.
+  const second = network.connect(8080);
+  const pending = second.readable.getReader().read();
+  second.close();
+  assert.deepEqual(await pending, { done: true, value: undefined });
+});
+
+test("the channel never leaves a guest waiting on a broken server", async () => {
+  // A server that fails while framing an answer still answers.
+  const network = new BrowserNetwork();
+  const view = network.view("web");
+  const ring = new ByteRing(createRing(4096));
+  const server = new NetServer(
+    { ...view, now: () => ({ value: Symbol("unencodable") }), read: () => undefined, wait: async () => undefined, write: () => "", release: () => {} },
+    ring,
+    () => {},
+  );
+  server.handle({ type: "net", op: "read", path: "x" });
+  while (ring.available() < 4) await new Promise((r) => setTimeout(r, 1));
+  const head = ring.tryRead(4) as Uint8Array;
+  const answer = decodeValueJsonBytes(ring.tryRead(new DataView(head.buffer).getUint32(0, true)) as Uint8Array);
+  assert.equal((answer as { error: { detail: { kind: string } } }).error.detail.kind, "codec");
+  // A closed channel, or one that never answers, reads unavailable.
+  server.close();
+  const closed = new NetClient(ring, () => {});
+  assert.throws(() => closed.read("x"), /store temporarily unavailable/);
+  assert.throws(() => closed.read("x"), /store temporarily unavailable/, "and stays so");
+  const silent = new NetClient(new ByteRing(createRing(64)), () => {}, 20);
+  assert.throws(() => silent.read("x"), /store temporarily unavailable/);
+});
+
 const probe = await fixture("net-probe.wasm");
 
 const start = (t: { after: (f: () => Promise<void>) => void }, options: Partial<WorkerHostOptions>): Promise<WorkerHost> =>
@@ -273,11 +416,80 @@ test("recorded here in the spec 12 form, it is the committed browser recording",
 
 for (const name of ["net-rust-recorded.jsonl", "net-js-recorded.jsonl"]) {
   test(`${name} replays with no network mounted`, async (t) => {
-    const host = await start(t, { replay: (await fixture(name)).toString("utf8") });
+    // Granted a network, a whole-run replay still creates no view.
+    const network = new BrowserNetwork();
+    const host = await start(t, { replay: (await fixture(name)).toString("utf8"), network: { network } });
+    assert.deepEqual(network.switch.endpoints(), []);
     assert.equal(await finish(host), 0);
     assert.equal(host.transcriptRemaining(), 0);
   });
+
+  // A seek past `tcp/listen` hands off to a resumable view: the listener
+  // is re-bound at its port under its id, and the probe runs on live.
+  test(`${name}: a seek past tcp/listen re-binds the listener and runs on`, async (t) => {
+    const network = new BrowserNetwork();
+    const host = await start(t, { replay: (await fixture(name)).toString("utf8"), seek: 1, network: { network } });
+    assert.equal(await finish(host), 0);
+  });
+
+  // Past the connect and the watch: the connection reads reset, the
+  // prefix's watch is re-armed and fires (the reset is ready at once),
+  // and the probe's accept finds nothing — its 6th operation, absent.
+  test(`${name}: a seek past a connect resets it and re-arms the watch`, async (t) => {
+    const network = new BrowserNetwork();
+    const host = await start(t, { replay: (await fixture(name)).toString("utf8"), seek: 3, network: { network } });
+    assert.equal(await finish(host), 6);
+  });
 }
+
+test("the network can live in a worker of its own", async (t) => {
+  const worker = new Worker(new URL("../net-worker.ts", import.meta.url), { workerData: "structfs-network" });
+  t.after(async () => {
+    await worker.terminate();
+  });
+  const remote = new RemoteNetwork(worker, { roster: ["probe", "srv"] });
+  const host = await start(t, { network: { network: remote } });
+  assert.equal(await finish(host), 0);
+
+  // A block driven by hand through the remote: listen on a published
+  // port, and the page's connection — its streams transferred from the
+  // network worker — is accepted.
+  const ring = createRing(1 << 16);
+  const events: unknown[] = [];
+  const { port, detach } = await remote.attach("srv", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] }, ring, (e) => events.push(e));
+  const reader = new ByteRing(ring);
+  const ask = async (request: unknown): Promise<unknown> => {
+    port.postMessage(request);
+    for (;;) {
+      if (reader.available() >= 4) {
+        const head = reader.tryRead(4) as Uint8Array;
+        const length = new DataView(head.buffer).getUint32(0, true);
+        while (reader.available() < length) await new Promise((r) => setTimeout(r, 1));
+        const answer = decodeValueJsonBytes(reader.tryRead(length) as Uint8Array) as Record<string, unknown>;
+        if (answer["parked"] !== true) return answer;
+      }
+      await new Promise((r) => setTimeout(r, 1));
+    }
+  };
+  assert.deepEqual(
+    await ask({ type: "net", op: "write", path: "tcp/listen", data: '["structfs-value",1,["map",[["port",["int","80"]]]]]' }),
+    { ok: "tcp/listeners/0" },
+  );
+  await remote.whenListening(8080);
+  const page = await remote.connect(8080);
+  assert.equal(page.local, "srv:80");
+  await page.writable.getWriter().write(new TextEncoder().encode("over the worker"));
+  assert.deepEqual(await ask({ type: "net", op: "read", path: "tcp/listeners/0/accept" }), {
+    ok: { path: "tcp/conns/0", type: { name: "connection" } },
+  });
+  await ask({ type: "net", op: "read", path: "tcp/conns/0/ready/read" });
+  assert.deepEqual(await ask({ type: "net", op: "read", path: "tcp/conns/0/rx/100" }), {
+    ok: new TextEncoder().encode("over the worker"),
+  });
+  await assert.rejects(remote.connect(9090), /connection refused/);
+  page.close();
+  detach();
+});
 
 test("effect payloads are kept on request, for inspection only", async (t) => {
   const host = await start(t, {

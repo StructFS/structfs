@@ -10,7 +10,8 @@
 
 import { ByteRing, createRing } from "./byte-ring.ts";
 import { ChannelSender, createChannel } from "./channel.ts";
-import { NetServer, type BrowserNetwork, type NetworkGrant } from "./net-grant.ts";
+import { BrowserNetwork, NetServer, type NetRequest, type NetworkGrant } from "./net-grant.ts";
+import type { RemoteNetwork } from "./net-worker.ts";
 import type { LineFormat } from "./transcript.ts";
 import type { SessionLog } from "./session.ts";
 import { status, StoreError } from "./structfs-host.ts";
@@ -20,7 +21,7 @@ import type { WorkerInit, WorkerMessage } from "./worker.ts";
 /// satisfy, as this host uses it: messages, plus the worker-level
 /// failure events (Node `error`/`exit`, browser `error`).
 export interface WorkerLike {
-  postMessage(message: unknown): void;
+  postMessage(message: unknown, transfer?: readonly unknown[]): void;
   terminate?(): unknown;
   on?(event: string, handler: (value: unknown) => void): unknown;
   addEventListener?(
@@ -63,10 +64,12 @@ export interface WorkerHostOptions {
   /// and the block name — mix freely with everything else.
   determinism?: { seed: number; block: string };
   /// Grant the network profile at `services/network` (spec 15): the
-  /// page's network (one switch shared by every block the page runs) and
-  /// what this block is granted. The block's view is named for `block`
-  /// and released when the block stops.
-  network?: { network: BrowserNetwork; grant?: NetworkGrant };
+  /// page's network (one switch shared by every block the page runs) —
+  /// on this thread (`BrowserNetwork`) or, recommended, in a network
+  /// worker (`RemoteNetwork`, net-worker.ts) — and what this block is
+  /// granted. The block's view is named for `block` and released when the
+  /// block stops; a whole-run `replay` creates none.
+  network?: { network: BrowserNetwork | RemoteNetwork; grant?: NetworkGrant };
   /// With `record`: keep effect payloads (`fw --record-effects`); the
   /// recorded line format (`spec12` by default, or `value-json`).
   recordEffects?: boolean;
@@ -137,7 +140,7 @@ export class WorkerHost {
   /// its worker failed.
   private closed = false;
   /// The block's network view, served to its worker (when granted).
-  private net: { server: NetServer; release: () => void } | undefined;
+  private net: { handle: (request: NetRequest) => void; release: () => void } | undefined;
 
   /// Start a guest as a resident server. Resolves once the guest's
   /// manifest crossed: the block is parked on its mailbox, serving.
@@ -149,14 +152,44 @@ export class WorkerHost {
     host.nextId = 0;
     const block = options.block ?? options.determinism?.block;
     let netRing: SharedArrayBuffer | undefined;
-    if (options.network !== undefined) {
+    // A remote network (a network worker) is attached asynchronously,
+    // before the guest's worker is told to start.
+    let attaching: Promise<{ postMessage(message: unknown): void } | undefined> = Promise.resolve(undefined);
+    // A whole-run replay is answered entirely from the transcript: no view
+    // is created (nothing on the switch, no port published), as `fw
+    // --replay` mounts the network unmounted. A seek needs one, to hand
+    // off to.
+    const networked =
+      options.network !== undefined && !(options.replay !== undefined && options.seek === undefined);
+    if (networked && options.network !== undefined) {
       const name = block ?? "block";
-      const view = options.network.network.view(name, options.network.grant ?? {});
+      const grant = options.network.grant ?? {};
+      const network = options.network.network;
       netRing = createRing();
-      host.net = {
-        server: new NetServer(view, new ByteRing(netRing), (event) => host.sender.send(event)),
-        release: () => options.network?.network.drop(name),
-      };
+      const ring = netRing;
+      if (network instanceof BrowserNetwork) {
+        const view = network.view(name, grant);
+        const server = new NetServer(view, new ByteRing(ring), (event) => host.sender.send(event));
+        host.net = { handle: (request) => server.handle(request), release: () => {
+          server.close();
+          network.drop(name);
+        } };
+      } else {
+        let detach: (() => void) | undefined;
+        let released = false;
+        host.net = { handle: () => {}, release: () => {
+          released = true;
+          detach?.();
+          // The ring's end, for a guest parked on it (the remote server
+          // is gone): it reads unavailable.
+          new ByteRing(ring).close();
+        } };
+        attaching = network.attach(name, grant, ring, (event) => host.sender.send(event)).then((attached) => {
+          detach = attached.detach;
+          if (released) attached.detach();
+          return attached.port;
+        });
+      }
     }
     host.worker = options.createWorker();
 
@@ -182,7 +215,7 @@ export class WorkerHost {
             host.sender.pump();
             break;
           case "net":
-            host.net?.server.handle(message.request);
+            host.net?.handle(message.request);
             break;
           case "response": {
             const waiter = host.waiters.get(message.id);
@@ -247,7 +280,20 @@ export class WorkerHost {
     if (options.seek !== undefined) init.seek = options.seek;
     if (options.session !== undefined) init.session = options.block ?? "block";
     if (options.determinism !== undefined) init.determinism = options.determinism;
-    host.worker.postMessage(init);
+    attaching.then(
+      (port) => {
+        if (port === undefined) host.worker.postMessage(init);
+        else {
+          init.netPort = port;
+          host.worker.postMessage(init, [port]);
+        }
+      },
+      (error: unknown) => {
+        host.close();
+        started.reject(error instanceof Error ? error : new Error(String(error)));
+        host.resolveExit({ code: -1 });
+      },
+    );
     return ready;
   }
 
@@ -259,7 +305,6 @@ export class WorkerHost {
     this.closed = true;
     // A stopped block's view is released: its listeners close, its
     // published ports are free again, its watches end unfired.
-    this.net?.server.close();
     this.net?.release();
     for (const waiter of this.waiters.values()) waiter.reject(unavailable());
     this.waiters.clear();

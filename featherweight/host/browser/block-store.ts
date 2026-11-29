@@ -14,9 +14,12 @@ import {
   fromJsonl,
   preambleProfile,
   RecordingStore,
+  PrefixArms,
   ReplayingStore,
   type LineFormat,
   type RecordingOptions,
+  type Replayed,
+  type ReplayOptions,
 } from "./transcript.ts";
 
 export interface BlockStoreConfig {
@@ -49,6 +52,11 @@ export interface BlockStoreConfig {
     store: HostStore;
     watch(id: number, rest: string, at: string): void;
     unwatch(id: number): void;
+    /// A seek: show the view the prefix's operations beneath the mount,
+    /// and reconcile it at the horizon (a resumable mount).
+    replayedRead?(rest: string, found: unknown): void;
+    replayedWrite?(rest: string, data: unknown, written: string | undefined): void;
+    resume?(): void;
   };
   /// Keep `effect` writes' payloads on the transcript (with `record`).
   recordEffects?: boolean;
@@ -119,12 +127,35 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
 
   const built: BlockStore = { iso, namespace, lens, store: namespace };
   if (entries !== undefined) {
-    const replayOptions =
-      seek === undefined
-        ? {}
-        : seek === true
-          ? { live: namespace as HostStore }
-          : { until: seek, live: namespace as HostStore };
+    const replayOptions: ReplayOptions = { lens };
+    if (seek !== undefined) {
+      // A seek: the network is resumable (spec 12, *Seek*). The prefix's
+      // operations beneath it are shown to the view, and at the horizon
+      // it reconciles (connections reset; listeners and sockets re-bound,
+      // or lost) before the prefix's watches re-arm under the ids the
+      // block holds.
+      replayOptions.live = namespace;
+      if (seek !== true) replayOptions.until = seek;
+      const arms = new PrefixArms();
+      const beneath = (path: string): string | undefined =>
+        path === NETWORK_MOUNT ? "" : path.startsWith(`${NETWORK_MOUNT}/`) ? path.slice(NETWORK_MOUNT.length + 1) : undefined;
+      replayOptions.resumable = (path) => network?.resume !== undefined && beneath(path) !== undefined;
+      replayOptions.witness = (replayed: Replayed) => {
+        arms.observe(replayed);
+        const rel = beneath(replayed.path);
+        if (rel === undefined || network === undefined) return;
+        if (replayed.op === "read") network.replayedRead?.(rel, replayed.found);
+        else {
+          const written = replayed.written === undefined ? undefined : beneath(replayed.written);
+          network.replayedWrite?.(rel, replayed.data, written);
+        }
+      };
+      replayOptions.onHandoff = () => {
+        network?.resume?.();
+        lens.mode = "live";
+        iso.rearm(arms.watches);
+      };
+    }
     built.replaying = new ReplayingStore(entries, replayOptions);
     built.store = built.replaying;
   } else if (record === true) {
