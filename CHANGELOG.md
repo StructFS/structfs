@@ -558,6 +558,41 @@ change observable behaviour.
   recording (replayed here, reproduced byte for byte, and sought) and its
   browser recording (replayed and sought natively) —
   featherweight/tests/browser_network.rs.
+- browser host: `iso/console` (spec 09), served as natively. `console.ts`'s
+  `BrowserConsole` is the page's terminal: `write` (resolves once the
+  block's 64 KiB input queue took the bytes), `eof()` (a one-shot EOF),
+  `end()`, `resize(rows, cols)` (the next revision), `onMode` (every raw
+  or cooked the block applies, cooked again when it stops), and `output`, a
+  ReadableStream of `{stream: "tx" | "err", bytes}` read with backpressure
+  (`tx` whole or `overloaded`, `tx/room` what the page has not read,
+  `tx/ready` watchable; stderr behind the stdout before it, up to 64 KiB).
+  Input and output cross in SharedArrayBuffers (`byte-ring.ts` rings, which
+  gain `peek`, `written`/`taken` and `waitData`, plus a control block of
+  marks, size and mode); console watches fire into the mailbox, the page
+  nudging it. `WorkerHost.start({console})` attaches one (one block at a
+  time; a whole-run replay never touches it); without one a block reads
+  EOF, `{tty: false, mode: "cooked"}`, raw refused `conflict`.
+  `iso/stdio` reads and writes through an attached console; `read iso`
+  lists `console` only where attached, as natively. A seek re-applies the
+  prefix's last mode and re-arms its console watches. Also:
+  `iso/server/requests/pending` (a non-parking drain, never carrying the
+  shutdown), `WorkerHost.start({config})` (read-only at `config`), a
+  linear-time canonical base64 decoder, and `console/tx`/`console/err` as
+  `effect`. Pinned by the parity fixture (the console with none attached:
+  every section, lens and refusal) and by `console-probe.wat`, generated
+  from featherweight-runtime's tests/console.rs: recorded natively against
+  a scripted terminal (`console-rust-recorded.jsonl`) it replays here and
+  is recorded here byte-identically; the browser's recording
+  (`console-js-recorded.jsonl`) replays natively; both hosts seek either
+  past the raw-mode write and a `ready` arm. The `kernel` example runs
+  unchanged in the browser host (`test/kernel.test.ts`; built by
+  `scripts/browser_host_test.sh`): console, network and timer on one
+  parked thread, recorded and replayed.
+- browser host: a replay divergence fails the run (spec 12): every later
+  operation fails with the first divergence (the native messages, `replay
+  diverged: …`), `WorkerHost.finished()`/`shutdown()` reject with
+  `DivergedRun` whatever the guest returned, and `divergence()` holds it;
+  a transcript that runs out after `shutdown()` answers `cancelled`.
 - Isotope spec: chapter 15, the network profile (paths, rules, states,
   errors, descriptors, providers and composition, Featherweight's grant,
   determinism classes, the seek rule); spec 12's *Classes Declared by

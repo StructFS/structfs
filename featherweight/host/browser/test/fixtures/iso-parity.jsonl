@@ -108,3 +108,59 @@
 {"answer":{"found":{"parsed":9223372036854775807}},"op":"read","path":"iso/time/now_unix_ns"}
 {"answer":{"found":{"parsed":"2262-04-11T23:47:16.854Z"}},"op":"read","path":"iso/time/now"}
 {"answer":{"found":{"parsed":8276687236854775807}},"op":"read","path":"iso/time/monotonic"}
+{"answer":{"found":{"parsed":{"err":"write: Bytes or a string to standard error, whole","ready":"read: park until rx would answer (blocking; watchable)","rx":"read rx/{max}: at most max bytes (1..=65536); empty is EOF, absent is nothing yet; never parks (consuming)","tty":{"mode":"cooked","tty":false},"tx":"write: Bytes or a string to standard output (at most 65536 bytes), whole or unavailable (overloaded) beyond tx/room; tx/ready parks until it has room (watchable)"}}},"op":"read","path":"iso/console"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/console/rx/16"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/console/rx/65536"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/rx: read size '0' is not a decimal in 1..=65536"}},"op":"read","path":"iso/console/rx/0"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/rx: read size '65537' is not a decimal in 1..=65536"}},"op":"read","path":"iso/console/rx/65537"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/rx: read size '01' is not a decimal in 1..=65536"}},"op":"read","path":"iso/console/rx/01"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/rx: read size 'x' is not a decimal in 1..=65536"}},"op":"read","path":"iso/console/rx/x"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/rx: read size '99999999999999999999999' is not a decimal in 1..=65536"}},"op":"read","path":"iso/console/rx/99999999999999999999999"}
+{"answer":"absent","op":"read","path":"iso/console/rx"}
+{"answer":"absent","op":"read","path":"iso/console/rx/1/2"}
+{"answer":{"found":{"parsed":{"eof":true,"readable":0}}},"op":"read","path":"iso/console/ready"}
+{"answer":{"found":{"parsed":"write: Bytes or a string to standard output (at most 65536 bytes), whole or unavailable (overloaded) beyond tx/room; tx/ready parks until it has room (watchable)"}},"op":"read","path":"iso/console/tx"}
+{"answer":{"found":{"parsed":65536}},"op":"read","path":"iso/console/tx/room"}
+{"answer":{"found":{"parsed":{"room":65536}}},"op":"read","path":"iso/console/tx/ready"}
+{"answer":{"found":{"parsed":"write: Bytes or a string to standard error, whole"}},"op":"read","path":"iso/console/err"}
+{"answer":{"found":{"parsed":{"mode":"cooked","tty":false}}},"op":"read","path":"iso/console/tty"}
+{"answer":{"found":{"parsed":"cooked"}},"op":"read","path":"iso/console/tty/mode"}
+{"answer":{"found":{"parsed":false}},"op":"read","path":"iso/console/tty/tty"}
+{"answer":"absent","op":"read","path":"iso/console/tty/size"}
+{"answer":"absent","op":"read","path":"iso/console/tty/size/rows"}
+{"answer":"absent","op":"read","path":"iso/console/tty/bogus"}
+{"answer":"absent","op":"read","path":"iso/console/bogus"}
+{"answer":{"failed":{"kind":"conflict","message":"console/tty/size/changed: not a terminal, so its size never changes"}},"op":"read","path":"iso/console/tty/size/changed/0"}
+{"answer":{"failed":{"kind":"conflict","message":"console/tty/size/changed: not a terminal, so its size never changes"}},"op":"read","path":"iso/console/tty/size/changed/18446744073709551615"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tty/size/changed: bad revision '01'"}},"op":"read","path":"iso/console/tty/size/changed/01"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tty/size/changed: bad revision 'soon'"}},"op":"read","path":"iso/console/tty/size/changed/soon"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tty/size/changed: bad revision '18446744073709551616'"}},"op":"read","path":"iso/console/tty/size/changed/18446744073709551616"}
+{"answer":"absent","op":"read","path":"iso/stdio/stdin"}
+{"answer":{"failed":{"kind":"conflict","message":"console/tty/mode: not a terminal, so it has no raw mode"}},"op":"write","path":"iso/console/tty/mode","wrote":"f1ee41fd9646ea28"}
+{"answer":{"wrote":"iso/console/tty/mode"},"op":"write","path":"iso/console/tty/mode","wrote":"51e43666e07bd42d"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tty/mode: expected \"raw\" or \"cooked\""}},"op":"write","path":"iso/console/tty/mode","wrote":"1eaa45c8f420993e"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tty/mode: expected \"raw\" or \"cooked\""}},"op":"write","path":"iso/console/tty/mode","wrote":"95ad956a0f463cb7"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tty/mode: expected \"raw\" or \"cooked\""}},"op":"write","path":"iso/console/tty/mode","wrote":"46b33ba287e8ff48"}
+{"answer":{"found":{"parsed":"cooked"}},"op":"read","path":"iso/console/tty/mode"}
+{"answer":{"wrote":"iso/console/tx"},"op":"write","path":"iso/console/tx","wrote":"92a337913d030e9a"}
+{"answer":{"wrote":"iso/console/tx"},"op":"write","path":"iso/console/tx","wrote":"4c5dc28c6585b1f4"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tx expects Bytes (or a string)"}},"op":"write","path":"iso/console/tx","wrote":"14c80696646d04d7"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tx expects Bytes (or a string)"}},"op":"write","path":"iso/console/tx","wrote":"3c4db18e0ef437dc"}
+{"answer":{"wrote":"iso/console/tx"},"op":"write","path":"iso/console/tx","wrote":"cbdec0fe7ab2b1f4"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tx: a write is at most 65536 bytes (65537 given)"}},"op":"write","path":"iso/console/tx","wrote":"5e5d6a6b32e381e1"}
+{"answer":{"wrote":"iso/console/err"},"op":"write","path":"iso/console/err","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/err expects Bytes (or a string)"}},"op":"write","path":"iso/console/err","wrote":"27b98270de1e7557"}
+{"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/console/bogus"}},"op":"write","path":"iso/console/bogus","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/console/"}},"op":"write","path":"iso/console","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/console/tx/room"}},"op":"write","path":"iso/console/tx/room","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/console/tty"}},"op":"write","path":"iso/console/tty","wrote":"92a337913d030e9a"}
+{"answer":{"wrote":"iso/watches/2"},"op":"write","path":"iso/watches","wrote":"5bd5d21bde277cdb"}
+{"answer":{"wrote":"iso/watches/3"},"op":"write","path":"iso/watches","wrote":"f589cad42a081600"}
+{"answer":{"wrote":"iso/watches/4"},"op":"write","path":"iso/watches","wrote":"9478c5fb474604b2"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"console/tty/size/changed: bad revision '01'"}},"op":"write","path":"iso/watches","wrote":"cd98fe2300dc7467"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"watches: iso/console/rx/1 is not watchable: its meta does not declare it blocking"}},"op":"write","path":"iso/watches","wrote":"5f1d0631bb71cbb7"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"watches: iso/console is not watchable: its meta does not declare it blocking"}},"op":"write","path":"iso/watches","wrote":"9918c8aa12ce27ee"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"watches: iso/console/tty/mode is not watchable: its meta does not declare it blocking"}},"op":"write","path":"iso/watches","wrote":"4283e4073983cf1c"}
+{"answer":{"wrote":"iso/watches/2"},"op":"write","path":"iso/watches/2","wrote":"95ad956a0f463cb7"}
+{"answer":{"wrote":"iso/watches/3"},"op":"write","path":"iso/watches/3","wrote":"95ad956a0f463cb7"}
+{"answer":{"wrote":"iso/watches/4"},"op":"write","path":"iso/watches/4","wrote":"95ad956a0f463cb7"}

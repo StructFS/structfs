@@ -630,3 +630,472 @@ async fn a_stalled_stdout_refuses_tx_and_its_readiness_wakes_the_block() {
     .await;
     assert_eq!(*replayed.lock().unwrap(), recorded);
 }
+
+// ── The cross-host console probe ─────────────────────────────────────
+//
+// The browser host (featherweight/host/browser, console.ts) serves
+// `iso/console` too. A wasm guest (`console-probe.wat`, generated below
+// from `probe_ops`) runs the console's whole surface — listings, the tty
+// and its size, a resize's revision, raw mode, watches on `tx/ready`,
+// `ready` and `size/changed/0`, bytes and a one-shot EOF, a stdin line from
+// the same queue, bounded output (whole chunks or `overloaded`), stderr,
+// and the error taxonomy — against a scripted terminal, checking each
+// answer's status and, where it pins one, its bytes. Recorded here
+// (`console-rust-recorded.jsonl`, `fw --record`'s tagged lines) it replays
+// in the browser host, which records it byte-identically; the browser's
+// own recording (`console-js-recorded.jsonl`) replays here; and both hosts
+// seek either one past the raw-mode write and the `ready` arm, handing the
+// mode and the watch to a live console.
+//
+// Regenerate (after changing the op list) with
+//
+//   cargo test -p featherweight-runtime --test console -- --ignored regenerate_console_probe
+//
+// then `node test/record-fixture.ts` in the browser host.
+
+fn fixtures_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn browser_fixtures_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../host/browser/test/fixtures")
+}
+
+/// Write a regenerated fixture into both directories.
+fn publish(name: &str, contents: &[u8]) {
+    for dir in [fixtures_dir(), browser_fixtures_dir()] {
+        std::fs::write(dir.join(name), contents).unwrap();
+    }
+}
+
+/// One probe operation: a read (no payload) or a write, the status it
+/// must answer, and — where it pins one — the answer's value.
+struct ProbeOp {
+    path: &'static str,
+    data: Option<Value>,
+    status: i32,
+    expect: Option<Value>,
+}
+
+const fn op(path: &'static str, status: i32) -> ProbeOp {
+    ProbeOp {
+        path,
+        data: None,
+        status,
+        expect: None,
+    }
+}
+
+impl ProbeOp {
+    fn write(mut self, data: Value) -> Self {
+        self.data = Some(data);
+        self
+    }
+
+    fn answers(mut self, expect: Value) -> Self {
+        self.expect = Some(expect);
+        self
+    }
+}
+
+fn int(n: i64) -> Value {
+    Value::Integer(n)
+}
+
+fn watch(path: &str, tag: &str) -> Value {
+    map([("path", Value::from(path)), ("tag", Value::from(tag))])
+}
+
+fn event(path: &str, tag: &str) -> Value {
+    map([
+        ("op", Value::from("ready")),
+        ("path", Value::from(path)),
+        ("tag", Value::from(tag)),
+    ])
+}
+
+/// The seek horizon both hosts test: past the raw-mode write and the
+/// `ready` arm, before the mailbox read that arm fires.
+const PROBE_HORIZON: u64 = 13;
+
+/// The probe's operations, in order (its exit code is the index + 1 of the
+/// first that answers otherwise). The console it expects: a 24x80 terminal
+/// resized to 30x100 (revision 1), input `hello`, a one-shot EOF, `x\n`,
+/// and a stdout nobody drains.
+fn probe_ops() -> Vec<ProbeOp> {
+    const OK: i32 = 0;
+    const ABSENT: i32 = 1;
+    const DENIED: i32 = -2;
+    const OVERLOADED: i32 = -4;
+    const INVALID: i32 = -10;
+    let tty = |mode: &str| {
+        map([
+            ("cols", int(100)),
+            ("mode", Value::from(mode)),
+            ("rows", int(30)),
+            ("tty", Value::Bool(true)),
+        ])
+    };
+    let size = map([("cols", int(100)), ("rev", int(1)), ("rows", int(30))]);
+    let bytes = |text: &[u8]| Value::Bytes(text.to_vec());
+    vec![
+        op("iso", OK),
+        op("iso/console", OK),
+        op("iso/console/tty", OK).answers(tty("cooked")),
+        op("iso/console/tty/size", OK).answers(size.clone()),
+        op("iso/console/tty/size/changed/0", OK).answers(size),
+        op("iso/console/tx", OK),
+        op("iso/console/tx/room", OK).answers(int(65536)),
+        op("iso/watches", OK).write(watch("iso/console/tx/ready", "tx")),
+        op("iso/server/requests", OK).answers(event("iso/console/tx/ready", "tx")),
+        op("iso/console/tty/mode", OK).write(Value::from("raw")),
+        op("iso/console/tty/mode", OK).answers(Value::from("raw")),
+        op("iso/watches", OK).write(watch("iso/console/ready", "in")),
+        op("iso/console/tty", OK).answers(tty("raw")),
+        // PROBE_HORIZON: a seek hands off here.
+        op("iso/server/requests", OK).answers(event("iso/console/ready", "in")),
+        op("iso/console/tty/mode", OK).answers(Value::from("raw")),
+        op("iso/console/ready", OK)
+            .answers(map([("eof", Value::Bool(false)), ("readable", int(5))])),
+        op("iso/console/rx/3", OK).answers(bytes(b"hel")),
+        op("iso/console/rx/16", OK).answers(bytes(b"lo")),
+        op("iso/console/ready", OK)
+            .answers(map([("eof", Value::Bool(true)), ("readable", int(0))])),
+        op("iso/console/rx/16", OK).answers(bytes(b"")),
+        op("iso/stdio/stdin", OK).answers(Value::from("x")),
+        op("iso/console/rx/16", ABSENT),
+        op("iso/watches", OK).write(watch("iso/console/tty/size/changed/0", "size")),
+        op("iso/server/requests", OK).answers(event("iso/console/tty/size/changed/0", "size")),
+        op("iso/watches", OK).answers(Value::map()),
+        op("iso/console/tx", OK).write(Value::from("hi\r\n")),
+        op("iso/console/tx", OK).write(bytes(&[0, 0xff, b'\n'])),
+        op("iso/console/tx/room", OK).answers(int(65536 - 7)),
+        op("iso/console/tx", OVERLOADED).write(Value::from("y".repeat(65536))),
+        op("iso/console/tx", INVALID).write(Value::from("y".repeat(65537))),
+        op("iso/console/err", OK).write(Value::from("oops\n")),
+        op("iso/console/tx", INVALID).write(int(1)),
+        op("iso/console/rx/0", INVALID),
+        op("iso/console/rx/65537", INVALID),
+        op("iso/console/rx/01", INVALID),
+        op("iso/console/rx/x", INVALID),
+        op("iso/console/tty/size/changed/01", INVALID),
+        op("iso/console/tty/mode", INVALID).write(Value::from("bogus")),
+        op("iso/console/bogus", DENIED).write(Value::from("x")),
+        op("iso/console/bogus", ABSENT),
+        op("iso/console/tty/size/rows", OK).answers(int(30)),
+        op("iso/console/tty/mode", OK).write(Value::from("cooked")),
+        op("iso/console/tty/mode", OK).answers(Value::from("cooked")),
+        op("iso/shutdown/complete", OK).write(Value::map()),
+    ]
+}
+
+/// Guest memory laid out for the probe's strings: data segments, and a
+/// `memory.fill` for each long run of one byte (the 64 KiB payloads).
+struct Layout {
+    at: u32,
+    segments: Vec<(u32, Vec<u8>)>,
+    fills: Vec<(u32, u8, u32)>,
+}
+
+impl Layout {
+    fn place(&mut self, bytes: &[u8]) -> (u32, u32) {
+        let start = self.at;
+        let mut rest = bytes;
+        let mut at = start;
+        // The longest run of one byte, filled at run time when it is long.
+        let (mut best, mut best_len, mut i) = (0, 0, 0);
+        while i < rest.len() {
+            let mut j = i;
+            while j < rest.len() && rest[j] == rest[i] {
+                j += 1;
+            }
+            if j - i > best_len {
+                (best, best_len) = (i, j - i);
+            }
+            i = j;
+        }
+        if best_len >= 256 {
+            let (head, tail) = rest.split_at(best);
+            let (run, tail) = tail.split_at(best_len);
+            self.segments.push((at, head.to_vec()));
+            at += head.len() as u32;
+            self.fills.push((at, run[0], best_len as u32));
+            at += best_len as u32;
+            rest = tail;
+        }
+        self.segments.push((at, rest.to_vec()));
+        at += rest.len() as u32;
+        // 8-aligned, with a gap: no string runs into the next.
+        self.at = (at + 15) & !7;
+        (start, bytes.len() as u32)
+    }
+}
+
+/// A wat string literal for `bytes`.
+fn wat_string(bytes: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for byte in bytes {
+        match byte {
+            b'"' | b'\\' => out.push_str(&format!("\\{byte:02x}")),
+            0x20..=0x7e => out.push(*byte as char),
+            _ => out.push_str(&format!("\\{byte:02x}")),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The probe guest's text, generated from `probe_ops`.
+fn console_probe_wat() -> String {
+    use structfs_core_store::Format;
+    use structfs_serde_store::{Codec, ValueJsonCodec};
+    let encode = |value: &Value| ValueJsonCodec.encode(value, &Format::VALUE_JSON).unwrap();
+    let mut layout = Layout {
+        at: 4096,
+        segments: Vec::new(),
+        fills: Vec::new(),
+    };
+    let manifest = layout.place(
+        br#"{"name":"console-probe","serialization":"application/vnd.structfs.value+json;version=1"}"#,
+    );
+    let mut body = String::new();
+    for (index, op) in probe_ops().iter().enumerate() {
+        let failed = index + 1;
+        let (path, path_len) = layout.place(op.path.as_bytes());
+        body.push_str(&format!(
+            "    ;; {failed}: {} {}\n    (i64.store (i32.const 1024) (i64.const 0))\n",
+            if op.data.is_some() { "write" } else { "read" },
+            op.path
+        ));
+        match &op.data {
+            None => body.push_str(&format!(
+                "    (local.set $s (call $read (i32.const {path}) (i32.const {path_len}) (i32.const 1024)))\n"
+            )),
+            Some(data) => {
+                let (data, data_len) = layout.place(&encode(data));
+                body.push_str(&format!(
+                    "    (local.set $s (call $write (i32.const {path}) (i32.const {path_len}) \
+                     (i32.const {data}) (i32.const {data_len}) (i32.const 1024)))\n"
+                ));
+            }
+        }
+        body.push_str(&format!(
+            "    (if (i32.ne (local.get $s) (i32.const {})) (then (return (i32.const {failed}))))\n",
+            op.status
+        ));
+        if let Some(expect) = &op.expect {
+            let (expect, expect_len) = layout.place(&encode(expect));
+            body.push_str(&format!(
+                "    (if (i32.eqz (call $eq (i32.load (i32.const 1024)) (i32.load (i32.const 1028)) \
+                 (i32.const {expect}) (i32.const {expect_len}))) (then (return (i32.const {failed}))))\n"
+            ));
+        }
+    }
+    // The heap (never freed) starts past the strings, with room for every
+    // answer the probe takes.
+    let heap = (layout.at + 0xffff) & !0xffff;
+    let pages = heap / 0x10000 + 4;
+    let mut wat = String::from(
+        ";; The cross-host console probe (GENERATED by featherweight-runtime's\n\
+         ;; tests/console.rs from `probe_ops`; regenerate with\n\
+         ;;   cargo test -p featherweight-runtime --test console -- --ignored regenerate_console_probe).\n\
+         ;; A spec 11 guest speaking the tagged Value JSON profile, so it reads\n\
+         ;; byte strings: it runs iso/console's whole surface against a scripted\n\
+         ;; terminal and checks each answer's status and, where pinned, its\n\
+         ;; bytes. Its exit code is the index + 1 of the first operation that\n\
+         ;; answers otherwise.\n\
+         (module\n\
+         \x20 (import \"structfs\" \"read\" (func $read (param i32 i32 i32) (result i32)))\n\
+         \x20 (import \"structfs\" \"write\" (func $write (param i32 i32 i32 i32 i32) (result i32)))\n",
+    );
+    wat.push_str(&format!("  (memory (export \"memory\") {pages})\n"));
+    wat.push_str(&format!("  (global $bump (mut i32) (i32.const {heap}))\n"));
+    wat.push_str(
+        "  (func (export \"block_alloc\") (param $len i32) (result i32)\n\
+         \x20   (local $ptr i32)\n\
+         \x20   (local.set $ptr (global.get $bump))\n\
+         \x20   (global.set $bump (i32.add (global.get $bump) (local.get $len)))\n\
+         \x20   (local.get $ptr))\n\
+         \x20 ;; Whether the `al` bytes at `a` are the `bl` bytes at `b`.\n\
+         \x20 (func $eq (param $a i32) (param $al i32) (param $b i32) (param $bl i32) (result i32)\n\
+         \x20   (local $i i32)\n\
+         \x20   (if (i32.ne (local.get $al) (local.get $bl)) (then (return (i32.const 0))))\n\
+         \x20   (block $done\n\
+         \x20     (loop $next\n\
+         \x20       (br_if $done (i32.ge_u (local.get $i) (local.get $al)))\n\
+         \x20       (if (i32.ne (i32.load8_u (i32.add (local.get $a) (local.get $i)))\n\
+         \x20                   (i32.load8_u (i32.add (local.get $b) (local.get $i))))\n\
+         \x20         (then (return (i32.const 0))))\n\
+         \x20       (local.set $i (i32.add (local.get $i) (i32.const 1)))\n\
+         \x20       (br $next)))\n\
+         \x20   (i32.const 1))\n",
+    );
+    wat.push_str(&format!(
+        "  (func (export \"manifest\") (param $ret i32) (result i32)\n\
+         \x20   (i32.store (local.get $ret) (i32.const {}))\n\
+         \x20   (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {}))\n\
+         \x20   (i32.const 0))\n",
+        manifest.0, manifest.1
+    ));
+    for (at, bytes) in &layout.segments {
+        if !bytes.is_empty() {
+            wat.push_str(&format!(
+                "  (data (i32.const {at}) {})\n",
+                wat_string(bytes)
+            ));
+        }
+    }
+    wat.push_str("  (func (export \"run\") (result i32)\n    (local $s i32)\n");
+    for (at, byte, len) in &layout.fills {
+        wat.push_str(&format!(
+            "    (memory.fill (i32.const {at}) (i32.const {byte}) (i32.const {len}))\n"
+        ));
+    }
+    wat.push_str(&body);
+    wat.push_str("    (i32.const 0))\n)\n");
+    wat
+}
+
+const PROBE_ASSEMBLY: &str =
+    r#"{"assembly": "cross-host", "blocks": {"probe": "probe.wasm"}, "public": "probe"}"#;
+
+/// The console the probe expects: a 24x80 terminal resized to 30x100,
+/// `hello`, a one-shot EOF, `x\n`, and a stdout nobody drains.
+fn probe_console() -> ScriptedStdio {
+    let stdio = ScriptedStdio::terminal(24, 80);
+    stdio.stall_output();
+    stdio.push("hello");
+    stdio.push_eof();
+    stdio.push("x\n");
+    stdio.resize(30, 100);
+    stdio
+}
+
+/// A provider over one file in `fw --record`'s own format, whatever the
+/// key.
+fn file_provider(file: std::path::PathBuf) -> Arc<TranscriptProvider> {
+    Arc::new(move |_| {
+        Ok(host_store(LogStore::open(
+            structfs_json_store::JsonlFileBacking::new(&file),
+        )?))
+    })
+}
+
+/// Run the committed probe under `mode` with `stdio` (none: no console, as
+/// a replay runs it); its exit code.
+async fn run_console_probe(mode: TranscriptMode, stdio: Option<ScriptedStdio>) -> i64 {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixtures_dir().join("console-probe.wasm"),
+        dir.path().join("probe.wasm"),
+    )
+    .unwrap();
+    let config = RuntimeConfig::new(tokio::runtime::Handle::current())
+        .with_transcripts(mode)
+        .with_stdio_provider(Arc::new(move |_: &str| {
+            stdio.clone().map(|s| Arc::new(s) as Arc<dyn Stdio>)
+        }));
+    let runtime = Runtime::new(config);
+    let assembly = runtime
+        .instantiate(
+            &AssemblyDef::from_str(PROBE_ASSEMBLY).unwrap(),
+            HashMap::new(),
+            dir.path(),
+        )
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), assembly.wait_public_terminal())
+        .await
+        .expect("the probe finished");
+    assembly.shutdown(Duration::from_secs(5)).await;
+    let cell = assembly.public_cell();
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    cell.exit_code()
+}
+
+/// Record the probe live: its exit code, the recording's text, and the
+/// console it ran against.
+async fn record_console_probe() -> (i64, String, ScriptedStdio) {
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("recorded.jsonl");
+    let stdio = probe_console();
+    let code = run_console_probe(
+        TranscriptMode::Record(file_provider(file.clone())),
+        Some(stdio.clone()),
+    )
+    .await;
+    (code, std::fs::read_to_string(&file).unwrap(), stdio)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn regenerate_console_probe() {
+    let wat = console_probe_wat();
+    publish("console-probe.wat", wat.as_bytes());
+    publish("console-probe.wasm", &wat::parse_str(&wat).unwrap());
+    let (code, recorded, _) = record_console_probe().await;
+    assert_eq!(code, 0, "the probe failed its operation #{code}");
+    publish("console-rust-recorded.jsonl", recorded.as_bytes());
+}
+
+/// The committed probe is what `probe_ops` generates.
+#[test]
+fn the_console_probe_is_current() {
+    let wat = console_probe_wat();
+    assert_eq!(
+        std::fs::read_to_string(fixtures_dir().join("console-probe.wat")).unwrap(),
+        wat,
+        "regenerate the console probe (see tests/console.rs)"
+    );
+    assert_eq!(
+        std::fs::read(fixtures_dir().join("console-probe.wasm")).unwrap(),
+        wat::parse_str(&wat).unwrap()
+    );
+}
+
+/// Live, the probe passes every check and records exactly the committed
+/// native recording; its output is what it wrote, stderr after stdout, and
+/// the run's end cooked the terminal it held raw.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_console_probe_records_the_committed_recording() {
+    let (code, recorded, stdio) = record_console_probe().await;
+    assert_eq!(code, 0, "the probe failed its operation #{code}");
+    assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+    assert_eq!(
+        recorded,
+        std::fs::read_to_string(fixtures_dir().join("console-rust-recorded.jsonl")).unwrap()
+    );
+    stdio.resume_output();
+    assert_eq!(stdio.output_bytes(), b"hi\r\n\0\xff\noops\n");
+}
+
+/// Both hosts' recordings replay here with no console at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn either_hosts_console_recording_replays_here() {
+    for fixture in ["console-rust-recorded.jsonl", "console-js-recorded.jsonl"] {
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("replayed.jsonl");
+        std::fs::copy(fixtures_dir().join(fixture), &file).unwrap();
+        let code = run_console_probe(TranscriptMode::Replay(file_provider(file)), None).await;
+        assert_eq!(code, 0, "{fixture}: operation #{code} answered otherwise");
+    }
+}
+
+/// A seek past the raw-mode write and the `ready` arm hands both to a
+/// live console: the probe reads the mode raw (its operation 15 checks)
+/// and the re-armed watch fires on live input — as in the browser host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seeks_of_either_console_recording_hand_the_terminal_on() {
+    for fixture in ["console-rust-recorded.jsonl", "console-js-recorded.jsonl"] {
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("sought.jsonl");
+        std::fs::copy(fixtures_dir().join(fixture), &file).unwrap();
+        let live = probe_console();
+        let mode = TranscriptMode::Seek {
+            provider: file_provider(file),
+            to: Arc::new(|_: &str| Some(PROBE_HORIZON)),
+        };
+        let code = run_console_probe(mode, Some(live.clone())).await;
+        assert_eq!(code, 0, "{fixture}: operation #{code} answered otherwise");
+        assert_eq!(live.mode(), Some(TtyMode::Cooked));
+    }
+}

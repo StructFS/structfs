@@ -56,6 +56,68 @@ const FLOATS = [
   "-0",
 ];
 
+/// `iso/console` with no console attached: every section and lens, the
+/// error taxonomy (malformed sizes and revisions, bad modes and payloads,
+/// a chunk past 64 KiB, raw without a terminal), and console watches.
+const CONSOLE_OPS: readonly ParityOp[] = [
+  read("iso/console"),
+  read("iso/console/rx/16"),
+  read("iso/console/rx/65536"),
+  read("iso/console/rx/0"),
+  read("iso/console/rx/65537"),
+  read("iso/console/rx/01"),
+  read("iso/console/rx/x"),
+  read("iso/console/rx/99999999999999999999999"),
+  read("iso/console/rx"),
+  read("iso/console/rx/1/2"),
+  read("iso/console/ready"),
+  read("iso/console/tx"),
+  read("iso/console/tx/room"),
+  read("iso/console/tx/ready"),
+  read("iso/console/err"),
+  read("iso/console/tty"),
+  read("iso/console/tty/mode"),
+  read("iso/console/tty/tty"),
+  read("iso/console/tty/size"),
+  read("iso/console/tty/size/rows"),
+  read("iso/console/tty/bogus"),
+  read("iso/console/bogus"),
+  read("iso/console/tty/size/changed/0"),
+  read("iso/console/tty/size/changed/18446744073709551615"),
+  read("iso/console/tty/size/changed/01"),
+  read("iso/console/tty/size/changed/soon"),
+  read("iso/console/tty/size/changed/18446744073709551616"),
+  read("iso/stdio/stdin"),
+  write("iso/console/tty/mode", '"raw"'),
+  write("iso/console/tty/mode", '"cooked"'),
+  write("iso/console/tty/mode", '"bogus"'),
+  write("iso/console/tty/mode", "null"),
+  write("iso/console/tty/mode", '"RAW"'),
+  read("iso/console/tty/mode"),
+  write("iso/console/tx"),
+  write("iso/console/tx", '""'),
+  write("iso/console/tx", "1"),
+  write("iso/console/tx", "{}"),
+  write("iso/console/tx", JSON.stringify("y".repeat(65536))),
+  write("iso/console/tx", JSON.stringify("y".repeat(65537))),
+  write("iso/console/err"),
+  write("iso/console/err", "[1]"),
+  write("iso/console/bogus"),
+  write("iso/console"),
+  write("iso/console/tx/room"),
+  write("iso/console/tty"),
+  write("iso/watches", '{"path":"iso/console/ready","tag":"c"}'),
+  write("iso/watches", '{"path":"iso/console/tx/ready","tag":"o"}'),
+  write("iso/watches", '{"path":"iso/console/tty/size/changed/0","tag":"r"}'),
+  write("iso/watches", '{"path":"iso/console/tty/size/changed/01"}'),
+  write("iso/watches", '{"path":"iso/console/rx/1"}'),
+  write("iso/watches", '{"path":"iso/console"}'),
+  write("iso/watches", '{"path":"iso/console/tty/mode"}'),
+  write("iso/watches/2", "null"),
+  write("iso/watches/3", "null"),
+  write("iso/watches/4", "null"),
+];
+
 /// The operation list the fixture records, in order.
 export const PARITY_OPS: readonly ParityOp[] = [
   read("iso/self/id"),
@@ -136,6 +198,9 @@ export const PARITY_OPS: readonly ParityOp[] = [
   read("iso/time/now_unix_ns"),
   read("iso/time/now"),
   read("iso/time/monotonic"),
+  // The console of a block with none attached (spec 09): served, at EOF,
+  // no terminal, cooked; its refusals, word for word.
+  ...CONSOLE_OPS,
 ];
 
 /// Run `ops` against a fresh seeded surface behind this host's boundary

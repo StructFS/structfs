@@ -12,6 +12,11 @@ cd "$(dirname "$0")/.."
 cargo build -p featherweight-guest --features reference-guest --target wasm32-unknown-unknown --release --locked --offline
 cp target/wasm32-unknown-unknown/release/featherweight_guest.wasm \
    featherweight/host/browser/kv.wasm
+# The zaqaru-shaped kernel (console, network, timer on one thread), which
+# test/kernel.test.ts runs unchanged in this host.
+cargo build -p featherweight-guest --example kernel --features value-codecs --target wasm32-unknown-unknown --release --locked --offline
+cp target/wasm32-unknown-unknown/release/examples/kernel.wasm \
+   featherweight/host/browser/kernel.wasm
 
 cd featherweight/host/browser
 if [ ! -d node_modules ]; then

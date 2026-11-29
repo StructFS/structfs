@@ -395,16 +395,24 @@ export interface ReplayOptions {
   /// The namespace's meta lens: the transcript's class records are
   /// adopted into it (up to the horizon).
   lens?: MetaLens;
+  /// Whether the block's shutdown has been requested: then a transcript
+  /// that runs out is the recorded run's end — the operation is cancelled,
+  /// nothing diverged (spec 12).
+  shuttingDown?: () => boolean;
 }
 
 /// Answer every operation from the transcript. The inner store does
 /// not exist: the transcript is the world, and a question the recorded
 /// run never asked — or a write with different data — is divergence,
-/// reported loudly with the entry index. With `live` set, exhausting
-/// the (possibly truncated) transcript hands off to live execution
-/// instead.
+/// reported loudly with the entry index. A divergence fails the run, not
+/// just the operation (spec 12): from the first one every later operation
+/// fails with the same error, and `divergence()` holds it for the run's
+/// verdict. With `live` set, exhausting the (possibly truncated)
+/// transcript hands off to live execution instead.
 export class ReplayingStore implements HostStore {
   private cursor = 0;
+  private diverged: string | undefined;
+  private readonly shuttingDown: (() => boolean) | undefined;
   private readonly entries: readonly TranscriptEntry[];
   /// Each operation's line index in the transcript, as natively: class
   /// records occupy lines too, so indexes reported and linked are lines.
@@ -437,6 +445,7 @@ export class ReplayingStore implements HostStore {
     this.live = options.live;
     this.witness = options.witness;
     this.onHandoff = options.onHandoff;
+    this.shuttingDown = options.shuttingDown;
     if (this.live !== undefined) {
       // A seek's prefix must be reconstructible: an effect into a
       // non-iso target was suppressed during replay, and a live world
@@ -475,22 +484,46 @@ export class ReplayingStore implements HostStore {
     return this.lines[this.cursor] ?? (this.lines[this.lines.length - 1] ?? -1) + 1;
   }
 
+  /// The run's first divergence, once it left its transcript: the run
+  /// fails with it, whatever the block did with the error.
+  divergence(): string | undefined {
+    return this.diverged;
+  }
+
+  /// The run left its transcript: the first divergence stands, and every
+  /// operation from here on fails with it.
+  private diverge(message: string): StoreError {
+    this.diverged ??= message;
+    return new StoreError(status.CONFLICT, this.diverged, { kind: "conflict" });
+  }
+
   private next(op: "read" | "write", path: string): TranscriptEntry {
+    if (this.diverged !== undefined) {
+      throw new StoreError(status.CONFLICT, this.diverged, { kind: "conflict" });
+    }
     const entry = this.entries[this.cursor];
     if (entry === undefined) {
+      // The recorded run was shut down here: a block asking on after a
+      // shutdown was requested is answered as the live run would be —
+      // cancelled, and nothing diverged.
+      if (this.shuttingDown?.() === true) {
+        throw new StoreError(
+          status.CANCELLED,
+          `${op} ${path}: the replay's transcript ends at the shutdown`,
+          { kind: "cancelled" },
+        );
+      }
       const last = this.lines[this.cursor - 1];
       const after = last === undefined ? "before any entry" : `after entry ${last}`;
-      throw new StoreError(
-        status.CONFLICT,
-        `the transcript ran out ${after}, at ${op} ${path} — the ` +
+      throw this.diverge(
+        `replay diverged: the transcript ran out ${after}, at ${op} ${path} — the ` +
           `replayed run asked more of the world than the recorded one did`,
       );
     }
     const index = this.lines[this.cursor];
     this.cursor += 1;
     if (entry.op !== op || entry.path !== path) {
-      throw new StoreError(
-        status.CONFLICT,
+      throw this.diverge(
         `replay diverged at entry ${index}: the transcript recorded ` +
           `${entry.op} ${entry.path}, the run asked ${op} ${path} — the ` +
           `block was not a function of its inputs`,
@@ -538,9 +571,8 @@ export class ReplayingStore implements HostStore {
       );
     }
     if ("failed" in answer) throw toStoreError(answer.failed);
-    throw new StoreError(
-      status.CONFLICT,
-      `the transcript holds a write acknowledgement where the run read ${path}`,
+    throw this.diverge(
+      `replay diverged: the transcript holds a write acknowledgement where the run read ${path}`,
     );
   }
 
@@ -561,8 +593,7 @@ export class ReplayingStore implements HostStore {
     const entry = this.next("write", path);
     const actual = digestOf(value);
     if (entry.wrote !== undefined && actual !== undefined && entry.wrote !== actual) {
-      throw new StoreError(
-        status.CONFLICT,
+      throw this.diverge(
         `replay diverged at write ${path}: the run wrote different data ` +
           `than the recorded run did (digest ${actual}, recorded ${entry.wrote})`,
       );
@@ -572,9 +603,8 @@ export class ReplayingStore implements HostStore {
     if (typeof answer === "object" && "failed" in answer) {
       throw toStoreError(answer.failed);
     }
-    throw new StoreError(
-      status.CONFLICT,
-      `the transcript holds a read answer where the run wrote ${path}`,
+    throw this.diverge(
+      `replay diverged: the transcript holds a read answer where the run wrote ${path}`,
     );
   }
 }
@@ -588,13 +618,19 @@ export type Replayed =
 
 /// The watches a seek's prefix left armed (the native `PrefixArms`):
 /// arms acknowledged, minus cancels, minus fired ready events (matched by
-/// path and tag).
+/// path and tag) — and the terminal mode its last acknowledged
+/// `iso/console/tty/mode` write set, which the handoff applies live.
 export class PrefixArms {
   readonly watches = new Map<number, { path: string; tag: unknown }>();
+  consoleMode: "raw" | "cooked" | undefined;
 
   observe(replayed: Replayed): void {
     if (replayed.op === "write") {
       if (replayed.written === undefined) return;
+      if (replayed.path === "iso/console/tty/mode") {
+        if (replayed.data === "raw" || replayed.data === "cooked") this.consoleMode = replayed.data;
+        return;
+      }
       if (replayed.path === "iso/watches") {
         const id = /^iso\/watches\/(0|[1-9]\d*)$/.exec(replayed.written)?.[1];
         const data = replayed.data as Record<string, unknown> | null;

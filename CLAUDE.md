@@ -160,7 +160,11 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `net-resume.ts`; grant and page edge in `net-grant.ts`, network worker in
   `net-worker.ts`); `featherweight/tests/browser_network.rs` generates its
   `net-schema.ts` and the parity, scenario and transcript fixtures — rerun
-  its ignored `regenerate` after changing the crate's schema or answers
+  its ignored `regenerate` after changing the crate's schema or answers.
+  It serves `iso/console` too (`console.ts`: the page's `BrowserConsole`
+  over SharedArrayBuffer rings); featherweight-runtime's `tests/console.rs`
+  generates `console-probe.wat` and its native recording (ignored
+  `regenerate_console_probe`)
 - **Watches and classes** (featherweight-runtime, specs 09/12): a store
   declares per path, in its `meta` descriptors, whether a read parks
   (`blocking`), takes something away (`consuming`) and its determinism

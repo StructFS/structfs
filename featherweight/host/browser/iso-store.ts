@@ -3,8 +3,9 @@
 //
 // Serves what a resident server block needs: the mailbox
 // (iso/server/requests), response paths (iso/server/responses/{n}),
-// identity (self, self/id, self/args, env), stdio, logs, time,
-// randomness, and shutdown/complete — answering as the native runtime's
+// identity (self, self/id, self/args, env), stdio, the console (spec 09:
+// the page's, console.ts, or none), logs, time, randomness, watches, and
+// shutdown/complete — answering as the native runtime's
 // /iso surface answers (featherweight/runtime/src/iso.rs), messages
 // included, so a recording made here is byte-identical to one made
 // there. The shared parity fixture (test/fixtures/iso-parity.jsonl)
@@ -15,8 +16,17 @@
 // refused as not writable; any path outside iso/ is denied as an
 // unwired namespace path would be.
 
+import {
+  CONSOLE_BUFFER,
+  MAX_CONSOLE_READ,
+  NullConsole,
+  type ConsoleSide,
+  type TtyMode,
+  type TtyState,
+} from "./console.ts";
 import { AFTER_TOO_LONG, MAX_AFTER_MS, SeededSources } from "./determinism.ts";
 import { MAX_TEMPLATES, unwatchable, type MetaLens } from "./meta-lens.ts";
+import { watchError } from "./net-grant.ts";
 import {
   RawJson,
   status,
@@ -62,6 +72,11 @@ export interface IsoStoreOptions {
   watchRoute?: WatchRoute;
   /// The granted mount prefixes `iso/capabilities` lists.
   capabilities?: string[];
+  /// The block's console (spec 09): the page's (`GuestConsole`, through
+  /// `WorkerHost`'s `console`). Without one, `iso/console` is served as
+  /// natively for a block with none attached — input at EOF, no terminal,
+  /// `tx`/`err` to `onStdio`.
+  console?: ConsoleSide;
 }
 
 /// Watches on granted stores (spec 09): judged by the target's descriptor
@@ -133,13 +148,24 @@ const descriptor = (
 /// This host's `iso/meta`: the paths it serves, described as the native
 /// runtime describes its own. A subset of the native lens — this host has
 /// no mailbox timers, no request cancellation
-/// (`server/cancelled/{token}`), no pending drain
-/// (`server/requests/pending`), no recorded `self/last_error`, and no
+/// (`server/cancelled/{token}`), no recorded `self/last_error`, and no
 /// `proc` — so the two differ by exactly those entries.
 const META = {
   "server/requests": descriptor(true, false, true, true),
   "stdio/stdin": descriptor(true, false, true, true),
   "time/after/{ms}": descriptor(true, false, true, false),
+  "console/ready": descriptor(true, false, true, false),
+  "console/tty/size/changed/{rev}": descriptor(true, false, true, false),
+  "console/rx/{max}": descriptor(true, false, false, true),
+  console: descriptor(true, false, false, false),
+  "console/tx": descriptor(true, true, false, false),
+  "console/tx/room": descriptor(true, false, false, false),
+  "console/tx/ready": descriptor(true, false, true, false),
+  "console/err": descriptor(true, true, false, false),
+  "console/tty": descriptor(true, false, false, false),
+  "console/tty/mode": descriptor(true, true, false, false),
+  "console/tty/size": descriptor(true, false, false, false),
+  "server/requests/pending": descriptor(true, false, false, true),
   "server/responses/{token}": descriptor(false, true, false, false),
   "self/id": descriptor(true, false, false, false),
   "shutdown/mode": descriptor(true, false, false, false),
@@ -173,7 +199,104 @@ interface ArmedWatch {
   tag: unknown;
   /// Absent for a watch on a granted store: it fires from the mailbox.
   deadline?: number;
+  /// A console target (`ready`, `tx/ready`, `tty/size/changed/{rev}`),
+  /// judged here before each mailbox park.
+  console?: ConsoleTarget;
 }
+
+type ConsoleTarget = { kind: "ready" } | { kind: "tx" } | { kind: "resized"; rev: bigint };
+
+const U64_MAX = 2n ** 64n - 1n;
+
+/// The u64 a canonical decimal names (`PathComponent::id_of`): `1`, never
+/// `01` or `+1`.
+const u64Of = (text: string): bigint | undefined =>
+  /^(0|[1-9]\d*)$/.test(text) && BigInt(text) <= U64_MAX ? BigInt(text) : undefined;
+
+/// `console/rx/{max}`'s size: a canonical decimal in 1..=65536.
+const consoleReadSize = (component: string): number => {
+  const max = u64Of(component);
+  if (max === undefined || max < 1n || max > BigInt(MAX_CONSOLE_READ)) {
+    throw new StoreError(
+      status.INVALID_ARGUMENT,
+      `console/rx: read size '${component}' is not a decimal in 1..=${MAX_CONSOLE_READ}`,
+    );
+  }
+  return Number(max);
+};
+
+/// `console/tty/size/changed/{rev}`'s revision: a canonical decimal.
+const sizeRevision = (component: string): bigint => {
+  const rev = u64Of(component);
+  if (rev === undefined) {
+    throw new StoreError(
+      status.INVALID_ARGUMENT,
+      `console/tty/size/changed: bad revision '${component}'`,
+    );
+  }
+  return rev;
+};
+
+/// The console target a watchable `iso/console/...` path names.
+const consoleTarget = (rel: readonly string[]): ConsoleTarget | undefined => {
+  const at = rel.join("/");
+  if (at === "console/ready") return { kind: "ready" };
+  if (at === "console/tx/ready") return { kind: "tx" };
+  if (rel.length === 5 && at.startsWith("console/tty/size/changed/")) {
+    return { kind: "resized", rev: sizeRevision(rel[4] ?? "") };
+  }
+  return undefined;
+};
+
+// The native console's descriptions (featherweight/runtime/src/iso.rs).
+const CONSOLE_SECTION = "Console: rx/{max}, ready, tx, err, tty";
+const CONSOLE_RX =
+  `read rx/{max}: at most max bytes (1..=${MAX_CONSOLE_READ}); ` +
+  "empty is EOF, absent is nothing yet; never parks (consuming)";
+const CONSOLE_READY = "read: park until rx would answer (blocking; watchable)";
+const CONSOLE_TX =
+  "write: Bytes or a string to standard output (at most 65536 bytes), " +
+  "whole or unavailable (overloaded) beyond tx/room; tx/ready parks until it has room " +
+  "(watchable)";
+const CONSOLE_ERR = "write: Bytes or a string to standard error, whole";
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/// What `console/tx` and `console/err` send: Bytes, or a string's UTF-8.
+const consoleBytes = (value: StoreValue, what: string): Uint8Array => {
+  if (value instanceof Uint8Array) return value;
+  if (typeof value === "string") return encoder.encode(value);
+  throw new StoreError(status.INVALID_ARGUMENT, `console/${what} expects Bytes (or a string)`);
+};
+
+/// The mode a `tty/mode` write names.
+const ttyModeOf = (value: StoreValue): TtyMode => {
+  if (value === "raw" || value === "cooked") return value;
+  throw new StoreError(
+    status.INVALID_ARGUMENT,
+    'console/tty/mode: expected "raw" or "cooked"',
+  );
+};
+
+/// `{rows, cols, rev}`, as `iso/console/tty/size` reads.
+const sizeValue = (state: TtyState): Record<string, number> => ({
+  rows: state.rows,
+  cols: state.cols,
+  rev: state.rev,
+});
+
+/// The node's value at `rest` (a lens: the node, then the path in it).
+const lens = (node: unknown, rest: readonly string[]): StoreValue | undefined => {
+  let at: unknown = node;
+  for (const key of rest) {
+    if (at === null || typeof at !== "object" || Array.isArray(at) || !Object.hasOwn(at, key)) {
+      return undefined;
+    }
+    at = (at as Record<string, unknown>)[key];
+  }
+  return at as StoreValue;
+};
 
 const notWatchable = (path: string, reason: string): StoreError =>
   new StoreError(
@@ -277,10 +400,16 @@ export class IsoStore implements HostStore {
   private nextResponse = 0;
   private readonly watches = new Map<number, ArmedWatch>();
   private nextWatch = 0;
+  /// A pending drain took the shutdown: the next parked read answers it.
+  private shutdownSeen = false;
   private readonly watchRoute: WatchRoute | undefined;
   private readonly capabilities: string[];
+  private readonly console: ConsoleSide;
 
   constructor(options: IsoStoreOptions = {}) {
+    this.console =
+      options.console ??
+      new NullConsole((stream, bytes) => options.onStdio?.(stream, decoder.decode(bytes)));
     this.watchRoute = options.watchRoute;
     this.capabilities = options.capabilities ?? [];
     this.block = options.block ?? "block";
@@ -335,7 +464,15 @@ export class IsoStore implements HostStore {
       return this.armRouted(target, request["tag"] ?? null);
     }
     watchability(target, describeIso(parts.slice(1)));
-    // The one blocking, non-consuming path this host serves.
+    if (parts[1] === "console") {
+      const console = consoleTarget(parts.slice(1));
+      if (console === undefined) throw notWatchable(target, "the target declares no meta");
+      const id = this.nextWatch++;
+      this.watches.set(id, { path: target, tag: request["tag"] ?? null, console });
+      this.syncWatching();
+      return `iso/watches/${id}`;
+    }
+    // The other blocking, non-consuming path this host serves.
     if (!/^\d+$/.test(parts[3] ?? "")) {
       throw new StoreError(status.INVALID_ARGUMENT, "time/after: bad duration");
     }
@@ -391,6 +528,18 @@ export class IsoStore implements HostStore {
     for (const [id, { path, tag }] of watches) {
       this.nextWatch = Math.max(this.nextWatch, id + 1);
       const parts = path.split("/");
+      if (parts[0] === "iso" && parts[1] === "console") {
+        // Judged against the live console from here (a ready one fires at
+        // once).
+        let console: ConsoleTarget | undefined;
+        try {
+          console = consoleTarget(parts.slice(1));
+        } catch {
+          console = undefined;
+        }
+        if (console !== undefined) this.watches.set(id, { path, tag, console });
+        continue;
+      }
       if (parts[0] === "iso") {
         const ms = /^iso\/time\/after\/(\d+)$/.exec(path)?.[1];
         if (ms === undefined || BigInt(ms) > MAX_AFTER_MS) continue;
@@ -402,6 +551,65 @@ export class IsoStore implements HostStore {
       this.watches.set(id, { path, tag });
       this.watchRoute?.arm(id, path);
     }
+    this.syncWatching();
+  }
+
+  /// A seek's handoff: the terminal mode the prefix last set, applied to
+  /// the live console (a replay never touched it) — refused quietly where
+  /// the live console cannot take it (raw without a terminal).
+  setTtyMode(mode: TtyMode): void {
+    try {
+      this.console.setMode(mode);
+    } catch {
+      // As natively: a seek's mode that cannot be re-established is
+      // reported (here: dropped), not fatal.
+    }
+  }
+
+  /// Tell the console whether a watch waits on it: the page then nudges
+  /// the mailbox when something changes.
+  private syncWatching(): void {
+    let armed = false;
+    for (const watch of this.watches.values()) {
+      if (watch.console !== undefined) armed = true;
+    }
+    this.console.watching(armed);
+  }
+
+  /// The first armed console watch that is ready now, fired: a resize
+  /// watch without a terminal fires with the refusal a read would give.
+  private consoleDue(): unknown {
+    for (const [id, watch] of this.watches) {
+      const target = watch.console;
+      if (target === undefined) continue;
+      let error: unknown;
+      let ready = false;
+      if (target.kind === "ready") {
+        const { readable, eof } = this.console.readiness();
+        ready = readable > 0 || eof;
+      } else if (target.kind === "tx") {
+        ready = this.console.room() > 0;
+      } else {
+        const state = this.console.tty();
+        if (state === undefined) {
+          ready = true;
+          try {
+            this.console.sizeChanged(target.rev);
+          } catch (refusal) {
+            error = watchError(refusal, watch.path);
+          }
+        } else {
+          ready = BigInt(state.rev) !== target.rev;
+        }
+      }
+      if (!ready) continue;
+      this.watches.delete(id);
+      this.syncWatching();
+      const event: Record<string, unknown> = { op: "ready", path: watch.path, tag: watch.tag };
+      if (error !== undefined) event["error"] = error;
+      return event;
+    }
+    return undefined;
   }
 
   /// The armed timed watch due first, if any.
@@ -419,7 +627,7 @@ export class IsoStore implements HostStore {
   /// still armed (a cancel that came first wins: nothing is delivered).
   private routedEvent(event: { $watch: number; error?: unknown }): unknown {
     const watch = this.watches.get(event.$watch);
-    if (watch === undefined || watch.deadline !== undefined) return undefined;
+    if (watch === undefined || watch.deadline !== undefined || watch.console !== undefined) return undefined;
     this.watches.delete(event.$watch);
     const ready: Record<string, unknown> = { op: "ready", path: watch.path, tag: watch.tag };
     if (event.error !== undefined) ready["error"] = event.error;
@@ -437,15 +645,62 @@ export class IsoStore implements HostStore {
   /// request (the custom mailbox, or the batch queue), parking no longer
   /// than the next watch's deadline; with nothing armed and nothing
   /// queued, the batch queue answers null (shutdown).
+  /// `iso/server/requests/pending`: every event there is now, without
+  /// parking — ready console watches, timed watches past their deadline,
+  /// and what the mailbox already holds. Never the shutdown: a null taken
+  /// here is kept for the next parked read, as natively.
+  private pendingEvents(): unknown[] {
+    const events: unknown[] = [];
+    for (;;) {
+      const ready = this.consoleDue();
+      if (ready !== undefined) {
+        events.push(ready);
+        continue;
+      }
+      const due = this.nextDue();
+      if (due !== undefined && due[1].deadline <= performance.now()) {
+        events.push(this.fire(due[0], due[1]));
+        continue;
+      }
+      if (this.shutdownSeen) return events;
+      const event = this.mailbox !== undefined ? this.mailbox(0) : this.queue.shift();
+      if (event === undefined) return events;
+      if (event === null) {
+        this.shutdownSeen = true;
+        return events;
+      }
+      if (typeof event === "object" && "$console" in event) {
+        this.console.nudged();
+        continue;
+      }
+      if (typeof event === "object" && "$watch" in event) {
+        const fired = this.routedEvent(event as { $watch: number; error?: unknown });
+        if (fired !== undefined) events.push(fired);
+        continue;
+      }
+      events.push(event);
+    }
+  }
+
   private nextEvent(): unknown {
     for (;;) {
+      // A console watch that is ready fires first; one that is not is
+      // woken by the page's nudge (a `{"$console": true}` mailbox event).
+      const ready = this.consoleDue();
+      if (ready !== undefined) return ready;
       const due = this.nextDue();
       const wait = due === undefined ? undefined : due[1].deadline - performance.now();
       if (due !== undefined && wait !== undefined && wait <= 0) {
         return this.fire(due[0], due[1]);
       }
+      // A shutdown a pending drain took is the parked read's answer.
+      if (this.shutdownSeen) return null;
       if (this.mailbox !== undefined) {
         const event = this.mailbox(wait === undefined ? undefined : Math.ceil(wait));
+        if (event !== null && typeof event === "object" && "$console" in event) {
+          this.console.nudged();
+          continue;
+        }
         if (event !== null && typeof event === "object" && "$watch" in event) {
           const ready = this.routedEvent(event as { $watch: number; error?: unknown });
           if (ready !== undefined) return ready;
@@ -461,8 +716,77 @@ export class IsoStore implements HostStore {
     }
   }
 
+  /// `iso/console/tty`: `{tty, mode, rows?, cols?}` — the size only for a
+  /// terminal.
+  private ttyNode(): Record<string, unknown> {
+    const node: Record<string, unknown> = { tty: this.console.isTty(), mode: this.console.mode() };
+    const state = this.console.tty();
+    if (state !== undefined) {
+      node["rows"] = state.rows;
+      node["cols"] = state.cols;
+    }
+    return node;
+  }
+
+  /// A read beneath `iso/console` (`rest` is beneath it), as natively.
+  private readConsole(rest: readonly string[]): StoreValue | undefined {
+    const at = rest.join("/");
+    if (rest.length === 0) {
+      return { rx: CONSOLE_RX, ready: CONSOLE_READY, tx: CONSOLE_TX, err: CONSOLE_ERR, tty: this.ttyNode() };
+    }
+    if (at === "tx") return CONSOLE_TX;
+    if (at === "tx/room") return this.console.room();
+    if (at === "tx/ready") return { room: this.console.outputReady() };
+    if (at === "err") return CONSOLE_ERR;
+    if (rest.length === 2 && rest[0] === "rx") {
+      return this.console.tryRead(consoleReadSize(rest[1] ?? ""));
+    }
+    if (at === "ready") {
+      const { readable, eof } = this.console.ready();
+      return { readable, eof };
+    }
+    if (rest.length === 4 && at.startsWith("tty/size/changed/")) {
+      return sizeValue(this.console.sizeChanged(sizeRevision(rest[3] ?? "")));
+    }
+    if (rest[0] === "tty" && rest[1] === "size") {
+      const state = this.console.tty();
+      return state === undefined ? undefined : lens(sizeValue(state), rest.slice(2));
+    }
+    if (rest[0] === "tty") return lens(this.ttyNode(), rest.slice(1));
+    return undefined;
+  }
+
+  /// A write beneath `iso/console`.
+  private writeConsole(rest: readonly string[], value: StoreValue): void {
+    const at = rest.join("/");
+    if (at === "tx") {
+      const bytes = consoleBytes(value, "tx");
+      // The cap is the path's, whatever serves it.
+      if (bytes.length > CONSOLE_BUFFER) {
+        throw new StoreError(
+          status.INVALID_ARGUMENT,
+          `console/tx: a write is at most ${CONSOLE_BUFFER} bytes (${bytes.length} given)`,
+        );
+      }
+      this.console.write(bytes);
+    } else if (at === "err") {
+      this.console.writeErr(consoleBytes(value, "err"));
+    } else if (at === "tty/mode") {
+      this.console.setMode(ttyModeOf(value));
+    } else {
+      throw new StoreError(status.PERMISSION_DENIED, `iso path is not writable: iso/console/${at}`);
+    }
+  }
+
   read(path: string): StoreValue | undefined {
     if (!withinIso(path)) throw unwired(path);
+    if (path === "iso/console" || path.startsWith("iso/console/")) {
+      return this.readConsole(path.split("/").slice(2));
+    }
+    if (path === "iso/stdio/stdin" && this.console.attached) {
+      // The console's queue, shared with `console/rx/{max}`.
+      return this.console.readLine() ?? undefined;
+    }
     const watch = path.match(/^iso\/watches\/([^/]+)(?:\/(path|tag))?$/);
     if (watch !== null) {
       const id = idOf(watch[1] ?? "");
@@ -529,7 +853,9 @@ export class IsoStore implements HostStore {
       // values where reading a child has no effect, the native runtime's
       // child descriptions where it would consume an input or park.
       case "iso":
-        return { ...SECTIONS };
+        // `console` is listed where one is attached (spec 09), as
+        // natively; it is served to every block either way.
+        return this.console.attached ? { ...SECTIONS, console: CONSOLE_SECTION } : { ...SECTIONS };
       case "iso/server":
         return { ...SERVER };
       case "iso/execution":
@@ -573,6 +899,8 @@ export class IsoStore implements HostStore {
         // The built-in queue serves batch mode: drain, then null — the
         // shutdown signal — so the guest exits cleanly when done.
         return this.nextEvent() as StoreValue;
+      case "iso/server/requests/pending":
+        return this.pendingEvents() as StoreValue;
       case "iso/self": {
         // As natively: id, state, args, and the declared interface once
         // there is one (this host records no last_error).
@@ -641,8 +969,20 @@ export class IsoStore implements HostStore {
       this.onResponse?.(id, value);
       return path;
     }
+    if (path === "iso/console" || path.startsWith("iso/console/")) {
+      this.writeConsole(path.split("/").slice(2), value);
+      return path;
+    }
     const stdio = path.match(/^iso\/stdio\/(stdout|stderr)$/);
     if (stdio !== null && stdio[1] !== undefined) {
+      if (this.console.attached) {
+        // Through the console's output, so lines and `tx` keep their
+        // order: stdout parks for room, stderr takes its lane.
+        const bytes = encoder.encode(String(value));
+        if (stdio[1] === "stdout") this.console.writeLine(bytes);
+        else this.console.writeErr(bytes);
+        return path;
+      }
       this.onStdio?.(stdio[1], String(value));
       return path;
     }
@@ -665,7 +1005,8 @@ export class IsoStore implements HostStore {
       if (id !== undefined) {
         const armed = this.watches.get(id);
         this.watches.delete(id);
-        if (armed !== undefined && armed.deadline === undefined) this.watchRoute?.cancel(id);
+        if (armed?.console !== undefined) this.syncWatching();
+        else if (armed !== undefined && armed.deadline === undefined) this.watchRoute?.cancel(id);
       }
       return path;
     }

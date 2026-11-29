@@ -222,6 +222,18 @@ terminal raw and reads bytes as typed.
   and EOF is an empty `Bytes`. A guest that parked on `stdin` arms a
   watch on `ready` instead (or reads `ready` directly) and then reads
   `rx/{max}` until it answers absent.
+- **The browser host** (`featherweight/host/browser`, `console.ts`)
+  serves the same surface, the page being the terminal: it writes input
+  (a write resolves once the 64 KiB queue took it), types one-shot EOFs
+  or ends the input, announces resizes, is told every mode the Block
+  applies, and reads the output as a stream — taking bytes only as it
+  reads, so `tx/room` is what the page has not read. A Block's worker,
+  parked in `Atomics.wait`, reaches the console through
+  SharedArrayBuffer rings; its console watches fire into the mailbox as
+  here. One console serves one Block at a time (the shared raw holds
+  above have no page counterpart); a Block without one reads EOF and
+  `{tty: false, mode: "cooked"}`. Recordings, replays and seeks are
+  interchangeable with the reference runtime's, pinned by a shared probe.
 
 ### Time and timers
 

@@ -20,8 +20,8 @@
 // nothing is ever overwritten or grown — the ring holds at most its
 // capacity. `close` is the producer's EOF: a read of a drained, closed
 // ring answers empty bytes. Used by the network channel (net-grant.ts /
-// net-client.ts); reusable for any page → guest byte stream (console
-// input, say).
+// net-client.ts) and the console (console.ts: input page → guest, output
+// guest → page).
 //
 // Layout: Int32Array [write count, read count, closed, epoch], then the
 // bytes. The counts run modulo 2^32, so the capacity is a power of two
@@ -123,20 +123,62 @@ export class ByteRing {
     this.wake();
   }
 
+  /// Every byte the producer has put, modulo 2^32: an absolute position in
+  /// the stream (a console marks its one-shot EOFs at one).
+  written(): number {
+    return Atomics.load(this.header, WRITE) >>> 0;
+  }
+
+  /// Every byte the consumer has taken, modulo 2^32.
+  taken(): number {
+    return Atomics.load(this.header, READ) >>> 0;
+  }
+
+  /// Copy the first `n` bytes there are (n <= available) without taking
+  /// them.
+  private copyOut(n: number): Uint8Array {
+    const start = this.taken() & (this.capacity - 1);
+    const out = new Uint8Array(n);
+    const first = Math.min(n, this.capacity - start);
+    out.set(this.bytes.subarray(start, start + first), 0);
+    out.set(this.bytes.subarray(0, n - first), first);
+    return out;
+  }
+
+  /// At most `max` of the bytes a read would take, left in place (the
+  /// consumer's look ahead: a line read looks for its newline first).
+  peek(max: number): Uint8Array {
+    return this.copyOut(Math.min(max, this.available()));
+  }
+
   /// Take at most `max` bytes now: `undefined` when there are none yet,
   /// empty bytes at EOF.
   tryRead(max: number): Uint8Array | undefined {
     const n = Math.min(max, this.available());
     if (n === 0) return this.closed() && this.available() === 0 ? new Uint8Array(0) : undefined;
-    const at = Atomics.load(this.header, READ) >>> 0;
-    const start = at & (this.capacity - 1);
-    const out = new Uint8Array(n);
-    const first = Math.min(n, this.capacity - start);
-    out.set(this.bytes.subarray(start, start + first), 0);
-    out.set(this.bytes.subarray(0, n - first), first);
+    const at = this.taken();
+    const out = this.copyOut(n);
     Atomics.store(this.header, READ, (at + n) | 0);
     Atomics.notify(this.header, READ);
     return out;
+  }
+
+  /// Resolves once the producer has put bytes past `written()` = `seen` (or
+  /// closed the ring), without blocking: the consumer's wait on a thread
+  /// that may not park (Atomics.waitAsync, or a short timer where the
+  /// platform lacks it).
+  async waitData(seen: number): Promise<void> {
+    const waitAsync = (Atomics as unknown as { waitAsync?: WaitAsync }).waitAsync;
+    while (this.written() === seen && !this.closed()) {
+      const epoch = Atomics.load(this.header, EPOCH);
+      if (this.written() !== seen || this.closed()) return;
+      if (waitAsync !== undefined) {
+        const result = waitAsync(this.header, EPOCH, epoch);
+        if (result.async) await result.value;
+      } else {
+        await new Promise((resolve) => setTimeout(resolve, 4));
+      }
+    }
   }
 
   /// Take at most `max` bytes, parking (Atomics.wait: a worker only) until

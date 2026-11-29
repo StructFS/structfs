@@ -40,13 +40,14 @@ either host: the seeded probe's recording here is byte-identical to
 | `net-resume.ts` | `ResumeView`: the guest's handle ids across a seek handoff (the crate's `Resume`) |
 | `net-worker.ts` | The network in a worker of its own (`serveNetwork`) and the page's handle on it (`RemoteNetwork`) |
 | `byte-ring.ts` | A bounded SPSC byte ring over SharedArrayBuffer: a parked consumer, a never-blocking producer |
+| `console.ts` | The console (spec 09): `BrowserConsole`, the page's terminal (input, one-shot EOF, resize, mode, output stream), and the guest's side (`GuestConsole`; `NullConsole` when none is attached) |
 | `session.ts` | The session log (spec 12): an arrival-order forensic timeline across every block the page runs; `tap()` wraps any store transparently |
 | `channel.ts` | One-slot SharedArrayBuffer channel — a parked mailbox read via `Atomics.wait` |
 | `worker.ts` / `worker-host.ts` | Resident-server mode: the guest's synchronous `run()` lives in a worker, parked between requests; `record`/`replay`/`seek` options wrap its store. Requests to a guest that exited or failed reject with `overloaded` ("store temporarily unavailable"), never hang |
 | `profiles.ts` | The headless interactive v1 session model (input envelopes, validation), browser-compatible |
 | `web-globals.d.ts` | The few web globals the host touches, declared minimally |
 | `index.html` + `serve.ts` | The demo: wasm-kv resident in a worker, driven by buttons |
-| `test/` | Node tests (`node --test`, TypeScript run natively), the cross-host fixtures, `record-fixture.ts` (regenerates `js-recorded.jsonl` and `iso-parity.jsonl`) and `parity.ts` (the parity op list) |
+| `test/` | Node tests (`node --test`, TypeScript run natively), the cross-host fixtures, `record-fixture.ts` (regenerates `js-recorded.jsonl`, `iso-parity.jsonl`, `net-js-recorded.jsonl` and `console-js-recorded.jsonl`), `parity.ts` (the parity op list) and `kernel.test.ts` (the `kernel` example, built by `scripts/browser_host_test.sh`, run unchanged) |
 
 ## The `/iso` surface
 
@@ -67,18 +68,25 @@ either host: the seeded probe's recording here is byte-identical to
   wired into this namespace: …" — the native messages. Unknown reads
   within `iso/` are absent.
 - `read iso` lists the same thirteen sections, with the same descriptions,
-  as the native runtime (`proc` aside, which this host never grants), and
+  as the native runtime (`proc` aside, which this host never grants), plus
+  `console` where one is attached (as natively), and
   every one reads as a map (or, for `capabilities`, an array) — values
   where reading has no effect, the native child descriptions otherwise.
   Three answers are per-host data and differ from native by design:
   `capabilities` lists only the mounts this host can grant
-  (`["services/network"]` with the network, `[]` without);
+  (`config` and `services/network` when given, `[]` without);
   `execution/budget` is `{"scope":"instance"}` (no call/event/reply
   budgets, no fuel metering); and `meta` describes only the paths this
-  host serves — the native lens minus `server/requests/pending`,
+  host serves — the native lens minus
   `server/cancelled/{token}`, `self/last_error`, `timers`, `timers/{id}`
   and `proc`, which this host does not have (`timers` reads as an empty
   listing; arming one is refused as not writable).
+- `iso/server/requests/pending` drains the mailbox without parking, as
+  natively: ready watches and whatever requests have arrived, never the
+  shutdown (a null it takes is the next parked read's answer).
+- `config` (`WorkerHost.start({config})`) is the block's configuration,
+  read-only, as an assembly's `config` entry is natively.
+- `iso/console` (spec 09): see *The console* below.
 - `iso/watches` (spec 09) is served as natively — arm with `{path, tag}`
   (`iso/watches/{id}`), list and read back `{path, tag}`, cancel with Null
   (idempotent, canonical ids only), one-shot `{"op":"ready", path, tag}`
@@ -94,7 +102,9 @@ either host: the seeded probe's recording here is byte-identical to
   (`{type, message, retryable}`) as natively. The mailbox delivers a
   timed watch whose deadline has passed before any request, and otherwise
   parks no longer than the next deadline. No event budget is kept, so an
-  arm is never `unavailable`.
+  arm is never `unavailable`. Console targets (`iso/console/ready`,
+  `tx/ready`, `tty/size/changed/{rev}`) are judged before each mailbox
+  park, and the page's console wakes the mailbox when one may be ready.
 - The network (spec 15): see *The network* below.
 - A malformed write payload is a codec error whose message names the
   failure class exactly as the native codec does — `Syntax`,
@@ -116,7 +126,10 @@ operation list, with write payloads as JSON text) and `iso-parity.jsonl`
 covers identity, entropy, the virtual clock and its saturation, the root
 and every host-independent section listing (all but `meta` and
 `execution/budget`), refusals of every kind including malformed
-payloads, and float renderings. Each host
+payloads, float renderings, and the console of a block with none
+attached (every section and lens, malformed sizes and revisions, bad
+modes and payloads, a chunk past 64 KiB, raw without a terminal, console
+watches). Each host
 runs the op list through its own boundary decoder and surface and must
 reproduce the transcript byte for byte.
 
@@ -291,6 +304,72 @@ here in the same format byte-identically — while this host's recording
 recording past its `tcp/listen` (and past its connect) and must exit the
 same way.
 
+## The console
+
+A guest that uses `iso/console` natively — the `kernel` example, a
+zaqaru-shaped kernel holding its terminal raw — runs unchanged here. The
+page is the terminal (an xterm.js, say):
+
+```ts
+import { BrowserConsole } from "./console.ts";
+
+const terminal = new BrowserConsole({
+  tty: { rows: 24, cols: 80 },            // omit for a pipe: no tty, no raw
+  onMode: (mode) => xterm.options.convertEol = mode === "cooked",
+});
+const block = await WorkerHost.start({ createWorker, wasm, block: "kernel", console: terminal });
+xterm.onData((data) => void terminal.write(data));   // resolves once queued
+xterm.onResize(({ rows, cols }) => terminal.resize(rows, cols));
+for await (const { stream, bytes } of terminal.output) xterm.write(bytes);
+```
+
+- **Input**: `write(bytes | string)` resolves once the block's 64 KiB
+  input queue took all of it (a full queue backs input up into the page,
+  as the native pump stops reading stdin); `eof()` is a terminal's
+  one-shot EOF (one read answers it, input continues after); `end()` ends
+  input for good, as a pipe's end. They reach the block in the order they
+  were asked for. `iso/stdio/stdin` lines and `iso/console/rx/{max}` bytes
+  read the one queue.
+- **Output**: `output` is a ReadableStream of `{stream: "tx" | "err",
+  bytes}`, pulled only as it is read: `tx` is whole or `overloaded`,
+  `tx/room` is the 64 KiB the page has not read, `tx/ready` (watchable)
+  waits for the page to read. Standard error is delivered behind the
+  stdout written before it, while at most 64 KiB of it waits; past that
+  it comes out at once, ahead. `iso/stdio/stdout` lines go through the
+  same queue (parking for room). `close()` ends the stream once it is
+  read (and attaches the console to no further block).
+- **The terminal**: `resize(rows, cols)` takes the next revision (the same
+  size is no change); `onMode` is told every mode the block applies —
+  every `tty/mode` write, never skipped — and `"cooked"` when a block that
+  held it raw stops; `mode` and `size` read the state.
+- **Crossing**: the block's worker parks in `Atomics.wait`, so input,
+  output and stderr cross in `byte-ring.ts` rings beside a control block
+  (one-shot EOF marks, size, revision, mode); every page event bumps one
+  epoch word the guest's waits (`ready`, `tty/size/changed/{rev}`,
+  `tx/ready`, a stdin line) park on, so none is lost. A block with
+  console watches armed says so, and the page then nudges its mailbox
+  (one nudge in flight), so the watch fires as natively.
+- **One block at a time**: a second `WorkerHost.start` with the same
+  console is refused until the first stops. `shutdown()` ends a console
+  wait the block is parked in (`cancelled`, as an immediate shutdown does
+  natively).
+- **Without a console** a block reads EOF, `{tty: false, mode:
+  "cooked"}`; `cooked` is accepted, `raw` and `size/changed/{rev}` are
+  `conflict`; `tx`/`err` go to `onStdio` (always room).
+- **Transcripts**: `rx`, `ready`, `tty` and `tx/room` are inputs, `tx` and
+  `err` effects; a whole-run replay never touches the console; a seek
+  applies the prefix's last `tty/mode` to the live console at the handoff
+  and re-arms its console watches. Bytes need a byte-capable codec, and a
+  recording that keeps them needs `transcriptFormat: "value-json"`.
+
+`console-probe.wat` (generated from featherweight-runtime's
+`tests/console.rs`, which records `console-rust-recorded.jsonl` against a
+scripted terminal) runs the whole surface and checks each answer; here it
+replays, is recorded byte-identically, and its recording here
+(`console-js-recorded.jsonl`) replays natively; both hosts seek either past
+the raw-mode write and a `ready` arm. The parity fixture pins the console
+of a block with none attached, refusals included.
+
 ## Two drive modes
 
 **Batch** (any thread, no SAB): queue requests on the `IsoStore`, call
@@ -330,8 +409,12 @@ Resident mode takes `record: true` / `replay: jsonl` on
 `WorkerHost.start`, plus `session: log, block: name` to witness every
 operation into a shared `SessionLog` — several workers sharing one log
 get a cross-block timeline, `seq` assigned in main-thread arrival
-order. Under replay nothing parks — the channel is never waited on. Divergence (a different question, or the same write with
-different data) fails loudly with the entry index; replay of a
+order. Under replay nothing parks — the channel is never waited on. Divergence (a different question, the same write with
+different data, or a transcript that runs out) fails loudly with the
+entry index, and fails the run (spec 12): every later operation fails
+with the same error, and `finished()`/`shutdown()` reject with
+`DivergedRun` whatever the guest returned. A transcript that runs out
+after `shutdown()` was asked answers `cancelled` instead. Replay of a
 transcript recorded by the native runtime preserves nanosecond
 integers exactly (JSON.parse source access → `RawJson`). A seek
 (`replay` + `seek`) under `determinism` fast-forwards the live seeded
@@ -357,11 +440,13 @@ To regenerate the cross-host fixtures after changing the probe or the
 wire format, run on the native side, in order,
 `cargo test -p featherweight-runtime --test transcript -- --ignored --exact regenerate_rust_fixture`
 and `... --exact regenerate_seeded_fixture`, then `node test/record-fixture.ts`
-here (it writes `js-recorded.jsonl`, `iso-parity.jsonl` and
-`net-js-recorded.jsonl`). The network's schema module, parity script and
+here (it writes `js-recorded.jsonl`, `iso-parity.jsonl`,
+`net-js-recorded.jsonl` and `console-js-recorded.jsonl`). The network's schema module, parity script and
 native probe recording are regenerated by
-`cargo test -p featherweight --test browser_network -- --ignored regenerate`
-(run it before `record-fixture.ts`). Each writes
+`cargo test -p featherweight --test browser_network -- --ignored regenerate`,
+and the console probe and its native recording by
+`cargo test -p featherweight-runtime --test console -- --ignored regenerate_console_probe`
+(run both before `record-fixture.ts`). Each writes
 both fixture directories, which must stay byte-identical
 (the native `the_cross_host_fixtures_are_mirrored` test checks). The error
 table is regenerated with
