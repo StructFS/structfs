@@ -173,15 +173,21 @@ struct Modes {
 /// set `iso/console/tty/mode` raw restores it when its run ends, and this
 /// catches whatever did not end before the process does.
 fn exit(code: i32) -> ! {
-    // Blocks' standard output is written by a thread of its own: let it
-    // finish (bounded, should nobody read it) before the process ends.
-    featherweight_runtime::console::flush_host_output(Duration::from_secs(5));
+    flush_output();
     featherweight_runtime::restore_host_terminal();
     std::process::exit(code);
 }
 
+/// Blocks' standard output and error are written by a thread of their
+/// own: let them finish (bounded, should nobody read them), so what `fw`
+/// says next comes after them and nothing is lost at exit.
+fn flush_output() {
+    featherweight_runtime::console::flush_host_output(Duration::from_secs(5));
+}
+
 /// Exit with a usage error (code 2).
 fn usage_error(message: impl std::fmt::Display) -> ! {
+    flush_output();
     featherweight_runtime::restore_host_terminal();
     eprintln!("fw: {message}");
     exit(2);
@@ -189,6 +195,7 @@ fn usage_error(message: impl std::fmt::Display) -> ! {
 
 /// Exit with a run failure (code 1).
 fn failure(message: impl std::fmt::Display) -> ! {
+    flush_output();
     featherweight_runtime::restore_host_terminal();
     eprintln!("fw: {message}");
     exit(1);
@@ -399,6 +406,7 @@ fn main() {
             .iter()
             .filter(|provider| !provider.is_quiescent())
             .count();
+        flush_output();
         eprintln!(
             "fw: assembly '{}' did not shut down cleanly: {} block(s) unjoined, \
              {} provider(s) still busy after 5s",

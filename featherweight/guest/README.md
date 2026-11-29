@@ -84,7 +84,9 @@ readiness), in three modules:
   decodes the event (`Event::Request`, `Ready`, `Timer`, `Signal`,
   `Shutdown`; `Event::tag()` for a string tag); `pending(codec)` drains
   `iso/server/requests/pending` without parking — drain while work is
-  runnable, park only when idle. `respond_read(request, value)`,
+  runnable, park only when idle (every drain is a recorded input, empty
+  or not). A drain never carries the shutdown: ask
+  `shutdown_requested(codec)` in drain rounds. `respond_read(request, value)`,
   `respond_write(request, path)` (the path the write resolved to: a submit
   answers the handle it opened, `outstanding/42`) and
   `respond_error(request, status, message)`, the error sent as the spec 07
@@ -96,8 +98,9 @@ readiness), in three modules:
   returns its `iso/watches/{id}`; `cancel` cancels it.
 - `stream`: a connection's and the console's byte shape. `read` an
   `rx/{max}` (`None` for nothing yet, empty at EOF), `write` a `tx`, read
-  its `room`, and `send(tx, room, bytes)` — at most the room, so the write
-  never refuses; wait on write readiness for the rest.
+  its `room`, and `send(tx, room, bytes)` — the whole chunk, or, refused,
+  at most the room; it answers how much went (0 when none fit), so wait
+  on write readiness for the rest.
 
 `sdk::status::name(code)` names a status as the runtime's error labels do
 (`permission_denied`, `overloaded`); `ValueError::host_status()` gives a

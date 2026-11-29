@@ -65,6 +65,8 @@ const MAX_LINE: usize = 4096;
 /// counted).
 const MAX_CONSOLE_BACKLOG: usize = 1 << 20;
 const BACKOFF_MS: u64 = 10;
+/// How many 10 ms waits the last words get for room, at most.
+const LAST_WORDS_TRIES: usize = 20;
 const MAX_BACKOFF_MS: u64 = 1000;
 
 /// Whether the kernel holds the terminal raw: its last words, should it
@@ -407,6 +409,11 @@ impl Kernel {
                 self.stats.wakeups += 1;
                 vec![mailbox::next_event(&self.codec)?]
             } else {
+                // A drain never carries the shutdown: ask, or a kernel that
+                // always has work would never hear it.
+                if mailbox::shutdown_requested(&self.codec)? {
+                    break true;
+                }
                 self.stats.drains += 1;
                 mailbox::pending(&self.codec)?
             };
@@ -528,7 +535,7 @@ impl Kernel {
             for event in mailbox::pending(&self.codec)? {
                 self.handle(event)?;
             }
-            if sdk::read_value("iso/shutdown/requested", &self.codec)? == Some(Value::Bool(true)) {
+            if mailbox::shutdown_requested(&self.codec)? {
                 break;
             }
             self.service_net()?;
@@ -551,11 +558,22 @@ impl Kernel {
         }
         let line = self.stats_line();
         self.say(&format!("kernel: halted, {line}"))?;
-        // The last words wait for room: nothing else is left to do.
-        while !self.console_out.is_empty() {
-            sdk::read_value("iso/console/tx/ready", &self.codec)?;
-            self.flush_console()?;
+        // The last words wait a little for room — never past a short
+        // deadline, nor a shutdown that cancels the wait: then they are
+        // dropped, and the terminal and the shutdown still are seen to.
+        for _ in 0..LAST_WORDS_TRIES {
+            if self.console_out.is_empty() {
+                break;
+            }
+            if sdk::read_value("iso/time/after/10", &self.codec).is_err() {
+                break;
+            }
+            if self.flush_console().is_err() {
+                break;
+            }
         }
+        self.stats.dropped += self.console_out.len() as u64;
+        self.console_out.clear();
         self.release_terminal()?;
         if shutdown {
             sdk::write_value("iso/shutdown/complete", &Value::map(), &self.codec)?;

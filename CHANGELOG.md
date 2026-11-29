@@ -397,17 +397,27 @@ change observable behaviour.
   terminal raw and stderr is a terminal.
 - featherweight-runtime: bounded console output, shaped like a
   connection's transmit (spec 09, *Output is bounded too*): `console/tx`
-  moves a whole chunk or answers `Overloaded` (a chunk always fits an
-  empty queue), `console/tx/room` reads what fits and `console/tx/ready`
-  parks until there is room (watchable) — so a slow stdout never parks a
-  single-threaded block. `ConsoleOutput` is the queue (`try_write`,
-  `write_blocking`, `ready`, `hold`, `drain`; a sink or a writer thread);
-  `Stdio::console_output` supplies it. `HostStdio` writes stdout through
-  one `fw-stdout` thread (`stdio/stdout` lines share the queue, so the two
-  keep their order) and `console::flush_host_output` waits for it, which
-  `fw` does before it exits; `ScriptedStdio::stall_output`/`resume_output`
-  script a stalled terminal. `tx/room` and `tx/ready` are inputs.
-- featherweight-guest: `mailbox` (`next_event`, `pending`, `respond_read`,
+  moves a whole chunk (at most 64 KiB; larger is `InvalidArgument`) or
+  answers `Overloaded`, `console/tx/room` reads what fits and
+  `console/tx/ready` parks until there is room (watchable) — so a slow
+  stdout never parks a single-threaded block. `ConsoleOutput` is the
+  queue (`try_write`, `write_blocking`, `write_err`, `ready`, `hold`,
+  `drain`; a sink or a writer thread): `stdio/stdout` lines share it and
+  park in turn (a parked line is never starved by `tx` writes), and
+  stderr — `console/err`, `stdio/stderr` and `StderrLog` — is its own
+  unbounded lane, so it never overtakes earlier stdout.
+  `Stdio::console_output` supplies it. **Breaking — embedders.**
+  `HostStdio` stdout is now asynchronous, written by one `fw-stdout`
+  thread: call `console::flush_host_output(timeout)` before the process
+  exits (`fw` does, on every exit path and on a fatal panic; `host_err`
+  writes a diagnostic in order). `ScriptedStdio::stall_output`/
+  `resume_output` script a stalled terminal. `tx/room` and `tx/ready` are
+  inputs.
+- featherweight-runtime: a replay that diverges fails its run (spec 12):
+  the first divergence is sticky — every later operation fails with it —
+  and the run ends failed with it whatever the block did with the error.
+- featherweight-guest: `mailbox` (`next_event`, `pending`,
+  `shutdown_requested`, `respond_read`,
   `respond_write`, `respond_error`, `wire_type`), `watch` (`arm`,
   `cancel`), `stream` (`read`, `write`, `room`, `send`) and
   `sdk::status::name`, under

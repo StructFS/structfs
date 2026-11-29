@@ -8,8 +8,10 @@
 //!   yet — read until `None`, then wait on the stream's readiness.
 //! - [`write()`] `tx`: the whole chunk, or `OVERLOADED` and nothing moved.
 //! - [`room`] reads what a `tx` takes now (`{conn}/room`,
-//!   `iso/console/tx/room`): send at most that, and wait on
-//!   `ready/write` (`iso/console/tx/ready`) when it is 0.
+//!   `iso/console/tx/room`).
+//! - [`send`] puts the two together: the whole chunk, or — refused — at
+//!   most the room, answering how much went; wait on `ready/write`
+//!   (`iso/console/tx/ready`) for the rest.
 //!
 //! The codec must carry bytes: declare tagged Value JSON, CBOR or
 //! FlexBuffers, not plain JSON.
@@ -45,23 +47,43 @@ pub fn room(path: &str, codec: &ValueCodec) -> Result<usize, ValueError> {
     }
 }
 
-/// Send as much of `bytes` to `tx` as fits: the whole when it does,
-/// otherwise at most the room `room_path` reads (never more, so the write
-/// never refuses). Returns how many bytes went; fewer than all means wait
-/// for write readiness.
+/// Send as much of `bytes` to `tx` as fits: the whole chunk first (one
+/// write, the common case); refused — `OVERLOADED`, or `INVALID_ARGUMENT`
+/// for a chunk past the stream's largest write — it reads `room_path` and
+/// sends at most that. Returns how many bytes went: fewer than all (0
+/// when the room is gone, or was taken by someone else meanwhile) means
+/// wait for write readiness and send the rest. Any other failure is
+/// returned.
 pub fn send(
     tx: &str,
     room_path: &str,
     bytes: &[u8],
     codec: &ValueCodec,
 ) -> Result<usize, ValueError> {
+    use crate::sdk::status::{INVALID_ARGUMENT, OVERLOADED};
     if bytes.is_empty() {
         return Ok(0);
     }
-    let room = room(room_path, codec)?;
-    let count = room.min(bytes.len());
-    if count > 0 {
-        write(tx, &bytes[..count], codec)?;
+    let refused = match write(tx, bytes, codec) {
+        Ok(_) => return Ok(bytes.len()),
+        Err(error) if matches!(error.host_status(), Some(OVERLOADED | INVALID_ARGUMENT)) => error,
+        Err(error) => return Err(error),
+    };
+    let count = room(room_path, codec)?.min(bytes.len());
+    if count == 0 {
+        return Ok(0);
     }
-    Ok(count)
+    if count == bytes.len() {
+        // Room for all of it now: a refusal of its size was not about
+        // size; an overload was a moment ago.
+        return match refused.host_status() {
+            Some(OVERLOADED) => Ok(0),
+            _ => Err(refused),
+        };
+    }
+    match write(tx, &bytes[..count], codec) {
+        Ok(_) => Ok(count),
+        Err(error) if error.host_status() == Some(OVERLOADED) => Ok(0),
+        Err(error) => Err(error),
+    }
 }

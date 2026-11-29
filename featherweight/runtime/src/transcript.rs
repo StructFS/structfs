@@ -332,6 +332,10 @@ pub(crate) enum BlockTranscript {
         /// Operation entries not yet consumed, shared with whoever judges
         /// the run when it ends ([`BlockTranscript::unconsumed`]).
         left: Arc<AtomicUsize>,
+        /// The first divergence, once the run left its transcript: every
+        /// later operation fails with it, and the run fails with it however
+        /// the block took the error ([`BlockTranscript::divergence`]).
+        diverged: Arc<std::sync::Mutex<Option<String>>>,
     },
     /// A seek that reached its horizon: the block runs live, the
     /// transcript inert.
@@ -409,6 +413,16 @@ impl BlockTranscript {
     pub(crate) fn unconsumed(&self) -> Option<Arc<AtomicUsize>> {
         match self {
             BlockTranscript::Replaying { left, .. } => Some(left.clone()),
+            _ => None,
+        }
+    }
+
+    /// The replay's divergence, for judging the run when it ends: a run
+    /// that diverged fails with it, whatever the block did with the error
+    /// its operation returned (spec 12).
+    pub(crate) fn divergence(&self) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
+        match self {
+            BlockTranscript::Replaying { diverged, .. } => Some(diverged.clone()),
             _ => None,
         }
     }
@@ -572,6 +586,7 @@ impl BlockTranscript {
             linked: None,
             then_live: false,
             left: Arc::new(AtomicUsize::new(operations)),
+            diverged: Arc::default(),
         })
     }
 
@@ -650,8 +665,31 @@ impl BlockTranscript {
         self.record("write", at, answer, wrote, payload).await
     }
 
+    /// Record that the run left its transcript: the first divergence
+    /// stands, and every operation from here on fails with it.
+    fn diverge(&self, message: String) -> Error {
+        if let BlockTranscript::Replaying { diverged, .. } = self {
+            let mut first = diverged.lock().unwrap_or_else(|e| e.into_inner());
+            return Error::conflict(first.get_or_insert(message).clone());
+        }
+        Error::conflict(message)
+    }
+
     /// The next entry, checked against what the block actually asked.
     fn next(&mut self, op: &str, at: &Path) -> Result<TranscriptEntry, Error> {
+        if let BlockTranscript::Replaying { diverged, .. } = self {
+            let first = diverged.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(message) = first {
+                return Err(Error::conflict(message));
+            }
+        }
+        match self.next_unchecked(op, at) {
+            Ok(entry) => Ok(entry),
+            Err(Divergence(message)) => Err(self.diverge(message)),
+        }
+    }
+
+    fn next_unchecked(&mut self, op: &str, at: &Path) -> Result<TranscriptEntry, Divergence> {
         let BlockTranscript::Replaying {
             entries,
             last,
@@ -660,7 +698,7 @@ impl BlockTranscript {
             ..
         } = self
         else {
-            return Err(Error::store("transcript", "replay", "not replaying"));
+            return Err(Divergence("not replaying".into()));
         };
         *linked = None;
         // The namespace takes the class records before each operation, so
@@ -680,16 +718,16 @@ impl BlockTranscript {
                 Some(line) => format!("after entry {line}"),
                 None => "before any entry".to_string(),
             };
-            return Err(Error::conflict(format!(
-                "the transcript ran out {after}, at {op} {at} — the replayed \
-                 run asked more of the world than the recorded one did"
+            return Err(Divergence(format!(
+                "replay diverged: the transcript ran out {after}, at {op} {at} — the \
+                 replayed run asked more of the world than the recorded one did"
             )));
         };
         *last = Some(index);
         *linked = Some(index);
         left.fetch_sub(1, Ordering::SeqCst);
         if entry.op != op || entry.path != *at {
-            return Err(Error::conflict(format!(
+            return Err(Divergence(format!(
                 "replay diverged at entry {index}: the transcript recorded {} {}, \
                  the run asked {op} {at} — the block was not a function of its inputs",
                 entry.op, entry.path
@@ -703,8 +741,9 @@ impl BlockTranscript {
             TranscriptAnswer::Found(record) => Ok(Some(record)),
             TranscriptAnswer::Absent => Ok(None),
             TranscriptAnswer::Failed(error) => Err(transcript_to_error(error)),
-            TranscriptAnswer::Wrote(_) => Err(Error::conflict(format!(
-                "the transcript holds a write acknowledgement where the run read {at}"
+            TranscriptAnswer::Wrote(_) => Err(self.diverge(format!(
+                "replay diverged: the transcript holds a write acknowledgement where the \
+                 run read {at}"
             ))),
         }
     }
@@ -716,7 +755,7 @@ impl BlockTranscript {
         // the recorded world never saw.
         if let (Some(recorded), Some(actual)) = (&entry.wrote, &wrote) {
             if recorded != actual {
-                return Err(Error::conflict(format!(
+                return Err(self.diverge(format!(
                     "replay diverged at write {at}: the run wrote different data \
                      than the recorded run did (digest {actual}, recorded {recorded})"
                 )));
@@ -725,12 +764,15 @@ impl BlockTranscript {
         match entry.answer {
             TranscriptAnswer::Wrote(path) => Ok(path),
             TranscriptAnswer::Failed(error) => Err(transcript_to_error(error)),
-            TranscriptAnswer::Found(_) | TranscriptAnswer::Absent => Err(Error::conflict(format!(
-                "the transcript holds a read answer where the run wrote {at}"
+            TranscriptAnswer::Found(_) | TranscriptAnswer::Absent => Err(self.diverge(format!(
+                "replay diverged: the transcript holds a read answer where the run wrote {at}"
             ))),
         }
     }
 }
+
+/// Why a replayed operation left its transcript.
+struct Divergence(String);
 
 #[cfg(test)]
 mod tests {
@@ -880,6 +922,7 @@ mod tests {
             linked: None,
             then_live: true,
             left: Arc::new(AtomicUsize::new(5)),
+            diverged: Arc::default(),
         };
         let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.
@@ -901,12 +944,29 @@ mod tests {
             .await
             .unwrap();
 
+        transcript
+            .record_read(&path!("iso/self/id"), &Ok(None))
+            .await
+            .unwrap();
+
         let mut replay = BlockTranscript::replaying(log.clone()).await.unwrap();
         let diverged = replay.replay_read(&path!("iso/random/uuid")).unwrap_err();
         assert!(diverged.to_string().contains("diverged"), "{diverged}");
+        // Sticky: the recorded next question still fails, with the first
+        // divergence, and the run's verdict holds it.
+        let again = replay.replay_read(&path!("iso/self/id")).unwrap_err();
+        assert_eq!(again.to_string(), diverged.to_string());
+        let verdict = replay.divergence().unwrap();
+        assert!(verdict
+            .lock()
+            .unwrap()
+            .as_deref()
+            .unwrap()
+            .contains("entry 0"));
 
         let mut replay = BlockTranscript::replaying(log).await.unwrap();
         replay.replay_read(&path!("iso/time/now")).unwrap();
+        replay.replay_read(&path!("iso/self/id")).unwrap();
         let out = replay.replay_read(&path!("iso/time/now")).unwrap_err();
         assert!(out.to_string().contains("ran out"), "{out}");
         assert_eq!(replay.remaining(), 0);

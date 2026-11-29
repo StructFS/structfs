@@ -51,7 +51,8 @@ impl LogSink for StderrLog {
         } else {
             "\n"
         };
-        eprint!("[{level}] {block}: {text}{end}");
+        // Behind what blocks wrote to stdout before it, never ahead.
+        crate::console::host_err(format!("[{level}] {block}: {text}{end}").as_bytes());
     }
 }
 
@@ -442,8 +443,9 @@ fn size_revision(component: &str) -> Result<u64, Error> {
 }
 
 /// What `console/tx` reads as (and the console listing holds).
-const CONSOLE_TX: &str = "write: Bytes or a string to standard output, whole or unavailable \
-     (overloaded) beyond tx/room; tx/ready parks until it has room (watchable)";
+const CONSOLE_TX: &str = "write: Bytes or a string to standard output (at most 65536 bytes), \
+     whole or unavailable (overloaded) beyond tx/room; tx/ready parks until it has room \
+     (watchable)";
 /// What `console/err` reads as.
 const CONSOLE_ERR: &str = "write: Bytes or a string to standard error, whole";
 

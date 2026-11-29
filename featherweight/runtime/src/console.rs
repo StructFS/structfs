@@ -559,29 +559,60 @@ impl Console {
     }
 }
 
+/// Which stream a [`ConsoleOutput`] segment goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    /// Standard output: bounded.
+    Out,
+    /// Standard error: unbounded, but ordered after the output queued
+    /// before it.
+    Err,
+}
+
 /// Where a [`ConsoleOutput`] delivers bytes synchronously (a scripted
 /// console's capture); without one, a writer thread drains it.
-type OutputSink = Box<dyn Fn(&[u8]) + Send + Sync>;
+type OutputSink = Box<dyn Fn(Lane, &[u8]) + Send + Sync>;
 
 struct OutState {
-    queue: VecDeque<u8>,
-    /// Bytes a writer took and has not finished writing: still not room.
+    /// Segments not yet taken, in the order written.
+    queue: VecDeque<(Lane, Vec<u8>)>,
+    /// Standard-output bytes in `queue`.
+    queued: usize,
+    /// Standard-output bytes a writer took and has not finished writing:
+    /// still not room.
     in_flight: usize,
     /// Delivery paused ([`ConsoleOutput::hold`]): writes queue.
     held: bool,
+    /// Parked writers take turns ([`ConsoleOutput::write_blocking`]): the
+    /// next ticket to hand out, and the one whose turn it is.
+    next_ticket: u64,
+    serving: u64,
+}
+
+impl OutState {
+    fn empty(&self) -> bool {
+        self.queue.is_empty() && self.in_flight == 0
+    }
+
+    /// A parked writer waits its turn: non-parking writes yield to it.
+    fn waiting(&self) -> bool {
+        self.next_ticket != self.serving
+    }
 }
 
 /// A console's output, bounded like a network connection's transmit
-/// (spec 09, *Console*): `iso/console/tx` moves a whole chunk or answers
-/// `Overloaded`, `tx/room` says how much fits, and `tx/ready` parks until
-/// something does — so a single-threaded block is never parked by a slow
-/// standard output. A chunk always fits an empty queue, however long.
+/// (spec 09, *Console*): `iso/console/tx` moves a whole chunk (at most the
+/// capacity, 64 KiB for a host) or answers `Overloaded`, `tx/room` says how
+/// much fits, and `tx/ready` parks until something does — so a
+/// single-threaded block is never parked by a slow standard output.
 ///
 /// Bytes leave through a sink, synchronously ([`Self::with_sink`]), or
 /// through a writer thread ([`Self::take_blocking`] and
-/// [`Self::written`]). Ordered writes that may park — `iso/stdio/stdout` —
-/// go through the same queue ([`Self::write_blocking`]), so the two never
-/// reorder.
+/// [`Self::written`]). Writes that may park — `iso/stdio/stdout` lines —
+/// go through the same queue in turn ([`Self::write_blocking`]; a parked
+/// line is never starved by small non-parking writes), and standard error
+/// ([`Self::write_err`]) in its own unbounded lane of it, so nothing is
+/// reordered: stderr never overtakes stdout written before it.
 pub struct ConsoleOutput {
     state: Mutex<OutState>,
     capacity: usize,
@@ -597,8 +628,11 @@ impl ConsoleOutput {
         Self {
             state: Mutex::new(OutState {
                 queue: VecDeque::new(),
+                queued: 0,
                 in_flight: 0,
                 held: false,
+                next_ticket: 0,
+                serving: 0,
             }),
             capacity: capacity.max(1),
             sink,
@@ -614,70 +648,102 @@ impl ConsoleOutput {
 
     /// An output of `capacity` bytes that delivers to `sink` as it is
     /// written, unless [`held`](Self::hold).
-    pub fn with_sink(capacity: usize, sink: impl Fn(&[u8]) + Send + Sync + 'static) -> Self {
+    pub fn with_sink(capacity: usize, sink: impl Fn(Lane, &[u8]) + Send + Sync + 'static) -> Self {
         Self::build(capacity, Some(Box::new(sink)))
     }
 
-    /// The most a chunk may be and still fit an output with room to spare.
+    /// The largest chunk one non-parking write may move.
     pub fn capacity(&self) -> usize {
         self.capacity
     }
 
     fn room_in(&self, state: &OutState) -> usize {
-        self.capacity
-            .saturating_sub(state.queue.len() + state.in_flight)
+        self.capacity.saturating_sub(state.queued + state.in_flight)
     }
 
-    /// The bytes a write takes now.
+    /// The bytes a write takes now (0 while a parked writer waits its
+    /// turn).
     pub fn room(&self) -> usize {
-        self.room_in(&lock(&self.state))
+        let state = lock(&self.state);
+        if state.waiting() {
+            0
+        } else {
+            self.room_in(&state)
+        }
     }
 
-    /// Whether `bytes` fits now: within the room, or into an empty output.
-    fn fits(&self, state: &OutState, bytes: &[u8]) -> bool {
-        bytes.len() <= self.room_in(state) || (state.queue.is_empty() && state.in_flight == 0)
-    }
-
-    /// Queue (or deliver) `bytes`, which fit.
-    fn put(&self, mut state: MutexGuard<'_, OutState>, bytes: &[u8]) {
+    /// Queue (or deliver) one segment.
+    fn put(&self, state: &mut OutState, lane: Lane, bytes: &[u8]) {
         match &self.sink {
-            Some(sink) if !state.held => sink(bytes),
+            Some(sink) if !state.held && state.queue.is_empty() => sink(lane, bytes),
             _ => {
-                state.queue.extend(bytes);
-                drop(state);
+                if lane == Lane::Out {
+                    state.queued += bytes.len();
+                }
+                state.queue.push_back((lane, bytes.to_vec()));
                 self.changed.notify_all();
             }
         }
     }
 
     /// Move the whole of `bytes`, or nothing: `Overloaded` when it does not
-    /// fit the room. An empty write moves nothing and succeeds.
+    /// fit the room (or a parked writer has the turn), `InvalidArgument`
+    /// past [`Self::capacity`] — it could never fit. An empty write moves
+    /// nothing and succeeds.
     pub fn try_write(&self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.is_empty() {
             return Ok(());
         }
-        let state = lock(&self.state);
-        if !self.fits(&state, bytes) {
+        if bytes.len() > self.capacity {
+            return Err(Error::invalid_argument(format!(
+                "console/tx: a write is at most {} bytes ({} given)",
+                self.capacity,
+                bytes.len()
+            )));
+        }
+        let mut state = lock(&self.state);
+        if state.waiting() || bytes.len() > self.room_in(&state) {
             return Err(Error::overloaded(format!(
                 "console/tx: {} bytes do not fit the room of {} (read tx/room, or wait on tx/ready)",
                 bytes.len(),
-                self.room_in(&state)
+                if state.waiting() { 0 } else { self.room_in(&state) }
             )));
         }
-        self.put(state, bytes);
+        self.put(&mut state, Lane::Out, bytes);
         Ok(())
     }
 
-    /// Move all of `bytes`, parking the calling thread for room as needed.
+    /// Move all of `bytes`, parking the calling thread for room as needed:
+    /// parked writers go in the order they came, each moving its whole
+    /// write (in capacity-sized pieces) before the next, and non-parking
+    /// writes wait behind them.
     pub fn write_blocking(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         let mut state = lock(&self.state);
-        while !self.fits(&state, bytes) {
-            state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+        let ticket = state.next_ticket;
+        state.next_ticket += 1;
+        for chunk in bytes.chunks(self.capacity) {
+            while state.serving != ticket || chunk.len() > self.room_in(&state) {
+                state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            self.put(&mut state, Lane::Out, chunk);
         }
-        self.put(state, bytes);
+        state.serving += 1;
+        drop(state);
+        self.changed.notify_all();
+        self.gate.notify();
+    }
+
+    /// Standard error, never parking: queued behind the output written
+    /// before it, so it never overtakes it.
+    pub fn write_err(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut state = lock(&self.state);
+        self.put(&mut state, Lane::Err, bytes);
     }
 
     /// Park until a write would move something; the room then.
@@ -686,25 +752,27 @@ impl ConsoleOutput {
             .wait_until(|| {
                 let state = lock(&self.state);
                 let room = self.room_in(&state);
-                (room > 0 || (state.queue.is_empty() && state.in_flight == 0))
-                    .then_some(room.max(1))
+                (!state.waiting() && room > 0).then_some(room)
             })
             .await
     }
 
-    /// Writer side: park until there are bytes (and delivery is not held),
-    /// and take them; report them [`written`](Self::written) once out.
-    pub fn take_blocking(&self) -> Vec<u8> {
+    /// Writer side: park until there are segments (and delivery is not
+    /// held), and take them, in order; report their standard-output bytes
+    /// [`written`](Self::written) once out.
+    pub fn take_blocking(&self) -> Vec<(Lane, Vec<u8>)> {
         let mut state = lock(&self.state);
         while state.queue.is_empty() || state.held {
             state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
         }
-        let bytes: Vec<u8> = state.queue.drain(..).collect();
-        state.in_flight += bytes.len();
-        bytes
+        let segments: Vec<(Lane, Vec<u8>)> = state.queue.drain(..).collect();
+        state.in_flight += state.queued;
+        state.queued = 0;
+        segments
     }
 
-    /// Writer side: `count` bytes taken are out; their room is free.
+    /// Writer side: `count` standard-output bytes taken are out; their
+    /// room is free.
     pub fn written(&self, count: usize) {
         let mut state = lock(&self.state);
         state.in_flight = state.in_flight.saturating_sub(count);
@@ -715,16 +783,16 @@ impl ConsoleOutput {
 
     /// Pause (`true`) or resume delivery: while held, writes queue and the
     /// room shrinks, as behind a slow terminal. Resuming a sink output
-    /// delivers what queued.
+    /// delivers what queued, in order.
     pub fn hold(&self, held: bool) {
         let mut state = lock(&self.state);
         state.held = held;
         if !held {
             if let Some(sink) = &self.sink {
-                let queued: Vec<u8> = state.queue.drain(..).collect();
-                if !queued.is_empty() {
-                    sink(&queued);
+                for (lane, bytes) in state.queue.drain(..) {
+                    sink(lane, &bytes);
                 }
+                state.queued = 0;
             }
         }
         drop(state);
@@ -737,7 +805,7 @@ impl ConsoleOutput {
     pub fn drain(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let mut state = lock(&self.state);
-        while !(state.queue.is_empty() && state.in_flight == 0) {
+        while !state.empty() {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
@@ -754,8 +822,9 @@ impl ConsoleOutput {
 
 static HOST_OUT: OnceLock<Arc<ConsoleOutput>> = OnceLock::new();
 
-/// The host process's standard output, bounded: written by one
-/// `fw-stdout` thread, started on first use.
+/// The host process's standard output (bounded) and standard error (its
+/// own lane, ordered with it): written by one `fw-stdout` thread, started
+/// on first use.
 pub(crate) fn host_output() -> Arc<ConsoleOutput> {
     HOST_OUT
         .get_or_init(|| {
@@ -764,21 +833,40 @@ pub(crate) fn host_output() -> Arc<ConsoleOutput> {
             let _ = std::thread::Builder::new()
                 .name("fw-stdout".into())
                 .spawn(move || loop {
-                    let bytes = writer.take_blocking();
-                    let mut stdout = std::io::stdout();
-                    // A failed terminal write is not the block's concern.
-                    let _ = std::io::Write::write_all(&mut stdout, &bytes);
-                    let _ = std::io::Write::flush(&mut stdout);
-                    writer.written(bytes.len());
+                    let mut out = 0;
+                    for (lane, bytes) in writer.take_blocking() {
+                        // A failed terminal write is not the block's concern.
+                        match lane {
+                            Lane::Out => {
+                                out += bytes.len();
+                                let mut stdout = std::io::stdout();
+                                let _ = std::io::Write::write_all(&mut stdout, &bytes);
+                                let _ = std::io::Write::flush(&mut stdout);
+                            }
+                            Lane::Err => {
+                                let _ = std::io::Write::write_all(&mut std::io::stderr(), &bytes);
+                            }
+                        }
+                    }
+                    writer.written(out);
                 });
             output
         })
         .clone()
 }
 
-/// Wait (at most `timeout`) until everything blocks wrote to the host's
-/// standard output is out; whether it all went. The `fw` CLI calls this
-/// before it exits, as the output is written by a thread of its own.
+/// Write `bytes` to the host's standard error behind whatever blocks wrote
+/// to its standard output before (never parking): how the runtime's own
+/// diagnostics keep their place.
+pub fn host_err(bytes: &[u8]) {
+    host_output().write_err(bytes);
+}
+
+/// Wait (at most `timeout`) until everything written to the host's
+/// standard output and error is out; whether it all went. Output is
+/// written by a thread of its own, so an embedder whose blocks write to
+/// the host's stdout calls this before its process exits — `fw` does, on
+/// every exit path and on a panic that ends the process.
 pub fn flush_host_output(timeout: Duration) -> bool {
     HOST_OUT.get().is_none_or(|output| output.drain(timeout))
 }
@@ -935,7 +1023,12 @@ fn install_restoring_hook(
 pub fn restore_host_terminal_on_fatal_panic(
     ends_process: impl Fn(Option<&str>) -> bool + Send + Sync + 'static,
 ) {
-    install_restoring_hook(ends_process, restore_host_terminal);
+    install_restoring_hook(ends_process, || {
+        // What blocks wrote is out first (briefly: the report must not
+        // wait on a stuck stdout), then the terminal is cooked.
+        flush_host_output(Duration::from_secs(1));
+        restore_host_terminal();
+    });
 }
 
 #[cfg(unix)]
@@ -1039,44 +1132,84 @@ impl Terminal for ScriptedTerminal {
 mod tests {
     use super::*;
 
-    fn captured() -> (Arc<Mutex<Vec<u8>>>, ConsoleOutput) {
-        let seen: Arc<Mutex<Vec<u8>>> = Arc::default();
+    type Captured = Arc<Mutex<Vec<(Lane, Vec<u8>)>>>;
+
+    fn captured() -> (Captured, ConsoleOutput) {
+        let seen: Captured = Arc::default();
         let sink = seen.clone();
-        let output = ConsoleOutput::with_sink(8, move |bytes| {
-            sink.lock().unwrap().extend_from_slice(bytes)
+        let output = ConsoleOutput::with_sink(8, move |lane, bytes| {
+            sink.lock().unwrap().push((lane, bytes.to_vec()))
         });
         (seen, output)
     }
 
-    /// Output moves whole chunks or answers `Overloaded`: within the room,
-    /// or any length into an empty queue; held, it queues and its room
-    /// shrinks, and resuming delivers in order.
+    fn text(seen: &Captured) -> String {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .map(|(lane, bytes)| match lane {
+                Lane::Out => String::from_utf8_lossy(bytes).into_owned(),
+                Lane::Err => format!("<{}>", String::from_utf8_lossy(bytes)),
+            })
+            .collect()
+    }
+
+    /// Output moves whole chunks or answers `Overloaded` within the room;
+    /// a chunk past the capacity is `InvalidArgument` (it could never
+    /// fit); held, it queues and its room shrinks, and resuming delivers
+    /// in order — stderr in its place among it.
     #[test]
     fn output_moves_whole_chunks_within_its_room() {
         let (seen, output) = captured();
         assert_eq!((output.capacity(), output.room()), (8, 8));
         output.try_write(b"").unwrap();
         output.try_write(b"flowing").unwrap();
-        assert_eq!(*seen.lock().unwrap(), b"flowing");
-        output.hold(true);
-        // Longer than the whole queue, into an empty one: it fits.
-        output.try_write(b"0123456789").unwrap();
-        assert_eq!(output.room(), 0);
-        let refused = output.try_write(b"x").unwrap_err();
-        assert!(matches!(refused, Error::Overloaded { .. }), "{refused}");
-        assert_eq!(*seen.lock().unwrap(), b"flowing");
-        output.hold(false);
-        assert_eq!(*seen.lock().unwrap(), b"flowing0123456789");
-        assert_eq!(output.room(), 8);
+        assert_eq!(text(&seen), "flowing");
+        let huge = output.try_write(b"0123456789").unwrap_err();
+        assert!(matches!(huge, Error::InvalidArgument { .. }), "{huge}");
         output.hold(true);
         output.try_write(b"abc").unwrap();
+        output.write_err(b"oops");
         assert_eq!(output.room(), 5);
-        assert!(output.try_write(b"defghi").is_err());
+        let refused = output.try_write(b"defghi").unwrap_err();
+        assert!(matches!(refused, Error::Overloaded { .. }), "{refused}");
         output.try_write(b"defgh").unwrap();
+        assert_eq!(output.room(), 0);
+        output.write_err(b"");
         assert!(!output.drain(Duration::from_millis(1)));
+        assert_eq!(text(&seen), "flowing");
         output.hold(false);
         assert!(output.drain(Duration::from_millis(1)));
-        assert_eq!(&seen.lock().unwrap()[17..], b"abcdefgh");
+        // stderr kept its place: after the stdout written before it.
+        assert_eq!(text(&seen), "flowingabc<oops>defgh");
+        assert_eq!(output.room(), 8);
+    }
+
+    /// A parked stdout line takes its turn: small non-parking writes that
+    /// would fit wait behind it (the room reads 0 while it waits) instead
+    /// of starving it, and a line longer than the capacity goes out whole,
+    /// in pieces, before anything else.
+    #[test]
+    fn a_parked_line_is_never_starved_by_small_writes() {
+        let (seen, output) = captured();
+        let output = Arc::new(output);
+        output.hold(true);
+        output.try_write(b"1234567").unwrap();
+        let line = {
+            let output = output.clone();
+            std::thread::spawn(move || output.write_blocking(b"a long parked line"))
+        };
+        while !lock(&output.state).waiting() {
+            std::thread::yield_now();
+        }
+        assert_eq!(output.room(), 0);
+        // One byte of room, but the parked line has the turn.
+        let yielded = output.try_write(b"x").unwrap_err();
+        assert!(matches!(yielded, Error::Overloaded { .. }), "{yielded}");
+        output.hold(false);
+        line.join().unwrap();
+        output.try_write(b"x").unwrap();
+        assert_eq!(text(&seen), "1234567a long parked linex");
     }
 
     /// A writer thread drains an output without a sink: room comes back
@@ -1092,10 +1225,15 @@ mod tests {
         let thread = std::thread::spawn(move || {
             let mut got = Vec::new();
             while got.len() < 6 {
-                let bytes = writer.take_blocking();
+                let segments = writer.take_blocking();
                 wait.recv().unwrap();
-                got.extend_from_slice(&bytes);
-                writer.written(bytes.len());
+                let mut out = 0;
+                for (lane, bytes) in segments {
+                    assert_eq!(lane, Lane::Out);
+                    out += bytes.len();
+                    got.extend_from_slice(&bytes);
+                }
+                writer.written(out);
             }
             got
         });

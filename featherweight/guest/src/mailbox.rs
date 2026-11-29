@@ -129,8 +129,8 @@ pub fn next_event(codec: &ValueCodec) -> Result<Event, ValueError> {
 }
 
 /// Take every queued event without parking (empty when none is). Shutdown
-/// is never among them: a block learns of it from [`next_event`] (or
-/// `iso/shutdown/requested`), so it parks when idle.
+/// is never among them: a block learns of it from [`next_event`] when it
+/// parks, or from [`shutdown_requested`] in its drain rounds.
 pub fn pending(codec: &ValueCodec) -> Result<Vec<Event>, ValueError> {
     match sdk::read_value(PENDING, codec)? {
         None => Ok(Vec::new()),
@@ -143,6 +143,17 @@ pub fn pending(codec: &ValueCodec) -> Result<Vec<Event>, ValueError> {
         ))),
     }
 }
+
+/// Whether shutdown was requested (`iso/shutdown/requested`), without
+/// parking. [`pending`] never carries the shutdown — only a parked
+/// [`next_event`] returns it — so a block that keeps finding runnable
+/// work asks this each round, or it would miss the request.
+pub fn shutdown_requested(codec: &ValueCodec) -> Result<bool, ValueError> {
+    Ok(sdk::read_value(SHUTDOWN_REQUESTED, codec)? == Some(Value::Bool(true)))
+}
+
+/// Where a block reads whether shutdown was requested.
+pub const SHUTDOWN_REQUESTED: &str = "iso/shutdown/requested";
 
 /// Answer a read request: its value, or `None` for absent.
 pub fn respond_read(

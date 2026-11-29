@@ -526,6 +526,14 @@ path has diverged just as surely as one that asks a different question —
 without the digest, the replay would acknowledge data the recorded world
 never saw.
 
+**A divergence fails the run, not just the operation.** The operation
+that diverged answers an error, but that error is not the verdict: a
+Block that catches it and carries on — retries, asks the recorded
+question next, exits 0 — has still left its transcript. From the first
+divergence every later operation fails with that same error, and the
+run ends failed with it, whatever the Block returned. A tolerant guest
+can never finish a desynchronized replay as a success.
+
 A replay needs no capabilities. A Block replayed from a transcript can be run
 with nothing mounted but the transcript and its observation paths — no network,
 no clock, no entropy — which is itself a statement of what a transcript is: the

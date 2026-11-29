@@ -831,6 +831,40 @@ async fn record_then_replay(effects: bool) {
         assert!(log.iter().all(|entry| entry.get(&at("payload")).is_none()));
     }
 
+    // What drains cost the recording: every one is a recorded input, the
+    // empty ones too. A kernel that drains only while work is runnable
+    // records a drain per round of work, not per unit of time.
+    let drains: Vec<&Value> = log
+        .iter()
+        .filter(|entry| entry.get(&at("path")) == Some(&Value::from("iso/server/requests/pending")))
+        .collect();
+    let empty = drains
+        .iter()
+        .filter(|entry| {
+            entry
+                .get(&at("answer"))
+                .is_some_and(|a| format!("{a:?}").contains("Array([])"))
+        })
+        .count();
+    let checks = log
+        .iter()
+        .filter(|entry| entry.get(&at("path")) == Some(&Value::from("iso/shutdown/requested")))
+        .count();
+    let bytes = std::fs::metadata(recording.path().join("kernel_kernel.jsonl"))
+        .unwrap()
+        .len();
+    eprintln!(
+        "transcript: {} entries, {bytes} bytes; {} drains ({empty} empty), {checks} shutdown checks",
+        log.len(),
+        drains.len()
+    );
+    assert!(
+        drains.len() + checks <= log.len() / 4,
+        "drains dominate the transcript: {} + {checks} of {}",
+        drains.len(),
+        log.len()
+    );
+
     let replayed = replay(provider, dir.path()).await.unwrap();
     assert_eq!(replayed.len(), recorded.len());
     for (i, (live, again)) in recorded.iter().zip(&replayed).enumerate() {
@@ -877,6 +911,9 @@ async fn a_replay_of_a_tampered_recording_fails() {
         .await
         .expect_err("a tampered recording replayed");
     assert!(failure.contains("Failed"), "{failure}");
+    // The kernel's own handling of the refused write is beside the point:
+    // the run failed with the divergence.
+    assert!(failure.contains("replay diverged"), "{failure}");
 }
 
 /// The seek horizon just before the first operation on `path`, counted in
@@ -1097,8 +1134,150 @@ async fn a_stalled_stdout_never_parks_the_kernel() {
     let output = console_shows(&stdio, "stats conns=", commands).await;
     // In order: every echo directly before its answer.
     assert_eq!(output.matches("stats\r\nstats conns=").count(), commands);
-    assembly.shutdown(Duration::from_secs(5)).await;
+
+    // Stalled again, and shut down: the last words cannot go out, so the
+    // kernel drops them after a short wait — and still cooks the terminal
+    // and completes its shutdown, well inside the deadline.
+    stdio.stall_output();
+    let before = stdio.output().matches("stats conns=").count();
+    stdio.push("stats\r".repeat(commands));
+    served_until(&assembly, |s| count(s, "console") == 12 * commands as i64).await;
+    let asked = Instant::now();
+    let report = assembly.shutdown(Duration::from_secs(5)).await;
+    assert!(report.complete());
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
     assert_eq!(assembly.public_cell().exit_code(), 0);
+    assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+    let entries = session(&harness.session).await;
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.path == at("iso/shutdown/complete") && e.outcome == "wrote"),
+        "no shutdown/complete"
+    );
+    stdio.resume_output();
+    let after = stdio.output();
+    assert!(
+        after.matches("stats conns=").count() > before,
+        "nothing queued went out"
+    );
+    assert!(
+        !after.contains("kernel: halted"),
+        "the last words were not dropped"
+    );
+}
+
+/// A firehose client — writing and reading as fast as it can — keeps the
+/// kernel's scheduler always runnable, so it drains its mailbox without
+/// ever parking; a shutdown, which a drain never carries, still reaches it
+/// (`mailbox::shutdown_requested`): it closes the connection in order and
+/// completes its shutdown promptly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_shutdown_reaches_a_kernel_that_always_has_work() {
+    let dir = guest_dir();
+    let stdio = ScriptedStdio::terminal(24, 80);
+    let provider = memory_transcripts();
+    let harness = Harness::new(
+        TranscriptMode::Record(provider.clone()),
+        Some(stdio.clone()),
+    );
+    let port = free_port();
+    let assembly = harness.start(&assembly(""), &grant(port), dir.path());
+    console_shows(&stdio, "kernel: listening on 7000", 1).await;
+
+    let stream = connect(port).await;
+    let (mut rx, mut tx) = stream.into_split();
+    let writer = tokio::spawn(async move {
+        let chunk = vec![b'z'; 64 * 1024];
+        let mut sent = 0usize;
+        while tx.write_all(&chunk).await.is_ok() {
+            sent += chunk.len();
+        }
+        sent
+    });
+    let reader = tokio::spawn(async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut got = 0usize;
+        loop {
+            match rx.read(&mut buf).await {
+                Ok(0) => return Ok(got),
+                Ok(n) => got += n,
+                Err(error) => return Err(error),
+            }
+        }
+    });
+    // Streaming without pause: the kernel's rounds are drains, not parks.
+    served_until(&assembly, |s| count(s, "drains") > 50).await;
+    let asked = Instant::now();
+    let report = assembly.shutdown(Duration::from_secs(5)).await;
+    assert!(report.complete());
+    assert!(
+        asked.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        asked.elapsed()
+    );
+    let public = assembly.public_cell();
+    assert_eq!(
+        public.state(),
+        BlockState::Stopped,
+        "{:?}",
+        public.last_error()
+    );
+    assert_eq!(public.exit_code(), 0);
+    // The connection was closed, not abandoned: the client sees it end
+    // (EOF, or a reset for the bytes it sent that the kernel never read).
+    let got = tokio::time::timeout(Duration::from_secs(10), reader)
+        .await
+        .expect("the client saw the connection end")
+        .unwrap();
+    eprintln!("firehose echoed {got:?} bytes");
+    writer.abort();
+    let output = console_shows(&stdio, "kernel: halted", 1).await;
+    assert!(output.contains("conns=0"), "{output}");
+    assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+    let entries = session(&harness.session).await;
+    assert!(entries
+        .iter()
+        .any(|e| e.path == at("iso/shutdown/complete") && e.outcome == "wrote"));
+
+    // The transcript cost of draining: each drain (and its shutdown check)
+    // is a recorded input, but this kernel drains only while a round of
+    // work is runnable — so drains are bounded by the reads that found
+    // bytes, and grow with traffic, not with time.
+    let log = featherweight_runtime::transcript::read_log(&provider("kernel/kernel").unwrap())
+        .await
+        .unwrap();
+    let on = |path: &str| {
+        log.iter()
+            .filter(|entry| entry.get(&at("path")) == Some(&Value::from(path)))
+            .count()
+    };
+    let drains = on("iso/server/requests/pending");
+    let empty = log
+        .iter()
+        .filter(|entry| {
+            entry.get(&at("path")) == Some(&Value::from("iso/server/requests/pending"))
+                && entry.get(&at("answer/found/parsed")) == Some(&Value::Array(Vec::new()))
+        })
+        .count();
+    let checks = on("iso/shutdown/requested");
+    let ops = ops(&entries);
+    eprintln!(
+        "firehose transcript: {} entries over {:?}; {drains} drains ({empty} empty), \
+         {checks} shutdown checks, {} rx reads with bytes",
+        log.len(),
+        asked.elapsed(),
+        ops.rx_found
+    );
+    assert!(
+        drains > 0 && drains <= ops.rx_found as usize + 2,
+        "{drains} drains"
+    );
+    assert!(checks <= drains + 1, "{checks} checks for {drains} drains");
 }
 
 /// A kernel that fails after taking the terminal raw says why in `\r\n`

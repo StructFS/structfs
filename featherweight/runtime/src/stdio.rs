@@ -11,7 +11,6 @@
 //! lines and `console/rx/{max}` bytes from the console's one input queue,
 //! so the two never duplicate or reorder input.
 
-use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 use crate::console::{Console, ConsoleOutput, ScriptedTerminal, TtyMode, TtySize, CONSOLE_BUFFER};
@@ -78,13 +77,6 @@ impl Stdio for NullStdio {
 /// — the terminal's mode and size.
 pub struct HostStdio;
 
-/// Write `bytes` and flush, so interactive output appears immediately.
-/// Terminal write failures are not the block's concern and are ignored.
-fn write_flushed(writer: &mut impl Write, bytes: &[u8]) {
-    let _ = writer.write_all(bytes);
-    let _ = writer.flush();
-}
-
 impl Stdio for HostStdio {
     fn read_line(&self) -> Option<String> {
         crate::console::host_console().read_line_blocking()
@@ -104,8 +96,10 @@ impl Stdio for HostStdio {
         crate::console::host_output().write_blocking(bytes);
     }
 
+    /// Behind the stdout written before it (its own unbounded lane of the
+    /// same writer), so it never overtakes it.
     fn write_err_bytes(&self, bytes: &[u8]) {
-        write_flushed(&mut std::io::stderr(), bytes);
+        crate::console::host_err(bytes);
     }
 
     fn console(&self) -> Option<Arc<Console>> {
@@ -152,7 +146,7 @@ impl ScriptedStdio {
             console: Arc::new(console),
             terminal: scripted.map(|(t, _)| t),
             output,
-            out: Arc::new(ConsoleOutput::with_sink(CONSOLE_BUFFER, move |bytes| {
+            out: Arc::new(ConsoleOutput::with_sink(CONSOLE_BUFFER, move |_, bytes| {
                 captured
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -243,13 +237,6 @@ impl ScriptedStdio {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
-
-    fn append(&self, bytes: &[u8]) {
-        self.output
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .extend_from_slice(bytes);
-    }
 }
 
 impl Stdio for ScriptedStdio {
@@ -262,15 +249,16 @@ impl Stdio for ScriptedStdio {
     }
 
     fn write_err(&self, text: &str) {
-        self.append(text.as_bytes());
+        self.write_err_bytes(text.as_bytes());
     }
 
     fn write_out_bytes(&self, bytes: &[u8]) {
         self.out.write_blocking(bytes);
     }
 
+    /// Captured with stdout, in order: behind what stdout queued.
     fn write_err_bytes(&self, bytes: &[u8]) {
-        self.append(bytes);
+        self.out.write_err(bytes);
     }
 
     fn console(&self) -> Option<Arc<Console>> {
@@ -295,16 +283,6 @@ mod tests {
         stdio.write_out_bytes(b"dropped");
         stdio.write_err_bytes(b"dropped");
         assert!(stdio.console().is_none());
-    }
-
-    #[test]
-    fn writes_land_whole_and_flushed() {
-        let mut sink = std::io::BufWriter::new(Vec::new());
-        write_flushed(&mut sink, b"hello ");
-        write_flushed(&mut sink, b"world");
-        // Flushed per write: the buffer holds nothing back.
-        assert_eq!(sink.buffer(), b"");
-        assert_eq!(sink.get_ref(), b"hello world");
     }
 
     #[test]
@@ -355,6 +333,20 @@ mod tests {
         assert!(!plain.console().unwrap().is_tty());
         plain.resize(1, 1);
         assert_eq!(plain.mode(), None);
+    }
+
+    /// Behind a stalled terminal, stderr waits behind the stdout written
+    /// before it: nothing overtakes, and resuming delivers in order.
+    #[test]
+    fn stderr_never_overtakes_earlier_stdout() {
+        let stdio = ScriptedStdio::interactive();
+        stdio.stall_output();
+        stdio.write_out("first ");
+        stdio.write_err("[error] ");
+        assert_eq!(stdio.output(), "");
+        stdio.resume_output();
+        stdio.write_out("last");
+        assert_eq!(stdio.output(), "first [error] last");
     }
 
     /// A default backend only overrides the text writes: bytes reach them
