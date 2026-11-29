@@ -181,6 +181,13 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   resumable mount (conns `reset`, listeners re-bound or `lost`, watches
   re-armed); `--memory-limit BYTES` raises both wasm bindings' 64 MiB
   ceiling. A stopped block's view is released
+- **Console** (`featherweight_runtime::console`, spec 09): `iso/console`
+  is stdin as bytes, net-shaped — `rx/{max}` never parks, `ready` is
+  watchable, `tx`/`err` write — plus `tty` (`mode` raw/cooked, `size`,
+  watchable `size/changed/{rev}`). `stdio/stdin` lines share its one
+  bounded queue. Backends supply it via `Stdio::console` (`HostStdio`'s
+  lazy stdin pump and crossterm terminal; `ScriptedStdio::terminal` in
+  tests); a block's run, and `fw`'s exits, restore a raw terminal
 - **Page envelope**: `structfs_service::Page<T, C>` (`items`/`next`/`done`)
   for every paged read — `OwnedTail`, state snapshots and changes
 - **Isotope runtime** (`featherweight/`): blocks serve stores via the

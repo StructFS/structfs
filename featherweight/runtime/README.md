@@ -11,6 +11,16 @@ runtime: blocks are pico-processes whose entire world is
 - **`/iso/`** is the syscall surface — identity, env, time, randomness,
   stdio, logging, timers, watches, shutdown, capability discovery and the instance
   budget — served as ordinary store paths and described by `iso/meta`.
+  `iso/console` is stdin as bytes plus the terminal, shaped like a
+  network connection: `rx/{max}` takes up to `max` bytes without parking
+  (empty is EOF, absent is nothing yet), `ready` parks until it would
+  answer (so `iso/watches` can wait on it beside sockets and timers),
+  `tx`/`err` write whole chunks, and `tty` reports `{tty, mode, rows,
+  cols}` with `tty/mode` (raw/cooked), `tty/size` `{rows, cols, rev}` and
+  a watchable `tty/size/changed/{rev}`. Line reads of `stdio/stdin` take
+  from the same queue. A `Stdio` backend supplies it (`Stdio::console`):
+  `HostStdio` pumps the process's stdin into a bounded queue,
+  `ScriptedStdio::terminal`/`interactive` script bytes, EOF and resizes.
 - **The server protocol** makes every block a store: operations routed
   to a block become `{op, path, data, respond_to}` requests read from
   `iso/server/requests`; the block's response write resolves the

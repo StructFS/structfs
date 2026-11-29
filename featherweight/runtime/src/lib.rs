@@ -15,7 +15,8 @@
 //!   [`CoreWasmBlock::start_sync`] / [`CoreWasmBlock::start_async`] run one
 //!   prepared core-wasm artifact over a host store you own and get back.
 //! - **`/iso/`** ([`IsoSurface`]) is the syscall surface: identity,
-//!   lifecycle, time, randomness, logging, and the server protocol.
+//!   lifecycle, time, randomness, logging, the console ([`Console`]:
+//!   bytes, readiness and the terminal), and the server protocol.
 //! - **The server protocol** ([`protocol`]) makes every block a store:
 //!   operations routed to a block become `{op, path, data, respond_to}`
 //!   requests read from `iso/server/requests`; the block's response write
@@ -77,6 +78,11 @@ pub mod admission;
 pub use admission::{CallBudget, CallBudgetSnapshot, CallLimits, CallMetrics, CallUsage};
 pub mod assembly;
 pub mod block;
+pub mod console;
+pub use console::{
+    restore_host_terminal, Console, Terminal, TtyMode, TtySize, TtyState, CONSOLE_BUFFER,
+    MAX_CONSOLE_READ,
+};
 pub mod core_wasm;
 pub mod determinism;
 mod error;

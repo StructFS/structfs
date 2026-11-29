@@ -1,17 +1,23 @@
 //! Standard streams for blocks
 //! ([spec 09](https://github.com/StructFS/structfs/blob/main/isotope/spec/09-posix-closure.md)).
 //!
-//! `iso/stdio/{stdin,stdout,stderr}` are served through one of these
-//! backends. Which block gets which backend is a runtime decision: the
-//! `fw` CLI attaches the host terminal to blocks declaring
+//! `iso/stdio/{stdin,stdout,stderr}` and `iso/console` are served through
+//! one of these backends. Which block gets which backend is a runtime
+//! decision: the `fw` CLI attaches the host terminal to blocks declaring
 //! `stdio: host`; tests inject [`ScriptedStdio`]; everything else gets
-//! [`NullStdio`] (EOF on stdin, output to the log).
+//! [`NullStdio`] (EOF on stdin, output to the log, no terminal).
+//!
+//! A backend with a [`Console`] ([`Stdio::console`]) serves `stdio/stdin`
+//! lines and `console/rx/{max}` bytes from the console's one input queue,
+//! so the two never duplicate or reorder input.
 
-use std::collections::VecDeque;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-/// A block's standard streams. Line/value-oriented at this layer.
+use crate::console::{Console, ScriptedTerminal, TtyMode, TtySize, CONSOLE_BUFFER};
+
+/// A block's standard streams. Line/value-oriented at this layer; bytes
+/// and the terminal through [`Stdio::console`].
 pub trait Stdio: Send + Sync {
     /// Blocking: the next input line (without the newline); `None` at EOF.
     fn read_line(&self) -> Option<String>;
@@ -21,6 +27,26 @@ pub trait Stdio: Send + Sync {
 
     /// Append to standard error.
     fn write_err(&self, text: &str);
+
+    /// Append bytes to standard output (`iso/console/tx`); by default the
+    /// text they decode to, invalid UTF-8 replaced.
+    fn write_out_bytes(&self, bytes: &[u8]) {
+        self.write_out(&String::from_utf8_lossy(bytes));
+    }
+
+    /// Append bytes to standard error (`iso/console/err`).
+    fn write_err_bytes(&self, bytes: &[u8]) {
+        self.write_err(&String::from_utf8_lossy(bytes));
+    }
+
+    /// The console the input comes from, when this backend has one: then
+    /// `stdio/stdin` reads its lines, and `iso/console` its bytes and
+    /// terminal. `None` (the default) serves stdin through
+    /// [`Self::read_line`] and `iso/console` as a console at EOF with no
+    /// terminal.
+    fn console(&self) -> Option<Arc<Console>> {
+        None
+    }
 }
 
 /// No terminal: stdin is at EOF; output is discarded (the runtime's log
@@ -37,93 +63,174 @@ impl Stdio for NullStdio {
     fn write_err(&self, _text: &str) {}
 }
 
-/// The host process's terminal.
+/// The host process's terminal. Every block given one shares the host
+/// console: one input queue, filled from the process's stdin by a pump
+/// thread started on the first input read, and — when stdin is a terminal
+/// — the terminal's mode and size.
 pub struct HostStdio;
 
-/// One input line without its LF or CRLF terminator; `None` at EOF or on
-/// a read error (including input that is not UTF-8).
-fn read_trimmed_line(reader: &mut impl BufRead) -> Option<String> {
-    let mut line = String::new();
-    match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => None,
-        Ok(_) => {
-            if line.ends_with('\n') {
-                line.pop();
-                if line.ends_with('\r') {
-                    line.pop();
-                }
-            }
-            Some(line)
-        }
-    }
-}
-
-/// Write `text` and flush, so interactive output appears immediately.
+/// Write `bytes` and flush, so interactive output appears immediately.
 /// Terminal write failures are not the block's concern and are ignored.
-fn write_flushed(writer: &mut impl Write, text: &str) {
-    let _ = writer.write_all(text.as_bytes());
+fn write_flushed(writer: &mut impl Write, bytes: &[u8]) {
+    let _ = writer.write_all(bytes);
     let _ = writer.flush();
 }
 
 impl Stdio for HostStdio {
     fn read_line(&self) -> Option<String> {
-        read_trimmed_line(&mut std::io::stdin().lock())
+        crate::console::host_console().read_line_blocking()
     }
 
     fn write_out(&self, text: &str) {
-        write_flushed(&mut std::io::stdout(), text);
+        self.write_out_bytes(text.as_bytes());
     }
 
     fn write_err(&self, text: &str) {
-        write_flushed(&mut std::io::stderr(), text);
+        self.write_err_bytes(text.as_bytes());
+    }
+
+    fn write_out_bytes(&self, bytes: &[u8]) {
+        write_flushed(&mut std::io::stdout(), bytes);
+    }
+
+    fn write_err_bytes(&self, bytes: &[u8]) {
+        write_flushed(&mut std::io::stderr(), bytes);
+    }
+
+    fn console(&self) -> Option<Arc<Console>> {
+        Some(crate::console::host_console())
     }
 }
 
-/// Scripted streams for tests: canned input lines, captured output.
-#[derive(Clone, Default)]
+/// Scripted streams for tests: canned input, captured output, and
+/// optionally a scripted terminal. Clones share everything, so a test
+/// keeps one to feed input ([`push`](Self::push), [`finish`](Self::finish)),
+/// resize the terminal and read what the block wrote.
+#[derive(Clone)]
 pub struct ScriptedStdio {
-    input: Arc<Mutex<VecDeque<String>>>,
-    output: Arc<Mutex<String>>,
+    console: Arc<Console>,
+    terminal: Option<Arc<ScriptedTerminal>>,
+    output: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Default for ScriptedStdio {
+    /// No input: stdin at EOF.
+    fn default() -> Self {
+        Self::with_input(Vec::<String>::new())
+    }
 }
 
 impl ScriptedStdio {
-    /// Create with input lines to feed the block.
-    pub fn with_input(lines: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    fn build(terminal: Option<TtySize>) -> Self {
+        let scripted = terminal.map(|size| {
+            (
+                Arc::new(ScriptedTerminal {
+                    mode: Mutex::new(TtyMode::Cooked),
+                }),
+                size,
+            )
+        });
+        let console = Console::new(
+            CONSOLE_BUFFER,
+            scripted
+                .as_ref()
+                .map(|(t, size)| (t.clone() as Arc<dyn crate::console::Terminal>, *size)),
+        );
         Self {
-            input: Arc::new(Mutex::new(lines.into_iter().map(Into::into).collect())),
-            output: Arc::new(Mutex::new(String::new())),
+            console: Arc::new(console),
+            terminal: scripted.map(|(t, _)| t),
+            output: Arc::default(),
         }
     }
 
-    /// Everything written to stdout and stderr so far.
+    /// Create with input lines to feed the block, then EOF.
+    pub fn with_input(lines: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let stdio = Self::build(None);
+        for line in lines {
+            stdio.push(format!("{}\n", line.into()));
+        }
+        stdio.finish();
+        stdio
+    }
+
+    /// Open input, nothing in it yet, and no terminal: feed it with
+    /// [`push`](Self::push), end it with [`finish`](Self::finish).
+    pub fn interactive() -> Self {
+        Self::build(None)
+    }
+
+    /// Open input and a terminal of `rows` by `cols`, in cooked mode.
+    pub fn terminal(rows: u16, cols: u16) -> Self {
+        Self::build(Some(TtySize { rows, cols }))
+    }
+
+    /// Feed input bytes.
+    pub fn push(&self, bytes: impl AsRef<[u8]>) {
+        self.console.push(bytes.as_ref());
+    }
+
+    /// End the input: once it drains, reads answer EOF.
+    pub fn finish(&self) {
+        self.console.finish();
+    }
+
+    /// Resize the terminal (ignored without one).
+    pub fn resize(&self, rows: u16, cols: u16) {
+        self.console.resize(TtySize { rows, cols });
+    }
+
+    /// The mode the block last put the terminal in; `None` without one.
+    pub fn mode(&self) -> Option<TtyMode> {
+        self.terminal
+            .as_ref()
+            .map(|t| *t.mode.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Everything written to stdout and stderr so far, as text (invalid
+    /// UTF-8 replaced).
     pub fn output(&self) -> String {
+        String::from_utf8_lossy(&self.output_bytes()).into_owned()
+    }
+
+    /// Everything written to stdout and stderr so far.
+    pub fn output_bytes(&self) -> Vec<u8> {
         self.output
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    fn append(&self, bytes: &[u8]) {
+        self.output
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend_from_slice(bytes);
+    }
 }
 
 impl Stdio for ScriptedStdio {
     fn read_line(&self) -> Option<String> {
-        self.input
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
+        self.console.read_line_blocking()
     }
 
     fn write_out(&self, text: &str) {
-        self.output
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_str(text);
+        self.append(text.as_bytes());
     }
 
     fn write_err(&self, text: &str) {
-        self.output
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push_str(text);
+        self.append(text.as_bytes());
+    }
+
+    fn write_out_bytes(&self, bytes: &[u8]) {
+        self.append(bytes);
+    }
+
+    fn write_err_bytes(&self, bytes: &[u8]) {
+        self.append(bytes);
+    }
+
+    fn console(&self) -> Option<Arc<Console>> {
+        Some(self.console.clone())
     }
 }
 
@@ -137,36 +244,16 @@ mod tests {
         assert_eq!(stdio.read_line(), None);
         stdio.write_out("dropped");
         stdio.write_err("dropped");
-    }
-
-    #[test]
-    fn lines_are_trimmed_of_lf_and_crlf_until_eof() {
-        let mut input = std::io::Cursor::new("unix\ndos\r\nlast");
-        assert_eq!(read_trimmed_line(&mut input).as_deref(), Some("unix"));
-        assert_eq!(read_trimmed_line(&mut input).as_deref(), Some("dos"));
-        assert_eq!(read_trimmed_line(&mut input).as_deref(), Some("last"));
-        assert_eq!(read_trimmed_line(&mut input), None);
-    }
-
-    #[test]
-    fn a_blank_line_is_empty_not_eof() {
-        let mut input = std::io::Cursor::new("\n\r\n");
-        assert_eq!(read_trimmed_line(&mut input).as_deref(), Some(""));
-        assert_eq!(read_trimmed_line(&mut input).as_deref(), Some(""));
-        assert_eq!(read_trimmed_line(&mut input), None);
-    }
-
-    #[test]
-    fn unreadable_input_is_eof() {
-        let mut input = std::io::Cursor::new(vec![0xff, b'\n']);
-        assert_eq!(read_trimmed_line(&mut input), None);
+        stdio.write_out_bytes(b"dropped");
+        stdio.write_err_bytes(b"dropped");
+        assert!(stdio.console().is_none());
     }
 
     #[test]
     fn writes_land_whole_and_flushed() {
         let mut sink = std::io::BufWriter::new(Vec::new());
-        write_flushed(&mut sink, "hello ");
-        write_flushed(&mut sink, "world");
+        write_flushed(&mut sink, b"hello ");
+        write_flushed(&mut sink, b"world");
         // Flushed per write: the buffer holds nothing back.
         assert_eq!(sink.buffer(), b"");
         assert_eq!(sink.get_ref(), b"hello world");
@@ -180,8 +267,57 @@ mod tests {
         assert_eq!(shared.read_line().as_deref(), Some("two"));
         assert_eq!(stdio.read_line(), None);
         stdio.write_out("out;");
-        shared.write_err("err");
-        assert_eq!(stdio.output(), "out;err");
+        shared.write_err("err;");
+        stdio.write_out_bytes(&[0xff]);
+        shared.write_err_bytes(b"!");
+        assert_eq!(stdio.output(), "out;err;\u{fffd}!");
+        assert_eq!(stdio.output_bytes(), b"out;err;\xff!");
         assert_eq!(ScriptedStdio::default().output(), "");
+        assert_eq!(ScriptedStdio::default().read_line(), None);
+        assert_eq!(stdio.mode(), None);
+    }
+
+    #[test]
+    fn a_scripted_terminal_takes_input_resizes_and_records_its_mode() {
+        let stdio = ScriptedStdio::terminal(24, 80);
+        let console = stdio.console().unwrap();
+        assert_eq!(console.try_read(4), None);
+        stdio.push(b"k");
+        assert_eq!(console.try_read(4), Some(b"k".to_vec()));
+        console.set_mode(TtyMode::Raw).unwrap();
+        assert_eq!(stdio.mode(), Some(TtyMode::Raw));
+        stdio.resize(30, 90);
+        let state = console.tty().unwrap();
+        assert_eq!((state.size, state.rev), (TtySize { rows: 30, cols: 90 }, 1));
+        stdio.finish();
+        assert_eq!(console.try_read(4), Some(Vec::new()));
+        // Interactive input without a terminal.
+        let plain = ScriptedStdio::interactive();
+        assert!(!plain.console().unwrap().is_tty());
+        plain.resize(1, 1);
+        assert_eq!(plain.mode(), None);
+    }
+
+    /// A default backend only overrides the text writes: bytes reach them
+    /// as text.
+    #[test]
+    fn default_byte_writes_go_through_the_text_writes() {
+        struct Text(Mutex<String>);
+        impl Stdio for Text {
+            fn read_line(&self) -> Option<String> {
+                None
+            }
+            fn write_out(&self, text: &str) {
+                self.0.lock().unwrap().push_str(text);
+            }
+            fn write_err(&self, text: &str) {
+                self.0.lock().unwrap().push_str(text);
+            }
+        }
+        let text = Text(Mutex::default());
+        text.write_out_bytes(b"a");
+        text.write_err_bytes(b"b");
+        assert_eq!(*text.0.lock().unwrap(), "ab");
+        assert!(text.console().is_none());
     }
 }

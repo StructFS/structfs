@@ -70,11 +70,67 @@ expects them; new Blocks should prefer `/config`.
 /iso/stdio/stderr       # Write: append error output
 ```
 
-Stdio is line/value-oriented at this layer (a byte-stream refinement is a
-runtime extension; see *Byte Streams*). Which Blocks get real stdio is a runtime/Assembly
+Stdio is line/value-oriented at this layer (bytes and the terminal are
+`/iso/console`, below; see also *Byte Streams*). Which Blocks get real stdio is a runtime/Assembly
 decision; unattached Blocks read EOF and their writes go to the log.
 This closes the "terminal I/O is out-of-band" hole: an interactive Block
 does all its I/O through its namespace.
+
+### Console
+
+```
+/iso/console/rx/{max}             # Read: Bytes, at most max (1..=65536, canonical
+                                  #   decimal); empty = EOF; absent = nothing yet.
+                                  #   Never parks; consuming
+/iso/console/ready                # Read: park until rx would answer;
+                                  #   {readable, eof}. Watchable
+/iso/console/tx                   # Write Bytes (or a string): stdout, whole
+/iso/console/err                  # Write Bytes (or a string): stderr, whole
+/iso/console/tty                  # Read: {tty, mode, rows?, cols?}
+/iso/console/tty/mode             # Read/write: "raw" | "cooked"
+/iso/console/tty/size             # Read: {rows, cols, rev} (a terminal only)
+/iso/console/tty/size/changed/{rev}  # Read: park until the size's revision
+                                     #   differs from rev; the new size. Watchable
+```
+
+The console is stdin as bytes and the terminal, shaped like a network
+connection (spec 15): a single-threaded Block arms watches on
+`console/ready`, its sockets' `ready` paths and a timer, sleeps on its
+mailbox, and on each wakeup reads `rx/{max}` until it answers absent —
+no read but `ready` (and `size/changed/{rev}`) ever parks. A Block
+running its own line discipline (a kernel with termios) sets the
+terminal raw and reads bytes as typed.
+
+- **One input.** `stdio/stdin` and `console/rx/{max}` read one queue in
+  arrival order, so nothing is duplicated or reordered: a line read takes
+  everything through the next newline (or what is left at EOF), a byte
+  read up to `max` bytes from the front. A line read still waiting for
+  its newline has taken nothing, so a byte read meanwhile takes from the
+  front. The queue is bounded; the host stops reading its stdin while it
+  is full, and a line longer than the queue is answered in queue-sized
+  pieces.
+- **Who has a terminal.** Only a Block granted the host terminal
+  (`stdio: host`) has one: `tty` reads `tty: true` with its size. Every
+  other Block reads `{tty: false, mode: "cooked"}` and an input at EOF
+  (or a runtime's scripted input). `read("/iso")` lists `console` where
+  one is attached.
+- **Mode.** Writing `tty/mode` anything but `"raw"` or `"cooked"` is
+  `invalid_argument`; `"raw"` without a terminal is `conflict` (the
+  request is well formed, the console has no raw mode), and `"cooked"`
+  without one is accepted (it is already cooked). Likewise
+  `size/changed/{rev}` without a terminal is `conflict`: its size never
+  changes. A malformed `max` or `rev` (`0`, `01`, past the cap, not a
+  number) is `invalid_argument`.
+- **Restoration.** A terminal a Block set raw is set cooked when the
+  Block's run ends, however it ends (returned, failed, shut down,
+  panicked); a host restores it on its own exit too.
+- **Determinism** (spec 12). `rx`, `ready` and `tty` reads are inputs,
+  recorded and replayed — a replay reads console bytes from the
+  transcript with no live stdin; `tx`, `err` and `tty/mode` writes are
+  effects. A watch on `ready` or `size/changed/{rev}` delivers its
+  `ready` event on the mailbox like any other. A seek's handoff sets the
+  live terminal to the mode the prefix last set (the replay never touched
+  it), and re-arms the prefix's console watches with the rest.
 
 ### Time and timers
 
@@ -113,7 +169,9 @@ direct read, so a watch carries exactly the authority a read would.
   (below) says `blocking: true` and `consuming: false` — the store
   declares, the runtime obeys, and the path's name plays no part. For
   `iso/` paths the descriptor is the surface's own (`/iso/meta`:
-  `time/after/{ms}`, and with `spawn` granted the proc waits and a
+  `time/after/{ms}`, `console/ready` and `console/tty/size/changed/{rev}`
+  — never the consuming `console/rx/{max}` or `stdio/stdin` — and with
+  `spawn` granted the proc waits and a
   child's `store`, which parks on the child's answer). For a wired or
   granted mount it is the meta lens (`docs/patterns/meta.md`) of the
   store the path finally reaches, read at `meta/<path there>` — through
@@ -288,12 +346,14 @@ A WASI shim (implemented separately) maps host calls onto this surface:
 `read /iso/meta` returns per-path descriptors
 `{readable, writable, blocking, consuming}`. The `blocking` attribute
 names the paths whose reads may legitimately park (`server/requests`,
-`stdio/stdin`, `time/after/{ms}`, proc waits), so callers can set
+`stdio/stdin`, `time/after/{ms}`, `console/ready`,
+`console/tty/size/changed/{rev}`, proc waits), so callers can set
 per-operation deadlines instead of one oversized global timeout — a
 wedged store should not be indistinguishable from a parked one. The
 `consuming` attribute names the paths whose reads take something away,
 so that a later read cannot see what this one returned: the mailbox
-(`server/requests` and its `pending` drain), `stdio/stdin`, and in
+(`server/requests` and its `pending` drain), `stdio/stdin`,
+`console/rx/{max}`, and in
 granted stores things like a connection's `rx/{max}` or a listener's
 `accept`. Clock and entropy reads sample afresh and are not consuming. A
 path that is blocking and not consuming is what a watch can wait on —
@@ -321,11 +381,13 @@ Bytes travel by one of two conventions, chosen by what the resource is:
 
 ## Open Questions
 
-1. **Stdio as byte streams**: line orientation is a strawman; terminals
-   want raw mode eventually. Stdio is a consuming stream, so the
-   duplex-stream convention (spec 14's `binary_stream`, which spec 13's
-   console provider implements) is the natural
-   refinement target.
+1. **Stdio as byte streams**: `/iso/console` (above) is the non-parking
+   byte form, with raw mode and the terminal's size; `stdio` stays
+   line-oriented. Whether the console should also take the full
+   duplex-stream shape (`ready/{read,write,both}`, `shutdown`, spec 14's
+   `binary_stream`, which spec 13's console provider implements) — and
+   whether output should be bounded and readiness-gated like a
+   connection's `tx` — is open.
 2. **Assembly-level delegation control**: whether a Block's definition
    should restrict *which* of its capabilities may be re-granted
    (`spawn: {grantable: [...]}`), beyond the attenuation-only rule.

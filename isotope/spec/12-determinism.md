@@ -205,8 +205,10 @@ The system paths carry these classes:
 | `/iso/shutdown/requested`, `/iso/shutdown/mode` | `input` |
 | `/iso/server/requests`, `…/requests/pending`, `/iso/server/cancelled` | `input` * |
 | `/iso/stdio/stdin` | `input` |
+| `/iso/console/rx/{max}`, `/iso/console/ready`, `/iso/console/tty` (and beneath it) | `input` |
 | `/iso/timers`, `/iso/watches` (arm and cancel acknowledgements, listings) | `input` † |
 | `/iso/stdio/stdout`, `/iso/stdio/stderr` | `effect` |
+| `/iso/console/tx`, `/iso/console/err`, `/iso/console/tty/mode` (writes) | `effect` |
 | `/iso/log` | `effect` |
 | `/iso/shutdown/complete` | `effect` |
 | `/iso/self/interface` (writes) | `effect` |
@@ -594,6 +596,14 @@ re-arming:
   swapped among twins).
 - Under a deterministic scheduler timers and watches are refused, so
   there are none to re-arm.
+
+The terminal mode is reconstructed the same way: the replaying Block
+writes each `/iso/console/tty/mode` payload again, so the runtime knows
+the mode the prefix's last acknowledged write set. The replay never
+touched the live terminal; the handoff sets it to that mode (spec 09,
+*Console*), and the Block's run restores cooked when it ends. Console
+bytes the prefix read came from the transcript; the live input starts
+where the live terminal is.
 
 What a seek does not reconstruct: other payload-carrying `/iso` metadata
 (a declared interface), because payloads are deliberately not on the

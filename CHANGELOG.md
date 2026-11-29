@@ -350,6 +350,30 @@ change observable behaviour.
   effects' payloads (stdout, logs, responses); `input` or no class is
   recorded whole. Operations routed to another block, and `/iso`, keep
   the spec 12 defaults. Untranscribed runs read no descriptors.
+- featherweight-runtime: `iso/console` (spec 09, *Console*): stdin as
+  bytes and the terminal, shaped like a network connection so a
+  single-threaded block can sleep on console, sockets and timers at once.
+  `rx/{max}` (1..=65536, canonical decimal) takes bytes without parking
+  (empty is EOF, absent is nothing yet; consuming); `ready` parks until it
+  would answer and is watchable; `tx`/`err` write Bytes or a string
+  whole; `tty` reads `{tty, mode, rows?, cols?}`, `tty/mode` is
+  `"raw"`/`"cooked"` (`InvalidArgument` otherwise; raw without a
+  terminal is `Conflict`), `tty/size` `{rows, cols, rev}` and a watchable
+  `tty/size/changed/{rev}`. Lines (`stdio/stdin`) and bytes read one
+  bounded queue (`CONSOLE_BUFFER`, 64 KiB), so neither duplicates nor
+  reorders input. `Stdio::console` supplies the `Console`;
+  `Stdio::write_out_bytes`/`write_err_bytes` carry byte output. `rx`,
+  `ready` and `tty` reads are inputs, `tx`/`err`/`tty/mode` effects; a
+  replay reads console bytes from the transcript, and a seek's handoff
+  sets the live terminal to the mode its prefix left. A block's run
+  restores a terminal it left raw. `HostStdio` shares one host console:
+  a pump thread started on the first input read (bounded: it stops
+  reading while the queue is full), raw mode and size through crossterm
+  on unix (size sampled every 250 ms while watched). `ScriptedStdio`
+  gains `interactive`, `terminal(rows, cols)`, `push`, `finish`,
+  `resize`, `mode` and `output_bytes`. `read iso` lists `console` where a
+  console is attached. `restore_host_terminal` puts the host terminal
+  back to cooked; `fw` calls it on every exit and from its panic hook.
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),
@@ -879,6 +903,12 @@ change observable behaviour.
 
 #### Featherweight
 
+- **Breaking — stdin decoding.** `HostStdio` and `ScriptedStdio` read
+  `iso/stdio/stdin` lines from their console's queue (see `iso/console`
+  under Added): a line with invalid UTF-8 now reads with U+FFFD
+  replacements instead of ending stdin, a line longer than 64 KiB is
+  answered in 64 KiB pieces, and the host's stdin is read only once a
+  block first reads input.
 - **Breaking — runtime construction.** Runtimes are built from a frozen
   `RuntimeConfig` (see Added); the `Runtime` builders are removed.
   `register_builtins` and `featherweight_component::register` take

@@ -55,6 +55,12 @@ cannot wire paths under `/iso/`.
 │
 ├── env/                # Environment variables (POSIX closure, see 09)
 ├── stdio/              # stdin/stdout/stderr (POSIX closure, see 09)
+├── console/            # stdin as bytes, and the terminal (see 09)
+│   ├── rx/{max}        # Read: <= max bytes; empty = EOF; absent = none yet
+│   ├── ready           # Read: park until rx would answer (watchable)
+│   ├── tx, err         # Write: Bytes (or a string) to stdout / stderr
+│   └── tty             # {tty, mode, rows?, cols?}; mode, size,
+│                       #   size/changed/{rev} (watchable)
 ├── timers              # Mailbox timers (POSIX closure, see 09)
 ├── watches             # Mailbox watches: one-shot `ready` events (see 09)
 ├── meta                # Path descriptors {readable, writable, blocking,
@@ -63,8 +69,10 @@ cannot wire paths under `/iso/`.
 ```
 
 The POSIX closure (`09-posix-closure.md`) specifies `env`, `self/args`,
-`stdio`, `time/now_unix_ns`, `time/after/{ms}`, `timers`, `watches`,
-`meta`, `proc`, and exit codes on `shutdown/complete`.
+`stdio`, `console`, `time/now_unix_ns`, `time/after/{ms}`, `timers`,
+`watches`, `meta`, `proc`, and exit codes on `shutdown/complete`.
+`console` is served to every Block; `read("/iso")` lists it where a
+console is attached (as it lists `proc` where it is granted).
 
 Every section listed by `read("/iso")` is itself readable as a map — none
 reads absent. Where reading a child has no effect, the listing holds the
@@ -72,7 +80,9 @@ children's values, each equal to what reading beneath the section returns
 (`self` → `{id, state, args, interface?, last_error?}`, `shutdown` →
 `{requested, mode?}`, `env` → the variables). Where reading a child would
 consume an input or park (`time`, `random`, `stdio`, `server`), the listing
-holds each child's description instead; `timers` lists the armed timer ids,
+holds each child's description instead (`console` holds descriptions of
+`rx`, `ready`, `tx` and `err`, and its `tty` by value, equal to
+`read("/iso/console/tty")`); `timers` lists the armed timer ids,
 and `watches` the armed watches by value (`{id: {path, tag}}`, each equal to
 `read("/iso/watches/{id}")`).
 

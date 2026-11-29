@@ -583,6 +583,8 @@ pub(crate) fn iso_class(rel: &Path) -> Option<Class> {
     let parts: Vec<&str> = rel.iter().collect();
     match parts.as_slice() {
         ["stdio", "stdout" | "stderr"]
+        | ["console", "tx" | "err"]
+        | ["console", "tty", "mode"]
         | ["log", _]
         | ["shutdown", "complete"]
         | ["self", "interface"]
@@ -811,6 +813,9 @@ mod tests {
         for effect in [
             "stdio/stdout",
             "stdio/stderr",
+            "console/tx",
+            "console/err",
+            "console/tty/mode",
             "log/info",
             "shutdown/complete",
             "self/interface",
@@ -822,7 +827,16 @@ mod tests {
                 "{effect}"
             );
         }
-        for input in ["time/now", "server/requests", "watches", "stdio/stdin"] {
+        for input in [
+            "time/now",
+            "server/requests",
+            "watches",
+            "stdio/stdin",
+            "console/rx/16",
+            "console/ready",
+            "console/tty",
+            "console/tty/size/changed/0",
+        ] {
             assert_eq!(iso_class(&Path::parse(input).unwrap()), None, "{input}");
         }
     }

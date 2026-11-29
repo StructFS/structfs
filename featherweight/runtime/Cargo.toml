@@ -48,11 +48,20 @@ thiserror = { workspace = true }
 uuid = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# The host terminal behind `iso/console/tty`: raw mode (saved and restored
+# termios) and the window size. Already in the workspace's graph (reedline);
+# no event reader.
+crossterm = { version = "0.29", default-features = false }
+
 [dev-dependencies]
 structfs-ll-store = { workspace = true }
 structfs-state = { workspace = true, features = ["runtime"] }
 featherweight-wasi = { version = "0.5.0", path = "../wasi" }
 structfs-json-store = { workspace = true }
+# The in-memory network profile, for tests that watch a socket beside the
+# console (tests/console.rs).
+structfs-net = { workspace = true }
 # Assembles the cross-host fixture guest (tests/transcript.rs); already
 # in the graph via wasmtime's wat feature.
 wat = "1"

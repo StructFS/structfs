@@ -41,6 +41,7 @@ iso> time
 "2026-09-03T16:07:41.747Z"
 iso> ls iso
 capabilities
+console
 env
 execution
 log
@@ -205,7 +206,10 @@ the REPL's network mount serves the same at `observe`.
   one primitive); callers park until the response write lands
 - **The `/iso/` store** (POSIX closure, spec 09; embedding, spec 13):
   `self/{id,state,args,interface,last_error}`, `env`,
-  `stdio/{stdin,stdout,stderr}`, `shutdown/{requested,mode,complete}`
+  `stdio/{stdin,stdout,stderr}`, `console` (stdin as bytes —
+  `rx/{max}` never parks, `ready` is watchable — `tx`/`err` byte writes,
+  and the terminal at `tty`: `mode` raw/cooked, `size`,
+  `size/changed/{rev}`), `shutdown/{requested,mode,complete}`
   (with exit codes), `time/{now,now_unix_ns,monotonic,zone,after/{ms}}`,
   `timers`, `watches` (one-shot `ready` mailbox events for parking
   reads), `random/{uuid,int,bytes/{n}}`, `log/{level}`,
@@ -269,7 +273,13 @@ deadlock detection only under `Determinism::Simulation` (`fw --sim N`: the
 turnstile scheduler reports call-dependency cycles; the default
 OS-scheduled `Live` and `Seeded` modes have none). The shell has no out-of-band terminal channel — all of its
 I/O goes through `iso/stdio`, which the `fw` CLI wires to the process
-terminal; the store model has no tty story beyond line-oriented stdio.
+terminal. A block declaring `stdio: host` also gets the terminal itself
+at `iso/console`: its bytes (`rx/{max}`, watchable `ready`), its mode
+(`tty/mode`, raw or cooked) and size (`tty/size`, watchable
+`tty/size/changed/{rev}`, sampled every 250 ms). A block's run restores
+the cooked mode it changed, and `fw` restores it on every exit and panic
+(a process killed by a signal cannot). Other blocks read a console at
+EOF with no terminal.
 Blocks declare their transport in
 the manifest — JSON, CBOR, and FlexBuffers are supported equivalently
 (`MultiCodec::standard()`); cross-format translation between blocks is

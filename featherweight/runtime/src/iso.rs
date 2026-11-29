@@ -5,16 +5,19 @@
 //!
 //! Every block's namespace mounts this surface at `iso/`. It is Isotope's
 //! syscall interface: identity, lifecycle, time, randomness, logging,
-//! stdio, timers, watches, process control (when granted), and the
+//! stdio, the console, timers, watches, process control (when granted), and the
 //! server-protocol mailbox — all served as reads and writes.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use structfs_core_store::{path, DetachedReader, DetachedWriter, Error, Path, Record, Value};
+use structfs_core_store::{
+    path, DetachedReader, DetachedWriter, Error, Path, PathComponent, Record, Value,
+};
 
 use crate::block::{BlockCell, BlockEvent};
+use crate::console::{Console, TtyMode, MAX_CONSOLE_READ};
 use crate::meta::{Described, Descriptor, MetaLens};
 use crate::spawn::ProcStore;
 use crate::stdio::Stdio;
@@ -72,6 +75,15 @@ pub struct IsoSurface {
     cell: Arc<BlockCell>,
     log: Arc<dyn LogSink>,
     stdio: Arc<dyn Stdio>,
+    /// `iso/console`: the backend's console, or one at EOF with no
+    /// terminal when it has none.
+    console: Arc<Console>,
+    /// Whether the backend has a console: then `stdio/stdin` reads its
+    /// lines, and `read iso` lists the section.
+    console_attached: bool,
+    /// Whether this block put the terminal in raw mode: its run's end puts
+    /// it back.
+    raised: AtomicBool,
     env: Arc<BTreeMap<String, String>>,
     args: Arc<Vec<String>>,
     proc: Option<ProcStore>,
@@ -93,6 +105,14 @@ pub struct IsoSurface {
 
 impl Drop for IsoSurface {
     fn drop(&mut self) {
+        // However the run ended — returned, failed, shut down or panicked
+        // (unwinding drops the namespace) — a terminal it left raw is put
+        // back.
+        if self.raised.load(Ordering::SeqCst) {
+            if let Err(error) = self.console.set_mode(TtyMode::Cooked) {
+                tracing::warn!(block = %self.cell.name, %error, "the terminal was not restored");
+            }
+        }
         for (_, task) in self
             .timers
             .get_mut()
@@ -136,6 +156,10 @@ enum WatchTarget {
     Proc(ProcStore, Path),
     /// A path outside `iso/`, read through the namespace.
     Routed(structfs_service::Client),
+    /// `iso/console/ready`: input (or EOF) to take.
+    ConsoleReady(Arc<Console>),
+    /// `iso/console/tty/size/changed/{rev}`: a size past revision `rev`.
+    Resized(Arc<Console>, u64),
 }
 
 /// The longest message a failed watch's event carries, in bytes; a
@@ -228,6 +252,11 @@ async fn wait_for(
                 None => Err(Error::not_found(at)),
             }
         }
+        WatchTarget::ConsoleReady(console) => {
+            console.ready().await;
+            Ok(())
+        }
+        WatchTarget::Resized(console, rev) => console.size_changed(rev).await.map(|_| ()),
     }
 }
 
@@ -362,6 +391,45 @@ fn decimal_argument(component: &str, malformed: &'static str) -> Result<Option<u
     Ok(component.parse().ok())
 }
 
+/// `console/rx/{max}`'s size: a canonical decimal in
+/// `1..=MAX_CONSOLE_READ`, `InvalidArgument` otherwise (`01`, `0`, too big,
+/// not a number) — malformed whatever the console holds.
+fn console_read_size(component: &str) -> Result<usize, Error> {
+    PathComponent::id_of(component)
+        .filter(|max| (1..=MAX_CONSOLE_READ as u64).contains(max))
+        .map(|max| max as usize)
+        .ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "console/rx: read size '{component}' is not a decimal in 1..={MAX_CONSOLE_READ}"
+            ))
+        })
+}
+
+/// The path the components `parts` spell.
+fn beneath(parts: &[&str]) -> Path {
+    Path::from_components(parts.iter().map(|part| part.to_string()).collect())
+}
+
+/// `console/tty/size/changed/{rev}`'s revision: a canonical decimal.
+fn size_revision(component: &str) -> Result<u64, Error> {
+    PathComponent::id_of(component).ok_or_else(|| {
+        Error::invalid_argument(format!(
+            "console/tty/size/changed: bad revision '{component}'"
+        ))
+    })
+}
+
+/// What `console/tx` and `console/err` send: Bytes, or a string's UTF-8.
+fn console_bytes(value: Value, what: &str) -> Result<Vec<u8>, Error> {
+    match value {
+        Value::Bytes(bytes) => Ok(bytes),
+        Value::String(text) => Ok(text.into_bytes()),
+        _ => Err(Error::invalid_argument(format!(
+            "console/{what} expects Bytes (or a string)"
+        ))),
+    }
+}
+
 /// A section listing of child descriptions.
 fn docs(entries: &[(&str, &str)]) -> Value {
     Value::Map(
@@ -374,9 +442,13 @@ fn docs(entries: &[(&str, &str)]) -> Value {
 
 impl IsoSurface {
     pub(crate) fn new(config: IsoConfig) -> Self {
+        let attached = config.stdio.console();
         Self {
             cell: config.cell,
             log: config.log,
+            console_attached: attached.is_some(),
+            console: attached.unwrap_or_else(|| Arc::new(Console::null())),
+            raised: AtomicBool::new(false),
             stdio: config.stdio,
             env: config.env,
             args: config.args,
@@ -426,7 +498,123 @@ impl IsoSurface {
                 Value::from("Process control: spawn/wait/kill (granted)"),
             );
         }
+        // Served to every block (at EOF, with no terminal, when none is
+        // attached); listed where a console is attached, as `proc` is
+        // where it is granted.
+        if self.console_attached {
+            map.insert(
+                "console".to_string(),
+                Value::from("Console: rx/{max}, ready, tx, err, tty"),
+            );
+        }
         Value::Map(map)
+    }
+
+    /// `iso/console/tty`: `{tty, mode, rows?, cols?}` — the size only for a
+    /// terminal.
+    fn tty_node(&self) -> Value {
+        let mut map = BTreeMap::from([
+            ("tty".to_string(), Value::Bool(self.console.is_tty())),
+            (
+                "mode".to_string(),
+                Value::from(self.console.mode().as_str()),
+            ),
+        ]);
+        if let Some(state) = self.console.tty() {
+            map.insert("rows".into(), Value::Integer(state.size.rows.into()));
+            map.insert("cols".into(), Value::Integer(state.size.cols.into()));
+        }
+        Value::Map(map)
+    }
+
+    /// Serve a read beneath `iso/console` (`rest` is beneath it).
+    async fn read_console(&self, rest: &[&str]) -> Result<Option<Value>, Error> {
+        Ok(match rest {
+            [] => Some(Value::Map(BTreeMap::from([
+                (
+                    "rx".to_string(),
+                    Value::from(format!(
+                        "read rx/{{max}}: at most max bytes (1..={MAX_CONSOLE_READ}); \
+                         empty is EOF, absent is nothing yet; never parks (consuming)"
+                    )),
+                ),
+                (
+                    "ready".to_string(),
+                    Value::from("read: park until rx would answer (blocking; watchable)"),
+                ),
+                (
+                    "tx".to_string(),
+                    Value::from("write: Bytes or a string to standard output, whole"),
+                ),
+                (
+                    "err".to_string(),
+                    Value::from("write: Bytes or a string to standard error, whole"),
+                ),
+                // Reading the terminal's state takes nothing: by value.
+                ("tty".to_string(), self.tty_node()),
+            ]))),
+            ["rx", max] => {
+                let max = console_read_size(max)?;
+                self.console.try_read(max).map(Value::Bytes)
+            }
+            ["ready"] => {
+                let (readable, eof) = tokio::select! {
+                    ready = self.console.ready() => ready,
+                    _ = self.cell.cancel.cancelled() => {
+                        return Err(Error::cancelled("console wait interrupted by shutdown"));
+                    }
+                };
+                Some(Value::Map(BTreeMap::from([
+                    (
+                        "readable".to_string(),
+                        Value::Integer(i64::try_from(readable).unwrap_or(i64::MAX)),
+                    ),
+                    ("eof".to_string(), Value::Bool(eof)),
+                ])))
+            }
+            ["tty", "size", "changed", rev] => {
+                let rev = size_revision(rev)?;
+                let state = tokio::select! {
+                    state = self.console.size_changed(rev) => state?,
+                    _ = self.cell.cancel.cancelled() => {
+                        return Err(Error::cancelled("console wait interrupted by shutdown"));
+                    }
+                };
+                Some(state.size_value())
+            }
+            // Lenses: the node, then the rest of the path in it.
+            ["tty", "size", sub @ ..] => self
+                .console
+                .tty()
+                .and_then(|state| state.size_value().get(&beneath(sub)).cloned()),
+            ["tty", sub @ ..] => self.tty_node().get(&beneath(sub)).cloned(),
+            _ => None,
+        })
+    }
+
+    /// Serve a write beneath `iso/console`.
+    fn write_console(&self, rest: &[&str], value: Value) -> Result<(), Error> {
+        match rest {
+            ["tx"] => self.stdio.write_out_bytes(&console_bytes(value, "tx")?),
+            ["err"] => self.stdio.write_err_bytes(&console_bytes(value, "err")?),
+            ["tty", "mode"] => self.set_tty_mode(TtyMode::from_value(&value)?)?,
+            _ => {
+                return Err(Error::permission_denied(format!(
+                    "iso path is not writable: iso/console/{}",
+                    rest.join("/")
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    /// Put the terminal in `mode`, noting whether this block left it raw.
+    fn set_tty_mode(&self, mode: TtyMode) -> Result<(), Error> {
+        self.console.set_mode(mode)?;
+        if self.console.is_tty() {
+            self.raised.store(mode == TtyMode::Raw, Ordering::SeqCst);
+        }
+        Ok(())
     }
 
     fn value_to_text(value: &Value) -> String {
@@ -470,16 +658,26 @@ impl IsoSurface {
     /// path this surface serves.
     fn meta_entries(&self) -> Vec<(&'static str, bool, bool, bool, bool)> {
         // (path, readable, writable, blocking, consuming). Consuming reads
-        // take something away: the mailbox event, the stdin line, the
-        // pending drain. Clock and entropy reads sample afresh; they take
+        // take something away: the mailbox event, the stdin line, console
+        // bytes, the pending drain. Clock and entropy reads sample afresh; they take
         // nothing another read would have seen.
         let mut entries = vec![
             // Parking reads: the reason per-operation deadlines can't be
             // one global number.
             ("server/requests", true, false, true, true),
             ("stdio/stdin", true, false, true, true),
-            // Parks without consuming: a watch target.
+            // Park without consuming: watch targets.
             ("time/after/{ms}", true, false, true, false),
+            ("console/ready", true, false, true, false),
+            ("console/tty/size/changed/{rev}", true, false, true, false),
+            // Takes input away, never parks (the network profile's rx).
+            ("console/rx/{max}", true, false, false, true),
+            ("console", true, false, false, false),
+            ("console/tx", false, true, false, false),
+            ("console/err", false, true, false, false),
+            ("console/tty", true, false, false, false),
+            ("console/tty/mode", true, true, false, false),
+            ("console/tty/size", true, false, false, false),
             // Immediate surface.
             ("server/requests/pending", true, false, false, true),
             ("server/responses/{token}", false, true, false, false),
@@ -580,6 +778,11 @@ impl IsoSurface {
                     .ok_or_else(crate::determinism::after_too_long)?;
                 Ok(WatchTarget::After(ms))
             }
+            ["iso", "console", "ready"] => Ok(WatchTarget::ConsoleReady(self.console.clone())),
+            ["iso", "console", "tty", "size", "changed", rev] => Ok(WatchTarget::Resized(
+                self.console.clone(),
+                size_revision(rev)?,
+            )),
             ["iso", "proc", ..] => match &self.proc {
                 Some(proc) => Ok(WatchTarget::Proc(proc.clone(), at.slice(2, at.len()))),
                 None => Err(not_watchable(at, "the target declares no meta")),
@@ -685,6 +888,15 @@ impl IsoSurface {
     /// early. A target the live namespace refuses delivers its `ready`
     /// event at once with the error, as a failed read would.
     pub(crate) fn rearm(&self, arms: PrefixArms) {
+        // The terminal mode the prefix left (a replay never touched the
+        // live terminal): set live, so the block reads the input it set
+        // the terminal up for — and its run's end restores it.
+        if let Some(mode) = arms.console_mode {
+            if let Err(error) = self.set_tty_mode(mode) {
+                tracing::warn!(block = %self.cell.name, %error,
+                    "a seek's terminal mode was not re-established");
+            }
+        }
         self.next_timer.fetch_max(arms.next_timer, Ordering::SeqCst);
         self.next_watch.fetch_max(arms.next_watch, Ordering::SeqCst);
         if self.cell.simulated() && !(arms.timers.is_empty() && arms.watches.is_empty()) {
@@ -763,13 +975,15 @@ fn timer_request(value: &Value) -> Result<(u64, Value), Error> {
 /// watch the oldest with the same tag and path (twins wait identically),
 /// for a timer the shortest with the same tag (so what stays armed never
 /// fires early). What remains at the handoff is
-/// re-armed live ([`IsoSurface::rearm`]).
+/// re-armed live ([`IsoSurface::rearm`]), and the terminal mode the last
+/// acknowledged `iso/console/tty/mode` write set is set live.
 #[derive(Default)]
 pub(crate) struct PrefixArms {
     timers: BTreeMap<u64, (u64, Value)>,
     watches: BTreeMap<u64, (Path, Value)>,
     next_timer: u64,
     next_watch: u64,
+    console_mode: Option<TtyMode>,
 }
 
 impl PrefixArms {
@@ -870,13 +1084,19 @@ impl PrefixArms {
                     self.watches.remove(&id);
                 }
             }
+            ["iso", "console", "tty", "mode"] => {
+                if let Some(Ok(mode)) = value().map(|v| TtyMode::from_value(&v)) {
+                    self.console_mode = Some(mode);
+                }
+            }
             _ => {}
         }
     }
 }
 
 impl IsoSurface {
-    /// Serve a read. May park (the mailbox, stdin, `time/after`, proc
+    /// Serve a read. May park (the mailbox, stdin, `time/after`,
+    /// `console/ready`, `console/tty/size/changed/{rev}`, proc
     /// waits), so this is async; the namespace bridges it onto the
     /// block's thread.
     pub async fn read(&self, path: &Path) -> Result<Option<Record>, Error> {
@@ -890,6 +1110,10 @@ impl IsoSurface {
             };
             let rel = path.slice(1, path.len());
             return proc.clone().read_detached(&rel).await;
+        }
+        if &path[0] == "console" {
+            let rest: Vec<&str> = path.iter().skip(1).collect();
+            return Ok(self.read_console(&rest).await?.map(Record::parsed));
         }
         let value = match (path.len(), &path[0]) {
             // === meta lens ===
@@ -975,6 +1199,16 @@ impl IsoSurface {
             )),
             (2, "env") => self.env.get(&path[1]).map(|v| Value::String(v.clone())),
             // === stdio ===
+            (2, "stdio") if &path[1] == "stdin" && self.console_attached => {
+                // The console's queue, shared with `console/rx/{max}`.
+                let line = tokio::select! {
+                    line = self.console.read_line() => line,
+                    _ = self.cell.cancel.cancelled() => {
+                        return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                    }
+                };
+                return Ok(line.map(|line| Record::parsed(Value::String(line))));
+            }
             (2, "stdio") if &path[1] == "stdin" => {
                 // A parked read: the line (or EOF) is awaited on the
                 // blocking pool, never on a runtime worker. Immediate
@@ -1191,6 +1425,10 @@ impl IsoSurface {
             }
             ["stdio", "stderr"] => {
                 self.stdio.write_err(&Self::value_to_text(&value));
+                Ok(path.clone())
+            }
+            ["console", rest @ ..] => {
+                self.write_console(rest, value)?;
                 Ok(path.clone())
             }
             ["timers"] => {
@@ -2306,6 +2544,347 @@ mod tests {
         );
         iso.rearm(arms);
         assert_eq!(cell.events.usage().calls, 0);
+    }
+
+    fn console_surface(stdio: &ScriptedStdio) -> (Arc<BlockCell>, IsoSurface) {
+        surface_with(Arc::new(stdio.clone()), BTreeMap::new(), Vec::new())
+    }
+
+    fn at(text: &str) -> Path {
+        Path::parse(text).unwrap()
+    }
+
+    fn bytes(text: &str) -> Option<Value> {
+        Some(Value::Bytes(text.as_bytes().to_vec()))
+    }
+
+    #[tokio::test]
+    async fn console_bytes_and_stdin_lines_share_one_queue() {
+        let stdio = ScriptedStdio::interactive();
+        let (_cell, iso) = console_surface(&stdio);
+        let iso = Arc::new(iso);
+        // Nothing yet: absent, never parked.
+        assert_eq!(read_value(&iso, &at("console/rx/4")).await, None);
+        let ready = {
+            let iso = iso.clone();
+            tokio::spawn(async move { read_value(&iso, &path!("console/ready")).await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!ready.is_finished());
+        stdio.push("ab\ncd");
+        let answer = ready.await.unwrap().unwrap();
+        assert_eq!(answer.get(&path!("readable")), Some(&Value::Integer(5)));
+        assert_eq!(answer.get(&path!("eof")), Some(&Value::Bool(false)));
+        // Bytes and lines take from the front of the same queue.
+        assert_eq!(read_value(&iso, &at("console/rx/1")).await, bytes("a"));
+        assert_eq!(
+            read_value(&iso, &path!("stdio/stdin")).await,
+            Some(Value::from("b"))
+        );
+        assert_eq!(read_value(&iso, &at("console/rx/65536")).await, bytes("cd"));
+        stdio.finish();
+        assert_eq!(read_value(&iso, &at("console/rx/8")).await, bytes(""));
+        let answer = read_value(&iso, &path!("console/ready")).await.unwrap();
+        assert_eq!(answer.get(&path!("eof")), Some(&Value::Bool(true)));
+        assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+        // Writes land whole, bytes as bytes.
+        iso.write(&path!("console/tx"), Value::Bytes(vec![0, 0xff]))
+            .await
+            .unwrap();
+        iso.write(&path!("console/err"), Value::from("!"))
+            .await
+            .unwrap();
+        assert_eq!(stdio.output_bytes(), b"\0\xff!");
+    }
+
+    #[tokio::test]
+    async fn console_refusals_follow_the_taxonomy() {
+        let stdio = ScriptedStdio::interactive();
+        let (cell, iso) = console_surface(&stdio);
+        // Malformed whatever the console holds: invalid arguments.
+        for rx in [
+            "console/rx/0",
+            "console/rx/01",
+            "console/rx/65537",
+            "console/rx/x",
+            "console/rx/99999999999999999999999",
+            "console/tty/size/changed/01",
+            "console/tty/size/changed/soon",
+        ] {
+            let err = iso.read(&at(rx)).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument { .. }), "{rx}: {err}");
+        }
+        for (to, value) in [
+            ("console/tty/mode", Value::from("bogus")),
+            ("console/tty/mode", Value::Null),
+            ("console/tx", Value::Integer(1)),
+            ("console/err", Value::map()),
+        ] {
+            let err = iso.write(&at(to), value).await.unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument { .. }), "{to}: {err}");
+        }
+        // Raw mode does not fit a console with no terminal; cooked is what
+        // it already is.
+        let err = iso
+            .write(&path!("console/tty/mode"), Value::from("raw"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict { .. }), "{err}");
+        iso.write(&path!("console/tty/mode"), Value::from("cooked"))
+            .await
+            .unwrap();
+        // Nor does its size ever change.
+        let err = iso
+            .read(&path!("console/tty/size/changed/0"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Conflict { .. }), "{err}");
+        for to in ["console/rx/4", "console/ready", "console", "console/tty"] {
+            let err = iso.write(&at(to), Value::Null).await.unwrap_err();
+            assert!(matches!(err, Error::PermissionDenied { .. }), "{to}: {err}");
+        }
+        // Input taken without parking is no watch target (`ready` is);
+        // a bad revision is malformed.
+        for (target, reason) in [
+            (
+                "iso/console/rx/4",
+                Some("its meta does not declare it blocking"),
+            ),
+            (
+                "iso/console/tty",
+                Some("its meta does not declare it blocking"),
+            ),
+            ("iso/console/tty/size/changed/x", None),
+        ] {
+            let err = iso
+                .write(&path!("watches"), watch(target, "t"))
+                .await
+                .unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+            if let Some(reason) = reason {
+                assert!(err.to_string().ends_with(reason), "{err}");
+            }
+        }
+        assert_eq!(cell.events.usage().calls, 0);
+    }
+
+    #[tokio::test]
+    async fn a_terminal_reports_its_state_and_a_run_restores_cooked() {
+        let stdio = ScriptedStdio::terminal(24, 80);
+        let (_cell, iso) = console_surface(&stdio);
+        let iso = Arc::new(iso);
+        let tty = read_value(&iso, &path!("console/tty")).await.unwrap();
+        assert_eq!(
+            tty,
+            Value::Map(BTreeMap::from([
+                ("tty".to_string(), Value::Bool(true)),
+                ("mode".to_string(), Value::from("cooked")),
+                ("rows".to_string(), Value::Integer(24)),
+                ("cols".to_string(), Value::Integer(80)),
+            ]))
+        );
+        // Read consistency: the listing holds the terminal by value, and
+        // each field reads back beneath it.
+        let listing = read_value(&iso, &path!("console")).await.unwrap();
+        assert_eq!(listing.get(&path!("tty")), Some(&tty));
+        let Value::Map(fields) = &tty else { panic!() };
+        for (key, value) in fields {
+            let beneath = at(&format!("console/tty/{key}"));
+            assert_eq!(read_value(&iso, &beneath).await.as_ref(), Some(value));
+        }
+        let size = read_value(&iso, &path!("console/tty/size")).await.unwrap();
+        assert_eq!(size.get(&path!("rev")), Some(&Value::Integer(0)));
+        assert_eq!(
+            read_value(&iso, &path!("console/tty/size/cols")).await,
+            Some(Value::Integer(80))
+        );
+        assert_eq!(read_value(&iso, &path!("console/tty/bogus")).await, None);
+        assert_eq!(read_value(&iso, &path!("console/bogus")).await, None);
+
+        iso.write(&path!("console/tty/mode"), Value::from("raw"))
+            .await
+            .unwrap();
+        assert_eq!(stdio.mode(), Some(TtyMode::Raw));
+        assert_eq!(
+            read_value(&iso, &path!("console/tty/mode")).await,
+            Some(Value::from("raw"))
+        );
+        let changed = {
+            let iso = iso.clone();
+            tokio::spawn(
+                async move { read_value(&iso, &path!("console/tty/size/changed/0")).await },
+            )
+        };
+        tokio::task::yield_now().await;
+        assert!(!changed.is_finished());
+        stdio.resize(30, 100);
+        let size = changed.await.unwrap().unwrap();
+        assert_eq!(size.get(&path!("rows")), Some(&Value::Integer(30)));
+        assert_eq!(size.get(&path!("rev")), Some(&Value::Integer(1)));
+        // The run's end puts the terminal back.
+        drop(iso);
+        assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+
+        // A block that set it cooked again leaves it alone.
+        let stdio = ScriptedStdio::terminal(24, 80);
+        let (_cell, iso) = console_surface(&stdio);
+        for mode in ["raw", "cooked"] {
+            iso.write(&path!("console/tty/mode"), Value::from(mode))
+                .await
+                .unwrap();
+        }
+        drop(iso);
+        assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+    }
+
+    #[tokio::test]
+    async fn without_a_console_the_section_is_served_at_eof_and_unlisted() {
+        let (_cell, iso) = surface();
+        let Some(Value::Map(sections)) = read_value(&iso, &path!("")).await else {
+            panic!("directory");
+        };
+        assert!(!sections.contains_key("console"));
+        let listing = read_value(&iso, &path!("console")).await.unwrap();
+        assert_eq!(
+            listing.get(&path!("tty")),
+            Some(&Value::Map(BTreeMap::from([
+                ("tty".to_string(), Value::Bool(false)),
+                ("mode".to_string(), Value::from("cooked")),
+            ])))
+        );
+        assert_eq!(read_value(&iso, &at("console/rx/8")).await, bytes(""));
+        assert_eq!(read_value(&iso, &path!("console/tty/size")).await, None);
+        assert_eq!(read_value(&iso, &path!("console/tty/rows")).await, None);
+        iso.write(&path!("console/tx"), Value::from("dropped"))
+            .await
+            .unwrap();
+
+        // With one, `read iso` lists it, and it reads as a listing.
+        let (_cell, iso) = console_surface(&ScriptedStdio::default());
+        let Some(Value::Map(sections)) = read_value(&iso, &path!("")).await else {
+            panic!("directory");
+        };
+        assert!(sections.contains_key("console"));
+        assert!(matches!(
+            read_value(&iso, &path!("console")).await,
+            Some(Value::Map(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn console_watches_fire_for_input_and_resizes() {
+        let stdio = ScriptedStdio::terminal(24, 80);
+        let (cell, iso) = console_surface(&stdio);
+        iso.write(&path!("watches"), watch("iso/console/ready", "input"))
+            .await
+            .unwrap();
+        iso.write(
+            &path!("watches"),
+            watch("iso/console/tty/size/changed/0", "resize"),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        assert!(cell.pending_events().is_empty());
+        stdio.push("k");
+        let event = cell.next_event().await.unwrap().unwrap().to_value();
+        assert_eq!(event.get(&path!("tag")), Some(&Value::from("input")));
+        // The watch took nothing.
+        assert_eq!(read_value(&iso, &at("console/rx/4")).await, bytes("k"));
+        stdio.resize(25, 80);
+        let event = cell.next_event().await.unwrap().unwrap().to_value();
+        assert_eq!(event.get(&path!("tag")), Some(&Value::from("resize")));
+        assert_eq!(event.get(&path!("error")), None);
+
+        // Without a terminal, a resize watch fails at once.
+        let (cell, iso) = surface();
+        iso.write(
+            &path!("watches"),
+            watch("iso/console/tty/size/changed/0", "never"),
+        )
+        .await
+        .unwrap();
+        let event = cell.next_event().await.unwrap().unwrap().to_value();
+        assert_eq!(
+            event.get(&path!("error/type")),
+            Some(&Value::from("conflict"))
+        );
+    }
+
+    #[tokio::test]
+    async fn parked_console_reads_are_cancelled_by_shutdown() {
+        let stdio = ScriptedStdio::terminal(24, 80);
+        let (cell, iso) = console_surface(&stdio);
+        let iso = Arc::new(iso);
+        let parked: Vec<_> = ["console/ready", "console/tty/size/changed/0", "stdio/stdin"]
+            .into_iter()
+            .map(|at| {
+                let iso = iso.clone();
+                tokio::spawn(async move { iso.read(&Path::parse(at).unwrap()).await })
+            })
+            .collect();
+        tokio::task::yield_now().await;
+        cell.cancel.cancel();
+        for read in parked {
+            assert!(read.await.unwrap().unwrap_err().is_cancelled());
+        }
+    }
+
+    /// A seek's prefix that left the terminal raw hands that mode to the
+    /// live terminal, which the run's end then restores.
+    #[tokio::test]
+    async fn a_seek_sets_the_mode_its_prefix_left() {
+        let mut arms = PrefixArms::default();
+        for (mode, ack) in [
+            (Value::from("cooked"), Ok(path!("iso/console/tty/mode"))),
+            (Value::from("raw"), Ok(path!("iso/console/tty/mode"))),
+            // A refused write sets nothing.
+            (
+                Value::from("cooked"),
+                Err(Error::conflict("not a terminal")),
+            ),
+            (Value::from("bogus"), Ok(path!("iso/console/tty/mode"))),
+        ] {
+            arms.observe_write(&path!("iso/console/tty/mode"), &Record::parsed(mode), &ack);
+        }
+        assert_eq!(arms.console_mode, Some(TtyMode::Raw));
+        let stdio = ScriptedStdio::terminal(24, 80);
+        let (_cell, iso) = console_surface(&stdio);
+        iso.rearm(arms);
+        assert_eq!(stdio.mode(), Some(TtyMode::Raw));
+        drop(iso);
+        assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+        // A live console with no terminal cannot take it: warned, not set.
+        let mut arms = PrefixArms::default();
+        arms.observe_write(
+            &path!("iso/console/tty/mode"),
+            &Record::parsed(Value::from("raw")),
+            &Ok(path!("iso/console/tty/mode")),
+        );
+        let (_cell, iso) = surface();
+        iso.rearm(arms);
+        assert_eq!(iso.console.mode(), TtyMode::Cooked);
+    }
+
+    #[tokio::test]
+    async fn console_descriptors_say_what_a_watch_may_wait_on() {
+        let (_cell, iso) = surface();
+        for (target, watchable) in [
+            ("console/ready", true),
+            ("console/tty/size/changed/3", true),
+            ("console/rx/16", false),
+            ("console/tty/mode", false),
+            ("console", false),
+        ] {
+            let descriptor = iso.describe(&at(target)).expect(target);
+            assert_eq!(descriptor.unwatchable().is_none(), watchable, "{target}");
+        }
+        let Some(Value::Map(meta)) = read_value(&iso, &path!("meta")).await else {
+            panic!("meta is a map");
+        };
+        for template in ["console/rx/{max}", "console/ready", "console/tx"] {
+            assert!(meta.contains_key(template), "{template}");
+        }
     }
 
     #[tokio::test]

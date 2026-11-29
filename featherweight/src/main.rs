@@ -169,16 +169,26 @@ struct Modes {
     session: Option<PathBuf>,
 }
 
+/// Exit with `code`, never leaving the user's terminal raw: a block that
+/// set `iso/console/tty/mode` raw restores it when its run ends, and this
+/// catches whatever did not end before the process does.
+fn exit(code: i32) -> ! {
+    featherweight_runtime::restore_host_terminal();
+    std::process::exit(code);
+}
+
 /// Exit with a usage error (code 2).
 fn usage_error(message: impl std::fmt::Display) -> ! {
+    featherweight_runtime::restore_host_terminal();
     eprintln!("fw: {message}");
-    std::process::exit(2);
+    exit(2);
 }
 
 /// Exit with a run failure (code 1).
 fn failure(message: impl std::fmt::Display) -> ! {
+    featherweight_runtime::restore_host_terminal();
     eprintln!("fw: {message}");
-    std::process::exit(1);
+    exit(1);
 }
 
 /// Per-block transcripts as stores: one JSONL-backed append log per block in
@@ -269,6 +279,12 @@ fn transcript_mode(modes: &Modes) -> TranscriptMode {
 }
 
 fn main() {
+    // A panic reports into a cooked terminal, never a raw one.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        featherweight_runtime::restore_host_terminal();
+        report(info);
+    }));
     let cli = Cli::parse();
     let modes = &cli.modes;
 
@@ -395,5 +411,5 @@ fn main() {
         0 if !report.complete() => 1,
         code => u8::try_from(code).map(i32::from).unwrap_or(1),
     };
-    std::process::exit(code);
+    exit(code);
 }
