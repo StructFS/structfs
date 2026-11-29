@@ -279,12 +279,9 @@ fn transcript_mode(modes: &Modes) -> TranscriptMode {
 }
 
 fn main() {
-    // A panic reports into a cooked terminal, never a raw one.
-    let report = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        featherweight_runtime::restore_host_terminal();
-        report(info);
-    }));
+    // A panic that ends the process reports into a cooked terminal; one a
+    // block's run catches is left to that run, which restores its own.
+    featherweight_runtime::console::restore_host_terminal_on_fatal_panic();
     let cli = Cli::parse();
     let modes = &cli.modes;
 

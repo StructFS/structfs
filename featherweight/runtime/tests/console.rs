@@ -160,6 +160,55 @@ impl NativeBlock for Seeker {
     }
 }
 
+/// Arms a console watch, passes the `iso/self/id` marker a seek hands off
+/// at, then takes the event and the bytes.
+struct Rearmer {
+    seen: Seen,
+}
+
+impl NativeBlock for Rearmer {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        arm(ns, "iso/console/ready", "in")?;
+        read(ns, "iso/self/id")?;
+        let event = read(ns, "iso/server/requests")?.unwrap();
+        let bytes = read(ns, "iso/console/rx/16")?.unwrap();
+        note(
+            &self.seen,
+            format!("{:?} rx {}", event.get(&at("tag")), text(&bytes)),
+        );
+        Ok(())
+    }
+}
+
+/// Holds the terminal raw, then serves until shut down.
+struct RawServer;
+
+impl NativeBlock for RawServer {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        write(ns, "iso/console/tty/mode", Value::from("raw"))?;
+        featherweight_runtime::native::serve_only_requests(ns, |_ns, _request| {
+            featherweight_runtime::protocol::ok_value(Value::Bool(true))
+        })
+    }
+}
+
+/// Holds the terminal raw, starts the raw server (a request does), lets go
+/// of its own hold, and reports the mode the shared terminal is in.
+struct RawClient {
+    seen: Seen,
+}
+
+impl NativeBlock for RawClient {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        write(ns, "iso/console/tty/mode", Value::from("raw"))?;
+        read(ns, "services/peer/x")?;
+        write(ns, "iso/console/tty/mode", Value::from("cooked"))?;
+        let mode = read(ns, "iso/console/tty/mode")?;
+        note(&self.seen, format!("mode {mode:?}"));
+        Ok(())
+    }
+}
+
 fn runtime(seen: &Seen, mode: TranscriptMode, stdio: Option<ScriptedStdio>) -> Runtime {
     let mut config = RuntimeConfig::new(tokio::runtime::Handle::current())
         .with_transcripts(mode)
@@ -183,6 +232,28 @@ fn runtime(seen: &Seen, mode: TranscriptMode, stdio: Option<ScriptedStdio>) -> R
                 seen: noted.clone(),
             }) as Box<dyn NativeBlock>
         }),
+    );
+    let noted = seen.clone();
+    config.register_builtin(
+        "rearmer",
+        Arc::new(move || {
+            Box::new(Rearmer {
+                seen: noted.clone(),
+            }) as Box<dyn NativeBlock>
+        }),
+    );
+    let noted = seen.clone();
+    config.register_builtin(
+        "rawclient",
+        Arc::new(move || {
+            Box::new(RawClient {
+                seen: noted.clone(),
+            }) as Box<dyn NativeBlock>
+        }),
+    );
+    config.register_builtin(
+        "rawserver",
+        Arc::new(|| Box::new(RawServer) as Box<dyn NativeBlock>),
     );
     Runtime::new(config)
 }
@@ -386,4 +457,75 @@ async fn a_seek_hands_the_prefixs_raw_mode_to_the_live_terminal() {
         ["rx a", "mode Some(String(\"raw\"))", "rx z"].map(String::from)
     );
     assert_eq!(live.mode(), Some(TtyMode::Cooked));
+}
+
+const REARMING: &str =
+    r#"{"assembly": "rearming", "blocks": {"r": "builtin:rearmer"}, "public": "r"}"#;
+
+/// A console watch the prefix armed and never saw fire is re-armed at the
+/// handoff, against the live console: live input fires it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seek_rearms_the_prefixs_console_watch() {
+    let provider = transcripts();
+    let stdio = ScriptedStdio::terminal(24, 80);
+    stdio.push("a");
+    let seen: Seen = Arc::default();
+    finish(
+        runtime(&seen, TranscriptMode::Record(provider.clone()), Some(stdio)),
+        REARMING,
+        HashMap::new(),
+        &seen,
+    )
+    .await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["Some(String(\"in\")) rx a".to_string()]
+    );
+
+    let entries = featherweight_runtime::transcript::read_log(&provider("rearming/r").unwrap())
+        .await
+        .unwrap();
+    let horizon = horizon_at(&entries, "iso/self/id");
+    let live = ScriptedStdio::terminal(24, 80);
+    live.push("z");
+    let sought: Seen = Arc::default();
+    finish(
+        runtime(
+            &sought,
+            TranscriptMode::Seek {
+                provider,
+                to: Arc::new(move |_: &str| Some(horizon)),
+            },
+            Some(live),
+        ),
+        REARMING,
+        HashMap::new(),
+        &sought,
+    )
+    .await;
+    assert_eq!(
+        *sought.lock().unwrap(),
+        ["Some(String(\"in\")) rx z".to_string()]
+    );
+}
+
+/// Two blocks share one terminal: the first letting go of raw leaves it
+/// raw for the second, and it is cooked once the second's run ends too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_sharing_a_terminal_keep_it_raw_until_the_last_lets_go() {
+    let stdio = ScriptedStdio::terminal(24, 80);
+    let seen: Seen = Arc::default();
+    finish(
+        runtime(&seen, TranscriptMode::Off, Some(stdio.clone())),
+        r#"{"assembly": "shared", "blocks": {"a": "builtin:rawclient", "b": "builtin:rawserver"},
+            "public": "a", "wiring": ["a:/services/peer -> b"]}"#,
+        HashMap::new(),
+        &seen,
+    )
+    .await;
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["mode Some(String(\"raw\"))".to_string()]
+    );
+    assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
 }

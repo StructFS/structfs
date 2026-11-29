@@ -122,14 +122,7 @@ impl Default for ScriptedStdio {
 
 impl ScriptedStdio {
     fn build(terminal: Option<TtySize>) -> Self {
-        let scripted = terminal.map(|size| {
-            (
-                Arc::new(ScriptedTerminal {
-                    mode: Mutex::new(TtyMode::Cooked),
-                }),
-                size,
-            )
-        });
+        let scripted = terminal.map(|size| (Arc::new(ScriptedTerminal::new()), size));
         let console = Console::new(
             CONSOLE_BUFFER,
             scripted
@@ -169,9 +162,24 @@ impl ScriptedStdio {
         self.console.push(bytes.as_ref());
     }
 
-    /// End the input: once it drains, reads answer EOF.
+    /// End the input for good: once it drains, reads answer EOF.
     pub fn finish(&self) {
         self.console.finish();
+    }
+
+    /// Put the scripted terminal in cooked mode without telling the
+    /// console, as a host's own restore would: the console's holds still
+    /// say raw.
+    pub fn cook_behind_the_console(&self) {
+        if let Some(terminal) = &self.terminal {
+            *terminal.mode.lock().unwrap_or_else(|e| e.into_inner()) = TtyMode::Cooked;
+        }
+    }
+
+    /// A one-shot EOF, as a terminal's Ctrl-D: one read answers EOF, and
+    /// input pushed later reads after it.
+    pub fn push_eof(&self) {
+        self.console.push_eof();
     }
 
     /// Resize the terminal (ignored without one).
@@ -275,6 +283,12 @@ mod tests {
         assert_eq!(ScriptedStdio::default().output(), "");
         assert_eq!(ScriptedStdio::default().read_line(), None);
         assert_eq!(stdio.mode(), None);
+        stdio.cook_behind_the_console();
+        // Lines are split on `\n` as they are read.
+        let split = ScriptedStdio::with_input(["a\nb"]);
+        assert_eq!(split.read_line().as_deref(), Some("a"));
+        assert_eq!(split.read_line().as_deref(), Some("b"));
+        assert_eq!(split.read_line(), None);
     }
 
     #[test]
@@ -284,11 +298,16 @@ mod tests {
         assert_eq!(console.try_read(4), None);
         stdio.push(b"k");
         assert_eq!(console.try_read(4), Some(b"k".to_vec()));
-        console.set_mode(TtyMode::Raw).unwrap();
+        console.raise().unwrap();
         assert_eq!(stdio.mode(), Some(TtyMode::Raw));
         stdio.resize(30, 90);
         let state = console.tty().unwrap();
         assert_eq!((state.size, state.rev), (TtySize { rows: 30, cols: 90 }, 1));
+        // A Ctrl-D is one EOF; input goes on after it.
+        stdio.push_eof();
+        stdio.push(b"j");
+        assert_eq!(console.try_read(4), Some(Vec::new()));
+        assert_eq!(console.try_read(4), Some(b"j".to_vec()));
         stdio.finish();
         assert_eq!(console.try_read(4), Some(Vec::new()));
         // Interactive input without a terminal.

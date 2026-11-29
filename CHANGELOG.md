@@ -363,17 +363,32 @@ change observable behaviour.
   bounded queue (`CONSOLE_BUFFER`, 64 KiB), so neither duplicates nor
   reorders input. `Stdio::console` supplies the `Console`;
   `Stdio::write_out_bytes`/`write_err_bytes` carry byte output. `rx`,
-  `ready` and `tty` reads are inputs, `tx`/`err`/`tty/mode` effects; a
-  replay reads console bytes from the transcript, and a seek's handoff
-  sets the live terminal to the mode its prefix left. A block's run
-  restores a terminal it left raw. `HostStdio` shares one host console:
-  a pump thread started on the first input read (bounded: it stops
-  reading while the queue is full), raw mode and size through crossterm
-  on unix (size sampled every 250 ms while watched). `ScriptedStdio`
-  gains `interactive`, `terminal(rows, cols)`, `push`, `finish`,
-  `resize`, `mode` and `output_bytes`. `read iso` lists `console` where a
-  console is attached. `restore_host_terminal` puts the host terminal
-  back to cooked; `fw` calls it on every exit and from its panic hook.
+  `ready` and `tty` reads and `tty/mode` writes are inputs, `tx`/`err`
+  effects (`tx` and `err` read as their descriptions); a replay reads
+  console bytes from the transcript, and a seek's handoff sets the live
+  terminal to the mode its prefix left and re-arms its console watches.
+  Raw mode is held: blocks sharing a terminal each hold it raw
+  (`Console::raise`/`lower`), it is cooked again only when the last hold
+  ends (a block's run ends its hold), and every mode write is applied to
+  the terminal again rather than skipped on what was last applied. A
+  terminal's EOF (Ctrl-D) is one-shot (`Console::push_eof`): one read
+  consumes it and input continues; a pipe's or file's end is final.
+  `HostStdio` shares one host console: a pump thread started on the
+  first input read (bounded: it stops reading while the queue is full),
+  raw mode and size through crossterm on unix — the size sampled on a
+  `tty` read and polled every 250 ms only while a `size/changed/{rev}`
+  read or watch waits (`Terminal::size`, `SIZE_POLL`); size revisions
+  count from 0 per live terminal. While a block holds the host terminal
+  raw, `StderrLog` ends its lines `\r\n`. `ScriptedStdio` gains
+  `interactive`, `terminal(rows, cols)`, `push`, `push_eof`, `finish`,
+  `resize`, `mode`, `cook_behind_the_console` and `output_bytes`.
+  `read iso` lists `console` where a console is attached.
+  `restore_host_terminal` puts the host terminal back to cooked (and
+  forgets the host console's holds);
+  `restore_host_terminal_on_fatal_panic` installs a panic hook that
+  restores it only for a panic that ends the process (the main thread's,
+  `panic_ends_process`), never for one a block's run catches; `fw` uses
+  both.
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),
@@ -908,7 +923,12 @@ change observable behaviour.
   under Added): a line with invalid UTF-8 now reads with U+FFFD
   replacements instead of ending stdin, a line longer than 64 KiB is
   answered in 64 KiB pieces, and the host's stdin is read only once a
-  block first reads input.
+  block first reads input. A terminal's Ctrl-D is one EOF, after which
+  stdin reads on (as before); a pipe's end stays final. Line reads split
+  on `\n` only (a raw terminal's Enter is `\r`).
+  `ScriptedStdio::with_input` queues each given line with a `\n` after it
+  and reads lines back by splitting on `\n`, so a given line containing
+  `\n` now reads as several lines.
 - **Breaking — runtime construction.** Runtimes are built from a frozen
   `RuntimeConfig` (see Added); the `Runtime` builders are removed.
   `register_builtins` and `featherweight_component::register` take

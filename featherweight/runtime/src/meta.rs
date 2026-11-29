@@ -584,7 +584,6 @@ pub(crate) fn iso_class(rel: &Path) -> Option<Class> {
     match parts.as_slice() {
         ["stdio", "stdout" | "stderr"]
         | ["console", "tx" | "err"]
-        | ["console", "tty", "mode"]
         | ["log", _]
         | ["shutdown", "complete"]
         | ["self", "interface"]
@@ -815,7 +814,6 @@ mod tests {
             "stdio/stderr",
             "console/tx",
             "console/err",
-            "console/tty/mode",
             "log/info",
             "shutdown/complete",
             "self/interface",
@@ -835,6 +833,9 @@ mod tests {
             "console/rx/16",
             "console/ready",
             "console/tty",
+            // Read and written, as the network's `options/{key}` and
+            // `interest` are: an input, recorded whole either way.
+            "console/tty/mode",
             "console/tty/size/changed/0",
         ] {
             assert_eq!(iso_class(&Path::parse(input).unwrap()), None, "{input}");

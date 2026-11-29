@@ -41,7 +41,14 @@ impl LogSink for StderrLog {
             },
             other => format!("{:?}", other),
         };
-        eprintln!("[{level}] {block}: {text}");
+        // While a block holds the terminal raw nothing returns the
+        // carriage, so the line ends `\r\n` itself.
+        let end = if crate::console::host_terminal_is_raw() {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        eprint!("[{level}] {block}: {text}{end}");
     }
 }
 
@@ -81,9 +88,9 @@ pub struct IsoSurface {
     /// Whether the backend has a console: then `stdio/stdin` reads its
     /// lines, and `read iso` lists the section.
     console_attached: bool,
-    /// Whether this block put the terminal in raw mode: its run's end puts
-    /// it back.
-    raised: AtomicBool,
+    /// Whether this block holds the terminal raw: its run's end lets go
+    /// (the terminal is cooked again once no block holds it).
+    holding: AtomicBool,
     env: Arc<BTreeMap<String, String>>,
     args: Arc<Vec<String>>,
     proc: Option<ProcStore>,
@@ -106,10 +113,9 @@ pub struct IsoSurface {
 impl Drop for IsoSurface {
     fn drop(&mut self) {
         // However the run ended — returned, failed, shut down or panicked
-        // (unwinding drops the namespace) — a terminal it left raw is put
-        // back.
-        if self.raised.load(Ordering::SeqCst) {
-            if let Err(error) = self.console.set_mode(TtyMode::Cooked) {
+        // (unwinding drops the namespace) — a raw hold it kept is let go.
+        if self.holding.load(Ordering::SeqCst) {
+            if let Err(error) = self.console.lower() {
                 tracing::warn!(block = %self.cell.name, %error, "the terminal was not restored");
             }
         }
@@ -419,6 +425,11 @@ fn size_revision(component: &str) -> Result<u64, Error> {
     })
 }
 
+/// What `console/tx` reads as (and the console listing holds).
+const CONSOLE_TX: &str = "write: Bytes or a string to standard output, whole";
+/// What `console/err` reads as.
+const CONSOLE_ERR: &str = "write: Bytes or a string to standard error, whole";
+
 /// What `console/tx` and `console/err` send: Bytes, or a string's UTF-8.
 fn console_bytes(value: Value, what: &str) -> Result<Vec<u8>, Error> {
     match value {
@@ -448,7 +459,7 @@ impl IsoSurface {
             log: config.log,
             console_attached: attached.is_some(),
             console: attached.unwrap_or_else(|| Arc::new(Console::null())),
-            raised: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
             stdio: config.stdio,
             env: config.env,
             args: config.args,
@@ -542,17 +553,14 @@ impl IsoSurface {
                     "ready".to_string(),
                     Value::from("read: park until rx would answer (blocking; watchable)"),
                 ),
-                (
-                    "tx".to_string(),
-                    Value::from("write: Bytes or a string to standard output, whole"),
-                ),
-                (
-                    "err".to_string(),
-                    Value::from("write: Bytes or a string to standard error, whole"),
-                ),
+                ("tx".to_string(), Value::from(CONSOLE_TX)),
+                ("err".to_string(), Value::from(CONSOLE_ERR)),
                 // Reading the terminal's state takes nothing: by value.
                 ("tty".to_string(), self.tty_node()),
             ]))),
+            // Write-only actions read as their description.
+            ["tx"] => Some(Value::from(CONSOLE_TX)),
+            ["err"] => Some(Value::from(CONSOLE_ERR)),
             ["rx", max] => {
                 let max = console_read_size(max)?;
                 self.console.try_read(max).map(Value::Bytes)
@@ -608,13 +616,24 @@ impl IsoSurface {
         Ok(())
     }
 
-    /// Put the terminal in `mode`, noting whether this block left it raw.
+    /// Raw takes this block's hold on the terminal (once), cooked lets it
+    /// go; either way the mode the holds call for is applied again, so a
+    /// terminal changed behind the console's back is put right. While
+    /// another block holds it raw, cooked from this one leaves it raw.
     fn set_tty_mode(&self, mode: TtyMode) -> Result<(), Error> {
-        self.console.set_mode(mode)?;
-        if self.console.is_tty() {
-            self.raised.store(mode == TtyMode::Raw, Ordering::SeqCst);
+        let holding = self.holding.load(Ordering::SeqCst);
+        match (mode, holding) {
+            (TtyMode::Raw, false) => {
+                self.console.raise()?;
+                self.holding.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+            (TtyMode::Cooked, true) => {
+                self.holding.store(false, Ordering::SeqCst);
+                self.console.lower()
+            }
+            _ => self.console.reassert(),
         }
-        Ok(())
     }
 
     fn value_to_text(value: &Value) -> String {
@@ -673,8 +692,8 @@ impl IsoSurface {
             // Takes input away, never parks (the network profile's rx).
             ("console/rx/{max}", true, false, false, true),
             ("console", true, false, false, false),
-            ("console/tx", false, true, false, false),
-            ("console/err", false, true, false, false),
+            ("console/tx", true, true, false, false),
+            ("console/err", true, true, false, false),
             ("console/tty", true, false, false, false),
             ("console/tty/mode", true, true, false, false),
             ("console/tty/size", true, false, false, false),
@@ -2735,6 +2754,59 @@ mod tests {
         }
         drop(iso);
         assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+    }
+
+    /// Two blocks share one terminal: it is cooked again only when the
+    /// last one holding it raw lets go, and a raw write after something
+    /// cooked the terminal behind the console's back applies raw again.
+    #[tokio::test]
+    async fn blocks_sharing_a_terminal_count_their_raw_holds() {
+        let stdio = ScriptedStdio::terminal(24, 80);
+        let (_a, first) = console_surface(&stdio);
+        let (_b, second) = console_surface(&stdio);
+        for iso in [&first, &second] {
+            iso.write(&path!("console/tty/mode"), Value::from("raw"))
+                .await
+                .unwrap();
+        }
+        // Writing raw twice holds once.
+        first
+            .write(&path!("console/tty/mode"), Value::from("raw"))
+            .await
+            .unwrap();
+        drop(first);
+        assert_eq!(
+            stdio.mode(),
+            Some(TtyMode::Raw),
+            "the second still holds it"
+        );
+        assert_eq!(
+            read_value(&second, &path!("console/tty/mode")).await,
+            Some(Value::from("raw"))
+        );
+        // Cooked behind the console's back (a host restore): the next raw
+        // write puts it right, not trusting what was applied before.
+        stdio.cook_behind_the_console();
+        assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+        second
+            .write(&path!("console/tty/mode"), Value::from("raw"))
+            .await
+            .unwrap();
+        assert_eq!(stdio.mode(), Some(TtyMode::Raw));
+        drop(second);
+        assert_eq!(stdio.mode(), Some(TtyMode::Cooked));
+    }
+
+    #[tokio::test]
+    async fn console_writes_read_as_their_descriptions() {
+        let (_cell, iso) = console_surface(&ScriptedStdio::default());
+        let Some(Value::Map(listing)) = read_value(&iso, &path!("console")).await else {
+            panic!("console listing");
+        };
+        for action in ["tx", "err"] {
+            let at = Path::parse(&format!("console/{action}")).unwrap();
+            assert_eq!(read_value(&iso, &at).await.as_ref(), listing.get(action));
+        }
     }
 
     #[tokio::test]

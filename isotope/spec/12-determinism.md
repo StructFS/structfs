@@ -205,10 +205,10 @@ The system paths carry these classes:
 | `/iso/shutdown/requested`, `/iso/shutdown/mode` | `input` |
 | `/iso/server/requests`, `…/requests/pending`, `/iso/server/cancelled` | `input` * |
 | `/iso/stdio/stdin` | `input` |
-| `/iso/console/rx/{max}`, `/iso/console/ready`, `/iso/console/tty` (and beneath it) | `input` |
+| `/iso/console/rx/{max}`, `/iso/console/ready`, `/iso/console/tty` (and beneath it, `tty/mode` writes included) | `input` |
 | `/iso/timers`, `/iso/watches` (arm and cancel acknowledgements, listings) | `input` † |
 | `/iso/stdio/stdout`, `/iso/stdio/stderr` | `effect` |
-| `/iso/console/tx`, `/iso/console/err`, `/iso/console/tty/mode` (writes) | `effect` |
+| `/iso/console/tx`, `/iso/console/err` (writes) | `effect` |
 | `/iso/log` | `effect` |
 | `/iso/shutdown/complete` | `effect` |
 | `/iso/self/interface` (writes) | `effect` |

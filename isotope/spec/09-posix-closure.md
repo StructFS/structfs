@@ -84,8 +84,10 @@ does all its I/O through its namespace.
                                   #   Never parks; consuming
 /iso/console/ready                # Read: park until rx would answer;
                                   #   {readable, eof}. Watchable
-/iso/console/tx                   # Write Bytes (or a string): stdout, whole
-/iso/console/err                  # Write Bytes (or a string): stderr, whole
+/iso/console/tx                   # Write Bytes (or a string): stdout, whole.
+                                  #   Read: its description
+/iso/console/err                  # Write Bytes (or a string): stderr, whole.
+                                  #   Read: its description
 /iso/console/tty                  # Read: {tty, mode, rows?, cols?}
 /iso/console/tty/mode             # Read/write: "raw" | "cooked"
 /iso/console/tty/size             # Read: {rows, cols, rev} (a terminal only)
@@ -108,7 +110,15 @@ terminal raw and reads bytes as typed.
   its newline has taken nothing, so a byte read meanwhile takes from the
   front. The queue is bounded; the host stops reading its stdin while it
   is full, and a line longer than the queue is answered in queue-sized
-  pieces.
+  pieces. A line read splits on `\n` only: in raw mode Enter arrives as
+  `\r`, so a raw Block reads bytes, not lines.
+- **EOF.** Input from a pipe or file ends for good at its end: every
+  later read answers EOF. A terminal's EOF (Ctrl-D in cooked mode) is
+  one-shot, as a terminal's `read(2)` returning 0 is: it sits in the
+  queue where it was typed, the next read — a byte read's empty answer or
+  a line read's end of input — consumes it, and input typed afterwards
+  reads after it. Bytes typed before it on the same line are a read (or
+  line) of their own.
 - **Who has a terminal.** Only a Block granted the host terminal
   (`stdio: host`) has one: `tty` reads `tty: true` with its size. Every
   other Block reads `{tty: false, mode: "cooked"}` and an input at EOF
@@ -121,16 +131,46 @@ terminal raw and reads bytes as typed.
   `size/changed/{rev}` without a terminal is `conflict`: its size never
   changes. A malformed `max` or `rev` (`0`, `01`, past the cap, not a
   number) is `invalid_argument`.
-- **Restoration.** A terminal a Block set raw is set cooked when the
-  Block's run ends, however it ends (returned, failed, shut down,
-  panicked); a host restores it on its own exit too.
-- **Determinism** (spec 12). `rx`, `ready` and `tty` reads are inputs,
-  recorded and replayed — a replay reads console bytes from the
-  transcript with no live stdin; `tx`, `err` and `tty/mode` writes are
-  effects. A watch on `ready` or `size/changed/{rev}` delivers its
-  `ready` event on the mailbox like any other. A seek's handoff sets the
-  live terminal to the mode the prefix last set (the replay never touched
-  it), and re-arms the prefix's console watches with the rest.
+- **What raw means.** Raw is `cfmakeraw`: no input processing — Enter
+  arrives as `\r` (no `ICRNL`), Ctrl-C as `0x03` and Ctrl-Z as `0x1a`
+  (no `ISIG`: the host sends no signal), Ctrl-D as `0x04` (no `ICANON`,
+  so no EOF), nothing is echoed; and no output processing (no `OPOST`):
+  `\n` moves down without returning the carriage, so a raw Block writes
+  `\r\n` itself. Output any other Block (or the host) writes meanwhile is
+  unprocessed too; a host writes its own diagnostics as `\r\n` while the
+  terminal is raw.
+- **A shared terminal.** Blocks granted the same terminal share it.
+  Each that writes `"raw"` holds it raw (once, however often it writes);
+  writing `"cooked"` lets its own hold go. The terminal is raw while any
+  Block holds it, and `tty/mode` reads the shared mode — so a Block's
+  `"cooked"` leaves it raw while another holds it. Every write applies
+  the mode the holds call for to the terminal again, whatever was
+  applied before.
+- **Restoration.** A Block's hold ends with its run, however it ends
+  (returned, failed, shut down, panicked); the last hold ending sets the
+  terminal cooked. A host restores it on its own exit, and on a panic
+  that ends the host — not on one a Block's run catches.
+- **Size.** `tty` reads sample the terminal's size; while a read (or
+  watch) waits on `size/changed/{rev}` the host polls it. The revision
+  counts the changes one live terminal has seen: it starts again at 0 in
+  a new process or a seek's continuation, so it is not monotonic across
+  them — `size/changed/{rev}` promises only a size whose revision
+  differs from `rev`.
+- **Determinism** (spec 12). `rx`, `ready` and `tty` reads (and
+  `tty/mode` writes, as a network connection's `options/{key}`) are
+  inputs, recorded and replayed — a replay reads console bytes from the
+  transcript with no live stdin, and never touches the terminal; `tx`
+  and `err` writes are effects. A watch on `ready` or
+  `size/changed/{rev}` delivers its `ready` event on the mailbox like any
+  other. A seek's handoff sets the live terminal to the mode the prefix
+  last set, and re-arms the prefix's console watches with the rest.
+- **Migrating from `iso/console/{stdin,stdout,stderr}`.** A guest
+  written against that earlier shape (zaqaru's kernel) moves to
+  `rx/{max}`, `tx` and `err`; there are no aliases. Its reads change
+  meaning: there an absent answer was EOF, here absent is *nothing yet*
+  and EOF is an empty `Bytes`. A guest that parked on `stdin` arms a
+  watch on `ready` instead (or reads `ready` directly) and then reads
+  `rx/{max}` until it answers absent.
 
 ### Time and timers
 

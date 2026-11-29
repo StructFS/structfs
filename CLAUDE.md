@@ -185,9 +185,11 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   is stdin as bytes, net-shaped — `rx/{max}` never parks, `ready` is
   watchable, `tx`/`err` write — plus `tty` (`mode` raw/cooked, `size`,
   watchable `size/changed/{rev}`). `stdio/stdin` lines share its one
-  bounded queue. Backends supply it via `Stdio::console` (`HostStdio`'s
-  lazy stdin pump and crossterm terminal; `ScriptedStdio::terminal` in
-  tests); a block's run, and `fw`'s exits, restore a raw terminal
+  bounded queue (a terminal's Ctrl-D is a one-shot EOF). Backends supply
+  it via `Stdio::console` (`HostStdio`'s lazy stdin pump and crossterm
+  terminal; `ScriptedStdio::terminal` in tests). Raw is held per block
+  (`Console::raise`/`lower`, counted): cooked again when the last hold
+  ends; `fw` restores on exits and process-ending panics only
 - **Page envelope**: `structfs_service::Page<T, C>` (`items`/`next`/`done`)
   for every paged read — `OwnedTail`, state snapshots and changes
 - **Isotope runtime** (`featherweight/`): blocks serve stores via the

@@ -276,10 +276,14 @@ I/O goes through `iso/stdio`, which the `fw` CLI wires to the process
 terminal. A block declaring `stdio: host` also gets the terminal itself
 at `iso/console`: its bytes (`rx/{max}`, watchable `ready`), its mode
 (`tty/mode`, raw or cooked) and size (`tty/size`, watchable
-`tty/size/changed/{rev}`, sampled every 250 ms). A block's run restores
-the cooked mode it changed, and `fw` restores it on every exit and panic
-(a process killed by a signal cannot). Other blocks read a console at
-EOF with no terminal.
+`tty/size/changed/{rev}`, polled every 250 ms only while a read or watch
+waits on it). Raw is `cfmakeraw` (Enter reads `\r`, Ctrl-C `0x03`, and
+output needs `\r\n`). Blocks sharing the terminal each hold it raw; it is
+cooked again when the last hold ends — with the block's run at the
+latest — and `fw` restores it on every exit and on a panic that ends the
+process (a process killed by a signal cannot). A terminal's Ctrl-D is a
+one-shot EOF; a pipe's end is final. Other blocks read a console at EOF
+with no terminal.
 Blocks declare their transport in
 the manifest — JSON, CBOR, and FlexBuffers are supported equivalently
 (`MultiCodec::standard()`); cross-format translation between blocks is

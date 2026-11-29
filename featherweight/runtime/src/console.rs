@@ -10,10 +10,17 @@
 //! **One input queue.** `iso/stdio/stdin` reads lines from the same queue
 //! `rx/{max}` takes bytes from, so the two never duplicate or reorder
 //! input: a line read takes everything through the next newline (or what
-//! is left at EOF), a byte read takes up to `max` bytes from the front.
-//! A line read that is still waiting for its newline has taken nothing,
-//! so a byte read meanwhile takes from the front, and the line read later
-//! answers with what remains through the newline.
+//! is left before an EOF), a byte read takes up to `max` bytes from the
+//! front. A line read that is still waiting for its newline has taken
+//! nothing, so a byte read meanwhile takes from the front, and the line
+//! read later answers with what remains through the newline.
+//!
+//! **EOF.** A console's input ends for good when its source does (a pipe
+//! or file at its end, [`Console::finish`]). A terminal's EOF (Ctrl-D in
+//! cooked mode) is one-shot instead ([`Console::push_eof`]): it sits in the
+//! queue at the point it was typed, one read (a byte read's empty answer,
+//! or a line read's end of input) consumes it, and input continues after
+//! it — as a terminal's `read(2)` returns 0 once, then reads on.
 //!
 //! The queue is bounded ([`CONSOLE_BUFFER`] bytes): the host's pump stops
 //! reading stdin while it is full, so input backs up into the terminal (or
@@ -23,9 +30,18 @@
 //! serve the bytes alone, but line reads need to look for the newline
 //! before taking anything, which a consuming stream cannot do; the queue
 //! reuses its [`Gate`] for lost-wakeup-proof readiness instead.
+//!
+//! **Raw mode is held.** Several blocks may share one terminal (every
+//! `stdio: host` block shares the host's). Each that sets it raw holds it
+//! raw ([`Console::raise`]) until it sets it cooked again or its run ends
+//! ([`Console::lower`]); the terminal is cooked again only when the last
+//! holder lets go. Every change is applied to the terminal, never skipped
+//! on what the console last applied: something outside the console (a
+//! host's own restore) may have changed it since.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::time::Duration;
 
 use structfs_core_store::{Error, Value};
 use structfs_service::handles::Gate;
@@ -36,13 +52,21 @@ pub const CONSOLE_BUFFER: usize = 64 * 1024;
 /// The most bytes one `iso/console/rx/{max}` read may ask for.
 pub const MAX_CONSOLE_READ: usize = CONSOLE_BUFFER;
 
+/// How often a terminal that reports its size ([`Terminal::size`]) is
+/// sampled while a read (or watch) waits on `tty/size/changed/{rev}`.
+/// Polling only while someone waits, rather than a SIGWINCH handler, keeps
+/// the runtime free of process-wide signal state.
+pub const SIZE_POLL: Duration = Duration::from_millis(250);
+
 /// A terminal's input mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TtyMode {
     /// The terminal's own line discipline: input arrives a line at a time,
     /// echoed, with signals and editing keys interpreted.
     Cooked,
-    /// No line discipline: every byte arrives as typed, unechoed.
+    /// No line discipline (`cfmakeraw`): every byte arrives as typed,
+    /// unechoed — Enter as `\r`, Ctrl-C as `0x03` — and output is not
+    /// processed (a newline does not return the carriage).
     Raw,
 }
 
@@ -76,21 +100,30 @@ pub struct TtySize {
     pub cols: u16,
 }
 
-/// What a console with a terminal drives: the terminal's mode. Its size is
-/// reported to the console ([`Console::resize`]) by whoever watches it.
+/// What a console with a terminal drives.
 pub trait Terminal: Send + Sync {
     /// Put the terminal in `mode`.
     fn set_mode(&self, mode: TtyMode) -> Result<(), Error>;
+
+    /// The terminal's size now, when it can be sampled: then a `tty` read
+    /// samples it, and a wait for a change polls it ([`SIZE_POLL`]).
+    /// `None` (the default) for a terminal whose changes are reported
+    /// with [`Console::resize`].
+    fn size(&self) -> Option<TtySize> {
+        None
+    }
 }
 
 /// A terminal's state as `iso/console/tty` reports it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TtyState {
-    /// The mode last set.
+    /// Raw while any holder holds it raw.
     pub mode: TtyMode,
     /// The size now.
     pub size: TtySize,
-    /// The size's revision: it counts the changes since the console began.
+    /// The size's revision: it counts the changes this console has seen.
+    /// It is this console's alone — a new process, or a seek's live
+    /// terminal, counts from 0 again.
     pub rev: u64,
 }
 
@@ -108,19 +141,72 @@ impl TtyState {
     }
 }
 
+/// The input queue. Offsets are absolute: `taken` bytes have left the
+/// front, and each one-shot EOF in `marks` sits at the offset it arrived.
 struct Input {
     bytes: VecDeque<u8>,
+    taken: u64,
+    marks: VecDeque<u64>,
     eof: bool,
+}
+
+impl Input {
+    /// A one-shot EOF is at the front.
+    fn at_mark(&self) -> bool {
+        self.marks.front() == Some(&self.taken)
+    }
+
+    /// A read would answer EOF.
+    fn at_eof(&self) -> bool {
+        self.at_mark() || (self.eof && self.bytes.is_empty())
+    }
+
+    /// The bytes before the next EOF: what one read may take.
+    fn readable(&self) -> usize {
+        match self.marks.front() {
+            Some(mark) => (mark - self.taken) as usize,
+            None => self.bytes.len(),
+        }
+    }
+
+    fn take(&mut self, count: usize) -> Vec<u8> {
+        self.taken += count as u64;
+        self.bytes.drain(..count).collect()
+    }
+
+    /// A line read would answer now.
+    fn has_line(&self, capacity: usize) -> bool {
+        self.eof
+            || !self.marks.is_empty()
+            || self.bytes.len() >= capacity
+            || self.bytes.iter().take(self.readable()).any(|b| *b == b'\n')
+    }
+}
+
+struct TtyInner {
+    size: TtySize,
+    rev: u64,
+    /// How many hold the terminal raw.
+    holders: usize,
+}
+
+impl TtyInner {
+    fn mode(&self) -> TtyMode {
+        if self.holders > 0 {
+            TtyMode::Raw
+        } else {
+            TtyMode::Cooked
+        }
+    }
 }
 
 struct Tty {
     terminal: Arc<dyn Terminal>,
-    state: Mutex<TtyState>,
+    state: Mutex<TtyInner>,
     gate: Gate,
 }
 
-/// Started on first use: what a host console does to begin reading its
-/// input, or watching its terminal's size.
+/// What a host console does on its first input read: start its pump.
 type Activation = Mutex<Option<Box<dyn FnOnce() + Send>>>;
 
 /// A console: one bounded input queue (bytes and lines alike), and the
@@ -129,23 +215,19 @@ pub struct Console {
     input: Mutex<Input>,
     /// Wakes async readers (and watches) when input arrives or ends.
     gate: Gate,
-    /// Wakes a blocking producer when room frees, and blocking line readers
-    /// when input arrives.
+    /// Wakes a blocking producer when room frees or an EOF is consumed,
+    /// and blocking line readers when input arrives.
     changed: Condvar,
     capacity: usize,
     tty: Option<Tty>,
     start_input: Activation,
-    start_tty: Activation,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Take the first `count` bytes of `bytes`.
-fn take_front(bytes: &mut VecDeque<u8>, count: usize) -> Vec<u8> {
-    bytes.drain(..count).collect()
-}
+const NO_RAW: &str = "console/tty/mode: not a terminal, so it has no raw mode";
 
 impl Console {
     /// A console with an open, empty input queue of `capacity` bytes, and
@@ -154,6 +236,8 @@ impl Console {
         Self {
             input: Mutex::new(Input {
                 bytes: VecDeque::new(),
+                taken: 0,
+                marks: VecDeque::new(),
                 eof: false,
             }),
             gate: Gate::new(),
@@ -161,15 +245,14 @@ impl Console {
             capacity: capacity.max(1),
             tty: terminal.map(|(terminal, size)| Tty {
                 terminal,
-                state: Mutex::new(TtyState {
-                    mode: TtyMode::Cooked,
+                state: Mutex::new(TtyInner {
                     size,
                     rev: 0,
+                    holders: 0,
                 }),
                 gate: Gate::new(),
             }),
             start_input: Mutex::new(None),
-            start_tty: Mutex::new(None),
         }
     }
 
@@ -188,20 +271,11 @@ impl Console {
         *lock(&self.start_input) = Some(Box::new(start));
     }
 
-    /// Run `start` the first time this console's terminal is consulted.
-    pub fn on_first_tty(&self, start: impl FnOnce() + Send + 'static) {
-        *lock(&self.start_tty) = Some(Box::new(start));
-    }
-
-    fn activate(activation: &Activation) {
-        let start = lock(activation).take();
+    fn input(&self) -> MutexGuard<'_, Input> {
+        let start = lock(&self.start_input).take();
         if let Some(start) = start {
             start();
         }
-    }
-
-    fn input(&self) -> MutexGuard<'_, Input> {
-        Self::activate(&self.start_input);
         lock(&self.input)
     }
 
@@ -220,14 +294,28 @@ impl Console {
     }
 
     /// Append `bytes` to the input, whatever the room (a scripted console's
-    /// input is not bounded; the host pump asks for [`Self::room`] first).
-    /// Ignored after [`Self::finish`].
+    /// input is not bounded; the host pump asks for room first). Ignored
+    /// after [`Self::finish`].
     pub fn push(&self, bytes: &[u8]) {
         let mut input = lock(&self.input);
         if input.eof {
             return;
         }
         input.bytes.extend(bytes);
+        drop(input);
+        self.notify_input();
+    }
+
+    /// A one-shot EOF after what has arrived so far: one read answers EOF
+    /// there, and input continues after it (a terminal's Ctrl-D). Ignored
+    /// after [`Self::finish`].
+    pub fn push_eof(&self) {
+        let mut input = lock(&self.input);
+        if input.eof {
+            return;
+        }
+        let at = input.taken + input.bytes.len() as u64;
+        input.marks.push_back(at);
         drop(input);
         self.notify_input();
     }
@@ -242,7 +330,16 @@ impl Console {
         (!input.eof).then(|| self.capacity - input.bytes.len())
     }
 
-    /// End the input: once the queue drains, reads answer EOF.
+    /// Park the calling thread until every one-shot EOF has been read (or
+    /// the input has ended).
+    pub fn wait_for_eof_read(&self) {
+        let mut input = lock(&self.input);
+        while !input.eof && !input.marks.is_empty() {
+            input = self.changed.wait(input).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    /// End the input for good: once the queue drains, reads answer EOF.
     pub fn finish(&self) {
         lock(&self.input).eof = true;
         self.notify_input();
@@ -251,24 +348,31 @@ impl Console {
     // === consumer side ===
 
     /// Take up to `max` bytes without parking: `None` when nothing has
-    /// arrived yet, an empty vector exactly at EOF.
+    /// arrived yet, an empty vector at EOF (consuming a one-shot one).
     pub fn try_read(&self, max: usize) -> Option<Vec<u8>> {
         let mut input = self.input();
-        if input.bytes.is_empty() {
+        let bytes = if input.at_mark() {
+            input.marks.pop_front();
+            Vec::new()
+        } else if input.bytes.is_empty() {
             return input.eof.then(Vec::new);
-        }
-        let count = max.min(input.bytes.len());
-        let bytes = take_front(&mut input.bytes, count);
+        } else {
+            let count = max.min(input.readable());
+            input.take(count)
+        };
         drop(input);
         self.notify_input();
         Some(bytes)
     }
 
-    /// `(readable, eof)`: the bytes a read would take now, and whether the
-    /// input has ended with nothing left.
+    /// `(readable, eof)`: the bytes a read would take now, and whether a
+    /// read would answer EOF instead.
     pub fn readiness(&self) -> (usize, bool) {
         let input = self.input();
-        (input.bytes.len(), input.eof && input.bytes.is_empty())
+        if input.at_eof() {
+            return (0, true);
+        }
+        (input.readable(), false)
     }
 
     /// Park until [`Self::try_read`] would answer (bytes or EOF), without
@@ -283,30 +387,38 @@ impl Console {
     }
 
     /// The next line without parking: `None` while no whole line has
-    /// arrived, `Some(None)` at EOF, `Some(Some(line))` otherwise — without
-    /// its LF or CRLF, invalid UTF-8 replaced. What is left at EOF is a
-    /// last line; a line as long as the queue is answered as it stands.
+    /// arrived, `Some(None)` at EOF (consuming a one-shot one),
+    /// `Some(Some(line))` otherwise — without its LF or CRLF, invalid UTF-8
+    /// replaced. What is left before an EOF is a last line; a line as long
+    /// as the queue is answered as it stands.
     pub fn try_line(&self) -> Option<Option<String>> {
         let mut input = self.input();
-        let taken = match input.bytes.iter().position(|b| *b == b'\n') {
-            Some(newline) => {
-                let mut line = take_front(&mut input.bytes, newline + 1);
-                line.pop();
-                if line.last() == Some(&b'\r') {
+        if !input.has_line(self.capacity) {
+            return None;
+        }
+        let line = if input.at_mark() {
+            input.marks.pop_front();
+            None
+        } else if input.bytes.is_empty() {
+            // Ended for good, with nothing left.
+            return Some(None);
+        } else {
+            let readable = input.readable();
+            match input.bytes.iter().take(readable).position(|b| *b == b'\n') {
+                Some(newline) => {
+                    let mut line = input.take(newline + 1);
                     line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    Some(line)
                 }
-                line
+                None => Some(input.take(readable)),
             }
-            None if input.bytes.is_empty() && input.eof => return Some(None),
-            None if input.eof || input.bytes.len() >= self.capacity => {
-                let count = input.bytes.len();
-                take_front(&mut input.bytes, count)
-            }
-            None => return None,
         };
         drop(input);
         self.notify_input();
-        Some(Some(String::from_utf8_lossy(&taken).into_owned()))
+        Some(line.map(|line| String::from_utf8_lossy(&line).into_owned()))
     }
 
     /// Park until a line (or EOF) is available, and take it.
@@ -323,9 +435,7 @@ impl Console {
             let input = lock(&self.input);
             // Re-checked under the lock the producer notifies under, so a
             // line arriving between the check and the wait is not missed.
-            let whole =
-                input.eof || input.bytes.contains(&b'\n') || input.bytes.len() >= self.capacity;
-            if !whole {
+            if !input.has_line(self.capacity) {
                 drop(self.changed.wait(input).unwrap_or_else(|e| e.into_inner()));
             }
         }
@@ -333,44 +443,83 @@ impl Console {
 
     // === the terminal ===
 
-    fn tty_part(&self) -> Option<&Tty> {
-        let tty = self.tty.as_ref()?;
-        Self::activate(&self.start_tty);
-        Some(tty)
-    }
-
     /// Whether this console has a terminal.
     pub fn is_tty(&self) -> bool {
         self.tty.is_some()
     }
 
-    /// The terminal's state; `None` when there is no terminal.
+    /// Sample a terminal that reports its size; whether it does.
+    fn sample(&self, tty: &Tty) -> bool {
+        match tty.terminal.size() {
+            Some(size) => {
+                self.resize(size);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn state_of(tty: &Tty) -> TtyState {
+        let state = lock(&tty.state);
+        TtyState {
+            mode: state.mode(),
+            size: state.size,
+            rev: state.rev,
+        }
+    }
+
+    /// The terminal's state, its size sampled now where it can be; `None`
+    /// when there is no terminal.
     pub fn tty(&self) -> Option<TtyState> {
-        self.tty_part().map(|tty| *lock(&tty.state))
+        let tty = self.tty.as_ref()?;
+        self.sample(tty);
+        Some(Self::state_of(tty))
     }
 
-    /// The mode now: always cooked without a terminal.
+    /// The mode now: raw while anything holds it raw; always cooked
+    /// without a terminal.
     pub fn mode(&self) -> TtyMode {
-        self.tty().map_or(TtyMode::Cooked, |state| state.mode)
+        self.tty
+            .as_ref()
+            .map_or(TtyMode::Cooked, |tty| lock(&tty.state).mode())
     }
 
-    /// Put the terminal in `mode`. Without a terminal, cooked is what the
-    /// console already is (`Ok`), and raw is a `Conflict`.
-    pub fn set_mode(&self, mode: TtyMode) -> Result<(), Error> {
-        let Some(tty) = self.tty_part() else {
-            return match mode {
-                TtyMode::Cooked => Ok(()),
-                TtyMode::Raw => Err(Error::conflict(
-                    "console/tty/mode: not a terminal, so it has no raw mode",
-                )),
-            };
-        };
+    /// Hold the terminal raw (applying raw to it, whatever was applied
+    /// before). Without a terminal: `Conflict`.
+    pub fn raise(&self) -> Result<(), Error> {
+        let tty = self.tty.as_ref().ok_or_else(|| Error::conflict(NO_RAW))?;
         let mut state = lock(&tty.state);
-        if state.mode != mode {
-            tty.terminal.set_mode(mode)?;
-            state.mode = mode;
+        tty.terminal.set_mode(TtyMode::Raw)?;
+        state.holders += 1;
+        Ok(())
+    }
+
+    /// Let go of one hold; the last to let go applies cooked. Nothing to
+    /// do without a terminal.
+    pub fn lower(&self) -> Result<(), Error> {
+        let Some(tty) = &self.tty else { return Ok(()) };
+        let mut state = lock(&tty.state);
+        state.holders = state.holders.saturating_sub(1);
+        if state.holders == 0 {
+            tty.terminal.set_mode(TtyMode::Cooked)?;
         }
         Ok(())
+    }
+
+    /// Apply the mode the holds call for again — raw while held, cooked
+    /// otherwise — whatever the terminal is now.
+    pub fn reassert(&self) -> Result<(), Error> {
+        let Some(tty) = &self.tty else { return Ok(()) };
+        let state = lock(&tty.state);
+        tty.terminal.set_mode(state.mode())
+    }
+
+    /// Forget every hold, applying nothing: the terminal was restored
+    /// outside the console ([`restore_host_terminal`]).
+    pub fn forget_holds(&self) {
+        if let Some(tty) = &self.tty {
+            lock(&tty.state).holders = 0;
+        }
     }
 
     /// The terminal is now `size`: a different size takes the next
@@ -388,51 +537,71 @@ impl Console {
     }
 
     /// Park until the size's revision differs from `rev`; the state then.
-    /// Without a terminal the size never changes: a `Conflict`.
+    /// A terminal that reports its size is polled meanwhile (and only
+    /// meanwhile). Without a terminal the size never changes: a
+    /// `Conflict`.
     pub async fn size_changed(&self, rev: u64) -> Result<TtyState, Error> {
-        let Some(tty) = self.tty_part() else {
+        let Some(tty) = &self.tty else {
             return Err(Error::conflict(
                 "console/tty/size/changed: not a terminal, so its size never changes",
             ));
         };
-        Ok(tty
-            .gate
-            .wait_until(|| {
-                let state = *lock(&tty.state);
-                (state.rev != rev).then_some(state)
-            })
-            .await)
+        loop {
+            let polled = self.sample(tty);
+            let state = Self::state_of(tty);
+            if state.rev != rev {
+                return Ok(state);
+            }
+            let changed = tty
+                .gate
+                .wait_until(|| (lock(&tty.state).rev != rev).then_some(()));
+            if polled {
+                tokio::select! {
+                    _ = changed => {}
+                    _ = tokio::time::sleep(SIZE_POLL) => {}
+                }
+            } else {
+                changed.await;
+            }
+        }
     }
 }
+
+static HOST: OnceLock<Arc<Console>> = OnceLock::new();
 
 /// The host process's terminal: the console every `stdio: host` block
 /// shares, its stdin pumped into the queue by one thread started on the
 /// first input read.
 pub(crate) fn host_console() -> Arc<Console> {
-    static HOST: std::sync::OnceLock<Arc<Console>> = std::sync::OnceLock::new();
     HOST.get_or_init(|| {
         let console = Arc::new(Console::new(CONSOLE_BUFFER, host::terminal()));
         let pumped = console.clone();
         console.on_first_input(move || {
+            let terminal = host::stdin_is_terminal();
             let _ = std::thread::Builder::new()
                 .name("fw-stdin".into())
-                .spawn(move || pump(&pumped, &mut std::io::stdin()));
+                .spawn(move || pump(&pumped, &mut std::io::stdin(), terminal));
         });
-        let watched = console.clone();
-        console.on_first_tty(move || host::watch_size(watched));
         console
     })
     .clone()
 }
 
-/// Read `source` into `console` until EOF (or a read error), never holding
-/// more than the queue's room: while the queue is full, nothing is read.
-fn pump(console: &Console, source: &mut impl std::io::Read) {
+/// Read `source` into `console`, never holding more than the queue's room:
+/// while the queue is full, nothing is read. A source that is a terminal
+/// reads 0 for each EOF typed and then reads on, so each is a one-shot EOF
+/// (and the pump waits for it to be read before reading again); any other
+/// source's EOF, or a read error, ends the input.
+fn pump(console: &Console, source: &mut impl std::io::Read, terminal: bool) {
     let mut buf = vec![0u8; 4096];
     // Ended by someone else: nothing more is wanted.
     while let Some(room) = console.wait_for_room() {
         let want = room.min(buf.len());
         match source.read(&mut buf[..want]) {
+            Ok(0) if terminal => {
+                console.push_eof();
+                console.wait_for_eof_read();
+            }
             Ok(0) => break,
             Ok(n) => console.push(&buf[..n]),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -442,11 +611,43 @@ fn pump(console: &Console, source: &mut impl std::io::Read) {
     console.finish();
 }
 
-/// Put the host terminal back in cooked mode if anything left it raw. The
-/// `fw` CLI calls this on every exit path and from its panic hook; blocks
-/// restore it themselves when their run ends.
+/// Put the host terminal back in cooked mode if anything left it raw, and
+/// let the host console forget its holds. The `fw` CLI calls this on every
+/// exit path; blocks restore it themselves when their run ends.
 pub fn restore_host_terminal() {
     host::restore();
+    if let Some(console) = HOST.get() {
+        console.forget_holds();
+    }
+}
+
+/// Whether a block holds the host terminal raw: then output the host
+/// writes itself (its log lines) must end in `\r\n`, as nothing adds the
+/// carriage return.
+pub fn host_terminal_is_raw() -> bool {
+    HOST.get()
+        .is_some_and(|console| console.mode() == TtyMode::Raw)
+}
+
+/// Whether a panic on the thread named `thread` ends the process: only the
+/// main thread's. The runtime catches panics in blocks (tokio tasks, the
+/// blocking pool, wasm traps), and those blocks restore the terminal
+/// themselves when their runs end.
+pub fn panic_ends_process(thread: Option<&str>) -> bool {
+    thread == Some("main")
+}
+
+/// Install a panic hook that restores the host terminal before reporting a
+/// panic that ends the process ([`panic_ends_process`]), so the report
+/// lands in a cooked terminal; other panics are reported as before.
+pub fn restore_host_terminal_on_fatal_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if panic_ends_process(std::thread::current().name()) {
+            restore_host_terminal();
+        }
+        report(info);
+    }));
 }
 
 #[cfg(unix)]
@@ -456,12 +657,7 @@ mod host {
 
     use structfs_core_store::Error;
 
-    use super::{Console, Terminal, TtyMode, TtySize};
-
-    /// How often the host terminal's size is sampled while a block watches
-    /// it: polling, rather than a SIGWINCH handler, keeps the runtime free
-    /// of process-wide signal state.
-    const SIZE_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+    use super::{Terminal, TtyMode, TtySize};
 
     struct HostTerminal;
 
@@ -473,6 +669,10 @@ mod host {
             }
             .map_err(|e| Error::store("iso", "console/tty/mode", e.to_string()))
         }
+
+        fn size(&self) -> Option<TtySize> {
+            size()
+        }
     }
 
     fn size() -> Option<TtySize> {
@@ -482,26 +682,17 @@ mod host {
             .map(|(cols, rows)| TtySize { rows, cols })
     }
 
+    pub(super) fn stdin_is_terminal() -> bool {
+        std::io::stdin().is_terminal()
+    }
+
     /// The host terminal, when stdin is one.
     pub(super) fn terminal() -> Option<(Arc<dyn Terminal>, TtySize)> {
-        if !std::io::stdin().is_terminal() {
+        if !stdin_is_terminal() {
             return None;
         }
         let size = size().unwrap_or(TtySize { rows: 24, cols: 80 });
         Some((Arc::new(HostTerminal), size))
-    }
-
-    /// Sample the terminal's size from a background thread, reporting each
-    /// change to `console`.
-    pub(super) fn watch_size(console: Arc<Console>) {
-        let _ = std::thread::Builder::new()
-            .name("fw-winsize".into())
-            .spawn(move || loop {
-                std::thread::sleep(SIZE_POLL);
-                if let Some(size) = size() {
-                    console.resize(size);
-                }
-            });
     }
 
     pub(super) fn restore() {
@@ -515,27 +706,44 @@ mod host {
 mod host {
     use std::sync::Arc;
 
-    use super::{Console, Terminal, TtySize};
+    use super::{Terminal, TtySize};
 
     /// No terminal control off unix: a host console is never a tty.
     pub(super) fn terminal() -> Option<(Arc<dyn Terminal>, TtySize)> {
         None
     }
 
-    pub(super) fn watch_size(_console: Arc<Console>) {}
+    pub(super) fn stdin_is_terminal() -> bool {
+        false
+    }
 
     pub(super) fn restore() {}
 }
 
-/// A scripted terminal: records the mode it is put in.
+/// A scripted terminal: records the mode it is put in, and (optionally)
+/// reports a size to sample.
 pub(crate) struct ScriptedTerminal {
     pub(crate) mode: Mutex<TtyMode>,
+    pub(crate) size: Mutex<Option<TtySize>>,
+}
+
+impl ScriptedTerminal {
+    pub(crate) fn new() -> Self {
+        Self {
+            mode: Mutex::new(TtyMode::Cooked),
+            size: Mutex::new(None),
+        }
+    }
 }
 
 impl Terminal for ScriptedTerminal {
     fn set_mode(&self, mode: TtyMode) -> Result<(), Error> {
         *lock(&self.mode) = mode;
         Ok(())
+    }
+
+    fn size(&self) -> Option<TtySize> {
+        *lock(&self.size)
     }
 }
 
@@ -560,10 +768,38 @@ mod tests {
         console.finish();
         // Ignored once ended.
         console.push(b"more");
+        console.push_eof();
         assert_eq!(console.try_line(), Some(Some("last".to_string())));
         assert_eq!(console.try_line(), Some(None));
         assert_eq!(console.try_read(1), Some(Vec::new()));
         assert_eq!(console.readiness(), (0, true));
+    }
+
+    #[test]
+    fn a_one_shot_eof_is_read_once_where_it_was_typed() {
+        let console = Console::new(64, None);
+        console.push(b"ab");
+        console.push_eof();
+        console.push(b"cd\n");
+        console.push_eof();
+        console.push_eof();
+        // Bytes stop at the EOF; the EOF is one empty read; input goes on.
+        assert_eq!(console.readiness(), (2, false));
+        assert_eq!(console.try_read(8), Some(b"ab".to_vec()));
+        assert_eq!(console.readiness(), (0, true));
+        assert_eq!(console.try_read(8), Some(Vec::new()));
+        assert_eq!(console.try_line(), Some(Some("cd".to_string())));
+        // Two EOFs typed are two reads' worth, by bytes or lines alike.
+        assert_eq!(console.try_line(), Some(None));
+        assert_eq!(console.try_read(8), Some(Vec::new()));
+        assert_eq!(console.try_read(8), None);
+        // A partial line before an EOF is a line of its own.
+        console.push(b"xy");
+        assert_eq!(console.try_line(), None);
+        console.push_eof();
+        assert_eq!(console.read_line_blocking().as_deref(), Some("xy"));
+        assert_eq!(console.read_line_blocking(), None);
+        assert_eq!(console.try_line(), None);
     }
 
     #[test]
@@ -584,12 +820,15 @@ mod tests {
         assert!(!console.is_tty());
         assert_eq!(console.tty(), None);
         assert_eq!(console.mode(), TtyMode::Cooked);
-        console.set_mode(TtyMode::Cooked).unwrap();
-        let err = console.set_mode(TtyMode::Raw).unwrap_err();
+        console.lower().unwrap();
+        console.reassert().unwrap();
+        console.forget_holds();
+        let err = console.raise().unwrap_err();
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
         // Without a terminal, a resize is ignored.
         console.resize(TtySize { rows: 1, cols: 1 });
         restore_host_terminal();
+        assert!(!host_terminal_is_raw());
     }
 
     #[tokio::test]
@@ -609,6 +848,15 @@ mod tests {
             tokio::spawn(async move { console.ready().await })
         };
         tokio::task::yield_now().await;
+        console.push_eof();
+        assert_eq!(waiter.await.unwrap(), (0, true));
+        assert_eq!(console.try_read(8), Some(Vec::new()));
+        let waiter = {
+            let console = console.clone();
+            tokio::spawn(async move { console.ready().await })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "the one-shot EOF was read");
         console.finish();
         assert_eq!(waiter.await.unwrap(), (0, true));
     }
@@ -636,7 +884,11 @@ mod tests {
         let pumping = {
             let console = console.clone();
             std::thread::spawn(move || {
-                pump(&console, &mut std::io::Cursor::new(b"abcdefgh".to_vec()))
+                pump(
+                    &console,
+                    &mut std::io::Cursor::new(b"abcdefgh".to_vec()),
+                    false,
+                )
             })
         };
         let mut taken = Vec::new();
@@ -652,6 +904,54 @@ mod tests {
         pumping.join().unwrap();
         assert_eq!(taken, b"abcdefgh");
         assert_eq!(console.try_read(3), Some(Vec::new()));
+    }
+
+    /// A terminal's reads: a line, an EOF (Ctrl-D), another line, EOF, and
+    /// then a failure (the terminal went away).
+    struct Typed(Vec<&'static [u8]>);
+
+    impl std::io::Read for Typed {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            let chunk = self.0.remove(0);
+            buf[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    #[test]
+    fn a_terminals_eof_is_one_shot_and_the_pump_reads_on() {
+        let console = Arc::new(Console::new(64, None));
+        let pumping = {
+            let console = console.clone();
+            std::thread::spawn(move || {
+                pump(
+                    &console,
+                    &mut Typed(vec![b"one\n", b"", b"two\n", b""]),
+                    true,
+                )
+            })
+        };
+        let mut lines = Vec::new();
+        while lines.len() < 5 {
+            lines.push(console.read_line_blocking());
+        }
+        pumping.join().unwrap();
+        assert_eq!(
+            lines,
+            [
+                Some("one".to_string()),
+                None,
+                Some("two".to_string()),
+                None,
+                // The read error ended it for good.
+                None,
+            ]
+        );
+        assert_eq!(console.try_read(1), Some(Vec::new()));
+        assert_eq!(console.try_read(1), Some(Vec::new()));
     }
 
     /// A source that is interrupted once, then fails.
@@ -671,31 +971,31 @@ mod tests {
     fn a_read_error_ends_the_input_and_an_interruption_does_not() {
         let console = Console::new(4, None);
         let mut source = Flaky(0);
-        pump(&console, &mut source);
+        pump(&console, &mut source, false);
         assert_eq!(source.0, 2);
         assert_eq!(console.try_read(1), Some(Vec::new()));
         // An ended queue wants nothing more.
         assert_eq!(console.wait_for_room(), None);
-        pump(&console, &mut std::io::Cursor::new(b"late".to_vec()));
+        console.wait_for_eof_read();
+        pump(&console, &mut std::io::Cursor::new(b"late".to_vec()), false);
         assert_eq!(console.try_read(4), Some(Vec::new()));
+    }
+
+    fn scripted(rows: u16, cols: u16) -> (Arc<ScriptedTerminal>, Arc<Console>) {
+        let terminal = Arc::new(ScriptedTerminal::new());
+        let console = Arc::new(Console::new(
+            8,
+            Some((terminal.clone(), TtySize { rows, cols })),
+        ));
+        (terminal, console)
     }
 
     #[tokio::test]
     async fn a_terminal_reports_its_mode_and_size_changes() {
-        let terminal = Arc::new(ScriptedTerminal {
-            mode: Mutex::new(TtyMode::Cooked),
-        });
-        let console = Arc::new(Console::new(
-            8,
-            Some((terminal.clone(), TtySize { rows: 24, cols: 80 })),
-        ));
-        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = started.clone();
-        console.on_first_tty(move || flag.store(true, std::sync::atomic::Ordering::SeqCst));
+        let (terminal, console) = scripted(24, 80);
         let state = console.tty().unwrap();
-        assert!(started.load(std::sync::atomic::Ordering::SeqCst));
         assert_eq!((state.mode, state.rev), (TtyMode::Cooked, 0));
-        console.set_mode(TtyMode::Raw).unwrap();
+        console.raise().unwrap();
         assert_eq!(*terminal.mode.lock().unwrap(), TtyMode::Raw);
         assert_eq!(console.mode(), TtyMode::Raw);
         let waiter = {
@@ -724,6 +1024,83 @@ mod tests {
         assert_eq!(console.size_changed(0).await.unwrap().rev, 1);
         let err = Console::null().size_changed(0).await.unwrap_err();
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
+    }
+
+    /// A terminal that reports its size is sampled on a `tty` read and
+    /// polled only while a change is awaited.
+    #[tokio::test]
+    async fn a_sampled_terminal_is_polled_only_while_a_change_is_awaited() {
+        let (terminal, console) = scripted(24, 80);
+        *terminal.size.lock().unwrap() = Some(TtySize { rows: 30, cols: 80 });
+        // Sampled at the read, not at creation.
+        let state = console.tty().unwrap();
+        assert_eq!((state.size.rows, state.rev), (30, 1));
+        let waiter = {
+            let console = console.clone();
+            tokio::spawn(async move { console.size_changed(1).await })
+        };
+        tokio::time::sleep(SIZE_POLL + SIZE_POLL / 2).await;
+        assert!(!waiter.is_finished());
+        *terminal.size.lock().unwrap() = Some(TtySize { rows: 31, cols: 80 });
+        // Seen by the next poll, with no resize reported.
+        let changed = tokio::time::timeout(SIZE_POLL * 8, waiter)
+            .await
+            .expect("polled")
+            .unwrap()
+            .unwrap();
+        assert_eq!((changed.size.rows, changed.rev), (31, 2));
+    }
+
+    /// Holds are counted: the terminal is cooked only when the last holder
+    /// lets go, and every change is applied — a terminal restored behind
+    /// the console's back is raised again by the next raise.
+    #[test]
+    fn raw_holds_are_counted_and_always_applied() {
+        let (terminal, console) = scripted(24, 80);
+        let mode = || *terminal.mode.lock().unwrap();
+        console.raise().unwrap();
+        console.raise().unwrap();
+        console.lower().unwrap();
+        assert_eq!((mode(), console.mode()), (TtyMode::Raw, TtyMode::Raw));
+        // Restored outside the console: its holds still say raw.
+        *terminal.mode.lock().unwrap() = TtyMode::Cooked;
+        console.reassert().unwrap();
+        assert_eq!(mode(), TtyMode::Raw);
+        *terminal.mode.lock().unwrap() = TtyMode::Cooked;
+        console.raise().unwrap();
+        assert_eq!(mode(), TtyMode::Raw);
+        console.lower().unwrap();
+        console.lower().unwrap();
+        assert_eq!((mode(), console.mode()), (TtyMode::Cooked, TtyMode::Cooked));
+        // Letting go more than was held applies cooked again, harmlessly.
+        console.lower().unwrap();
+        assert_eq!(mode(), TtyMode::Cooked);
+        // Forgotten holds (a host restore) leave it cooked, then raisable.
+        console.raise().unwrap();
+        console.forget_holds();
+        assert_eq!(console.mode(), TtyMode::Cooked);
+        console.raise().unwrap();
+        assert_eq!(mode(), TtyMode::Raw);
+    }
+
+    #[test]
+    fn only_the_main_threads_panic_ends_the_process() {
+        assert!(panic_ends_process(Some("main")));
+        assert!(!panic_ends_process(Some("tokio-runtime-worker")));
+        assert!(!panic_ends_process(None));
+    }
+
+    /// The hook restores nothing for a panic the caller catches.
+    #[test]
+    fn the_panic_hook_passes_caught_panics_through() {
+        restore_host_terminal_on_fatal_panic();
+        let caught = std::thread::Builder::new()
+            .name("block".into())
+            .spawn(|| std::panic::catch_unwind(|| panic!("caught")).is_err())
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(caught);
     }
 
     #[test]
