@@ -2130,7 +2130,7 @@ class FabricBackend implements Backend {
     else if (tcpTaken(host, port)) throw conflict(`port ${port} is taken`);
     const listener = new Listener(
       endpointText({ host: addr, port }),
-      request.port !== 0 && host.published(port),
+      host.published(port),
       backlog,
     );
     host.tcp.set(port, listener);

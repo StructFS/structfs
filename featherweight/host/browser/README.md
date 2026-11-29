@@ -143,7 +143,7 @@ const web = await WorkerHost.start({
 // the published address; the block accepts on its listener for port 80.
 await network.whenListening(8080);
 const conn = await network.connect(8080); // {readable, writable, local, remote, close}
-// ... and always end it: conn.close() (or abort its writable).
+// ... and always end it: await conn.close() (or conn.reset()).
 ```
 
 For simplicity the network can also live on the main thread: pass a
@@ -211,8 +211,7 @@ overridden by the network's `limits` and then each grant's (fields of
   network worker over a MessagePort) and answered, as tagged Value JSON
   framed in a `byte-ring.ts` ring, by `NetServer`; the worker parks on the
   ring, so a `ready` read parks exactly as long as natively and nothing
-  else parks. The park is bounded: an answer, or the server's notice that
-  the read is a `ready` wait, must come within 30 s; a server that fails
+  else parks. The park is bounded (below); a server that fails
   frames an error, and a closed channel (the view released) reads
   `overloaded` "store temporarily unavailable" — a guest never waits on a
   lost server. Watch firings go into the mailbox channel. A stopped
@@ -230,25 +229,31 @@ overridden by the network's `limits` and then each grant's (fields of
   the switch: with a live X still running on the same network its view is
   refused (`conflict`, "the switch already has an endpoint 'X'") — stop
   the live X first, or seek on a network of its own.
-- **Remote page connections** cross from the network worker as
-  transferred WHATWG streams where the platform transfers them (Chromium,
-  Firefox, Node; Safari, as of this writing, does not), otherwise over a
-  MessagePort, one chunk per pull and an acknowledgement per write, so
-  backpressure holds either way. `close()` and `reset()` reach the
-  network worker's end directly, whoever holds the streams' locks; bytes
-  still in flight on `writable` when `close()` is called may be dropped —
-  close `writable` first to deliver everything. If the network worker
-  dies, every pending call is refused and every block's channel is closed
-  (its guest reads `unavailable`).
+- **Remote page connections** cross from the network worker over one
+  MessagePort each, in order: one chunk per pull, and a write
+  acknowledged once the block's receive buffer took it — so a remote
+  `write()` resolves exactly when a local one would. `close()` (a
+  Promise, local and remote alike) comes in band after every write: every
+  byte whose write resolved is delivered, the block reads EOF, receive
+  ends, and it resolves; `reset()` is immediate. Both work whoever holds
+  the streams' locks. Nothing depends on transferable streams, so every
+  platform behaves alike. If the network worker dies, every pending call
+  is refused, live connections' streams error, and every block's channel
+  is closed (its guest reads `unavailable`).
 - **Names** are addressed as natively: a key that is not a plain path
   component is reached at its Namecode spelling (`namecode.ts`, a port of
   the `namecode` crate and `PathComponent::encode`/`key_of`, pinned by
   `namecode-parity.json`) — `meta`'s template keys, `docs/paths`, and
   names like `db.internal` in `resolve/{name}`.
-- **The bounded park** is configurable: `network.answerMs` on
-  `WorkerHost.start` (30 s by default). A timeout answers `overloaded`
-  for that operation alone; its late answer, matched by sequence number,
-  is discarded. Only a closed channel makes every later operation
+- **The bounded park is exactly once**: each operation is claimed
+  through a shared word — the server marks it running before it executes
+  anything, and a client whose answer has not come within
+  `network.answerMs` (on `WorkerHost.start`, 30 s by default) marks it
+  abandoned. An abandoned operation never runs and answers `overloaded`
+  having done nothing (no duplicated `tx`, no orphan listener, no lost
+  `rx`); one the server already started (a parked `ready` read) is waited
+  for however long it takes. Answers carry sequence numbers, so nothing
+  stale is read. Only a closed channel makes every later operation
   unavailable.
 - **Bytes need a byte-capable codec**: `rx` answers Bytes, which plain
   JSON cannot carry (a codec `unsupported_value`, as natively); a

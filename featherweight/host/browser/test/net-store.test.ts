@@ -109,10 +109,22 @@ interface Step {
   data?: string;
   id?: string;
   field?: string;
-  guest?: number;
+  /// A guest port, or a symbolic host port (`$P1`).
+  guest?: string;
   repeat?: number;
   kind_only?: boolean;
 }
+
+/// The scenario's symbolic host ports (`$P1`, `$P2`): the native run
+/// picks free ones; this host binds nothing real, so fixed ones serve.
+const PORTS: [string, string][] = [
+  ["$P1", "47913"],
+  ["$P2", "47914"],
+];
+const substitute = (text: string): string =>
+  PORTS.reduce((out, [symbol, port]) => out.replaceAll(symbol, port), text);
+const symbolize = (line: string): string =>
+  PORTS.reduce((out, [symbol, port]) => out.replaceAll(`:${port}\\"`, `:${symbol}\\"`), line);
 
 /// The host address the page reaches a published guest port at, here.
 const pageAddress = (guest: number): string => `127.0.0.1:${18_000 + guest}`;
@@ -157,7 +169,7 @@ test("the port answers the crate's scenarios: waits, teardown, exhaustion, fw's 
               const now = view.now(step.path ?? "");
               answer = "parked" in now ? "pending" : now.value === undefined ? "absent" : { found: encodeValueJson(now.value) };
             } else {
-              answer = { wrote: view.write(step.path ?? "", decode(step.data ?? "null")) };
+              answer = { wrote: view.write(step.path ?? "", decode(substitute(step.data ?? "null"))) };
             }
           } catch (error) {
             answer = failed(error);
@@ -206,11 +218,12 @@ test("the port answers the crate's scenarios: waits, teardown, exhaustion, fw's 
       case "host-connect":
         try {
           const passThrough = header.fw.blocks.some((b) => b.name === step.view && b.allow_unpublished === true);
+          const guest = substitute(step.guest ?? "0");
           const to =
-            step.guest === 80 && step.view === "api"
+            guest === "80" && step.view === "api"
               ? pageAddress(80)
               : passThrough
-                ? `127.0.0.1:${step.guest ?? 0}`
+                ? `127.0.0.1:${guest}`
                 : pageAddress(9999);
           pages.set(step.id ?? "", fw.connect(to));
           answer = "connected";
@@ -228,7 +241,7 @@ test("the port answers the crate's scenarios: waits, teardown, exhaustion, fw's 
     }
     const line: Record<string, unknown> = { ...step, answer };
     delete line["data"];
-    assert.equal(canonicalText(line), expected[index], `step ${index}: ${JSON.stringify(step)}`);
+    assert.equal(symbolize(canonicalText(line)), expected[index], `step ${index}: ${JSON.stringify(step)}`);
   }
 });
 

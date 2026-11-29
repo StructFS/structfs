@@ -10,6 +10,7 @@
 
 import { ByteRing, createRing } from "./byte-ring.ts";
 import { ChannelSender, createChannel } from "./channel.ts";
+import { createClaim } from "./net-client.ts";
 import { BrowserNetwork, NetServer, type NetRequest, type NetworkGrant } from "./net-grant.ts";
 import type { RemoteNetwork } from "./net-worker.ts";
 import type { LineFormat } from "./transcript.ts";
@@ -152,6 +153,7 @@ export class WorkerHost {
     host.nextId = 0;
     const block = options.block ?? options.determinism?.block;
     let netRing: SharedArrayBuffer | undefined;
+    let netClaim: SharedArrayBuffer | undefined;
     // A remote network (a network worker) is attached asynchronously,
     // before the guest's worker is told to start.
     let attaching: Promise<{ postMessage(message: unknown): void } | undefined> = Promise.resolve(undefined);
@@ -166,10 +168,12 @@ export class WorkerHost {
       const grant = options.network.grant ?? {};
       const network = options.network.network;
       netRing = createRing();
+      netClaim = createClaim();
       const ring = netRing;
+      const claim = netClaim;
       if (network instanceof BrowserNetwork) {
         const view = network.view(name, grant);
-        const server = new NetServer(view, new ByteRing(ring), (event) => host.sender.send(event));
+        const server = new NetServer(view, new ByteRing(ring), (event) => host.sender.send(event), claim);
         host.net = { handle: (request) => server.handle(request), release: () => {
           server.close();
           network.drop(name);
@@ -184,7 +188,7 @@ export class WorkerHost {
           // is gone): it reads unavailable.
           new ByteRing(ring).close();
         } };
-        attaching = network.attach(name, grant, ring, (event) => host.sender.send(event)).then((attached) => {
+        attaching = network.attach(name, grant, ring, (event) => host.sender.send(event), claim).then((attached) => {
           detach = attached.detach;
           if (released) attached.detach();
           return attached.port;
@@ -273,6 +277,7 @@ export class WorkerHost {
     };
     if (block !== undefined) init.block = block;
     if (netRing !== undefined) init.net = netRing;
+    if (netClaim !== undefined) init.netClaim = netClaim;
     if (netRing !== undefined && options.network?.answerMs !== undefined) {
       init.netAnswerMs = options.network.answerMs;
     }

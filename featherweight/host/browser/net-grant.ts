@@ -40,6 +40,7 @@
 
 import { ByteRing } from "./byte-ring.ts";
 import { errorKinds } from "./errors.ts";
+import { claimToRun } from "./net-client.ts";
 import { ResumeView } from "./net-resume.ts";
 import { BLOCK_LIMITS, LIMITS } from "./net-schema.ts";
 import {
@@ -276,8 +277,12 @@ export class GrantedView implements NetView {
       // listener closed again, when another block holds an overlapping
       // address (as an edge's bind fails `Address already in use`).
       const opened = this.endpoint.write(path, value);
+      // The port the switch validated and bound — the one it chose, for a
+      // port-0 listen, which (as natively, where the union passes the
+      // chosen port on) the page reaches too when it may.
+      const local = this.endpoint.read(`${opened}/local`);
+      const port = typeof local === "string" ? parseEndpoint(local).port : 0;
       const request = value as Record<string, StoreValue>;
-      const port = typeof request["port"] === "number" ? request["port"] : 0;
       try {
         const binding = port === 0 ? undefined : this.hostBinding(port, request["addr"]);
         if (binding !== undefined) {
@@ -357,8 +362,10 @@ export interface PageConnection {
   /// The block's side, `{block}:{port}`; the page's, `127.0.0.1:{port}`.
   readonly local: string;
   readonly remote: string;
-  /// End both directions gracefully (the block drains, then reads EOF).
-  close(): void;
+  /// End both directions gracefully: writes stop, every write that
+  /// resolved is delivered (the block drains it, then reads EOF), then
+  /// receive ends. Resolves once the network side has done so.
+  close(): Promise<void>;
   /// End both directions at once: the block's side reads `reset`.
   reset(): void;
 }
@@ -608,6 +615,7 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
     close: () => {
       end();
       duplex.finish();
+      return Promise.resolve();
     },
     reset: () => {
       end();
@@ -665,9 +673,6 @@ const errorAnswer = (error: unknown): Record<string, StoreValue> => {
   return { error: { code, detail, message } };
 };
 
-/// The frame a parked read sends first, so the worker knows the wait is
-/// the profile's (unbounded) and not a lost server.
-const parkedFrame = (seq: number): Uint8Array => frame({ parked: true }, seq);
 
 /// Serves one block's worker from its view: each operation answered into
 /// `ring` (in order: the worker asks one at a time), watches fired into
@@ -681,11 +686,14 @@ export class NetServer {
   private readonly watches = new Map<number, AbortController>();
   private queue: Promise<void> = Promise.resolve();
   private closed = false;
+  /// The channel's claim word (net-client.ts `createClaim`).
+  private readonly claim: SharedArrayBuffer | undefined;
 
-  constructor(view: NetView, ring: ByteRing, deliver: (event: unknown) => void) {
+  constructor(view: NetView, ring: ByteRing, deliver: (event: unknown) => void, claim?: SharedArrayBuffer) {
     this.view = view;
     this.ring = ring;
     this.deliver = deliver;
+    this.claim = claim;
   }
 
   handle(request: NetRequest): void {
@@ -735,6 +743,9 @@ export class NetServer {
   private async answer(request: Extract<NetRequest, { type: "net" }>): Promise<void> {
     let answer: Record<string, StoreValue>;
     const { seq } = request;
+    // Claimed before anything runs: an operation its client gave up on
+    // (abandoned), or one superseded, is never executed.
+    if (this.claim !== undefined && !claimToRun(this.claim, seq)) return;
     try {
       if (request.op === "resume") {
         if (this.view instanceof ResumeView) this.view.resume();
@@ -743,7 +754,6 @@ export class NetServer {
         const now = this.view.now(request.path);
         let value: StoreValue | undefined;
         if ("parked" in now) {
-          await this.send(parkedFrame(seq), seq);
           value = await this.view.wait(request.path);
         } else {
           value = now.value;

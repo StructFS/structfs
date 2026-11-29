@@ -456,8 +456,11 @@ change observable behaviour.
   the network worker (streams locked or not), fall back to a MessagePort
   where streams cannot transfer, and a dead network worker refuses pending
   calls and closes every block's channel; the channel's answers carry
-  sequence numbers, so a timeout fails one operation only
-  (`network.answerMs`). Pinned by
+  sequence numbers and each operation is claimed through a shared word,
+  so a timeout (`network.answerMs`) fails only an operation the server
+  never started, which then never runs; remote page connections cross
+  one ordered MessagePort each, so a resolved write is delivered and
+  `close()` (now a Promise) ends in band. Pinned by
   `net-parity.jsonl` (a 290-operation script run against the crate),
   `net-scenarios.jsonl` (parked waits, teardown, exhaustion, and views
   built as `fw` builds them), the networked `net-probe.wat`'s native

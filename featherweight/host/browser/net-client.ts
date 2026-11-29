@@ -6,12 +6,18 @@
 // `ready` read parks exactly as long as the profile says it does, and
 // nothing else ever parks.
 //
-// The park is bounded unless the server says otherwise: an answer, or a
-// `{parked: true}` frame (a `ready` read the server is waiting on), must
-// come within `answerMs`; after a `parked` frame the wait is the
-// profile's own. A server that never answers, or whose channel closed
-// (the block's view released, the page gone), reads as `overloaded`
-// "store temporarily unavailable" — never a guest parked forever.
+// Exactly once, honestly bounded. Each operation is *claimed* through a
+// shared word (`createClaim`): the client marks it pending; the server
+// marks it running before it executes anything (and skips it if it is not
+// pending); a client whose answer has not come within `answerMs` marks it
+// abandoned — if the server has not started it, it never will, and the
+// operation answers `overloaded` "store temporarily unavailable" having
+// done nothing; if the server won (it is running: a parked `ready` read,
+// say), the client waits for its answer, however long. So a timed-out
+// `tx` was never sent and a timed-out `accept` consumed nothing. Answers
+// carry their operation's sequence number, so nothing stale is ever read
+// as an answer. A closed channel (the view released, the network gone)
+// makes this and every later operation unavailable.
 //
 // Values cross as tagged Value JSON both ways, so byte strings, exact
 // integers and float-ness survive the trip.
@@ -21,8 +27,23 @@ import type { NetRequest } from "./net-grant.ts";
 import { status, StoreError, type ErrorDetail, type HostStore, type StoreValue } from "./structfs-host.ts";
 import { decodeValueJsonBytes, encodeValueJson } from "./value-json.ts";
 
-/// How long an answer (or its `parked` notice) may take by default.
+/// How long the server may take to start an operation, by default.
 export const ANSWER_MS = 30_000;
+
+/// The claim word's states (index 1; index 0 holds the operation's seq).
+export const CLAIM = { IDLE: 0, PENDING: 1, RUNNING: 2, ABANDONED: 3 } as const;
+
+/// A channel's claim word, shared by its client and its server.
+export function createClaim(): SharedArrayBuffer {
+  return new SharedArrayBuffer(8);
+}
+
+/// The server's half: may operation `seq` run? (Marks it running when so.)
+export function claimToRun(claim: SharedArrayBuffer, seq: number): boolean {
+  const word = new Int32Array(claim);
+  if (Atomics.load(word, 0) !== seq) return false;
+  return Atomics.compareExchange(word, 1, CLAIM.PENDING, CLAIM.RUNNING) === CLAIM.PENDING;
+}
 
 const unavailable = (): StoreError => new StoreError(status.OVERLOADED, "store temporarily unavailable");
 
@@ -30,45 +51,38 @@ export class NetClient implements HostStore {
   private readonly ring: ByteRing;
   private readonly post: (request: NetRequest) => void;
   private readonly answerMs: number;
+  private readonly claim: Int32Array;
   /// Set once the channel closed: every later operation is unavailable.
   private broken = false;
-  /// The sequence number of the operation in flight: frames of earlier
-  /// ones (late answers to operations that timed out) are discarded.
+  /// The sequence number of the operation in flight.
   private seq = 0;
 
-  constructor(ring: ByteRing, post: (request: NetRequest) => void, answerMs = ANSWER_MS) {
+  constructor(ring: ByteRing, post: (request: NetRequest) => void, claim: SharedArrayBuffer, answerMs = ANSWER_MS) {
     this.ring = ring;
     this.post = post;
+    this.claim = new Int32Array(claim);
     this.answerMs = answerMs;
   }
 
-  /// Read up to `n` bytes by `deadline`; fewer when it passed. Bytes a
-  /// frame began with are never left half-read: a frame's remainder is
-  /// always waited for (the server writes whole frames).
-  private bytes(n: number, deadline: number | undefined): Uint8Array {
-    const left = deadline === undefined ? undefined : Math.max(0, deadline - performance.now());
-    const got = this.ring.readExactly(n, left);
-    if (got.length === n || got.length === 0) return got;
-    // Mid-frame: the rest is already on its way.
-    const rest = this.ring.readExactly(n - got.length);
-    const out = new Uint8Array(n);
-    out.set(got);
-    out.set(rest, got.length);
-    return out;
-  }
-
-  /// The next frame of the operation in flight, by `deadline`
-  /// (unbounded when undefined): `undefined` when it passed. Frames of
-  /// earlier operations are discarded.
+  /// The next frame of the operation in flight, by `deadline` (unbounded
+  /// when undefined): `undefined` when it passed. Frames of earlier
+  /// operations are discarded; a frame once begun is read whole.
   private frame(deadline: number | undefined): Record<string, unknown> | undefined {
     for (;;) {
-      const head = this.bytes(4, deadline);
-      if (head.length === 0) {
+      const left = deadline === undefined ? undefined : Math.max(0, deadline - performance.now());
+      const first = this.ring.readExactly(4, left);
+      if (first.length === 0) {
         if (this.ring.closed() && this.ring.available() === 0) throw this.fail();
         return undefined;
       }
-      if (head.length < 4) throw this.fail();
-      const length = new DataView(head.buffer, head.byteOffset, 4).getUint32(0, true);
+      const head = new Uint8Array(4);
+      head.set(first);
+      if (first.length < 4) {
+        const rest = this.ring.readExactly(4 - first.length);
+        if (rest.length < 4 - first.length) throw this.fail();
+        head.set(rest, first.length);
+      }
+      const length = new DataView(head.buffer).getUint32(0, true);
       const body = this.ring.readExactly(length);
       if (body.length < length) throw this.fail();
       const frame = decodeValueJsonBytes(body) as Record<string, unknown>;
@@ -82,13 +96,16 @@ export class NetClient implements HostStore {
     return unavailable();
   }
 
-  /// The next answer: bounded, unless the server parked the read. A
-  /// timeout answers `overloaded` for this operation alone (its late
-  /// answer is discarded when it comes).
+  /// The answer: within `answerMs`, unless the server already claimed
+  /// the operation, which then is waited for however long it takes.
   private answer(): StoreValue | undefined {
     let answer = this.frame(performance.now() + this.answerMs);
-    if (answer === undefined) throw unavailable();
-    if (answer["parked"] === true) answer = this.frame(undefined);
+    if (answer === undefined) {
+      const was = Atomics.compareExchange(this.claim, 1, CLAIM.PENDING, CLAIM.ABANDONED);
+      // Not started, and now never will be: nothing happened.
+      if (was === CLAIM.PENDING) throw unavailable();
+      answer = this.frame(undefined);
+    }
     if (answer === undefined) throw unavailable();
     if ("ok" in answer) return answer["ok"] as StoreValue;
     if ("absent" in answer) return undefined;
@@ -101,6 +118,8 @@ export class NetClient implements HostStore {
   ): StoreValue | undefined {
     if (this.broken) throw unavailable();
     this.seq += 1;
+    Atomics.store(this.claim, 0, this.seq);
+    Atomics.store(this.claim, 1, CLAIM.PENDING);
     this.post({ type: "net", seq: this.seq, ...request });
     return this.answer();
   }

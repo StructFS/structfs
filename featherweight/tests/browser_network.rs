@@ -742,7 +742,7 @@ enum Step {
     Drop(&'static str),
     /// A host client (the page, in the browser host) connects to the host
     /// address the view's guest port is published at.
-    HostConnect(&'static str, &'static str, u16),
+    HostConnect(&'static str, &'static str, &'static str),
     /// The host client sends text.
     HostSend(&'static str, &'static str),
     /// An operation whose refusal is recorded by kind alone (its message
@@ -884,8 +884,8 @@ const STEPS: &[Step] = &[
     )),
     Do(r("api", "tcp/ready")),
     // The host reaches the published port; the block accepts.
-    HostConnect("h1", "api", 80),
-    HostConnect("h2", "api", 81),
+    HostConnect("h1", "api", "80"),
+    HostConnect("h2", "api", "81"),
     Wait("w8", "api", "tcp/listeners/0/ready"),
     Await("w8"),
     Do(r("api", "tcp/listeners/0/accept")),
@@ -901,12 +901,14 @@ const STEPS: &[Step] = &[
     Do(r("api", "tcp/conns")),
     // Pass-through listens (allow_unpublished): bound on the host as the
     // edge binds them — at their address, refused when another holds it.
-    Do(w("open", "tcp/listen", r#"{"port": 47913}"#)),
+    // `$P1` and `$P2` are host ports picked free at run time (the browser
+    // host's tests use fixed ones); only `$P1`'s listen is a wildcard bind.
+    Do(w("open", "tcp/listen", r#"{"port": $P1}"#)),
     Do(r("open", "tcp/listeners/0/published")),
     Do(w(
         "open",
         "tcp/listen",
-        r#"{"port": 47914, "addr": "127.0.0.1"}"#,
+        r#"{"port": $P2, "addr": "127.0.0.1"}"#,
     )),
     Do(r("open", "tcp/listeners/1/local")),
     Do(w(
@@ -916,14 +918,14 @@ const STEPS: &[Step] = &[
     )),
     Do(r("open", "tcp/listeners")),
     Do(r("open", "policy")),
-    KindOnly(w("open2", "tcp/listen", r#"{"port": 47913}"#)),
+    KindOnly(w("open2", "tcp/listen", r#"{"port": $P1}"#)),
     Do(r("open2", "tcp/listeners")),
-    HostConnect("h3", "open", 47913),
+    HostConnect("h3", "open", "$P1"),
     Wait("w10", "open", "tcp/listeners/0/ready"),
     Await("w10"),
     Do(r("open", "tcp/listeners/0/accept")),
     Do(r("open", "tcp/conns/0/local")),
-    HostConnect("h4", "open", 47914),
+    HostConnect("h4", "open", "$P2"),
     Wait("w11", "open", "tcp/listeners/1/ready"),
     Await("w11"),
     Do(r("open", "tcp/listeners/1/accept")),
@@ -1104,6 +1106,7 @@ fn read_answer(outcome: Result<Option<Record>, Error>) -> serde_json::Value {
 /// views): one canonical line per step.
 async fn scenario_answers() -> String {
     use tokio::io::AsyncWriteExt;
+    let ports = Ports::pick();
     let switch = Switch::with_limits(parity_limits());
     let fw_switch = Switch::with_limits(fw_limits());
     let api_host = format!("127.0.0.1:{}", free_port());
@@ -1166,7 +1169,7 @@ async fn scenario_answers() -> String {
                             Ok(outcome) => read_answer(outcome),
                         }
                     } else {
-                        let value = decode(data.expect("a write's payload"));
+                        let value = decode(&ports.substitute(data.expect("a write's payload")));
                         match tokio::time::timeout(Duration::from_secs(5), view.write(&at, value))
                             .await
                         {
@@ -1224,7 +1227,8 @@ async fn scenario_answers() -> String {
                 // A published port at its host address; a pass-through
                 // listen at its own port; anything else at a port nothing
                 // holds.
-                let to = if *guest == 80 && *name == "api" {
+                let guest = ports.substitute(guest);
+                let to = if guest == "80" && *name == "api" {
                     api_host.clone()
                 } else if PASS_THROUGH.contains(name) {
                     format!("127.0.0.1:{guest}")
@@ -1250,15 +1254,72 @@ async fn scenario_answers() -> String {
             }
         };
         line["answer"] = answer;
-        lines.push_str(&canonical(&line));
+        lines.push_str(&ports.symbolize(&canonical(&line)));
         lines.push('\n');
     }
     lines
 }
 
+/// The scenario's host ports: picked free at run time, written `$P1` and
+/// `$P2` in the script and in what it records.
+struct Ports {
+    p1: u16,
+    p2: u16,
+}
+
+impl Ports {
+    /// Two ports free now — `$P1` on every address (its listen is the one
+    /// wildcard bind), `$P2` on loopback — clear of the switch's ephemeral
+    /// ports, which the answers also hold.
+    fn pick() -> Self {
+        let pick = |addr: &str| loop {
+            let port = std::net::TcpListener::bind(addr)
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            if !(49_152..=50_000).contains(&port) {
+                return port;
+            }
+        };
+        let p1 = pick("0.0.0.0:0");
+        let p2 = loop {
+            let port = pick("127.0.0.1:0");
+            if port != p1 {
+                break port;
+            }
+        };
+        Self { p1, p2 }
+    }
+
+    fn substitute(&self, text: &str) -> String {
+        text.replace("$P1", &self.p1.to_string())
+            .replace("$P2", &self.p2.to_string())
+    }
+
+    /// A recorded line with the ports back as symbols (they appear in
+    /// addresses: `…:{port}` closing a string).
+    fn symbolize(&self, line: &str) -> String {
+        line.replace(&format!(":{}\\\"", self.p1), ":$P1\\\"")
+            .replace(&format!(":{}\\\"", self.p2), ":$P2\\\"")
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_network_scenarios_are_current() {
     if !fixtures_present() {
+        return;
+    }
+    // A port picked free can be taken before it is bound: one retry.
+    let expected = std::fs::read_to_string(native_fixture("net-scenarios.jsonl")).ok();
+    if expected.as_deref() != Some(scenario_answers().await.as_str()) {
+        eprintln!("the scenarios differed once; retrying with other ports");
+    } else {
+        assert_eq!(
+            std::fs::read_to_string(native_fixture("net-scenarios-ops.json")).ok(),
+            Some(scenario_ops_json()),
+            "net-scenarios-ops.json is stale: regenerate it (see this file's docs)"
+        );
         return;
     }
     assert_eq!(

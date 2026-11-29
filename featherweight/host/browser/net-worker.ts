@@ -6,18 +6,22 @@
 // Each block's worker talks to the network worker directly, over a
 // MessagePort the host hands it, and reads its answers from its ring as
 // ever; only watch firings come back through the main thread (they go
-// into the block's mailbox channel, which the main thread owns). The
-// page edge is proxied: `RemoteNetwork.connect` answers the connection's
-// streams — transferred from the network worker where the platform can
-// transfer WHATWG streams (Chromium, Firefox and Node can; Safari, as of
-// this writing, cannot), else carried over a MessagePort, one chunk per
-// pull and one acknowledgement per write, so backpressure holds either
-// way. `close()` and `reset()` reach the network worker's end of the
-// connection whether or not the streams are locked.
+// into the block's mailbox channel, which the main thread owns).
+//
+// The page edge is proxied over one MessagePort per connection, in order:
+// a `pull` answers one chunk (or the end), a `write` is acknowledged once
+// the block's receive buffer took the chunk — so a page `write()`
+// resolves exactly when it would locally, and backpressure holds — and
+// `close` comes in band, after every write before it: the network side
+// finishes transmit (the block drains every acknowledged byte, then reads
+// EOF), ends receive, and acknowledges. `reset` is immediate. Nothing
+// depends on transferring WHATWG streams, so every platform behaves
+// alike.
 //
 // If the network worker dies (an error, or it exits), every call pending
-// on it is refused and every block's ring is closed — a parked guest reads
-// `unavailable` rather than waiting forever.
+// on it is refused, every live page connection's streams error, and every
+// block's ring is closed — a parked guest reads `unavailable` rather than
+// waiting forever.
 //
 // This module is both halves: `serveNetwork()` runs inside the network
 // worker (`new Worker(new URL("./net-worker.ts", import.meta.url),
@@ -54,16 +58,21 @@ const listen = (port: PortLike, handler: (data: unknown) => void): void => {
   }
 };
 
-/// How a page connection's bytes cross: transferred streams, or a port.
-export type Transport = "streams" | "port";
-
 /// What the page asks of the network worker.
 type Command =
   | { type: "init"; options: BrowserNetworkOptions }
-  | { type: "attach"; id: number; block: string; grant: NetworkGrant; ring: SharedArrayBuffer; port: PortLike }
+  | {
+      type: "attach";
+      id: number;
+      block: string;
+      grant: NetworkGrant;
+      ring: SharedArrayBuffer;
+      claim: SharedArrayBuffer;
+      port: PortLike;
+    }
   | { type: "detach"; id: number }
-  | { type: "connect"; call: number; to: number | string; transport: Transport }
-  | { type: "end"; call: number; how: "close" | "reset" }
+  | { type: "connect"; call: number; to: number | string }
+  | { type: "reset"; call: number }
   | { type: "whenListening"; call: number; to: number | string }
   | { type: "abort"; call: number };
 
@@ -73,16 +82,7 @@ type Failure = { code: number; message: string };
 type Reply =
   | { type: "attached"; call: number; error?: Failure }
   | { type: "deliver"; id: number; event: unknown }
-  | {
-      type: "connected";
-      call: number;
-      error?: Failure;
-      readable?: ReadableStream<Uint8Array>;
-      writable?: WritableStream<Uint8Array>;
-      port?: PortLike;
-      local?: string;
-      remote?: string;
-    }
+  | { type: "connected"; call: number; error?: Failure; port?: PortLike; local?: string; remote?: string }
   | { type: "listening"; call: number; error?: Failure };
 
 const failure = (error: unknown): Failure => ({
@@ -90,34 +90,74 @@ const failure = (error: unknown): Failure => ({
   message: error instanceof Error ? error.message : String(error),
 });
 
-/// Serve a page connection's streams over `port`: a `pull` answers one
-/// chunk (or the end), a `write` is acknowledged once taken.
-function servePort(port: PortLike, connection: PageConnection): void {
+/// Serve a page connection over `port` (the protocol above). `done` runs
+/// once both directions have ended.
+function servePort(port: PortLike, connection: PageConnection, done: () => void): void {
   const reader = connection.readable.getReader();
   const writer = connection.writable.getWriter();
+  let reading = true;
+  let writing = true;
+  const check = (): void => {
+    if (!reading && !writing) done();
+  };
+  // Writes run one after another, and a close after them.
+  let writes: Promise<void> = Promise.resolve();
   listen(port, (data) => {
     const message = data as { op: string; data?: Uint8Array };
     switch (message.op) {
       case "pull":
         reader.read().then(
-          (chunk) => port.postMessage(chunk.done ? { op: "end" } : { op: "data", data: chunk.value }),
-          (error: unknown) => port.postMessage({ op: "error", message: String(error) }),
+          (chunk) => {
+            if (chunk.done) {
+              reading = false;
+              check();
+            }
+            port.postMessage(chunk.done ? { op: "end" } : { op: "data", data: chunk.value });
+          },
+          (error: unknown) => {
+            reading = false;
+            check();
+            port.postMessage({ op: "error", message: error instanceof Error ? error.message : String(error) });
+          },
         );
         return;
       case "write":
-        writer.write(message.data ?? new Uint8Array(0)).then(
-          () => port.postMessage({ op: "written" }),
-          (error: unknown) => port.postMessage({ op: "write-error", message: String(error) }),
+        writes = writes.then(() =>
+          writer.write(message.data ?? new Uint8Array(0)).then(
+            () => port.postMessage({ op: "written" }),
+            (error: unknown) =>
+              port.postMessage({ op: "write-error", message: error instanceof Error ? error.message : String(error) }),
+          ),
         );
         return;
-      case "close":
-        void writer.close().catch(() => {});
+      case "shutdown":
+        // The page closed its writable: after every write, half-close.
+        writes = writes.then(() => writer.close().catch(() => {})).then(() => {
+          writing = false;
+          check();
+        });
         return;
       case "cancel":
         void reader.cancel().catch(() => {});
+        reading = false;
+        check();
         return;
-      case "abort":
-        void writer.abort().catch(() => {});
+      case "close":
+        // After every write: finish transmit, end receive, acknowledge.
+        writes = writes.then(async () => {
+          await writer.close().catch(() => {});
+          await connection.close();
+          reading = false;
+          writing = false;
+          port.postMessage({ op: "closed" });
+          check();
+        });
+        return;
+      case "reset":
+        connection.reset();
+        reading = false;
+        writing = false;
+        check();
         return;
     }
   });
@@ -129,6 +169,8 @@ export function serveNetwork(scope: PortLike): void {
   let network = new BrowserNetwork();
   const servers = new Map<number, { server: NetServer; block: string }>();
   const pending = new Map<number, AbortController>();
+  /// Live page connections by call id; an entry leaves once its
+  /// connection has ended both ways, or was reset.
   const connections = new Map<number, PageConnection>();
   const reply = (message: Reply, transfer?: unknown[]): void => scope.postMessage(message, transfer);
   listen(scope, (data) => {
@@ -140,8 +182,11 @@ export function serveNetwork(scope: PortLike): void {
       case "attach": {
         try {
           const view = network.view(command.block, command.grant);
-          const server = new NetServer(view, new ByteRing(command.ring), (event) =>
-            reply({ type: "deliver", id: command.id, event }),
+          const server = new NetServer(
+            view,
+            new ByteRing(command.ring),
+            (event) => reply({ type: "deliver", id: command.id, event }),
+            command.claim,
           );
           servers.set(command.id, { server, block: command.block });
           listen(command.port, (request) => server.handle(request as NetRequest));
@@ -167,41 +212,21 @@ export function serveNetwork(scope: PortLike): void {
           return;
         }
         connections.set(command.call, connection);
+        const channel = new MessageChannel();
+        servePort(channel.port1 as unknown as PortLike, connection, () => {
+          connections.delete(command.call);
+          channel.port1.close();
+        });
         const { local, remote } = connection;
-        const viaPort = (): void => {
-          const channel = new MessageChannel();
-          servePort(channel.port1 as unknown as PortLike, connection);
-          reply({ type: "connected", call: command.call, port: channel.port2 as unknown as PortLike, local, remote }, [
-            channel.port2,
-          ]);
-        };
-        if (command.transport === "port") {
-          viaPort();
-          return;
-        }
-        try {
-          reply(
-            { type: "connected", call: command.call, readable: connection.readable, writable: connection.writable, local, remote },
-            [connection.readable, connection.writable],
-          );
-        } catch {
-          // The platform cannot transfer streams: carry them over a port
-          // (the streams are untouched by the failed transfer).
-          try {
-            viaPort();
-          } catch (error) {
-            connection.reset();
-            connections.delete(command.call);
-            reply({ type: "connected", call: command.call, error: failure(error) });
-          }
-        }
+        reply({ type: "connected", call: command.call, port: channel.port2 as unknown as PortLike, local, remote }, [
+          channel.port2,
+        ]);
         return;
       }
-      case "end": {
-        const connection = connections.get(command.call);
+      case "reset": {
+        // The page's backstop: a connection it dropped without ending.
+        connections.get(command.call)?.reset();
         connections.delete(command.call);
-        if (command.how === "close") connection?.close();
-        else connection?.reset();
         return;
       }
       case "whenListening": {
@@ -227,48 +252,6 @@ export function serveNetwork(scope: PortLike): void {
   });
 }
 
-/// The page's ends of a connection carried over a port.
-function portStreams(port: PortLike): { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> } {
-  type Answer = { op: string; data?: Uint8Array; message?: string };
-  const reads: ((answer: Answer) => void)[] = [];
-  const writes: ((answer: Answer) => void)[] = [];
-  listen(port, (data) => {
-    const answer = data as Answer;
-    if (answer.op === "written" || answer.op === "write-error") writes.shift()?.(answer);
-    else reads.shift()?.(answer);
-  });
-  const ask = (queue: ((answer: Answer) => void)[], message: unknown): Promise<Answer> =>
-    new Promise((resolve) => {
-      queue.push(resolve);
-      port.postMessage(message);
-    });
-  return {
-    readable: new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        const answer = await ask(reads, { op: "pull" });
-        if (answer.op === "data") controller.enqueue(answer.data ?? new Uint8Array(0));
-        else if (answer.op === "end") controller.close();
-        else controller.error(new Error(answer.message ?? "connection reset"));
-      },
-      cancel() {
-        port.postMessage({ op: "cancel" });
-      },
-    }),
-    writable: new WritableStream<Uint8Array>({
-      async write(chunk) {
-        const answer = await ask(writes, { op: "write", data: chunk });
-        if (answer.op !== "written") throw new Error(answer.message ?? "the block closed the connection");
-      },
-      close() {
-        port.postMessage({ op: "close" });
-      },
-      abort() {
-        port.postMessage({ op: "abort" });
-      },
-    }),
-  };
-}
-
 interface Pending {
   resolve: (reply: Reply) => void;
   reject: (error: Error) => void;
@@ -282,20 +265,21 @@ export class RemoteNetwork {
   private readonly calls = new Map<number, Pending>();
   /// Every attached block's ring, closed if the network worker dies.
   private readonly rings = new Map<number, SharedArrayBuffer>();
+  /// Every live page connection's failure hook, run if it dies.
+  private readonly live = new Set<(error: Error) => void>();
   private dead: Error | undefined;
   /// Resets connections the page dropped without ending them.
   private readonly abandoned: FinalizationRegistry<number> | undefined;
-  private readonly transport: Transport;
 
   /// Drive the network worker `worker` (running `serveNetwork`), with the
-  /// options a `BrowserNetwork` takes; `transport` forces how page
-  /// connections cross (default: transferred streams, else a port).
-  constructor(worker: WorkerLike, options: BrowserNetworkOptions = {}, transport: Transport = "streams") {
+  /// options a `BrowserNetwork` takes.
+  constructor(worker: WorkerLike, options: BrowserNetworkOptions = {}) {
     this.worker = worker;
-    this.transport = transport;
     this.abandoned =
       typeof FinalizationRegistry === "function"
-        ? new FinalizationRegistry((call) => this.end(call, "reset"))
+        ? new FinalizationRegistry((call) => {
+            if (this.dead === undefined) this.worker.postMessage({ type: "reset", call } satisfies Command);
+          })
         : undefined;
     const onReply = (reply: Reply): void => {
       if (reply.type === "deliver") this.delivers.get(reply.id)?.(reply.event);
@@ -317,8 +301,9 @@ export class RemoteNetwork {
     worker.postMessage({ type: "init", options } satisfies Command);
   }
 
-  /// The network worker is gone: refuse what waits on it, and close every
-  /// block's ring so no guest waits on it either.
+  /// The network worker is gone: refuse what waits on it, error every
+  /// live connection's streams, and close every block's ring so no guest
+  /// waits on it either.
   private die(reason: unknown): void {
     if (this.dead !== undefined) return;
     this.dead = new StoreError(
@@ -327,9 +312,16 @@ export class RemoteNetwork {
     );
     for (const call of this.calls.values()) call.reject(this.dead);
     this.calls.clear();
+    for (const fail of this.live) fail(this.dead);
+    this.live.clear();
     for (const ring of this.rings.values()) new ByteRing(ring).close();
     this.rings.clear();
+    for (const port of this.ports) port.close();
+    this.ports.clear();
   }
+
+  /// Every attached block's request port, closed if the worker dies.
+  private readonly ports = new Set<{ close(): void }>();
 
   private call<T extends Reply>(key: number, send: () => void): Promise<T> {
     if (this.dead !== undefined) return Promise.reject(this.dead);
@@ -343,90 +335,147 @@ export class RemoteNetwork {
     return new StoreError(failed.code as StoreError["code"], failed.message);
   }
 
-  private end(call: number, how: "close" | "reset"): void {
-    if (this.dead === undefined) this.worker.postMessage({ type: "end", call, how } satisfies Command);
-  }
-
-  /// Grant block `block` its view in the network worker, serving `ring`;
-  /// answers the port the block's worker sends its requests on, and a
-  /// `detach` for when the block stops.
+  /// Grant block `block` its view in the network worker, serving `ring`
+  /// (its operations claimed through `claim`, net-client.ts); answers the
+  /// port the block's worker sends its requests on, and a `detach` for
+  /// when the block stops.
   async attach(
     block: string,
     grant: NetworkGrant,
     ring: SharedArrayBuffer,
     deliver: (event: unknown) => void,
+    claim: SharedArrayBuffer,
   ): Promise<{ port: PortLike; detach: () => void }> {
     const id = this.nextId++;
     const channel = new MessageChannel();
     this.delivers.set(id, deliver);
     const reply = await this.call<Extract<Reply, { type: "attached" }>>(id, () =>
-      this.worker.postMessage({ type: "attach", id, block, grant, ring, port: channel.port2 }, [channel.port2]),
+      this.worker.postMessage({ type: "attach", id, block, grant, ring, claim, port: channel.port2 }, [channel.port2]),
     );
     if (reply.error !== undefined) {
       this.delivers.delete(id);
       throw RemoteNetwork.error(reply.error);
     }
     this.rings.set(id, ring);
+    this.ports.add(channel.port1);
     return {
       port: channel.port1 as unknown as PortLike,
       detach: () => {
         this.delivers.delete(id);
         this.rings.delete(id);
+        this.ports.delete(channel.port1);
         if (this.dead === undefined) this.worker.postMessage({ type: "detach", id } satisfies Command);
         channel.port1.close();
       },
     };
   }
 
-  /// `BrowserNetwork.connect`, across the worker. `close()` and `reset()`
-  /// end the network worker's side directly, whatever holds the streams'
-  /// locks; a connection dropped without either is reset when collected
-  /// (a backstop only).
+  /// `BrowserNetwork.connect`, across the worker, with the local
+  /// guarantees: a `write()` resolves once the block's receive buffer
+  /// took the chunk; `close()` delivers every such byte, then ends both
+  /// directions, and resolves when done; `reset()` is immediate. A
+  /// connection dropped without either is reset when collected (a
+  /// backstop only).
   async connect(to: number | string): Promise<PageConnection> {
     const call = this.nextId++;
     const reply = await this.call<Extract<Reply, { type: "connected" }>>(call, () =>
-      this.worker.postMessage({ type: "connect", call, to, transport: this.transport } satisfies Command),
+      this.worker.postMessage({ type: "connect", call, to } satisfies Command),
     );
     if (reply.error !== undefined) throw RemoteNetwork.error(reply.error);
-    let source: { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
-    if (reply.readable !== undefined && reply.writable !== undefined) {
-      source = { readable: reply.readable, writable: reply.writable };
-    } else if (reply.port !== undefined) {
-      source = portStreams(reply.port);
-    } else {
-      throw new StoreError(status.OTHER, "no connection");
-    }
-    // The backstop's token, held by both streams' callbacks and by the
-    // connection's own methods.
-    const token = { call, ended: false };
-    const finish = (how: "close" | "reset"): void => {
-      if (token.ended) return;
+    if (reply.port === undefined) throw new StoreError(status.OTHER, "no connection");
+    const port = reply.port;
+    type Answer = { op: string; data?: Uint8Array; message?: string };
+    const reads: ((answer: Answer) => void)[] = [];
+    const writes: ((answer: Answer) => void)[] = [];
+    let closing: (() => void) | undefined;
+    // The backstop's token: every stream callback and the connection's
+    // methods hold it.
+    const token = { call, ended: false, failed: undefined as Error | undefined };
+    const fail = (error: Error): void => {
+      token.failed = error;
+      for (const answer of [...reads.splice(0), ...writes.splice(0)]) {
+        answer({ op: "error", message: error.message });
+      }
+      closing?.();
+      port.close?.();
+    };
+    this.live.add(fail);
+    const settle = (): void => {
       token.ended = true;
       this.abandoned?.unregister(token);
-      this.end(token.call, how);
     };
-    const readable = source.readable.pipeThrough(
-      new TransformStream<Uint8Array, Uint8Array>({
-        transform(chunk, controller) {
-          if (!token.ended) controller.enqueue(chunk);
-        },
-      }),
-    );
-    const inward = new TransformStream<Uint8Array, Uint8Array>({
-      transform(chunk, controller) {
-        if (token.ended) throw new Error("the connection was closed");
-        controller.enqueue(chunk);
+    // The port closes once the connection is over (closed, reset, or the
+    // network worker gone), so nothing keeps it alive after.
+    const over = (): void => {
+      this.live.delete(fail);
+      port.close?.();
+    };
+    listen(port, (data) => {
+      const answer = data as Answer;
+      if (answer.op === "written" || answer.op === "write-error") writes.shift()?.(answer);
+      else if (answer.op === "closed") {
+        closing?.();
+        over();
+      } else reads.shift()?.(answer);
+    });
+    const ask = (queue: ((answer: Answer) => void)[], message: unknown): Promise<Answer> => {
+      if (token.failed !== undefined) return Promise.resolve({ op: "error", message: token.failed.message });
+      return new Promise((resolve) => {
+        queue.push(resolve);
+        port.postMessage(message);
+      });
+    };
+    const readable = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const answer = await ask(reads, { op: "pull" });
+        if (answer.op === "data") controller.enqueue(answer.data ?? new Uint8Array(0));
+        else if (answer.op === "end") controller.close();
+        else controller.error(token.failed ?? new Error(answer.message ?? "connection reset"));
+      },
+      cancel() {
+        if (!token.ended) port.postMessage({ op: "cancel" });
       },
     });
-    void inward.readable.pipeTo(source.writable).catch(() => {});
+    const writable = new WritableStream<Uint8Array>({
+      async write(chunk) {
+        if (token.ended) throw new Error("the connection was closed");
+        const answer = await ask(writes, { op: "write", data: chunk });
+        if (answer.op !== "written") {
+          throw token.failed ?? new Error(answer.message ?? "the block closed the connection");
+        }
+      },
+      close() {
+        if (!token.ended) port.postMessage({ op: "shutdown" });
+      },
+      abort() {
+        if (!token.ended) port.postMessage({ op: "reset" });
+        settle();
+        over();
+      },
+    });
     this.abandoned?.register(token, call, token);
     return {
       readable,
-      writable: inward.writable,
+      writable,
       local: reply.local ?? "",
       remote: reply.remote ?? "",
-      close: () => finish("close"),
-      reset: () => finish("reset"),
+      close: () => {
+        if (token.ended) return Promise.resolve();
+        // In band, after every write before it; resolves once the network
+        // side has finished both directions.
+        const closed = new Promise<void>((resolve) => {
+          closing = resolve;
+        });
+        port.postMessage({ op: "close" });
+        settle();
+        return closed;
+      },
+      reset: () => {
+        if (token.ended) return;
+        port.postMessage({ op: "reset" });
+        settle();
+        over();
+      },
     };
   }
 
