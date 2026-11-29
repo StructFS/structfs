@@ -109,16 +109,51 @@ Block's own namespace, and the runtime reads it **through that
 namespace**: the same routing, the same grants, the same admission as a
 direct read, so a watch carries exactly the authority a read would.
 
-- **Targets.** A watch waits on a path whose `meta` descriptor (below)
-  would say `blocking: true, consuming: false`. Because a wired or
-  granted store's descriptors cannot be consulted cheaply at arm time,
-  the rule is by convention: `P`'s final component is `ready`, or its
-  last two are `ready/{interest}` (`ready/read`, `ready/write`, ...), or
-  `P` is `iso/time/after/{ms}`. Stores serve readiness at such paths —
-  reads that park until some other, non-parking operation would succeed,
-  and take nothing away. Any other `P` (including every other `iso/`
-  path) is `invalid_argument`; an unwired `P` is `forbidden`, as the read
-  would be. Both refusals happen at arm time.
+- **Targets.** A watch waits on a path whose own `meta` descriptor
+  (below) says `blocking: true` and `consuming: false` — the store
+  declares, the runtime obeys, and the path's name plays no part. For
+  `iso/` paths the descriptor is the surface's own (`/iso/meta`:
+  `time/after/{ms}`, and with `spawn` granted the proc waits and a
+  child's `store`, which parks on the child's answer). For a wired or
+  granted mount it is the meta lens (`docs/patterns/meta.md`) of the
+  store the path finally reaches, read at `meta/<path there>` — through
+  a sub-tree grant the grant's base is part of that path, so a child
+  granted `services/network/tcp` as `net` has `net/conns/3/ready/read`
+  described at `meta/tcp/conns/3/ready/read`. `meta` is a convention,
+  not a reserved name (a key-value store may hold a key `meta`; an HTTP
+  store would turn the read into a request), so a host store is asked
+  only when the host opted it in as serving a lens (the reference
+  runtime: `HostStore::with_meta_lens`; `fw` opts in its `$net`
+  providers). Refusals happen at arm time, in this order: an unwired `P`
+  is `forbidden`, as the read would be; a host store not opted in, or a
+  target whose `meta` does not read as a map, is `invalid_argument`
+  ("the mount declares no meta lens"); a lens that describes nothing at
+  `P` is `invalid_argument` ("the target declares no meta"); a
+  descriptor that does not say `blocking: true` ("does not declare it
+  blocking") or says `consuming: true` ("declares it consuming") is
+  `invalid_argument`. By convention stores serve readiness at `ready`
+  and `ready/{interest}` paths — reads that park until some other,
+  non-parking operation would succeed, and take nothing away — and
+  declare them so; a `ready` path that declared itself consuming would be
+  refused. A runtime may cache a mount's descriptors by the `template`
+  each names (its placeholders matching any one component); the
+  reference pins at most 256 per mount, and refuses an arm whose
+  descriptor it cannot pin (`resource_limit`), since a seek could not
+  re-arm it. The cap applies in every run, transcribed or not: an
+  untranscribed run pins too, to cache. A mount's root is described by
+  its `meta` itself and pinned under the empty template, so a store
+  whose root parks can declare it watchable there. A seek's
+  handoff re-validates each re-armed watch against the descriptor the
+  recorded prefix pinned (spec 12, *Classes Declared by Stores*), never
+  against the live store.
+- **Peer Blocks.** A path wired to another Block is described by that
+  Block: arming sends it Requests for `meta` and `meta/<rest>`, which it
+  serves (and records, as inputs) like any other — the cost of letting a
+  peer declare its own watch targets. A peer that cannot answer — one
+  blocked waiting on the arming Block, or not yet serving its mailbox —
+  holds the arm until the call's deadline, after which the arm is
+  refused as "the target declares no meta" (a timed-out lens read is not
+  remembered; a later arm asks again).
 - **One-shot.** A watch fires at most once: when the read returns a
   value its `ready` event is delivered and the id is gone. When the read
   fails the event carries `error`; when it answers absent — the target
@@ -261,7 +296,8 @@ so that a later read cannot see what this one returned: the mailbox
 (`server/requests` and its `pending` drain), `stdio/stdin`, and in
 granted stores things like a connection's `rx/{max}` or a listener's
 `accept`. Clock and entropy reads sample afresh and are not consuming. A
-path that is blocking and not consuming is what a watch can wait on. See
+path that is blocking and not consuming is what a watch can wait on —
+exactly those paths, by their descriptors, wherever they live. See
 `docs/patterns/meta.md`.
 
 ## Byte Streams

@@ -49,19 +49,26 @@ pub struct SessionEntry {
     /// a timeline without joining; the full answer lives in the
     /// block's transcript at `entry`.
     pub outcome: String,
-    /// Index into the block's transcript, when one is kept or
-    /// consumed; absent in live mode.
+    /// The operation's line index in the block's transcript (class
+    /// records occupy lines too, so this is the log's `entries/{n}`, not
+    /// a count of operations), when one is kept or consumed; absent in
+    /// live mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<u64>,
+    /// An `observation`-class operation (spec 12): served live, and on no
+    /// transcript, so it occupies no slot a seek horizon counts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub observation: bool,
 }
 
 impl SessionEntry {
     /// Per-block seek horizons for "the state just after session `seq`":
     /// for each block, how many transcript entries its replay should
     /// consume before handing off (spec 12 seek). Every witnessed
-    /// operation occupied exactly one transcript slot, so the horizon is
-    /// a count of the block's entries up to and including `seq`. Blocks
-    /// absent from the timeline by then simply start live from the top.
+    /// operation but an `observation` occupied exactly one transcript
+    /// slot, so the horizon is a count of the block's other entries up to
+    /// and including `seq`. Blocks absent from the timeline by then simply
+    /// start live from the top.
     ///
     /// The count is sound only over an unbroken timeline. An append the
     /// log failed to keep still consumed its `seq`, so a dropped entry
@@ -89,7 +96,7 @@ impl SessionEntry {
             )));
         }
         let mut cursors = std::collections::HashMap::new();
-        for entry in seen {
+        for entry in seen.into_iter().filter(|entry| !entry.observation) {
             *cursors.entry(entry.block.clone()).or_insert(0) += 1;
         }
         Ok(cursors)
@@ -126,15 +133,44 @@ impl SessionLog {
         outcome: String,
         entry: Option<u64>,
     ) {
-        let mut inner = self.inner.lock().await;
-        let record = SessionEntry {
-            seq: inner.seq,
+        self.append(SessionEntry {
+            seq: 0,
             block: block.to_string(),
             op: op.to_string(),
             path: at.clone(),
             outcome,
             entry,
-        };
+            observation: false,
+        })
+        .await;
+    }
+
+    /// Witness one completed `observation` operation: on the timeline, on
+    /// no transcript.
+    pub(crate) async fn witness_observation(
+        &self,
+        block: &str,
+        op: &str,
+        at: &Path,
+        outcome: String,
+    ) {
+        self.append(SessionEntry {
+            seq: 0,
+            block: block.to_string(),
+            op: op.to_string(),
+            path: at.clone(),
+            outcome,
+            entry: None,
+            observation: true,
+        })
+        .await;
+    }
+
+    /// Append `record` at the next `seq`.
+    async fn append(&self, mut record: SessionEntry) {
+        let mut inner = self.inner.lock().await;
+        record.seq = inner.seq;
+        let block = record.block.as_str();
         // The operation happened whether or not the log keeps it: its seq
         // is consumed either way, so a dropped entry is a visible gap that
         // seek refuses to count across (`SessionEntry::cursors_at`).
@@ -212,12 +248,19 @@ mod tests {
                 Some(1),
             )
             .await;
+        session
+            .witness_observation("demo/a", "read", &path!("debug/state"), "found".into())
+            .await;
 
         let items = crate::transcript::read_log(&store).await.unwrap();
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
+        // Only an observation carries the flag.
+        assert!(items[3].get(&path!("observation")).is_some());
+        assert!(items[2].get(&path!("observation")).is_none());
+        let items = &items[..3];
         let entries: Vec<SessionEntry> = items
-            .into_iter()
-            .map(|item| structfs_serde_store::from_value(item).unwrap())
+            .iter()
+            .map(|item| structfs_serde_store::from_value(item.clone()).unwrap())
             .collect();
         assert_eq!(
             entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
@@ -252,6 +295,7 @@ mod tests {
             path: path!("iso/random/uuid"),
             outcome: "found".to_string(),
             entry: None,
+            observation: false,
         };
         let timeline = [
             entry(0, "demo/a"),
@@ -263,6 +307,18 @@ mod tests {
         assert_eq!(cursors.get("demo/a"), Some(&2));
         assert_eq!(cursors.get("demo/b"), Some(&1));
         assert_eq!(cursors.get("demo/c"), None);
+        // An observation is on the timeline but on no transcript: it takes
+        // a seq, not a slot.
+        let observed = [
+            entry(0, "demo/a"),
+            SessionEntry {
+                observation: true,
+                ..entry(1, "demo/a")
+            },
+            entry(2, "demo/a"),
+        ];
+        let cursors = SessionEntry::cursors_at(&observed, 2).unwrap();
+        assert_eq!(cursors.get("demo/a"), Some(&2));
         // Past the end of the timeline: refused, not clamped.
         let past = SessionEntry::cursors_at(&timeline, 9).unwrap_err();
         assert!(matches!(past, Error::InvalidArgument { .. }), "{past}");

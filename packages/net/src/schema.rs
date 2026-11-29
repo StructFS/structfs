@@ -744,17 +744,18 @@ pub const TEMPLATES: &[Template] = &[
     node(
         "meta",
         false,
-        "Path descriptors: {readable, writable, blocking, consuming, class}",
+        "Path descriptors: {readable, writable, blocking, consuming, class, template}",
     ),
 ];
 
 /// The keys a descriptor may hold.
-const DESCRIPTOR_FIELDS: [&str; 9] = [
+const DESCRIPTOR_FIELDS: [&str; 10] = [
     "readable",
     "writable",
     "blocking",
     "consuming",
     "class",
+    "template",
     "description",
     "accepts",
     "returns",
@@ -762,7 +763,9 @@ const DESCRIPTOR_FIELDS: [&str; 9] = [
 ];
 
 impl Template {
-    /// The descriptor a `meta` read serves for this template.
+    /// The descriptor a `meta` read serves for this template. It names its
+    /// `template`: every concrete path the template matches has this
+    /// descriptor, so a runtime may cache it for them (`docs/patterns/meta.md`).
     pub fn descriptor(&self) -> Value {
         let mut map = BTreeMap::from([
             ("readable".to_string(), Value::Bool(self.readable)),
@@ -770,6 +773,7 @@ impl Template {
             ("blocking".to_string(), Value::Bool(self.blocking)),
             ("consuming".to_string(), Value::Bool(self.consuming)),
             ("class".to_string(), Value::from(self.class.as_str())),
+            ("template".to_string(), Value::from(self.path)),
             ("description".to_string(), Value::from(self.description)),
         ]);
         if let [("", shape)] = self.accepts {
@@ -832,7 +836,11 @@ pub(crate) fn action_read(name: &str, rest: &Path) -> Option<Value> {
 /// does a template key in its encoded spelling (how the map's keys are
 /// addressed). A path below a described node that no template covers reads
 /// inside the node's descriptor, the lens rule: so the map's keys read back.
-pub(crate) fn read_meta(rest: &Path) -> Option<Value> {
+///
+/// Every provider serves exactly this at `meta/{rest}`; a stand-in that
+/// serves nothing else (a replay's unmounted network) can still declare the
+/// profile's descriptors with it.
+pub fn read_meta(rest: &Path) -> Option<Value> {
     if rest.is_empty() {
         return Some(Value::Map(
             TEMPLATES
@@ -1246,7 +1254,22 @@ mod tests {
                 "{}",
                 template.path
             );
+            // Watchability is declared (blocking, not consuming), and it is
+            // exactly the readiness paths that declare it.
+            let watchable = template.blocking && !template.consuming;
+            let ready = template.path.ends_with("/ready") || template.path.contains("/ready/");
+            assert_eq!(watchable, ready, "{}", template.path);
+            // Each descriptor names its template, so a runtime can cache it
+            // for every id.
+            assert_eq!(
+                template.descriptor().get(&path!("template")),
+                Some(&Value::from(template.path))
+            );
         }
+        assert_eq!(
+            ready.get(&path!("template")),
+            Some(&Value::from("tcp/conns/{id}/ready/read"))
+        );
         // Action descriptors carry what they accept and return.
         let listen = action_read("tcp/listen", &path!("")).unwrap();
         assert_eq!(

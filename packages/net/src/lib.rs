@@ -98,11 +98,14 @@
 //!   actions that open handles, `returns`.
 //! - **`meta`** reads a map of template (`tcp/conns/{id}/rx/{max}`) →
 //!   descriptor `{readable, writable, blocking, consuming, class,
-//!   description}`. `meta/{concrete path}` reads that path's template's
-//!   descriptor; a path beneath a described node that no template covers
-//!   (`meta/tcp/conns/3/state`) reads inside the node's descriptor. `class`
-//!   names the path's characteristic operation: `input` for reads of the
-//!   world, `effect` for action paths.
+//!   template, description}`. `meta/{concrete path}` reads that path's
+//!   template's descriptor ([`read_meta`]); a path beneath a described node
+//!   that no template covers (`meta/tcp/conns/3/state`) reads inside the
+//!   node's descriptor. `class` names the path's characteristic operation:
+//!   `input` for reads of the world, `effect` for action paths — and a
+//!   runtime records by it. `template` lets a runtime cache one
+//!   descriptor for every id. The `ready` paths are watchable because they
+//!   say so (`blocking`, not `consuming`), not because of their name.
 //! - **Listener nodes carry `state`** (`listening`, or `lost` — produced only
 //!   by [`Resume`], for a listener or socket that could not be re-bound
 //!   after a seek). `published` is a boolean: whether the listener is
@@ -184,8 +187,8 @@ pub use fabric::{MemoryNetwork, Switch, SwitchEndpoint, EPHEMERAL_PORTS};
 pub use policy::Policy;
 pub use resume::Resume;
 pub use schema::{
-    is_local_host, template_of, BindRequest, Class, ConnectRequest, Endpoint, ListenRequest,
-    SendRequest, Template, MAX_DATAGRAM, OPTIONS, TEMPLATES,
+    is_local_host, read_meta, template_of, BindRequest, Class, ConnectRequest, Endpoint,
+    ListenRequest, SendRequest, Template, MAX_DATAGRAM, OPTIONS, TEMPLATES,
 };
 pub use union::Union;
 pub use util::{block_on, poll_once};

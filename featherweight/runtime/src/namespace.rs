@@ -13,6 +13,7 @@ use structfs_core_store::{path, Error, Path, Reader, Record, Shared, Store, Valu
 
 use crate::block::{BlockCell, BlockView};
 use crate::iso::IsoSurface;
+use crate::meta::{Class, MetaLens};
 use crate::runtime::RtCtx;
 use crate::session::SessionLog;
 use crate::transcript::BlockTranscript;
@@ -30,8 +31,40 @@ pub(crate) struct SessionWitness {
 /// [`service_host_store`]. The runtime only ever drives it asynchronously:
 /// synchronous providers run on the blocking pool, detached providers
 /// release their lock before awaiting, and services are called directly.
+///
+/// `meta` is a convention, not a reserved name: a store may hold a user key
+/// called `meta`, or turn every read into real I/O. So the runtime reads a
+/// store's descriptors (its meta lens, `docs/patterns/meta.md`) only when
+/// the host says the store serves one ([`HostStore::with_meta_lens`]); a
+/// store without the flag declares nothing — its operations are recorded
+/// whole, and it offers no watch targets.
 #[derive(Clone)]
-pub struct HostStore(pub(crate) HostInner);
+pub struct HostStore {
+    pub(crate) inner: HostInner,
+    /// The host vouches that `meta` and `meta/{path}` are this store's
+    /// descriptors.
+    pub(crate) meta_lens: bool,
+}
+
+impl HostStore {
+    pub(crate) fn from_inner(inner: HostInner) -> Self {
+        Self {
+            inner,
+            meta_lens: false,
+        }
+    }
+
+    /// Declare that this store serves a meta lens: `meta` reads as a map of
+    /// descriptors and `meta/{path}` as the descriptor of `path`. The
+    /// runtime then obeys those descriptors — a path declaring `blocking`
+    /// and not `consuming` is a watch target (spec 09), and a path's `class`
+    /// decides how a transcript records it (spec 12). For an instanced
+    /// import, every instance it makes inherits the flag.
+    pub fn with_meta_lens(mut self) -> Self {
+        self.meta_lens = true;
+        self
+    }
+}
 
 #[derive(Clone)]
 pub(crate) enum HostInner {
@@ -70,7 +103,7 @@ pub type ImportInstancer =
 pub fn instanced_host_store(
     instance: impl Fn(&str, &str) -> std::result::Result<HostStore, Error> + Send + Sync + 'static,
 ) -> HostStore {
-    HostStore(HostInner::Instanced(Arc::new(instance)))
+    HostStore::from_inner(HostInner::Instanced(Arc::new(instance)))
 }
 
 /// One operation a seek's replayed prefix made beneath a resumable mount,
@@ -124,7 +157,7 @@ pub fn resumable_host_store(
     store: impl structfs_core_store::DetachedStore + 'static,
     resume: Arc<dyn SeekResume>,
 ) -> HostStore {
-    HostStore(HostInner::Resumable(
+    HostStore::from_inner(HostInner::Resumable(
         Arc::new(std::sync::Mutex::new(Box::new(store))),
         resume,
     ))
@@ -132,10 +165,15 @@ pub fn resumable_host_store(
 
 impl HostStore {
     /// This import as `block` (keyed `key`) mounts it: an instanced import
-    /// makes the block's own instance, any other store is itself.
+    /// makes the block's own instance (with the import's meta-lens flag, if
+    /// it has one), any other store is itself.
     pub(crate) fn instance_for(&self, block: &str, key: &str) -> Result<(HostStore, bool), Error> {
-        match &self.0 {
-            HostInner::Instanced(instance) => Ok((instance(block, key)?, true)),
+        match &self.inner {
+            HostInner::Instanced(instance) => {
+                let mut made = instance(block, key)?;
+                made.meta_lens |= self.meta_lens;
+                Ok((made, true))
+            }
             _ => Ok((self.clone(), false)),
         }
     }
@@ -145,7 +183,7 @@ impl HostStore {
     /// Read through the provider without blocking the calling task.
     pub async fn read(&self, from: &Path) -> Result<Option<Record>, Error> {
         let operation = structfs_service::Operation::Read(from.clone());
-        match dispatch(self.0.clone(), Default::default(), operation).await? {
+        match dispatch(self.inner.clone(), Default::default(), operation).await? {
             structfs_service::Response::Read(found) => Ok(found),
             _ => Err(Error::store("host", "read", "response kind mismatch")),
         }
@@ -154,7 +192,7 @@ impl HostStore {
     /// Write through the provider without blocking the calling task.
     pub async fn write(&self, to: &Path, data: Record) -> Result<Path, Error> {
         let operation = structfs_service::Operation::Write(to.clone(), data);
-        match dispatch(self.0.clone(), Default::default(), operation).await? {
+        match dispatch(self.inner.clone(), Default::default(), operation).await? {
             structfs_service::Response::Written(path) => Ok(path),
             _ => Err(Error::store("host", "write", "response kind mismatch")),
         }
@@ -216,7 +254,7 @@ async fn dispatch(
 /// Mount a concurrent async provider without holding its mutex across I/O.
 /// Detached methods must return promptly; their futures do the waiting.
 pub fn async_host_store(store: impl structfs_core_store::DetachedStore + 'static) -> HostStore {
-    HostStore(HostInner::Async(Arc::new(std::sync::Mutex::new(Box::new(
+    HostStore::from_inner(HostInner::Async(Arc::new(std::sync::Mutex::new(Box::new(
         store,
     )))))
 }
@@ -224,14 +262,14 @@ pub fn async_host_store(store: impl structfs_core_store::DetachedStore + 'static
 /// Wrap a synchronous store as a [`HostStore`]. Its operations run on the
 /// blocking pool, one at a time.
 pub fn host_store(store: impl Store + 'static) -> HostStore {
-    HostStore(HostInner::Sync(Shared::new(
+    HostStore::from_inner(HostInner::Sync(Shared::new(
         Box::new(store) as Box<dyn Store>
     )))
 }
 
 /// Register a native service without implementing a Wasm driver.
 pub fn service_host_store(service: Arc<dyn structfs_service::Service>) -> HostStore {
-    HostStore(HostInner::Service(service))
+    HostStore::from_inner(HostInner::Service(service))
 }
 
 struct RoutedTarget {
@@ -282,7 +320,7 @@ impl structfs_service::Service for RoutedTarget {
                 },
                 // Grants were flattened by `routed_mount`; every host
                 // provider shares the one dispatch.
-                Target::Store(HostStore(store)) => dispatch(store, context, operation).await,
+                Target::Store(HostStore { inner, .. }) => dispatch(inner, context, operation).await,
             }
         })
     }
@@ -292,14 +330,18 @@ impl structfs_service::Service for RoutedTarget {
 fn unsupported_operation() -> Error {
     Error::invalid_argument("unsupported service operation kind")
 }
-fn routed_mount(
+pub(crate) fn routed_mount(
     admission: Arc<RtCtx>,
     prefix: Path,
     mut base: Path,
     mut target: Target,
 ) -> structfs_service::Mount {
     let mut execution = admission.clone();
-    while let Target::Store(HostStore(HostInner::Grant(grant))) = &target {
+    while let Target::Store(HostStore {
+        inner: HostInner::Grant(grant),
+        ..
+    }) = &target
+    {
         base = grant.base.join(&base);
         execution = grant.ctx.clone();
         target = grant.target.clone();
@@ -353,7 +395,7 @@ impl WiringTable {
     /// held — whoever still holds the store or a parked read on it.
     pub(crate) fn stopped(&self) {
         for store in &self.owned {
-            if let HostInner::Resumable(_, resume) = &store.0 {
+            if let HostInner::Resumable(_, resume) = &store.inner {
                 resume.stopped();
             }
         }
@@ -369,24 +411,107 @@ impl WiringTable {
     /// mount's prefix.
     pub(crate) fn resumable(&self, path: &Path) -> Option<(Arc<dyn SeekResume>, Path, Path)> {
         match self.resolve(path)? {
-            (Target::Store(HostStore(HostInner::Resumable(_, resume))), rest, prefix) => {
-                Some((resume.clone(), rest, prefix.clone()))
-            }
+            (
+                Target::Store(HostStore {
+                    inner: HostInner::Resumable(_, resume),
+                    ..
+                }),
+                rest,
+                prefix,
+            ) => Some((resume.clone(), rest, prefix.clone())),
             _ => None,
         }
+    }
+
+    /// Where `path`'s descriptor lives: the store it finally reaches
+    /// through any grants, and its path there (each grant's base joined
+    /// in front), so the lens is read at `meta/<base>/<rest>` on that
+    /// store — not at `<base>/meta/<rest>`, which a sub-tree grant's
+    /// routing would produce.
+    pub(crate) fn lens_route(&self, path: &Path) -> Option<LensRoute> {
+        let (mut target, local, prefix) = self.resolve(path)?;
+        let mut rest = local.clone();
+        let mut execution = None;
+        while let Target::Store(HostStore {
+            inner: HostInner::Grant(grant),
+            ..
+        }) = target
+        {
+            rest = grant.base.join(&rest);
+            execution = Some(grant.ctx.clone());
+            target = &grant.target;
+        }
+        Some(LensRoute {
+            prefix: prefix.clone(),
+            target: target.clone(),
+            local,
+            rest,
+            execution,
+        })
     }
 
     /// Every resumable mount, once each.
     fn resumes(&self) -> Vec<Arc<dyn SeekResume>> {
         let mut found: Vec<Arc<dyn SeekResume>> = Vec::new();
         for (_, target) in self.entries.entries() {
-            if let Target::Store(HostStore(HostInner::Resumable(_, resume))) = target {
+            if let Target::Store(HostStore {
+                inner: HostInner::Resumable(_, resume),
+                ..
+            }) = target
+            {
                 if !found.iter().any(|seen| Arc::ptr_eq(seen, resume)) {
                     found.push(resume.clone());
                 }
             }
         }
         found
+    }
+}
+
+/// The store a namespace path finally reaches, for reading its meta lens
+/// ([`WiringTable::lens_route`]).
+pub(crate) struct LensRoute {
+    /// The namespace mount the path is beneath.
+    pub(crate) prefix: Path,
+    /// The final target, past any grants.
+    pub(crate) target: Target,
+    /// The path beneath the namespace mount.
+    pub(crate) local: Path,
+    /// The path on the final target: `local` with every grant's base in
+    /// front.
+    pub(crate) rest: Path,
+    /// The last grant's runtime context, if the route crossed one.
+    pub(crate) execution: Option<Arc<RtCtx>>,
+}
+
+impl LensRoute {
+    /// Whether the target serves a meta lens: a host store the host opted
+    /// in ([`HostStore::with_meta_lens`]), or another block, which declares
+    /// its own paths.
+    pub(crate) fn lensed(&self) -> bool {
+        match &self.target {
+            Target::Block(_) => true,
+            Target::Store(store) => store.meta_lens,
+        }
+    }
+
+    /// Whether the target is a host store (not another block).
+    pub(crate) fn to_host(&self) -> bool {
+        matches!(self.target, Target::Store(_))
+    }
+
+    /// A client straight to the target, unrooted: `meta/...` is read at the
+    /// store's own root.
+    pub(crate) fn client(&self, admission: &Arc<RtCtx>) -> structfs_service::Client {
+        let ctx = self.execution.clone().unwrap_or_else(|| admission.clone());
+        structfs_service::Router::shared(vec![routed_mount(
+            ctx,
+            path!(""),
+            path!(""),
+            self.target.clone(),
+        )])
+        .expect("one route")
+        .client()
     }
 }
 
@@ -440,9 +565,12 @@ pub struct Namespace {
     iso: Arc<IsoSurface>,
     wiring: Arc<WiringTable>,
     routed: structfs_service::Client,
+    /// The mounts' meta lenses, shared with the iso surface's watches.
+    meta: Arc<MetaLens>,
     cell: Arc<BlockCell>,
     /// Transcripts (spec 12): every operation through this namespace is
-    /// recorded to, or answered from, the block's transcript.
+    /// recorded to, or answered from, the block's transcript — by its
+    /// path's determinism class.
     transcript: Option<BlockTranscript>,
     /// The session log (spec 12): a forensic witness of every
     /// operation's arrival order across the assembly. Observation-class:
@@ -478,12 +606,21 @@ impl Namespace {
             .expect("deduplicated wiring")
             .client();
         // Watches read through this same routing (spec 09): a watch has
-        // exactly the authority a direct read of its path would.
-        iso.attach_watch_route(crate::iso::WatchRoute {
-            client: routed.clone(),
-            context: route_context(&ctx),
-            wiring: wiring.clone(),
-        });
+        // exactly the authority a direct read of its path would. Meta
+        // lenses are read through it too.
+        let mode = match &transcript {
+            Some(BlockTranscript::Recording { .. }) => crate::meta::Mode::Recording,
+            Some(BlockTranscript::Replaying { .. }) => crate::meta::Mode::Replaying,
+            _ => crate::meta::Mode::Live,
+        };
+        let meta = Arc::new(MetaLens::new(
+            ctx.clone(),
+            routed.clone(),
+            route_context(&ctx),
+            wiring.clone(),
+            mode,
+        ));
+        iso.attach_watch_route(meta.clone());
         let prefix_arms = transcript
             .as_ref()
             .is_some_and(BlockTranscript::hands_off)
@@ -493,6 +630,7 @@ impl Namespace {
             iso,
             wiring,
             routed,
+            meta,
             cell,
             transcript,
             session,
@@ -575,8 +713,11 @@ impl Namespace {
 
 // The transcript interposes at the trait impls so that every operation a block
 // makes — iso, wired services, even the root listing — crosses it
-// uniformly (spec 12). Under replay the live world is never consulted:
-// no iso surface, no wiring targets, no effects.
+// uniformly (spec 12). Under replay the live world is consulted only for
+// the operations a recorded class record pinned as `observation` (served
+// live by definition); everything else — no iso surface, no wiring
+// targets, no effects, and no store's meta lens — comes from the
+// transcript.
 impl Namespace {
     /// Witness one completed operation in the session log, if one is
     /// attached. `entry` is the transcript index the operation occupied
@@ -586,6 +727,83 @@ impl Namespace {
             session
                 .log
                 .witness(&session.block, op, at, outcome, entry)
+                .await;
+        }
+    }
+
+    /// The determinism class (spec 12) that governs how the transcript
+    /// treats an operation on `at`, when one is declared: the spec 12
+    /// defaults beneath `iso/`; beneath a host-store mount the host opted
+    /// in ([`HostStore::with_meta_lens`]), the `class` its descriptor
+    /// declares — read live and pinned while recording, taken from the
+    /// transcript's pins alone while replaying. `None` — record whole, as
+    /// an input — when no transcript classifies (none is kept, or a seek
+    /// handed off), when the path routes to another block or an un-opted
+    /// store, or when nothing pinned declares a class there.
+    ///
+    /// `Some(class)` when decided without reading a store; `None` when
+    /// only the live lens can say (recording, an unpinned path on an
+    /// opted-in host store).
+    fn known_class(&self, at: &Path) -> Option<Option<Class>> {
+        let classifies = self
+            .transcript
+            .as_ref()
+            .is_some_and(BlockTranscript::classifies);
+        if !classifies || at.is_empty() {
+            return Some(None);
+        }
+        if &at[0] == "iso" {
+            return Some(crate::meta::iso_class(&at.slice(1, at.len())));
+        }
+        self.meta.known_class(at)
+    }
+
+    /// Before each operation: hand off if a seek is due, adopt the class
+    /// records that precede the operation in a replayed transcript, and
+    /// classify it ([`Self::known_class`]). Whatever is known without a
+    /// store — the `/iso` defaults, the pins — is decided at once, as a
+    /// replay decides it; only a live lens read runs inside the execution
+    /// scope, as the operation itself does. A scope that ends before or
+    /// during that read leaves the operation unclassified and pins
+    /// nothing, so its replay (which finds no pin) agrees; the operation
+    /// then fails in the same scope, and that failure is recorded like any
+    /// answer.
+    async fn prepare(&mut self, at: &Path) -> Option<Class> {
+        self.hand_off_if_ready().await;
+        if let Some(transcript) = &mut self.transcript {
+            for pin in transcript.take_pins() {
+                self.meta.adopt(pin);
+            }
+        }
+        if let Some(known) = self.known_class(at) {
+            return known;
+        }
+        match self.ctx.execution_scope() {
+            Some(scope) => scope
+                .run(async { Ok(self.meta.read_class(at).await) })
+                .await
+                .unwrap_or(None),
+            None => self.meta.read_class(at).await,
+        }
+    }
+
+    /// Write the descriptors pinned since the last call into the recorded
+    /// transcript, ahead of the operation entry that follows.
+    async fn flush_pins(&mut self) -> Result<(), Error> {
+        let pins = self.meta.take_pending();
+        match &mut self.transcript {
+            Some(transcript) if !pins.is_empty() => transcript.record_pins(pins).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// An `observation` operation's witness: on the session timeline, on
+    /// no transcript.
+    async fn witness_observation(&self, op: &str, at: &Path, outcome: String) {
+        if let Some(session) = &self.session {
+            session
+                .log
+                .witness_observation(&session.block, op, at, outcome)
                 .await;
         }
     }
@@ -612,6 +830,9 @@ impl Namespace {
             .is_some_and(BlockTranscript::handoff_ready)
         {
             self.transcript = Some(BlockTranscript::HandedOff);
+            // Live from here: watches read descriptors live again (the
+            // prefix's pins stay, and re-armed watches are judged by them).
+            self.meta.set_mode(crate::meta::Mode::Live);
             for resume in self.wiring.resumes() {
                 if let Err(error) = resume.resume().await {
                     tracing::warn!(block = %self.cell.name, %error, "a mount failed to resume");
@@ -644,11 +865,23 @@ impl Namespace {
 #[async_trait::async_trait]
 impl structfs_core_store::AsyncReader for Namespace {
     async fn read_async(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        self.hand_off_if_ready().await;
-        let entry = self.transcript.as_ref().and_then(BlockTranscript::position);
+        if self.prepare(from).await == Some(Class::Observation) {
+            // Outside the recording: served live, recorded or replayed.
+            self.flush_pins().await?;
+            let result = match self.ctx.execution_scope() {
+                Some(scope) => scope.run(self.read_live(from)).await,
+                None => self.read_live(from).await,
+            };
+            self.witness_observation("read", from, crate::session::read_outcome(&result))
+                .await;
+            self.sim_yield().await;
+            return result;
+        }
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
                 let result = transcript.replay_read(from);
+                // The session log links the line the replay consumed.
+                let entry = transcript.last_line();
                 if let Some(arms) = &mut self.prefix_arms {
                     arms.observe_read(from, &result);
                 }
@@ -668,9 +901,12 @@ impl structfs_core_store::AsyncReader for Namespace {
             Some(scope) => scope.run(self.read_live(from)).await,
             None => self.read_live(from).await,
         };
-        if let Some(transcript) = &mut self.transcript {
-            transcript.record_read(from, &result).await?;
-        }
+        self.flush_pins().await?;
+        // The session log links the line the operation was recorded at.
+        let entry = match &mut self.transcript {
+            Some(transcript) => transcript.record_read(from, &result).await?,
+            None => None,
+        };
         self.witness("read", from, crate::session::read_outcome(&result), entry)
             .await;
         self.sim_yield().await;
@@ -681,17 +917,36 @@ impl structfs_core_store::AsyncReader for Namespace {
 #[async_trait::async_trait]
 impl structfs_core_store::AsyncWriter for Namespace {
     async fn write_async(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
-        // The digest is computed before dispatch (write_live consumes the
-        // record) and only when a transcript will use it.
+        let class = self.prepare(to).await;
+        if class == Some(Class::Observation) {
+            // Outside the recording: served live, recorded or replayed.
+            self.flush_pins().await?;
+            let result = match self.ctx.execution_scope() {
+                Some(scope) => scope.run(self.write_live(to, data)).await,
+                None => self.write_live(to, data).await,
+            };
+            self.witness_observation("write", to, crate::session::write_outcome(&result))
+                .await;
+            self.sim_yield().await;
+            return result;
+        }
+        // The digest (and a kept effect payload) are taken before dispatch
+        // (write_live consumes the record), and only when a transcript
+        // will use them.
         let wrote = self
             .transcript
             .as_ref()
             .and_then(|_| crate::transcript::digest(&data));
-        self.hand_off_if_ready().await;
-        let entry = self.transcript.as_ref().and_then(BlockTranscript::position);
+        let payload = (class == Some(Class::Effect)
+            && self
+                .transcript
+                .as_ref()
+                .is_some_and(BlockTranscript::keeps_effect_payloads))
+        .then(|| data.clone());
         match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
                 let result = transcript.replay_write(to, wrote);
+                let entry = transcript.last_line();
                 if let Some(arms) = &mut self.prefix_arms {
                     arms.observe_write(to, &data, &result);
                 }
@@ -718,9 +973,12 @@ impl structfs_core_store::AsyncWriter for Namespace {
             Some(scope) => scope.run(self.write_live(to, data)).await,
             None => self.write_live(to, data).await,
         };
-        if let Some(transcript) = &mut self.transcript {
-            transcript.record_write(to, wrote, &result).await?;
-        }
+        // Pins an arm's watchability check learned, too.
+        self.flush_pins().await?;
+        let entry = match &mut self.transcript {
+            Some(transcript) => transcript.record_write(to, wrote, payload, &result).await?,
+            None => None,
+        };
         self.witness("write", to, crate::session::write_outcome(&result), entry)
             .await;
         self.sim_yield().await;
@@ -745,9 +1003,9 @@ impl Writer for Namespace {
 }
 
 impl Drop for Namespace {
-    /// A replayed block that exits with entries unconsumed stopped short
-    /// of the recorded run. Not an error — a block may legitimately exit
-    /// early on a replayed shutdown request — but worth a trace.
+    /// A replayed block that ends with entries unconsumed stopped short of
+    /// the recorded run: its run fails unless a shutdown ended it (see
+    /// `BlockTranscript::remaining`); either way, a trace.
     fn drop(&mut self) {
         if let Some(transcript) = &self.transcript {
             let remaining = transcript.remaining();

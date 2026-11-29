@@ -38,6 +38,13 @@
 //! log (what the tests use), or anything else. The on-disk
 //! representation is the store's business, never the runtime's.
 //!
+//! What is recorded follows each path's determinism class, as the store
+//! declares it (spec 12, *Classes Declared by Stores*; `crate::meta`): an
+//! `observation` is never recorded and is served live, recorded or
+//! replayed; an `effect` write records its acknowledgement and digest, its
+//! payload ([`TranscriptEntry::payload`]) only when effect payloads are
+//! kept; an `input`, or a path that declares no class, is recorded whole.
+//!
 //! Transcription is a mode, not a mandate: with
 //! [`TranscriptMode::Off`] (the default) nothing here runs and no
 //! obligations apply.
@@ -59,7 +66,10 @@
 //! replays it separately.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+
+use crate::meta::Pin;
 
 use serde::{Deserialize, Serialize};
 use structfs_core_store::{path, CodecDiagnostic, Error, Path, Record, Value};
@@ -128,6 +138,33 @@ pub struct TranscriptEntry {
     /// the digest is enough to catch the lie).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<String>,
+    /// For `effect` writes recorded with effect payloads kept
+    /// ([`crate::RuntimeConfig::with_effect_payloads`]): the payload, for
+    /// inspection. Replay never reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Record>,
+}
+
+/// The `op` of a class record: a descriptor pinned for a mount (spec 12,
+/// *Classes Declared by Stores*) — `{"op": "class", "path": <mount>,
+/// "template"?, "class"?, "watch"?, "host"?}`. It is not an operation: it
+/// is not a [`TranscriptEntry`], and a reader that classifies nothing
+/// skips it. It is a line of the log like any other, so it has a line
+/// index; operation counts (seek horizons) skip it.
+pub(crate) const CLASS_RECORD: &str = "class";
+
+/// Whether a transcript line (as [`read_log`] returns it) is a class
+/// record rather than an operation entry.
+pub fn is_class_record(line: &Value) -> bool {
+    matches!(line.get(&path!("op")), Some(Value::String(op)) if op == CLASS_RECORD)
+}
+
+/// One line of a replayed transcript.
+pub(crate) enum Line {
+    /// An operation entry, at its line index in the log.
+    Op(u64, Box<TranscriptEntry>),
+    /// A class record.
+    Class(Pin),
 }
 
 /// The write-payload digest: fnv1a-64 over the record's canonical JSON,
@@ -273,16 +310,27 @@ impl LogPaging {
 pub(crate) enum BlockTranscript {
     Recording {
         log: HostStore,
-        /// Entries appended so far — the next entry's index.
-        appended: u64,
+        /// Lines appended so far (operations and class records) — the next
+        /// line's index.
+        lines: u64,
+        /// Keep `effect` writes' payloads on the transcript.
+        effect_payloads: bool,
     },
     Replaying {
-        entries: VecDeque<TranscriptEntry>,
-        /// Entries consumed so far — the index divergence errors cite.
-        cursor: usize,
+        /// Operation entries, with the class records that precede them.
+        entries: VecDeque<Line>,
+        /// The line index of the last operation consumed — what a replay
+        /// that runs out reports.
+        last: Option<u64>,
+        /// The line the most recent operation consumed, if it consumed
+        /// one — what its session-log `entry` links to.
+        linked: Option<u64>,
         /// Seek mode: hand off to live execution when the entries run
         /// out, instead of failing the run.
         then_live: bool,
+        /// Operation entries not yet consumed, shared with whoever judges
+        /// the run when it ends ([`BlockTranscript::unconsumed`]).
+        left: Arc<AtomicUsize>,
     },
     /// A seek that reached its horizon: the block runs live, the
     /// transcript inert.
@@ -303,18 +351,40 @@ pub(crate) struct PreambleProfile {
 }
 
 impl BlockTranscript {
-    pub(crate) fn recording(log: HostStore) -> Self {
-        BlockTranscript::Recording { log, appended: 0 }
+    /// Record to `log`, keeping `effect` writes' payloads when
+    /// `effect_payloads` (otherwise only their digests).
+    pub(crate) fn recording(log: HostStore, effect_payloads: bool) -> Self {
+        BlockTranscript::Recording {
+            log,
+            lines: 0,
+            effect_payloads,
+        }
     }
 
-    /// The index the next operation will occupy (recording) or consume
-    /// (replaying) — what a session-log entry links to. `None` once a
-    /// seek has handed off: live operations have no transcript entry.
-    pub(crate) fn position(&self) -> Option<u64> {
+    /// Whether operations are classified at all: while recording, or
+    /// replaying (a seek's prefix included) — never once handed off.
+    pub(crate) fn classifies(&self) -> bool {
+        !matches!(self, BlockTranscript::HandedOff)
+    }
+
+    /// Whether an `effect` write's payload goes on the transcript.
+    pub(crate) fn keeps_effect_payloads(&self) -> bool {
+        matches!(
+            self,
+            BlockTranscript::Recording {
+                effect_payloads: true,
+                ..
+            }
+        )
+    }
+
+    /// The line index of the operation a replay consumed last — what its
+    /// session-log entry links to (recording, [`Self::record_read`] and
+    /// [`Self::record_write`] return it).
+    pub(crate) fn last_line(&self) -> Option<u64> {
         match self {
-            BlockTranscript::Recording { appended, .. } => Some(*appended),
-            BlockTranscript::Replaying { cursor, .. } => Some(*cursor as u64),
-            BlockTranscript::HandedOff => None,
+            BlockTranscript::Replaying { linked, .. } => *linked,
+            _ => None,
         }
     }
 
@@ -325,11 +395,51 @@ impl BlockTranscript {
         matches!(
             self,
             BlockTranscript::Replaying {
-                entries,
+                left,
                 then_live: true,
                 ..
-            } if entries.is_empty()
+            } if left.load(Ordering::SeqCst) == 0
         )
+    }
+
+    /// The replay's count of unconsumed operation entries, for judging the
+    /// run when it ends: a replay that stops short of the recorded run
+    /// fails (spec 12).
+    pub(crate) fn unconsumed(&self) -> Option<Arc<AtomicUsize>> {
+        match self {
+            BlockTranscript::Replaying { left, .. } => Some(left.clone()),
+            _ => None,
+        }
+    }
+
+    /// Append the class records of `pins` (spec 12: classes are pinned in
+    /// the transcript, before the operation they first classified). They
+    /// are not operations (seek horizons do not count them), but each is a
+    /// line of the log.
+    pub(crate) async fn record_pins(&mut self, pins: Vec<Pin>) -> Result<(), Error> {
+        let BlockTranscript::Recording { log, lines, .. } = self else {
+            return Ok(());
+        };
+        for pin in pins {
+            log.write(&path!("append"), Record::parsed(pin.to_value()))
+                .await?;
+            *lines += 1;
+        }
+        Ok(())
+    }
+
+    /// The class records that come next, before the next operation entry.
+    pub(crate) fn take_pins(&mut self) -> Vec<Pin> {
+        let BlockTranscript::Replaying { entries, .. } = self else {
+            return Vec::new();
+        };
+        let mut pins = Vec::new();
+        while let Some(Line::Class(_)) = entries.front() {
+            if let Some(Line::Class(pin)) = entries.pop_front() {
+                pins.push(pin);
+            }
+        }
+        pins
     }
 
     /// Whether this is a seek's prefix, which hands off to live execution.
@@ -348,13 +458,30 @@ impl BlockTranscript {
     pub(crate) async fn seeking(log: HostStore, to: Option<u64>) -> Result<Self, Error> {
         let mut loaded = Self::replaying(log).await?;
         let BlockTranscript::Replaying {
-            entries, then_live, ..
+            entries,
+            then_live,
+            left,
+            ..
         } = &mut loaded
         else {
             unreachable!("replaying() builds Replaying");
         };
         if let Some(horizon) = to {
-            entries.truncate(horizon as usize);
+            // The horizon counts operation entries: cut just after the
+            // horizon-th, dropping the class records of later operations.
+            let mut ops = 0u64;
+            let cut = entries
+                .iter()
+                .position(|line| {
+                    if ops == horizon {
+                        return true;
+                    }
+                    ops += u64::from(matches!(line, Line::Op(..)));
+                    false
+                })
+                .unwrap_or(entries.len());
+            entries.truncate(cut);
+            left.store(ops as usize, Ordering::SeqCst);
         }
         *then_live = true;
         Ok(loaded)
@@ -372,7 +499,12 @@ impl BlockTranscript {
         let BlockTranscript::Replaying { entries, .. } = self else {
             return profile;
         };
-        for (index, entry) in entries.iter().enumerate() {
+        // Indexes are line indexes in the log, as divergence errors cite.
+        let operations = entries.iter().filter_map(|line| match line {
+            Line::Op(index, entry) => Some((*index, entry)),
+            Line::Class(_) => None,
+        });
+        for (index, entry) in operations {
             let components: Vec<&str> = entry.path.iter().collect();
             let found = matches!(entry.answer, TranscriptAnswer::Found(_));
             match (entry.op.as_str(), components.as_slice()) {
@@ -405,7 +537,7 @@ impl BlockTranscript {
                 ("write", [first, ..])
                     if *first != "iso" && profile.peer_write.is_none() && !resumes(&entry.path) =>
                 {
-                    profile.peer_write = Some((index as u64, entry.path.clone()));
+                    profile.peer_write = Some((index, entry.path.clone()));
                 }
                 _ => {}
             }
@@ -417,13 +549,28 @@ impl BlockTranscript {
     pub(crate) async fn replaying(log: HostStore) -> Result<Self, Error> {
         let items = read_log(&log).await?;
         let mut entries = VecDeque::with_capacity(items.len());
-        for item in items {
-            entries.push_back(from_value::<TranscriptEntry>(item)?);
+        let mut operations = 0;
+        for (index, item) in (0u64..).zip(items) {
+            if is_class_record(&item) {
+                let pin = Pin::from_value(&item).ok_or_else(|| {
+                    Error::store(
+                        "transcript",
+                        "replay",
+                        format!("malformed class record at line {index}"),
+                    )
+                })?;
+                entries.push_back(Line::Class(pin));
+            } else {
+                entries.push_back(Line::Op(index, Box::new(from_value(item)?)));
+                operations += 1;
+            }
         }
         Ok(BlockTranscript::Replaying {
             entries,
-            cursor: 0,
+            last: None,
+            linked: None,
             then_live: false,
+            left: Arc::new(AtomicUsize::new(operations)),
         })
     }
 
@@ -431,83 +578,115 @@ impl BlockTranscript {
         matches!(self, BlockTranscript::Replaying { .. })
     }
 
-    /// Entries the replay has not consumed. A replayed block that
-    /// finishes with entries remaining stopped short of the recorded
-    /// run — worth a warning, though not an error: a block may
-    /// legitimately exit early on a replayed shutdown request.
+    /// Operation entries the replay has not consumed. A replayed block
+    /// whose run ends on its own with entries remaining stopped short of
+    /// the recorded run, and its run fails; one stopped by a shutdown has
+    /// only a warning (the runtime may end a replayed block before its
+    /// transcript does — the public block finished and its assembly shut
+    /// down).
     pub(crate) fn remaining(&self) -> usize {
         match self {
             BlockTranscript::Recording { .. } | BlockTranscript::HandedOff => 0,
-            BlockTranscript::Replaying { entries, .. } => entries.len(),
+            BlockTranscript::Replaying { left, .. } => left.load(Ordering::SeqCst),
         }
     }
 
-    /// Append one answered operation. Failing to record fails the
-    /// operation: a transcript with a hole is worse than a failed run.
+    /// Append one answered operation; its line index, while recording.
+    /// Failing to record fails the operation: a transcript with a hole is
+    /// worse than a failed run.
     async fn record(
         &mut self,
         op: &str,
         at: &Path,
         answer: TranscriptAnswer,
         wrote: Option<String>,
-    ) -> Result<(), Error> {
-        let BlockTranscript::Recording { log, appended } = self else {
-            return Ok(());
+        payload: Option<Record>,
+    ) -> Result<Option<u64>, Error> {
+        let BlockTranscript::Recording { log, lines, .. } = self else {
+            return Ok(None);
         };
         let entry = TranscriptEntry {
             op: op.to_string(),
             path: at.clone(),
             answer,
             wrote,
+            payload,
         };
         log.write(&path!("append"), Record::parsed(to_value(&entry)?))
             .await?;
-        *appended += 1;
-        Ok(())
+        let line = *lines;
+        *lines += 1;
+        Ok(Some(line))
     }
 
+    /// Append a read; its line index, while recording.
     pub(crate) async fn record_read(
         &mut self,
         at: &Path,
         result: &Result<Option<Record>, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<u64>, Error> {
         let answer = match result {
             Ok(Some(record)) => TranscriptAnswer::Found(record.clone()),
             Ok(None) => TranscriptAnswer::Absent,
             Err(error) => TranscriptAnswer::Failed(error_to_transcript(error)),
         };
-        self.record("read", at, answer, None).await
+        self.record("read", at, answer, None, None).await
     }
 
+    /// Append a write: its acknowledgement, the payload's digest, and —
+    /// for an `effect` write with effect payloads kept — the payload.
     pub(crate) async fn record_write(
         &mut self,
         at: &Path,
         wrote: Option<String>,
+        payload: Option<Record>,
         result: &Result<Path, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<u64>, Error> {
         let answer = match result {
             Ok(path) => TranscriptAnswer::Wrote(path.clone()),
             Err(error) => TranscriptAnswer::Failed(error_to_transcript(error)),
         };
-        self.record("write", at, answer, wrote).await
+        self.record("write", at, answer, wrote, payload).await
     }
 
     /// The next entry, checked against what the block actually asked.
     fn next(&mut self, op: &str, at: &Path) -> Result<TranscriptEntry, Error> {
         let BlockTranscript::Replaying {
-            entries, cursor, ..
+            entries,
+            last,
+            linked,
+            left,
+            ..
         } = self
         else {
             return Err(Error::store("transcript", "replay", "not replaying"));
         };
-        let index = *cursor;
-        let Some(entry) = entries.pop_front() else {
+        *linked = None;
+        // The namespace takes the class records before each operation, so
+        // none is left here; were one skipped, a replay would classify
+        // later operations without it.
+        debug_assert!(
+            !matches!(entries.front(), Some(Line::Class(_))),
+            "a class record was not taken before {op} {at}"
+        );
+        while let Some(Line::Class(_)) = entries.front() {
+            entries.pop_front();
+        }
+        let Some(Line::Op(index, entry)) = entries.pop_front() else {
+            // The operation consumed no line: its witness links to none,
+            // and the report names the last operation the replay had.
+            let after = match last {
+                Some(line) => format!("after entry {line}"),
+                None => "before any entry".to_string(),
+            };
             return Err(Error::conflict(format!(
-                "the transcript ran out at entry {index}, {op} {at} — the replayed \
+                "the transcript ran out {after}, at {op} {at} — the replayed \
                  run asked more of the world than the recorded one did"
             )));
         };
-        *cursor += 1;
+        *last = Some(index);
+        *linked = Some(index);
+        left.fetch_sub(1, Ordering::SeqCst);
         if entry.op != op || entry.path != *at {
             return Err(Error::conflict(format!(
                 "replay diverged at entry {index}: the transcript recorded {} {}, \
@@ -515,7 +694,7 @@ impl BlockTranscript {
                 entry.op, entry.path
             )));
         }
-        Ok(entry)
+        Ok(*entry)
     }
 
     pub(crate) fn replay_read(&mut self, at: &Path) -> Result<Option<Record>, Error> {
@@ -564,6 +743,7 @@ mod tests {
             path: path!("iso/time/now"),
             answer,
             wrote: None,
+            payload: Some(Record::parsed(Value::Bytes(vec![1, 2]))),
         };
         let value = to_value(&entry).unwrap();
         let reread = from_value::<TranscriptEntry>(value.clone()).unwrap();
@@ -609,7 +789,8 @@ mod tests {
     #[tokio::test]
     async fn record_then_replay_answers_in_order() {
         let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
-        let mut transcript = BlockTranscript::recording(log.clone());
+        let mut transcript = BlockTranscript::recording(log.clone(), true);
+        assert!(transcript.keeps_effect_payloads() && transcript.classifies());
         transcript
             .record_read(
                 &path!("iso/random/uuid"),
@@ -621,10 +802,17 @@ mod tests {
             .record_write(
                 &path!("services/kv/greeting"),
                 digest(&Record::parsed(Value::from("hello"))),
+                Some(Record::parsed(Value::from("hello"))),
                 &Ok(path!("greeting")),
             )
             .await
             .unwrap();
+        // The kept payload is on the transcript, for inspection only.
+        let kept = from_value::<TranscriptEntry>(read_log(&log).await.unwrap()[1].clone()).unwrap();
+        assert_eq!(
+            kept.payload.and_then(|p| p.as_value().cloned()),
+            Some(Value::from("hello"))
+        );
         transcript
             .record_read(
                 &path!("services/nothing"),
@@ -673,6 +861,7 @@ mod tests {
             path: Path::parse(at).unwrap(),
             answer: TranscriptAnswer::Found(Record::parsed(Value::Null)),
             wrote: None,
+            payload: None,
         };
         let entries = [
             found("iso/time/after/99999999999999999999"),
@@ -682,9 +871,14 @@ mod tests {
             found("iso/time/now"),
         ];
         let transcript = BlockTranscript::Replaying {
-            entries: entries.into_iter().collect(),
-            cursor: 0,
+            entries: (0u64..)
+                .zip(entries)
+                .map(|(i, e)| Line::Op(i, Box::new(e)))
+                .collect(),
+            last: None,
+            linked: None,
             then_live: true,
+            left: Arc::new(AtomicUsize::new(5)),
         };
         let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.
@@ -699,7 +893,8 @@ mod tests {
     #[tokio::test]
     async fn divergence_and_exhaustion_fail_loudly() {
         let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
-        let mut transcript = BlockTranscript::recording(log.clone());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        assert!(!transcript.keeps_effect_payloads());
         transcript
             .record_read(&path!("iso/time/now"), &Ok(None))
             .await
@@ -713,5 +908,146 @@ mod tests {
         replay.replay_read(&path!("iso/time/now")).unwrap();
         let out = replay.replay_read(&path!("iso/time/now")).unwrap_err();
         assert!(out.to_string().contains("ran out"), "{out}");
+        assert_eq!(replay.remaining(), 0);
+    }
+
+    /// The shared fixture with a class record (the browser host's
+    /// `class records are skipped but keep their lines` reads the same
+    /// file): indexes are lines, and the messages match the browser's.
+    #[tokio::test]
+    async fn the_class_record_fixture_reports_lines() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/class-records.jsonl");
+        let text = std::fs::read_to_string(fixture).unwrap();
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        for line in text.lines() {
+            let value =
+                structfs_serde_store::json_to_value(serde_json::from_str(line).unwrap()).unwrap();
+            log.write(&path!("append"), Record::parsed(value))
+                .await
+                .unwrap();
+        }
+        let mut diverged = BlockTranscript::replaying(log.clone()).await.unwrap();
+        assert!(diverged.take_pins().is_empty());
+        diverged.replay_read(&path!("iso/time/now")).unwrap();
+        assert_eq!(diverged.take_pins().len(), 1);
+        let error = diverged.replay_read(&path!("iso/self/id")).unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "replay diverged at entry 2: the transcript recorded read iso/random/uuid"
+            ),
+            "{error}"
+        );
+
+        let mut out = BlockTranscript::replaying(log).await.unwrap();
+        out.take_pins();
+        out.replay_read(&path!("iso/time/now")).unwrap();
+        out.take_pins();
+        out.replay_read(&path!("iso/random/uuid")).unwrap();
+        let error = out.replay_read(&path!("iso/time/now")).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("the transcript ran out after entry 2, at read iso/time/now"),
+            "{error}"
+        );
+    }
+
+    /// Replaying an operation with a class record still untaken before it
+    /// would classify later operations without that pin: a bug, caught.
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    #[should_panic(expected = "class record was not taken")]
+    async fn an_untaken_class_record_is_a_bug() {
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        let marker = Pin {
+            prefix: path!("svc"),
+            template: None,
+            descriptor: crate::meta::Descriptor {
+                blocking: None,
+                consuming: None,
+                class: None,
+            },
+            host: true,
+        };
+        transcript.record_pins(vec![marker]).await.unwrap();
+        transcript
+            .record_read(&path!("iso/time/now"), &Ok(None))
+            .await
+            .unwrap();
+        let mut replay = BlockTranscript::replaying(log).await.unwrap();
+        let _ = replay.replay_read(&path!("iso/time/now"));
+    }
+
+    /// Class records ride the transcript before the operation they first
+    /// classified. They are lines of the log (an operation's index is its
+    /// line), but not operations (a seek's horizon counts operations), and
+    /// survive a horizon only when they precede an operation inside it.
+    #[tokio::test]
+    async fn class_records_are_lines_but_not_operations() {
+        use crate::meta::{Class, Descriptor};
+        let pin = |template: &str| Pin {
+            prefix: path!("services/net"),
+            template: Some(template.to_string()),
+            descriptor: Descriptor {
+                blocking: None,
+                consuming: None,
+                class: Some(Class::Effect),
+            },
+            host: true,
+        };
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        transcript.record_pins(vec![pin("tx")]).await.unwrap();
+        let tx = transcript
+            .record_write(&path!("services/net/tx"), None, None, &Ok(path!("tx")))
+            .await
+            .unwrap();
+        transcript.record_pins(vec![pin("send")]).await.unwrap();
+        let now = transcript
+            .record_read(&path!("iso/time/now"), &Ok(None))
+            .await
+            .unwrap();
+        assert_eq!((tx, now), (Some(1), Some(3)), "line indexes");
+        assert!(transcript.take_pins().is_empty());
+        let lines = read_log(&log).await.unwrap();
+        assert!(is_class_record(&lines[0]) && is_class_record(&lines[2]));
+        assert_eq!(
+            lines[3].get(&path!("path")),
+            Some(&Value::from("iso/time/now"))
+        );
+
+        let mut replay = BlockTranscript::replaying(log.clone()).await.unwrap();
+        assert_eq!(replay.remaining(), 2);
+        let left = replay.unconsumed().unwrap();
+        assert_eq!(replay.take_pins(), vec![pin("tx")]);
+        replay
+            .replay_write(&path!("services/net/tx"), None)
+            .unwrap();
+        assert_eq!(replay.last_line(), Some(1));
+        assert_eq!(left.load(Ordering::SeqCst), 1);
+        assert_eq!(replay.take_pins(), vec![pin("send")]);
+        replay.replay_read(&path!("iso/time/now")).unwrap();
+        assert_eq!(replay.last_line(), Some(3));
+        assert_eq!(replay.remaining(), 0);
+        // Running out links no line, and names the last operation's line —
+        // every time, not just the first.
+        for _ in 0..2 {
+            let out = replay.replay_read(&path!("iso/time/now")).unwrap_err();
+            assert!(
+                out.to_string().contains("ran out after entry 3, at read"),
+                "{out}"
+            );
+            assert_eq!(replay.last_line(), None);
+        }
+
+        let seek = BlockTranscript::seeking(log, Some(1)).await.unwrap();
+        assert_eq!(seek.remaining(), 1);
+        let BlockTranscript::Replaying { entries, .. } = &seek else {
+            panic!("a seek replays");
+        };
+        assert_eq!(entries.len(), 2, "the later operation's record is cut");
+        assert!(seek.preamble_profile(|_| false).peer_write.is_some());
     }
 }

@@ -147,17 +147,25 @@ test("watch refusals match the native surface", () => {
   assert.throws(() => iso.write("iso/watches", "x"), invalid("watches: expected {path, tag}"));
   assert.throws(() => iso.write("iso/watches", [1]), invalid("watches: expected {path, tag}"));
   assert.throws(() => iso.write("iso/watches", { tag: 1 }), invalid("watches: missing path"));
-  assert.throws(
-    () => iso.write("iso/watches", { path: "iso/time/after/1/x" }),
-    invalid(
-      "watches: iso/time/after/1/x is not watchable: a watch target ends in `ready` or " +
-        "`ready/{interest}`, or is iso/time/after/{ms}",
-    ),
-  );
-  assert.throws(
-    () => iso.write("iso/watches", { path: "a/ready/read" }),
-    refused(status.PERMISSION_DENIED, "path is not wired into this namespace: a/ready/read"),
-  );
+  // Watchability is the descriptor's: each refusal names its reason.
+  for (const [path, reason] of [
+    ["iso/time/after/1/x", "the target declares no meta"],
+    ["iso/stdio/stdin", "its meta declares it consuming"],
+    ["iso/time/now", "its meta does not declare it blocking"],
+    ["", "the target declares no meta"],
+  ] as const) {
+    assert.throws(
+      () => iso.write("iso/watches", { path }),
+      invalid(`watches: ${path} is not watchable: ${reason}`),
+    );
+  }
+  // Outside iso/ nothing is wired here, whatever the path is called.
+  for (const path of ["a/ready/read", "services/kv/value"]) {
+    assert.throws(
+      () => iso.write("iso/watches", { path }),
+      refused(status.PERMISSION_DENIED, `path is not wired into this namespace: ${path}`),
+    );
+  }
   assert.throws(() => iso.write("iso/watches/0", 1), invalid("watches accept only Null (cancel)"));
   // Cancelling what is not armed, or a non-canonical id, is a no-op.
   assert.equal(iso.write("iso/watches/01", null), "iso/watches/01");

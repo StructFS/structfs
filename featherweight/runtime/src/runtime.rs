@@ -56,6 +56,8 @@ pub(crate) struct RtCtx {
     stdio_provider: Arc<StdioProvider>,
     metering: Metering,
     transcript_mode: TranscriptMode,
+    /// Keep `effect` writes' payloads on recorded transcripts.
+    effect_payloads: bool,
     determinism: Determinism,
     /// The session log (spec 12): the assembly-wide forensic witness,
     /// when one is attached.
@@ -196,6 +198,7 @@ impl Runtime {
             stdio_provider,
             metering,
             transcripts,
+            effect_payloads,
             determinism,
             session,
             core_engine,
@@ -245,6 +248,7 @@ impl Runtime {
                     stdio_provider,
                     metering,
                     transcript_mode: transcripts,
+                    effect_payloads,
                     determinism,
                     session: session.map(SessionLog::new),
                     turnstile,

@@ -495,7 +495,7 @@ impl RuntimeInner {
             for wire in def.wiring.iter().filter(|w| &w.block == name) {
                 let store = match &wire.target {
                     WireTarget::Block(target) => {
-                        HostStore(HostInner::Grant(Arc::new(GrantStore::new(
+                        HostStore::from_inner(HostInner::Grant(Arc::new(GrantStore::new(
                             self.ctx.clone(),
                             Target::Block(cells[target].clone()),
                             path!(""),

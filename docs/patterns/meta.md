@@ -121,8 +121,47 @@ The mailbox, stdin, a connection's received bytes and a listener's
 accepted connections are consuming; a clock, an entropy source or a
 readiness path is not (each read samples afresh). A path that is
 `blocking` and not `consuming` can be waited on without losing data,
-which is what an Isotope watch (`/iso/watches`, spec 09) requires: by
-convention such paths end in `ready` or `ready/{interest}`.
+which is what an Isotope watch (`/iso/watches`, spec 09) requires — and
+exactly what it checks: Featherweight reads the target's descriptor on
+the store the path reaches, at `meta/<path there>` (through a sub-tree
+grant, the grant's base is part of that path), and arms the watch only
+when it says `blocking: true` and `consuming: false`. A store with no
+meta lens (its `meta` does not read as a map), or no descriptor at the
+path, cannot be watched; a path named `ready` that declares itself
+consuming is refused, and a path named anything at all that declares
+itself blocking and non-consuming is watchable. By convention readiness
+paths end in `ready` or `ready/{interest}`, and declare it.
+
+## Opting In
+
+`meta` is a convention, not a reserved name: a key-value store may hold
+a user key called `meta`, and an HTTP client store turns any read into a
+request. So a runtime must not treat every store's `meta` as a lens.
+Featherweight asks a host store only when the host vouches for it
+(`HostStore::with_meta_lens`; `fw` does for its `$net` providers); a
+store without the flag declares nothing — its operations are recorded
+whole, and a watch on it is refused ("the mount declares no meta lens").
+Another Block is always asked: it declares its own paths, serving the
+lens like any Request.
+
+## The `template` Attribute
+
+A descriptor may name the **template** it describes:
+
+```json
+{"blocking": true, "consuming": false, "class": "input", "template": "tcp/conns/{id}/ready/read"}
+```
+
+Naming it is a promise: every path the template matches has this
+descriptor. A runtime that consults descriptors per operation caches on
+it — Featherweight keeps one descriptor per mount and template (at most
+256), matching later paths against the cached templates with each
+placeholder standing for any one component and the most specific
+template winning, so `resolve/{name}` serves every name and overlapping
+templates never depend on lookup order. A descriptor without `template`
+is cached for its own path only. While a Block is recorded, each cached
+descriptor is also pinned into the transcript, and a replay classifies
+by those pins alone (Isotope spec 12).
 
 ## The `class` Attribute
 
@@ -142,12 +181,23 @@ what its characteristic operation means to a recording.
 - `observation`: looking without touching; outside the recording (no
   store declares this today — see spec 12 for the proof obligation).
 
-The class describes the path, not a promise of the runtime: a runtime
-that records every boundary operation uniformly (Featherweight's does)
-records both `input` answers and `effect` acknowledgements and needs no
-per-path hook. The class is for tools and readers — and for any runtime
-that records selectively. `structfs-net` serves it on every template of
-the network profile (Isotope spec 15).
+The class is load-bearing: the store declares, the recording runtime
+obeys (spec 12, *Classes Declared by Stores*). Featherweight reads the
+class of every operation a transcribed Block makes on an opted-in
+host-store mount (cached by `template`, pinned into the transcript as it
+is learned; a replay reads the pins, never the store) and records:
+
+- `observation` — nothing; the operation is served live, under replay
+  too, so it needs its mount mounted then (otherwise it fails as the
+  live operation would);
+- `effect` — a write's acknowledgement and payload digest, and its
+  payload only when asked (`RuntimeConfig::with_effect_payloads`,
+  `fw --record-effects`); reads are recorded whole;
+- `input`, or no class — everything, as before.
+
+A path that declares no class costs nothing new: it is recorded whole,
+as every operation was before classes were read. `structfs-net` serves
+the class on every template of the network profile (Isotope spec 15).
 
 ## Open Questions
 

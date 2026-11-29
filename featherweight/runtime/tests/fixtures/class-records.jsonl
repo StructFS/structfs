@@ -1,0 +1,3 @@
+{"answer":"absent","op":"read","path":"iso/time/now"}
+{"class":"effect","op":"class","path":"services/net","template":"tx"}
+{"answer":"absent","op":"read","path":"iso/random/uuid"}

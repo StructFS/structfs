@@ -113,14 +113,19 @@ is arming a watch on it.
 ## Descriptors
 
 `meta` is a map of path template (`tcp/conns/{id}/rx/{max}`) →
-`{readable, writable, blocking, consuming, class, description}`;
-`meta/{concrete path}` reads the descriptor of its template. Only
-`ready` paths are `blocking`; `accept`, `rx/{max}` and `recv` are
-`consuming`; so every `ready` path is watchable. `class` is the path's
-determinism class (spec 12): `input` for reads of the world (`accept`,
-`rx`, `recv`, `resolve`, `interfaces`, every node and its state),
-`effect` for actions (`listen`, `connect`, `bind`, `tx`, `send`,
-`shutdown`, close). See `docs/patterns/meta.md`.
+`{readable, writable, blocking, consuming, class, template,
+description}`; `meta/{concrete path}` reads the descriptor of its
+template, and `template` names it — every path the template matches has
+that descriptor, so a runtime caches one per template rather than one
+per id. Only `ready` paths are `blocking`; `accept`, `rx/{max}` and
+`recv` are `consuming`; so every `ready` path is watchable — because its
+descriptor says so (spec 09 reads the descriptor, never the name).
+`class` is the path's determinism class (spec 12), and a recording
+runtime records by it: `input` for reads of the world (`accept`, `rx`,
+`recv`, `resolve`, `interfaces`, every node and its state), `effect` for
+actions (`listen`, `connect`, `bind`, `tx`, `send`, `shutdown`). Close —
+a Null write to a node — is a write to an `input` node, recorded whole
+(it carries no payload). See `docs/patterns/meta.md`.
 
 ## Providers and Composition
 
@@ -220,15 +225,20 @@ wiring like any import, joining the same switch; a spawn-time grant of
 
 ## Determinism
 
-The profile's paths carry the classes above. A runtime that records
-every boundary operation — the reference does — needs nothing more:
-`accept`, `rx`, `recv`, `resolve` and state reads are recorded as
-answers, `listen`, `connect`, `tx`, `send` and `shutdown` as
-acknowledgements with a payload digest, and a `ready` event delivered by
-a watch is a mailbox input. A replay is answered entirely from the
-transcript, so it runs **with no network mounted**: `fw --replay`
-provides `$net` unmounted — no switch, no host sockets, no published
-ports — and nothing leaves.
+The profile's paths carry the classes above, and the reference runtime
+records by them (spec 12, *Classes Declared by Stores*): `accept`, `rx`,
+`recv`, `resolve` and state reads are recorded as answers, `listen`,
+`connect`, `tx`, `send` and `shutdown` as acknowledgements with a
+payload digest — their payloads too under `fw --record-effects`, for
+inspection — and a `ready` event delivered by a watch is a mailbox input.
+The profile declares no `observation` path, so a replay is answered
+entirely from the transcript and runs **with no network mounted**:
+`fw --replay` provides `$net` unmounted — no switch, no host sockets, no
+published ports — serving only the profile's descriptors (`meta`; the
+replay itself classifies from the transcript's class records, never from
+a store), and nothing leaves. `fw` opts its `$net` providers in as
+serving a meta lens (`HostStore::with_meta_lens`), which is what lets
+the runtime read their descriptors at all.
 
 The network is a live input: no seed governs what a peer sends or when.
 A seeded or simulated run reproduces a networked Block through its

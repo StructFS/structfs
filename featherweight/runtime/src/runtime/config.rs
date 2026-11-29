@@ -37,6 +37,7 @@ pub struct RuntimeConfig {
     pub(super) stdio_provider: Arc<StdioProvider>,
     pub(super) metering: Metering,
     pub(super) transcripts: TranscriptMode,
+    pub(super) effect_payloads: bool,
     pub(super) determinism: Determinism,
     pub(super) session: Option<HostStore>,
     pub(super) core_engine: Option<Arc<CoreWasmEngine>>,
@@ -59,6 +60,7 @@ impl RuntimeConfig {
             stdio_provider: Arc::new(|_| None),
             metering: Metering::default(),
             transcripts: TranscriptMode::Off,
+            effect_payloads: false,
             determinism: Determinism::Live,
             session: None,
             core_engine: None,
@@ -120,8 +122,30 @@ impl RuntimeConfig {
     /// from the transcript and never consults the live world. Transcripts are
     /// per-block, keyed by block name through the mode's provider.
     /// Orthogonal to [`RuntimeConfig::with_determinism`] — mix and match.
+    ///
+    /// What is recorded follows each path's determinism class (spec 12),
+    /// as a store opted in with [`HostStore::with_meta_lens`] declares it
+    /// in its meta lens (`class`), pinned into the transcript as it is
+    /// learned (a replay classifies from those pins alone): an
+    /// `observation` operation stays off the transcript and is served live
+    /// even under replay; an `effect` write records its acknowledgement and
+    /// payload digest (the payload too with
+    /// [`RuntimeConfig::with_effect_payloads`]); an `input`, or a path that
+    /// declares no class, is recorded whole.
     pub fn with_transcripts(mut self, transcripts: TranscriptMode) -> Self {
         self.transcripts = transcripts;
+        self
+    }
+
+    /// Keep `effect` writes' payloads on recorded transcripts, for
+    /// inspection (default: off — an effect's payload is an output of the
+    /// run, and replay needs only its acknowledgement and digest). Applies
+    /// to the `/iso` effects of spec 12 (stdout, stderr, logs, responses,
+    /// the declared interface, shutdown completion) and to every wired
+    /// path whose store declares `class: effect`. Replay ignores kept
+    /// payloads.
+    pub fn with_effect_payloads(mut self, keep: bool) -> Self {
+        self.effect_payloads = keep;
         self
     }
 

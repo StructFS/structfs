@@ -97,6 +97,41 @@ test("divergence, different data, and exhaustion fail loudly", () => {
   );
 });
 
+test("class records are skipped but keep their lines (shared fixture)", async () => {
+  // The same fixture, and the same messages, as the native runtime's
+  // `the_class_record_fixture_reports_lines` test.
+  const jsonl = await readFile(
+    new URL("./fixtures/class-records.jsonl", import.meta.url),
+    "utf8",
+  );
+  const entries = fromJsonl(jsonl);
+  const diverged = new ReplayingStore(entries);
+  diverged.read("iso/time/now");
+  assert.equal(diverged.position(), 2, "the next operation is line 2");
+  assert.throws(
+    () => diverged.read("iso/self/id"),
+    (error: unknown) =>
+      error instanceof StoreError &&
+      error.message.startsWith(
+        "replay diverged at entry 2: the transcript recorded read iso/random/uuid",
+      ),
+  );
+  const out = new ReplayingStore(entries);
+  out.read("iso/time/now");
+  out.read("iso/random/uuid");
+  assert.equal(out.remaining(), 0);
+  for (let i = 0; i < 2; i += 1) {
+    assert.throws(
+      () => out.read("iso/time/now"),
+      (error: unknown) =>
+        error instanceof StoreError &&
+        error.message.startsWith(
+          "the transcript ran out after entry 2, at read iso/time/now",
+        ),
+    );
+  }
+});
+
 test("the JSONL round trip preserves integers beyond 2^53", () => {
   const ns = "1788841819523489123";
   const recording = new RecordingStore({

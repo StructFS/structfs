@@ -123,7 +123,8 @@ change observable behaviour.
   spec 15) — TCP and UDP as a granted store (`tcp/listen`, `tcp/connect`,
   `tcp/listeners/{id}`, `tcp/conns/{id}/{rx/{max},tx,shutdown,ready/*,options/*}`,
   `udp/bind`, `udp/sockets/{id}/{recv,send,ready/*}`, `resolve`,
-  `interfaces`, `docs`, `meta` with `class` per template); nothing parks
+  `interfaces`, `docs`, `meta` with `class` and `template` per template,
+  and `read_meta` for stand-ins that serve only the descriptors); nothing parks
   except `ready` paths. Providers `MemoryNetwork` (deterministic reference),
   `Switch`/`SwitchEndpoint` (one network per assembly, endpoints by block
   name), `Edge`/`EdgeConfig` (feature `edge`: host sockets through Tokio),
@@ -218,8 +219,16 @@ change observable behaviour.
   `config`, `failure`, `serialization`, `hash`, `env`, `args`, `stdio` or
   `spawn`, also ignored before, is now refused.
 - featherweight-runtime: `iso/watches` (spec 09, *Watches*). `write
-  iso/watches {path, tag}` arms a one-shot watch on a `ready` /
-  `ready/{interest}` path (or `iso/time/after/{ms}`), read through the
+  iso/watches {path, tag}` arms a one-shot watch on any path whose own
+  descriptor says `blocking: true` and `consuming: false` — the `/iso`
+  surface's `meta` for `iso/` paths (`iso/time/after/{ms}`, proc waits and
+  a child's `store`), otherwise the meta lens of the store the path
+  reaches, at `meta/<path there>` (through sub-tree grants too), cached
+  per mount by a descriptor's `template` — never by the path's name. Only
+  host stores opted in with `HostStore::with_meta_lens` (and other
+  blocks) are asked; a target with no lens, no descriptor, or one that
+  does not declare it watchable is `InvalidArgument` naming the reason.
+  Proc targets are read in the execution scope. The watch reads through the
   block's own namespace; when the read returns the mailbox delivers
   `{"op": "ready", tag, path}` (`BlockEvent::Ready`,
   `protocol::EventEnvelope::Ready`), with `error` if it failed. Arming
@@ -245,6 +254,32 @@ change observable behaviour.
   block holds, after resumable mounts reconcile, and numbers new ones past
   the prefix's; previously they were silently lost, and new ids restarted
   at 0.
+- featherweight-runtime: determinism classes are load-bearing (spec 12,
+  *Classes Declared by Stores*). A transcribed block's operations on a
+  host store opted in with `HostStore::with_meta_lens` are recorded by
+  the `class` its meta lens declares (one `meta` probe per mount, a
+  permanent refusal remembered; descriptors cached by `template`, at most
+  256 per mount; classification runs in the operation's execution
+  scope). Each learned descriptor is pinned into the transcript as a
+  compact class record (`{"op": "class", "path", "template", "class"?,
+  "watch"?, "host"?}`; `transcript::is_class_record`), with a mount
+  marker only for a mount another wired mount encloses; a replay
+  classifies from those records only, never from live meta, and
+  classification decided by pins happens outside the execution scope.
+  Seek horizons count operations; session-log `entry` links, divergence
+  reports and seek refusals name the physical line in the transcript.
+  An arm whose descriptor cannot be pinned (past 256 per mount) is
+  `ResourceLimit`. A replay that ends on its own with
+  operation entries unconsumed now fails the block (one the runtime shut
+  down only traces). `observation` is off the transcript
+  and served live under replay too (session-log entries carry
+  `observation: true`, and seek horizons skip them); `effect` writes
+  record their acknowledgement and digest, and their payload
+  (`TranscriptEntry::payload`) only with
+  `RuntimeConfig::with_effect_payloads` — which also keeps the `/iso`
+  effects' payloads (stdout, logs, responses); `input` or no class is
+  recorded whole. Operations routed to another block, and `/iso`, keep
+  the spec 12 defaults. Untranscribed runs read no descriptors.
 - featherweight-component: `ComponentEngine`/`PreparedComponent`, and
   `ComponentEngine::with_limits` (per-memory cap, default 64 MiB).
 - featherweight-wasi: per-file size cap `DEFAULT_MAX_FILE_SIZE` (64 MiB),
@@ -259,7 +294,10 @@ change observable behaviour.
   [BLOCK=][ADDR:]HOST_PORT:GUEST_PORT` (ADDR defaults to 127.0.0.1, BLOCK to
   the public block) and `--allow-connect [BLOCK=]HOST:PORT` set each block's
   policy; with neither, blocks reach only each other. `--replay` mounts the
-  network unmounted (no sockets, no published ports); `--seek` hands off
+  network unmounted (no sockets, no published ports; only the profile's
+  `meta` descriptors are served); `$net` providers are opted in as
+  serving a meta lens; `--record-effects` keeps effect payloads on the
+  transcripts; `--seek` hands off
   with spec 15's rule. `--memory-limit BYTES` (K/M/G suffixes) raises the
   per-store linear-memory ceiling of both wasm bindings from 64 MiB. Each
   block's switch endpoint is keyed by its path and scoped to its assembly

@@ -151,8 +151,8 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   allowlist, publication) and `Union<A, B>` combinators, plus `Resume<N>`
   (guest ids across a seek handoff: conns read `reset`, listeners re-bind
   or read `lost`); `structfs_net::conformance::check_network` certifies
-  them. `meta` serves `{readable, writable, blocking, consuming, class}`
-  per path template (isotope/spec/15)
+  them. `meta` serves `{readable, writable, blocking, consuming, class,
+  template, description}` per path template (isotope/spec/15)
 - **fw's network grant** (`featherweight::network`): an assembly that
   imports `$net` and wires `web:/services/network -> $net` gets an
   *instanced* import (`instanced_host_store`: one store per wired block,

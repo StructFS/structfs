@@ -187,9 +187,12 @@ impl TranscriptSource {
         key: &str,
         sources: &crate::determinism::IsoSources,
         wiring: &WiringTable,
+        effect_payloads: bool,
     ) -> std::result::Result<BlockTranscript, String> {
         match self {
-            TranscriptSource::Record(store) => Ok(BlockTranscript::recording(store)),
+            TranscriptSource::Record(store) => {
+                Ok(BlockTranscript::recording(store, effect_payloads))
+            }
             TranscriptSource::Replay(store) => BlockTranscript::replaying(store)
                 .await
                 .map_err(|e| format!("transcript for block '{key}': {e}")),
@@ -250,11 +253,46 @@ async fn drive(
     let transcript = match transcript {
         Some(source) => Some(
             source
-                .open(&block.transcript_key, &iso.sources, &block.wiring)
+                .open(
+                    &block.transcript_key,
+                    &iso.sources,
+                    &block.wiring,
+                    ctx.effect_payloads,
+                )
                 .await?,
         ),
         None => None,
     };
+    let unconsumed = transcript.as_ref().and_then(BlockTranscript::unconsumed);
+    let outcome = run_namespace(ctx, block, iso, transcript, session).await;
+    // A replay that ends on its own short of its transcript did not
+    // reproduce the recorded run (spec 12): that is a failure, not a
+    // warning. A replayed block the runtime stopped (its assembly shut
+    // down once the public block finished, say) may legitimately end
+    // early.
+    match (outcome, unconsumed) {
+        (Ok(()), Some(left)) => {
+            let left = left.load(std::sync::atomic::Ordering::SeqCst);
+            if left > 0 && !block.cell.shutdown_requested() {
+                return Err(format!(
+                    "the replay ended with {left} transcript entries unconsumed: the \
+                     replayed run stopped short of the recorded one"
+                ));
+            }
+            Ok(())
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+/// Build the block's namespace over `transcript` and drive its code.
+async fn run_namespace(
+    ctx: &Arc<RtCtx>,
+    block: &Arc<BlockRuntime>,
+    iso: IsoConfig,
+    transcript: Option<BlockTranscript>,
+    session: Option<SessionWitness>,
+) -> std::result::Result<(), String> {
     let mut namespace = Namespace::new(
         ctx.clone(),
         Arc::new(IsoSurface::new(iso)),
