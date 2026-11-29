@@ -259,10 +259,9 @@ impl NetworkGrant {
                 }
             }
             let view = Resume::new(Union::new(endpoint, edge));
-            Ok(resumable_host_store(
-                view.clone(),
-                Arc::new(NetResume(view)),
-            ))
+            // Every provider serves the profile's meta lens: its
+            // descriptors decide watches and transcript classes.
+            Ok(resumable_host_store(view.clone(), Arc::new(NetResume(view))).with_meta_lens())
         })
     }
 }
@@ -336,13 +335,15 @@ pub fn networked_blocks(
 
 /// `$net` for a whole-run replay: the transcript answers every operation,
 /// so nothing is mounted — no switch, no host sockets, no published ports.
-/// Instanced like the live import, so the same blocks start eagerly. It
-/// still declares the profile's descriptors at `meta` (the runtime reads
-/// classes from them under replay too, spec 12), and every other operation
-/// that reached it would be `PermissionDenied` — so an `observation` path,
-/// served live under replay, fails as unmounted.
+/// Instanced like the live import, so the same blocks start eagerly. A
+/// replay takes classes from the transcript's pins, never from a store, so
+/// nothing needs this to describe itself; it still serves the profile's
+/// descriptors at `meta` (opted in, as the live import is) for whoever
+/// asks, and every other operation that reached it would be
+/// `PermissionDenied` — so an `observation` path, served live under
+/// replay, fails as unmounted.
 pub fn unmounted() -> HostStore {
-    instanced_host_store(|_: &str, _: &str| Ok(async_host_store(Unmounted)))
+    instanced_host_store(|_: &str, _: &str| Ok(async_host_store(Unmounted).with_meta_lens()))
 }
 
 struct Unmounted;

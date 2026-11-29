@@ -124,7 +124,9 @@ impl RuntimeConfig {
     /// Orthogonal to [`RuntimeConfig::with_determinism`] — mix and match.
     ///
     /// What is recorded follows each path's determinism class (spec 12),
-    /// as its store declares it in its meta lens (`class`): an
+    /// as a store opted in with [`HostStore::with_meta_lens`] declares it
+    /// in its meta lens (`class`), pinned into the transcript as it is
+    /// learned (a replay classifies from those pins alone): an
     /// `observation` operation stays off the transcript and is served live
     /// even under replay; an `effect` write records its acknowledgement and
     /// payload digest (the payload too with

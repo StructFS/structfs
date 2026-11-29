@@ -266,6 +266,17 @@ fn transcripts() -> Arc<TranscriptProvider> {
     })
 }
 
+/// The seek horizon just before the first operation on `path`: a count of
+/// operation entries, as a session log's horizons are (class records —
+/// pinned descriptors — occupy no index).
+fn horizon_at(entries: &[Value], path: &str) -> u64 {
+    entries
+        .iter()
+        .filter(|entry| entry.get(&at("op")) != Some(&Value::from("class")))
+        .position(|entry| entry.get(&at("path")) == Some(&Value::from(path)))
+        .unwrap() as u64
+}
+
 /// Transcripts as `fw --record` keeps them: one JSONL file per block in
 /// `dir`, so a recording's size is what lands on disk.
 fn file_transcripts(dir: &std::path::Path) -> Arc<TranscriptProvider> {
@@ -575,10 +586,7 @@ async fn a_seek_resets_connections_and_rebinds_or_loses_listeners() {
     let entries = featherweight_runtime::transcript::read_log(&provider("seek/seeker").unwrap())
         .await
         .unwrap();
-    let horizon = entries
-        .iter()
-        .position(|entry| entry.get(&at("path")) == Some(&Value::from("iso/random/uuid")))
-        .unwrap() as u64;
+    let horizon = horizon_at(&entries, "iso/random/uuid");
 
     // The published host port is someone else's now (once the recorded
     // run's edge has let go of it).
@@ -718,10 +726,7 @@ async fn a_seek_rearms_the_prefixs_watches_and_timers() {
     let entries = featherweight_runtime::transcript::read_log(&provider("parked/parker").unwrap())
         .await
         .unwrap();
-    let horizon = entries
-        .iter()
-        .position(|entry| entry.get(&at("path")) == Some(&Value::from("iso/random/uuid")))
-        .unwrap() as u64;
+    let horizon = horizon_at(&entries, "iso/random/uuid");
     let sought: Seen = Arc::default();
     run(
         &runtime(

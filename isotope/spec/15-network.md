@@ -234,9 +234,11 @@ inspection — and a `ready` event delivered by a watch is a mailbox input.
 The profile declares no `observation` path, so a replay is answered
 entirely from the transcript and runs **with no network mounted**:
 `fw --replay` provides `$net` unmounted — no switch, no host sockets, no
-published ports — serving only the profile's descriptors (`meta`, so the
-replay classifies operations exactly as the recording did), and nothing
-leaves.
+published ports — serving only the profile's descriptors (`meta`; the
+replay itself classifies from the transcript's class records, never from
+a store), and nothing leaves. `fw` opts its `$net` providers in as
+serving a meta lens (`HostStore::with_meta_lens`), which is what lets
+the runtime read their descriptors at all.
 
 The network is a live input: no seed governs what a peer sends or when.
 A seeded or simulated run reproduces a networked Block through its

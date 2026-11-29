@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use structfs_core_store::{path, DetachedReader, DetachedWriter, Error, Path, Record, Value};
 
 use crate::block::{BlockCell, BlockEvent};
-use crate::meta::{Descriptor, MetaLens};
+use crate::meta::{Described, Descriptor, MetaLens};
 use crate::spawn::ProcStore;
 use crate::stdio::Stdio;
 
@@ -203,10 +203,17 @@ async fn wait_for(
             tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
             Ok(())
         }
-        WatchTarget::Proc(mut proc, rel) => match proc.read_detached(&rel).await? {
-            Some(_) => Ok(()),
-            None => Err(Error::not_found(at)),
-        },
+        WatchTarget::Proc(mut proc, rel) => {
+            // In the instance execution scope, as a direct read would be.
+            let read = proc.read_detached(&rel);
+            match match &execution {
+                Some(scope) => scope.run(read).await,
+                None => read.await,
+            }? {
+                Some(_) => Ok(()),
+                None => Err(Error::not_found(at)),
+            }
+        }
         WatchTarget::Routed(client) => {
             // As the namespace runs a direct read: under the instance
             // execution scope, whose deadline fails it.
@@ -305,12 +312,31 @@ fn not_watchable(path: &Path, reason: &str) -> Error {
 }
 
 /// Why a watch on a path with `descriptor` is refused, if it is.
-fn watchability(path: &Path, descriptor: Option<Descriptor>) -> Result<(), Error> {
-    let descriptor =
-        descriptor.ok_or_else(|| not_watchable(path, "the target declares no meta"))?;
+fn watchability(path: &Path, described: Described) -> Result<(), Error> {
+    let descriptor = match described {
+        Described::Found { descriptor, .. } => descriptor,
+        Described::Unrouted => {
+            return Err(Error::permission_denied(format!(
+                "path is not wired into this namespace: {path}"
+            )))
+        }
+        Described::NoLens => return Err(not_watchable(path, "the mount declares no meta lens")),
+        Described::Undescribed => return Err(not_watchable(path, "the target declares no meta")),
+    };
     match descriptor.unwatchable() {
         Some(reason) => Err(not_watchable(path, reason)),
         None => Ok(()),
+    }
+}
+
+/// An `iso/` descriptor (or none) as a lookup's outcome.
+fn described(descriptor: Option<Descriptor>) -> Described {
+    match descriptor {
+        Some(descriptor) => Described::Found {
+            descriptor,
+            pinned: true,
+        },
+        None => Described::Undescribed,
     }
 }
 
@@ -477,6 +503,10 @@ impl IsoSurface {
             entries.extend([
                 ("proc", true, true, false, false),
                 ("proc/outstanding/{id}/wait", true, false, true, false),
+                // A read is a request to the child, parked until it
+                // answers (or the call's deadline); it takes nothing a
+                // later read would have seen. So it is watchable: the
+                // watch fires when the child answers.
                 ("proc/outstanding/{id}/store", true, true, true, false),
             ]);
         }
@@ -505,18 +535,26 @@ impl IsoSurface {
     /// route (`PermissionDenied`, as the read would be), and what no watch
     /// can wait on (`InvalidArgument`): a target is watchable exactly when
     /// its own descriptor says `blocking: true` and `consuming: false` —
-    /// the `/iso` surface's own `meta` for `iso/` paths, the mount's meta
-    /// lens (`<mount>/meta/<rest>`, read through the namespace) for
-    /// everything else.
+    /// the `/iso` surface's own `meta` for `iso/` paths, for everything
+    /// else the meta lens of the store the path reaches (only a host store
+    /// the host opted in, or another block; an un-opted store "declares no
+    /// meta lens").
     async fn check_watchable(&self, at: &Path) -> Result<(), Error> {
         match at.iter().next() {
-            Some("iso") => watchability(at, self.describe(&at.slice(1, at.len()))),
+            Some("iso") => watchability(at, described(self.describe(&at.slice(1, at.len())))),
             // The namespace root describes nothing.
-            None => watchability(at, None),
-            Some(_) => {
-                let route = self.routed(at)?;
-                watchability(at, route.describe(at).await)
-            }
+            None => watchability(at, Described::Undescribed),
+            Some(_) => watchability(at, self.routed(at)?.describe(at).await),
+        }
+    }
+
+    /// A seek's re-armed watch, judged as its arm was — by the `/iso` table,
+    /// or by the descriptor the prefix pinned — consulting no store.
+    fn recheck_watchable(&self, at: &Path) -> Result<(), Error> {
+        match at.iter().next() {
+            Some("iso") => watchability(at, described(self.describe(&at.slice(1, at.len())))),
+            None => watchability(at, Described::Undescribed),
+            Some(_) => watchability(at, self.routed(at)?.pinned(at)),
         }
     }
 
@@ -658,7 +696,10 @@ impl IsoSurface {
                     continue;
                 }
             };
-            match self.watch_target(&at) {
+            match self
+                .recheck_watchable(&at)
+                .and_then(|()| self.watch_target(&at))
+            {
                 Ok(target) => self.start_watch(id, at, tag, target, charge),
                 Err(error) => {
                     let error = Some(error_map(&error));

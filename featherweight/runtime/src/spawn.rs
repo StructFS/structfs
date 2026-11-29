@@ -136,7 +136,7 @@ impl Spawner {
             };
             imports.insert(
                 name,
-                HostStore(HostInner::Grant(Arc::new(GrantStore::new(
+                HostStore::from_inner(HostInner::Grant(Arc::new(GrantStore::new(
                     runtime.ctx(),
                     target.clone(),
                     rel,

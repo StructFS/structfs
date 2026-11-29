@@ -754,26 +754,42 @@ impl NativeBlock for WatchingSpawner {
         }))
         .unwrap();
         let handle = ns.write(&path!("iso/proc"), Record::parsed(def))?;
-        let watch = structfs_serde_store::json_to_value(serde_json::json!({
-            "path": format!("{handle}/wait"),
-            "tag": "child",
-        }))
-        .unwrap();
-        ns.write(&path!("iso/watches"), Record::parsed(watch))?;
-        ns.write(&handle, Record::parsed(Value::Null))?;
-        // Requests that arrive first wait for the watch's event.
+        let arm = |ns: &mut featherweight_runtime::Namespace, at: String| {
+            let watch = structfs_serde_store::json_to_value(serde_json::json!({
+                "path": at, "tag": "child",
+            }))
+            .unwrap();
+            ns.write(&path!("iso/watches"), Record::parsed(watch))
+        };
+        // Requests that arrive first wait for the watches' events.
         let mut waiting = Vec::new();
-        let fired = loop {
+        let mut next_ready = |ns: &mut featherweight_runtime::Namespace| loop {
             let event = ns.read(&path!("iso/server/requests"))?.expect("an event");
             let event = event.as_value().cloned().unwrap_or(Value::Null);
             match event.get(&path!("op")) {
                 Some(Value::String(op)) if op == "ready" => {
-                    break event.get(&path!("path"))
-                        == Some(&Value::from("iso/proc/outstanding/0/wait"));
+                    return Ok::<_, Error>((
+                        event.get(&path!("path")).cloned(),
+                        event.get(&path!("error")).is_some(),
+                    ));
                 }
                 _ => waiting.extend(event.get(&path!("respond_to")).cloned()),
             }
         };
+        // `store` parks on the child's answer and takes nothing away:
+        // watchable, and it fires once the child answers (its root reads
+        // present once it holds a key).
+        ns.write(
+            &handle.join(&path!("store/x")),
+            Record::parsed(Value::from(1i64)),
+        )?;
+        arm(ns, format!("{handle}/store"))?;
+        let store = next_ready(ns)?;
+        arm(ns, format!("{handle}/wait"))?;
+        ns.write(&handle, Record::parsed(Value::Null))?;
+        let wait = next_ready(ns)?;
+        let fired = store == (Some(Value::from("iso/proc/outstanding/0/store")), false)
+            && wait.0 == Some(Value::from("iso/proc/outstanding/0/wait"));
         for respond_to in waiting {
             let Value::String(to) = respond_to else {
                 continue;

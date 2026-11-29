@@ -193,11 +193,14 @@ change observable behaviour.
 - featherweight-runtime: `iso/watches` (spec 09, *Watches*). `write
   iso/watches {path, tag}` arms a one-shot watch on any path whose own
   descriptor says `blocking: true` and `consuming: false` — the `/iso`
-  surface's `meta` for `iso/` paths (`iso/time/after/{ms}`, proc waits),
-  the mount's meta lens at `<mount>/meta/<rest>` otherwise, cached per
-  mount by a descriptor's `template` — never by the path's name; a target
-  with no descriptor, or one that does not declare it watchable, is
-  `InvalidArgument` naming the reason. The watch reads through the
+  surface's `meta` for `iso/` paths (`iso/time/after/{ms}`, proc waits and
+  a child's `store`), otherwise the meta lens of the store the path
+  reaches, at `meta/<path there>` (through sub-tree grants too), cached
+  per mount by a descriptor's `template` — never by the path's name. Only
+  host stores opted in with `HostStore::with_meta_lens` (and other
+  blocks) are asked; a target with no lens, no descriptor, or one that
+  does not declare it watchable is `InvalidArgument` naming the reason.
+  Proc targets are read in the execution scope. The watch reads through the
   block's own namespace; when the read returns the mailbox delivers
   `{"op": "ready", tag, path}` (`BlockEvent::Ready`,
   `protocol::EventEnvelope::Ready`), with `error` if it failed. Arming
@@ -225,9 +228,16 @@ change observable behaviour.
   at 0.
 - featherweight-runtime: determinism classes are load-bearing (spec 12,
   *Classes Declared by Stores*). A transcribed block's operations on a
-  host-store mount are recorded by the `class` its meta lens declares,
-  read through the block's namespace (one `<mount>/meta` probe per mount,
-  descriptors cached by `template`): `observation` is off the transcript
+  host store opted in with `HostStore::with_meta_lens` are recorded by
+  the `class` its meta lens declares (one `meta` probe per mount, a
+  permanent refusal remembered; descriptors cached by `template`, at most
+  256 per mount; classification runs in the operation's execution
+  scope). Each learned descriptor is pinned into the transcript as a
+  class record (`op: "class"`, `TranscriptEntry::is_class_record`), which
+  occupies no operation index; a replay classifies from those records
+  only, never from live meta. A replay that ends on its own with
+  operation entries unconsumed now fails the block (one the runtime shut
+  down only traces). `observation` is off the transcript
   and served live under replay too (session-log entries carry
   `observation: true`, and seek horizons skip them); `effect` writes
   record their acknowledgement and digest, and their payload
@@ -251,8 +261,9 @@ change observable behaviour.
   the public block) and `--allow-connect [BLOCK=]HOST:PORT` set each block's
   policy; with neither, blocks reach only each other. `--replay` mounts the
   network unmounted (no sockets, no published ports; only the profile's
-  `meta` descriptors are served, so the replay classifies as the recording
-  did); `--record-effects` keeps effect payloads on the transcripts; `--seek` hands off
+  `meta` descriptors are served); `$net` providers are opted in as
+  serving a meta lens; `--record-effects` keeps effect payloads on the
+  transcripts; `--seek` hands off
   with spec 15's rule. `--memory-limit BYTES` (K/M/G suffixes) raises the
   per-store linear-memory ceiling of both wasm bindings from 64 MiB. Each
   block's switch endpoint is keyed by its path and scoped to its assembly

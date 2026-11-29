@@ -245,10 +245,16 @@ included — are `input` for the reads a Block issues against them and
 
 A granted store says more, per path, with a `class` field in its `meta`
 descriptors (`docs/patterns/meta.md`; the network profile does, spec 15),
-and a recording runtime obeys it. The reference runtime, for every
-operation of a transcribed Block on a mount routed to a host store, reads
-the path's descriptor through the Block's namespace at
-`<mount>/meta/<rest>` and records by its class:
+and a recording runtime obeys it. `meta` is a convention, not a reserved
+name — a key-value store may hold a user key `meta`, and a guest that
+could write a descriptor there could make its own reads escape the
+transcript — so the reference runtime consults only host stores the host
+opted in as serving a meta lens (`HostStore::with_meta_lens`; `fw` opts
+in its `$net` providers). Every other mount records whole. For every
+operation of a transcribed Block on an opted-in host store, it reads the
+path's descriptor on the store the path finally reaches, at
+`meta/<path there>` (through a sub-tree grant, the grant's base is part
+of that path), and records by its class:
 
 | Declared `class` | Read | Write |
 |---|---|---|
@@ -262,29 +268,50 @@ the path's descriptor through the Block's namespace at
   (`RuntimeConfig::with_effect_payloads`, `fw --record-effects`) — the
   `/iso` effects of the table above and every path a store declares
   `effect`; replay never reads them.
+- **Classes are pinned in the transcript.** The first time a recording
+  learns a descriptor, it *pins* it: kept per mount under the template the
+  descriptor names (its placeholders matching any one component; its own
+  path when it names none), and written into the transcript as a **class
+  record** just before the operation it first classified — `{"op":
+  "class", "path": "<the mount>", "answer": {"found": {"parsed":
+  {"template": "<relative to the mount>", "descriptor": {blocking?,
+  consuming?, class?}, "host": <bool>}}}}`. The first record for a mount
+  has an empty template and only marks that the mount was consulted. A
+  path takes the descriptor of the most specific matching template (the
+  most literal components; the earliest pinned among equals). A mount
+  pins at most 256 templates; a descriptor past that is not pinned and
+  not used to classify. A replay takes classes from the class records it
+  passes and from nothing else — never from a live store's meta — so a
+  store whose descriptors drift between runs cannot desynchronize it, and
+  a path no record covers is `input`. Class records occupy no operation
+  index: transcript indexes, session-log `entry` links and seek horizons
+  count operations only.
 - **An `observation` is outside the recording.** It occupies no
   transcript entry, and on replay it is served live — through the Block's
   namespace, exactly as in the recorded run — while everything around it
-  is answered from the transcript. The class is learned the same way under
-  replay: from the live mount's descriptors. So an observation is served
-  live only where its mount is mounted under replay. A host that replays
-  with a stand-in for the mount should have the stand-in declare the same
-  descriptors and refuse everything else (`fw --replay`'s unmounted
-  `$net` does): an observation then fails there as unmounted
-  (`permission_denied`). A mount not wired at all under replay declares
-  nothing, so its operations are answered from the transcript, and an
-  observation — which has no entry — fails as a divergence.
-- **Classification needs no extra entries.** Descriptor reads are the
-  runtime's own: they are never recorded, never witnessed in the session
-  log, and are not made at all for a Block that is not transcribed (or a
-  seek's continuation once it has handed off). A runtime reads a mount's
-  `<mount>/meta` once to learn whether it serves a meta lens at all
-  (`meta` reading as a map), and may cache a descriptor that names its
-  `template` for every path differing from it only in canonical decimal
-  ids. Operations routed to another Block (over wiring, or through a
-  grant of one) are not classified: their lens would be a Request the
-  peer must serve, an input on the peer's own transcript that a replaying
-  peer never answers. They are recorded whole.
+  is answered from the transcript. Its mount must be mounted under replay
+  for that: where it is not (a replay with nothing wired, or `fw
+  --replay`'s unmounted `$net`, which refuses everything but its
+  descriptors) the observation fails as the live operation would, unrouted
+  or unmounted (`permission_denied`).
+- **Classification adds no operations.** Descriptor reads are the
+  runtime's own: never recorded as operations, never witnessed in the
+  session log, and not made at all for a Block that is not transcribed,
+  under replay, or in a seek's continuation once it has handed off. A
+  runtime probes a mount's `meta` once to learn whether it serves a lens
+  at all (`meta` reading as a map; a permanent refusal counts as no), and
+  is then answered from its pins wherever they cover a path. Operations
+  routed to another Block (over wiring, or through a grant of one) are
+  not classified: their lens would be a Request the peer must serve, an
+  input on the peer's own transcript that a replaying peer never answers.
+  They are recorded whole. The lookup runs inside the operation's
+  execution scope; a scope that ends during it leaves the operation
+  unclassified, and the operation then fails in that scope, recorded.
+- **A replay must consume its transcript.** A replayed Block whose run
+  ends on its own with operation entries left did not reproduce the
+  recorded run, and its run fails. One the runtime stopped — its
+  Assembly shut down, say, once the public Block finished — may end
+  early; that is traced, not failed.
 - **The `/iso` surface keeps the defaults above.** It declares no class in
   its descriptors; the runtime applies the table.
 
@@ -379,7 +406,8 @@ Lines when written as a file):
 
 `payload` appears only on an `effect` write recorded with effect payloads
 kept (see *Classes Declared by Stores*); it is for inspection, and a
-replaying reader ignores it.
+replaying reader ignores it. A line whose `op` is `"class"` is a class
+record, not an operation: a host that classifies nothing skips it.
 
 The answer is one of four shapes, mirroring the four things a boundary
 can say:

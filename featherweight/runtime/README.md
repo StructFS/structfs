@@ -335,14 +335,19 @@ prefix left armed, under the same ids. The read goes through the block's own nam
 watch has exactly the authority a direct read would. A target is watchable when
 its own descriptor says `blocking: true` and `consuming: false` — the `/iso`
 surface's `meta` for `iso/` paths (`iso/time/after/{ms}` is a timer), the
-mount's meta lens at `<mount>/meta/<rest>` for everything else — whatever the
+meta lens of the store the path reaches, at `meta/<path there>`, for everything
+else (only a host store opted in with `HostStore::with_meta_lens`, or another
+block; an un-opted store "declares no meta lens") — whatever the
 path is called; anything else is `InvalidArgument` naming the reason ("the
 target declares no meta", "its meta declares it consuming", ...), and an
 unwired target `PermissionDenied`. Transcripts record by each path's declared
 `class` the same way: an `observation` stays off the transcript and is served
 live even under replay, an `effect` write keeps its payload only with
 `RuntimeConfig::with_effect_payloads`, and an `input` (or no class) is
-recorded whole (spec 12, *Classes Declared by Stores*). `read iso/watches`
+recorded whole (spec 12, *Classes Declared by Stores*). Learned descriptors
+are pinned into the transcript as class records (`op: "class"`), and a replay
+classifies from those alone; a replay that ends on its own with operation
+entries unconsumed fails. `read iso/watches`
 lists the armed watches as `{id: {path, tag}}`; `write iso/watches/{id} null`
 cancels one and refunds its reservation. Retained response payloads are
 bounded until consumption; oversized responses become typed overload errors.

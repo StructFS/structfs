@@ -12,17 +12,27 @@
 //!   served live, an `effect` write's payload is kept only on request, and
 //!   `input` (or no class at all) is recorded whole.
 //!
-//! A wired mount's descriptors are read through the block's own namespace,
-//! at `<mount>/meta/<rest>`, so a lookup crosses exactly the routing a
-//! direct read would. The `/iso` surface describes itself (its `meta` table
-//! and the spec 12 class defaults).
+//! `meta` is a convention, not a reserved name, so only a store the host
+//! opted in ([`crate::HostStore::with_meta_lens`]) — or another block,
+//! which declares its own paths — is asked. The lens is read on the store a
+//! path finally reaches, at `meta/<path there>` (through a sub-tree grant,
+//! the grant's base is part of that path). The `/iso` surface describes
+//! itself (its `meta` table and the spec 12 class defaults).
+//!
+//! **Pinning.** While a block is recorded, each descriptor the runtime
+//! learns is *pinned*: kept per mount under its template, and written into
+//! the transcript as a class record just before the operation it served. A
+//! replay learns classes from those records only — never from live meta —
+//! so a store whose descriptors drift between runs cannot desynchronize a
+//! replay: what was recorded is what is replayed.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use structfs_core_store::{path, Path, PathComponent, Value};
+use structfs_core_store::{path, Error, Path, Value};
 
-use crate::namespace::WiringTable;
+use crate::namespace::{LensRoute, WiringTable};
+use crate::runtime::RtCtx;
 
 /// A path's determinism class (spec 12).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +54,14 @@ impl Class {
             "effect" => Some(Class::Effect),
             "observation" => Some(Class::Observation),
             _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Class::Input => "input",
+            Class::Effect => "effect",
+            Class::Observation => "observation",
         }
     }
 }
@@ -82,6 +100,21 @@ impl Descriptor {
         ))
     }
 
+    /// The fields the runtime obeys, as a descriptor map.
+    fn to_value(&self) -> Value {
+        let mut map = std::collections::BTreeMap::new();
+        if let Some(blocking) = self.blocking {
+            map.insert("blocking".to_string(), Value::Bool(blocking));
+        }
+        if let Some(consuming) = self.consuming {
+            map.insert("consuming".to_string(), Value::Bool(consuming));
+        }
+        if let Some(class) = self.class {
+            map.insert("class".to_string(), Value::from(class.as_str()));
+        }
+        Value::Map(map)
+    }
+
     /// Why a watch may not wait on the path this describes; `None` when
     /// it may (`blocking: true`, `consuming: false`).
     pub(crate) fn unwatchable(&self) -> Option<&'static str> {
@@ -112,65 +145,166 @@ pub(crate) fn template_matches(template: &str, rest: &[&str]) -> bool {
             .all(|(t, c)| placeholder(t) || t == c)
 }
 
-/// A path with its canonical decimal components (ids, sizes) blanked: the
-/// key a mount's descriptors are cached under.
-type Shape = Vec<Option<String>>;
+/// The most templates one mount pins. Past it a descriptor is not pinned,
+/// and (so record and replay agree) not used to classify.
+pub(crate) const MAX_TEMPLATES: usize = 256;
 
-fn shape(rest: &Path) -> Shape {
-    rest.iter()
-        .map(|c| PathComponent::id_of(c).is_none().then(|| c.to_string()))
-        .collect()
+/// One mount's pinned descriptors, by template. A path takes the
+/// descriptor of the most specific template that matches it (the most
+/// literal components; the earliest pinned among equals), so overlapping
+/// templates never depend on lookup order.
+#[derive(Default)]
+pub(crate) struct Pins(Vec<(String, Descriptor)>);
+
+impl Pins {
+    pub(crate) fn lookup(&self, rest: &Path) -> Option<&Descriptor> {
+        let parts: Vec<&str> = rest.iter().collect();
+        let literals = |t: &str| t.split('/').filter(|c| !placeholder(c)).count();
+        self.0
+            .iter()
+            .enumerate()
+            .filter(|(_, (t, _))| template_matches(t, &parts))
+            .max_by_key(|(i, (t, _))| (literals(t), std::cmp::Reverse(*i)))
+            .map(|(_, (_, d))| d)
+    }
+
+    /// Pin `descriptor` under `template`: `Some(true)` when newly pinned,
+    /// `Some(false)` when the template was already pinned (its first
+    /// descriptor stands), `None` when the mount is full.
+    pub(crate) fn insert(&mut self, template: String, descriptor: Descriptor) -> Option<bool> {
+        if self.0.iter().any(|(t, _)| *t == template) {
+            return Some(false);
+        }
+        if self.0.len() >= MAX_TEMPLATES {
+            return None;
+        }
+        self.0.push((template, descriptor));
+        Some(true)
+    }
 }
 
-/// Whether a descriptor naming `template` may be cached for every path of
-/// `rest`'s shape: the template has a placeholder wherever `rest` has a
-/// canonical decimal, and the same literal (or a placeholder) elsewhere.
-/// A store that names a descriptor's template promises that every path the
-/// template matches shares the descriptor, so paths differing only in
-/// their ids do.
-fn covers(template: &str, rest: &Path) -> bool {
-    let parts: Vec<&str> = template.split('/').collect();
-    parts.len() == rest.len()
-        && parts.iter().zip(rest.iter()).all(|(t, c)| {
-            if PathComponent::id_of(c).is_some() {
-                placeholder(t)
-            } else {
-                placeholder(t) || *t == c
-            }
+/// One pinned descriptor, as a transcript's class record holds it.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Pin {
+    /// The namespace mount it belongs to.
+    pub(crate) prefix: Path,
+    /// The template it was declared for, relative to the mount (a literal
+    /// path when the store named none).
+    pub(crate) template: String,
+    pub(crate) descriptor: Descriptor,
+    /// Whether the mount is a host store, whose classes the transcript
+    /// obeys (another block's descriptors serve its watches only).
+    pub(crate) host: bool,
+}
+
+impl Pin {
+    /// `{template, descriptor, host}`: the class record's answer.
+    pub(crate) fn to_value(&self) -> Value {
+        Value::Map(std::collections::BTreeMap::from([
+            ("template".to_string(), Value::from(self.template.as_str())),
+            ("descriptor".to_string(), self.descriptor.to_value()),
+            ("host".to_string(), Value::Bool(self.host)),
+        ]))
+    }
+
+    pub(crate) fn from_value(prefix: Path, value: &Value) -> Option<Pin> {
+        let Some(Value::String(template)) = value.get(&path!("template")) else {
+            return None;
+        };
+        let (descriptor, _) = Descriptor::from_value(value.get(&path!("descriptor"))?)?;
+        Some(Pin {
+            prefix,
+            template: template.clone(),
+            descriptor,
+            host: value.get(&path!("host")) == Some(&Value::Bool(true)),
         })
+    }
 }
 
-/// The most shapes one mount caches; past it, lookups read the lens.
-const MAX_SHAPES: usize = 256;
+/// How the lens learns descriptors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    /// Read live, pin for the cache; no transcript.
+    Live,
+    /// Read live, pin, and queue each pin for the transcript.
+    Recording,
+    /// Pins only — from the transcript's class records; nothing live.
+    Replaying,
+}
+
+/// What a lookup found.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Described {
+    /// Nothing is wired at the path.
+    Unrouted,
+    /// The mount serves no meta lens: not opted in, or its `meta` does not
+    /// read as a map.
+    NoLens,
+    /// The lens describes nothing there (or, replaying, nothing was pinned).
+    Undescribed,
+    /// A descriptor; `pinned` when it is pinned (always, but past
+    /// [`MAX_TEMPLATES`]).
+    Found {
+        descriptor: Descriptor,
+        pinned: bool,
+    },
+}
 
 /// What the runtime has learned about one mount's meta lens.
 #[derive(Default)]
 struct MountMeta {
-    /// Whether `<mount>/meta` reads as a map (probed once, on first use).
+    /// Whether the mount's `meta` reads as a map (probed once; a permanent
+    /// refusal counts as no).
     serves: Option<bool>,
-    shapes: HashMap<Shape, Descriptor>,
+    pins: Pins,
+    /// Whether the mount is a host store (its pins classify operations).
+    host: bool,
+}
+
+struct LensState {
+    mode: Mode,
+    mounts: HashMap<Path, MountMeta>,
+    /// Pins learned while recording, not yet on the transcript.
+    pending: Vec<Pin>,
+}
+
+/// Whether a refusal will stand: a store that refuses its `meta` for one of
+/// these will refuse it again.
+fn permanent(error: &Error) -> bool {
+    !matches!(
+        crate::protocol::ErrorKind::of(error).label(),
+        "overloaded" | "deadline_exceeded" | "cancelled" | "resource_limit" | "other"
+    )
 }
 
 /// A block namespace's view of its mounts' meta lenses, and the routing
 /// they (and watches) are read through.
 pub(crate) struct MetaLens {
+    ctx: Arc<RtCtx>,
     client: structfs_service::Client,
     context: structfs_service::CallContext,
     wiring: Arc<WiringTable>,
-    mounts: Mutex<HashMap<Path, MountMeta>>,
+    state: Mutex<LensState>,
 }
 
 impl MetaLens {
     pub(crate) fn new(
+        ctx: Arc<RtCtx>,
         client: structfs_service::Client,
         context: structfs_service::CallContext,
         wiring: Arc<WiringTable>,
+        mode: Mode,
     ) -> Self {
         Self {
+            ctx,
             client,
             context,
             wiring,
-            mounts: Mutex::default(),
+            state: Mutex::new(LensState {
+                mode,
+                mounts: HashMap::new(),
+                pending: Vec::new(),
+            }),
         }
     }
 
@@ -183,57 +317,201 @@ impl MetaLens {
         &self.wiring
     }
 
-    fn mounts(&self) -> std::sync::MutexGuard<'_, HashMap<Path, MountMeta>> {
-        self.mounts.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> std::sync::MutexGuard<'_, LensState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Switch how descriptors are learned (a seek's handoff goes live).
+    pub(crate) fn set_mode(&self, mode: Mode) {
+        self.state().mode = mode;
+    }
+
+    /// Pins learned while recording since the last call, in order.
+    pub(crate) fn take_pending(&self) -> Vec<Pin> {
+        std::mem::take(&mut self.state().pending)
+    }
+
+    /// Adopt a pin from a replayed class record.
+    pub(crate) fn adopt(&self, pin: Pin) {
+        let mut state = self.state();
+        let mount = state.mounts.entry(pin.prefix).or_default();
+        mount.host = pin.host;
+        // A marker (empty template) only says the mount exists.
+        if !pin.template.is_empty() {
+            mount.pins.insert(pin.template, pin.descriptor);
+        }
+    }
+
+    /// The class the transcript obeys for `at`, a path routed to a host
+    /// store: recording, from its descriptor (pinned, so the replay will
+    /// know it); replaying, from the transcript's pins alone. `None` —
+    /// record whole — when nothing pinned declares one.
+    pub(crate) async fn class_of(&self, at: &Path) -> Option<Class> {
+        if self.state().mode == Mode::Replaying {
+            return self.lookup_pinned(at)?.class;
+        }
+        if !self.wiring.lens_route(at)?.to_host() {
+            return None;
+        }
+        match self.describe(at).await {
+            Described::Found {
+                descriptor,
+                pinned: true,
+            } => descriptor.class,
+            _ => None,
+        }
+    }
+
+    /// The pinned descriptor of `at`, by the longest pinned mount prefix
+    /// above it — nothing live, not even the wiring, so a replay with the
+    /// mount absent knows what the recording knew. Only a host-store
+    /// mount's pins classify operations; beneath another block's mount
+    /// nothing does.
+    fn lookup_pinned(&self, at: &Path) -> Option<Descriptor> {
+        let state = self.state();
+        let (_, mount, rest) = state
+            .mounts
+            .iter()
+            .filter_map(|(prefix, mount)| Some((prefix.len(), mount, at.strip_prefix(prefix)?)))
+            .max_by_key(|(len, ..)| *len)?;
+        if !mount.host {
+            return None;
+        }
+        mount.pins.lookup(&rest).cloned()
+    }
+
+    /// The pinned descriptor of `at`, consulting no store: what a seek's
+    /// handoff re-validates re-armed watches against.
+    pub(crate) fn pinned(&self, at: &Path) -> Described {
+        let Some(route) = self.wiring.lens_route(at) else {
+            return Described::Unrouted;
+        };
+        if !route.lensed() {
+            return Described::NoLens;
+        }
+        self.cached(&route).unwrap_or(Described::Undescribed)
+    }
+
+    /// The first time a mount is consulted while recording, pin a marker
+    /// for it (an empty template, which matches nothing): a replay then
+    /// knows the mount existed, and never classifies its paths by a
+    /// shorter mount's pins.
+    fn touch(&self, route: &LensRoute) {
+        let mut state = self.state();
+        if state.mode != Mode::Recording || state.mounts.contains_key(&route.prefix) {
+            return;
+        }
+        let host = route.to_host();
+        state.mounts.insert(
+            route.prefix.clone(),
+            MountMeta {
+                host,
+                ..MountMeta::default()
+            },
+        );
+        state.pending.push(Pin {
+            prefix: route.prefix.clone(),
+            template: String::new(),
+            descriptor: Descriptor {
+                blocking: None,
+                consuming: None,
+                class: None,
+            },
+            host,
+        });
+    }
+
+    /// What the mount's cache already says about `route`, if anything.
+    fn cached(&self, route: &LensRoute) -> Option<Described> {
+        let state = self.state();
+        let mount = state.mounts.get(&route.prefix)?;
+        if mount.serves == Some(false) {
+            return Some(Described::NoLens);
+        }
+        mount.pins.lookup(&route.local).map(|d| Described::Found {
+            descriptor: d.clone(),
+            pinned: true,
+        })
     }
 
     /// The descriptor `at` (a namespace path beneath a wired mount)
-    /// declares, read at `<mount>/meta/<rest>`. `None` when nothing is
-    /// wired there, the mount serves no meta lens (`<mount>/meta` does not
-    /// read as a map — probed once per mount), or the lens describes
-    /// nothing at `at`. A descriptor naming its `template` is cached for
-    /// the paths the template covers ([`covers`]); others are read each
-    /// time.
-    pub(crate) async fn describe(&self, at: &Path) -> Option<Descriptor> {
-        let (_, rest, prefix) = self.wiring.resolve(at)?;
-        let prefix = prefix.clone();
-        let key = shape(&rest);
-        let serves = match self.mounts().get(&prefix) {
-            Some(mount) => match mount.serves {
-                Some(false) => return None,
-                serves => {
-                    if let Some(found) = mount.shapes.get(&key) {
-                        return Some(found.clone());
-                    }
-                    serves
-                }
-            },
-            None => None,
+    /// declares. Pinned descriptors answer first; replaying, nothing else
+    /// does. Otherwise the target's lens is read at `meta/<rest>` (after
+    /// one probe of its `meta` per mount) and the answer pinned under the
+    /// template it names — or its own path when it names none, or names
+    /// one that does not match it.
+    pub(crate) async fn describe(&self, at: &Path) -> Described {
+        let Some(route) = self.wiring.lens_route(at) else {
+            return Described::Unrouted;
         };
-        let lens = prefix.join(&path!("meta"));
+        self.touch(&route);
+        if !route.lensed() {
+            return Described::NoLens;
+        }
+        if let Some(found) = self.cached(&route) {
+            return found;
+        }
+        let (mode, serves) = {
+            let state = self.state();
+            let serves = state.mounts.get(&route.prefix).and_then(|m| m.serves);
+            (state.mode, serves)
+        };
+        if mode == Mode::Replaying {
+            return Described::Undescribed;
+        }
+        let client = route.client(&self.ctx).with_context(self.context.clone());
         if serves.is_none() {
-            // A failed probe (a refused or unmounted store) is not
-            // remembered: the mount may answer later.
-            let found = self.client().read(&lens).await.ok()?;
-            let serves = matches!(
-                found.and_then(|r| r.as_value().cloned()),
-                Some(Value::Map(_))
-            );
-            self.mounts().entry(prefix.clone()).or_default().serves = Some(serves);
+            let serves = match client.read(&path!("meta")).await {
+                Ok(found) => matches!(
+                    found.and_then(|r| r.as_value().cloned()),
+                    Some(Value::Map(_))
+                ),
+                Err(error) if permanent(&error) => false,
+                // The mount may answer later.
+                Err(_) => return Described::Undescribed,
+            };
+            self.state()
+                .mounts
+                .entry(route.prefix.clone())
+                .or_default()
+                .serves = Some(serves);
             if !serves {
-                return None;
+                return Described::NoLens;
             }
         }
-        let found = self.client().read(&lens.join(&rest)).await.ok()??;
-        let (descriptor, template) = Descriptor::from_value(found.as_value()?)?;
-        if template.is_some_and(|template| covers(&template, &rest)) {
-            let mut mounts = self.mounts();
-            let mount = mounts.entry(prefix).or_default();
-            if mount.shapes.len() < MAX_SHAPES {
-                mount.shapes.insert(key, descriptor.clone());
+        let found = match client.read(&path!("meta").join(&route.rest)).await {
+            Ok(Some(found)) => found,
+            _ => return Described::Undescribed,
+        };
+        let Some((descriptor, template)) = found.as_value().and_then(Descriptor::from_value) else {
+            return Described::Undescribed;
+        };
+        // Pinned relative to the mount: a template in the store's terms
+        // loses the grant base it matched (`tcp/conns/{id}/ready` through a
+        // grant of `tcp` is the mount's `conns/{id}/ready`).
+        let parts: Vec<&str> = route.rest.iter().collect();
+        let base = route.rest.len() - route.local.len();
+        let template = template
+            .filter(|t| template_matches(t, &parts))
+            .map(|t| t.split('/').skip(base).collect::<Vec<_>>().join("/"))
+            .unwrap_or_else(|| route.local.to_string());
+        // The mount's root has no template a lookup could find again.
+        let pinned = !route.local.is_empty() && {
+            let mut state = self.state();
+            let mount = state.mounts.entry(route.prefix.clone()).or_default();
+            mount.host = route.to_host();
+            let pinned = mount.pins.insert(template.clone(), descriptor.clone());
+            if pinned == Some(true) && state.mode == Mode::Recording {
+                state.pending.push(Pin {
+                    prefix: route.prefix.clone(),
+                    template,
+                    descriptor: descriptor.clone(),
+                    host: route.to_host(),
+                });
             }
-        }
-        Some(descriptor)
+            pinned.is_some()
+        };
+        Described::Found { descriptor, pinned }
     }
 }
 
@@ -307,26 +585,109 @@ mod tests {
     }
 
     #[test]
-    fn templates_cover_only_their_id_shapes() {
-        let at = |text: &str| Path::parse(text).unwrap();
-        assert!(covers(
-            "tcp/conns/{id}/rx/{max}",
-            &at("tcp/conns/3/rx/1024")
-        ));
-        assert!(covers("resolve/{name}/ready", &at("resolve/web/ready")));
-        // A literal where the path has an id would cache other ids wrongly.
-        assert!(!covers("tcp/conns/0/ready", &at("tcp/conns/0/ready")));
-        assert!(!covers("tcp/conns/{id}", &at("tcp/conns/3/rx")));
-        assert!(!covers("udp/{id}", &at("tcp/3")));
-        // Non-canonical decimals are literals, not ids.
+    fn pins_round_trip_through_class_records() {
+        for descriptor in [
+            Descriptor {
+                blocking: Some(true),
+                consuming: Some(false),
+                class: Some(Class::Input),
+            },
+            Descriptor {
+                blocking: None,
+                consuming: None,
+                class: Some(Class::Observation),
+            },
+            Descriptor {
+                blocking: Some(false),
+                consuming: Some(true),
+                class: Some(Class::Effect),
+            },
+        ] {
+            let pin = Pin {
+                prefix: path!("services/network"),
+                template: "tcp/conns/{id}/tx".to_string(),
+                descriptor,
+                host: true,
+            };
+            assert_eq!(
+                Pin::from_value(pin.prefix.clone(), &pin.to_value()),
+                Some(pin)
+            );
+        }
+        assert_eq!(Pin::from_value(path!("x"), &Value::Null), None);
         assert_eq!(
-            shape(&at("a/01/2")),
-            vec![Some("a".into()), Some("01".into()), None]
+            Pin::from_value(path!("x"), &map(&[("template", Value::from("a"))])),
+            None
         );
+    }
+
+    fn input() -> Descriptor {
+        Descriptor {
+            blocking: None,
+            consuming: None,
+            class: Some(Class::Input),
+        }
+    }
+
+    fn effect() -> Descriptor {
+        Descriptor {
+            class: Some(Class::Effect),
+            ..input()
+        }
+    }
+
+    #[test]
+    fn pins_match_by_template_most_specific_first() {
+        let at = |text: &str| Path::parse(text).unwrap();
+        // Either pinning order gives the literal template the literal path.
+        for order in [[0, 1], [1, 0]] {
+            let mut pins = Pins::default();
+            let entries = [("resolve/{name}", input()), ("resolve/static", effect())];
+            for i in order {
+                let (t, d) = entries[i].clone();
+                assert_eq!(pins.insert(t.to_string(), d), Some(true));
+            }
+            assert_eq!(pins.lookup(&at("resolve/static")), Some(&effect()));
+            assert_eq!(pins.lookup(&at("resolve/web")), Some(&input()));
+            assert_eq!(pins.lookup(&at("resolve/web/ready")), None);
+        }
+        // A template is pinned once; its first descriptor stands.
+        let mut pins = Pins::default();
+        assert_eq!(pins.insert("a/{id}".into(), input()), Some(true));
+        assert_eq!(pins.insert("a/{id}".into(), effect()), Some(false));
+        assert_eq!(pins.lookup(&at("a/7")), Some(&input()));
 
         assert!(template_matches("time/after/{ms}", &["time", "after", "5"]));
         assert!(!template_matches("time/after/{ms}", &["time", "after"]));
         assert!(!template_matches("time/{}", &["time", "x"]));
+    }
+
+    #[test]
+    fn a_mount_pins_at_most_max_templates() {
+        let mut pins = Pins::default();
+        for i in 0..MAX_TEMPLATES {
+            assert_eq!(pins.insert(format!("literal{i}"), input()), Some(true));
+        }
+        assert_eq!(pins.insert("one/more".into(), effect()), None);
+        // A pinned template is still pinned at the cap.
+        assert_eq!(pins.insert("literal3".into(), effect()), Some(false));
+        assert_eq!(pins.lookup(&path!("one/more")), None);
+        assert_eq!(pins.lookup(&path!("literal3")), Some(&input()));
+        // One template covers every name, so names never fill the cap.
+        let mut pins = Pins::default();
+        assert_eq!(pins.insert("resolve/{name}".into(), input()), Some(true));
+        for name in 0..1000 {
+            let at = Path::parse(&format!("resolve/host{name}")).unwrap();
+            assert_eq!(pins.lookup(&at), Some(&input()));
+        }
+    }
+
+    #[test]
+    fn transient_refusals_are_not_remembered() {
+        assert!(permanent(&Error::permission_denied("no")));
+        assert!(permanent(&Error::not_found(path!("meta"))));
+        assert!(!permanent(&Error::overloaded("busy")));
+        assert!(!permanent(&Error::deadline_exceeded("late")));
     }
 
     #[test]

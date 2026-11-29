@@ -326,8 +326,12 @@ export class ReplayingStore implements HostStore {
   private readonly live: HostStore | undefined;
 
   constructor(entries: readonly TranscriptEntry[], options: ReplayOptions = {}) {
+    // Class records (`op: "class"`, spec 12) pin descriptors for wired
+    // mounts; this host wires none and classifies nothing, so it skips
+    // them — they occupy no operation index.
+    const operations = entries.filter((entry) => (entry.op as string) !== "class");
     this.entries =
-      options.until === undefined ? entries : entries.slice(0, options.until);
+      options.until === undefined ? operations : operations.slice(0, options.until);
     this.live = options.live;
     if (this.live !== undefined) {
       // A seek's prefix must be reconstructible: an effect into a

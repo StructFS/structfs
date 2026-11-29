@@ -92,7 +92,14 @@ impl DetachedWriter for GateStore {
     }
 }
 
+/// The gate, opted in: the host vouches that its `meta` is a meta lens.
 fn gate() -> HostStore {
+    plain_gate().with_meta_lens()
+}
+
+/// The same store, not opted in: its `meta` is never read, so it offers no
+/// watch targets.
+fn plain_gate() -> HostStore {
     async_host_store(GateStore {
         open: Arc::new(tokio::sync::watch::channel(false).0),
     })
@@ -143,6 +150,8 @@ impl NativeBlock for Watcher {
         // watchable, `inbox/ready` (consuming) is not.
         self.arm(ns, "services/gate/opened", "opened");
         self.arm(ns, "services/gate/inbox/ready", "consuming");
+        // A store the host did not opt in declares nothing, `ready` or not.
+        self.arm(ns, "services/plain/ready", "unlensed");
         // Armed, not fired: the gate is still shut.
         let listed = ns.read(&path!("iso/watches"))?;
         self.note(format!(
@@ -185,9 +194,16 @@ const WIRED: &str = r#"{
     "assembly": "watching",
     "blocks": {"watcher": "builtin:watcher"},
     "public": "watcher",
-    "imports": {"gate": "A store with a parking ready path"},
-    "wiring": ["watcher:/services/gate -> $gate"]
+    "imports": {"gate": "A store with a parking ready path", "plain": "The same, not opted in"},
+    "wiring": ["watcher:/services/gate -> $gate", "watcher:/services/plain -> $plain"]
 }"#;
+
+fn imports() -> HashMap<String, HostStore> {
+    HashMap::from([
+        ("gate".to_string(), gate()),
+        ("plain".to_string(), plain_gate()),
+    ])
+}
 
 /// Replay needs no gate: the transcript is the world.
 const UNWIRED: &str = r#"{
@@ -243,6 +259,9 @@ fn expected() -> Vec<String> {
         "refused consuming: invalid_argument: invalid argument: watches: \
          services/gate/inbox/ready is not watchable: its meta declares it consuming"
             .to_string(),
+        "refused unlensed: invalid_argument: invalid argument: watches: \
+         services/plain/ready is not watchable: the mount declares no meta lens"
+            .to_string(),
         listed.to_string(),
         ready(
             "absent",
@@ -276,11 +295,10 @@ async fn a_watch_fires_through_the_namespace_and_replays_from_the_transcript() {
     let provider = transcripts();
 
     let recorded: Seen = Arc::default();
-    let imports = HashMap::from([("gate".to_string(), gate())]);
     let cell = run(
         &runtime(&recorded, TranscriptMode::Record(provider.clone())),
         WIRED,
-        imports,
+        imports(),
     )
     .await;
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
@@ -315,10 +333,104 @@ async fn a_watch_fires_through_the_namespace_and_replays_from_the_transcript() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_live_run_without_transcripts_fires_the_same_events() {
     let seen: Seen = Arc::default();
-    let imports = HashMap::from([("gate".to_string(), gate())]);
-    let cell = run(&runtime(&seen, TranscriptMode::Off), WIRED, imports).await;
+    let cell = run(&runtime(&seen, TranscriptMode::Off), WIRED, imports()).await;
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
     let seen = seen.lock().unwrap().clone();
     // Past the racy listing.
-    assert_eq!(seen[9..], expected()[9..]);
+    assert_eq!(seen[10..], expected()[10..]);
+}
+
+/// A block serving `ready`, declaring it (in its own meta lens) blocking
+/// and not consuming.
+struct Peer;
+
+impl NativeBlock for Peer {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        featherweight_runtime::native::serve_only_requests(ns, |_ns, request| {
+            let parts: Vec<&str> = request.path.iter().collect();
+            match parts.as_slice() {
+                ["meta"] => featherweight_runtime::protocol::ok_value(Value::Map(BTreeMap::from(
+                    [("ready".to_string(), parking(false))],
+                ))),
+                ["meta", "ready"] => featherweight_runtime::protocol::ok_value(parking(false)),
+                ["ready"] => featherweight_runtime::protocol::ok_value(Value::Bool(true)),
+                _ => featherweight_runtime::protocol::ok_absent(),
+            }
+        })
+    }
+}
+
+/// A block serving `ready` with no meta lens at all.
+struct Mute;
+
+impl NativeBlock for Mute {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        featherweight_runtime::native::serve_only_requests(ns, |_ns, request| {
+            if request.path == path!("ready") {
+                featherweight_runtime::protocol::ok_value(Value::Bool(true))
+            } else {
+                featherweight_runtime::protocol::ok_absent()
+            }
+        })
+    }
+}
+
+/// Arms a watch on each peer's `ready` and notes what came of it.
+struct PeerWatcher {
+    seen: Seen,
+}
+
+impl NativeBlock for PeerWatcher {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        let watcher = Watcher {
+            seen: self.seen.clone(),
+        };
+        watcher.arm(ns, "services/peer/ready", "peer");
+        watcher.arm(ns, "services/mute/ready", "mute");
+        let event = ns
+            .read(&path!("iso/server/requests"))?
+            .and_then(|r| r.as_value().cloned());
+        watcher.note(format!("{event:?}"));
+        Ok(())
+    }
+}
+
+/// Another block declares its own watchability (spec 09): arming sends it
+/// a meta request, which it serves like any request. One whose `meta`
+/// reads absent serves no lens, and is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_block_declares_its_own_watch_targets() {
+    let seen: Seen = Arc::default();
+    let mut config = RuntimeConfig::new(tokio::runtime::Handle::current());
+    let noted = seen.clone();
+    config.register_builtin(
+        "peerwatcher",
+        Arc::new(move || {
+            Box::new(PeerWatcher {
+                seen: noted.clone(),
+            }) as Box<dyn NativeBlock>
+        }),
+    );
+    config.register_builtin("peer", Arc::new(|| Box::new(Peer) as Box<dyn NativeBlock>));
+    config.register_builtin("mute", Arc::new(|| Box::new(Mute) as Box<dyn NativeBlock>));
+    let def = r#"{
+        "assembly": "peers",
+        "blocks": {"watcher": "builtin:peerwatcher", "peer": "builtin:peer", "mute": "builtin:mute"},
+        "public": "watcher",
+        "wiring": ["watcher:/services/peer -> peer", "watcher:/services/mute -> mute"]
+    }"#;
+    let cell = run(&Runtime::new(config), def, HashMap::new()).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        [
+            "armed peer: iso/watches/0".to_string(),
+            "refused mute: invalid_argument: invalid argument: watches: \
+             services/mute/ready is not watchable: the mount declares no meta lens"
+                .to_string(),
+            "Some(Map({\"op\": String(\"ready\"), \"path\": String(\"services/peer/ready\"), \
+             \"tag\": String(\"peer\")}))"
+                .to_string(),
+        ]
+    );
 }
