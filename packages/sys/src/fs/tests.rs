@@ -158,6 +158,21 @@ fn append_readwrite_and_create_new_modes() {
     let handle = open(&mut store, os(&file), "append", Some("text"));
     write(&mut store, &handle, s("second")).unwrap();
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "firstsecond");
+    // O_APPEND would silently ignore the offset; the store refuses it.
+    assert!(matches!(
+        write(&mut store, &handle.join(&path!("at/0")), s("x")),
+        Err(Error::Conflict { .. })
+    ));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "firstsecond");
+    // A read handle takes no writes, typed before any I/O.
+    let reader = open(&mut store, os(&file), "read", Some("text"));
+    for target in [reader.clone(), reader.join(&path!("at/0"))] {
+        assert!(matches!(
+            write(&mut store, &target, s("x")),
+            Err(Error::PermissionDenied { .. })
+        ));
+    }
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "firstsecond");
 
     open(
         &mut store,
@@ -291,6 +306,53 @@ fn read_len_is_capped() {
 }
 
 #[test]
+fn a_failed_read_leaves_the_cursor_where_it_was() {
+    let position =
+        |store: &mut FsStore, handle: &Path| read(store, &handle.join(&path!("position"))).unwrap();
+    let at = |n: u64| Value::Map(BTreeMap::from([("position".into(), Value::Unsigned(n))]));
+
+    // Over the limit: the cursor stays, and paging reads every byte.
+    let (_dir, file) = fixture("big", "0123456789");
+    let mut store = FsStore::new().with_max_read_len(4);
+    let handle = open(&mut store, os(&file), "read", Some("utf8"));
+    write(
+        &mut store,
+        &handle.join(&path!("position")),
+        req(&[("pos", Value::Unsigned(2))]),
+    )
+    .unwrap();
+    for failing in [handle.clone(), handle.join(&path!("at/0"))] {
+        assert!(matches!(
+            store.read(&failing),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(position(&mut store, &handle), at(2));
+    }
+
+    // Invalid UTF-8: the same, for every content read.
+    let dir = TempDir::new().unwrap();
+    let bad = dir.path().join("bad");
+    std::fs::write(&bad, b"ok\xff").unwrap();
+    let mut store = FsStore::new();
+    let handle = open(&mut store, os(&bad), "read", Some("utf8"));
+    for failing in [
+        handle.clone(),
+        handle.join(&path!("at/1")),
+        handle.join(&path!("at/0/len/3")),
+    ] {
+        assert!(matches!(
+            store.read(&failing),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert_eq!(position(&mut store, &handle), at(0));
+    }
+    assert_eq!(
+        read(&mut store, &handle.join(&path!("at/0/len/2"))),
+        Some(s("ok"))
+    );
+}
+
+#[test]
 fn encodings() {
     let (_dir, file) = fixture("enc", "raw bytes");
     let mut store = FsStore::new();
@@ -393,10 +455,14 @@ fn handle_path_errors() {
             "{unknown}"
         );
     }
-    assert!(matches!(
-        store.read(&handle.join(&path!("close"))),
-        Err(Error::PermissionDenied { .. })
-    ));
+    // The write-only close action reads as its schema, like `read open`.
+    let id = handle[1].to_string();
+    let meta_close = Path::parse(&format!("meta/handles/{id}/close")).unwrap();
+    let schema = read(&mut store, &meta_close).unwrap();
+    assert_eq!(
+        read(&mut store, &handle.join(&path!("close"))),
+        Some(schema)
+    );
     assert!(matches!(
         store.read(&handle.join(&path!("bogus"))),
         Err(Error::InvalidArgument { .. })

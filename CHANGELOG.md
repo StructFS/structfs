@@ -1060,8 +1060,14 @@ change observable behaviour.
   the process cwd. A rooted fs reports root-relative paths
   (`handles/{id}/meta.path`, `meta/handles/{id}/state/file`) instead of host
   paths.
+- **Breaking — fs handles check their mode and keep their cursor.** A
+  write to a `read` handle is `PermissionDenied` and an `at/{offset}` write
+  to an `append` handle is `Conflict` (O_APPEND would silently append it),
+  both before any I/O; a handle read that fails (`ResourceLimit`, invalid
+  UTF-8) leaves the cursor where it was.
 - **Breaking — read consistency.** Root and sub-store roots list children;
-  fs write-only action paths (`open`, `stat`, …) read as their schema;
+  fs write-only action paths (`open`, `stat`, …, and `handles/{id}/close`,
+  was `PermissionDenied`) read as their schema;
   `meta/handles/{id}` links `at` to `meta/handles/{id}/at` and adds a `meta`
   link; an unknown handle id reads as absent (was `NotFound`) and a
   malformed `results/{id}` is `InvalidArgument` (was absent). `docs` lists
