@@ -1508,7 +1508,19 @@ impl IsoSurface {
                 Ok(path.clone())
             }
             ["stdio", "stdout"] => {
-                self.stdio.write_out(&value_text(&value));
+                let text = value_text(&value);
+                match &self.output {
+                    // A line parks this block's task for room, never a
+                    // runtime worker; immediate shutdown interrupts the
+                    // wait, and what the line had not moved is dropped.
+                    Some(output) => tokio::select! {
+                        () = output.write_parked(text.as_bytes()) => {}
+                        _ = self.cell.cancel.cancelled() => {
+                            return Err(Error::cancelled("stdout write interrupted by shutdown"));
+                        }
+                    },
+                    None => self.stdio.write_out(&text),
+                }
                 Ok(path.clone())
             }
             ["stdio", "stderr"] => {
@@ -2149,6 +2161,35 @@ mod tests {
         assert!(err.is_cancelled(), "{err}");
         // Let the blocking worker finish its (discarded) read.
         release.send(()).unwrap();
+    }
+
+    /// A stdout line waiting for room parks the block's task, not a
+    /// runtime thread: on a one-thread runtime other work still runs,
+    /// immediate shutdown interrupts it, and the output stays usable.
+    #[tokio::test]
+    async fn a_parked_stdout_write_is_cancelled_by_shutdown() {
+        let scripted = ScriptedStdio::interactive();
+        let output = scripted.console_output().unwrap();
+        output.hold(true);
+        let (cell, iso) = surface_with(Arc::new(scripted.clone()), BTreeMap::new(), Vec::new());
+        let iso = Arc::new(iso);
+        let line = "x".repeat(CONSOLE_BUFFER + 1);
+        let writer = {
+            let iso = iso.clone();
+            tokio::spawn(async move { iso.write(&path!("stdio/stdout"), Value::from(line)).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!writer.is_finished(), "the line had no room to finish");
+        cell.cancel.cancel();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+            .await
+            .expect("shutdown interrupted the stdout wait")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_cancelled(), "{err}");
+        output.hold(false);
+        assert_eq!(scripted.output_bytes().len(), CONSOLE_BUFFER);
+        output.try_write(b"!").unwrap();
     }
 
     #[tokio::test]

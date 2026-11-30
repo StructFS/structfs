@@ -39,7 +39,7 @@
 //! on what the console last applied: something outside the console (a
 //! host's own restore) may have changed it since.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -590,11 +590,22 @@ struct OutState {
     /// next ticket to hand out, and the one whose turn it is.
     next_ticket: u64,
     serving: u64,
+    /// Tickets whose writer gave up before its turn came (a cancelled
+    /// [`ConsoleOutput::write_parked`]): skipped when the turn reaches them.
+    abandoned: BTreeSet<u64>,
 }
 
 impl OutState {
     fn empty(&self) -> bool {
         self.queue.is_empty() && self.in_flight == 0
+    }
+
+    /// Pass the turn to the next writer still waiting for it.
+    fn advance(&mut self) {
+        self.serving += 1;
+        while self.abandoned.remove(&self.serving) {
+            self.serving += 1;
+        }
     }
 
     /// A parked writer waits its turn: non-parking writes yield to it.
@@ -639,6 +650,7 @@ impl ConsoleOutput {
                 held: false,
                 next_ticket: 0,
                 serving: 0,
+                abandoned: BTreeSet::new(),
             }),
             capacity: capacity.max(1),
             sink,
@@ -728,20 +740,48 @@ impl ConsoleOutput {
         if bytes.is_empty() {
             return;
         }
-        let ticket = {
-            let mut state = lock(&self.state);
-            state.next_ticket += 1;
-            state.next_ticket - 1
-        };
         // The turn passes however this write ends — a sink that panics
         // included — so the queue is never wedged behind it.
-        let _turn = Turn(self);
+        let turn = self.take_turn();
         let mut state = lock(&self.state);
         for chunk in bytes.chunks(self.capacity) {
-            while state.serving != ticket || chunk.len() > self.room_in(&state) {
+            while state.serving != turn.ticket || chunk.len() > self.room_in(&state) {
                 state = self.changed.wait(state).unwrap_or_else(|e| e.into_inner());
             }
             self.put(&mut state, Lane::Out, chunk);
+        }
+    }
+
+    /// [`Self::write_blocking`] for async callers: parks the task, not the
+    /// thread, in the same turn order. Dropping the future (a cancelled
+    /// write) gives up its turn: what it had not yet moved is never
+    /// written, and the writers behind it go on.
+    pub async fn write_parked(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let turn = self.take_turn();
+        for chunk in bytes.chunks(self.capacity) {
+            self.gate
+                .wait_until(|| {
+                    let mut state = lock(&self.state);
+                    if state.serving != turn.ticket || chunk.len() > self.room_in(&state) {
+                        return None;
+                    }
+                    self.put(&mut state, Lane::Out, chunk);
+                    Some(())
+                })
+                .await;
+        }
+    }
+
+    /// The next turn among parked writers.
+    fn take_turn(&self) -> Turn<'_> {
+        let mut state = lock(&self.state);
+        state.next_ticket += 1;
+        Turn {
+            output: self,
+            ticket: state.next_ticket - 1,
         }
     }
 
@@ -848,14 +888,24 @@ impl ConsoleOutput {
     }
 }
 
-/// A parked writer's turn: passed on when dropped, however the write ends.
-struct Turn<'a>(&'a ConsoleOutput);
+/// A parked writer's turn: passed on when dropped, however the write ends
+/// — or, dropped before it came, skipped when it does.
+struct Turn<'a> {
+    output: &'a ConsoleOutput,
+    ticket: u64,
+}
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        lock(&self.0.state).serving += 1;
-        self.0.changed.notify_all();
-        self.0.gate.notify();
+        let mut state = lock(&self.output.state);
+        if state.serving == self.ticket {
+            state.advance();
+        } else {
+            state.abandoned.insert(self.ticket);
+        }
+        drop(state);
+        self.output.changed.notify_all();
+        self.output.gate.notify();
     }
 }
 
@@ -1294,6 +1344,36 @@ mod tests {
         line.join().unwrap();
         output.try_write(b"x").unwrap();
         assert_eq!(text(&seen), "1234567a long parked linex");
+    }
+
+    /// An async parked write waits its turn like a blocking one, and a
+    /// cancelled one (its future dropped before its turn came) gives the
+    /// turn up: the writer ahead finishes, the next one goes, nothing
+    /// wedges and the dropped bytes never go out.
+    #[tokio::test]
+    async fn a_cancelled_parked_write_gives_up_its_turn() {
+        let (seen, output) = captured();
+        let output = Arc::new(output);
+        output.hold(true);
+        output.try_write(b"1234567").unwrap();
+        let ahead = {
+            let output = output.clone();
+            std::thread::spawn(move || output.write_blocking(b"ahead"))
+        };
+        while !lock(&output.state).waiting() {
+            std::thread::yield_now();
+        }
+        let dropped =
+            tokio::time::timeout(Duration::from_millis(20), output.write_parked(b"dropped")).await;
+        assert!(dropped.is_err(), "the write had no room");
+        output.hold(false);
+        ahead.join().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), output.write_parked(b"after"))
+            .await
+            .expect("the abandoned turn was skipped");
+        assert!(!lock(&output.state).waiting());
+        output.try_write(b"!").unwrap();
+        assert_eq!(text(&seen), "1234567aheadafter!");
     }
 
     /// A drain waits for a parked write's every piece, not just those
