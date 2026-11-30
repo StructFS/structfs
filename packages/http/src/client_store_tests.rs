@@ -201,6 +201,45 @@ fn default_headers_are_applied_and_overridable() {
     assert_eq!(built.headers.get("X-Custom"), Some(&"override".to_string()));
 }
 
+#[test]
+fn a_request_header_overrides_a_default_whatever_its_case() {
+    let store = client(MockExecutor::new())
+        .with_default_header("authorization", "Bearer first")
+        .with_default_header("Authorization", "Bearer default");
+    let built = store
+        .build_request(HttpRequest::get("/data").with_header("authorization", "Bearer caller"))
+        .unwrap();
+    assert_eq!(built.headers.len(), 1, "{:?}", built.headers);
+    assert_eq!(
+        built.headers.get("authorization"),
+        Some(&"Bearer caller".to_string())
+    );
+
+    // A later default replaces an earlier one spelled in another case.
+    let built = store.build_request(HttpRequest::get("/data")).unwrap();
+    assert_eq!(built.headers.len(), 1, "{:?}", built.headers);
+    assert_eq!(
+        built.headers.get("Authorization"),
+        Some(&"Bearer default".to_string())
+    );
+}
+
+#[test]
+fn a_non_json_body_reads_as_its_text() {
+    let mock = MockExecutor::new().with_response(
+        "https://api.test/robots_txt",
+        HttpResponse::new(200).with_raw_body(b"hello".to_vec()),
+    );
+    let mut store = client(mock);
+    let value = store
+        .read(&path!("robots_txt"))
+        .unwrap()
+        .unwrap()
+        .into_value(&NoCodec)
+        .unwrap();
+    assert_eq!(value, Value::String("hello".into()));
+}
+
 fn resolved(base: &str, path: &str) -> Result<String, crate::Error> {
     HttpClientStore::with_executor(base, MockExecutor::new())
         .unwrap()

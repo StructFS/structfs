@@ -1015,6 +1015,10 @@ change observable behaviour.
   `with_any_origin()` opts in to other URLs but never sends default headers
   outside the base. At the root, a map with a `method` or `path` key is a
   request and anything else is POSTed. A Null write sends `DELETE`.
+  A read of a non-JSON body returns its text as a string (was Null).
+  Header names ignore case: a request's `authorization` overrides a default
+  `Authorization`, and a request naming one header twice in different cases
+  is `InvalidArgument` (`Error::DuplicateHeader`) instead of sending either.
 - **Breaking — redirects follow an explicit policy**: the reqwest executors
   follow only same-origin redirects (was reqwest's default, ten hops
   anywhere), and `HttpClientStore::new` follows only redirects that stay

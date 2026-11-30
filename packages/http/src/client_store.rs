@@ -17,7 +17,7 @@ fn http_client_docs() -> Value {
         "title".into() => Value::String("HTTP Client Store".into()),
         "description".into() => Value::String("Direct HTTP client with a base URL. Read = GET, Write = POST, Write null = DELETE. Requests stay below the base URL.".into()),
         "paths".into() => Value::Map(btree! {
-            "read /<path>".into() => Value::String("GET request to base_url/<path>".into()),
+            "read /<path>".into() => Value::String("GET request to base_url/<path>; a JSON body reads as its value, any other body as a string".into()),
             "write /<path> <json>".into() => Value::String("POST request to base_url/<path>".into()),
             "write /<path> null".into() => Value::String("DELETE request to base_url/<path> (a 404 counts as deleted)".into()),
             "write / <HttpRequest>".into() => Value::String("Execute arbitrary request".into()),
@@ -236,13 +236,20 @@ impl<E: BlockingHttpExecutor> HttpClientStore<E> {
 
     /// Add a default header that will be sent with every request that
     /// lands below the base URL — never to another origin or path.
+    ///
+    /// Header names ignore case: a later default replaces an earlier one
+    /// whose name differs only in case, and a request's own header of the
+    /// same name, in any case, takes precedence over the default.
     #[must_use]
     pub fn with_default_header(
         mut self,
         name: impl Into<String>,
         value: impl Into<String>,
     ) -> Self {
-        self.default_headers.insert(name.into(), value.into());
+        let name = name.into();
+        self.default_headers
+            .retain(|existing, _| !existing.eq_ignore_ascii_case(&name));
+        self.default_headers.insert(name, value.into());
         self
     }
 
@@ -316,7 +323,13 @@ impl<E: BlockingHttpExecutor> HttpClientStore<E> {
 
         if below_base {
             for (name, value) in &self.default_headers {
-                if !request.headers.contains_key(name) {
+                // Header names ignore case: a caller's `authorization`
+                // overrides a default `Authorization`.
+                if !request
+                    .headers
+                    .keys()
+                    .any(|own| own.eq_ignore_ascii_case(name))
+                {
                     request.headers.insert(name.clone(), value.clone());
                 }
             }
@@ -387,9 +400,13 @@ impl<E: BlockingHttpExecutor> Reader for HttpClientStore<E> {
             return Err(status_error(from, response));
         }
 
-        // Convert response body to Value
-        let value = to_value(&response.body)
-            .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
+        // A JSON body reads as its value; any other body (text/plain,
+        // HTML) reads as its text, never as Null.
+        let value = match response.body_text {
+            Some(text) => Value::String(text),
+            None => to_value(&response.body)
+                .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?,
+        };
 
         Ok(Some(Record::parsed(value)))
     }
