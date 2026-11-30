@@ -403,7 +403,9 @@ the root of authority: `spawn: true` is granted by the Assembly, and
 spawn-time grants can only attenuate the spawner's own capabilities,
 never widen them. The child sees each grant as an import store rooted at
 the granted path; result paths never reveal anything above the grant.
-Without grants, a spawned Assembly receives only `/iso/` and its own
+`grants` is a map of import name to path string; any other shape (a
+non-map `grants`, a grant that is not a string) is `InvalidArgument`,
+never a child spawned with the import unbound. Without grants, a spawned Assembly receives only `/iso/` and its own
 definition's wiring.
 
 The same protocol, served by the runtime at its management surface,

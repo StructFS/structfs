@@ -21,6 +21,8 @@
 //! namespace: `{"definition": {...}, "grants": {"logger": "services/logs"}}`.
 //! Each grant path must resolve inside the spawner's wiring — a block can
 //! only delegate capabilities it holds, so grants attenuate, never widen.
+//! A malformed `grants` (not a map, or a non-string grant) is
+//! `InvalidArgument`.
 //! The management surface has no namespace and accepts no grants.
 
 use std::collections::{BTreeMap, HashMap};
@@ -93,22 +95,36 @@ const MAX_SPAWNED: usize = 1024;
 
 impl Spawner {
     /// Split a spawn request into its definition and grant bindings.
-    fn parse_request(request: &Value) -> (Value, BTreeMap<String, String>) {
+    /// `grants` must be a map of import name to path string (absent or
+    /// Null is none); any other shape is `InvalidArgument`, never a child
+    /// spawned with the import silently unbound.
+    fn parse_request(request: &Value) -> Result<(Value, BTreeMap<String, String>), Error> {
         if let Value::Map(map) = request {
             if let Some(definition) = map.get("definition") {
                 let mut grants = BTreeMap::new();
-                if let Some(Value::Map(entries)) = map.get("grants") {
-                    for (name, path) in entries {
-                        if let Value::String(path) = path {
+                match map.get("grants") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::Map(entries)) => {
+                        for (name, path) in entries {
+                            let Value::String(path) = path else {
+                                return Err(Error::invalid_argument(format!(
+                                    "spawn: grant '{name}' must be a path string"
+                                )));
+                            };
                             grants.insert(name.clone(), path.clone());
                         }
                     }
+                    Some(_) => {
+                        return Err(Error::invalid_argument(
+                            "spawn: grants must be a map of import name to path",
+                        ))
+                    }
                 }
-                return (definition.clone(), grants);
+                return Ok((definition.clone(), grants));
             }
         }
         // Bare definition, no grants.
-        (request.clone(), BTreeMap::new())
+        Ok((request.clone(), BTreeMap::new()))
     }
 
     fn resolve_grants(
@@ -224,7 +240,7 @@ impl Spawner {
             .runtime
             .upgrade()
             .ok_or_else(|| Error::overloaded("runtime is shutting down"))?;
-        let (definition, grants) = Self::parse_request(&request);
+        let (definition, grants) = Self::parse_request(&request)?;
         let def = AssemblyDef::from_value(&definition)
             .map_err(|e| Error::invalid_argument(e.to_string()))?;
         let imports = self.resolve_grants(&runtime, grants)?;
@@ -289,3 +305,39 @@ impl SpawnProtocol {
 
 /// How long a released spawn handle's assembly gets to stop.
 const SPAWNED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(grants: Value) -> Value {
+        Value::Map(BTreeMap::from([
+            ("definition".to_string(), Value::Map(BTreeMap::new())),
+            ("grants".to_string(), grants),
+        ]))
+    }
+
+    #[test]
+    fn malformed_grants_are_refused_not_dropped() {
+        let list = request(Value::Map(BTreeMap::from([(
+            "logger".to_string(),
+            Value::Array(vec![Value::from("services/logs")]),
+        )])));
+        let bare = request(Value::from("services/logs"));
+        for malformed in [list, bare] {
+            let err = Spawner::parse_request(&malformed).unwrap_err();
+            assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+        }
+        let (_, grants) = Spawner::parse_request(&request(Value::Map(BTreeMap::from([(
+            "logger".to_string(),
+            Value::from("services/logs"),
+        )]))))
+        .unwrap();
+        assert_eq!(
+            grants.get("logger").map(String::as_str),
+            Some("services/logs")
+        );
+        let (_, grants) = Spawner::parse_request(&request(Value::Null)).unwrap();
+        assert!(grants.is_empty());
+    }
+}
