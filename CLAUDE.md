@@ -381,7 +381,9 @@ write /ctx/sys/fs/open {"path": "/tmp/file", "mode": "write"}  # File handles
 
 `SysStore::rooted(dir)` confines fs to `dir`, serves an empty `env`, and
 makes `proc/self/cwd` a read-only `"/"`; `SysStore::confined(fs, env)` picks
-the env (`EnvStore::allowlisted`). Rooting `sys` alone does not confine a
+the env (`EnvStore::allowlisted`). It does not hide the real process:
+`proc/self/args` (often naming the root) and `proc/self/exe` (a host path)
+are still served, as are pid, clocks and randomness. Rooting `sys` alone does not confine a
 REPL (`ctx/mounts` can still mount host paths and HTTP); for that use
 `ReplCore::with_context(StoreContext::confined(ConfinedReplStoreFactory::new(root)?))`.
 
