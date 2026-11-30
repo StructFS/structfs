@@ -522,6 +522,12 @@ change observable behaviour.
   waking a parked `tty/size/changed/{rev}` read, cooked Ctrl-D as a
   one-shot EOF, a closed master as a hang-up, and a vanished
   controlling terminal's SIGHUP.
+- fw: raises its soft open-file limit to the hard limit at startup (unix;
+  at most `OPEN_MAX`, 10240, on macOS), never lowering it
+  (`featherweight::raise_open_file_limit`). Every connection a block's
+  network grant carries is a host socket, and a shell's default soft
+  limit (256 on macOS) made a block serving a few dozen clients fail with
+  "too many open files"; the hard limit stays the operator's bound.
 - browser host: `block-store.ts` (`createBlockStore`, the store
   construction the worker uses), `preambleProfile`, `canonicalText`.
 - browser host: `iso/watches` on `iso/time/after/{ms}` (the only target a

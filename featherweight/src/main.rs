@@ -420,6 +420,9 @@ fn main() {
     );
     // So does a signal that ends it.
     exit_on_signals();
+    // Every connection a block serves is a host socket: a shell's default
+    // soft limit (256 on macOS) would cap a server at a few dozen clients.
+    featherweight::raise_open_file_limit();
     let cli = Cli::parse();
     let modes = &cli.modes;
 

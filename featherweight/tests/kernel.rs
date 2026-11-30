@@ -143,6 +143,10 @@ fn only_build_affecting_variables_are_dropped() {
 fn guest_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::copy(kernel_wasm(), dir.path().join("kernel.wasm")).unwrap();
+    // The kernels run in this process, serving dozens of host sockets
+    // each, several tests at once: raise the open-file limit as `fw`
+    // does at startup (a shell's default is 256 on macOS).
+    featherweight::raise_open_file_limit();
     dir
 }
 
