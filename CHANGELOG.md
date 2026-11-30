@@ -1408,6 +1408,12 @@ change observable behaviour.
 - core-store: `PathTrie::remove` left emptied nodes behind, so overlay
   mount/unmount and redirect churn grew the route trie for good; it prunes
   them.
+- core-store: `OverlayStore` accepted a mount or redirect at a `_N_`
+  component that spells no key (`_N_x`), routed but never listed in its
+  parent; `MountStore` accepted such names (`a/_N_x`) and spellings of
+  non-normalized names (`ctx/mounts/` + the spelling of `a//b`), which
+  mounted `a/b` at an address that then read as nothing. All are
+  `InvalidArgument`.
 - path-macro: a literal forwarded to `path!` through a `macro_rules!`
   `$x:expr` fragment was type-checked as a `PathComponent` expression and
   failed to compile; it is validated as a literal.

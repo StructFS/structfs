@@ -166,9 +166,12 @@ impl OverlayStore {
     /// # Errors
     ///
     /// `Error::Conflict` if a redirect occupies `path`, or a `WriteOnly`
-    /// redirect lies above it (the store could never be read); the store is
-    /// not mounted.
+    /// redirect lies above it (the store could never be read);
+    /// `Error::InvalidArgument` if a component of `path` is a `_N_`
+    /// spelling of no key (`PathComponent::key_of` is `None`), which no
+    /// listing could show. The store is not mounted.
     pub fn mount_boxed(&mut self, path: Path, store: StoreBox) -> Result<Option<StoreBox>, Error> {
+        check_listable(&path)?;
         if let Some(RouteTarget::Redirect { target, .. }) = self.trie.get(&path) {
             return Err(Error::conflict(format!(
                 "cannot mount a store at '{path}': it is a redirect to '{target}'"
@@ -218,7 +221,8 @@ impl OverlayStore {
     ///
     /// Nothing is changed when this fails:
     /// - `Error::InvalidArgument` if `to` is `from` or lies beneath it (every
-    ///   resolution would grow without end);
+    ///   resolution would grow without end), or a component of `from` is a
+    ///   `_N_` spelling of no key (no listing could show it);
     /// - `Error::Conflict` if a store or another redirect occupies `from`,
     ///   or `mode` is `WriteOnly` and a store is mounted beneath `from`.
     pub fn add_redirect(
@@ -228,6 +232,7 @@ impl OverlayStore {
         mode: RedirectMode,
         source_mount: Option<String>,
     ) -> Result<(), Error> {
+        check_listable(&from)?;
         if to.has_prefix(&from) {
             return Err(Error::invalid_argument(format!(
                 "cannot redirect '{from}' into its own subtree ('{to}')"
@@ -475,6 +480,19 @@ impl OverlayStore {
             // the child may still be readable, so ask with `read`.
             Err(_) => matches!(route.store.read(&route.suffix), Ok(Some(_))),
         }
+    }
+}
+
+/// Refuse a route path that a parent listing could never show: one with a
+/// `_N_` component that spells no key (`PathComponent::key_of` is `None`,
+/// such as `_N_x`, which decodes to `x` but is not how `x` is spelled).
+pub(crate) fn check_listable(path: &Path) -> Result<(), Error> {
+    match path.iter().find(|c| PathComponent::key_of(c).is_none()) {
+        Some(c) => Err(Error::invalid_argument(format!(
+            "cannot route '{path}': '{c}' is not the PathComponent::encode spelling of any \
+             key, so no listing could show it"
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -1569,6 +1587,33 @@ mod tests {
             Some(vec!["data".to_string()])
         );
         crate::conformance::check_read_consistency(&mut overlay, &path!(""), 6);
+    }
+
+    #[test]
+    fn routes_at_spellings_of_no_key_are_refused() {
+        let mut overlay = OverlayStore::new();
+        let unlisted = Path::from_components(vec!["a".to_string(), "_N_x".to_string()]);
+        assert!(matches!(
+            overlay.mount(unlisted.clone(), MemoryStore::new()),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            overlay.add_redirect(unlisted, path!("b"), RedirectMode::ReadWrite, None),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(overlay.is_empty());
+        // A canonical spelling is listed under the key it spells.
+        let spelled = path!("a").child(PathComponent::encode("x-y"));
+        overlay.mount(spelled.clone(), MemoryStore::new()).unwrap();
+        let listing = overlay.read(&path!("a")).unwrap().unwrap();
+        assert_eq!(
+            listing.as_value().unwrap(),
+            &Value::Map(BTreeMap::from([(
+                "x-y".to_string(),
+                Reference::new(spelled.to_string()).to_value()
+            )]))
+        );
+        crate::conformance::check_read_consistency(&mut overlay, &path!(""), 4);
     }
 
     #[test]
