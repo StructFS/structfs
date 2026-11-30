@@ -96,11 +96,13 @@ test("the kernel serves the network and the page's console on one parked thread"
   await until("stats", () => /stats\r\nstats conns=\d+/.test(shown));
   await console.write("quit\r");
   assert.equal(await host.finished(), 0);
-  assert.match(shown, /kernel: halted/);
   // Its run's end let the terminal go.
   assert.deepEqual(modes, ["raw", "cooked"]);
+  // The output's last chunks may still be on their way to the reader:
+  // closed, the stream ends once they drained.
   console.close();
   await reading;
+  assert.match(shown, /kernel: halted/);
 
   // The recorded run replays with no network, no console and no clock:
   // operation for operation, to the same exit.

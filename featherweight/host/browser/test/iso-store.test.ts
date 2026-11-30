@@ -78,38 +78,40 @@ test("non-iso paths are unwired; unknown iso paths are absent", () => {
 
 test("a time/after watch fires once, in deadline order, from the batch mailbox", () => {
   const iso = new IsoStore();
+  // Before any deadline is set, so each is at least its delay past this.
+  const start = performance.now();
   assert.equal(
-    iso.write("iso/watches", { path: "iso/time/after/40", tag: "late" }),
+    iso.write("iso/watches", { path: "iso/time/after/250", tag: "late" }),
     "iso/watches/0",
   );
   assert.equal(
-    iso.write("iso/watches", { path: "iso/time/after/10", tag: "early" }),
+    iso.write("iso/watches", { path: "iso/time/after/100", tag: "early" }),
     "iso/watches/1",
   );
-  iso.write("iso/watches", { path: "iso/time/after/5", tag: "cancelled" });
+  iso.write("iso/watches", { path: "iso/time/after/50", tag: "cancelled" });
   iso.write("iso/watches/2", null);
   const queued = iso.enqueue("read", "x");
-  // A queued request comes first: nothing is due yet.
+  // A queued request comes first: nothing is due yet (the earliest
+  // deadline leaves a loaded machine 100 ms to get here).
   assert.equal(
     (iso.read("iso/server/requests") as { respond_to: string }).respond_to,
     `iso/server/responses/${queued}`,
   );
-  const start = performance.now();
   assert.deepEqual(iso.read("iso/server/requests"), {
     op: "ready",
-    path: "iso/time/after/10",
+    path: "iso/time/after/100",
     tag: "early",
   });
-  assert.ok(performance.now() - start >= 5, "parked for the deadline");
+  assert.ok(performance.now() - start >= 100, "parked for the deadline");
   assert.deepEqual(iso.read("iso/watches"), {
-    "0": { path: "iso/time/after/40", tag: "late" },
+    "0": { path: "iso/time/after/250", tag: "late" },
   });
   assert.deepEqual(iso.read("iso/server/requests"), {
     op: "ready",
-    path: "iso/time/after/40",
+    path: "iso/time/after/250",
     tag: "late",
   });
-  assert.ok(performance.now() - start >= 35);
+  assert.ok(performance.now() - start >= 250);
   // One-shot: gone, and the drained batch mailbox shuts down.
   assert.deepEqual(iso.read("iso/watches"), {});
   assert.equal(iso.read("iso/watches/0"), undefined);
@@ -127,13 +129,17 @@ test("a custom mailbox waits no longer than the next watch", () => {
       return undefined;
     },
   });
-  iso.write("iso/watches", { path: "iso/time/after/20", tag: 7 });
+  const armed = performance.now();
+  iso.write("iso/watches", { path: "iso/time/after/100", tag: 7 });
   assert.deepEqual(iso.read("iso/server/requests"), {
     op: "ready",
-    path: "iso/time/after/20",
+    path: "iso/time/after/100",
     tag: 7,
   });
-  assert.ok(timeouts.length >= 1 && timeouts.every((t) => t !== undefined && t <= 20));
+  assert.ok(timeouts.every((t) => t !== undefined && t <= 100), `waited unbounded or too long: ${timeouts}`);
+  // The mailbox was asked to wait unless the watch was already due when
+  // the read came (a machine stalled past its 100 ms).
+  assert.ok(timeouts.length >= 1 || performance.now() - armed >= 100, "the mailbox was never waited on");
   // With nothing armed the mailbox parks without a timeout.
   request = { op: "read" };
   timeouts.length = 0;

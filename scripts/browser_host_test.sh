@@ -24,4 +24,6 @@ if [ ! -d node_modules ]; then
     exit 1
 fi
 node node_modules/typescript/bin/tsc --noEmit
-node --test "test/*.test.ts"
+# A test that hangs fails at the timeout (its after hooks still run, so
+# its workers are terminated) instead of stalling the run.
+node --test --test-timeout=120000 "test/*.test.ts"

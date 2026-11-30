@@ -441,43 +441,52 @@ test("a timed-out operation the server had not started never runs", async () => 
   assert.equal(new ByteRing(ring).available(), 0);
 });
 
-test("a timed-out operation the server had started is waited for, and answered once", async () => {
+test("a timed-out operation the server had started is waited for, and answered once", async (t) => {
   const ring = createRing(4096);
   const claim = createClaim();
-  // The server claims operation 1 at once, and answers only after the
-  // client's bound has passed — from another thread, as a real server
-  // would while the client parks.
+  // The server claims operation 1 as it is posted, and answers from
+  // another thread (as a real server would while the client parks) no
+  // sooner than 100 ms after it: past the client's 20 ms bound however
+  // the threads are scheduled.
   const module = new URL("../byte-ring.ts", import.meta.url).href;
   const body = encodeValueJsonBytes({ ok: "done", seq: 1 });
   const worker = new Worker(
     `import { ByteRing } from ${JSON.stringify(module)};
      import { parentPort, workerData } from "node:worker_threads";
-     const { ring, claim, body } = workerData;
-     const word = new Int32Array(claim);
-     parentPort.postMessage("ready");
-     // Operation 1 pending is (1 << 2) | 1; running, (1 << 2) | 2.
-     while (Atomics.load(word, 0) !== 5) Atomics.wait(word, 0, 0, 1);
-     Atomics.compareExchange(word, 0, 5, 6);
-     setTimeout(() => {
+     const { ring, body } = workerData;
+     parentPort.once("message", () => setTimeout(() => {
        const out = new Uint8Array(4 + body.length);
        new DataView(out.buffer).setUint32(0, body.length, true);
        out.set(body, 4);
        new ByteRing(ring).writeAll(out);
-     }, 100);`,
-    { eval: true, workerData: { ring, claim, body } },
+     }, 100));
+     parentPort.postMessage("ready");`,
+    { eval: true, workerData: { ring, body } },
   );
+  t.after(async () => {
+    await worker.terminate();
+  });
   await new Promise((resolve) => worker.once("message", resolve));
-  const client = new NetClient(new ByteRing(ring), () => {}, claim, 50);
+  const word = new Int32Array(claim);
+  const client = new NetClient(
+    new ByteRing(ring),
+    (request) => {
+      if (request.type !== "net") return;
+      assert.equal(Atomics.compareExchange(word, 0, claimWord(1, CLAIM.PENDING), claimWord(1, CLAIM.RUNNING)), claimWord(1, CLAIM.PENDING));
+      worker.postMessage("answer");
+    },
+    claim,
+    20,
+  );
   assert.equal(client.write("tcp/listen", { port: 7 }), "done");
   assert.deepEqual(
-    claimOf(new Int32Array(claim)[0] ?? 0),
+    claimOf(word[0] ?? 0),
     { seq: 1, state: CLAIM.RUNNING },
     "the client did not abandon a running operation",
   );
-  await worker.terminate();
 });
 
-test("sequence numbers wrap at 2^30, every operation still claimed and answered", async () => {
+test("sequence numbers wrap at 2^30, every operation still claimed and answered", async (t) => {
   // A real server on another thread (the client parks while it answers).
   const ring = createRing(4096);
   const claim = createClaim();
@@ -492,6 +501,9 @@ test("sequence numbers wrap at 2^30, every operation still claimed and answered"
      parentPort.postMessage("ready");`,
     { eval: true, workerData: { ring, claim } },
   );
+  t.after(async () => {
+    await worker.terminate();
+  });
   await new Promise((resolve) => worker.once("message", resolve));
   const seqs: number[] = [];
   const client = new NetClient(
@@ -509,7 +521,6 @@ test("sequence numbers wrap at 2^30, every operation still claimed and answered"
   assert.deepEqual(claimOf(new Int32Array(claim)[0] ?? 0), { seq: 2, state: CLAIM.RUNNING });
   // The top sequence number packs into the word's sign bit, and back.
   assert.deepEqual(claimOf(claimWord(SEQ_LIMIT - 1, CLAIM.ABANDONED)), { seq: SEQ_LIMIT - 1, state: CLAIM.ABANDONED });
-  await worker.terminate();
 });
 
 test("a stale server's claim never lands on the next operation", () => {

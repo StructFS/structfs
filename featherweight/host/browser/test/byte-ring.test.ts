@@ -68,16 +68,20 @@ test("a close wakes a parked reader: no lost wakeup", async () => {
         if (answers.length === 2) resolve();
       }),
     );
-    // Close right as the reader parks (or just before): it must see EOF.
-    await new Promise((resolve) => worker.once("message", resolve));
-    ring.close();
-    await done;
-    assert.deepEqual(answers, ["parking", 0]);
-    await worker.terminate();
+    try {
+      // Close right as the reader parks (or just before): it must see EOF.
+      await new Promise((resolve) => worker.once("message", resolve));
+      ring.close();
+      await done;
+      assert.deepEqual(answers, ["parking", 0]);
+    } finally {
+      // Whatever failed, no parked worker outlives the test.
+      await worker.terminate();
+    }
   }
 });
 
-test("a parked reader wakes on a write; a full writer on a read", async () => {
+test("a parked reader wakes on a write; a full writer on a read", async (t) => {
   const sab = createRing(4);
   const ring = new ByteRing(sab);
   const module = new URL("../byte-ring.ts", import.meta.url).href;
@@ -91,6 +95,9 @@ test("a parked reader wakes on a write; a full writer on a read", async () => {
      parentPort.postMessage({ got: Array.from(got), timedOut: timedOut === undefined });`,
     { eval: true, workerData: sab },
   );
+  t.after(async () => {
+    await worker.terminate();
+  });
   const messages: unknown[] = [];
   const done = new Promise<void>((resolve) => worker.on("message", (m) => {
     messages.push(m);
@@ -106,7 +113,6 @@ test("a parked reader wakes on a write; a full writer on a read", async () => {
   }
   await done;
   assert.deepEqual(messages[1], { got: Array.from(payload), timedOut: true });
-  await worker.terminate();
 });
 
 test("tagged Value JSON round-trips every kind, canonically", () => {
