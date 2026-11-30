@@ -68,6 +68,10 @@ impl Probe {
                 ("template".to_string(), Value::from("conns/{id}/ready")),
             ]))),
             ["value"] => Some(descriptor("input", Some("value"))),
+            // Overlaps `{name}/status` and disagrees with it, which breaks
+            // the general template's promise: honoured only if learned
+            // first.
+            ["static", "status"] => Some(descriptor("input", Some("static/status"))),
             [_, "status"] => Some(descriptor("observation", Some("{name}/status"))),
             _ => None,
         }
@@ -545,6 +549,66 @@ async fn effect_payloads_stay_off_the_transcript_by_default() {
         .iter()
         .filter(|e| e.op == "write")
         .all(|e| e.wrote.is_some()));
+}
+
+/// Reads two `status` paths, in the given order.
+struct Statuses(&'static [&'static str]);
+
+impl NativeBlock for Statuses {
+    fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+        for at in self.0 {
+            ns.read(&Path::parse(at).unwrap())?;
+        }
+        Ok(())
+    }
+}
+
+/// A template's descriptor covers every path it matches: once
+/// `{name}/status` (an observation) is pinned, `static/status` is
+/// classified by it and its own lens entry (an input) is never read. A
+/// more specific overlapping template is honoured only when it is learned
+/// first, so overlapping templates must agree (docs/patterns/meta.md).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pinned_general_template_covers_a_more_specific_path() {
+    for (order, recorded, pins, specific_read) in [
+        (
+            &["services/probe/a/status", "services/probe/static/status"][..],
+            &[][..],
+            &["services/probe {name}/status"][..],
+            false,
+        ),
+        (
+            &["services/probe/static/status", "services/probe/a/status"][..],
+            &["services/probe/static/status"][..],
+            &[
+                "services/probe static/status",
+                "services/probe {name}/status",
+            ][..],
+            true,
+        ),
+    ] {
+        let (provider, stores) = transcripts();
+        let mut config = RuntimeConfig::new(tokio::runtime::Handle::current())
+            .with_transcripts(TranscriptMode::Record(provider));
+        config.register_builtin(
+            "prober",
+            Arc::new(move || Box::new(Statuses(order)) as Box<dyn NativeBlock>),
+        );
+        let (imports, probed, _) = probe();
+        let cell = run(&Runtime::new(config), &assembly("prober", true), imports).await;
+        assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+        let log = stores.lock().unwrap()["classes/prober"].clone();
+        let (all, ops) = lines(&log).await;
+        let paths: Vec<String> = ops.iter().map(|e| e.path.to_string()).collect();
+        assert_eq!(paths, recorded, "{order:?}");
+        assert_eq!(pinned(&all), pins, "{order:?}");
+        let meta_reads = probed.meta_reads.lock().unwrap().clone();
+        assert_eq!(
+            meta_reads.contains(&"static/status".to_string()),
+            specific_read,
+            "{order:?}: {meta_reads:?}"
+        );
+    }
 }
 
 /// Without transcripts nothing is classified: no lens is read at all.
