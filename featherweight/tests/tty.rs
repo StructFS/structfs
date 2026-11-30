@@ -281,6 +281,38 @@ impl Fw {
         self.shows(PROMPT);
     }
 
+    /// Wait for the terminal to echo `needle` back to the master, reading
+    /// the master directly (for a `piped_output` setup, where nothing else
+    /// reads it). The echo means the line discipline has the typed bytes:
+    /// on Linux a master's writes reach it asynchronously, so until then
+    /// the terminal can report no input pending that is still on its way.
+    fn echoed(&mut self, needle: &str) {
+        let master = self.master.as_mut().expect("the terminal is open");
+        let mut echo = Vec::new();
+        let mut buf = [0u8; 4096];
+        let deadline = Instant::now() + PATIENCE;
+        while !echo
+            .windows(needle.len())
+            .any(|window| window == needle.as_bytes())
+        {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for the echo of {needle:?}; echoed {:?}",
+                String::from_utf8_lossy(&echo)
+            );
+            let mut ready = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd, for the call's duration.
+            if unsafe { libc::poll(&mut ready, 1, 10) } > 0 {
+                let n = master.read(&mut buf).unwrap();
+                echo.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+
     /// Wait until the terminal holds no typed input: the console's pump
     /// has taken it, in order, into the console's queue.
     fn input_taken(&mut self) {
@@ -618,8 +650,10 @@ fn closing_the_master_is_seen_as_a_hang_up() {
         ..Setup::default()
     });
     fw.types("read iso/stdio/stdin\n");
-    // The line is in the console's queue once the terminal holds no
-    // input: then the shell takes it before anything the hang-up brings.
+    // The line is in the console's queue once the terminal has it (its
+    // echo is back) and then holds no input: the shell takes it before
+    // anything the hang-up brings.
+    fw.echoed("read iso/stdio/stdin");
     fw.input_taken();
     fw.hang_up();
     fw.shows("(absent)");
