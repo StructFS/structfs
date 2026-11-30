@@ -14,8 +14,8 @@
 
 import { SeededSources } from "../determinism.ts";
 import { IsoStore } from "../iso-store.ts";
-import { decodePayload } from "../structfs-host.ts";
-import { RecordingStore } from "../transcript.ts";
+import { canonicalText, decodePayload } from "../structfs-host.ts";
+import { operations, RecordingStore } from "../transcript.ts";
 
 export const PARITY_SEED = 42;
 export const PARITY_BLOCK = "parity/probe";
@@ -233,6 +233,14 @@ export function recordParity(ops: readonly ParityOp[]): RecordingStore {
     }
   }
   return recording;
+}
+
+/// The parity fixture's text: one canonical line per operation, in op-list
+/// order — every answer on its own line, repeat lines (spec 12) expanded,
+/// as the native half renders each answer.
+export function parityJsonl(recording: RecordingStore): string {
+  const lines = operations(recording.entries).map(({ entry }) => canonicalText(entry));
+  return lines.length === 0 ? "" : `${lines.join("\n")}\n`;
 }
 
 /// The op list as committed in iso-parity-ops.json.

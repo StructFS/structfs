@@ -156,8 +156,8 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   if (determinism !== undefined) {
     sources = new SeededSources(determinism.seed, determinism.block);
     if (entries !== undefined && seek !== undefined) {
-      const prefix = seek === true ? entries : entries.slice(0, seek);
-      const profile = preambleProfile(prefix);
+      // The horizon counts operations, as the replay's `until` does.
+      const profile = preambleProfile(entries, seek === true ? Infinity : seek);
       sources.fastForward(profile.entropyWords, profile.clockTicks);
     }
   }

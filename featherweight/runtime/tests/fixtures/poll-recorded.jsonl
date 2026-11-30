@@ -1,0 +1,15 @@
+{"answer":{"found":{"parsed":"a536d69f-7aef-4ce7-a22f-6ceb48463b4d"}},"op":"read","path":"iso/random/uuid"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/server/requests/pending"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/server/requests/pending"}
+{"count":9,"op":"repeat","period":1}
+{"answer":{"found":{"parsed":false}},"op":"read","path":"iso/shutdown/requested"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/server/requests/pending"}
+{"answer":{"found":{"parsed":false}},"op":"read","path":"iso/shutdown/requested"}
+{"count":8,"op":"repeat","period":2}
+{"answer":{"wrote":"iso/stdio/stdout"},"op":"write","path":"iso/stdio/stdout","wrote":"3976246c58fecd11"}
+{"answer":{"wrote":"iso/stdio/stdout"},"op":"write","path":"iso/stdio/stdout","wrote":"3976246c58fecd11"}
+{"count":2,"op":"repeat","period":1}
+{"answer":{"found":{"parsed":"d956721a-fa00-4d8e-9812-d7a77d20f417"}},"op":"read","path":"iso/random/uuid"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/server/requests/pending"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/server/requests/pending"}
+{"count":3,"op":"repeat","period":1}

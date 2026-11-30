@@ -49,16 +49,20 @@ as unrecorded — zaqaru's server loop did — needs no change to its reads,
 only to that assumption: a replay hands it the recorded events in their
 recorded order, including the empty drains.)
 
-That has a cost: a drain is a transcript entry whether or not it found
-anything, so a Block that polls `pending` in a loop records one entry per
-poll and its transcript grows with compute time, not with what happened
-(the reference kernel's never-parking variant recorded about 1,400 drains,
-nearly all empty, in a few hundred milliseconds of four short clients). Drain only while there is runnable work, and park when idle:
-then drains are bounded by the work done — the reference kernel recorded
-51 drains, none empty, for 416 data reads of a connection streaming
-without pause, and none at all serving 64 bursty clients. A Block whose
-work never runs out checks `iso/shutdown/requested` in its drain rounds,
-since a drain never carries the shutdown.
+A drain is an operation whether or not it found anything, so a Block that
+polls `pending` in a loop crosses the boundary once per poll and its
+operations grow with compute time, not with what happened. Its transcript
+does not: identical answers to the same questions are recorded as one
+repeat line (spec 12, *Repeated Operations*), so the idle rounds between
+two events cost one line — the reference kernel's never-parking variant
+made about 2,000 operations, 500 of them empty drains, serving four short
+clients, and recorded 70 lines, the same 70 however long it spun. Drain
+only while there is runnable work, and park when idle all the same: then
+the operations themselves are bounded by the work done — the reference
+kernel made 51 drains, none empty, for 416 data reads of a connection
+streaming without pause, and none at all serving 64 bursty clients. A
+Block whose work never runs out checks `iso/shutdown/requested` in its
+drain rounds, since a drain never carries the shutdown.
 
 A Block that only serves requests ignores events with other ops. A Block
 that needs `poll` semantics has them for free: one blocking read yields

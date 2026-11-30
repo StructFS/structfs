@@ -37,6 +37,10 @@ export type SessionEvent = Omit<SessionEntry, "seq">;
 /// ReplayingStore satisfy it.
 export interface Positioned {
   position(): number;
+  /// After an operation: the line it occupied or consumed (a repeat line,
+  /// for every operation it stands for), or undefined for none. When
+  /// present, it is the link; otherwise `position()` before the operation.
+  linked?(): number | undefined;
   /// A seek that reached its horizon: live operations link to nothing.
   handedOff?(): boolean;
 }
@@ -83,13 +87,22 @@ export function tapStore(
       // Forensics must never change the run it observes.
     }
   };
-  const at = (): { entry?: number } =>
+  // Before the operation: whether it links at all (a seek handed off links
+  // nothing), and the fallback link. After it: the line it took, when the
+  // positioned store says.
+  const before = (): { live: boolean; position?: number } =>
     positioned === undefined || positioned.handedOff?.() === true
-      ? {}
-      : { entry: positioned.position() };
+      ? { live: true }
+      : { live: false, position: positioned.position() };
+  const link = (taken: { live: boolean; position?: number }): { entry?: number } => {
+    if (taken.live || positioned === undefined) return {};
+    if (positioned.linked === undefined) return { entry: taken.position as number };
+    const line = positioned.linked();
+    return line === undefined ? {} : { entry: line };
+  };
   return {
     read(path: string): StoreValue | undefined {
-      const link = at();
+      const taken = before();
       try {
         const value = store.read(path);
         observe({
@@ -97,7 +110,7 @@ export function tapStore(
           op: "read",
           path,
           outcome: value === undefined ? "absent" : "found",
-          ...link,
+          ...link(taken),
         });
         return value;
       } catch (error) {
@@ -106,16 +119,16 @@ export function tapStore(
           op: "read",
           path,
           outcome: `failed:${kindOf(error)}`,
-          ...link,
+          ...link(taken),
         });
         throw error;
       }
     },
     write(path: string, value: StoreValue): string {
-      const link = at();
+      const taken = before();
       try {
         const result = store.write(path, value);
-        observe({ block, op: "write", path, outcome: "wrote", ...link });
+        observe({ block, op: "write", path, outcome: "wrote", ...link(taken) });
         return result;
       } catch (error) {
         observe({
@@ -123,7 +136,7 @@ export function tapStore(
           op: "write",
           path,
           outcome: `failed:${kindOf(error)}`,
-          ...link,
+          ...link(taken),
         });
         throw error;
       }

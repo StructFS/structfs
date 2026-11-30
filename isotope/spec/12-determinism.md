@@ -298,7 +298,8 @@ of that path), and records by its class:
   `entry`, a divergence report and a seek's refusal name the operation's
   line index in the log (`read /rec/<block>/entries/<n>` through a
   recording mount). Seek horizons count operations, skipping class
-  records.
+  records and counting every operation a repeat line stands for (see
+  *Repeated Operations*).
 - **An `observation` is outside the recording.** It occupies no
   transcript entry, and on replay it is served live — through the Block's
   namespace, exactly as in the recorded run — while everything around it
@@ -422,7 +423,9 @@ Lines when written as a file):
 `payload` appears only on an `effect` write recorded with effect payloads
 kept (see *Classes Declared by Stores*); it is for inspection, and a
 replaying reader ignores it. A line whose `op` is `"class"` is a class
-record, not an operation: a host that classifies nothing skips it.
+record, not an operation: a host that classifies nothing skips it. A line
+whose `op` is `"repeat"` is a repeat line (see *Repeated Operations*): it
+stands for operations, and every reader expands it.
 
 The answer is one of four shapes, mirroring the four things a boundary
 can say:
@@ -492,6 +495,95 @@ for every write whose payload reached the store. It remains optional per
 entry — a write refused before its payload decoded has none — and replay
 compares digests only when both sides have one. A missing digest weakens
 divergence detection for that entry; it never causes one.
+
+### Repeated Operations
+
+A Block that polls — drains `iso/server/requests/pending` between compute
+slices, reads `rx/{max}` until something arrives — asks the same
+questions over and over and is answered the same way every time it finds
+nothing. Every one of those operations is an input (spec 09), but written
+one line each, its transcript would grow with its compute time rather
+than with what happened. A **repeat line** writes such a stretch once:
+
+```
+{"op": "repeat", "period": <k>, "count": <m>}
+```
+
+It stands for the `m` operations that follow it, each **identical** to the
+operation `k` before it — `m` operations of the cycle formed by the last
+`k`. `period` is an integer from 1 to 64; `count` an integer from 1 to
+2^53 − 1, the largest every host's numbers hold exactly. "Before" counts
+operations only, with the operations earlier repeat lines stand for
+among them: class records are neither operations nor in the cycle.
+
+Two operations are identical when their entries — `op`, `path`,
+`answer`, `wrote` and `payload` — are equal as StructFS Values (Value v1
+equality, `docs/specs/structfs-value-v1.md`: a float is never an
+integer, `-0.0` is not `0.0`, a byte string is not an array, and NaNs are
+equal). A repeat line therefore loses nothing: expanded, it is exactly the
+lines it replaced, and a replay answers each of its operations — and
+checks each for divergence, digest included — as it would the line it
+stands for.
+
+**Reading.** Every reader expands repeat lines; a reader that predates
+them refuses the transcript or diverges at the line, and never replays it
+wrongly. A repeat line whose fields are out of range, or whose `period`
+exceeds the operations before it, is malformed: the transcript is refused
+when it is loaded. A reader may expand lazily — a count need not be
+materialized — and a transcript without repeat lines reads exactly as
+before.
+
+**Counting.** A transcript has lines and operations, and every consumer
+says which it counts:
+
+- **Line indexes** — the `n` of `entries/{n}`, a session-log `entry`, the
+  index a divergence, a running-out report or a seek refusal names — are
+  physical lines. Every operation a repeat line stands for has the repeat
+  line's index, so its session-log witnesses all link that line, and a
+  divergence inside a run names the repeat line (the session log's `seq`
+  then places the operation).
+- **Operation counts** — a seek's horizon, a replay's remaining count,
+  the operations a replay must consume (*Classes Declared by Stores*),
+  the operations a seek's preamble profile fast-forwards past — count
+  operations: a repeat line counts `count`. A horizon may fall inside a
+  repeat line; the prefix is then that many of its operations, and the
+  handoff comes in the middle of the run.
+
+**Writing.** Repeat lines are optional — a host may write every operation
+as its own line, and its transcripts are as valid as any. A recording host
+that writes them, and claims byte-identical transcripts with another,
+uses this rule, which the reference hosts share decision for decision.
+For each recorded operation `o_i` and each `k` from 1 to 64, the streak
+`s_k(i)` is `s_k(i − 1) + 1` if `o_i` is identical to `o_{i−k}`, else 0.
+
+1. While a repeat line of period `k` is open, `o_i` joins it — its count
+   grows by one — if `o_i` is identical to `o_{i−k}` and the count is
+   below its maximum.
+2. Otherwise the open line, if any, closes (it is written, at the index
+   it reserved), and a new one opens at the next line, standing for
+   `o_i`, at the smallest `k` with `s_k(i) > k` — two whole cycles already
+   written and the third begun. With no such `k`, `o_i` is written as its
+   own line.
+3. A class record closes the open line (written before the record); the
+   streaks carry on, so the cycle may open again at once. The recording's
+   end closes it.
+
+The rule looks only backward, so an operation's line index is known when
+it is recorded and its session-log witness links it at once; the open
+repeat line is all a recorder holds back. A host that writes its
+transcript as it goes (the reference runtime appends to a log) writes the
+open line when the next line comes or when the Block's run ends; a
+recording cut short before then — the host process killed — loses that
+line's operations, as it would lose operations it had not yet appended.
+
+Repeat lines make a polling Block's recording proportional to its events:
+the reference kernel's never-parking variant (spec 09) records a few
+dozen lines for thousands of operations, every idle round of its loop —
+drain, shutdown check, lens read, console read — inside one repeat line
+between two events. They do not make polling cheap: each operation still
+crosses the boundary, and is witnessed in the session log. Parking stays
+the advice; repeat lines keep the transcript honest about a Block that
+does not take it.
 
 ## Replay
 
@@ -765,7 +857,8 @@ An `observation` operation (see *Classes Declared by Stores*) is on the
 timeline but on no transcript: it carries no `entry`, and a seek's
 horizon — the count of a Block's operations up to a `seq` — does not
 count it. `entry` is a physical line index: class records occupy lines
-too, so it is the `n` of the transcript's `entries/{n}`, not a count of
+too, and every operation a repeat line stands for links the repeat line,
+so it is the `n` of the transcript's `entries/{n}`, not a count of
 operations.
 
 Properties that make it sound:
@@ -840,15 +933,10 @@ Properties that make it sound:
    `x-` extension fields carry any declarations a tool wants to keep
    beside the definition.
 
-8. **Repeated empty drains.** Every `iso/server/requests/pending` drain
-   is a recorded input, empty or not (spec 09), so a Block that polls
-   its mailbox instead of parking records a transcript that grows with
-   its compute time, not with what happened. A Block that drains only
-   while it has runnable work keeps drains bounded by that work (spec 09
-   gives the reference kernel's numbers), and that is the advice today.
-   Should the transcript format compact consecutive identical answers to
-   one read — a run-length entry — so even a polling Block's recording
-   stays proportional to events? The cost is in every consumer of line
-   indexes: seek horizons count operations, session-log entries link
-   lines, and every host's reader (the browser host's included) would
-   have to expand the runs identically.
+8. **Repeated empty drains** — *answered; see Repeated Operations
+   above.* A stretch of identical operations, one repeated or a cycle of
+   up to 64, is one repeat line; line indexes stay physical and every
+   operation a repeat line stands for links it, while seek horizons and
+   replay counts are counted in operations. What remains open is whether
+   a cycle longer than 64 operations, or a cycle whose answers differ only
+   in a counter, deserves a richer encoding.

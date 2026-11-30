@@ -51,8 +51,9 @@ pub struct SessionEntry {
     pub outcome: String,
     /// The operation's line index in the block's transcript (class
     /// records occupy lines too, so this is the log's `entries/{n}`, not
-    /// a count of operations), when one is kept or consumed; absent in
-    /// live mode.
+    /// a count of operations — and every operation a repeat line stands
+    /// for links that line), when one is kept or consumed; absent in live
+    /// mode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entry: Option<u64>,
     /// An `observation`-class operation (spec 12): served live, and on no

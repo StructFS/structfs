@@ -350,6 +350,24 @@ change observable behaviour.
   effects' payloads (stdout, logs, responses); `input` or no class is
   recorded whole. Operations routed to another block, and `/iso`, keep
   the spec 12 defaults. Untranscribed runs read no descriptors.
+- featherweight-runtime: repeat lines (spec 12, *Repeated Operations*). A
+  recording writes a stretch of identical operations — one repeated, or a
+  cycle of up to 64 (`transcript::MAX_REPEAT_PERIOD`) — as one line,
+  `{"op": "repeat", "period": k, "count": m}`: the `m` operations that
+  follow, each identical to the one `k` before it. A run starts once two
+  whole cycles are written and ends at the first operation off it, at a
+  class record, or when the block's run ends (the line in progress is
+  written then; a failure to write it fails the run). A polling block's
+  recording grows with what happened, not with its compute time: the
+  reference kernel's never-parking variant records a few dozen lines for
+  thousands of operations. Seek horizons and `remaining` count
+  operations (a seek may stop inside a repeat line); session-log `entry`
+  links, divergence and running-out reports name the repeat line for
+  every operation it stands for. `transcript::operations` expands a
+  transcript's lines; `transcript::is_repeat_record` names the line.
+  Replay expands lazily (a repeat line is never materialized), and a
+  seek's entropy fast-forward is a jump (`splitmix64` skips in one
+  multiply), so no count makes it spin.
 - featherweight-runtime: `iso/console` (spec 09, *Console*): stdin as
   bytes and the terminal, shaped like a network connection so a
   single-threaded block can sleep on console, sockets and timers at once.
@@ -513,7 +531,12 @@ change observable behaviour.
   mailbox. Transcripts classify by the native rules: class records are
   pinned before the operation they served, `recordEffects` keeps effect
   payloads, `transcriptFormat: "value-json"` writes `fw --record`'s tagged
-  lines (and `fromJsonl` reads them). Guests may declare
+  lines (and `fromJsonl` reads them). Recordings write repeat lines by the
+  native rules, decision for decision (operations compared by their
+  tagged Value JSON), and replays, seeks, `preambleProfile(lines, until)`
+  and session links expand them as natively; the committed polling
+  fixture (`poll-probe.wat`, `poll-recorded.jsonl`) holds the two hosts
+  to the same bytes. `operations(lines)` expands a transcript. Guests may declare
   `application/vnd.structfs.value+json;version=1` (`value-json.ts`).
   Views are `fw`'s `block_limits()` by default (`BLOCK_LIMITS`, grant
   overrides validated), reserve every block name of the network (and a
@@ -602,7 +625,9 @@ change observable behaviour.
   errors, descriptors, providers and composition, Featherweight's grant,
   determinism classes, the seek rule); spec 12's *Classes Declared by
   Stores* (classes read from descriptors, pinned in the transcript) and
-  its seek admits resumable mounts; spec 09's watches are declared by
+  its seek admits resumable mounts; spec 12's *Repeated Operations*
+  (repeat lines, their counting rules and the recorders' detection rule)
+  resolves its open question on repeated empty drains; spec 09's watches are declared by
   descriptors, and its *Byte Streams* names the two conventions —
   seekable (`docs/patterns/bytestream.md`) and consuming
   (`docs/patterns/duplex-stream.md`, spec 14's `binary_stream`, spec 15's
@@ -1213,6 +1238,18 @@ change observable behaviour.
   recording of the cross-host probe is byte-identical across hosts. A seek
   fast-forwards the virtual clock past `time/after/{ms}` spans as well as
   clock reads. The parity fixture gains `iso-parity-ops.json`.
+- **Breaking — repeat lines in transcripts (spec 12).** A transcript may
+  hold `{"op": "repeat", "period", "count"}` lines, each standing for
+  `count` operations; a reader must expand them (both hosts do, and still
+  read transcripts without any). Counting a transcript's operations by its
+  lines, or reading `entries/{n}` as one operation each, undercounts a
+  polling block's; use `transcript::operations` (browser: `operations`).
+  A pre-repeat reader refuses such a transcript at load (native) or
+  diverges at the line (browser) rather than replaying it wrongly. The
+  browser's `preambleProfile` takes the whole transcript and a horizon in
+  operations (it was handed a line prefix), and its session tap links the
+  line an operation took after it ran (`Positioned.linked`), so a replay
+  that ran out links none, as natively.
 
 #### namecode (0.2.0)
 

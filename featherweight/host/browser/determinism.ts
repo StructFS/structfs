@@ -21,7 +21,7 @@
 // Values that exceed 2^53 (the nanosecond clock, signed 64-bit ints)
 // travel as RawJson so no JavaScript number ever rounds them.
 
-import { fnv1a64, splitmix64 } from "./hash.ts";
+import { fnv1a64, splitmix64, splitmix64Skip } from "./hash.ts";
 import { RawJson } from "./structfs-host.ts";
 
 const EPOCH_NS = 946_684_800_000_000_000n; // 2000-01-01T00:00:00Z
@@ -116,7 +116,7 @@ export class SeededSources {
   /// Fast-forward past a replayed prefix (spec 12 seek): `words`
   /// entropy draws and `ticks` clock reads (saturating).
   fastForward(words: number, ticks: bigint | number): void {
-    for (let i = 0; i < words; i += 1) splitmix64(this.entropy);
+    splitmix64Skip(this.entropy, BigInt(Math.max(0, Math.floor(words))));
     this.advance(BigInt(ticks));
   }
 }

@@ -46,6 +46,14 @@
 //! kept; an `input`, or a path that declares no class, has its reads
 //! recorded whole and its writes as acknowledgement and payload digest.
 //!
+//! A stretch of identical operations — a polling block's idle rounds — is
+//! recorded as one **repeat line** (spec 12, *Repeated Operations*;
+//! `RunEncoder` decides, [`operations`] expands): `{"op": "repeat",
+//! "period": k, "count": m}`, the `m` operations that follow, each
+//! identical to the one `k` before it. Line indexes (session-log links,
+//! divergence reports) stay physical, every operation a repeat line stands
+//! for having its index; seek horizons and replay counts count operations.
+//!
 //! Transcription is a mode, not a mandate: with
 //! [`TranscriptMode::Off`] (the default) nothing here runs and no
 //! obligations apply.
@@ -99,7 +107,9 @@ pub enum TranscriptMode {
     /// Replay each block's transcript *prefix*, then hand off to live
     /// execution: the block wakes at an arbitrary recorded state and
     /// keeps running against the real world. `to(key)` gives the number
-    /// of entries to replay for a block (`None` = its whole transcript).
+    /// of operations to replay for a block (`None` = its whole
+    /// transcript) — every operation a repeat line stands for counts, so
+    /// a horizon may fall inside one.
     ///
     /// Sound only for a prefix whose effects stay inside `/iso`: an
     /// effect into a wired peer was suppressed during replay, so the
@@ -120,7 +130,7 @@ pub enum TranscriptMode {
     },
 }
 
-/// Per-block seek horizon: how many transcript entries to replay before
+/// Per-block seek horizon: how many operations to replay before
 /// handing off (`None` = the whole transcript). Blocks that had not run
 /// by the sought point get `Some(0)` — they start live from the top.
 pub type SeekPoint = dyn Fn(&str) -> Option<u64> + Send + Sync;
@@ -160,12 +170,236 @@ pub fn is_class_record(line: &Value) -> bool {
     matches!(line.get(&path!("op")), Some(Value::String(op)) if op == CLASS_RECORD)
 }
 
+/// The `op` of a repeat line (spec 12, *Repeated Operations*):
+/// `{"op": "repeat", "period": k, "count": m}` stands for the `m`
+/// operations that follow, each identical to the operation `k` before it
+/// — a run of a repeating cycle of `k` operations, in one line. Every
+/// operation it stands for has the repeat line's index.
+pub(crate) const REPEAT_RECORD: &str = "repeat";
+
+/// The longest cycle a repeat line may name (and the reference recorders
+/// detect).
+pub const MAX_REPEAT_PERIOD: usize = 64;
+
+/// The most operations one repeat line may stand for: the largest integer
+/// every host's numbers hold exactly.
+pub const MAX_REPEAT_COUNT: u64 = (1 << 53) - 1;
+
+/// Whether a transcript line (as [`read_log`] returns it) is a repeat line
+/// rather than an operation entry.
+pub fn is_repeat_record(line: &Value) -> bool {
+    matches!(line.get(&path!("op")), Some(Value::String(op)) if op == REPEAT_RECORD)
+}
+
+/// A repeat line's `(period, count)`, when both are in range.
+fn repeat_of(line: &Value) -> Option<(usize, u64)> {
+    let int = |field: &str| match line.get(&Path::parse(field).ok()?) {
+        Some(Value::Integer(n)) => u64::try_from(*n).ok(),
+        Some(Value::Unsigned(n)) => Some(*n),
+        _ => None,
+    };
+    let period = usize::try_from(int("period")?).ok()?;
+    let count = int("count")?;
+    ((1..=MAX_REPEAT_PERIOD).contains(&period) && (1..=MAX_REPEAT_COUNT).contains(&count))
+        .then_some((period, count))
+}
+
+/// A transcript's operations, its repeat lines expanded, each with the
+/// line index it occupies (class records skipped) — what a replay answers
+/// from, in order. A repeat line out of range, or naming more operations
+/// than precede it, is refused.
+pub fn operations(lines: &[Value]) -> Result<Vec<(u64, Value)>, Error> {
+    let mut ops: Vec<(u64, Value)> = Vec::new();
+    for (index, line) in (0u64..).zip(lines) {
+        if is_class_record(line) {
+            continue;
+        }
+        if is_repeat_record(line) {
+            let (period, count) = repeat_of(line)
+                .filter(|(period, _)| *period <= ops.len())
+                .ok_or_else(|| malformed_repeat(index))?;
+            let start = ops.len() - period;
+            for j in 0..count {
+                let value = ops[start + (j as usize % period)].1.clone();
+                ops.push((index, value));
+            }
+            continue;
+        }
+        ops.push((index, line.clone()));
+    }
+    Ok(ops)
+}
+
+fn malformed_repeat(index: u64) -> Error {
+    Error::store(
+        "transcript",
+        "replay",
+        format!("malformed repeat line at line {index}"),
+    )
+}
+
+/// The recorder's run detection (spec 12, *Repeated Operations*), shared by
+/// every recording: it decides, for each operation as it is recorded,
+/// whether it is written as its own line, starts a repeat line, or joins
+/// the repeat line in progress — from the operations recorded so far alone,
+/// so the line each operation occupies is known when it is recorded.
+///
+/// `streak[k - 1]` counts the consecutive operations, ending at the latest,
+/// that equal the operation `k` before them. A run of period `k` starts at
+/// the first operation with `streak > k` (two whole cycles already
+/// written, and the third begun), taking the smallest such `k`; it goes on
+/// while operations equal the one `k` before, and ends at the first that
+/// does not, at a class record, or at the recording's end.
+#[derive(Default)]
+pub(crate) struct RunEncoder {
+    /// The latest operations, newest last (at most [`MAX_REPEAT_PERIOD`]).
+    recent: VecDeque<Value>,
+    streak: Vec<u64>,
+    /// The repeat line in progress.
+    run: Option<Run>,
+}
+
+/// A repeat line in progress: its period, the operations it stands for so
+/// far, and the line index it will occupy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Run {
+    pub(crate) period: usize,
+    pub(crate) count: u64,
+    pub(crate) line: u64,
+}
+
+impl Run {
+    /// The repeat line.
+    fn to_value(self) -> Value {
+        let mut map = std::collections::BTreeMap::new();
+        map.insert("count".to_string(), Value::Unsigned(self.count));
+        map.insert("op".to_string(), Value::from(REPEAT_RECORD));
+        map.insert("period".to_string(), Value::Unsigned(self.period as u64));
+        let mut value = Value::Map(map);
+        value.normalize();
+        value
+    }
+}
+
+/// What to do with one recorded operation.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Step {
+    /// It joins the repeat line in progress.
+    Join,
+    /// End `ended` (write it, when there is one), then write the operation
+    /// as its own line.
+    Plain { ended: Option<Run> },
+    /// End `ended` (write it, when there is one), then start a repeat line
+    /// of `period` at the next line, standing for this operation.
+    Start { ended: Option<Run>, period: usize },
+}
+
+impl RunEncoder {
+    /// Decide where `entry` goes; the encoder now counts it.
+    pub(crate) fn step(&mut self, entry: &Value) -> Step {
+        if self.streak.is_empty() {
+            self.streak = vec![0; MAX_REPEAT_PERIOD];
+        }
+        let len = self.recent.len();
+        for k in 1..=MAX_REPEAT_PERIOD {
+            let same = k <= len && self.recent[len - k].semantic_eq(entry);
+            // Saturating past any period: only `streak > k` is asked.
+            self.streak[k - 1] = if same {
+                (self.streak[k - 1] + 1).min(MAX_REPEAT_PERIOD as u64 + 1)
+            } else {
+                0
+            };
+        }
+        self.recent.push_back(entry.clone());
+        if self.recent.len() > MAX_REPEAT_PERIOD {
+            self.recent.pop_front();
+        }
+        if let Some(run) = &mut self.run {
+            if self.streak[run.period - 1] > 0 && run.count < MAX_REPEAT_COUNT {
+                run.count += 1;
+                return Step::Join;
+            }
+        }
+        let ended = self.run.take();
+        match (1..=MAX_REPEAT_PERIOD).find(|k| self.streak[k - 1] > *k as u64) {
+            Some(period) => Step::Start { ended, period },
+            None => Step::Plain { ended },
+        }
+    }
+
+    /// Begin the repeat line a [`Step::Start`] called for, at `line`.
+    pub(crate) fn begin(&mut self, period: usize, line: u64) {
+        self.run = Some(Run {
+            period,
+            count: 1,
+            line,
+        });
+    }
+
+    /// End the repeat line in progress (a class record comes next, or the
+    /// recording ends): the line to write, if there is one.
+    pub(crate) fn end(&mut self) -> Option<Run> {
+        self.run.take()
+    }
+
+    /// The line index of the repeat line in progress.
+    pub(crate) fn running(&self) -> Option<u64> {
+        self.run.map(|run| run.line)
+    }
+}
+
+/// The end of a recording: the repeat line a recording still holds when its
+/// block's run ends, written after the run ([`BlockTranscript::tail`]).
+pub(crate) struct TranscriptTail {
+    log: HostStore,
+    encoder: Arc<std::sync::Mutex<RunEncoder>>,
+}
+
+impl TranscriptTail {
+    /// Write the repeat line in progress, if there is one.
+    pub(crate) async fn finish(self) -> Result<(), Error> {
+        let ended = lock(&self.encoder).end();
+        match ended {
+            Some(run) => write_line(&self.log, run.to_value()).await,
+            None => Ok(()),
+        }
+    }
+}
+
+fn lock(encoder: &std::sync::Mutex<RunEncoder>) -> std::sync::MutexGuard<'_, RunEncoder> {
+    encoder.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn write_line(log: &HostStore, line: Value) -> Result<(), Error> {
+    log.write(&path!("append"), Record::parsed(line)).await?;
+    Ok(())
+}
+
 /// One line of a replayed transcript.
 pub(crate) enum Line {
     /// An operation entry, at its line index in the log.
-    Op(u64, Box<TranscriptEntry>),
+    Op(u64, Arc<TranscriptEntry>),
+    /// A repeat line, at its line index: `count` operations, the `j`th
+    /// (from 0) answered by `cycle[j % cycle.len()]`; `at` of them consumed.
+    Repeat {
+        line: u64,
+        cycle: Vec<Arc<TranscriptEntry>>,
+        count: u64,
+        at: u64,
+    },
     /// A class record.
     Class(Pin),
+}
+
+impl Line {
+    /// The operations this line stands for (none, for a class record).
+    fn operations(&self) -> u64 {
+        match self {
+            Line::Op(..) => 1,
+            Line::Repeat { count, at, .. } => count - at,
+            Line::Class(_) => 0,
+        }
+    }
 }
 
 /// The write-payload digest: fnv1a-64 over the record's canonical JSON,
@@ -311,14 +545,19 @@ impl LogPaging {
 pub(crate) enum BlockTranscript {
     Recording {
         log: HostStore,
-        /// Lines appended so far (operations and class records) — the next
-        /// line's index.
+        /// Lines appended or reserved so far (operations, repeat lines and
+        /// class records) — the next line's index. The repeat line in
+        /// progress has its index reserved before it is written.
         lines: u64,
         /// Keep `effect` writes' payloads on the transcript.
         effect_payloads: bool,
+        /// Run detection, shared with the [`TranscriptTail`] that writes the
+        /// repeat line still in progress when the run ends.
+        encoder: Arc<std::sync::Mutex<RunEncoder>>,
     },
     Replaying {
-        /// Operation entries, with the class records that precede them.
+        /// Operation entries and repeat lines, with the class records that
+        /// precede them.
         entries: VecDeque<Line>,
         /// The line index of the last operation consumed — what a replay
         /// that runs out reports.
@@ -366,6 +605,19 @@ impl BlockTranscript {
             log,
             lines: 0,
             effect_payloads,
+            encoder: Arc::default(),
+        }
+    }
+
+    /// A recording's tail: what writes its repeat line in progress once the
+    /// block's run has ended (a recording ends with it).
+    pub(crate) fn tail(&self) -> Option<TranscriptTail> {
+        match self {
+            BlockTranscript::Recording { log, encoder, .. } => Some(TranscriptTail {
+                log: log.clone(),
+                encoder: encoder.clone(),
+            }),
+            _ => None,
         }
     }
 
@@ -435,9 +687,24 @@ impl BlockTranscript {
     /// are not operations (seek horizons do not count them), but each is a
     /// line of the log.
     pub(crate) async fn record_pins(&mut self, pins: Vec<Pin>) -> Result<(), Error> {
-        let BlockTranscript::Recording { log, lines, .. } = self else {
+        let BlockTranscript::Recording {
+            log,
+            lines,
+            encoder,
+            ..
+        } = self
+        else {
             return Ok(());
         };
+        if pins.is_empty() {
+            return Ok(());
+        }
+        // A class record ends the repeat line in progress: it is written
+        // (at the index it reserved) before the record.
+        let ended = lock(encoder).end();
+        if let Some(run) = ended {
+            write_line(log, run.to_value()).await?;
+        }
         for pin in pins {
             log.write(&path!("append"), Record::parsed(pin.to_value()))
                 .await?;
@@ -485,21 +752,25 @@ impl BlockTranscript {
             unreachable!("replaying() builds Replaying");
         };
         if let Some(horizon) = to {
-            // The horizon counts operation entries: cut just after the
-            // horizon-th, dropping the class records of later operations.
+            // The horizon counts operations — each a repeat line stands for
+            // among them: cut just after the horizon-th (inside a repeat
+            // line, if it falls there), dropping the class records of later
+            // operations.
             let mut ops = 0u64;
-            let cut = entries
-                .iter()
-                .position(|line| {
-                    if ops == horizon {
-                        return true;
-                    }
-                    ops += u64::from(matches!(line, Line::Op(..)));
-                    false
-                })
-                .unwrap_or(entries.len());
+            let mut cut = entries.len();
+            for (i, line) in entries.iter_mut().enumerate() {
+                if ops == horizon {
+                    cut = i;
+                    break;
+                }
+                let more = line.operations();
+                if let Line::Repeat { count, .. } = line {
+                    *count = (*count).min(horizon - ops);
+                }
+                ops += more.min(horizon - ops);
+            }
             entries.truncate(cut);
-            left.store(ops as usize, Ordering::SeqCst);
+            left.store(usize::try_from(ops).unwrap_or(usize::MAX), Ordering::SeqCst);
         }
         *then_live = true;
         Ok(loaded)
@@ -517,31 +788,49 @@ impl BlockTranscript {
         let BlockTranscript::Replaying { entries, .. } = self else {
             return profile;
         };
-        // Indexes are line indexes in the log, as divergence errors cite.
-        let operations = entries.iter().filter_map(|line| match line {
-            Line::Op(index, entry) => Some((*index, entry)),
-            Line::Class(_) => None,
+        // Indexes are line indexes in the log, as divergence errors cite;
+        // each entry comes with how many operations it answers (a repeat
+        // line's cycle entry answers every `period`th of its operations).
+        let operations = entries.iter().flat_map(|line| match line {
+            Line::Op(index, entry) => vec![(*index, entry, 1)],
+            Line::Repeat {
+                line, cycle, count, ..
+            } => {
+                let period = cycle.len() as u64;
+                (0u64..)
+                    .zip(cycle)
+                    .map(|(r, entry)| {
+                        (*line, entry, count / period + u64::from(r < count % period))
+                    })
+                    .filter(|(_, _, times)| *times > 0)
+                    .collect()
+            }
+            Line::Class(_) => Vec::new(),
         });
-        for (index, entry) in operations {
+        for (index, entry, times) in operations {
             let components: Vec<&str> = entry.path.iter().collect();
             let found = matches!(entry.answer, TranscriptAnswer::Found(_));
             match (entry.op.as_str(), components.as_slice()) {
                 // Counts saturate, and each is bounded by what a found
-                // answer can have consumed, so a hostile transcript can
-                // neither overflow the profile nor make the fast-forward
-                // spin.
+                // answer can have consumed, so a hostile transcript cannot
+                // overflow the profile (the fast-forward is a jump, not a
+                // walk, so no count makes it spin).
                 ("read", ["iso", "random", "uuid"]) if found => {
-                    profile.entropy_words = profile.entropy_words.saturating_add(2);
+                    profile.entropy_words = profile
+                        .entropy_words
+                        .saturating_add(times.saturating_mul(2));
                 }
                 ("read", ["iso", "random", "int"]) if found => {
-                    profile.entropy_words = profile.entropy_words.saturating_add(1);
+                    profile.entropy_words = profile.entropy_words.saturating_add(times);
                 }
                 ("read", ["iso", "random", "bytes", n]) if found => {
                     let n = n.parse::<u64>().unwrap_or(0).min(1 << 20);
-                    profile.entropy_words = profile.entropy_words.saturating_add(n.div_ceil(8));
+                    profile.entropy_words = profile
+                        .entropy_words
+                        .saturating_add(times.saturating_mul(n.div_ceil(8)));
                 }
                 ("read", ["iso", "time", "now" | "now_unix_ns" | "monotonic"]) if found => {
-                    profile.clock_ticks = profile.clock_ticks.saturating_add(1);
+                    profile.clock_ticks = profile.clock_ticks.saturating_add(times);
                 }
                 // A virtual wait advanced the clock by its span: one tick
                 // per millisecond (`IsoSources::advance_after`).
@@ -550,7 +839,8 @@ impl BlockTranscript {
                         .parse::<u64>()
                         .unwrap_or(0)
                         .min(crate::determinism::MAX_AFTER_MS);
-                    profile.clock_ticks = profile.clock_ticks.saturating_add(ms);
+                    profile.clock_ticks =
+                        profile.clock_ticks.saturating_add(times.saturating_mul(ms));
                 }
                 ("write", [first, ..])
                     if *first != "iso" && profile.peer_write.is_none() && !resumes(&entry.path) =>
@@ -567,7 +857,9 @@ impl BlockTranscript {
     pub(crate) async fn replaying(log: HostStore) -> Result<Self, Error> {
         let items = read_log(&log).await?;
         let mut entries = VecDeque::with_capacity(items.len());
-        let mut operations = 0;
+        let mut operations = 0u64;
+        // The latest operations, as repeat lines name them (expanded).
+        let mut recent: VecDeque<Arc<TranscriptEntry>> = VecDeque::new();
         for (index, item) in (0u64..).zip(items) {
             if is_class_record(&item) {
                 let pin = Pin::from_value(&item).ok_or_else(|| {
@@ -578,8 +870,34 @@ impl BlockTranscript {
                     )
                 })?;
                 entries.push_back(Line::Class(pin));
+            } else if is_repeat_record(&item) {
+                let (period, count) = repeat_of(&item)
+                    .filter(|(period, _)| *period <= recent.len())
+                    .ok_or_else(|| malformed_repeat(index))?;
+                let cycle: Vec<_> = recent.iter().skip(recent.len() - period).cloned().collect();
+                // The operations it stands for are the newest now: the last
+                // of them, at most a window's worth.
+                let window = MAX_REPEAT_PERIOD as u64;
+                for j in count.saturating_sub(window)..count {
+                    recent.push_back(cycle[(j % period as u64) as usize].clone());
+                    if recent.len() > MAX_REPEAT_PERIOD {
+                        recent.pop_front();
+                    }
+                }
+                entries.push_back(Line::Repeat {
+                    line: index,
+                    cycle,
+                    count,
+                    at: 0,
+                });
+                operations = operations.saturating_add(count);
             } else {
-                entries.push_back(Line::Op(index, Box::new(from_value(item)?)));
+                let entry = Arc::new(from_value::<TranscriptEntry>(item)?);
+                recent.push_back(entry.clone());
+                if recent.len() > MAX_REPEAT_PERIOD {
+                    recent.pop_front();
+                }
+                entries.push_back(Line::Op(index, entry));
                 operations += 1;
             }
         }
@@ -588,7 +906,9 @@ impl BlockTranscript {
             last: None,
             linked: None,
             then_live: false,
-            left: Arc::new(AtomicUsize::new(operations)),
+            left: Arc::new(AtomicUsize::new(
+                usize::try_from(operations).unwrap_or(usize::MAX),
+            )),
             diverged: Arc::default(),
             shutting_down: false,
         })
@@ -622,7 +942,13 @@ impl BlockTranscript {
         wrote: Option<String>,
         payload: Option<Record>,
     ) -> Result<Option<u64>, Error> {
-        let BlockTranscript::Recording { log, lines, .. } = self else {
+        let BlockTranscript::Recording {
+            log,
+            lines,
+            encoder,
+            ..
+        } = self
+        else {
             return Ok(None);
         };
         let entry = TranscriptEntry {
@@ -632,9 +958,24 @@ impl BlockTranscript {
             wrote,
             payload,
         };
-        log.write(&path!("append"), Record::parsed(to_value(&entry)?))
-            .await?;
+        let value = to_value(&entry)?;
+        // Decided under the lock, written after it: the repeat line in
+        // progress is the only thing held back, and its index is reserved.
+        let step = lock(encoder).step(&value);
+        let ended = match &step {
+            Step::Join => {
+                return Ok(lock(encoder).running());
+            }
+            Step::Plain { ended } | Step::Start { ended, .. } => *ended,
+        };
+        if let Some(run) = ended {
+            write_line(log, run.to_value()).await?;
+        }
         let line = *lines;
+        match step {
+            Step::Start { period, .. } => lock(encoder).begin(period, line),
+            _ => write_line(log, value).await?,
+        }
         *lines += 1;
         Ok(Some(line))
     }
@@ -738,7 +1079,30 @@ impl BlockTranscript {
         while let Some(Line::Class(_)) = entries.front() {
             entries.pop_front();
         }
-        let Some(Line::Op(index, entry)) = entries.pop_front() else {
+        // A repeat line answers its operations in turn, every one at the
+        // repeat line's index; it is consumed with the last of them.
+        let next = match entries.front_mut() {
+            Some(Line::Repeat {
+                line,
+                cycle,
+                count,
+                at,
+            }) => {
+                let entry = cycle[(*at % cycle.len() as u64) as usize].clone();
+                let index = *line;
+                *at += 1;
+                if *at >= *count {
+                    entries.pop_front();
+                }
+                Some((index, entry))
+            }
+            Some(Line::Op(..)) => match entries.pop_front() {
+                Some(Line::Op(index, entry)) => Some((index, entry)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((index, entry)) = next else {
             // The operation consumed no line: its witness links to none,
             // and the report names the last operation the replay had.
             let after = match last {
@@ -766,7 +1130,7 @@ impl BlockTranscript {
                 RanOut(false),
             ));
         }
-        Ok(*entry)
+        Ok(Arc::unwrap_or_clone(entry))
     }
 
     pub(crate) fn replay_read(&mut self, at: &Path) -> Result<Option<Record>, Error> {
@@ -952,7 +1316,7 @@ mod tests {
         let transcript = BlockTranscript::Replaying {
             entries: (0u64..)
                 .zip(entries)
-                .map(|(i, e)| Line::Op(i, Box::new(e)))
+                .map(|(i, e)| Line::Op(i, Arc::new(e)))
                 .collect(),
             last: None,
             linked: None,
@@ -1177,5 +1541,383 @@ mod tests {
         };
         assert_eq!(entries.len(), 2, "the later operation's record is cut");
         assert!(seek.preamble_profile(|_| false).peer_write.is_some());
+    }
+
+    /// A polling loop's answers: `(path, answer)` per read, every answer
+    /// absent unless given.
+    fn poll(at: &str) -> (Path, Result<Option<Record>, Error>) {
+        (Path::parse(at).unwrap(), Ok(None))
+    }
+
+    fn drained() -> (Path, Result<Option<Record>, Error>) {
+        (
+            path!("iso/server/requests/pending"),
+            Ok(Some(Record::parsed(Value::Array(Vec::new())))),
+        )
+    }
+
+    /// Record `reads` and finish the recording; the line each occupied,
+    /// and the log.
+    async fn record_reads(
+        reads: &[(Path, Result<Option<Record>, Error>)],
+    ) -> (Vec<u64>, HostStore) {
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        let mut lines = Vec::new();
+        for (at, answer) in reads {
+            lines.push(transcript.record_read(at, answer).await.unwrap().unwrap());
+        }
+        transcript.tail().unwrap().finish().await.unwrap();
+        (lines, log)
+    }
+
+    fn repeat(period: u64, count: u64) -> Value {
+        Run {
+            period: period as usize,
+            count,
+            line: 0,
+        }
+        .to_value()
+    }
+
+    /// Consecutive identical operations — one, or a cycle of several —
+    /// are one repeat line once two whole cycles have been written; the
+    /// operations it stands for all occupy its line, and a different
+    /// operation ends it.
+    #[tokio::test]
+    async fn repeated_operations_are_one_line() {
+        let mut reads = vec![poll("iso/time/now")];
+        reads.extend((0..10).map(|_| drained()));
+        reads.push(poll("iso/self/id"));
+        for _ in 0..5 {
+            reads.extend([
+                drained(),
+                poll("iso/shutdown/requested"),
+                poll("svc/tcp/ready"),
+            ]);
+        }
+        reads.push(poll("iso/random/uuid"));
+        let (lines, log) = record_reads(&reads).await;
+        let written = read_log(&log).await.unwrap();
+        assert_eq!(written.len(), 1 + 3 + 1 + 7 + 1, "{written:?}");
+        assert_eq!(written[3], repeat(1, 8));
+        assert_eq!(written[11], repeat(3, 9));
+        assert_eq!(
+            lines,
+            [0, 1, 2]
+                .into_iter()
+                .chain([3; 8])
+                .chain([4, 5, 6, 7, 8, 9, 10])
+                .chain([11; 9])
+                .chain([12])
+                .collect::<Vec<_>>()
+        );
+        // Expanded, the transcript is the operations recorded, in order,
+        // each at the line it was recorded at.
+        let ops = operations(&written).unwrap();
+        assert_eq!(ops.len(), reads.len());
+        for ((at, _), (line, (index, op))) in reads.iter().zip(lines.iter().zip(&ops)) {
+            assert_eq!(op.get(&path!("path")), Some(&Value::from(at.to_string())));
+            assert_eq!(line, index);
+        }
+
+        // Replayed, every operation is answered, linking the line it was
+        // recorded at.
+        let mut replay = BlockTranscript::replaying(log).await.unwrap();
+        assert_eq!(replay.remaining(), reads.len());
+        for ((at, answer), line) in reads.iter().zip(&lines) {
+            let got = replay.replay_read(at).unwrap();
+            assert_eq!(
+                got.and_then(|r| r.as_value().cloned()),
+                answer
+                    .as_ref()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|r| r.as_value().cloned())
+            );
+            assert_eq!(replay.last_line(), Some(*line));
+        }
+        assert_eq!(replay.remaining(), 0);
+        let out = replay.replay_read(&path!("iso/time/now")).unwrap_err();
+        assert!(out.to_string().contains("ran out after entry 12"), "{out}");
+    }
+
+    /// Answers that differ — however alike — are never one line: a float
+    /// and an integer, a value and its absence, a refusal and another.
+    #[tokio::test]
+    async fn only_identical_answers_repeat() {
+        let found = |value: Value| (path!("iso/x"), Ok(Some(Record::parsed(value))));
+        // Two of a kind, then one alike but not identical: were it taken
+        // for the same, the third would start a repeat line.
+        let reads = [
+            found(Value::Integer(1)),
+            found(Value::Integer(1)),
+            found(Value::Float(1.0)),
+            found(Value::from("s1")),
+            found(Value::Float(-0.0)),
+            found(Value::Float(-0.0)),
+            found(Value::Float(0.0)),
+            found(Value::from("s2")),
+            found(Value::Bytes(vec![1])),
+            found(Value::Bytes(vec![1])),
+            found(Value::Array(vec![Value::Integer(1)])),
+            found(Value::from("s3")),
+            (path!("iso/x"), Ok(None)),
+            (path!("iso/x"), Ok(None)),
+            found(Value::Null),
+            (path!("iso/x"), Err(Error::permission_denied("a"))),
+            (path!("iso/x"), Err(Error::permission_denied("a"))),
+            (path!("iso/x"), Err(Error::permission_denied("b"))),
+        ];
+        let (_, log) = record_reads(&reads).await;
+        let written = read_log(&log).await.unwrap();
+        assert!(!written.iter().any(is_repeat_record), "{written:?}");
+        assert_eq!(written.len(), reads.len());
+        // And three identical ones do — a NaN's payload aside.
+        let nan = f64::from_bits(0x7ff8_0000_0000_0001);
+        let (_, log) = record_reads(&[
+            found(Value::Float(-0.0)),
+            found(Value::Float(-0.0)),
+            found(Value::Float(-0.0)),
+            found(Value::Float(f64::NAN)),
+            found(Value::Float(nan)),
+            found(Value::Float(f64::NAN)),
+        ])
+        .await;
+        let written = read_log(&log).await.unwrap();
+        assert_eq!(
+            (written[2].clone(), written[5].clone()),
+            (repeat(1, 1), repeat(1, 1))
+        );
+    }
+
+    /// A seek's horizon counts operations: one inside a repeat line replays
+    /// that many of its operations, then hands off.
+    #[tokio::test]
+    async fn a_seek_into_a_repeat_line_stops_inside_it() {
+        let mut reads = vec![poll("iso/time/now")];
+        reads.extend((0..10).map(|_| drained()));
+        reads.push(poll("iso/self/id"));
+        let (_, log) = record_reads(&reads).await;
+        for horizon in [0u64, 1, 3, 4, 7, 11, 12] {
+            let mut seek = BlockTranscript::seeking(log.clone(), Some(horizon))
+                .await
+                .unwrap();
+            assert_eq!(seek.remaining() as u64, horizon);
+            for (at, _) in &reads[..horizon as usize] {
+                assert!(!seek.handoff_ready());
+                seek.replay_read(at).unwrap();
+            }
+            assert!(seek.handoff_ready(), "horizon {horizon}");
+        }
+    }
+
+    /// A divergence inside a repeat line names its line, and sticks.
+    #[tokio::test]
+    async fn a_divergence_inside_a_repeat_line_names_it() {
+        let mut reads = vec![poll("iso/time/now")];
+        for _ in 0..6 {
+            reads.extend([drained(), poll("iso/shutdown/requested")]);
+        }
+        let (_, log) = record_reads(&reads).await;
+        let written = read_log(&log).await.unwrap();
+        assert_eq!(written[5], repeat(2, 8));
+        let mut replay = BlockTranscript::replaying(log).await.unwrap();
+        for (at, _) in &reads[..8] {
+            replay.replay_read(at).unwrap();
+        }
+        // The ninth operation, the repeat line's fourth: a shutdown check
+        // is due.
+        let diverged = replay
+            .replay_read(&path!("iso/server/requests/pending"))
+            .unwrap_err();
+        assert!(
+            diverged.to_string().contains(
+                "replay diverged at entry 5: the transcript recorded read \
+                 iso/shutdown/requested, the run asked read iso/server/requests/pending"
+            ),
+            "{diverged}"
+        );
+        let again = replay
+            .replay_read(&path!("iso/shutdown/requested"))
+            .unwrap_err();
+        assert_eq!(again.to_string(), diverged.to_string());
+    }
+
+    /// A class record ends the repeat line in progress; the cycle goes on
+    /// past it, in a repeat line of its own, and replays across it.
+    #[tokio::test]
+    async fn a_class_record_ends_a_repeat_line() {
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        let (at, answer) = drained();
+        for _ in 0..4 {
+            transcript.record_read(&at, &answer).await.unwrap();
+        }
+        let marker = Pin {
+            prefix: path!("svc"),
+            template: None,
+            descriptor: crate::meta::Descriptor {
+                blocking: None,
+                consuming: None,
+                class: None,
+            },
+            host: true,
+        };
+        transcript.record_pins(vec![marker.clone()]).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(transcript.record_read(&at, &answer).await.unwrap(), Some(4));
+        }
+        transcript.tail().unwrap().finish().await.unwrap();
+        let written = read_log(&log).await.unwrap();
+        assert_eq!(written.len(), 5);
+        assert_eq!((&written[2], &written[4]), (&repeat(1, 2), &repeat(1, 3)));
+        assert!(is_class_record(&written[3]));
+
+        let mut replay = BlockTranscript::replaying(log).await.unwrap();
+        assert_eq!(replay.remaining(), 7);
+        for i in 0..7 {
+            if i == 4 {
+                assert_eq!(replay.take_pins(), vec![marker.clone()]);
+            }
+            replay.replay_read(&at).unwrap();
+        }
+        assert_eq!(replay.remaining(), 0);
+    }
+
+    /// Repeat lines out of range, or naming operations that are not there,
+    /// are refused when the transcript loads.
+    #[tokio::test]
+    async fn malformed_repeat_lines_are_refused() {
+        let entry = to_value(&TranscriptEntry {
+            op: "read".to_string(),
+            path: path!("iso/time/now"),
+            answer: TranscriptAnswer::Absent,
+            wrote: None,
+            payload: None,
+        })
+        .unwrap();
+        let line = |period: Value, count: Value| {
+            let mut map = std::collections::BTreeMap::new();
+            map.insert("op".to_string(), Value::from("repeat"));
+            map.insert("period".to_string(), period);
+            map.insert("count".to_string(), count);
+            Value::Map(map)
+        };
+        let n = |n: i64| Value::Integer(n);
+        for bad in [
+            line(n(0), n(1)),
+            line(n(2), n(1)),
+            line(n(65), n(1)),
+            line(n(1), n(0)),
+            line(n(1), Value::Unsigned(MAX_REPEAT_COUNT + 1)),
+            line(Value::from("1"), n(1)),
+            line(Value::Float(1.0), n(1)),
+        ] {
+            let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+            for item in [entry.clone(), bad.clone()] {
+                log.write(&path!("append"), Record::parsed(item))
+                    .await
+                    .unwrap();
+            }
+            let refused = BlockTranscript::replaying(log).await.err().unwrap();
+            assert!(
+                refused
+                    .to_string()
+                    .contains("malformed repeat line at line 1"),
+                "{bad:?}: {refused}"
+            );
+            assert!(operations(&[entry.clone(), bad]).is_err());
+        }
+        // The largest count is fine, and counted without being expanded.
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        for item in [entry.clone(), line(n(1), Value::Unsigned(MAX_REPEAT_COUNT))] {
+            log.write(&path!("append"), Record::parsed(item))
+                .await
+                .unwrap();
+        }
+        let replay = BlockTranscript::replaying(log).await.unwrap();
+        assert_eq!(replay.remaining() as u64, MAX_REPEAT_COUNT + 1);
+    }
+
+    /// A repeat line's operations count in a seek's profile as many times
+    /// as they are answered; a hostile count saturates.
+    #[tokio::test]
+    async fn preamble_profiles_count_repeated_operations() {
+        let found = |at: &str| {
+            (
+                Path::parse(at).unwrap(),
+                Ok(Some(Record::parsed(Value::from("x")))),
+            )
+        };
+        let mut reads = Vec::new();
+        for _ in 0..5 {
+            reads.extend([found("iso/random/uuid"), found("iso/time/now")]);
+        }
+        reads.push(found("iso/random/uuid"));
+        let (_, log) = record_reads(&reads).await;
+        assert!(read_log(&log).await.unwrap().iter().any(is_repeat_record));
+        let seek = BlockTranscript::seeking(log.clone(), None).await.unwrap();
+        let profile = seek.preamble_profile(|_| false);
+        assert_eq!((profile.entropy_words, profile.clock_ticks), (12, 5));
+        let seek = BlockTranscript::seeking(log, Some(7)).await.unwrap();
+        let profile = seek.preamble_profile(|_| false);
+        assert_eq!((profile.entropy_words, profile.clock_ticks), (8, 3));
+
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        let (at, answer) = found("iso/time/after/9223372036854");
+        transcript.record_read(&at, &answer).await.unwrap();
+        log.write(
+            &path!("append"),
+            Record::parsed(repeat(1, MAX_REPEAT_COUNT)),
+        )
+        .await
+        .unwrap();
+        let seek = BlockTranscript::seeking(log, None).await.unwrap();
+        assert_eq!(seek.preamble_profile(|_| false).clock_ticks, u64::MAX);
+    }
+
+    /// The encoder's decisions alone: a run starts on the third cycle, at
+    /// the smallest period, and ends at the first operation off it.
+    #[test]
+    fn runs_start_on_the_third_cycle() {
+        let mut encoder = RunEncoder::default();
+        let a = Value::from("a");
+        let b = Value::from("b");
+        let steps: Vec<Step> = [&a, &a, &a, &a, &b, &a, &b, &a, &b, &a]
+            .into_iter()
+            .map(|v| {
+                let step = encoder.step(v);
+                if let Step::Start { period, .. } = step {
+                    encoder.begin(period, 0);
+                }
+                step
+            })
+            .collect();
+        let start = |period, ended| Step::Start { ended, period };
+        assert_eq!(
+            steps,
+            [
+                Step::Plain { ended: None },
+                Step::Plain { ended: None },
+                start(1, None),
+                Step::Join,
+                Step::Plain {
+                    ended: Some(Run {
+                        period: 1,
+                        count: 2,
+                        line: 0
+                    })
+                },
+                Step::Plain { ended: None },
+                Step::Plain { ended: None },
+                start(2, None),
+                Step::Join,
+                Step::Join,
+            ]
+        );
+        assert_eq!(encoder.end().map(|run| run.count), Some(3));
+        assert_eq!(encoder.end(), None);
     }
 }

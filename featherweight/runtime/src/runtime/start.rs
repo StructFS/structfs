@@ -265,7 +265,22 @@ async fn drive(
     };
     let unconsumed = transcript.as_ref().and_then(BlockTranscript::unconsumed);
     let divergence = transcript.as_ref().and_then(BlockTranscript::divergence);
-    let outcome = run_namespace(ctx, block, iso, transcript, session).await;
+    let tail = transcript.as_ref().and_then(BlockTranscript::tail);
+    let mut outcome = run_namespace(ctx, block, iso, transcript, session).await;
+    // A recording ends with its run: the repeat line it still holds (spec
+    // 12, *Repeated Operations*) is written now, and a recording that
+    // cannot be finished fails the run, as a failed append fails its
+    // operation.
+    if let Some(tail) = tail {
+        if let Err(error) = tail.finish().await {
+            if outcome.is_ok() {
+                outcome = Err(format!(
+                    "transcript for block '{}': {error}",
+                    block.transcript_key
+                ));
+            }
+        }
+    }
     // A replay that left its transcript failed, whatever the block made of
     // the error its operation returned — a block that swallowed it and
     // finished must not pass for a reproduction (spec 12).

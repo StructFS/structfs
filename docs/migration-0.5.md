@@ -908,6 +908,10 @@ beneath `config` in a block that has `config`, are rejected (the parser and
   number. `PreambleProfile.clockTicks` is a `bigint`;
   `SeededSources.advanceAfter` and `fastForward` accept `bigint`.
 - Transcript and session JSONL lines are canonical (sorted keys).
+- `preambleProfile(lines, until?)` takes the whole transcript and a horizon
+  in operations, not a line prefix (`preambleProfile(lines.slice(0, n))`
+  becomes `preambleProfile(lines, n)`). A `Positioned` passed to
+  `tapStore` may implement `linked()`, read after each operation.
 
 ## Isotope spec and wire
 
@@ -921,6 +925,7 @@ beneath `config` in a block that has `config`, are rejected (the parser and
 | `iso/time/after/{ms}` any span | spans past 9223372036854 ms are `invalid_argument` |
 | `iso/random/bytes/{n}` with an unparsably long `n` → `invalid_argument` (native) | `resource_limit` |
 | transcript floats and key order host-specific | floats render as serde_json (ryu) renders them; keys sorted by UTF-8 bytes |
+| one transcript line per operation (besides class records) | a repeat line `{"op": "repeat", "period": k, "count": m}` stands for `m` operations, each the one `k` before it (spec 12, *Repeated Operations*); count and walk operations with `transcript::operations(&lines)` (browser: `operations(lines)`), not by lines; every operation a repeat line stands for links it in the session log |
 
 Readers of transcripts written by 0.4 hosts should not expect byte-identical
 re-recordings.

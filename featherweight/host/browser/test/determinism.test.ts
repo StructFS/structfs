@@ -23,7 +23,7 @@ import {
   toJsonl,
   type TranscriptEntry,
 } from "../transcript.ts";
-import { opsJson, PARITY_OPS, recordParity, type ParityOp } from "./parity.ts";
+import { opsJson, PARITY_OPS, parityJsonl, recordParity, type ParityOp } from "./parity.ts";
 
 test("seeded sources are stable per block and distinct across blocks", () => {
   const a1 = new SeededSources(42, "demo/api").entropyBytes(16);
@@ -168,7 +168,7 @@ test("the shared iso parity fixture reproduces byte for byte", async () => {
   );
   assert.equal(opsText, opsJson(PARITY_OPS));
   const ops = JSON.parse(opsText) as ParityOp[];
-  const recorded = recordParity(ops).jsonl().split("\n");
+  const recorded = parityJsonl(recordParity(ops)).split("\n");
   committed.split("\n").forEach((line, index) =>
     assert.equal(recorded[index], line, `line ${index + 1}`),
   );
