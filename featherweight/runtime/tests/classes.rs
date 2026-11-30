@@ -445,6 +445,13 @@ async fn the_transcript_records_by_each_paths_pinned_class() {
         !meta_reads.contains(&"conns/2/note".to_string()),
         "{meta_reads:?}"
     );
+    // `plain`, written then read, describes nothing: asked once, and
+    // remembered.
+    assert_eq!(
+        meta_reads.iter().filter(|p| *p == "plain").count(),
+        1,
+        "{meta_reads:?}"
+    );
     // The session log keeps the observations on the timeline, flagged, and
     // linked to no transcript entry.
     let timeline = sessions(&session).await;
