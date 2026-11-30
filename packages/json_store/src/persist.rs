@@ -43,8 +43,10 @@ pub enum Durability {
     /// Writes reached the operating system; no power-loss guarantee.
     #[default]
     Buffered,
-    /// Synchronize file contents and the parent directory before acknowledging.
-    /// Missing parent directories are created and each new directory entry is
+    /// Synchronize file contents and the parent directory before acknowledging
+    /// (an append log syncs its parent directory once per backing instance
+    /// and after the append that creates the file, the only times the
+    /// file's entry changes). Missing parent directories are created and each new directory entry is
     /// synchronized too. Because directories found already existing may have
     /// been created by a process that crashed before syncing them, the first
     /// write through each backing instance also synchronizes the file's

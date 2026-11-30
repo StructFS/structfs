@@ -103,7 +103,9 @@ and a stored `Null` entry would read back indistinguishably from an absent one.
 `JsonFileBacking` and `JsonlFileBacking` default to `Durability::Buffered`: an
 acknowledgement means OS writes completed, not power-loss durability. Select
 `with_durability(Durability::Synced)` to synchronize file contents and the parent
-directory before acknowledgement. Both modes create missing parent directories;
+directory before acknowledgement (a log's parent directory once per backing
+instance and after the append that creates the file, the only times its entry
+changes; each log record and its newline go out in one write). Both modes create missing parent directories;
 Synced mode also makes the route to the file durable: directories the backing
 creates are synchronized strictly (a failed sync fails the write and is retried
 in full by the next one), and the first write through each backing instance

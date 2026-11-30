@@ -83,6 +83,9 @@ pub struct JsonlFileBacking {
     /// Whether this instance has synchronized the file's whole ancestor
     /// chain once (Synced only).
     parents_verified: bool,
+    /// Whether this instance has made the log file's directory entry
+    /// durable since it last created the file (Synced only).
+    entry_synced: bool,
 }
 
 impl JsonlFileBacking {
@@ -97,6 +100,7 @@ impl JsonlFileBacking {
             writing: false,
             unsynced_parent: None,
             parents_verified: false,
+            entry_synced: false,
         }
     }
 
@@ -1065,6 +1069,11 @@ impl JsonlFileBacking {
             &mut self.parents_verified,
             &mut before,
         )?;
+        // The directory entry changes only when the file is created; an
+        // append that creates it must make that entry durable again.
+        if std::fs::symlink_metadata(&self.path).is_err() {
+            self.entry_synced = false;
+        }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1081,15 +1090,24 @@ impl JsonlFileBacking {
                 ));
             }
         }
+        // The record and its newline in one write: a crash cannot leave a
+        // complete record without its terminator between two writes.
+        let mut line = line;
+        line.push(b'\n');
         before(WriteStage::Write)?;
         self.writing = true;
         file.write_all(&line)?;
-        writeln!(file)?;
         if self.durability == Durability::Synced {
             before(WriteStage::Sync)?;
             file.sync_all()?;
-            before(WriteStage::DirectorySync)?;
-            crate::persist::sync_parent(&self.path)?;
+            // Once per instance (a previous process may have created the
+            // file without syncing its entry) and after creating the file;
+            // steady-state appends leave the directory unchanged.
+            if !self.entry_synced {
+                before(WriteStage::DirectorySync)?;
+                crate::persist::sync_parent(&self.path)?;
+                self.entry_synced = true;
+            }
         }
         Ok(())
     }
@@ -1189,6 +1207,40 @@ mod append_failures {
             assert_eq!(count, syncs, "append {n}: {stages:?}");
         }
     }
+    /// The log file's directory entry is synced once per instance and
+    /// after the append that creates the file, not on every append.
+    #[test]
+    fn the_directory_entry_is_synced_only_when_it_may_have_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("log");
+        let directory_syncs = |backing: &mut JsonlFileBacking, n: i64| {
+            let mut stages = Vec::new();
+            backing
+                .append_with(&Value::Integer(n), |stage| {
+                    stages.push(stage);
+                    Ok(())
+                })
+                .unwrap();
+            stages
+                .iter()
+                .filter(|s| **s == WriteStage::DirectorySync)
+                .count()
+        };
+        let mut backing = JsonlFileBacking::new(&file).with_durability(Durability::Synced);
+        assert_eq!(directory_syncs(&mut backing, 1), 1, "creating the file");
+        assert_eq!(directory_syncs(&mut backing, 2), 0, "steady state");
+        // A new instance cannot know a previous one synced the entry.
+        let mut reopened = JsonlFileBacking::new(&file).with_durability(Durability::Synced);
+        assert_eq!(directory_syncs(&mut reopened, 3), 1, "first append");
+        assert_eq!(directory_syncs(&mut reopened, 4), 0, "steady state");
+        // Recreating the file changes the entry again.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(directory_syncs(&mut reopened, 5), 1, "recreated");
+        assert_eq!(reopened.load().unwrap(), vec![Value::Integer(5)]);
+        // Every record ends with its newline.
+        assert!(std::fs::read_to_string(&file).unwrap().ends_with('\n'));
+    }
+
     #[test]
     fn write_and_sync_errors_expose_the_actual_reopen_boundary() {
         for stage in [
