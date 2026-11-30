@@ -171,11 +171,12 @@ struct Modes {
 
 /// Exit with `code`, never leaving the user's terminal raw: a block that
 /// set `iso/console/tty/mode` raw restores it when its run ends, and this
-/// catches whatever did not end before the process does.
+/// catches whatever did not end before the process does. A run a signal
+/// ended exits as the signal says (128 + its number), however it got here.
 fn exit(code: i32) -> ! {
     flush_output();
     featherweight_runtime::restore_host_terminal();
-    std::process::exit(code);
+    std::process::exit(signalled().map_or(code, |signal| 128 + signal));
 }
 
 /// Blocks' standard output and error are written by a thread of their
@@ -183,6 +184,75 @@ fn exit(code: i32) -> ! {
 /// says next comes after them and nothing is lost at exit.
 fn flush_output() {
     featherweight_runtime::console::flush_host_output(Duration::from_secs(5));
+}
+
+/// The signals that end `fw`: hang-up, interrupt, quit and terminate.
+#[cfg(unix)]
+const ENDING_SIGNALS: [i32; 4] = [
+    signal_hook::consts::SIGHUP,
+    signal_hook::consts::SIGINT,
+    signal_hook::consts::SIGQUIT,
+    signal_hook::consts::SIGTERM,
+];
+
+/// End the process on any of [`ENDING_SIGNALS`] as [`exit`] does — output
+/// flushed, the terminal cooked — with the shell's status for a signal,
+/// 128 + its number. The flush is brief (1 s, as for a fatal panic): a
+/// SIGHUP may come from a terminal that is gone, whose writes fail at once,
+/// or from one nobody reads. Restoring the terminal never waits on it
+/// (crossterm applies the saved mode at once, and a vanished terminal
+/// refuses it), so the process always ends.
+///
+/// A thread of its own waits for the signals, so a runtime whose workers
+/// are all busy (or a run still being set up) is ended all the same; the
+/// handlers only wake it, and record the signal ([`signalled`]) for a run
+/// that the signal ends another way first — a vanished terminal's SIGHUP
+/// also ends the console's input, so the public block may end and `fw`
+/// exit before this thread does. Without the handlers a signal would end
+/// the process with the terminal left raw. The runtime keeps no
+/// process-wide signal state of its own (`console::SIZE_POLL`): that is
+/// the binary's to own.
+#[cfg(unix)]
+fn exit_on_signals() {
+    let Ok(mut signals) = signal_hook::iterator::Signals::new(ENDING_SIGNALS) else {
+        // Not registered: the signals keep their default actions.
+        return;
+    };
+    let received = SIGNALLED.get_or_init(Arc::default);
+    for signal in ENDING_SIGNALS {
+        // The iterator handles the signal either way: this only records it.
+        let _ = signal_hook::flag::register_usize(signal, received.clone(), signal as usize);
+    }
+    let _ = std::thread::Builder::new()
+        .name("fw-signals".into())
+        .spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                featherweight_runtime::console::flush_host_output(Duration::from_secs(1));
+                featherweight_runtime::restore_host_terminal();
+                std::process::exit(128 + signal);
+            }
+        });
+}
+
+/// The last of [`ENDING_SIGNALS`] received (0 for none), set by the
+/// signal handler itself.
+#[cfg(unix)]
+static SIGNALLED: std::sync::OnceLock<Arc<std::sync::atomic::AtomicUsize>> =
+    std::sync::OnceLock::new();
+
+/// The ending signal `fw` received, if any.
+#[cfg(unix)]
+fn signalled() -> Option<i32> {
+    let signal = SIGNALLED.get()?.load(std::sync::atomic::Ordering::SeqCst);
+    i32::try_from(signal).ok().filter(|signal| *signal != 0)
+}
+
+#[cfg(not(unix))]
+fn exit_on_signals() {}
+
+#[cfg(not(unix))]
+fn signalled() -> Option<i32> {
+    None
 }
 
 /// Exit with a usage error (code 2).
@@ -296,6 +366,8 @@ fn main() {
     featherweight_runtime::console::restore_host_terminal_on_fatal_panic(
         featherweight_runtime::console::panic_ends_process,
     );
+    // So does a signal that ends it.
+    exit_on_signals();
     let cli = Cli::parse();
     let modes = &cli.modes;
 

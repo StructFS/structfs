@@ -33,6 +33,12 @@ tokio = { workspace = true, features = ["rt-multi-thread"] }
 # `cargo install featherweight` builds that engine. Not used directly.
 wasmtime = { version = "=48.0.1", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+# SIGHUP, SIGINT, SIGQUIT and SIGTERM end `fw` with the terminal cooked,
+# waited for on a thread of its own (independent of the async runtime).
+# Already in the workspace's graph (crossterm's event reader, in the REPL).
+signal-hook = "0.3"
+
 [dev-dependencies]
 # The browser host's network fixtures (tests/browser_network.rs): canonical
 # JSON lines, and the networked probe guest assembled from its wat.
@@ -40,3 +46,9 @@ serde_json = { workspace = true }
 wat = "1"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+# tests/tty.rs runs `fw` on a pseudo-terminal: the pty pair, its termios
+# and window size, a session for the child, and signals to it. Already in
+# the workspace's graph.
+rustix = { version = "1", features = ["pty", "termios", "process", "fs"] }

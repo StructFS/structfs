@@ -285,8 +285,10 @@ at `iso/console`: its bytes (`rx/{max}`, watchable `ready`), its mode
 waits on it). Raw is `cfmakeraw` (Enter reads `\r`, Ctrl-C `0x03`, and
 output needs `\r\n`). Blocks sharing the terminal each hold it raw; it is
 cooked again when the last hold ends — with the block's run at the
-latest — and `fw` restores it on every exit and on a panic that ends the
-process (a process killed by a signal cannot). A terminal's Ctrl-D is a
+latest — and `fw` restores it on every exit, on a panic that ends the
+process, and on SIGHUP, SIGINT, SIGQUIT or SIGTERM (unix), which end it
+with status 128 + the signal's number once output is flushed (for at
+most a second); SIGKILL cannot be caught. A terminal's Ctrl-D is a
 one-shot EOF; a pipe's end is final. Other blocks read a console at EOF
 with no terminal.
 Blocks declare their transport in
