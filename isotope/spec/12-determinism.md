@@ -315,7 +315,10 @@ of that path), and records by its class:
   runtime probes a mount's `meta` once to learn whether it serves a lens
   at all (`meta` reading as a map; a permanent refusal counts as no), and
   is then answered from its pins wherever they cover a path — at once,
-  outside the execution scope, exactly as a replay decides. Operations
+  outside the execution scope, exactly as a replay decides. A path its
+  lens answers with no descriptor (or refuses for good) is remembered as
+  undescribed — `input` either way — and not asked again (Featherweight
+  remembers up to 1024 such paths per mount). Operations
   routed to another Block (over wiring, or through a grant of one) are
   not classified: their lens would be a Request the peer must serve, an
   input on the peer's own transcript that a replaying peer never answers.

@@ -235,6 +235,12 @@ impl BlockCell {
         self.events.acquire(&self.admission_id, &path!(""), data)
     }
 
+    /// Reserve the one event a timer tagged `tag` will deliver, charged
+    /// (like signals and watches) by the envelope the block reads.
+    pub(crate) fn reserve_timer(&self, tag: &Value) -> Result<crate::admission::CallCharge, Error> {
+        self.reserve_event(&BlockEvent::Timer { tag: tag.clone() }.to_value())
+    }
+
     /// Reserve at registration, not expiry: an admitted timer cannot be lost
     /// because signals fill the mailbox while the timer is sleeping.
     pub(crate) fn deliver_event(
@@ -260,7 +266,7 @@ impl BlockCell {
 
     #[cfg(test)]
     pub(crate) fn deliver_timer(&self, tag: Value) -> Result<(), Error> {
-        let charge = self.reserve_event(&tag)?;
+        let charge = self.reserve_timer(&tag)?;
         self.deliver_event(BlockEvent::Timer { tag }, charge)
     }
 

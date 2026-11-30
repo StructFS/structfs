@@ -28,18 +28,29 @@ pub trait LogSink: Send + Sync {
     fn log(&self, block: &str, level: &str, message: &Value);
 }
 
+/// The text a value written to `stdio/stdout`, `stdio/stderr` or a log
+/// level prints: a string as itself, anything else as its canonical JSON
+/// (sorted keys, no whitespace; bytes as an array of numbers) — the
+/// rendering the browser host's `canonicalText` gives, so both hosts print
+/// the same bytes.
+pub(crate) fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_string()),
+    }
+}
+
 /// Default sink: format to stderr.
 pub struct StderrLog;
 
 impl LogSink for StderrLog {
     fn log(&self, block: &str, level: &str, message: &Value) {
         let text = match message {
-            Value::String(s) => s.clone(),
             Value::Map(map) => match map.get("msg") {
                 Some(Value::String(s)) => s.clone(),
-                _ => format!("{:?}", map),
+                _ => value_text(message),
             },
-            other => format!("{:?}", other),
+            other => value_text(other),
         };
         // While a block holds the terminal raw — and stderr is that
         // terminal — nothing returns the carriage, so the line ends `\r\n`
@@ -692,13 +703,6 @@ impl IsoSurface {
         }
     }
 
-    fn value_to_text(value: &Value) -> String {
-        match value {
-            Value::String(s) => s.clone(),
-            other => format!("{other:?}"),
-        }
-    }
-
     /// The meta lens: which paths exist, and — the part callers need to
     /// set deadlines sanely — which ones may legitimately park.
     fn meta(&self) -> Value {
@@ -985,7 +989,7 @@ impl IsoSurface {
             return;
         }
         for (id, (ms, tag)) in arms.timers {
-            match self.cell.reserve_event(&tag) {
+            match self.cell.reserve_timer(&tag) {
                 Ok(charge) => self.start_timer(id, ms, tag, charge),
                 Err(error) => {
                     tracing::warn!(block = %self.cell.name, id, %error, "a seek's timer was not re-armed")
@@ -1032,6 +1036,14 @@ fn watch_request(value: &Value) -> Result<(Path, Value), Error> {
         _ => return Err(Error::invalid_argument("watches: missing path")),
     };
     Ok((at, map.get("tag").cloned().unwrap_or(Value::Null)))
+}
+
+/// The request a `server/responses/{token}` or `server/cancelled/{token}`
+/// component names: only its canonical decimal (`1`, never `01` or `+1`);
+/// any other spelling names no request and is `InvalidArgument`.
+pub(crate) fn response_token(component: &str) -> Result<u64, Error> {
+    structfs_core_store::PathComponent::id_of(component)
+        .ok_or_else(|| Error::invalid_argument(format!("bad response token '{component}'")))
 }
 
 /// `{ms, tag}`, as `iso/timers` takes it.
@@ -1256,9 +1268,7 @@ impl IsoSurface {
                 Some(Value::Map(map))
             }
             (3, "server") if &path[1] == "cancelled" => {
-                let token = path[2]
-                    .parse()
-                    .map_err(|_| Error::invalid_argument("invalid response token"))?;
+                let token = response_token(&path[2])?;
                 Some(Value::Bool(
                     self.cell.request_cancellation(token).is_cancelled(),
                 ))
@@ -1477,9 +1487,7 @@ impl IsoSurface {
         let components: Vec<&str> = path.iter().collect();
         match components.as_slice() {
             ["server", "responses", token] => {
-                let token: u64 = token
-                    .parse()
-                    .map_err(|_| Error::invalid_argument("bad response token"))?;
+                let token = response_token(token)?;
                 self.cell.respond(token, value);
                 Ok(path.clone())
             }
@@ -1500,11 +1508,23 @@ impl IsoSurface {
                 Ok(path.clone())
             }
             ["stdio", "stdout"] => {
-                self.stdio.write_out(&Self::value_to_text(&value));
+                let text = value_text(&value);
+                match &self.output {
+                    // A line parks this block's task for room, never a
+                    // runtime worker; immediate shutdown interrupts the
+                    // wait, and what the line had not moved is dropped.
+                    Some(output) => tokio::select! {
+                        () = output.write_parked(text.as_bytes()) => {}
+                        _ = self.cell.cancel.cancelled() => {
+                            return Err(Error::cancelled("stdout write interrupted by shutdown"));
+                        }
+                    },
+                    None => self.stdio.write_out(&text),
+                }
                 Ok(path.clone())
             }
             ["stdio", "stderr"] => {
-                self.stdio.write_err(&Self::value_to_text(&value));
+                self.stdio.write_err(&value_text(&value));
                 Ok(path.clone())
             }
             ["console", rest @ ..] => {
@@ -1525,7 +1545,7 @@ impl IsoSurface {
                     ));
                 }
                 let (ms, tag) = timer_request(&value)?;
-                let charge = self.cell.reserve_event(&tag)?;
+                let charge = self.cell.reserve_timer(&tag)?;
                 let id = self.next_timer.fetch_add(1, Ordering::SeqCst);
                 self.start_timer(id, ms, tag, charge);
                 Ok(path!("timers").join(&Path::from_components(vec![id.to_string()])))
@@ -1907,6 +1927,63 @@ mod tests {
         .unwrap();
     }
 
+    /// A request is addressed only by its canonical token: `01` names no
+    /// request, so it is refused and leaves request 1 pending.
+    #[tokio::test]
+    async fn only_the_canonical_response_token_answers() {
+        let (cell, iso) = surface();
+        let _first = cell.enqueue("read", path!("a"), Value::Null);
+        let second = cell.enqueue("read", path!("b"), Value::Null);
+        // (`+1` is no path component, so it never reaches the surface.)
+        for alias in ["01".to_string(), "001".to_string()] {
+            let responses =
+                path!("server/responses").join(&Path::from_components(vec![alias.clone()]));
+            let err = iso.write(&responses, Value::from(1i64)).await.unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument { .. }),
+                "{alias}: {err}"
+            );
+            let cancelled =
+                path!("server/cancelled").join(&Path::from_components(vec![alias.clone()]));
+            let err = iso.read(&cancelled).await.unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument { .. }),
+                "{alias}: {err}"
+            );
+        }
+        assert_eq!(
+            read_value(&iso, &path!("server/cancelled/1")).await,
+            Some(Value::Bool(false))
+        );
+        iso.write(&path!("server/responses/1"), Value::from(7i64))
+            .await
+            .unwrap();
+        assert_eq!(second.await.unwrap(), Value::from(7i64));
+    }
+
+    /// A timer reserves the envelope it will deliver (`{op, tag}`), as
+    /// signals and watches do, not its bare tag.
+    #[tokio::test]
+    async fn timers_reserve_their_delivered_envelope() {
+        let (cell, iso) = surface();
+        let tag = Value::from("t");
+        let value = Value::Map(BTreeMap::from([
+            ("ms".into(), Value::Integer(60000)),
+            ("tag".into(), tag.clone()),
+        ]));
+        let timer = iso.write(&path!("timers"), value).await.unwrap();
+        let charged = cell.events.usage().bytes;
+        let probe = BlockCell::new("probe", FailurePolicy::FailFast);
+        let _envelope = probe
+            .reserve_event(&BlockEvent::Timer { tag: tag.clone() }.to_value())
+            .unwrap();
+        assert_eq!(charged, probe.events.usage().bytes);
+        let probe = BlockCell::new("probe", FailurePolicy::FailFast);
+        let _bare = probe.reserve_event(&tag).unwrap();
+        assert!(charged > probe.events.usage().bytes, "{charged}");
+        iso.write(&timer, Value::Null).await.unwrap();
+    }
+
     #[tokio::test]
     async fn timers_reserve_capacity_and_cancel_refunds_it() {
         let (cell, iso) = surface();
@@ -1996,6 +2073,23 @@ mod tests {
             .unwrap();
         assert_eq!(scripted.output(), "out!err!");
 
+        // Non-strings print as canonical JSON, as the browser host prints
+        // them — never as Rust's Debug form (`Integer(5)`).
+        let map = Value::Map(BTreeMap::from([
+            ("b".to_string(), Value::Bool(true)),
+            (
+                "a".to_string(),
+                Value::Array(vec![Value::Null, Value::Float(1.5)]),
+            ),
+        ]));
+        for value in [Value::Integer(5), Value::Bool(true), Value::Null, map] {
+            iso.write(&path!("stdio/stdout"), value).await.unwrap();
+        }
+        assert_eq!(
+            scripted.output(),
+            r#"out!err!5truenull{"a":[null,1.5],"b":true}"#
+        );
+
         assert_eq!(
             read_value(&iso, &path!("stdio/stdin")).await,
             Some(Value::from("second"))
@@ -2067,6 +2161,35 @@ mod tests {
         assert!(err.is_cancelled(), "{err}");
         // Let the blocking worker finish its (discarded) read.
         release.send(()).unwrap();
+    }
+
+    /// A stdout line waiting for room parks the block's task, not a
+    /// runtime thread: on a one-thread runtime other work still runs,
+    /// immediate shutdown interrupts it, and the output stays usable.
+    #[tokio::test]
+    async fn a_parked_stdout_write_is_cancelled_by_shutdown() {
+        let scripted = ScriptedStdio::interactive();
+        let output = scripted.console_output().unwrap();
+        output.hold(true);
+        let (cell, iso) = surface_with(Arc::new(scripted.clone()), BTreeMap::new(), Vec::new());
+        let iso = Arc::new(iso);
+        let line = "x".repeat(CONSOLE_BUFFER + 1);
+        let writer = {
+            let iso = iso.clone();
+            tokio::spawn(async move { iso.write(&path!("stdio/stdout"), Value::from(line)).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!writer.is_finished(), "the line had no room to finish");
+        cell.cancel.cancel();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+            .await
+            .expect("shutdown interrupted the stdout wait")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_cancelled(), "{err}");
+        output.hold(false);
+        assert_eq!(scripted.output_bytes().len(), CONSOLE_BUFFER);
+        output.try_write(b"!").unwrap();
     }
 
     #[tokio::test]

@@ -95,7 +95,10 @@ expects them; new Blocks should prefer `/config`.
 ```
 
 Stdio is line/value-oriented at this layer (bytes and the terminal are
-`/iso/console`, below; see also *Byte Streams*). Which Blocks get real stdio is a runtime/Assembly
+`/iso/console`, below; see also *Byte Streams*). A string written to
+`stdout` or `stderr` prints as itself; any other value prints as its
+canonical JSON (keys sorted, no whitespace), so every host prints the
+same bytes. Which Blocks get real stdio is a runtime/Assembly
 decision; unattached Blocks read EOF and their writes go to the log.
 This closes the "terminal I/O is out-of-band" hole: an interactive Block
 does all its I/O through its namespace.
@@ -403,7 +406,9 @@ the root of authority: `spawn: true` is granted by the Assembly, and
 spawn-time grants can only attenuate the spawner's own capabilities,
 never widen them. The child sees each grant as an import store rooted at
 the granted path; result paths never reveal anything above the grant.
-Without grants, a spawned Assembly receives only `/iso/` and its own
+`grants` is a map of import name to path string; any other shape (a
+non-map `grants`, a grant that is not a string) is `InvalidArgument`,
+never a child spawned with the import unbound. Without grants, a spawned Assembly receives only `/iso/` and its own
 definition's wiring.
 
 The same protocol, served by the runtime at its management surface,

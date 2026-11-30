@@ -282,6 +282,11 @@ pub(crate) enum Described {
     },
 }
 
+/// The most paths one mount remembers as undescribed. Past it, a path its
+/// lens does not describe is asked again on each operation (the answer is
+/// `input` either way).
+pub(crate) const MAX_UNDESCRIBED: usize = 1024;
+
 /// What the runtime has learned about one mount's meta lens.
 #[derive(Default)]
 struct MountMeta {
@@ -289,6 +294,11 @@ struct MountMeta {
     /// refusal counts as no).
     serves: Option<bool>,
     pins: Pins,
+    /// Paths (relative to the mount) its lens answered with no descriptor,
+    /// or refused for good: not asked again. Nothing is pinned for them —
+    /// an undescribed path is `input` whether remembered or not, so a
+    /// replay, which reads no lens, still agrees.
+    undescribed: std::collections::HashSet<Path>,
     /// Whether the mount is a host store (its pins classify operations).
     host: bool,
 }
@@ -377,7 +387,8 @@ impl MetaLens {
     /// The class the transcript obeys for `at` when it is known without
     /// reading any store: replaying, from the transcript's pins alone;
     /// recording, when nothing is wired there, the path routes to another
-    /// block or to a store with no lens, or a pinned template covers it.
+    /// block or to a store with no lens, a pinned template covers it, or
+    /// its lens already answered that it describes nothing there.
     /// `Some(None)` — record whole. `None` when only the live lens can say
     /// ([`Self::read_class`]).
     pub(crate) fn known_class(&self, at: &Path) -> Option<Option<Class>> {
@@ -488,10 +499,25 @@ impl MetaLens {
         if mount.serves == Some(false) {
             return Some(Described::NoLens);
         }
-        mount.pins.lookup(&route.local).map(|d| Described::Found {
-            descriptor: d.clone(),
-            pinned: true,
-        })
+        match mount.pins.lookup(&route.local) {
+            Some(d) => Some(Described::Found {
+                descriptor: d.clone(),
+                pinned: true,
+            }),
+            None if mount.undescribed.contains(&route.local) => Some(Described::Undescribed),
+            None => None,
+        }
+    }
+
+    /// Remember that `route`'s lens describes nothing there (bounded by
+    /// [`MAX_UNDESCRIBED`]); the answer.
+    fn undescribed(&self, route: &LensRoute) -> Described {
+        let mut state = self.state();
+        let mount = state.mounts.entry(route.prefix.clone()).or_default();
+        if mount.undescribed.len() < MAX_UNDESCRIBED {
+            mount.undescribed.insert(route.local.clone());
+        }
+        Described::Undescribed
     }
 
     /// The descriptor `at` (a namespace path beneath a wired mount)
@@ -539,12 +565,16 @@ impl MetaLens {
                 return Described::NoLens;
             }
         }
+        // No descriptor, or a refusal that will stand, is remembered; a
+        // transient refusal is asked again next time.
         let found = match client.read(&path!("meta").join(&route.rest)).await {
             Ok(Some(found)) => found,
-            _ => return Described::Undescribed,
+            Ok(None) => return self.undescribed(&route),
+            Err(error) if permanent(&error) => return self.undescribed(&route),
+            Err(_) => return Described::Undescribed,
         };
         let Some((descriptor, template)) = found.as_value().and_then(Descriptor::from_value) else {
-            return Described::Undescribed;
+            return self.undescribed(&route);
         };
         // Pinned relative to the mount: a template in the store's terms
         // loses the grant base it matched (`tcp/conns/{id}/ready` through a

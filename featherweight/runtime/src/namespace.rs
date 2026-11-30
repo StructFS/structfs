@@ -652,9 +652,7 @@ impl Namespace {
         let parts: Vec<_> = response.iter().collect();
         match parts.as_slice() {
             ["iso", "server", "responses", token] => {
-                let token = token
-                    .parse()
-                    .map_err(|_| Error::invalid_argument("invalid response token"))?;
+                let token = crate::iso::response_token(token)?;
                 Ok(self.cell.request_cancellation(token))
             }
             _ => Err(Error::permission_denied(

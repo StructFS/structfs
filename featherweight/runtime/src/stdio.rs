@@ -49,9 +49,12 @@ pub trait Stdio: Send + Sync {
 
     /// The bounded standard output `iso/console/tx` writes into, when this
     /// backend has one: then `tx` moves a whole chunk or answers
-    /// `Overloaded`, and `tx/room` and `tx/ready` report its room. `None`
-    /// (the default) writes `tx` through [`Self::write_out_bytes`], always
-    /// with room.
+    /// `Overloaded`, `tx/room` and `tx/ready` report its room, and
+    /// `stdio/stdout` lines go into it directly
+    /// ([`ConsoleOutput::write_parked`], parking the block's task, never a
+    /// runtime thread), not through [`Self::write_out`]. `None` (the
+    /// default) writes `tx` through [`Self::write_out_bytes`], always with
+    /// room, and lines through [`Self::write_out`].
     fn console_output(&self) -> Option<Arc<ConsoleOutput>> {
         None
     }
