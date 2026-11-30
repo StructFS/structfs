@@ -1,6 +1,6 @@
 //! [`Union`]: two providers as one, the way Plan 9 unions directories.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use structfs_core_store::{
@@ -32,15 +32,41 @@ struct Pairs {
     listeners: BTreeMap<u64, Pair>,
     sockets: BTreeMap<u64, Pair>,
     /// Per socket: the side each recent datagram source arrived on, so a
-    /// reply leaves the way the request came.
-    peers: BTreeMap<u64, BTreeMap<String, Side>>,
+    /// reply leaves the way the request came; oldest source first.
+    peers: BTreeMap<u64, VecDeque<(String, Side)>>,
     next_listener: u64,
     next_socket: u64,
     /// Counts changes to the pairs: a wait parked for one re-checks.
     generation: u64,
+    /// Counts releases: a pair whose open spans one is not registered.
+    releases: u64,
+    /// Halves closed that are no union handle's close (a pair's second
+    /// half, or a half undone before the guest saw it): the sides count
+    /// each, so the union's `closed` subtracts these.
+    uncounted: u64,
 }
 
 impl Pairs {
+    /// Remember that a datagram from `from` arrived on `side`, as the
+    /// newest of the last [`PEERS`] sources.
+    fn remember_peer(&mut self, socket: u64, from: &str, side: Side) {
+        let peers = self.peers.entry(socket).or_default();
+        peers.retain(|(seen, _)| seen != from);
+        if peers.len() >= PEERS {
+            peers.pop_front();
+        }
+        peers.push_back((from.to_string(), side));
+    }
+
+    /// The side a recent datagram from `to` arrived on.
+    fn peer_side(&self, socket: u64, to: &str) -> Option<Side> {
+        self.peers
+            .get(&socket)?
+            .iter()
+            .find(|(seen, _)| seen == to)
+            .map(|(_, side)| *side)
+    }
+
     /// Note a change to the pairs.
     fn touch(&mut self) {
         self.generation += 1;
@@ -81,7 +107,9 @@ impl Pairs {
 ///   `PermissionDenied` (a [`Policy`](crate::Policy) edge without that
 ///   publication) leaves the handle on the other side alone; so does a
 ///   port-0 request whose port is taken on `B`. Any other failure on either
-///   side fails the request and undoes the other side. `accept` and `recv`
+///   side fails the request and undoes the other side. A close of the
+///   handle, or a release, while its second half opens wins: that half is
+///   closed again and the request is `Cancelled`. `accept` and `recv`
 ///   take from `A` first; `ready` parks on both.
 /// - **Listings** union both. Connection ids interleave (`2i` is `A`'s `i`,
 ///   `2i + 1` is `B`'s); listener and socket ids are the union's own,
@@ -157,7 +185,7 @@ impl<A, B> View<A, B> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
     A = 0,
     B = 1,
@@ -552,12 +580,7 @@ where
                     return Ok(None);
                 };
                 if let Some(Value::String(from)) = field(&Some(datagram.clone()), "from") {
-                    let mut pairs = self.lock();
-                    let peers = pairs.peers.entry(id).or_default();
-                    if peers.len() >= PEERS && !peers.contains_key(from) {
-                        peers.pop_first();
-                    }
-                    peers.insert(from.clone(), side);
+                    self.lock().remember_peer(id, from, side);
                 }
                 Ok(Some(datagram))
             }
@@ -586,33 +609,37 @@ where
     ) -> Result<Path, Error> {
         // The pair is registered as soon as its first half exists (and
         // updated as the second opens), so a half's readiness is never one
-        // the union cannot map.
+        // the union cannot map. A release while a half opens, or a close of
+        // the id while the second does, wins: the half opened meanwhile is
+        // closed again and the open is `Cancelled`, so no host port stays
+        // bound with no guest id.
         let refused = |e: &Error| matches!(e, Error::PermissionDenied { .. });
+        let epoch = self.lock().releases;
         let register = |pair: Pair| {
             self.change(|pairs| {
-                let id = pairs.mint(kind);
-                pairs.of(kind).insert(id, pair);
-                id
+                (pairs.releases == epoch).then(|| {
+                    let id = pairs.mint(kind);
+                    pairs.of(kind).insert(id, pair);
+                    id
+                })
             })
-        };
-        let set = |id: u64, pair: Option<Pair>| {
-            self.change(|pairs| match pair {
-                Some(pair) => pairs.of(kind).insert(id, pair),
-                None => pairs.of(kind).remove(&id),
-            });
         };
         let (id, path) = match self.write_side(Side::A, action, request(port)).await {
             Ok(path) => {
                 let a = kind.id_of_path(&path);
-                let id = register(Pair { a, b: None });
+                let Some(id) = register(Pair { a, b: None }) else {
+                    return Err(self.undo(Side::A, &path).await);
+                };
                 (id, path)
             }
             Err(e) if refused(&e) => {
                 let path = self.write_side(Side::B, action, request(port)).await?;
-                let id = register(Pair {
+                let Some(id) = register(Pair {
                     a: None,
                     b: kind.id_of_path(&path),
-                });
+                }) else {
+                    return Err(self.undo(Side::B, &path).await);
+                };
                 return Ok(kind.path(id));
             }
             Err(e) => return Err(e),
@@ -628,27 +655,57 @@ where
             }
         };
         match self.write_side(Side::B, action, request(chosen)).await {
-            Ok(opened) => set(
-                id,
-                Some(Pair {
-                    a,
-                    b: kind.id_of_path(&opened),
-                }),
-            ),
+            Ok(opened) => {
+                let b = kind.id_of_path(&opened);
+                let kept = self.change(|pairs| {
+                    let live = pairs.releases == epoch;
+                    match pairs.of(kind).get_mut(&id) {
+                        Some(pair) if live && pair.a == a => {
+                            pair.b = b;
+                            true
+                        }
+                        _ => false,
+                    }
+                });
+                if !kept {
+                    return Err(self.undo(Side::B, &opened).await);
+                }
+            }
             // Refused there, or the port `A` happened to pick is taken
             // there: `A` alone.
             Err(e) if refused(&e) || (port == 0 && matches!(e, Error::Conflict { .. })) => {}
             Err(e) => {
-                let _ = self.write_side(Side::A, &path, Value::Null).await;
-                set(id, None);
+                let _ = self.close_half(Side::A, &path).await;
+                self.change(|pairs| pairs.of(kind).remove(&id));
                 return Err(e);
             }
         }
         Ok(kind.path(id))
     }
 
+    /// Close a half opened for a pair that was closed or released before
+    /// it could join, and say so: the open is cancelled.
+    async fn undo(&self, side: Side, half: &Path) -> Error {
+        let _ = self.close_half(side, half).await;
+        Error::cancelled("closed or released while it opened")
+    }
+
+    /// Close a half that is no union handle's close (one the guest never
+    /// had, or a pair's second): when it was still open, its side counts
+    /// it, and the union discounts it.
+    async fn close_half(&self, side: Side, half: &Path) -> Result<(), Error> {
+        let live = matches!(self.read_side(side, half).await, Ok(Some(_)));
+        self.write_side(side, half, Value::Null).await?;
+        if live {
+            self.change(|pairs| pairs.uncounted = pairs.uncounted.saturating_add(1));
+        }
+        Ok(())
+    }
+
     /// Close both halves, then forget the pair: while a half exists, the
-    /// union can map its readiness.
+    /// union can map its readiness. The sides count a closed half each; the
+    /// union counts the pair once. A second half that joined while this
+    /// closed is closed too.
     async fn close_pair(&self, kind: Kind, id: u64) -> Result<(), Error> {
         let Some(pair) = self.pair(kind, id) else {
             return Ok(());
@@ -661,18 +718,26 @@ where
             }
             None => Ok(empty.clone()),
         };
-        let b = match pair.b {
-            Some(b) => {
-                self.write_side(Side::B, &handle_path(kind, b, &empty), Value::Null)
+        let b = match (pair.a, pair.b) {
+            (Some(_), Some(b)) => {
+                self.close_half(Side::B, &handle_path(kind, b, &empty))
                     .await
             }
-            None => Ok(empty.clone()),
+            (None, Some(b)) => self
+                .write_side(Side::B, &handle_path(kind, b, &empty), Value::Null)
+                .await
+                .map(|_| ()),
+            (_, None) => Ok(()),
         };
-        self.change(|pairs| {
+        let joined = self.change(|pairs| {
             pairs.peers.remove(&id);
-            pairs.of(kind).remove(&id);
+            pairs.of(kind).remove(&id)
         });
-        a.and(b).map(|_| ())
+        if let Some(Pair { b: Some(b), .. }) = joined.filter(|_| pair.b.is_none()) {
+            self.close_half(Side::B, &handle_path(kind, b, &empty))
+                .await?;
+        }
+        a.map(|_| ()).and(b)
     }
 
     async fn write(self, path: Path, value: Value) -> Result<Path, Error> {
@@ -743,11 +808,7 @@ where
             }
             ["send"] if kind == Kind::Socket => {
                 let request = SendRequest::from_value(value)?;
-                let seen = self
-                    .lock()
-                    .peers
-                    .get(&id)
-                    .and_then(|peers| peers.get(&request.to.to_string()).copied());
+                let seen = self.lock().peer_side(id, &request.to.to_string());
                 let preferred = match seen {
                     Some(side) => side,
                     None => self.route(&request.to.host).await?,
@@ -781,9 +842,19 @@ impl<A: crate::Release, B: crate::Release> crate::Release for Union<A, B> {
         self.b.release();
         {
             let mut pairs = self.lock();
+            // Each side counted its halves as it released them; the union
+            // counts a pair once.
+            let doubled = pairs
+                .listeners
+                .values()
+                .chain(pairs.sockets.values())
+                .filter(|pair| pair.a.is_some() && pair.b.is_some())
+                .count() as u64;
+            pairs.uncounted = pairs.uncounted.saturating_add(doubled);
             pairs.listeners.clear();
             pairs.sockets.clear();
             pairs.peers.clear();
+            pairs.releases += 1;
             pairs.touch();
         }
         self.gate.notify();
@@ -794,9 +865,13 @@ impl<A: crate::Release, B: crate::Release> crate::Release for Union<A, B> {
 /// as `2i`, `B`'s as `2i + 1`; a listener or socket pair as one node —
 /// `A`'s fields over `B`'s, counters and `pending` summed, `published`
 /// when either half is, and `host` the edge half's (`B`) when it has one.
+/// `closed` counts the union's handles: a pair closed once, however many
+/// halves its sides closed.
 fn observe_union(a: Observation, b: Observation, pairs: &Pairs) -> Observation {
+    let mut retired = a.retired.plus(b.retired);
+    retired.closed = retired.closed.saturating_sub(pairs.uncounted);
     let mut out = Observation {
-        retired: a.retired.plus(b.retired),
+        retired,
         ..Observation::default()
     };
     for (side, observed) in [(Side::A, &a), (Side::B, &b)] {
@@ -1185,6 +1260,154 @@ mod tests {
             .await
             .unwrap();
         assert!(read(&mut union, &listener.to_string()).await.is_none());
+    }
+
+    /// A provider whose listens wait until `open` is set.
+    #[derive(Clone)]
+    struct HeldListens {
+        inner: MemoryNetwork,
+        open: Arc<(std::sync::atomic::AtomicBool, Gate)>,
+    }
+
+    impl HeldListens {
+        fn new(inner: MemoryNetwork) -> Self {
+            Self {
+                inner,
+                open: Arc::new((false.into(), Gate::new())),
+            }
+        }
+
+        fn let_through(&self) {
+            self.open.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.open.1.notify();
+        }
+    }
+
+    impl DetachedReader for HeldListens {
+        fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
+            self.inner.read_detached(from)
+        }
+    }
+
+    impl DetachedWriter for HeldListens {
+        fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
+            if *to != Path::parse("tcp/listen").unwrap() {
+                return self.inner.write_detached(to, data);
+            }
+            let (mut inner, open, to) = (self.inner.clone(), self.open.clone(), to.clone());
+            Box::pin(async move {
+                open.1
+                    .wait_until(|| {
+                        open.0
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                            .then_some(())
+                    })
+                    .await;
+                inner.write_detached(&to, data).await
+            })
+        }
+    }
+
+    impl crate::Release for HeldListens {
+        fn release(&self) {
+            self.inner.release();
+        }
+    }
+
+    impl Observe for HeldListens {
+        fn observe(&self) -> Observation {
+            self.inner.observe()
+        }
+
+        fn observe_weakly(&self) -> WeakObservation {
+            self.inner.observe_weakly()
+        }
+    }
+
+    /// A listen whose second half opens after its id was closed, or after
+    /// the union was released, closes that half again: no host port stays
+    /// bound with no guest id.
+    #[tokio::test]
+    async fn a_pair_closed_while_it_opens_leaves_nothing_open() {
+        for release in [false, true] {
+            let (a, b) = (MemoryNetwork::new(), MemoryNetwork::new());
+            let held = HeldListens::new(b.clone());
+            let mut union = Union::new(a.clone(), held.clone());
+            let listen = tokio::spawn(union.write_detached(
+                &Path::parse("tcp/listen").unwrap(),
+                Record::parsed(port(80)),
+            ));
+            // A's half is registered while B's waits.
+            while union.lock().listeners.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            if release {
+                crate::Release::release(&union);
+            } else {
+                write(&mut union, "tcp/listeners/0", Value::Null)
+                    .await
+                    .unwrap();
+            }
+            held.let_through();
+            assert!(
+                matches!(listen.await.unwrap(), Err(Error::Cancelled { .. })),
+                "release: {release}"
+            );
+            for side in [&a, &b] {
+                assert_eq!(
+                    read(&mut side.clone(), "tcp/listeners").await,
+                    Some(Value::Map(BTreeMap::new())),
+                    "release: {release}"
+                );
+            }
+            assert!(read(&mut union, "tcp/listeners/0").await.is_none());
+            assert_eq!(union.observe().retired.closed, 1, "release: {release}");
+        }
+    }
+
+    /// The totals count a union handle closed once, however many halves
+    /// it had; halves undone before the guest saw them count nothing.
+    #[tokio::test]
+    async fn a_pair_closes_once_in_the_totals() {
+        let (a, mut b) = (MemoryNetwork::new(), MemoryNetwork::new());
+        let mut union = Union::new(a.clone(), b.clone());
+        let listener = write(&mut union, "tcp/listen", port(80)).await.unwrap();
+        let socket = write(&mut union, "udp/bind", port(53)).await.unwrap();
+        for handle in [&listener, &socket] {
+            write(&mut union, &handle.to_string(), Value::Null)
+                .await
+                .unwrap();
+        }
+        assert_eq!(union.observe().retired.closed, 2);
+        // B refuses the port: A's half is undone, and no handle closed.
+        write(&mut b, "tcp/listen", port(81)).await.unwrap();
+        assert!(write(&mut union, "tcp/listen", port(81)).await.is_err());
+        assert_eq!(union.observe().retired.closed, 2);
+        // A release counts each pair once (and B's own listener on 81,
+        // which the release of B closes too).
+        write(&mut union, "tcp/listen", port(82)).await.unwrap();
+        crate::Release::release(&union);
+        assert_eq!(union.observe().retired.closed, 4);
+    }
+
+    /// Replies route by the last sources a socket heard from: the oldest
+    /// is forgotten first, whatever its address.
+    #[test]
+    fn the_oldest_datagram_source_is_forgotten_first() {
+        let mut pairs = Pairs::default();
+        pairs.remember_peer(0, "0.0.0.1:1", Side::B);
+        for n in 0..PEERS {
+            pairs.remember_peer(0, &format!("9.9.9.9:{}", n + 1), Side::A);
+            // Hearing from the low-sorting peer again keeps it recent.
+            pairs.remember_peer(0, "0.0.0.1:1", Side::B);
+        }
+        assert_eq!(pairs.peer_side(0, "0.0.0.1:1"), Some(Side::B));
+        assert_eq!(pairs.peer_side(0, "9.9.9.9:1"), None, "the oldest went");
+        assert_eq!(
+            pairs.peer_side(0, &format!("9.9.9.9:{PEERS}")),
+            Some(Side::A)
+        );
+        assert_eq!(pairs.peers[&0].len(), PEERS);
     }
 
     /// The union's lenses carry its ids: listener pairs by the union's id

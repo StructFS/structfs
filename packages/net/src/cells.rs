@@ -471,6 +471,9 @@ struct ConnState {
     shut: bool,
     closed: bool,
     options: BTreeMap<String, Value>,
+    /// Options the guest wrote while connecting: applied on open even at
+    /// their default.
+    written: std::collections::BTreeSet<String>,
     control: Option<Arc<dyn Control>>,
     interest: Interest,
     /// Whether the guest wrote the interest; until it does, a connecting
@@ -538,6 +541,7 @@ impl Conn {
                 shut: false,
                 closed: false,
                 options,
+                written: Default::default(),
                 control: None,
                 interest: Interest::Write,
                 explicit: false,
@@ -688,7 +692,14 @@ impl Conn {
             state.remote = remote;
         }
         if let Some(control) = &control {
+            let defaults = crate::schema::default_options();
             for (key, value) in &state.options {
+                // A default the guest did not write is the host's own:
+                // pinning `rcvbuf`/`sndbuf` would turn off the kernel's
+                // buffer autotuning.
+                if defaults.get(key) == Some(value) && !state.written.contains(key) {
+                    continue;
+                }
                 // Options a transport cannot apply stay recorded.
                 let _ = control.set_option(key, value);
             }
@@ -815,12 +826,24 @@ impl Conn {
     }
 
     /// Set a validated option, applying it to the transport when it can.
+    /// `Conflict` on a failed connection, as on any failed or reset one.
+    ///
+    /// Applied and recorded under one hold of the state lock, the one
+    /// [`open`](Self::open) applies the recorded options under, so a
+    /// connect completing meanwhile never misses the value recorded.
     pub fn set_option(&self, key: &str, value: Value) -> Result<(), Error> {
-        let control = lock(&self.state).control.clone();
-        if let Some(control) = control {
-            control.set_option(key, &value)?;
+        let mut guard = lock(&self.state);
+        let state = &mut *guard;
+        if matches!(state.phase, Phase::Failed(_)) {
+            return Err(Error::conflict("connection failed"));
         }
-        lock(&self.state).options.insert(key.to_string(), value);
+        match &state.control {
+            Some(control) => control.set_option(key, &value)?,
+            None => {
+                state.written.insert(key.to_string());
+            }
+        }
+        state.options.insert(key.to_string(), value);
         Ok(())
     }
 
@@ -1106,7 +1129,11 @@ mod tests {
 
     #[test]
     fn a_connection_walks_its_states() {
-        let conn = Conn::connecting("b:2".into(), crate::schema::default_options());
+        let mut options = crate::schema::default_options();
+        options.insert("rcvbuf".into(), Value::Integer(4096));
+        let conn = Conn::connecting("b:2".into(), options);
+        // Written while connecting, at its default: applied on open too.
+        conn.set_option("linger", Value::Null).unwrap();
         let state = |c: &Conn| c.node().get(&structfs_core_store::path!("state")).cloned();
         assert_eq!(state(&conn), Some(Value::from("connecting")));
         assert_eq!(conn.rx(4).unwrap(), None);
@@ -1127,7 +1154,13 @@ mod tests {
             conn.node().get(&structfs_core_store::path!("remote")),
             Some(&Value::from("b:3"))
         );
-        assert!(!lock(&control.0).is_empty(), "options applied on open");
+        // Only what differs from the defaults, or was written: a default
+        // buffer size is left to the host (its autotuning).
+        assert_eq!(
+            *lock(&control.0),
+            ["linger", "rcvbuf"],
+            "options applied on open"
+        );
         assert_eq!(state(&conn), Some(Value::from("open")));
         assert!(poll_once(conn.ready(false, true)).is_ready());
         conn.set_option("nodelay", Value::Bool(true)).unwrap();
@@ -1156,6 +1189,20 @@ mod tests {
             poll_once(conn.ready(true, false)),
             std::task::Poll::Ready(Err(Error::Cancelled { .. }))
         ));
+    }
+
+    /// An option write to a failed connection is `Conflict` and records
+    /// nothing, as on a policy's failed slot or a reset handle.
+    #[test]
+    fn a_failed_connection_refuses_options() {
+        let conn = Conn::connecting("b:2".into(), crate::schema::default_options());
+        conn.set_option("nodelay", Value::Bool(true)).unwrap();
+        conn.fail(Reason::Refused);
+        assert!(matches!(
+            conn.set_option("nodelay", Value::Bool(false)),
+            Err(Error::Conflict { .. })
+        ));
+        assert_eq!(conn.option("nodelay"), Some(Value::Bool(true)));
     }
 
     /// A connection's lens entry follows its interest, as its

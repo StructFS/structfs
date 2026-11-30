@@ -308,7 +308,7 @@ fn v6_class(ip: std::net::Ipv6Addr) -> AddressClass {
         return AddressClass::Private;
     }
     if (s[0], s[1]) == (0x2001, 0xdb8)
-        || s[0] & 0xfff0 == 0x3ff0
+        || (s[0] == 0x3fff && s[1] & 0xf000 == 0)
         || (s[0], s[1], s[2]) == (0x2001, 2, 0)
     {
         return AddressClass::Documentation;
@@ -1206,17 +1206,24 @@ impl Template {
 
     /// Whether concrete components match this template. `{id}` and `{max}`
     /// take canonical decimals, `{key}` the option names, and `{name}` any
-    /// component but a descriptor field name — so beneath `meta/resolve` the
-    /// descriptor's own fields read back (`meta/resolve/blocking`).
+    /// component — but a descriptor field name when `{name}` ends the
+    /// template, so beneath `meta/resolve` the descriptor's own fields read
+    /// back (`meta/resolve/blocking`) while `resolve/type/ready` is still
+    /// `resolve/{name}/ready`.
     pub(crate) fn matches(&self, parts: &[&str]) -> bool {
         let template: Vec<&str> = self.path.split('/').collect();
+        let last = template.len().saturating_sub(1);
         template.len() == parts.len()
-            && template.iter().zip(parts).all(|(t, p)| match *t {
-                "{id}" | "{max}" => PathComponent::id_of(p).is_some(),
-                "{key}" => OPTIONS.iter().any(|(key, _)| key == p),
-                "{name}" => !DESCRIPTOR_FIELDS.contains(p),
-                literal => literal == *p,
-            })
+            && template
+                .iter()
+                .zip(parts)
+                .enumerate()
+                .all(|(i, (t, p))| match *t {
+                    "{id}" | "{max}" => PathComponent::id_of(p).is_some(),
+                    "{key}" => OPTIONS.iter().any(|(key, _)| key == p),
+                    "{name}" => i != last || !DESCRIPTOR_FIELDS.contains(p),
+                    literal => literal == *p,
+                })
     }
 }
 
@@ -1288,14 +1295,14 @@ pub(crate) fn docs() -> Value {
             "InvalidArgument",
             Value::from(
                 "malformed address, request, option key or value; a zero or non-canonical \
-                 read size",
+                 read size; port 0 for connect or send; an oversized datagram",
             ),
         ),
         (
             "Conflict",
             Value::from(
                 "port taken; write after close or shutdown; I/O on a failed or reset \
-                 connection, or a lost handle",
+                 connection, or a lost handle; overwriting a live handle",
             ),
         ),
         (
@@ -1304,7 +1311,7 @@ pub(crate) fn docs() -> Value {
         ),
         (
             "ResourceLimit",
-            Value::from("handle or lookup budget exhausted"),
+            Value::from("a handle, connecting, accepted, lookup or buffer budget exhausted"),
         ),
         (
             "Overloaded",
@@ -1744,6 +1751,9 @@ mod tests {
             ("198.19.255.255", Documentation),
             ("2001:db8::1", Documentation),
             ("3fff::1", Documentation),
+            ("3fff:fff::1", Documentation),
+            ("3ffe::1", Global),
+            ("3fff:1000::1", Global),
             ("169.254.1.1", LinkLocal),
             ("fe80::1", LinkLocal),
             ("febf::1", LinkLocal),
@@ -1840,6 +1850,10 @@ mod tests {
             ("tcp/conns/3/ready/read", "tcp/conns/{id}/ready/read"),
             ("tcp/conns/3/rx/16", "tcp/conns/{id}/rx/{max}"),
             ("resolve/web", "resolve/{name}"),
+            // A descriptor field name is refused only where `{name}` ends
+            // the template: a name called `type` still has its `ready`.
+            ("resolve/type/ready", "resolve/{name}/ready"),
+            ("resolve/class/ready", "resolve/{name}/ready"),
             (
                 "tcp/conns/0/options/nodelay",
                 "tcp/conns/{id}/options/{key}",
@@ -1863,6 +1877,26 @@ mod tests {
         }
     }
 
+    /// The served error table names every case of spec 15's Errors table.
+    #[test]
+    fn docs_errors_name_every_spec_case() {
+        let docs = docs();
+        let when = |error: &str| match docs.get(&Path::parse(&format!("errors/{error}")).unwrap()) {
+            Some(Value::String(s)) => s.clone(),
+            other => panic!("{error}: {other:?}"),
+        };
+        for (error, case) in [
+            ("InvalidArgument", "port 0 for connect or send"),
+            ("InvalidArgument", "an oversized datagram"),
+            ("Conflict", "overwriting a live handle"),
+            ("ResourceLimit", "connecting"),
+            ("ResourceLimit", "accepted"),
+            ("ResourceLimit", "buffer"),
+        ] {
+            assert!(when(error).contains(case), "{error} lacks '{case}'");
+        }
+    }
+
     #[test]
     fn meta_serves_descriptors_by_concrete_path_and_by_key() {
         let ready = read_meta(&path!("tcp/conns/3/ready/read")).unwrap();
@@ -1875,6 +1909,11 @@ mod tests {
             read_meta(&path!("tcp/conns/3/readable")),
             Some(Value::Bool(true)),
             "below a node, the node's descriptor"
+        );
+        assert_eq!(
+            read_meta(&path!("resolve/type/ready/blocking")),
+            Some(Value::Bool(true)),
+            "a name spelled like a descriptor field is still watchable"
         );
         assert_eq!(read_meta(&path!("tcp/conns/3/rx")), None);
         assert_eq!(read_meta(&path!("nope")), None);

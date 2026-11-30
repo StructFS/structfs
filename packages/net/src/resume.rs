@@ -112,6 +112,9 @@ struct Table {
     /// Counts changes to the handles the live world does not hold (a
     /// reconcile, a close, an interest): a parked wait re-reads on one.
     generation: u64,
+    /// Gone handles closed (by the guest, or forgotten by a release): the
+    /// live world never held them, so its totals do not count them.
+    closed_gone: u64,
 }
 
 impl Table {
@@ -654,7 +657,11 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 Ok(path)
             }
             Some(Slot::Gone(_)) if rest.is_empty() && value.is_null() => {
-                self.lock().of(kind).slots.remove(&guest);
+                {
+                    let mut table = self.lock();
+                    table.of(kind).slots.remove(&guest);
+                    table.closed_gone = table.closed_gone.saturating_add(1);
+                }
                 touch(&self.table, &self.gate);
                 Ok(path)
             }
@@ -692,8 +699,14 @@ impl<N: crate::Release> crate::Release for Resume<N> {
             let mut table = self.lock();
             for kind in [Kind::Listener, Kind::Conn, Kind::Socket] {
                 let ids = table.of(kind);
+                let gone = ids
+                    .slots
+                    .values()
+                    .filter(|slot| matches!(slot, Slot::Gone(_)))
+                    .count() as u64;
                 ids.slots.clear();
                 ids.guest_of.clear();
+                table.closed_gone = table.closed_gone.saturating_add(gone);
             }
         }
         touch(&self.table, &self.gate);
@@ -702,10 +715,13 @@ impl<N: crate::Release> crate::Release for Resume<N> {
 
 /// The inner observation under the guest's ids — only handles the guest
 /// has an id for (observing mints none) — and every handle the live world
-/// does not hold, as it reads.
+/// does not hold, as it reads. Its closed count adds the gone handles
+/// closed, which the live world never held.
 fn observe_resume(inner: Observation, table: &Table) -> Observation {
+    let mut retired = inner.retired;
+    retired.closed = retired.closed.saturating_add(table.closed_gone);
     let mut out = Observation {
-        retired: inner.retired,
+        retired,
         ..Observation::default()
     };
     for (kind, ids, items) in [
@@ -945,11 +961,17 @@ mod tests {
             ["0", "1", "3", "4"]
         );
 
-        // Releasing a reset connection forgets it; unknown ids are no-ops.
+        // Releasing a reset connection forgets it, and the totals count
+        // it closed (the live world never held it); unknown ids are no-ops.
+        let gone_closed = |resume: &Resume<MemoryNetwork>| {
+            resume.observe().retired.closed - resume.inner.observe().retired.closed
+        };
+        assert_eq!(gone_closed(&resume), 0);
         write(&mut resume, "tcp/conns/0", Value::Null)
             .await
             .unwrap();
         assert!(read(&mut resume, "tcp/conns/0").await.unwrap().is_none());
+        assert_eq!(gone_closed(&resume), 1);
         write(&mut resume, "tcp/conns/99", Value::Null)
             .await
             .unwrap();
@@ -960,6 +982,9 @@ mod tests {
         // A second resume has nothing left to do.
         resume.resume().await;
         assert!(read(&mut resume, "tcp/conns/1").await.unwrap().is_some());
+        // A release counts the reset connection it forgets, too.
+        crate::Release::release(&resume);
+        assert_eq!(gone_closed(&resume), 2);
     }
 
     #[tokio::test]

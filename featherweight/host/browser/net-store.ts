@@ -493,7 +493,10 @@ function checkOption(key: string, value: StoreValue): StoreValue {
 
 // ── The schema: templates, descriptors, docs, skeleton ────────────────
 
-const isPlaceholderAt = (template: string, part: string): boolean => {
+// `{name}` refuses a descriptor field name only when it ends the template
+// (`meta/resolve/blocking` reads the descriptor's field), so
+// `resolve/type/ready` is still `resolve/{name}/ready`.
+const isPlaceholderAt = (template: string, part: string, last: boolean): boolean => {
   switch (template) {
     case "{id}":
     case "{max}":
@@ -501,7 +504,7 @@ const isPlaceholderAt = (template: string, part: string): boolean => {
     case "{key}":
       return OPTIONS.some(([key]) => key === part);
     case "{name}":
-      return !(DESCRIPTOR_FIELDS as readonly string[]).includes(part);
+      return !last || !(DESCRIPTOR_FIELDS as readonly string[]).includes(part);
     default:
       return template === part;
   }
@@ -509,7 +512,10 @@ const isPlaceholderAt = (template: string, part: string): boolean => {
 
 const matches = (template: NetTemplate, parts: readonly string[]): boolean => {
   const t = template.path.split("/");
-  return t.length === parts.length && t.every((c, i) => isPlaceholderAt(c, parts[i] ?? ""));
+  return (
+    t.length === parts.length &&
+    t.every((c, i) => isPlaceholderAt(c, parts[i] ?? "", i === t.length - 1))
+  );
 };
 
 /// The template a concrete path matches (`template_of`).
@@ -1287,6 +1293,7 @@ export class Conn {
   }
 
   setOption(key: string, value: StoreValue): void {
+    if (this.phase.name === "failed") throw conflict("connection failed");
     this.options = { ...this.options, [key]: value };
   }
 

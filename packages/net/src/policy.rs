@@ -701,7 +701,7 @@ impl Rules {
                 to.host
             )));
         }
-        if let Some(target) = self.links.get(&to.host) {
+        if let Some(target) = self.link(&to.host) {
             return Ok(Route {
                 target: Endpoint::new(target.clone(), to.port),
                 link: true,
@@ -722,8 +722,8 @@ impl Rules {
     /// it resolved to (or is): some allow rule admits it under its
     /// [`AddressClass`] ([`Pattern::admits_ip`]); or the route is a link —
     /// to that literal, to a local host (its local addresses), or to a
-    /// name (what an explicit rule would admit: global, private or
-    /// documentation addresses).
+    /// name (global addresses only, as a name rule admits; a link vouches
+    /// for the name, not its DNS, so private ones need a rule naming them).
     fn admits(&self, route: &Route, ip: IpAddr) -> bool {
         let port = route.target.port;
         if route.link {
@@ -825,6 +825,16 @@ impl Rules {
                 Some(ip) => pattern.admits_ip(ip, name),
                 None => pattern.matches_name(name),
             })
+    }
+
+    /// The target of the link `host` names, compared as a resolver
+    /// compares names ([`host_key`]: `DB.` is the link `db`).
+    fn link(&self, host: &str) -> Option<&String> {
+        let key = host_key(host);
+        self.links
+            .iter()
+            .find(|(name, _)| host_key(name) == key)
+            .map(|(_, target)| target)
     }
 
     /// Whether `name` is one another provider owns ([`Policy::reserve`]).
@@ -1126,6 +1136,10 @@ impl<N> Policy<N> {
     pub fn link(mut self, name: &str, target: &str) -> Result<Self, Error> {
         crate::schema::check_host(name)?;
         crate::schema::check_host(target)?;
+        // One link per name as compared: `DB.` replaces `db`.
+        let key = host_key(name);
+        self.rules().links.retain(|n, _| host_key(n) != key);
+        self.config_mut().links.retain(|n, _| host_key(n) != key);
         self.rules().links.insert(name.into(), target.into());
         self.config_mut().links.insert(name.into(), target.into());
         Ok(self)
@@ -1984,7 +1998,8 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                 Some(Slot::Live(_)) => continue,
                 Some(Slot::Failed(node)) => {
                     return match sub.as_slice() {
-                        ["ready", ..] => Ok(Some(node)),
+                        // Only the declared readiness paths, as the Engine.
+                        ["ready", "read" | "write" | "both"] => Ok(Some(node)),
                         ["rx", ..] => Err(Error::conflict("connection failed")),
                         ["tx", ..] => {
                             Ok(action_read("tcp/conns/{id}/tx", &rest.slice(1, rest.len())))
@@ -1994,11 +2009,11 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                             &rest.slice(1, rest.len()),
                         )),
                         _ => Ok(node.get(rest).cloned()),
-                    }
+                    };
                 }
                 Some(Slot::Resolving(p)) => match sub.as_slice() {
-                    ["ready", ..] if p.starting => yield_now().await,
-                    ["ready", ..] => {
+                    ["ready", "read" | "write" | "both"] if p.starting => yield_now().await,
+                    ["ready", "read" | "write" | "both"] => {
                         // Park on the lookup, then connect (or fail).
                         let done = self
                             .inner
@@ -2299,7 +2314,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
                             "resolving '{name}': another network's name"
                         )));
                     }
-                    if let Some(target) = self.rules.links.get(name.as_ref()) {
+                    if let Some(target) = self.rules.link(&name) {
                         // A literal link is known at once; a named one is
                         // ready when its target's lookup is.
                         let ready = parts.len() == 3 && parts[2] == "ready";

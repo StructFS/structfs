@@ -91,7 +91,7 @@
 //! | `InvalidArgument` | malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; a datagram over [`MAX_DATAGRAM`] |
 //! | `Conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection, or a lost handle; overwriting a live handle |
 //! | `PermissionDenied` | refused by policy; writing a read-only path |
-//! | `ResourceLimit` | a handle or lookup budget ([`Limits`]) is exhausted |
+//! | `ResourceLimit` | a handle, connecting, accepted, lookup or buffer budget ([`Limits`]) is exhausted |
 //! | `Overloaded` | a full buffer: `tx` larger than `room` (or while connecting), a `send` that would block |
 //! | `NotFound` | a write beneath an unknown handle, or outside the profile |
 //!
@@ -234,7 +234,8 @@
 //!   none is abortive when it has unsent bytes (linger 0: they are
 //!   dropped, the peer reset) and drops its linger otherwise; a close with
 //!   nothing unsent holds no place and is graceful. The process-wide caps
-//!   keep a few places for every live view.
+//!   keep a few places for every live view, and hold however many views
+//!   there are.
 //! - **A [`Policy`] resolves names itself.** A connect or send to a name
 //!   (an admitted one, or a link's target) is looked up through the inner
 //!   provider's `resolve` (its cache), and the rules are checked again on
