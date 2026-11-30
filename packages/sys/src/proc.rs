@@ -17,9 +17,11 @@ const SELF_ENTRIES: [&str; 5] = ["pid", "cwd", "args", "exe", "env"];
 /// process-wide working directory.
 ///
 /// [`rooted`](Self::rooted) serves a confined view: `proc/self/env` is the
-/// given [`EnvStore`]'s view, and `proc/self/cwd` always reads `/` (the
+/// given [`EnvStore`]'s view, `proc/self/cwd` always reads `/` (the
 /// confinement root, which is what a rooted [`FsStore`](crate::FsStore)
-/// resolves relative paths against) and is read-only.
+/// resolves relative paths against) and is read-only, `proc/self/args` is
+/// `[]`, and `proc/self/exe` is not served — the real argv and executable
+/// path would name host locations (often the confinement root itself).
 pub struct ProcStore {
     /// The environment served at `self/env`; `None` for the real one.
     env: Option<EnvStore>,
@@ -38,8 +40,9 @@ impl ProcStore {
 
     /// A confined store: `self/env` serves `env`'s view (pass
     /// [`EnvStore::share`] to serve the same view as an `env` mount), and
-    /// `self/cwd` reads `/` and is read-only. `pid`, `args` and `exe` still
-    /// describe the real process.
+    /// `self/cwd` reads `/` and is read-only, `self/args` is `[]`, and
+    /// `self/exe` is absent (neither listed nor readable). `pid` still
+    /// describes the real process.
     pub fn rooted(env: EnvStore) -> Self {
         Self {
             env: Some(env),
@@ -52,6 +55,9 @@ impl ProcStore {
             "pid" => Value::Integer(i64::from(std::process::id())),
             "cwd" if self.rooted => Value::String("/".into()),
             "cwd" => Value::String(std::env::current_dir()?.to_string_lossy().into_owned()),
+            // The real argv and executable path name host locations.
+            "args" if self.rooted => Value::Array(Vec::new()),
+            "exe" if self.rooted => return Ok(None),
             "args" => Value::Array(
                 std::env::args_os()
                     .map(|a| Value::String(a.to_string_lossy().into_owned()))
@@ -228,6 +234,23 @@ mod tests {
             Err(Error::PermissionDenied { .. })
         ));
         assert_eq!(std::env::current_dir().unwrap(), before);
+    }
+
+    #[test]
+    fn rooted_hides_args_and_exe() {
+        let mut store = ProcStore::rooted(EnvStore::isolated());
+        assert_eq!(
+            read_from(&mut store, &path!("self/args")),
+            Some(Value::Array(Vec::new()))
+        );
+        assert_eq!(read_from(&mut store, &path!("self/args/0")), None);
+        assert_eq!(read_from(&mut store, &path!("self/exe")), None);
+        let Some(Value::Map(own)) = read_from(&mut store, &path!("self")) else {
+            panic!("expected map")
+        };
+        let names: Vec<&str> = own.keys().map(String::as_str).collect();
+        assert_eq!(names, ["args", "cwd", "env", "pid"]);
+        structfs_core_store::conformance::check_read_consistency(&mut store, &path!(""), 4);
     }
 
     #[test]

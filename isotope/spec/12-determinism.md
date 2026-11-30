@@ -287,7 +287,13 @@ of that path), and records by its class:
   consulted when another wired mount encloses it, so a replay never
   classifies its paths by the enclosing mount's pins. A path takes the
   descriptor of the most specific matching template (the most literal
-  components; the earliest pinned among equals). A mount pins at most
+  components; the earliest pinned among equals). A template's descriptor
+  covers every path it matches, so a runtime does not read the lens
+  again for a path a pin already covers: a more specific overlapping
+  template is pinned only if it is learned first. A store's overlapping
+  templates must therefore agree; one that disagrees is classified by
+  whichever was learned first (record and replay still agree, since
+  both use the pins). A mount pins at most
   256 templates; a descriptor past that is not pinned and not used to
   classify, and a watch whose descriptor cannot be pinned is refused
   (`resource_limit`, spec 09). A replay takes classes from the class

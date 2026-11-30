@@ -62,9 +62,9 @@ the fs store's limits. A rooted/confined store confines:
 | `env` | Only the env store's variables (none for `rooted`) plus what is written through it; the process environment is never read past that base, never written |
 | `proc/self/env` | The same view as `env`, shared (writes to `env` show up here) |
 | `proc/self/cwd` | Always reads `/` — the root, which is what relative fs paths resolve against — and writes are `PermissionDenied` |
+| `proc/self/args`, `proc/self/exe` | `args` reads `[]` and `exe` is not served (absent from `proc/self`): the real argv and executable path name host locations, often the root itself |
 
-It does **not** confine: `proc/self/pid`, `proc/self/args` and
-`proc/self/exe` (the real process; `exe` is a host path), `time` (real
+It does **not** confine: `proc/self/pid` (the real process id), `time` (real
 clocks; `time/sleep` blocks the calling thread up to an hour), `random` (the
 OS-seeded CSPRNG), and `docs` (static).
 
@@ -81,7 +81,8 @@ A rooted `fs` never reports the root's host location. The file path in
 relative to the root, written as an absolute `/`-separated path after symlink
 resolution (`/sub/f.txt`; `/` is the root itself). Errors name only the path
 the caller supplied, and OS errors carry no path. (An unrooted store reports
-the OS path.) `proc/self/exe` is still a host path; see the table above.
+the OS path.) Nor does `proc/self`: a rooted store serves no `exe` and an
+empty `args`; see the table above.
 
 ## Subsystems
 

@@ -22,7 +22,17 @@ fn ready<T: Send + 'static>(result: Result<T, Error>) -> DetachedFuture<T> {
 ///
 /// Read-consistent beneath the collection with [`Value::read_listing`]:
 /// `outstanding/items/0` reads the first Reference, and the Reference's
-/// target is the handle. Every store that lists handles shares this shape.
+/// target is the handle. Every `HandleStore`-backed store lists its handles
+/// in this shape.
+///
+/// It is the one exception to the rule that listings keyed by name are maps
+/// (name -> value or `Reference`, as `structfs-net`'s `tcp/conns` are): the
+/// store's root reads as this same listing, and the root's names are
+/// `docs`, `outstanding` and whatever a protocol serves beside them, not
+/// handle ids. An id-keyed map there would list `{id}` children the root
+/// does not serve (a handle lives at `outstanding/{id}`, never `{id}`), so
+/// the ids go in one `items` array, which reads back at `items/{i}` beneath
+/// the root and `outstanding` alike.
 pub fn outstanding_listing(ids: impl IntoIterator<Item = u64>, type_name: &str) -> Value {
     let items = ids
         .into_iter()

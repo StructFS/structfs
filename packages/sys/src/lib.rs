@@ -91,9 +91,11 @@ impl SysStore {
     /// - `proc/self/cwd`: always reads `/` — the confinement root, which is
     ///   what relative fs paths resolve against — and writes are
     ///   `PermissionDenied`.
+    /// - `proc/self/args` and `proc/self/exe`: the real argv and executable
+    ///   path name host locations (often `root` itself), so `args` reads
+    ///   `[]` and `exe` is not served (absent from `proc/self`).
     ///
-    /// What it does not confine: `proc/self/pid`, `proc/self/args` and
-    /// `proc/self/exe` describe the real process (`exe` is a host path);
+    /// What it does not confine: `proc/self/pid` is the real process id;
     /// `time` reads the real clocks and `time/sleep` blocks the calling
     /// thread for up to [`MAX_SLEEP`]; `random` draws from the OS-seeded
     /// CSPRNG; `docs` is static.

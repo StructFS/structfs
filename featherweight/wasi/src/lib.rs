@@ -119,18 +119,28 @@ enum FdEntry {
     },
 }
 
+/// The byte-stream pattern's operation words (`docs/patterns/bytestream.md`:
+/// `at/{offset}/len/{n}`, `len`, `closed`, `append`). No file or directory
+/// beneath a preopen may be named one: `path_open` refuses such a name
+/// with `ENOTCAPABLE`, wherever it appears in the path.
+pub const RESERVED_NAMES: [&str; 4] = ["append", "at", "closed", "len"];
+
 /// Encode a guest-supplied relative POSIX path into namespace
 /// components. POSIX names (`notes.txt`, `my-file`) are not valid path
 /// components, so each segment crosses through Namecode
 /// (`PathComponent::encode`) — lossless, deterministic, reversible.
 /// `.` segments are skipped; `..` is rejected (no traversal above a
-/// preopen).
+/// preopen). A segment spelling one of the byte-stream pattern's
+/// operation words ([`RESERVED_NAMES`]) is rejected too: the mount would
+/// read `logs/append` as an append to `logs`, not as a file named
+/// `append` (Isotope spec 10).
 fn encode_rel_path(base: &Path, rel: &str) -> Result<Path, Errno> {
     let mut path = base.clone();
     for segment in rel.split('/') {
         match segment {
             "" | "." => continue,
             ".." => return Err(errno::NOTCAPABLE),
+            name if RESERVED_NAMES.contains(&name) => return Err(errno::NOTCAPABLE),
             name => path.push(PathComponent::encode(name)),
         }
     }
@@ -955,6 +965,44 @@ mod tests {
             )
             .unwrap_err(),
             errno::NOTCAPABLE
+        );
+
+        // A byte-stream operation word is no file name, anywhere in the
+        // path: refused, and nothing is created beside it (`logs/append`
+        // would otherwise append to a new file `logs`).
+        for name in [
+            "append",
+            "len",
+            "at",
+            "closed",
+            "logs/append",
+            "logs/len",
+            "logs/at/0",
+            "at/0/len/4",
+            "len/inner",
+        ] {
+            let create = OpenFlags {
+                write: true,
+                create: true,
+                ..Default::default()
+            };
+            assert_eq!(
+                wasi.path_open(3, name, create).unwrap_err(),
+                errno::NOTCAPABLE,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            wasi.path_open(
+                3,
+                "logs",
+                OpenFlags {
+                    read: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap_err(),
+            errno::NOENT
         );
 
         // Seed, truncate on open, then append twice.

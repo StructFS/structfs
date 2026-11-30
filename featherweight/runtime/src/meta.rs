@@ -140,9 +140,13 @@ pub(crate) fn template_matches(template: &str, rest: &[&str]) -> bool {
 pub(crate) const MAX_TEMPLATES: usize = 256;
 
 /// One mount's pinned descriptors, by template. A path takes the
-/// descriptor of the most specific template that matches it (the most
-/// literal components; the earliest pinned among equals), so overlapping
-/// templates never depend on lookup order.
+/// descriptor of the most specific pinned template that matches it (the
+/// most literal components; the earliest pinned among equals), so the
+/// order pins are looked up in never matters. Which templates are pinned
+/// does depend on what was touched first: a pinned template covers every
+/// path it matches, so the lens is not asked again for a more specific
+/// template beneath it. Overlapping templates must therefore agree; a
+/// more specific one that disagrees is honoured only if learned first.
 #[derive(Default)]
 pub(crate) struct Pins(Vec<(String, Descriptor)>);
 

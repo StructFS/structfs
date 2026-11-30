@@ -86,7 +86,8 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   readable components. Lens stores build the node, then `Value::get` the
   rest of the path. Listings keyed by name are maps (name → value or
   `Reference`), never arrays of names (`ctx/mounts`, `ctx/registers`,
-  `ctx/help`). A name that would collide with a lens path is refused where
+  `ctx/help`); the one exception is a `HandleStore`'s handle listing (see
+  *Handle protocol*). A name that would collide with a lens path is refused where
   the lens serves it: the help store refuses topics `meta`/`search` (a store
   mounted at `/meta` is fine, it just gets no help redirect or topic), and
   registers refuse `docs`. Write-only action paths read as
@@ -142,7 +143,12 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   never park, `finish` is a graceful close), lost-wakeup-proof
   parking (`Gate`), and cancellation that fails reads but not writes
   (`CancelToken`); certified by `handles::conformance`. State's outstanding
-  handles are a `HandleStore`
+  handles are a `HandleStore`. Its root and `outstanding` both read as
+  `{"items": [Reference, ...]}` (`outstanding_listing`), not an id-keyed
+  map: the root shares its names with `docs` and `outstanding`, and a
+  handle lives at `outstanding/{id}`, never at `{id}` beneath the root, so
+  ids cannot be the root listing's keys (structfs-net's own handle
+  collections are id → `Reference` maps)
 - **Network profile** (`structfs-net`, facade `network`/`network-edge`;
   isotope/spec/15; `structfs_net::TEMPLATES` is the path list): `tcp/listen`,
   `tcp/connect`, `udp/bind` return handle paths (`tcp/listeners/{id}`,
@@ -383,11 +389,12 @@ read /ctx/sys/proc/self/pid      # Process ID
 write /ctx/sys/fs/open {"path": "/tmp/file", "mode": "write"}  # File handles
 ```
 
-`SysStore::rooted(dir)` confines fs to `dir`, serves an empty `env`, and
-makes `proc/self/cwd` a read-only `"/"`; `SysStore::confined(fs, env)` picks
-the env (`EnvStore::allowlisted`). It does not hide the real process:
-`proc/self/args` (often naming the root) and `proc/self/exe` (a host path)
-are still served, as are pid, clocks and randomness. Rooting `sys` alone does not confine a
+`SysStore::rooted(dir)` confines fs to `dir`, serves an empty `env`,
+makes `proc/self/cwd` a read-only `"/"`, serves `proc/self/args` as `[]`
+and does not serve `proc/self/exe` (both would name host paths, often the
+root); `SysStore::confined(fs, env)` picks the env
+(`EnvStore::allowlisted`). The pid, clocks and randomness are still the
+real process's. Rooting `sys` alone does not confine a
 REPL (`ctx/mounts` can still mount host paths and HTTP); for that use
 `ReplCore::with_context(StoreContext::confined(ConfinedReplStoreFactory::new(root)?))`.
 

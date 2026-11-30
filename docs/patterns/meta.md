@@ -158,8 +158,13 @@ it — Featherweight keeps one descriptor per mount and template (at most
 256), matching later paths against the cached templates with each
 placeholder standing for any one component and the most specific
 template winning (the most literal components; the earliest cached among
-equals), so `resolve/{name}` serves every name and overlapping templates
-never depend on lookup order. A descriptor without `template` is cached
+equals), so `resolve/{name}` serves every name. Because the promise
+covers every path the template matches, a cached template is not asked
+past: once `resolve/{name}` is cached, `resolve/static` is answered by it
+and its own descriptor is never read. Overlapping templates must
+therefore agree; a more specific one that declares something different
+is honoured only if it is learned first, which depends on which path a
+Block touches first. A descriptor without `template` is cached
 for its own path only. Past 256 templates a descriptor is not cached, is
 not used to classify, and cannot back a watch (`ResourceLimit`). While a
 Block is recorded, each cached descriptor is also pinned into the

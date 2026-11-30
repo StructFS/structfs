@@ -133,6 +133,15 @@ store (a backing store's own `resource_limit` on a file write also
 surfaces as `EFBIG`); a seek whose result overflows the offset range is
 `EOVERFLOW`, and one whose result is negative is `EINVAL`.
 
+Path names are the third. Each POSIX segment crosses into the namespace
+through Namecode, but the byte-stream pattern's operation words
+(`append`, `at`, `closed`, `len`) are plain components that the mount
+reads as operations on the parent, not as children. A `path_open` whose
+path has a segment equal to one of them, anywhere, is `ENOTCAPABLE`
+without touching the store — as `..` above a preopen is — so a file
+named `append`, `len`, `at` or `closed` cannot be created or opened
+beneath a preopen.
+
 ### Blocking
 
 Preview1's synchronous calls map directly onto parked reads on the

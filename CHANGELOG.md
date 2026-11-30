@@ -123,7 +123,8 @@ change observable behaviour.
   `fs/stat`; `read random/bytes/{n}`; caps `DEFAULT_MAX_READ_LEN`,
   `DEFAULT_MAX_HANDLES`, `DEFAULT_MAX_RESULTS`, `MAX_RANDOM_BYTES`,
   `MAX_SLEEP`; `EnvStore::{isolated, from_vars, allowlisted, share, vars,
-  var, reads_process_environment}`, `ProcStore::rooted(env)`,
+  var, reads_process_environment}`, `ProcStore::rooted(env)` (cwd `/`,
+  args `[]`, no `exe`, so no host path leaks through `proc/self`),
   `SysStore::confined(fs, env)`, `FsStore::with_max_results`.
 - net (new crate `structfs-net`): the `structfs.network` profile (Isotope
   spec 15), TCP and UDP as a granted store. Handle paths come back from
@@ -1547,6 +1548,10 @@ change observable behaviour.
   simulation handles deadlocks in a deterministic order.
 - featherweight-wasi: a write after a huge seek grew the file without bound
   and offset arithmetic could overflow.
+- featherweight-wasi: `path_open` refuses a path segment that is a
+  byte-stream operation word (`append`, `at`, `closed`, `len`;
+  `RESERVED_NAMES`) with `ENOTCAPABLE`. It passed them through, so
+  `logs/append` with create appended to a new file `logs` instead.
 - featherweight site: `build.sh` compiles the TypeScript browser host
   (`npm run build`) and serves its `.js` output; it copied `.mjs` files
   that no longer exist.
