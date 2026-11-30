@@ -466,17 +466,25 @@ export class BrowserNetwork {
       }
       published.set(publication.guest, host);
     }
+    for (const name of grant.reserved ?? []) checkEndpointName(name);
     const endpoint = this.switch.endpoint(block, "", new BufferBudget(limits.buffer_bytes), limits);
     const granted = new GrantedView(endpoint, published, grant.expose, grant.allow_unpublished ?? false);
     endpoint.publishing((port) => granted.reachable(port));
     granted.others = () =>
       [...this.views.values()].filter((v) => v.granted !== granted).flatMap((v) => [...v.granted.claims().values()]);
-    for (const [name, peer] of Object.entries(grant.links ?? {})) endpoint.link(name, peer);
+    try {
+      for (const [name, peer] of Object.entries(grant.links ?? {})) endpoint.link(name, peer);
+    } catch (error) {
+      // A refused link refuses the grant: leave the switch, so the
+      // block's name is free for a corrected grant.
+      endpoint.drop();
+      throw error;
+    }
     // Every block name of the scope (and the roster's) is the switch's,
     // live or not, on every endpoint — this block's on every other's. A
-    // grant's own `reserved` names are this block's alone (as a
-    // `PolicyConfig`'s are its policy's).
-    for (const name of grant.reserved ?? []) checkEndpointName(name);
+    // grant's own `reserved` names (checked above, before the endpoint
+    // exists) are this block's alone (as a `PolicyConfig`'s are its
+    // policy's).
     this.names.add(block);
     endpoint.reserve([...this.names, ...(grant.reserved ?? [])]);
     for (const other of this.views.values()) other.granted.endpoint.reserve([block]);

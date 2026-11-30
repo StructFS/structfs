@@ -114,6 +114,15 @@ test("grants are checked as fw checks them", () => {
   assert.throws(() => network.view("10.0.0.1"), /it is an address/);
 });
 
+test("a refused link or reserved name leaves the block's name free", () => {
+  const network = new BrowserNetwork();
+  assert.throws(() => network.view("web", { links: { web: "db" } }), /the endpoint's own name/);
+  assert.throws(() => network.view("web", { links: { db: "10.0.0.1" } }), /it is an address/);
+  assert.throws(() => network.view("web", { reserved: ["10.0.0.1"] }), /it is an address/);
+  // Each refusal left nothing behind: the corrected grant is accepted.
+  network.view("web", { links: { db: "store" } });
+});
+
 test("the page reaches a published listener; the block accepts, both stream", async () => {
   const network = new BrowserNetwork({ limits: { stream_capacity: 8 } });
   const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] });
