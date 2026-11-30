@@ -38,6 +38,9 @@ prove every optional specification feature is implemented.
 | Determinism/replay (12) | runtime `transcript.rs` and browser-host shared fixtures |
 | Revisioned state (14) | state `state.rs`, `protocol.rs`; runtime `state_service.rs` |
 | Interactive and operation profiles (14) | profiles `interactive.rs`, `operation.rs`; all three external application consumers |
+| Console, watches and the unified mailbox (09) | runtime `console.rs` unit tests and `tests/console.rs` (cross-host console probe); `featherweight/tests/tty.rs` (`fw` on a pseudo-terminal: modes, size, hang-up, signals); `featherweight/tests/kernel.rs` (a wasm kernel on one parked thread); browser `console.test.ts`, `kernel.test.ts` |
+| Repeated operations in transcripts (12) | runtime `transcript.rs` (unit and integration), shared `poll-recorded.jsonl` and `repeat-cap.jsonl` fixtures; browser `repeat.test.ts` |
+| Network profile (15) | `structfs-net` `conformance::check_network` over every provider, edge tests on loopback; `featherweight/tests/network.rs`; browser `network.test.ts` and the generated parity/scenario fixtures (`featherweight/tests/browser_network.rs`) |
 
 This matrix identifies evidence, not full certification of every normative sentence.
 Native release CI covers Linux/macOS at Rust 1.96 and stable. Guest builds target

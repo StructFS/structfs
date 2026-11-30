@@ -61,8 +61,13 @@ The existing CI workflows remain additional automation. Windows and actual brows
 engines are not certified by local macOS and Node tests.
 
 Review changelog, migration guide, spec matrix, packaged README links and ignored
-tests. The four ignored `featherweight-runtime` tests regenerate committed fixtures
-(three) or print scheduling diagnostics (one); the two ignored `structfs-http`
+tests. The seven ignored `featherweight-runtime` tests regenerate committed fixtures
+(six: `protocol.rs` `regenerate_error_kinds`, `tests/console.rs`
+`regenerate_console_probe`, and `tests/transcript.rs`'s rust, seeded, poll
+and repeat-cap fixtures) or print scheduling diagnostics (one,
+`seed_sweep_diversity_report`); `featherweight`'s three are the browser
+fixtures' `regenerate` (`tests/browser_network.rs`) and two network
+benchmarks (`tests/net_bench.rs`); the two ignored `structfs-http`
 redirect tests bind loopback sockets and are run by hand (`--ignored`) where that is
 permitted; no gate runs them. The `structfs-net` edge tests, `structfs-repl`'s
 edge `network` mount tests (`network_store`) and `featherweight`'s
