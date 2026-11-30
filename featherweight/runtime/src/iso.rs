@@ -985,7 +985,7 @@ impl IsoSurface {
             return;
         }
         for (id, (ms, tag)) in arms.timers {
-            match self.cell.reserve_event(&tag) {
+            match self.cell.reserve_timer(&tag) {
                 Ok(charge) => self.start_timer(id, ms, tag, charge),
                 Err(error) => {
                     tracing::warn!(block = %self.cell.name, id, %error, "a seek's timer was not re-armed")
@@ -1525,7 +1525,7 @@ impl IsoSurface {
                     ));
                 }
                 let (ms, tag) = timer_request(&value)?;
-                let charge = self.cell.reserve_event(&tag)?;
+                let charge = self.cell.reserve_timer(&tag)?;
                 let id = self.next_timer.fetch_add(1, Ordering::SeqCst);
                 self.start_timer(id, ms, tag, charge);
                 Ok(path!("timers").join(&Path::from_components(vec![id.to_string()])))
@@ -1905,6 +1905,29 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A timer reserves the envelope it will deliver (`{op, tag}`), as
+    /// signals and watches do, not its bare tag.
+    #[tokio::test]
+    async fn timers_reserve_their_delivered_envelope() {
+        let (cell, iso) = surface();
+        let tag = Value::from("t");
+        let value = Value::Map(BTreeMap::from([
+            ("ms".into(), Value::Integer(60000)),
+            ("tag".into(), tag.clone()),
+        ]));
+        let timer = iso.write(&path!("timers"), value).await.unwrap();
+        let charged = cell.events.usage().bytes;
+        let probe = BlockCell::new("probe", FailurePolicy::FailFast);
+        let _envelope = probe
+            .reserve_event(&BlockEvent::Timer { tag: tag.clone() }.to_value())
+            .unwrap();
+        assert_eq!(charged, probe.events.usage().bytes);
+        let probe = BlockCell::new("probe", FailurePolicy::FailFast);
+        let _bare = probe.reserve_event(&tag).unwrap();
+        assert!(charged > probe.events.usage().bytes, "{charged}");
+        iso.write(&timer, Value::Null).await.unwrap();
     }
 
     #[tokio::test]
