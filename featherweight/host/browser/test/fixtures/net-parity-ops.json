@@ -14,6 +14,8 @@
 {"op":"read","path":"meta/tcp/conns/03","view":"web"},
 {"op":"read","path":"meta/resolve/web","view":"web"},
 {"op":"read","path":"meta/resolve/blocking","view":"web"},
+{"op":"read","path":"meta/resolve/type/ready","view":"web"},
+{"op":"read","path":"meta/resolve/class/ready/blocking","view":"web"},
 {"op":"read","path":"meta/tcp/conns/3/options/nodelay","view":"web"},
 {"op":"read","path":"meta/tcp/conns/3/options/nope","view":"web"},
 {"op":"read","path":"meta/nope","view":"web"},

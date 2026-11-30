@@ -230,6 +230,8 @@ const OPS: &[Op] = &[
     r("web", "meta/tcp/conns/03"),
     r("web", "meta/resolve/web"),
     r("web", "meta/resolve/blocking"),
+    r("web", "meta/resolve/type/ready"),
+    r("web", "meta/resolve/class/ready/blocking"),
     r("web", "meta/tcp/conns/3/options/nodelay"),
     r("web", "meta/tcp/conns/3/options/nope"),
     r("web", "meta/nope"),
