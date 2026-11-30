@@ -644,42 +644,32 @@ impl<F: StoreFactory> StoreContext<F> {
         self.current_path = path;
     }
 
-    /// Resolve a path relative to the current path
+    /// Resolve a path relative to the current path.
+    ///
+    /// A leading `/` makes the path absolute; otherwise it starts at the
+    /// current path. Resolution is component-wise: empty and `.`
+    /// components are skipped, `..` drops the last component (never past
+    /// the root), and every other component must be a valid path
+    /// component.
     pub fn resolve_path(&self, path_str: &str) -> Result<Path, ContextError> {
-        if path_str.is_empty() || path_str == "." {
-            return Ok(self.current_path.clone());
-        }
-
-        if path_str == "/" {
-            return Ok(path!(""));
-        }
-
-        if let Some(stripped) = path_str.strip_prefix('/') {
-            Path::parse(stripped).map_err(|e| ContextError::InvalidPath(format!("{}", e)))
-        } else if path_str == ".." {
-            let mut components: Vec<String> =
-                self.current_path.iter().map(str::to_string).collect();
-            components.pop();
-            Ok(Path::from_components(components))
-        } else if path_str.starts_with("../") {
-            let mut components: Vec<String> =
-                self.current_path.iter().map(str::to_string).collect();
-            let mut remaining = path_str;
-            while remaining.starts_with("../") {
-                components.pop();
-                remaining = &remaining[3..];
+        let (mut components, relative): (Vec<String>, &str) = match path_str.strip_prefix('/') {
+            Some(stripped) => (Vec::new(), stripped),
+            None => (
+                self.current_path.iter().map(str::to_string).collect(),
+                path_str,
+            ),
+        };
+        for component in relative.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    components.pop();
+                }
+                other => components.push(other.to_string()),
             }
-            if !remaining.is_empty() {
-                let suffix = Path::parse(remaining)
-                    .map_err(|e| ContextError::InvalidPath(format!("{}", e)))?;
-                components.extend(suffix.iter().map(str::to_string));
-            }
-            Ok(Path::from_components(components))
-        } else {
-            let suffix =
-                Path::parse(path_str).map_err(|e| ContextError::InvalidPath(format!("{}", e)))?;
-            Ok(self.current_path.join(&suffix))
         }
+        Path::try_from_components(components)
+            .map_err(|e| ContextError::InvalidPath(format!("{}", e)))
     }
 
     /// Read Value from a path
@@ -1434,6 +1424,24 @@ mod tests {
         ctx.set_current_path(path!("a/b/c/d"));
         let path = ctx.resolve_path("../../x").unwrap();
         assert_eq!(path.to_string(), "a/b/x");
+    }
+
+    #[test]
+    fn resolve_path_handles_dot_components_anywhere() {
+        let mut ctx = StoreContext::new();
+        ctx.set_current_path(path!("a/b/c"));
+        let resolve = |s: &str| ctx.resolve_path(s).unwrap().to_string();
+        assert_eq!(resolve("../.."), "a");
+        assert_eq!(resolve("../../"), "a");
+        assert_eq!(resolve("../../../../.."), "");
+        assert_eq!(resolve("d/.."), "a/b/c");
+        assert_eq!(resolve("x/../y"), "a/b/c/y");
+        assert_eq!(resolve("./x"), "a/b/c/x");
+        assert_eq!(resolve("/x/./y/../z"), "x/z");
+        assert!(matches!(
+            ctx.resolve_path("../.hidden"),
+            Err(ContextError::InvalidPath(_))
+        ));
     }
 
     #[test]
