@@ -262,12 +262,22 @@ fn ignored(signal: i32) -> bool {
 
 /// Die of `signal` with its default action — so a shell, `make`, `xargs`
 /// or `timeout` sees the process killed by it (and a shell loop stops on
-/// Ctrl-C), and SIGQUIT dumps core where cores are enabled. Should the
-/// process outlive that, it exits with the shell's status for the signal,
-/// 128 + its number.
+/// Ctrl-C), and SIGQUIT dumps core where cores are enabled: the default
+/// action is put back, the signal unblocked on this thread, and raised —
+/// delivered before `raise` returns. Should the process outlive that, it
+/// exits with the shell's status for the signal, 128 + its number.
 #[cfg(unix)]
 fn die_of(signal: i32) -> ! {
-    let _ = signal_hook::low_level::emulate_default_handler(signal);
+    // SAFETY: `signal` is one of ENDING_SIGNALS; the set is plain data
+    // the calls fill in, and nothing else here touches memory.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, signal);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::raise(signal);
+    }
     std::process::exit(128 + signal);
 }
 

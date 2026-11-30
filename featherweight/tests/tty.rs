@@ -59,7 +59,8 @@ fn try_open_pty() -> std::io::Result<(File, File)> {
 }
 
 /// [`try_open_pty`], one at a time in this process and retried: macOS
-/// fails an allocation that races another (`/dev/ptmx` answers ENXIO).
+/// has failed an allocation that races another (`/dev/ptmx` answering
+/// `Os { code: -6 }`, a negative errno, under 20-way concurrency).
 fn open_pty(rows: u16, cols: u16) -> (File, File) {
     static OPENING: Mutex<()> = Mutex::new(());
     let _one = OPENING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -445,14 +446,22 @@ fn ctrl_c_at_a_raw_terminal_is_input() {
 /// What a block wrote is out before `fw` dies of a signal: the shell's
 /// answer is still being written to a terminal nobody reads (so it backs
 /// up) when SIGTERM arrives, and all of it reaches the terminal once it
-/// is read again — within the flush `fw` allows.
+/// is read again — within the flush `fw` allows. The answer (~264 KiB, one
+/// write) is larger than any platform's pty buffer (Linux holds ~64 KiB)
+/// plus `fw`'s own 64 KiB output queue, so most of it is still `fw`'s to
+/// write when the signal arrives.
 #[test]
 fn output_written_before_a_signal_is_out_before_fw_dies() {
     let mut fw = Fw::spawn(Setup::default());
-    // Raw: no echo, and no limit on a line's length.
+    // Raw: no echo, and no limit on a line's length but the console's
+    // 64 KiB queue — so the answer is a map of six values that each fit.
     fw.raw();
-    let payload = format!("{}<end>", "a".repeat(48 * 1024));
-    fw.command(&format!("write services/kv/big \"{payload}\""));
+    let values: Vec<String> = (0..6)
+        .map(|i| format!("{}<end {i}>", "a".repeat(44 * 1024)))
+        .collect();
+    for (i, value) in values.iter().enumerate() {
+        fw.command(&format!("write services/kv/big/{i} \"{value}\""));
+    }
     fw.paused.store(true, Ordering::SeqCst);
     fw.types("read services/kv/big\n");
     // The answer has started out: bytes wait in the terminal, unread —
@@ -471,7 +480,9 @@ fn output_written_before_a_signal_is_out_before_fw_dies() {
     fw.signal(Signal::TERM);
     fw.paused.store(false, Ordering::SeqCst);
     fw.dies_of(Signal::TERM);
-    fw.shows(&format!("\"{payload}\""));
+    for (i, value) in values.iter().enumerate() {
+        fw.shows(&format!("\"{i}\": \"{value}\""));
+    }
 }
 
 /// A signal `fw` was started ignoring (`nohup`, a non-interactive shell's

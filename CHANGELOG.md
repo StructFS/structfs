@@ -488,10 +488,12 @@ change observable behaviour.
 - fw: SIGHUP, SIGINT, SIGQUIT and SIGTERM no longer leave the terminal
   raw (unix; spec 09, *Console*). A `fw-signals` thread (signal-hook,
   independent of the async runtime, so busy workers cannot delay it)
-  flushes the blocks' output for at most a second, cooks the terminal
-  and then dies of the signal by its default action
-  (`emulate_default_handler`; `exit(128 + n)` only should the process
-  outlive it), so a parent still sees it killed by the signal — a shell
+  flushes the blocks' output for at most a second (a block's write still
+  moving its pieces included: `ConsoleOutput::drain` now waits for a
+  parked `write_blocking` to finish), cooks the terminal and then dies
+  of the signal by its default action (`SIG_DFL`, unblocked, raised;
+  `exit(128 + n)` only should `raise` return), so a parent still sees
+  it killed by the signal — a shell
   loop stops on Ctrl-C, SIGQUIT dumps core where cores are on. A run
   the signal ends another way first (a vanished terminal's SIGHUP also
   ends the console's input) dies of it too. A signal `fw` was started

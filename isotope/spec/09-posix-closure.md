@@ -204,7 +204,8 @@ terminal raw and reads bytes as typed.
   ended by a signal restores it too: the reference CLI (`fw`, on unix)
   catches SIGHUP, SIGINT, SIGQUIT and SIGTERM — each unless it was
   started ignoring it (`nohup`, a non-interactive shell's `&`), which it
-  leaves ignored — flushes the Blocks' output for at most a second,
+  leaves ignored — flushes the Blocks' output for at most a second
+  (a write a Block is still making included),
   cooks the terminal and then dies of the signal by its default action,
   so its parent sees it killed by the signal (a shell loop stops on
   Ctrl-C; SIGQUIT dumps core where cores are on). Only if it outlived

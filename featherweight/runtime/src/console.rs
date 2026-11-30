@@ -826,11 +826,13 @@ impl ConsoleOutput {
     }
 
     /// Park until everything written is out, at most `timeout`; whether it
-    /// all went.
+    /// all went. A parked write still moving its pieces
+    /// ([`Self::write_blocking`]) counts: drained means the whole of it
+    /// is out, not the pieces that happened to be queued.
     pub fn drain(&self, timeout: Duration) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let mut state = lock(&self.state);
-        while !state.empty() {
+        while !state.empty() || state.waiting() {
             let now = std::time::Instant::now();
             if now >= deadline {
                 return false;
@@ -1291,6 +1293,36 @@ mod tests {
         line.join().unwrap();
         output.try_write(b"x").unwrap();
         assert_eq!(text(&seen), "1234567a long parked linex");
+    }
+
+    /// A drain waits for a parked write's every piece, not just those
+    /// queued when it looked: it is not drained while the writer waits.
+    #[test]
+    fn a_drain_waits_for_a_parked_write_to_finish() {
+        let (seen, output) = captured();
+        let output = Arc::new(output);
+        output.hold(true);
+        let line = {
+            let output = output.clone();
+            std::thread::spawn(move || output.write_blocking(b"0123456789abcdef"))
+        };
+        while !lock(&output.state).waiting() {
+            std::thread::yield_now();
+        }
+        // Queue emptied (as a writer thread would), the write still owed.
+        lock(&output.state).queue.clear();
+        lock(&output.state).queued = 0;
+        assert!(!output.drain(Duration::from_millis(1)));
+        let drained = {
+            let output = output.clone();
+            std::thread::spawn(move || output.drain(Duration::from_secs(10)))
+        };
+        // Resumed: the write moves its last piece, and only then is the
+        // output drained.
+        output.hold(false);
+        line.join().unwrap();
+        assert!(drained.join().unwrap());
+        assert_eq!(text(&seen), "89abcdef");
     }
 
     /// A writer thread drains an output without a sink: room comes back
