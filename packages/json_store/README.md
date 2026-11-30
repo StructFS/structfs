@@ -115,6 +115,11 @@ before syncing it. Ancestors this process may not open or sync (traversable
 but unreadable directories, read-only or sync-less filesystems) are skipped. Synced mode requires
 filesystem support for these operations. Use one serialized writer.
 
+A `JsonFileBacking` save writes a sibling temp file and renames it over the
+target. The replacement keeps an existing file's permissions (a new file is
+created owner-only, `0600` on Unix), and a path that is a symlink to an
+existing file has its target replaced, so the link survives.
+
 `BackedStore` and `LogStore` publish memory only after backing acknowledgement.
 A backing error leaves the previous memory state readable. Only a failure that
 may already have touched disk (`last_failure_ambiguous()`) fences further

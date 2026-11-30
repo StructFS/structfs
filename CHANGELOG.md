@@ -862,6 +862,12 @@ change observable behaviour.
   retrying them all on the next write if a sync failed) and, best effort,
   the file's pre-existing ancestor chain on each backing instance's first
   write.
+- `JsonFileBacking` saves keep the replaced file's permissions (were reset
+  to the temp file's `0600`) and rewrite a symlink's target instead of
+  replacing the link with a regular file. `JsonlFileBacking` writes each
+  record with its newline in one write, and under `Synced` syncs the
+  parent directory once per instance and on file creation instead of on
+  every append.
 
 #### service
 

@@ -280,7 +280,11 @@ pub(crate) fn decode_document(bytes: &[u8], limits: &Limits) -> Result<Value, Er
 /// which is renamed over the target. Buffered mode promises atomic replacement
 /// during normal operation, not power-loss durability. Synced mode synchronizes
 /// the temp file before replacement and the parent directory afterwards (including
-/// new files). A failure after replacement is ambiguous: reopen to reconcile.
+/// new files). The replacement keeps an existing file's permissions (a new
+/// file is created owner-only, `0600` on Unix; ownership is the saving
+/// process's), and when the path is a symlink to an existing file the
+/// link's target is replaced, in its own directory, so the link survives. A
+/// failure after replacement is ambiguous: reopen to reconcile.
 /// Separate writers require external serialization; this is not a transaction
 /// coordinator. Filesystems must support atomic rename and the requested syncs.
 ///
@@ -387,7 +391,15 @@ impl JsonFileBacking {
             &mut self.parents_verified,
             &mut before,
         )?;
-        let mut tmp = tempfile::NamedTempFile::new_in(parent(&self.path))?;
+        // Replace what the path names, not the name itself: through a
+        // symlink, the link's target is rewritten and the link survives.
+        let target = self.replace_target();
+        let mut tmp = tempfile::NamedTempFile::new_in(parent(&target))?;
+        // The replacement keeps the replaced file's permissions (tempfile
+        // creates it owner-only).
+        if let Ok(existing) = std::fs::metadata(&target) {
+            tmp.as_file().set_permissions(existing.permissions())?;
+        }
         before(WriteStage::Write)?;
         tmp.write_all(&bytes)?;
         if self.durability == Durability::Synced {
@@ -396,12 +408,26 @@ impl JsonFileBacking {
         }
         before(WriteStage::Rename)?;
         self.replacing = true;
-        tmp.persist(&self.path).map_err(|e| Error::Io(e.error))?;
+        tmp.persist(&target).map_err(|e| Error::Io(e.error))?;
         if self.durability == Durability::Synced {
             before(WriteStage::DirectorySync)?;
-            sync_parent(&self.path)?;
+            sync_parent(&target)?;
         }
         Ok(())
+    }
+
+    /// The file a save replaces: the configured path, or, when it is a
+    /// symlink whose target exists, that target (fully resolved). A
+    /// dangling link is replaced itself.
+    fn replace_target(&self) -> PathBuf {
+        let is_link = std::fs::symlink_metadata(&self.path)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink());
+        if is_link {
+            if let Ok(resolved) = std::fs::canonicalize(&self.path) {
+                return resolved;
+            }
+        }
+        self.path.clone()
     }
 }
 
@@ -838,6 +864,48 @@ mod tests {
         assert!(reopened.read(&path!("")).unwrap().is_none());
         reopened.recover().unwrap();
         assert_eq!(reopened.root(), None);
+    }
+
+    /// A save replaces the file's contents, not its mode or a symlink to it.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_keeps_the_file_mode_and_a_symlink_to_it() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let target = real_dir.join("config.json");
+        std::fs::write(&target, "{}").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("config.json");
+        symlink(&target, &link).unwrap();
+
+        for durability in [Durability::Buffered, Durability::Synced] {
+            let mut store =
+                BackedStore::open(JsonFileBacking::new(&link).with_durability(durability)).unwrap();
+            store
+                .write(&path!("k"), Record::parsed(Value::from(1i64)))
+                .unwrap();
+            assert!(std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o644, "{durability:?}");
+            let mut reopened = BackedStore::open(JsonFileBacking::new(&target)).unwrap();
+            assert_eq!(
+                reopened
+                    .read(&path!("k"))
+                    .unwrap()
+                    .unwrap()
+                    .into_value(&structfs_core_store::NoCodec)
+                    .unwrap(),
+                Value::from(1i64)
+            );
+        }
+        // No temp file is left in either directory.
+        assert_eq!(std::fs::read_dir(&real_dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }
 
