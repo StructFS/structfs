@@ -10,7 +10,9 @@ use structfs_core_store::{mount_store::StoreFactory, path, Path, PathComponent, 
 use structfs_serde_store::{json_to_value, value_to_json};
 
 use crate::command_table;
-use crate::help_format::{format_help_root, format_help_value_with_path};
+use crate::help_format::{
+    format_help_root_with, format_help_value_with_path, format_help_with_mounts,
+};
 use crate::help_store::topic_address;
 use crate::store_context::{is_register_path, register_store_path, StoreContext};
 use structfs_core_store::mount_store::HELP_RESERVED;
@@ -542,9 +544,11 @@ fn cmd_help<F: StoreFactory>(args: &str, ctx: &mut StoreContext<F>) -> CommandRe
 
     match ctx.read(&path) {
         Ok(Some(value)) => {
-            // When showing root help (topic list), also include the built-in help
+            // When showing root help (topic list), also include the built-in
+            // help, describing the mounts this context made.
             if args.is_empty() {
-                let formatted = format_help_root(&value);
+                let help = format_help_with_mounts(&ctx.default_mount_summaries());
+                let formatted = format_help_root_with(help, &value);
                 CommandResult::ok_with_capture(formatted, value)
             } else {
                 let formatted = format_help_value_with_path(&value, &display_path);
@@ -841,6 +845,35 @@ mod tests {
         assert!(output.contains("System Primitives"), "{output}");
         let missing = display_of(execute("help nothing/here", &mut ctx));
         assert!(missing.contains("No help found"), "{missing}");
+    }
+
+    /// `help` describes the mounts its context made: a confined REPL's
+    /// rooted `/ctx/sys`, without the brokers it left out.
+    #[test]
+    fn help_describes_the_contexts_own_mounts() {
+        let root = tempfile::tempdir().unwrap();
+        let factory = crate::ConfinedReplStoreFactory::new(root.path()).unwrap();
+        let mut ctx = StoreContext::confined(factory);
+        let help = strip_ansi_codes(&display_of(execute("help", &mut ctx)));
+        let mounts = help
+            .split("Default Mounts")
+            .nth(1)
+            .and_then(|rest| rest.split("Registers").next())
+            .unwrap();
+        assert!(!mounts.contains("unconfined"), "{mounts}");
+        assert!(mounts.contains("filesystem confined to"), "{mounts}");
+        assert!(!mounts.contains("/ctx/http"), "{mounts}");
+        assert!(mounts.contains("/ctx/registers"), "{mounts}");
+
+        // The default REPL lists every default mount, and an unmounted one
+        // drops out.
+        let mut ctx = StoreContext::new();
+        let help = strip_ansi_codes(&display_of(execute("help", &mut ctx)));
+        assert!(help.contains("/ctx/http_sync"), "{help}");
+        let spelled = PathComponent::encode("ctx/http_sync");
+        execute(&format!("write /ctx/mounts/{spelled} null"), &mut ctx);
+        let help = strip_ansi_codes(&display_of(execute("help", &mut ctx)));
+        assert!(!help.contains("/ctx/http_sync"), "{help}");
     }
 
     /// Topics whose path starts on a help lens (`meta`, `search`) are

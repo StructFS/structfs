@@ -213,6 +213,9 @@ pub struct StoreContext<F: StoreFactory = CoreReplStoreFactory> {
     /// it on that store's mount point. Any other write to the register
     /// forgets the entry.
     register_sources: BTreeMap<String, RegisterSource>,
+    /// Help summaries that replace a [`DEFAULT_MOUNTS`] entry's static one
+    /// (the confined context's rooted `/ctx/sys`).
+    mount_summaries: BTreeMap<&'static str, String>,
 }
 
 /// Where a register's value was read from, resolved when it was captured
@@ -296,9 +299,15 @@ impl StoreContext<ConfinedReplStoreFactory> {
     /// A context whose every mount is confined by `factory` (see
     /// [`ConfinedReplStoreFactory`]), with the [`DEFAULT_MOUNTS`] it
     /// permits: `/ctx/sys` is rooted, and the default HTTP brokers are left
-    /// out unless the factory allows the network.
+    /// out unless the factory allows the network. `help` describes the
+    /// mounts it made, `/ctx/sys` as confined to the root.
     pub fn confined(factory: ConfinedReplStoreFactory) -> Self {
-        let ctx = Self::with_factory(factory);
+        let mut ctx = Self::with_factory(factory);
+        let sys = format!(
+            "System primitives (env, time, random, proc, fs); filesystem confined to {}",
+            ctx.store.factory().root().display()
+        );
+        ctx.mount_summaries.insert("ctx/sys", sys);
         let permitted: Vec<MountConfig> = DEFAULT_MOUNTS
             .iter()
             .filter_map(|mount| match mount.kind {
@@ -365,7 +374,26 @@ impl<F: StoreFactory> StoreContext<F> {
             help_state: None,
             warnings: Vec::new(),
             register_sources: BTreeMap::new(),
+            mount_summaries: BTreeMap::new(),
         }
+    }
+
+    /// The [`DEFAULT_MOUNTS`] this context has mounted, each with the
+    /// summary `help` shows for it.
+    pub(crate) fn default_mount_summaries(&self) -> Vec<(&'static str, String)> {
+        let mounted = self.store.list_mounts();
+        DEFAULT_MOUNTS
+            .iter()
+            .filter(|mount| mounted.iter().any(|(name, _)| name == mount.name))
+            .map(|mount| {
+                let summary = self
+                    .mount_summaries
+                    .get(mount.name)
+                    .cloned()
+                    .unwrap_or_else(|| mount.summary.to_string());
+                (mount.name, summary)
+            })
+            .collect()
     }
 
     /// Take the warnings recorded since the last call (for example, default

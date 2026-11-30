@@ -49,8 +49,10 @@ pub enum MountConfig {
     /// pre-0.5 name.
     #[serde(alias = "asynchttpbroker")]
     BackgroundHttpBroker,
-    /// System primitives (env, time, proc, fs, random) with unconfined
-    /// filesystem access; see `structfs_sys::SysStore::new`.
+    /// System primitives (env, time, proc, fs, random): unconfined
+    /// filesystem access from [`CoreReplStoreFactory`]
+    /// (`structfs_sys::SysStore::new`), rooted by
+    /// [`ConfinedReplStoreFactory`].
     Sys,
     /// REPL documentation store.
     Repl,
