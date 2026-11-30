@@ -202,6 +202,16 @@ fn network_and_memory_flags_parse_and_apply() {
         // No $net import: nothing to publish from.
         vec!["run", "assembly.json", "-p", "8080:80"],
         vec!["run", "assembly.json", "--allow-connect", "*:443"],
+        // --replay runs with the network unmounted: a grant would be ignored.
+        vec!["run", "netted.json", "--replay", "netrec", "-p", "8080:80"],
+        vec![
+            "run",
+            "netted.json",
+            "--replay",
+            "netrec",
+            "--allow-connect",
+            "*:443",
+        ],
     ] {
         assert_eq!(run(dir.path(), &args).status.code(), Some(2), "{args:?}");
     }

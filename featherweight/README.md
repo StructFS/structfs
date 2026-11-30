@@ -156,7 +156,8 @@ you mean to replay. Blocks reach each
 other by name within their own assembly. A block not wired to `$net` has
 no network (`PermissionDenied`); a networked block that stops releases
 its listeners and published ports at once. `--replay` runs with the
-network unmounted; `--seek` hands off with open connections `reset`,
+network unmounted (so `-p` and `--allow-connect` are usage errors with
+it); `--seek` hands off with open connections `reset`,
 listeners re-bound (or `lost`), and armed watches re-armed.
 
 A block may declare what it needs, so the host grants no more (a

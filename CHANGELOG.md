@@ -480,8 +480,8 @@ change observable behaviour.
   then returns the instanced `HostStore`) and `observer()` (the host's
   `structfs_net::Observer` of every block view, by block path).
   `--replay` mounts the network unmounted (`network::unmounted`: no
-  sockets, no published ports, only the profile's `meta` descriptors);
-  `$net` providers are opted in as serving a meta lens; `--record-effects`
+  sockets, no published ports, only the profile's `meta` descriptors), so
+  `-p` and `--allow-connect` are usage errors with it; `$net` providers are opted in as serving a meta lens; `--record-effects`
   keeps effect payloads on the transcripts; `--seek` hands off with spec
   15's rule. `--memory-limit BYTES` (K/M/G suffixes) raises the per-store
   linear-memory ceiling of both wasm bindings from 64 MiB.

@@ -80,12 +80,14 @@ struct Grants {
     /// Publish a block's TCP port on the host, for an assembly that
     /// imports $net. ADDR (an IP literal; localhost is 127.0.0.1) defaults
     /// to 127.0.0.1, BLOCK (a path from the top assembly: web, svc/web) to
-    /// the public block. Repeatable.
+    /// the public block. Repeatable. Refused with --replay, which runs with
+    /// the network unmounted.
     #[arg(
         short = 'p',
         long = "publish",
         value_name = "[BLOCK=][ADDR:]HOST_PORT:GUEST_PORT",
-        global = true
+        global = true,
+        conflicts_with = "replay"
     )]
     publish: Vec<Publication>,
 
@@ -95,11 +97,13 @@ struct Grants {
     /// globally routable addresses; private ranges need a name, address or
     /// network rule; link-local, metadata and multicast addresses a rule
     /// naming the address. Repeatable; without any, blocks reach only each
-    /// other. The host's loopback is never reachable.
+    /// other. The host's loopback is never reachable. Refused with
+    /// --replay, which runs with the network unmounted.
     #[arg(
         long = "allow-connect",
         value_name = "[BLOCK=]HOST:PORT",
-        global = true
+        global = true,
+        conflicts_with = "replay"
     )]
     allow_connect: Vec<ConnectRule>,
 
