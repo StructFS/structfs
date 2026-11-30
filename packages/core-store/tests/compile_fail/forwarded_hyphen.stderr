@@ -1,0 +1,5 @@
+error: invalid path component 'bad-name': invalid character '-' in identifier
+ --> tests/compile_fail/forwarded_hyphen.rs:8:17
+  |
+8 |     let _ = at!("gate/bad-name");
+  |                 ^^^^^^^^^^^^^^^

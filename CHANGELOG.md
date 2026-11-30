@@ -1405,6 +1405,9 @@ change observable behaviour.
   written inside a map value), a `_N_` component could reach a plain key a
   second way, and writing through a spelling inserted a shadowing literal
   key.
+- path-macro: a literal forwarded to `path!` through a `macro_rules!`
+  `$x:expr` fragment was type-checked as a `PathComponent` expression and
+  failed to compile; it is validated as a literal.
 - json_store: the tagged JSON encoder could write values deeper than its
   decoder accepts; a persisted Null root reopens as an empty store.
 - service: handle budgets were checked per (scope, owner), so one state
