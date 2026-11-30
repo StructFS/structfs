@@ -105,6 +105,7 @@ fn net_schema_is_portable() {
     let _: Option<structfs::net::RequestState> = None;
     let _: Option<structfs::net::Error> = None;
     let _: Option<structfs::net::sse::SseFramer> = None;
+    let _: Option<structfs::net::RedirectPolicy> = None;
 }
 
 #[cfg(feature = "net-blocking")]
@@ -114,6 +115,11 @@ fn net_blocking_stores() {
     let _: Option<structfs::net::BackgroundHttpBrokerStore> = None;
     let _: Option<structfs::net::HttpClientStore> = None;
     let _: Option<structfs::net::BlockingReqwestExecutor> = None;
+    // Every type the stores' own constructors take or return is nameable.
+    fn _limits(broker: &structfs::net::HttpBrokerStore) -> structfs::net::BrokerLimits {
+        broker.limits()
+    }
+    let _ = structfs::net::BrokerLimits::default();
     fn _bounds<T: structfs::net::BlockingHttpExecutor>() {}
 }
 
@@ -131,6 +137,8 @@ fn os_module() {
     assert!(sys.read(&path!("time/now")).unwrap().is_some());
     let _: Option<structfs::os::FsStore> = None;
     let _ = structfs::os::MAX_SLEEP;
+    let root = std::env::temp_dir();
+    assert!(structfs::os::confine_path(&root, "inside").is_ok());
 }
 
 #[cfg(feature = "service")]

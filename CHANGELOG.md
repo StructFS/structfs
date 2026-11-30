@@ -1448,6 +1448,9 @@ change observable behaviour.
   `meta/{topic}/{field}`, registers `docs/{key}`); the help docs redirect
   example is `/ctx/help/ctx/sys`, and the "Make HTTP request" example uses
   the execute-on-read `/ctx/http_sync` broker.
+- structfs facade: `net` re-exports `RedirectPolicy` and (with
+  `net-blocking`) `BrokerLimits`, and `os` re-exports `confine_path`; the
+  facade's own constructors take or return them.
 - featherweight-runtime: a wasm block with an async or service
   session/transcript store no longer panics on `block_on` inside a runtime.
   Under `Determinism::Simulation`, a block whose driver panicked (or whose
