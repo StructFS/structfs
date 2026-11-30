@@ -2,7 +2,8 @@
 //!
 //! The byte ceiling covers the entire event, including comments and ignored
 //! fields. CRLF, LF and CR delimit lines. A blank line dispatches data; EOF
-//! dispatches a final data event even without a trailing blank line. Empty
+//! discards an unfinished event (one without its trailing blank line), per
+//! the WHATWG algorithm, so a truncated event is never dispatched. Empty
 //! data fields count. Errors are terminal. Frames completed before an error
 //! remain in output order. A UTF-8 byte order mark at the very start of the
 //! stream is skipped, per the WHATWG algorithm; anywhere else it is data.
@@ -196,30 +197,17 @@ impl SseFramer {
         }
     }
 
-    /// Signal end of stream, dispatching any pending data.
+    /// Signal end of stream. Per the WHATWG algorithm, pending data is
+    /// discarded: an event the stream ended inside (before its blank line)
+    /// is never dispatched, so a dropped connection cannot pass a truncated
+    /// event off as a whole one. Ending the stream produces no frames.
     pub fn finish(&mut self) -> Vec<Result<SseFrame, SseError>> {
-        // A stream that ended partway into a BOM held those bytes back.
-        let mut output = Vec::new();
-        if let Some(matched) = self.bom_matched.take() {
-            for &held in &BOM[..matched] {
-                self.push_byte(held, &mut output);
-            }
-        }
-        if self.ended {
-            return output;
-        }
-        output.extend(self.finish_framing());
-        output
-    }
-
-    fn finish_framing(&mut self) -> Vec<Result<SseFrame, SseError>> {
         self.ended = true;
-        if !self.line.is_empty() {
-            if let Err(error) = self.end_line() {
-                return vec![Err(error)];
-            }
-        }
-        self.dispatch().map(|f| vec![Ok(f)]).unwrap_or_default()
+        self.bom_matched = None;
+        self.line.clear();
+        self.data.clear();
+        self.event = None;
+        Vec::new()
     }
 
     fn end_line(&mut self) -> Result<Option<SseFrame>, SseError> {
@@ -373,15 +361,35 @@ mod tests {
         let frames = framer.push(b"\xEF\xBBdata: a\n\n");
         assert_eq!(frames, vec![Err(SseError::InvalidUtf8)]);
 
-        // A stream that ends partway into a BOM replays it at finish.
+        // A stream that ends partway into a BOM ends inside an unfinished
+        // line, which is discarded.
         let mut framer = SseFramer::new(256);
         assert!(framer.push(b"\xEF").is_empty());
-        assert_eq!(framer.finish(), vec![Err(SseError::InvalidUtf8)]);
+        assert!(framer.finish().is_empty());
 
         // A BOM-only stream is empty.
         let mut framer = SseFramer::new(256);
         assert!(framer.push(&BOM).is_empty());
         assert!(framer.finish().is_empty());
+    }
+
+    #[test]
+    fn an_event_the_stream_ends_inside_is_discarded() {
+        // WHATWG: "If the file ends in the middle of an event, before the
+        // final empty line, the incomplete event is not dispatched."
+        for tail in [
+            &b"data: {\"a\":"[..],
+            b"data: whole line\n",
+            b"data: a\nevent: x\n",
+        ] {
+            let mut framer = SseFramer::new(256);
+            let mut frames = framer.push(b"data: done\n\n");
+            frames.extend(framer.push(tail));
+            frames.extend(framer.finish());
+            assert_eq!(data_of(frames), vec!["done"], "{tail:?}");
+            // The stream is over: nothing more is framed.
+            assert!(framer.push(b"\n\ndata: late\n\n").is_empty());
+        }
     }
 
     #[test]

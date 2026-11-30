@@ -1031,8 +1031,9 @@ change observable behaviour.
   → `Overloaded`; 16 requests in flight); the background broker uses a
   bounded blocking pool instead of a thread per request, and releasing a
   handle abandons its request. One request builder serves both executors.
-  SSE ids and `retry` persist per the WHATWG spec, and a leading UTF-8 BOM
-  is skipped.
+  SSE ids and `retry` persist per the WHATWG spec, a leading UTF-8 BOM
+  is skipped, and `SseFramer::finish` discards an event the stream ended
+  inside instead of dispatching it truncated.
 
 #### sys
 
