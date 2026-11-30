@@ -213,6 +213,9 @@ pub struct StoreContext<F: StoreFactory = CoreReplStoreFactory> {
     /// it on that store's mount point. Any other write to the register
     /// forgets the entry.
     register_sources: BTreeMap<String, RegisterSource>,
+    /// Help summaries that replace a [`DEFAULT_MOUNTS`] entry's static one
+    /// (the confined context's rooted `/ctx/sys`).
+    mount_summaries: BTreeMap<&'static str, String>,
 }
 
 /// Where a register's value was read from, resolved when it was captured
@@ -296,9 +299,15 @@ impl StoreContext<ConfinedReplStoreFactory> {
     /// A context whose every mount is confined by `factory` (see
     /// [`ConfinedReplStoreFactory`]), with the [`DEFAULT_MOUNTS`] it
     /// permits: `/ctx/sys` is rooted, and the default HTTP brokers are left
-    /// out unless the factory allows the network.
+    /// out unless the factory allows the network. `help` describes the
+    /// mounts it made, `/ctx/sys` as confined to the root.
     pub fn confined(factory: ConfinedReplStoreFactory) -> Self {
-        let ctx = Self::with_factory(factory);
+        let mut ctx = Self::with_factory(factory);
+        let sys = format!(
+            "System primitives (env, time, random, proc, fs); filesystem confined to {}",
+            ctx.store.factory().root().display()
+        );
+        ctx.mount_summaries.insert("ctx/sys", sys);
         let permitted: Vec<MountConfig> = DEFAULT_MOUNTS
             .iter()
             .filter_map(|mount| match mount.kind {
@@ -365,7 +374,26 @@ impl<F: StoreFactory> StoreContext<F> {
             help_state: None,
             warnings: Vec::new(),
             register_sources: BTreeMap::new(),
+            mount_summaries: BTreeMap::new(),
         }
+    }
+
+    /// The [`DEFAULT_MOUNTS`] this context has mounted, each with the
+    /// summary `help` shows for it.
+    pub(crate) fn default_mount_summaries(&self) -> Vec<(&'static str, String)> {
+        let mounted = self.store.list_mounts();
+        DEFAULT_MOUNTS
+            .iter()
+            .filter(|mount| mounted.iter().any(|(name, _)| name == mount.name))
+            .map(|mount| {
+                let summary = self
+                    .mount_summaries
+                    .get(mount.name)
+                    .cloned()
+                    .unwrap_or_else(|| mount.summary.to_string());
+                (mount.name, summary)
+            })
+            .collect()
     }
 
     /// Take the warnings recorded since the last call (for example, default
@@ -644,42 +672,32 @@ impl<F: StoreFactory> StoreContext<F> {
         self.current_path = path;
     }
 
-    /// Resolve a path relative to the current path
+    /// Resolve a path relative to the current path.
+    ///
+    /// A leading `/` makes the path absolute; otherwise it starts at the
+    /// current path. Resolution is component-wise: empty and `.`
+    /// components are skipped, `..` drops the last component (never past
+    /// the root), and every other component must be a valid path
+    /// component.
     pub fn resolve_path(&self, path_str: &str) -> Result<Path, ContextError> {
-        if path_str.is_empty() || path_str == "." {
-            return Ok(self.current_path.clone());
-        }
-
-        if path_str == "/" {
-            return Ok(path!(""));
-        }
-
-        if let Some(stripped) = path_str.strip_prefix('/') {
-            Path::parse(stripped).map_err(|e| ContextError::InvalidPath(format!("{}", e)))
-        } else if path_str == ".." {
-            let mut components: Vec<String> =
-                self.current_path.iter().map(str::to_string).collect();
-            components.pop();
-            Ok(Path::from_components(components))
-        } else if path_str.starts_with("../") {
-            let mut components: Vec<String> =
-                self.current_path.iter().map(str::to_string).collect();
-            let mut remaining = path_str;
-            while remaining.starts_with("../") {
-                components.pop();
-                remaining = &remaining[3..];
+        let (mut components, relative): (Vec<String>, &str) = match path_str.strip_prefix('/') {
+            Some(stripped) => (Vec::new(), stripped),
+            None => (
+                self.current_path.iter().map(str::to_string).collect(),
+                path_str,
+            ),
+        };
+        for component in relative.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    components.pop();
+                }
+                other => components.push(other.to_string()),
             }
-            if !remaining.is_empty() {
-                let suffix = Path::parse(remaining)
-                    .map_err(|e| ContextError::InvalidPath(format!("{}", e)))?;
-                components.extend(suffix.iter().map(str::to_string));
-            }
-            Ok(Path::from_components(components))
-        } else {
-            let suffix =
-                Path::parse(path_str).map_err(|e| ContextError::InvalidPath(format!("{}", e)))?;
-            Ok(self.current_path.join(&suffix))
         }
+        Path::try_from_components(components)
+            .map_err(|e| ContextError::InvalidPath(format!("{}", e)))
     }
 
     /// Read Value from a path
@@ -1434,6 +1452,24 @@ mod tests {
         ctx.set_current_path(path!("a/b/c/d"));
         let path = ctx.resolve_path("../../x").unwrap();
         assert_eq!(path.to_string(), "a/b/x");
+    }
+
+    #[test]
+    fn resolve_path_handles_dot_components_anywhere() {
+        let mut ctx = StoreContext::new();
+        ctx.set_current_path(path!("a/b/c"));
+        let resolve = |s: &str| ctx.resolve_path(s).unwrap().to_string();
+        assert_eq!(resolve("../.."), "a");
+        assert_eq!(resolve("../../"), "a");
+        assert_eq!(resolve("../../../../.."), "");
+        assert_eq!(resolve("d/.."), "a/b/c");
+        assert_eq!(resolve("x/../y"), "a/b/c/y");
+        assert_eq!(resolve("./x"), "a/b/c/x");
+        assert_eq!(resolve("/x/./y/../z"), "x/z");
+        assert!(matches!(
+            ctx.resolve_path("../.hidden"),
+            Err(ContextError::InvalidPath(_))
+        ));
     }
 
     #[test]

@@ -186,21 +186,23 @@ pub mod net {
     //! shadow the `http` crate.
     //!
     //! - `net`: the portable schema — [`HttpRequest`], [`HttpResponse`],
-    //!   [`Method`], [`RequestState`]/[`RequestStatus`], [`Error`] and
-    //!   [`sse`] framing. No native HTTP client; builds for `wasm32`.
+    //!   [`Method`], [`RedirectPolicy`], [`RequestState`]/[`RequestStatus`],
+    //!   [`Error`] and [`sse`] framing. No native HTTP client; builds for
+    //!   `wasm32`.
     //! - `net-blocking`: `HttpBrokerStore`, `BackgroundHttpBrokerStore`,
-    //!   `HttpClientStore` and the `BlockingHttpExecutor` seam with its
-    //!   `BlockingReqwestExecutor` implementation.
+    //!   `HttpClientStore`, their `BrokerLimits`, and the
+    //!   `BlockingHttpExecutor` seam with its `BlockingReqwestExecutor`
+    //!   implementation.
     //! - `net-streaming`: the `streaming` module's async executor.
     pub use structfs_http::sse;
     pub use structfs_http::{
-        Error, HttpRequest, HttpResponse, Method, RequestState, RequestStatus,
+        Error, HttpRequest, HttpResponse, Method, RedirectPolicy, RequestState, RequestStatus,
     };
 
     #[cfg(feature = "net-blocking")]
     pub use structfs_http::{
-        BackgroundHttpBrokerStore, BlockingHttpExecutor, BlockingReqwestExecutor, HttpBrokerStore,
-        HttpClientStore,
+        BackgroundHttpBrokerStore, BlockingHttpExecutor, BlockingReqwestExecutor, BrokerLimits,
+        HttpBrokerStore, HttpClientStore,
     };
 
     #[cfg(feature = "net-streaming")]
@@ -215,9 +217,9 @@ pub mod os {
     //! Named `os` rather than `sys` so that `use structfs::*` does not shadow
     //! a `sys` crate, and because it matches what the stores expose.
     pub use structfs_sys::{
-        ContentEncoding, DocsStore, EnvStore, FsStore, OpenMode, ProcStore, RandomStore, SysStore,
-        TimeStore, DEFAULT_MAX_HANDLES, DEFAULT_MAX_READ_LEN, DEFAULT_MAX_RESULTS,
-        MAX_RANDOM_BYTES, MAX_SLEEP,
+        confine_path, ContentEncoding, DocsStore, EnvStore, FsStore, OpenMode, ProcStore,
+        RandomStore, SysStore, TimeStore, DEFAULT_MAX_HANDLES, DEFAULT_MAX_READ_LEN,
+        DEFAULT_MAX_RESULTS, MAX_RANDOM_BYTES, MAX_SLEEP,
     };
 }
 

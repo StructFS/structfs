@@ -49,8 +49,10 @@ pub enum MountConfig {
     /// pre-0.5 name.
     #[serde(alias = "asynchttpbroker")]
     BackgroundHttpBroker,
-    /// System primitives (env, time, proc, fs, random) with unconfined
-    /// filesystem access; see `structfs_sys::SysStore::new`.
+    /// System primitives (env, time, proc, fs, random): unconfined
+    /// filesystem access from [`CoreReplStoreFactory`]
+    /// (`structfs_sys::SysStore::new`), rooted by
+    /// [`ConfinedReplStoreFactory`].
     Sys,
     /// REPL documentation store.
     Repl,
@@ -281,15 +283,24 @@ impl ConfinedReplStoreFactory {
 
     /// Whether this factory builds `config` at all (it refuses the network
     /// types unless allowed). Paths are checked only by `create`.
+    ///
+    /// Exhaustive on purpose: a new [`MountConfig`] variant does not
+    /// compile here until its network reach is decided.
     pub fn permits(&self, config: &MountConfig) -> bool {
-        self.network
-            || !matches!(
-                config,
-                MountConfig::Http { .. }
-                    | MountConfig::HttpBroker
-                    | MountConfig::BackgroundHttpBroker
-                    | MountConfig::Network(NetworkConfig { edge: true, .. })
-            )
+        match config {
+            MountConfig::Http { .. }
+            | MountConfig::HttpBroker
+            | MountConfig::BackgroundHttpBroker
+            | MountConfig::Network(NetworkConfig { edge: true, .. }) => self.network,
+            MountConfig::Memory
+            | MountConfig::Local { .. }
+            | MountConfig::Sys
+            | MountConfig::Repl
+            | MountConfig::Registers
+            | MountConfig::Log { .. }
+            | MountConfig::Recording { .. }
+            | MountConfig::Network(NetworkConfig { edge: false, .. }) => true,
+        }
     }
 
     /// `raw` resolved inside the root: relative to it, or absolute inside
@@ -325,6 +336,8 @@ impl StoreFactory for ConfinedReplStoreFactory {
                 "network mounts are not allowed in this REPL",
             ));
         }
+        // Exhaustive on purpose: a new variant does not compile here until
+        // its confinement is decided (see the table on this type).
         Ok(match config {
             MountConfig::Sys => Box::new(SysStore::rooted(&self.root)?),
             MountConfig::Local { path } => Box::new(BackedStore::open(JsonFileBacking::new(
@@ -334,7 +347,15 @@ impl StoreFactory for ConfinedReplStoreFactory {
                 Box::new(LogStore::open(JsonlFileBacking::new(self.confine(path)?))?)
             }
             MountConfig::Recording { path } => Box::new(RecordingStore::open(self.confine(path)?)?),
-            other => CoreReplStoreFactory.create(other)?,
+            // Hold no host resources, or (network types) refused above
+            // unless allowed, then unconfined.
+            unconfined @ (MountConfig::Memory
+            | MountConfig::Repl
+            | MountConfig::Registers
+            | MountConfig::Http { .. }
+            | MountConfig::HttpBroker
+            | MountConfig::BackgroundHttpBroker
+            | MountConfig::Network(_)) => CoreReplStoreFactory.create(unconfined)?,
         })
     }
 

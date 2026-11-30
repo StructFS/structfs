@@ -26,6 +26,7 @@ use structfs_core_store::Value;
 
 use crate::command_table::COMMANDS;
 use crate::commands::format_ir_value;
+use crate::help_store::topic_address;
 use crate::mounts::DEFAULT_MOUNTS;
 
 fn heading(text: &str) -> String {
@@ -68,7 +69,19 @@ const SECTION_ORDER: &[&str] = &[
 const HEAD_FIELDS: &[&str] = &["syntax", "name", "type", "path", "title"];
 
 /// The built-in help: every command, the default mounts, register syntax.
+///
+/// This describes a default REPL ([`DEFAULT_MOUNTS`] as listed); the
+/// `help` command describes the mounts its own context made instead.
 pub fn format_help() -> String {
+    let defaults: Vec<(&str, String)> = DEFAULT_MOUNTS
+        .iter()
+        .map(|mount| (mount.name, mount.summary.to_string()))
+        .collect();
+    format_help_with_mounts(&defaults)
+}
+
+/// [`format_help`] with `mounts` (name, summary) as the default mounts.
+pub(crate) fn format_help_with_mounts(mounts: &[(&str, String)]) -> String {
     let desc_style = Style::new().fg(Color::White);
     let mut help = format!("{}\n\n", heading("StructFS REPL"));
 
@@ -87,11 +100,11 @@ pub fn format_help() -> String {
     }
 
     help.push_str(&format!("\n{}\n", heading("Default Mounts")));
-    for mount in DEFAULT_MOUNTS {
+    for (name, summary) in mounts {
         help.push_str(&format!(
             "  {:<24} {}\n",
-            arg_style().paint(format!("/{}", mount.name)),
-            mount.summary
+            arg_style().paint(format!("/{name}")),
+            summary
         ));
     }
 
@@ -110,7 +123,12 @@ pub fn format_help() -> String {
 /// Root help: the built-in commands plus the topics the help store indexes
 /// (`read /ctx/help`, a map keyed by topic name).
 pub fn format_help_root(topics: &Value) -> String {
-    let mut output = format_help();
+    format_help_root_with(format_help(), topics)
+}
+
+/// [`format_help_root`] under `help` (already rendered for the context).
+pub(crate) fn format_help_root_with(help: String, topics: &Value) -> String {
+    let mut output = help;
 
     if let Value::Map(topic_map) = topics {
         if !topic_map.is_empty() {
@@ -119,7 +137,7 @@ pub fn format_help_root(topics: &Value) -> String {
                 output.push_str(&format!(
                     "  {} {}\n",
                     Color::Cyan.paint(format!("help {}", t)),
-                    dim().paint(format!("(read /ctx/help/{})", t))
+                    dim().paint(format!("(read {})", topic_address(t)))
                 ));
             }
         }

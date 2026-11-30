@@ -321,13 +321,14 @@ tested by `scripts/check-featherweight-release.sh`. See `docs/releasing.md`.
    `MountConfig` in `repl/src/mounts.rs` (serde-tagged by `type`; add it
    to `MountConfig::TYPES` too) and build it in `CoreReplStoreFactory::create`
    in the same file
-3. Decide its confinement in `ConfinedReplStoreFactory` (same file), whose
-   `create` falls through to `CoreReplStoreFactory` for any type it does not
-   match — so a new type is unconfined until you decide: a type that opens
-   host paths gets an arm resolving its path with `self.confine(path)?`; a
-   network type joins the refusal list in `permits` (allowed only
-   `with_network`); a type holding no host resources (like `memory`) may
-   fall through. Add the row to the confinement table in its doc comment
+3. Decide its confinement in `ConfinedReplStoreFactory` (same file): its
+   `create` and `permits` match every variant exhaustively, so a new type
+   does not compile until you decide. A type that opens host paths gets an
+   arm resolving its path with `self.confine(path)?`; a network type joins
+   the refused arm in `permits` (allowed only `with_network`); a type
+   holding no host resources (like `memory`) joins the arm that delegates
+   to `CoreReplStoreFactory`. Add the row to the confinement table in its
+   doc comment
 
 core-store's `MountStore<F: StoreFactory>` owns only the mechanism: the
 factory names its `Config` type, decodes it from the `Value` written to
