@@ -1419,6 +1419,10 @@ change observable behaviour.
   store's whole tree) and projected names from it; they merge the routed
   store's own names with the routes' presence instead, reading values
   only for a listing of ids (which may be an array).
+- core-store: `Rooted` passed References in read values through unrebased,
+  so links the inner store minted dangled through it and showed its root;
+  they are rebased onto the root, and a read holding a link outside the
+  root is `PermissionDenied`, like an escaping write result.
 - path-macro: a literal forwarded to `path!` through a `macro_rules!`
   `$x:expr` fragment was type-checked as a `PathComponent` expression and
   failed to compile; it is validated as a literal.

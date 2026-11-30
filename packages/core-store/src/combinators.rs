@@ -681,6 +681,13 @@ impl<S: Writer> Writer for Masked<S> {
 /// before being returned, so the root never leaks to callers. A write
 /// result that escapes the root is an `Error::PermissionDenied` rather
 /// than a leak.
+///
+/// Reads are rebased the same way: every [`Reference`](crate::Reference)
+/// in a parsed value read through `Rooted` (relative to the inner store's
+/// root) has the root stripped, so it resolves through `Rooted`. A read
+/// whose value holds a Reference outside the root is
+/// `Error::PermissionDenied`, like an escaping write result: the link could
+/// not be followed and would show what lies outside.
 pub struct Rooted<S> {
     root: Path,
     inner: S,
@@ -700,7 +707,8 @@ impl<S> Rooted<S> {
 
 impl<S: Reader> Reader for Rooted<S> {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        self.inner.read(&self.root.join(from))
+        let record = self.inner.read(&self.root.join(from))?;
+        rebase_links(&self.root, record)
     }
 
     fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
@@ -729,6 +737,41 @@ impl<S: Writer> Writer for Rooted<S> {
 /// The error for a write result that lands outside a `Rooted` subtree.
 fn escaped_root(result: &Path) -> Error {
     Error::permission_denied(format!("inner store returned path outside root: {result}"))
+}
+
+/// `record` read beneath `root` with every Reference in it rebased onto
+/// `root` (see [`Rooted`]).
+fn rebase_links(root: &Path, record: Option<Record>) -> Result<Option<Record>, Error> {
+    match record {
+        Some(Record::Parsed(mut value)) if !root.is_empty() => {
+            rebase_value(root, &mut value)?;
+            Ok(Some(Record::Parsed(value)))
+        }
+        other => Ok(other),
+    }
+}
+
+fn rebase_value(root: &Path, value: &mut Value) -> Result<(), Error> {
+    if let Some(mut link) = crate::Reference::from_value(value) {
+        // A link whose path is no path cannot be followed anywhere; it is
+        // left as it is.
+        let Ok(target) = Path::parse(&link.path) else {
+            return Ok(());
+        };
+        let Some(inside) = target.strip_prefix(root) else {
+            return Err(Error::permission_denied(format!(
+                "inner store returned a reference outside root: {target}"
+            )));
+        };
+        link.path = inside.to_string();
+        *value = link.to_value();
+        return Ok(());
+    }
+    match value {
+        Value::Map(map) => map.values_mut().try_for_each(|v| rebase_value(root, v)),
+        Value::Array(items) => items.iter_mut().try_for_each(|v| rebase_value(root, v)),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -949,6 +992,40 @@ mod tests {
         assert!(rooted.read(&path!("key")).unwrap().is_some());
         // Sibling paths outside the root are unreachable
         assert!(rooted.read(&path!("jail/key")).unwrap().is_none());
+    }
+
+    #[test]
+    fn rooted_rebases_references_onto_its_root() {
+        let mut overlay = crate::overlay_store::OverlayStore::new();
+        let mut data = MapStore::new();
+        data.write(&path!("k"), Record::parsed(Value::from("v")))
+            .unwrap();
+        overlay.mount(path!("jail/x"), data).unwrap();
+        let mut rooted = Rooted::new(path!("jail"), overlay);
+        let root = rooted.read(&path!("")).unwrap().unwrap();
+        assert_eq!(
+            root.as_value().unwrap().get(&path!("x")),
+            Some(&crate::Reference::new("x").to_value())
+        );
+        crate::conformance::check_read_consistency(&mut rooted, &path!(""), 4);
+
+        // A link out of the root is refused rather than shown.
+        let mut inner = MapStore::new();
+        inner
+            .write(
+                &path!("jail/out"),
+                Record::parsed(crate::Reference::new("elsewhere/secret").to_value()),
+            )
+            .unwrap();
+        let mut rooted = Rooted::new(path!("jail"), inner);
+        assert!(matches!(
+            rooted.read(&path!("")),
+            Err(Error::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            rooted.read(&path!("out")),
+            Err(Error::PermissionDenied { .. })
+        ));
     }
 
     #[test]
@@ -1586,7 +1663,9 @@ mod detached {
     }
     impl<S: DetachedReader> DetachedReader for Rooted<S> {
         fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
-            self.inner.read_detached(&self.root.join(from))
+            let operation = self.inner.read_detached(&self.root.join(from));
+            let root = self.root.clone();
+            Box::pin(async move { super::rebase_links(&root, operation.await?) })
         }
     }
     impl<S: DetachedWriter> DetachedWriter for Rooted<S> {
