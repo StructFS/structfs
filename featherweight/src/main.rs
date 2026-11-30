@@ -333,8 +333,12 @@ fn failure(message: impl std::fmt::Display) -> ! {
 ///
 /// Keys are assembly-scoped paths (`demo/shell`, `demo/sub/inner`,
 /// `child#2/kv`), laid out as directories under `dir`. Segments are
-/// sanitized so a hostile block name can't escape it.
+/// sanitized so a hostile block name can't escape it. Sanitizing is not
+/// injective (`a b` and `a_b`), and a filesystem may ignore case (`Web`
+/// and `web`), so a file is claimed by the first block key mapped to it
+/// and refused (`Conflict`) to any other: two blocks never share a log.
 fn transcript_provider(dir: PathBuf, fresh: bool) -> Arc<TranscriptProvider> {
+    let claimed = std::sync::Mutex::new(HashMap::<String, String>::new());
     Arc::new(move |block: &str| {
         let mut file = dir.clone();
         for segment in block.split('/') {
@@ -351,6 +355,18 @@ fn transcript_provider(dir: PathBuf, fresh: bool) -> Arc<TranscriptProvider> {
             "{}.transcript.jsonl",
             file.file_name().unwrap_or_default().to_string_lossy()
         ));
+        {
+            let mut claimed = claimed.lock().unwrap_or_else(|e| e.into_inner());
+            let owner = claimed
+                .entry(file.to_string_lossy().to_lowercase())
+                .or_insert_with(|| block.to_string());
+            if owner != block {
+                return Err(structfs_core_store::Error::conflict(format!(
+                    "blocks '{owner}' and '{block}' would share the transcript {}; rename one",
+                    file.display()
+                )));
+            }
+        }
         if fresh {
             // A new recording replaces the old transcript; appending to a
             // previous run's entries would corrupt both.
@@ -555,4 +571,25 @@ fn main() {
         code => u8::try_from(code).map(i32::from).unwrap_or(1),
     };
     exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transcript_provider;
+
+    /// Keys that differ only by case (which a filesystem may ignore) or by
+    /// a sanitized character never share one transcript file; the key
+    /// that claimed it may open it again.
+    #[test]
+    fn blocks_never_share_a_transcript_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = transcript_provider(dir.path().to_path_buf(), true);
+        for (first, second) in [("demo/Web", "demo/web"), ("demo/a b", "demo/a_b")] {
+            assert!(provider(first).is_ok(), "{first}");
+            let refused = provider(second).err().expect(second).to_string();
+            assert!(refused.contains("would share the transcript"), "{refused}");
+            assert!(provider(first).is_ok(), "{first} again");
+        }
+        assert!(provider("demo/other").is_ok());
+    }
 }
