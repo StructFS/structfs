@@ -119,7 +119,8 @@ impl ReplDocsStore {
     fn paths_docs() -> Value {
         let rules = [
             "Paths are slash-separated components",
-            "Leading slash is optional",
+            "A leading slash makes a path absolute; otherwise it is relative to the current path (see cd/pwd)",
+            "`.` is the current path and `..` its parent, anywhere in a path (never above the root)",
             "Components must be valid identifiers or integers",
             "Trailing slashes are normalized away",
             "Empty components (//) are normalized",
@@ -127,7 +128,14 @@ impl ReplDocsStore {
 
         let examples = [
             ("/ctx/sys/time/now", "Absolute path"),
-            ("ctx/sys/time/now", "Same path without leading slash"),
+            (
+                "sys/time/now",
+                "Relative path: /ctx/sys/time/now after `cd /ctx`",
+            ),
+            (
+                "../http",
+                "Parent-relative path: /ctx/http after `cd /ctx/sys`",
+            ),
             ("data/users/0", "Numeric component for array access"),
         ];
 
@@ -325,6 +333,25 @@ mod tests {
                 assert!(map.contains_key("examples"));
             }
             _ => panic!("Expected map"),
+        }
+    }
+
+    /// The documented examples resolve the way their descriptions say,
+    /// through the REPL's own path resolution.
+    #[test]
+    fn repl_path_doc_examples_match_resolution() {
+        let mut ctx = crate::store_context::StoreContext::new();
+        let rules = format!("{:?}", ReplDocsStore::paths_docs());
+        assert!(!rules.contains("optional"), "{rules}");
+        assert!(rules.contains("relative to the current path"), "{rules}");
+        for (cwd, arg, expected) in [
+            ("ctx", "/ctx/sys/time/now", "ctx/sys/time/now"),
+            ("ctx", "sys/time/now", "ctx/sys/time/now"),
+            ("ctx/sys", "../http", "ctx/http"),
+        ] {
+            assert!(rules.contains(arg), "{arg} documented");
+            ctx.set_current_path(Path::parse(cwd).unwrap());
+            assert_eq!(ctx.resolve_path(arg).unwrap().to_string(), expected);
         }
     }
 
