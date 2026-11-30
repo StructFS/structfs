@@ -20,9 +20,13 @@
 //! ## Docs Protocol
 //!
 //! Store-specific documentation is provided by stores themselves via a `docs` path.
-//! When a store is mounted, the routing system always creates a redirect
-//! from `/ctx/help/{name}` to `{mount}/docs`, where `{name}` is the mount
-//! path without its leading `/`; the help topic index only lists mounts whose
+//! When a store is mounted, the routing system creates a redirect to
+//! `{mount}/docs` from the topic's spelled address,
+//! `/ctx/help/{PathComponent::encode(name)}`, and from `/ctx/help/{name}`,
+//! where `{name}` is the mount path without its leading `/` — except where
+//! `{name}` starts with `meta` or `search`, whose paths are the help lenses
+//! (such a topic is reached only by its spelling; [`topic_address`] picks
+//! the one help links use). The help topic index only lists mounts whose
 //! `docs` path actually reads back a manifest.
 //!
 //! For example, mounting SysStore at `/ctx/sys` with docs at `/ctx/sys/docs`
@@ -170,7 +174,7 @@ impl DocsIndex {
                 Value::Map(btree! {
                     "topic".into() => Value::String(name.clone()),
                     "title".into() => Value::String(manifest.title.clone()),
-                    "path".into() => Value::String(format!("/ctx/help/{}", name)),
+                    "path".into() => Value::String(topic_address(name)),
                 })
             })
             .collect();
@@ -266,6 +270,21 @@ pub fn reserved_topic(topic: &str) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+/// The address help links name `topic` at: `/ctx/help/{topic}`, the
+/// topic's own path beneath the help tree, unless that path would start on
+/// a lens the help store serves itself ([`HELP_RESERVED`]: a topic
+/// `search/x` there would read as a search for `x`); then its spelled
+/// address, `/ctx/help/{PathComponent::encode(topic)}`. The mount store
+/// registers both as redirects to the topic's docs.
+pub fn topic_address(topic: &str) -> String {
+    let first = topic.split('/').next().unwrap_or_default();
+    if HELP_RESERVED.contains(&first) {
+        format!("/ctx/help/{}", PathComponent::encode(topic))
+    } else {
+        format!("/ctx/help/{topic}")
+    }
 }
 
 /// Handle to shared HelpStore state for external updates.
@@ -365,7 +384,7 @@ impl HelpStore {
         let manifest = state.index.topics.get(topic.as_ref())?;
         let mut summary = btree! {
             "title".into() => Value::String(manifest.title.clone()),
-            "path".into() => Value::String(format!("/ctx/help/{topic}")),
+            "path".into() => Value::String(topic_address(&topic)),
         };
         if let Some(description) = &manifest.description {
             summary.insert("description".into(), Value::String(description.clone()));

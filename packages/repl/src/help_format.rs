@@ -26,6 +26,7 @@ use structfs_core_store::Value;
 
 use crate::command_table::COMMANDS;
 use crate::commands::format_ir_value;
+use crate::help_store::topic_address;
 use crate::mounts::DEFAULT_MOUNTS;
 
 fn heading(text: &str) -> String {
@@ -119,7 +120,7 @@ pub fn format_help_root(topics: &Value) -> String {
                 output.push_str(&format!(
                     "  {} {}\n",
                     Color::Cyan.paint(format!("help {}", t)),
-                    dim().paint(format!("(read /ctx/help/{})", t))
+                    dim().paint(format!("(read {})", topic_address(t)))
                 ));
             }
         }

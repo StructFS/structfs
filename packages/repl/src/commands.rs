@@ -11,7 +11,9 @@ use structfs_serde_store::{json_to_value, value_to_json};
 
 use crate::command_table;
 use crate::help_format::{format_help_root, format_help_value_with_path};
+use crate::help_store::topic_address;
 use crate::store_context::{is_register_path, register_store_path, StoreContext};
+use structfs_core_store::mount_store::HELP_RESERVED;
 
 pub use crate::help_format::format_help;
 
@@ -500,14 +502,35 @@ fn cmd_registers<F: StoreFactory>(ctx: &mut StoreContext<F>) -> CommandResult {
     }
 }
 
+/// Where `help {arg}` reads, without the leading `/`: `ctx/help/{arg}`,
+/// except that an argument starting on a help lens (`meta`, `search`)
+/// names a topic when one is it or contains it (`search/x/child` under the
+/// topic `search/x`) and is then read at that topic's address
+/// ([`topic_address`]); otherwise it reads the lens.
+fn help_topic_path<F: StoreFactory>(arg: &str, ctx: &mut StoreContext<F>) -> String {
+    let first = arg.split('/').next().unwrap_or_default();
+    if HELP_RESERVED.contains(&first) {
+        if let Ok(Some(Value::Map(topics))) = ctx.read(&path!("ctx/help")) {
+            let topic = topics
+                .keys()
+                .filter(|t| arg == t.as_str() || arg.starts_with(&format!("{t}/")))
+                .max_by_key(|t| t.len());
+            if let Some(topic) = topic {
+                let address = topic_address(topic);
+                return format!("{}{}", &address[1..], &arg[topic.len()..]);
+            }
+        }
+    }
+    format!("ctx/help/{arg}")
+}
+
 fn cmd_help<F: StoreFactory>(args: &str, ctx: &mut StoreContext<F>) -> CommandResult {
     // Build the help path: /ctx/help or /ctx/help/<topic>
     let help_path = if args.is_empty() {
         "ctx/help".to_string()
     } else {
         // Support both "help http" and "help /ctx/http" styles
-        let topic = args.trim_start_matches('/');
-        format!("ctx/help/{}", topic)
+        help_topic_path(args.trim_start_matches('/'), ctx)
     };
 
     let path = match Path::parse(&help_path) {
@@ -818,6 +841,53 @@ mod tests {
         assert!(output.contains("System Primitives"), "{output}");
         let missing = display_of(execute("help nothing/here", &mut ctx));
         assert!(missing.contains("No help found"), "{missing}");
+    }
+
+    /// Topics whose path starts on a help lens (`meta`, `search`) are
+    /// linked, searched and opened at their spelled address, which reaches
+    /// their docs; the lenses still answer everything else.
+    #[test]
+    fn help_reaches_topics_under_lens_names() {
+        let mut ctx = StoreContext::new();
+        for name in ["search/x", "meta/data"] {
+            ctx.mount(name, MountConfig::Repl).unwrap();
+        }
+        let root = strip_ansi_codes(&display_of(execute("help", &mut ctx)));
+        for name in ["search/x", "meta/data"] {
+            let address = crate::help_store::topic_address(name);
+            assert_ne!(address, format!("/ctx/help/{name}"));
+            assert!(root.contains(&format!("(read {address})")), "{root}");
+            let linked = capture_of(execute(&format!("read {address}"), &mut ctx));
+            assert_eq!(
+                linked.get(&path!("title")),
+                Some(&Value::from("REPL Documentation")),
+                "{name}"
+            );
+            let shown = display_of(execute(&format!("help {name}"), &mut ctx));
+            assert!(shown.contains("REPL Documentation"), "{name}: {shown}");
+            let child = display_of(execute(&format!("help {name}/paths"), &mut ctx));
+            assert!(child.contains("relative"), "{name}: {child}");
+        }
+        // Search results link the docs too.
+        let found = capture_of(execute("help search/REPL", &mut ctx));
+        let Some(Value::Array(results)) = found.get(&path!("results")) else {
+            panic!("search results: {found:?}");
+        };
+        for result in results {
+            let Some(Value::String(at)) = result.get(&path!("path")) else {
+                panic!("result path: {result:?}");
+            };
+            let docs = capture_of(execute(&format!("read {at}"), &mut ctx));
+            assert_eq!(
+                docs.get(&path!("title")),
+                Some(&Value::from("REPL Documentation")),
+                "{at}"
+            );
+        }
+        assert!(results.len() >= 3, "{results:?}");
+        // The meta lens still answers.
+        let meta = capture_of(execute("help meta", &mut ctx));
+        assert!(matches!(meta, Value::Map(map) if map.contains_key("search/x")));
     }
 
     #[test]
