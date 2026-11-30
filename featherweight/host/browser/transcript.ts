@@ -15,7 +15,11 @@
 //
 // Every line is canonical JSON — keys sorted recursively in UTF-8 byte
 // order, as the native runtime's BTreeMap-backed serde renders them —
-// so the same answers make the same bytes on either host.
+// so the same answers make the same bytes on either host. A stretch of
+// identical operations is one repeat line (spec 12, *Repeated
+// Operations*), decided by the native rule (`RunEncoder`) and expanded as
+// natively: line indexes stay physical, operation counts (`until`,
+// `remaining`) count every operation a repeat line stands for.
 //
 // Numeric fidelity: found values that are integers beyond 2^53 (the
 // nanosecond clock) are preserved through JSON.parse source access and
@@ -79,9 +83,182 @@ export interface TranscriptEntry {
   payload?: { parsed: unknown };
 }
 
-/// A line of a transcript: an operation, or a class record (a descriptor
-/// pinned for a mount, meta-lens.ts) — not an operation, but a line.
-export type TranscriptLine = TranscriptEntry | ClassRecord;
+/// A repeat line (spec 12, *Repeated Operations*): the `count` operations
+/// that follow, each identical to the operation `period` before it — a run
+/// of a repeating cycle of `period` operations, in one line. Every
+/// operation it stands for has the repeat line's index.
+export interface RepeatLine {
+  op: "repeat";
+  period: number;
+  count: number;
+}
+
+/// A line of a transcript: an operation, a class record (a descriptor
+/// pinned for a mount, meta-lens.ts) or a repeat line — the last two not
+/// operations, but lines.
+export type TranscriptLine = TranscriptEntry | ClassRecord | RepeatLine;
+
+/// The longest cycle a repeat line may name (and the recorders detect).
+export const MAX_REPEAT_PERIOD = 64;
+/// The most operations one repeat line may stand for, as readers accept it.
+export const MAX_REPEAT_COUNT = Number.MAX_SAFE_INTEGER;
+/// The most operations a recorder puts in one repeat line (the native
+/// `RECORDED_REPEAT_LIMIT`): a full line ends, and the next operation
+/// opens another.
+export const RECORDED_REPEAT_LIMIT = 4096;
+
+const isRepeatLine = (line: { op: string }): boolean => line.op === "repeat";
+
+/// An integer field as both line formats parse it (a number, or RawJson
+/// past 2^53), or undefined.
+const integerOf = (value: unknown): number | undefined => {
+  if (typeof value === "number") return Number.isSafeInteger(value) ? value : undefined;
+  if (value instanceof RawJson && /^\d+$/.test(value.text)) {
+    const n = Number(value.text);
+    return Number.isSafeInteger(n) ? n : undefined;
+  }
+  return undefined;
+};
+
+/// A repeat line's period and count, when both are in range.
+const repeatOf = (line: unknown): { period: number; count: number } | undefined => {
+  const { period, count } = line as Record<string, unknown>;
+  const p = integerOf(period);
+  const c = integerOf(count);
+  if (p === undefined || c === undefined) return undefined;
+  if (p < 1 || p > MAX_REPEAT_PERIOD || c < 1 || c > MAX_REPEAT_COUNT) return undefined;
+  return { period: p, count: c };
+};
+
+const malformedRepeat = (line: number): Error =>
+  new StoreError(status.OTHER, `malformed repeat line at line ${line}`);
+
+/// One stretch of a transcript's operations: a single entry, or a repeat
+/// line's `count` operations, the `j`th answered by `cycle[j % period]`.
+interface Segment {
+  line: number;
+  cycle: readonly TranscriptEntry[];
+  count: number;
+}
+
+/// A transcript's lines as operation segments, class records set aside
+/// (each with the number of operations before it) — what replay, seek
+/// horizons and preamble profiles count. A repeat line out of range, or
+/// naming more operations than precede it, is refused.
+function segmentsOf(lines: readonly TranscriptLine[]): {
+  segments: Segment[];
+  pins: { before: number; pin: ClassRecord }[];
+} {
+  const segments: Segment[] = [];
+  const pins: { before: number; pin: ClassRecord }[] = [];
+  // The latest operations (expanded), as repeat lines name them.
+  const recent: TranscriptEntry[] = [];
+  let operations = 0;
+  const remember = (entry: TranscriptEntry): void => {
+    recent.push(entry);
+    if (recent.length > MAX_REPEAT_PERIOD) recent.shift();
+  };
+  lines.forEach((line, index) => {
+    if ((line.op as string) === "class") {
+      pins.push({ before: operations, pin: line as ClassRecord });
+    } else if (isRepeatLine(line)) {
+      const repeat = repeatOf(line);
+      if (repeat === undefined || repeat.period > recent.length) throw malformedRepeat(index);
+      const cycle = recent.slice(recent.length - repeat.period);
+      for (let j = Math.max(0, repeat.count - MAX_REPEAT_PERIOD); j < repeat.count; j += 1) {
+        remember(cycle[j % repeat.period] as TranscriptEntry);
+      }
+      segments.push({ line: index, cycle, count: repeat.count });
+      operations += repeat.count;
+    } else {
+      const entry = line as TranscriptEntry;
+      remember(entry);
+      segments.push({ line: index, cycle: [entry], count: 1 });
+      operations += 1;
+    }
+  });
+  return { segments, pins };
+}
+
+/// Cut segments after `until` operations (inside a repeat line, if the
+/// horizon falls there).
+function cutSegments(segments: readonly Segment[], until: number): Segment[] {
+  const cut: Segment[] = [];
+  let operations = 0;
+  for (const segment of segments) {
+    if (operations >= until) break;
+    const count = Math.min(segment.count, until - operations);
+    cut.push(count === segment.count ? segment : { ...segment, count });
+    operations += count;
+  }
+  return cut;
+}
+
+/// A transcript's operations, its repeat lines expanded, each with the
+/// line index it occupies (class records skipped) — the native
+/// `transcript::operations`. Malformed repeat lines are refused at the
+/// call; the expansion is lazy, so a hostile count costs only as many
+/// operations as the caller takes (bound what you take from an untrusted
+/// transcript).
+export function operations(
+  lines: readonly TranscriptLine[],
+): IterableIterator<{ line: number; entry: TranscriptEntry }> {
+  const { segments } = segmentsOf(lines);
+  return (function* () {
+    for (const { line, cycle, count } of segments) {
+      for (let j = 0; j < count; j += 1) yield { line, entry: cycle[j % cycle.length] as TranscriptEntry };
+    }
+  })();
+}
+
+/// The recorders' run detection (spec 12, *Repeated Operations*; the
+/// native `RunEncoder`, decision for decision): for each operation as it is
+/// recorded, whether it is its own line, starts a repeat line, or joins the
+/// one in progress — from the operations recorded so far alone. Operations
+/// compare by their tagged Value JSON (StructFS Value v1 equality: a float
+/// is never an integer, -0.0 is not 0.0, bytes are not an array). A run of
+/// period `k` starts at the first operation with `streak[k-1] > k` (two
+/// whole cycles written, the third begun), the smallest such `k`; it goes
+/// on while operations equal the one `k` before, and ends at the first
+/// that does not, at a class record, or at `RECORDED_REPEAT_LIMIT`
+/// operations.
+class RunEncoder {
+  private readonly recent: (string | undefined)[] = [];
+  private readonly streak: number[] = new Array<number>(MAX_REPEAT_PERIOD).fill(0);
+  run: RepeatLine | undefined;
+
+  /// Count `entry`: "join" (the run in progress grew), "start" (a new run
+  /// of `period`), or "plain"; any run it ended has been dropped from
+  /// `run` (the caller's line was already in place).
+  step(entry: TranscriptEntry): { kind: "join" } | { kind: "plain" } | { kind: "start"; period: number } {
+    let key: string | undefined;
+    try {
+      key = encodeValueJson(entry);
+    } catch {
+      key = undefined;
+    }
+    const len = this.recent.length;
+    for (let k = 1; k <= MAX_REPEAT_PERIOD; k += 1) {
+      const same = key !== undefined && k <= len && this.recent[len - k] === key;
+      this.streak[k - 1] = same ? Math.min((this.streak[k - 1] as number) + 1, MAX_REPEAT_PERIOD + 1) : 0;
+    }
+    this.recent.push(key);
+    if (this.recent.length > MAX_REPEAT_PERIOD) this.recent.shift();
+    const run = this.run;
+    if (run !== undefined && (this.streak[run.period - 1] as number) > 0) {
+      run.count += 1;
+      // A full repeat line is done (natively, written at once): the next
+      // operation opens another.
+      if (run.count >= RECORDED_REPEAT_LIMIT) this.run = undefined;
+      return { kind: "join" };
+    }
+    this.run = undefined;
+    for (let k = 1; k <= MAX_REPEAT_PERIOD; k += 1) {
+      if ((this.streak[k - 1] as number) > k) return { kind: "start", period: k };
+    }
+    return { kind: "plain" };
+  }
+}
 
 /// How recorded lines are written: plain spec 12 interchange lines (the
 /// committed fixtures' form) or tagged Value JSON lines (`fw --record`'s
@@ -208,13 +385,16 @@ export function fromJsonl(text: string): TranscriptEntry[] {
 /// Execute live, keeping every boundary answer — refusals included.
 /// A store wrapper: same interface in, transcript out.
 export class RecordingStore implements HostStore {
-  /// Every line: operations, and the class records before them (which,
-  /// as `fromJsonl` reads them, are lines with `op: "class"`).
+  /// Every line: operations, the class records before them (which, as
+  /// `fromJsonl` reads them, are lines with `op: "class"`), and repeat
+  /// lines (`op: "repeat"`; the one in progress grows in place).
   readonly entries: TranscriptEntry[] = [];
   private readonly inner: HostStore;
   private readonly lens: MetaLens | undefined;
   private readonly recordEffects: boolean;
   private readonly format: LineFormat;
+  private readonly encoder = new RunEncoder();
+  private last: number | undefined;
 
   constructor(inner: HostStore, options: RecordingOptions = {}) {
     this.inner = inner;
@@ -223,10 +403,33 @@ export class RecordingStore implements HostStore {
     this.format = options.format ?? "spec12";
   }
 
-  /// The index the next operation will occupy — what a session-log
-  /// entry links to.
+  /// The index the next line will occupy.
   position(): number {
     return this.entries.length;
+  }
+
+  /// The line the most recent operation occupies — what its session-log
+  /// entry links to (a repeat line, for every operation it stands for);
+  /// undefined for an operation outside the recording (an observation).
+  linked(): number | undefined {
+    return this.last;
+  }
+
+  /// Record one operation's line, or count it into a repeat line.
+  private push(entry: TranscriptEntry): void {
+    const step = this.encoder.step(entry);
+    if (step.kind === "join") {
+      this.last = this.entries.length - 1;
+      return;
+    }
+    if (step.kind === "start") {
+      const run: RepeatLine = { op: "repeat", period: step.period, count: 1 };
+      this.encoder.run = run;
+      this.entries.push(run as unknown as TranscriptEntry);
+    } else {
+      this.entries.push(entry);
+    }
+    this.last = this.entries.length - 1;
   }
 
   jsonl(): string {
@@ -246,10 +449,14 @@ export class RecordingStore implements HostStore {
   private flushPins(): void {
     if (this.lens === undefined) return;
     const pins: TranscriptLine[] = this.lens.takePending();
+    if (pins.length === 0) return;
+    // A class record ends the repeat line in progress.
+    this.encoder.run = undefined;
     this.entries.push(...(pins as TranscriptEntry[]));
   }
 
   read(path: string): StoreValue | undefined {
+    this.last = undefined;
     if (this.classify(path) === "observation") {
       // Outside the recording: served live, recorded or replayed.
       this.flushPins();
@@ -258,7 +465,7 @@ export class RecordingStore implements HostStore {
     try {
       const value = this.inner.read(path);
       this.flushPins();
-      this.entries.push({
+      this.push({
         op: "read",
         path,
         answer:
@@ -269,7 +476,7 @@ export class RecordingStore implements HostStore {
       return value;
     } catch (error) {
       this.flushPins();
-      this.entries.push({
+      this.push({
         op: "read",
         path,
         answer: { failed: toTranscriptError(error) },
@@ -279,6 +486,7 @@ export class RecordingStore implements HostStore {
   }
 
   write(path: string, value: StoreValue): string {
+    this.last = undefined;
     const cls = this.classify(path);
     if (cls === "observation") {
       this.flushPins();
@@ -293,11 +501,11 @@ export class RecordingStore implements HostStore {
     try {
       const resultPath = this.inner.write(path, value);
       this.flushPins();
-      this.entries.push(keep({ op: "write", path, answer: { wrote: resultPath } }));
+      this.push(keep({ op: "write", path, answer: { wrote: resultPath } }));
       return resultPath;
     } catch (error) {
       this.flushPins();
-      this.entries.push(keep({ op: "write", path, answer: { failed: toTranscriptError(error) } }));
+      this.push(keep({ op: "write", path, answer: { failed: toTranscriptError(error) } }));
       throw error;
     }
   }
@@ -306,7 +514,7 @@ export class RecordingStore implements HostStore {
   /// (a payload the boundary decoder rejected): the refusal is the
   /// answer, and there is no payload to digest.
   recordRefusal(op: "read" | "write", path: string, error: unknown): void {
-    this.entries.push({ op, path, answer: { failed: toTranscriptError(error) } });
+    this.push({ op, path, answer: { failed: toTranscriptError(error) } });
   }
 }
 
@@ -314,8 +522,9 @@ export class RecordingStore implements HostStore {
 /// what the live sources must be fast-forwarded past before handoff so
 /// the continuation draws exactly what a straight run would have.
 export interface PreambleProfile {
-  /// splitmix64 words the prefix drew from `iso/random`.
-  entropyWords: number;
+  /// splitmix64 words the prefix drew from `iso/random` — exact past 2^53,
+  /// saturating like the native u64 count.
+  entropyWords: bigint;
   /// Virtual-clock ticks (1ms each) the prefix consumed from `iso/time` —
   /// exact past 2^53 (a long virtual wait), saturating like the native
   /// u64 count.
@@ -332,18 +541,33 @@ const MAX_ENTROPY_BYTES = 1 << 20;
 /// `iso/time/after/{ms}` consumes `ms` ticks. Refusals and absences
 /// consumed nothing.
 export function preambleProfile(
-  entries: readonly TranscriptEntry[],
+  entries: readonly TranscriptLine[],
+  until = Infinity,
 ): PreambleProfile {
-  const profile: PreambleProfile = { entropyWords: 0, clockTicks: 0n };
+  const profile: PreambleProfile = { entropyWords: 0n, clockTicks: 0n };
   // Each answer counts at most what a found answer can have consumed
   // (1 MiB of entropy, a MAX_AFTER_MS wait) — the native bounds — so a
-  // hostile transcript can neither overflow the count nor make the
-  // fast-forward spin. A number that does not parse counts nothing.
+  // hostile transcript cannot overflow the count (and the fast-forward is
+  // a jump, so no count makes it spin). A number that does not parse
+  // counts nothing. The prefix is `until` operations (a repeat line's
+  // cycle entry answering every `period`th of its operations).
   const tick = (by: bigint): void => {
     const sum = profile.clockTicks + by;
     profile.clockTicks = sum > U64_MAX ? U64_MAX : sum;
   };
-  for (const entry of entries) {
+  // Exact, and saturating like the native u64 count.
+  const draw = (by: bigint): void => {
+    const sum = profile.entropyWords + by;
+    profile.entropyWords = sum > U64_MAX ? U64_MAX : sum;
+  };
+  const answered: { entry: TranscriptEntry; times: number }[] = [];
+  for (const { cycle, count } of cutSegments(segmentsOf(entries).segments, until)) {
+    cycle.forEach((entry, r) => {
+      const times = Math.floor(count / cycle.length) + (r < count % cycle.length ? 1 : 0);
+      if (times > 0) answered.push({ entry, times });
+    });
+  }
+  for (const { entry, times } of answered) {
     if (entry.op !== "read") continue;
     if (typeof entry.answer !== "object" || !("found" in entry.answer)) {
       continue;
@@ -357,20 +581,20 @@ export function preambleProfile(
           ? undefined
           : 0n;
     if (section === "random") {
-      if (argument === undefined && leaf === "uuid") profile.entropyWords += 2;
-      else if (argument === undefined && leaf === "int") profile.entropyWords += 1;
+      if (argument === undefined && leaf === "uuid") draw(2n * BigInt(times));
+      else if (argument === undefined && leaf === "int") draw(BigInt(times));
       else if (leaf === "bytes" && count !== undefined) {
         const n = count > BigInt(MAX_ENTROPY_BYTES) ? MAX_ENTROPY_BYTES : Number(count);
-        profile.entropyWords += Math.ceil(n / 8);
+        draw(BigInt(Math.ceil(n / 8)) * BigInt(times));
       }
     } else if (section === "time") {
       if (
         argument === undefined &&
         (leaf === "now" || leaf === "now_unix_ns" || leaf === "monotonic")
       ) {
-        tick(1n);
+        tick(BigInt(times));
       } else if (leaf === "after" && count !== undefined) {
-        tick(count > MAX_AFTER_MS ? MAX_AFTER_MS : count);
+        tick((count > MAX_AFTER_MS ? MAX_AFTER_MS : count) * BigInt(times));
       }
     }
   }
@@ -413,39 +637,50 @@ export interface ReplayOptions {
 /// verdict. With `live` set, exhausting the (possibly truncated)
 /// transcript hands off to live execution instead.
 export class ReplayingStore implements HostStore {
-  private cursor = 0;
+  /// Operations consumed, and where: the segment, and how many of its
+  /// operations.
+  private consumed = 0;
+  private segment = 0;
+  private within = 0;
+  /// The line the most recent operation consumed, if it consumed one.
+  private last: number | undefined;
+  /// The line of the last operation the replay had — what running out
+  /// reports.
+  private lastConsumed: number | undefined;
   private diverged: string | undefined;
   private readonly shuttingDown: (() => boolean) | undefined;
   private readonly onEffect: ReplayOptions["onEffect"];
-  private readonly entries: readonly TranscriptEntry[];
-  /// Each operation's line index in the transcript, as natively: class
-  /// records occupy lines too, so indexes reported and linked are lines.
-  private readonly lines: readonly number[];
+  /// The operations, as single entries and repeat lines, each at its line
+  /// index in the transcript, as natively: class records and repeat lines
+  /// occupy lines too, so indexes reported and linked are lines.
+  private readonly segments: readonly Segment[];
+  private readonly total: number;
   private readonly live: HostStore | undefined;
   private readonly witness: ReplayOptions["witness"];
   private readonly onHandoff: ReplayOptions["onHandoff"];
   private handed = false;
 
-  constructor(entries: readonly TranscriptEntry[], options: ReplayOptions = {}) {
+  constructor(entries: readonly TranscriptLine[], options: ReplayOptions = {}) {
     // Class records (`op: "class"`, spec 12) pin descriptors for wired
     // mounts: they are adopted into the lens (so a seek's handoff judges
     // re-armed watches by what was recorded) and skipped as operations (a
-    // seek's `until` counts operations), but they are lines of the log.
-    const operations: TranscriptEntry[] = [];
-    const lines: number[] = [];
-    const pins: ClassRecord[] = [];
-    entries.forEach((entry, line) => {
-      if ((entry.op as string) !== "class") {
-        operations.push(entry);
-        lines.push(line);
-      } else if (operations.length < (options.until ?? Infinity)) {
-        pins.push(entry as unknown as ClassRecord);
-      }
-    });
-    for (const pin of pins) options.lens?.adopt(pin);
-    const until = options.until ?? operations.length;
-    this.entries = operations.slice(0, until);
-    this.lines = lines.slice(0, until);
+    // seek's `until` counts operations — every one a repeat line stands
+    // for), but they are lines of the log.
+    const until = options.until ?? Infinity;
+    const { segments, pins } = segmentsOf(entries);
+    this.segments = cutSegments(segments, until);
+    this.total = this.segments.reduce((sum, segment) => sum + segment.count, 0);
+    // A horizon past the transcript's end names a state the recording does
+    // not hold: refused, never handed off early (as natively).
+    if (options.until !== undefined && this.total < options.until) {
+      throw new StoreError(
+        status.CONFLICT,
+        `cannot seek to operation ${options.until}: the transcript holds only ` +
+          `${this.total} operations`,
+        { kind: "conflict" },
+      );
+    }
+    for (const { before, pin } of pins) if (before < until) options.lens?.adopt(pin);
     this.live = options.live;
     this.witness = options.witness;
     this.onHandoff = options.onHandoff;
@@ -458,35 +693,45 @@ export class ReplayingStore implements HostStore {
       // target is a resumable mount, shown the prefix and reconciled at
       // the handoff (spec 12, *Seek*; the network: net-resume.ts).
       const resumable = options.resumable ?? (() => false);
-      const peerWrite = this.entries.findIndex(
-        (entry) => entry.op === "write" && !entry.path.startsWith("iso/") && !resumable(entry.path),
-      );
-      if (peerWrite >= 0) {
-        throw new StoreError(
-          status.CONFLICT,
-          `cannot seek past entry ${this.lines[peerWrite]}: the prefix writes to ` +
-            `'${this.entries[peerWrite]?.path}', an effect the live world ` +
-            `will not hold — seek before it, or replay the whole run`,
+      for (const { line, cycle } of this.segments) {
+        const entry = cycle.find(
+          (entry) => entry.op === "write" && !entry.path.startsWith("iso/") && !resumable(entry.path),
         );
+        if (entry !== undefined) {
+          throw new StoreError(
+            status.CONFLICT,
+            `cannot seek past entry ${line}: the prefix writes to ` +
+              `'${entry.path}', an effect the live world ` +
+              `will not hold — seek before it, or replay the whole run`,
+          );
+        }
       }
     }
   }
 
   /// Whether the seek reached its horizon and operations now run live.
   handedOff(): boolean {
-    return this.live !== undefined && this.cursor >= this.entries.length;
+    return this.live !== undefined && this.consumed >= this.total;
   }
 
-  /// Entries the replay has not consumed — a replayed run that exits
-  /// with entries remaining stopped short of the recorded one.
+  /// Operations the replay has not consumed — a replayed run that exits
+  /// with operations remaining stopped short of the recorded one.
   remaining(): number {
-    return this.entries.length - this.cursor;
+    return this.total - this.consumed;
   }
 
-  /// The line the next operation will consume — what a session-log entry
-  /// links to (past the end, the line after the last operation).
+  /// The line the next operation will consume (past the end, the line
+  /// after the last operation).
   position(): number {
-    return this.lines[this.cursor] ?? (this.lines[this.lines.length - 1] ?? -1) + 1;
+    const segments = this.segments;
+    return segments[this.segment]?.line ?? (segments[segments.length - 1]?.line ?? -1) + 1;
+  }
+
+  /// The line the most recent operation consumed — what its session-log
+  /// entry links to (a repeat line, for every operation it stands for);
+  /// undefined when it consumed none (the transcript had run out).
+  linked(): number | undefined {
+    return this.last;
   }
 
   /// The run's first divergence, once it left its transcript: the run
@@ -503,11 +748,12 @@ export class ReplayingStore implements HostStore {
   }
 
   private next(op: "read" | "write", path: string): TranscriptEntry {
+    this.last = undefined;
     if (this.diverged !== undefined) {
       throw new StoreError(status.CONFLICT, this.diverged, { kind: "conflict" });
     }
-    const entry = this.entries[this.cursor];
-    if (entry === undefined) {
+    const segment = this.segments[this.segment];
+    if (segment === undefined) {
       // The recorded run was shut down here: a block asking on after a
       // shutdown was requested is answered as the live run would be —
       // cancelled, and nothing diverged.
@@ -518,15 +764,25 @@ export class ReplayingStore implements HostStore {
           { kind: "cancelled" },
         );
       }
-      const last = this.lines[this.cursor - 1];
+      const last = this.lastConsumed;
       const after = last === undefined ? "before any entry" : `after entry ${last}`;
       throw this.diverge(
         `replay diverged: the transcript ran out ${after}, at ${op} ${path} — the ` +
           `replayed run asked more of the world than the recorded one did`,
       );
     }
-    const index = this.lines[this.cursor];
-    this.cursor += 1;
+    // A repeat line answers its operations in turn, every one at its
+    // line; it is consumed with the last of them.
+    const entry = segment.cycle[this.within % segment.cycle.length] as TranscriptEntry;
+    const index = segment.line;
+    this.consumed += 1;
+    this.within += 1;
+    if (this.within >= segment.count) {
+      this.segment += 1;
+      this.within = 0;
+    }
+    this.last = index;
+    this.lastConsumed = index;
     if (entry.op !== op || entry.path !== path) {
       throw this.diverge(
         `replay diverged at entry ${index}: the transcript recorded ` +

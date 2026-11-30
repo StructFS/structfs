@@ -26,7 +26,7 @@ import { BrowserNetwork } from "../net-grant.ts";
 import { WorkerHost } from "../worker-host.ts";
 import { instantiate } from "../structfs-host.ts";
 import { RecordingStore } from "../transcript.ts";
-import { opsJson, PARITY_OPS, recordParity } from "./parity.ts";
+import { opsJson, PARITY_OPS, parityJsonl, recordParity } from "./parity.ts";
 
 const wasm = await readFile(
   new URL("./fixtures/transcript-probe.wasm", import.meta.url),
@@ -82,7 +82,7 @@ for (const [name, text] of [
   ["js-recorded.jsonl", recording.jsonl()],
   ["net-js-recorded.jsonl", network.transcript() ?? ""],
   ["console-js-recorded.jsonl", consoleProbe.transcript() ?? ""],
-  ["iso-parity.jsonl", parity.jsonl()],
+  ["iso-parity.jsonl", parityJsonl(parity)],
   ["iso-parity-ops.json", opsJson(PARITY_OPS)],
 ] as const) {
   for (const out of [

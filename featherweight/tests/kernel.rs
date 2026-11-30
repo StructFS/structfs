@@ -736,14 +736,26 @@ async fn one_wasm_thread_serves_many_connections_and_the_console_without_spinnin
 /// The negative control: the same kernel told to poll instead of park
 /// (`config/spin`) serves the same clients — and breaks the no-spin bound,
 /// so the bound measures something.
+///
+/// Its recording does not grow with its spinning (spec 12, *Repeated
+/// Operations*): an idle round of the loop asks the same questions and is
+/// answered the same, so the rounds between two events are one repeat
+/// line, and the transcript's lines are bounded by what happened — the
+/// session log's operations that found something — however long it spun.
+/// The recording replays operation for operation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_kernel_that_never_parks_breaks_the_spin_bound() {
     let dir = guest_dir();
     let stdio = ScriptedStdio::terminal(24, 80);
-    let harness = Harness::new(TranscriptMode::Off, Some(stdio.clone()));
+    let provider = memory_transcripts();
+    let harness = Harness::new(
+        TranscriptMode::Record(provider.clone()),
+        Some(stdio.clone()),
+    );
     let port = free_port();
     let started = Instant::now();
-    let assembly = harness.start(&assembly(r#", "spin": true"#), &grant(port), dir.path());
+    let spin = r#", "spin": true"#;
+    let assembly = harness.start(&assembly(spin), &grant(port), dir.path());
     console_shows(&stdio, "kernel: spinning", 1).await;
     let clients: Vec<_> = (0..4)
         .map(|i| tokio::spawn(short_client(port, i)))
@@ -751,20 +763,93 @@ async fn a_kernel_that_never_parks_breaks_the_spin_bound() {
     for client in clients {
         client.await.unwrap();
     }
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Spinning idle, well past the clients.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ops(&session(&harness.session).await).drains < 400 {
+        assert!(Instant::now() < deadline, "the kernel stopped spinning");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assembly.shutdown(Duration::from_secs(5)).await;
     let elapsed = started.elapsed();
     assert_eq!(assembly.public_cell().exit_code(), 0);
-    let ops = ops(&session(&harness.session).await);
+    let entries = session(&harness.session).await;
+    let ops = ops(&entries);
     let broken = spin_bound(&ops, 4, elapsed).expect_err("a spinning kernel passed the bound");
     eprintln!("spinning: {broken}");
+
+    // What the spinning cost the recording.
+    let log = featherweight_runtime::transcript::read_log(&provider("kernel/kernel").unwrap())
+        .await
+        .unwrap();
+    let operations: Vec<(u64, Value)> = featherweight_runtime::transcript::operations(&log)
+        .unwrap()
+        .collect();
+    let repeats: Vec<&Value> = log
+        .iter()
+        .filter(|line| featherweight_runtime::transcript::is_repeat_record(line))
+        .collect();
+    let drains = operations
+        .iter()
+        .filter(|(_, op)| op.get(&at("path")) == Some(&Value::from("iso/server/requests/pending")))
+        .count();
+    // What happened: connections accepted and reads that took bytes.
+    let events = (ops.accepted + ops.rx_found) as usize;
+    eprintln!(
+        "spinning transcript: {} lines ({} repeat lines) for {} operations, {drains} drains; \
+         {events} events, in {elapsed:?}",
+        log.len(),
+        repeats.len(),
+        operations.len()
+    );
+    assert_eq!(
+        operations.len() as u64,
+        ops.total,
+        "an operation per witness"
+    );
+    // Each witness links the line its operation occupies — a repeat line
+    // for every operation it stands for.
+    let linked: Vec<Option<u64>> = entries
+        .iter()
+        .filter(|e| e.block == "kernel/kernel")
+        .map(|e| e.entry)
+        .collect();
+    let lines: Vec<Option<u64>> = operations.iter().map(|(line, _)| Some(*line)).collect();
+    assert_eq!(linked, lines);
+    assert!(drains >= 400, "{drains} drains: the kernel did not spin");
+    assert!(!repeats.is_empty());
+    // Each event breaks the idle cycle once: the operations serving it, two
+    // rounds of the loop written out again, and a repeat line — a bound in
+    // events, with none of the drains in it.
+    assert!(
+        log.len() <= 16 * events + 64,
+        "{} lines for {events} events",
+        log.len()
+    );
+    assert!(
+        log.len() * 10 < operations.len(),
+        "{} lines for {} operations",
+        log.len(),
+        operations.len()
+    );
+    // Every operation of the recorded run, in a fraction of the lines.
+    let replayed = replay_with(provider, dir.path(), spin).await.unwrap();
+    assert_eq!(replayed, timeline(&entries));
 }
 
 /// Run the assembly to its end with `$net` unmounted and no console: the
 /// transcript is the world. The kernel's timeline, or its failure.
 async fn replay(provider: Arc<TranscriptProvider>, dir: &FsPath) -> Result<Vec<String>, String> {
+    replay_with(provider, dir, r#", "sndbuf": 4096"#).await
+}
+
+/// [`replay`], the kernel configured with `extra` config fields.
+async fn replay_with(
+    provider: Arc<TranscriptProvider>,
+    dir: &FsPath,
+    extra: &str,
+) -> Result<Vec<String>, String> {
     let harness = Harness::new(TranscriptMode::Replay(provider), None);
-    let def = AssemblyDef::from_str(&assembly(r#", "sndbuf": 4096"#)).unwrap();
+    let def = AssemblyDef::from_str(&assembly(extra)).unwrap();
     let assembly = harness
         .runtime()
         .instantiate(
@@ -917,12 +1002,12 @@ async fn a_replay_of_a_tampered_recording_fails() {
 }
 
 /// The seek horizon just before the first operation on `path`, counted in
-/// operation entries (class records occupy no index).
+/// operations (class records occupy none; a repeat line stands for its
+/// count).
 fn horizon_at(entries: &[Value], path: &str) -> u64 {
-    entries
-        .iter()
-        .filter(|entry| entry.get(&at("op")) != Some(&Value::from("class")))
-        .position(|entry| entry.get(&at("path")) == Some(&Value::from(path)))
+    featherweight_runtime::transcript::operations(entries)
+        .unwrap()
+        .position(|(_, entry)| entry.get(&at("path")) == Some(&Value::from(path)))
         .unwrap() as u64
 }
 

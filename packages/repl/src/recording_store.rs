@@ -14,9 +14,12 @@
 //!
 //! A session entry's `entry` is the line index of its operation in its
 //! block's transcript: `read /rec/<block>/entries/<entry>` is that
-//! operation. A transcript's lines are its operations and its class
+//! operation. A transcript's lines are its operations, its class
 //! records (`{"op": "class", ...}`, the descriptors a recording pinned —
-//! Isotope spec 12), so line indexes count both.
+//! Isotope spec 12), and its repeat lines (`{"op": "repeat", "period": k,
+//! "count": m}`: `m` operations, each identical to the one `k` before it —
+//! a polling loop's idle rounds, in one line), so line indexes count all
+//! three; every operation a repeat line stands for links that line.
 //!
 //! Directory and log names are map keys, so a name that is not a path
 //! component — `fw-demo`, the scope `fw run` records the demo under — is
@@ -146,7 +149,10 @@ impl RecordingStore {
                 "A recorded run, read-only: the session timeline at 'session', \
                  each block's transcript at its assembly-scoped key (names that \
                  are not path components are spelled by PathComponent::encode). \
-                 Read a log's len for its length; page it with entries/from/{n}."
+                 Read a log's len for its length; page it with entries/from/{n}. \
+                 A transcript line {\"op\": \"repeat\", \"period\": k, \"count\": m} \
+                 stands for m operations, each the one k before it; every one of \
+                 them links that line."
                     .into(),
             ),
         })
@@ -385,6 +391,45 @@ mod tests {
         let mut store = RecordingStore::open(dir.path()).unwrap();
         check_read_consistency(&mut store, &path!(""), 8);
         check_read_consistency(&mut store, &path!("docs"), 2);
+    }
+
+    /// A polling block's transcript: a session witness of an operation a
+    /// repeat line stands for links the repeat line, which reads as itself.
+    #[test]
+    fn a_repeat_line_reads_where_its_operations_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let drain = "{\"answer\":{\"found\":{\"parsed\":[]}},\"op\":\"read\",\
+                     \"path\":\"iso/server/requests/pending\"}";
+        std::fs::write(
+            dir.path().join("poller.transcript.jsonl"),
+            format!("{drain}\n{drain}\n{{\"count\":5,\"op\":\"repeat\",\"period\":1}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("session.jsonl"),
+            "{\"seq\":4,\"block\":\"poller\",\"op\":\"read\",\
+             \"path\":\"iso/server/requests/pending\",\"outcome\":\"found\",\"entry\":2}\n",
+        )
+        .unwrap();
+        let mut store = RecordingStore::open(dir.path()).unwrap();
+        let Some(Value::Map(witness)) = read(&mut store, &path!("session/entries/0")) else {
+            panic!("a session entry");
+        };
+        let entry = match witness.get("entry") {
+            Some(Value::Integer(n)) => *n as u64,
+            Some(Value::Unsigned(n)) => *n,
+            other => panic!("{other:?}"),
+        };
+        let linked = Path::parse(&format!("poller/entries/{entry}")).unwrap();
+        let Some(Value::Map(line)) = read(&mut store, &linked) else {
+            panic!("the linked line");
+        };
+        assert_eq!(line.get("op"), Some(&Value::from("repeat")));
+        assert!(matches!(
+            line.get("count"),
+            Some(Value::Integer(5) | Value::Unsigned(5))
+        ));
+        check_read_consistency(&mut store, &path!(""), 4);
     }
 
     #[test]

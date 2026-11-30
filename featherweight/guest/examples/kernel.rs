@@ -32,7 +32,10 @@
 //! 250), `config/sndbuf` (a send buffer asked of each accepted
 //! connection), and `config/spin` — a deliberately broken scheduler that
 //! never parks, polling the mailbox, the lens and the console in a loop
-//! (the negative control of the tests' no-spin bound). Its store serves
+//! (the negative control of the tests' no-spin bound; its idle rounds ask
+//! and are answered alike, so a recording keeps them as repeat lines and
+//! stays proportional to events — spec 12, *Repeated Operations*). Its
+//! store serves
 //! `stats` (the counters, read-only), and `marks`: a write there is a
 //! submit, answered with the `marks/{n}` it opened, which reads back.
 //!

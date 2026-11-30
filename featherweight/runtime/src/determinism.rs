@@ -161,9 +161,9 @@ impl IsoSources {
     pub(crate) fn fast_forward(&self, words: u64, ticks: u64) {
         if let Some(state) = &self.entropy {
             let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
-            for _ in 0..words {
-                splitmix64(&mut state);
-            }
+            // splitmix64 advances its state by one fixed increment per
+            // word, so `words` draws are one jump, however many.
+            *state = crate::hash::splitmix64_skip(*state, words);
         }
         if let Some(clock) = &self.clock {
             clock.advance(i64::try_from(ticks).unwrap_or(i64::MAX));

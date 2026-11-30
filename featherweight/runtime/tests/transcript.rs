@@ -572,12 +572,14 @@ fn jsonl_provider(file: std::path::PathBuf) -> Arc<TranscriptProvider> {
 
 /// Instantiate the probe guest from the committed artifact under `mode`.
 async fn run_probe(mode: TranscriptMode, determinism: Determinism) -> BlockView {
+    run_guest("transcript-probe.wasm", mode, determinism).await
+}
+
+/// Instantiate a committed guest artifact as `cross-host/probe` under
+/// `mode`.
+async fn run_guest(artifact: &str, mode: TranscriptMode, determinism: Determinism) -> BlockView {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        fixtures_dir().join("transcript-probe.wasm"),
-        dir.path().join("probe.wasm"),
-    )
-    .unwrap();
+    std::fs::copy(fixtures_dir().join(artifact), dir.path().join("probe.wasm")).unwrap();
     let runtime = Runtime::new(
         config()
             .with_transcripts(mode)
@@ -987,6 +989,115 @@ async fn a_seek_past_a_sleep_and_entropy_continues_the_straight_run() {
     assert_eq!(straight, sought.lock().unwrap().clone());
 }
 
+/// A block polling its mailbox between seeded draws records each idle
+/// stretch as a repeat line (spec 12, *Repeated Operations*) — the last one
+/// written as its run ends — and the recording replays, links its session
+/// witnesses to the lines, and seeks into the middle of a repeat line to
+/// continue the same seeded run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_polling_block_records_repeat_lines_that_replay_and_seek() {
+    struct Poller {
+        seen: Seen,
+    }
+    impl NativeBlock for Poller {
+        fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+            let ask = |ns: &mut Namespace, at: &str| -> Result<(), Error> {
+                let answer = ns.read(&structfs_core_store::Path::parse(at).unwrap())?;
+                self.seen.lock().unwrap().push(format!(
+                    "{at}: {:?}",
+                    answer.and_then(|r| r.as_value().cloned())
+                ));
+                Ok(())
+            };
+            ask(ns, "iso/random/uuid")?;
+            for _ in 0..10 {
+                ask(ns, "iso/server/requests/pending")?;
+                ask(ns, "iso/shutdown/requested")?;
+            }
+            ask(ns, "iso/random/uuid")?;
+            for _ in 0..10 {
+                ask(ns, "iso/server/requests/pending")?;
+            }
+            ask(ns, "iso/random/int")
+        }
+    }
+    let run = |mode: TranscriptMode, seen: Seen, session: Option<HostStore>| async move {
+        let mut config = config()
+            .with_transcripts(mode)
+            .with_determinism(Determinism::Seeded { seed: 7 });
+        if let Some(session) = session {
+            config = config.with_session_log(session);
+        }
+        let runtime = runtime_with(
+            config,
+            "probe",
+            Arc::new(move || Box::new(Poller { seen: seen.clone() }) as Box<dyn NativeBlock>),
+        );
+        let cell = run_assembly(&runtime, UNWIRED).await;
+        assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    };
+    let (transcripts, provider) = shared_transcripts();
+    let straight: Seen = Arc::default();
+    let session = session_store();
+    run(
+        TranscriptMode::Record(provider.clone()),
+        straight.clone(),
+        Some(session.clone()),
+    )
+    .await;
+    let straight = straight.lock().unwrap().clone();
+    assert_eq!(straight.len(), 33);
+
+    let key = transcripts.lock().unwrap().keys().next().unwrap().clone();
+    let lines = featherweight_runtime::transcript::read_log(&provider(&key).unwrap())
+        .await
+        .unwrap();
+    let repeats = lines
+        .iter()
+        .filter(|line| featherweight_runtime::transcript::is_repeat_record(line))
+        .count();
+    // uuid, two rounds, a repeat line of the other eight; uuid, two
+    // drains, a repeat line of the other eight; int.
+    assert_eq!((lines.len(), repeats), (11, 2), "{lines:?}");
+    let ops: Vec<_> = featherweight_runtime::transcript::operations(&lines)
+        .unwrap()
+        .collect();
+    assert_eq!(ops.len(), 33);
+    let witnessed: Vec<Option<u64>> = session_entries(&session)
+        .await
+        .iter()
+        .map(|entry| entry.entry)
+        .collect();
+    let occupied: Vec<Option<u64>> = ops.iter().map(|(line, _)| Some(*line)).collect();
+    assert_eq!(witnessed, occupied);
+
+    let replayed: Seen = Arc::default();
+    run(
+        TranscriptMode::Replay(provider.clone()),
+        replayed.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(*replayed.lock().unwrap(), straight);
+
+    // Inside the first repeat line, and inside the trailing one: the
+    // prefix replays, the rest — the draws past it included — runs live
+    // off fast-forwarded sources, and is the straight run.
+    for horizon in [9, 30] {
+        let sought: Seen = Arc::default();
+        run(
+            TranscriptMode::Seek {
+                provider: provider.clone(),
+                to: Arc::new(move |_| Some(horizon)),
+            },
+            sought.clone(),
+            None,
+        )
+        .await;
+        assert_eq!(*sought.lock().unwrap(), straight, "horizon {horizon}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_seek_hands_off_where_the_transcript_ends() {
     let (_transcripts, provider) = shared_transcripts();
@@ -1285,6 +1396,184 @@ async fn the_seeded_fixture_is_byte_reproducible() {
 async fn regenerate_seeded_fixture() {
     record_seeded_probe(fixtures_dir().join("seeded-recorded.jsonl")).await;
     mirror_fixture("seeded-recorded.jsonl");
+}
+
+/// The polling probe, recorded seeded to `file`.
+async fn record_poll_probe(file: std::path::PathBuf) {
+    let _ = std::fs::remove_file(&file);
+    let cell = run_guest(
+        "poll-probe.wasm",
+        TranscriptMode::Record(fixture_provider(file)),
+        Determinism::Seeded { seed: 42 },
+    )
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+}
+
+/// A polling guest's seeded recording is its committed repeat lines, byte
+/// for byte (the browser host's tests hold its own recording of the same
+/// run to the same bytes): its idle stretches — one operation repeated, a
+/// two-operation cycle, identical writes — are one line each, the last
+/// written as the run ends. The fixture replays, and a seek into the
+/// middle of each repeat line hands off and finishes the run live.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_polling_fixture_is_byte_reproducible_and_replays() {
+    let out = tempfile::tempdir().unwrap();
+    let fresh = out.path().join("poll.jsonl");
+    record_poll_probe(fresh.clone()).await;
+    let committed = fixtures_dir().join("poll-recorded.jsonl");
+    let text = std::fs::read_to_string(&committed).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&fresh).unwrap(),
+        text,
+        "the polling run drifted from the committed fixture"
+    );
+    let repeats: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("\"op\":\"repeat\""))
+        .collect();
+    assert_eq!(
+        repeats,
+        [
+            // The drains, and the first round's drain with them.
+            "{\"count\":9,\"op\":\"repeat\",\"period\":1}",
+            "{\"count\":8,\"op\":\"repeat\",\"period\":2}",
+            "{\"count\":2,\"op\":\"repeat\",\"period\":1}",
+            "{\"count\":3,\"op\":\"repeat\",\"period\":1}",
+        ]
+    );
+    // 1 + 10 + 12 + 4 + 1 + 5 operations in 15 lines.
+    let lines = featherweight_runtime::transcript::read_log(&host_store(
+        LogStore::open(Spec12File(committed.clone())).unwrap(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(lines.len(), 15);
+    assert_eq!(
+        featherweight_runtime::transcript::operations(&lines)
+            .unwrap()
+            .count(),
+        33
+    );
+
+    let seeded = Determinism::Seeded { seed: 42 };
+    let cell = run_guest(
+        "poll-probe.wasm",
+        TranscriptMode::Replay(jsonl_provider(committed.clone())),
+        seeded.clone(),
+    )
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // Inside each repeat line.
+    for horizon in [5, 17, 26, 31] {
+        let cell = run_guest(
+            "poll-probe.wasm",
+            TranscriptMode::Seek {
+                provider: jsonl_provider(committed.clone()),
+                to: Arc::new(move |_| Some(horizon)),
+            },
+            seeded.clone(),
+        )
+        .await;
+        assert_eq!(
+            cell.state(),
+            BlockState::Stopped,
+            "horizon {horizon}: {:?}",
+            cell.last_error()
+        );
+    }
+}
+
+/// The cycling block's reads: a start, 4201 operations cycling
+/// `iso/x`/`iso/y`/`iso/z`, an end — every one absent.
+fn cycling_reads() -> Vec<String> {
+    let mut reads = vec!["iso/start".to_string()];
+    reads.extend((0..4201).map(|i| format!("iso/{}", ["x", "y", "z"][i % 3])));
+    reads.push("iso/end".to_string());
+    reads
+}
+
+/// Run the cycling block under `mode`; the answers it saw.
+async fn run_cycling(mode: TranscriptMode) -> BlockView {
+    struct Cycling;
+    impl NativeBlock for Cycling {
+        fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+            for at in cycling_reads() {
+                if ns
+                    .read(&structfs_core_store::Path::parse(&at).unwrap())?
+                    .is_some()
+                {
+                    return Err(Error::conflict(format!("{at} was present")));
+                }
+            }
+            Ok(())
+        }
+    }
+    let runtime = runtime_with(
+        config().with_transcripts(mode),
+        "probe",
+        Arc::new(|| Box::new(Cycling) as Box<dyn NativeBlock>),
+    );
+    run_assembly(&runtime, UNWIRED).await
+}
+
+/// A period-3 cycle that crosses the recorder's 4096-operation limit in
+/// mid-phase: seven plain lines, a full repeat line, a second one of the
+/// remaining 99, the end — the committed `repeat-cap.jsonl`, which the
+/// browser host's `repeat.test.ts` records to the same bytes. It replays,
+/// and a seek into the second repeat line finishes live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cycle_across_the_repeat_limit_matches_the_fixture() {
+    let out = tempfile::tempdir().unwrap();
+    let fresh = out.path().join("cap.jsonl");
+    let cell = run_cycling(TranscriptMode::Record(fixture_provider(fresh.clone()))).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let committed = fixtures_dir().join("repeat-cap.jsonl");
+    let text = std::fs::read_to_string(&committed).unwrap();
+    assert_eq!(std::fs::read_to_string(&fresh).unwrap(), text);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 10);
+    assert_eq!(lines[7], "{\"count\":4096,\"op\":\"repeat\",\"period\":3}");
+    assert_eq!(lines[8], "{\"count\":99,\"op\":\"repeat\",\"period\":3}");
+
+    let cell = run_cycling(TranscriptMode::Replay(fixture_provider(committed.clone()))).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // Past 7 + 4096: inside the second repeat line.
+    let cell = run_cycling(TranscriptMode::Seek {
+        provider: fixture_provider(committed),
+        to: Arc::new(|_| Some(4150)),
+    })
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+}
+
+/// Regenerates `repeat-cap.jsonl` (the cycling block's recording):
+///
+///   cargo test -p featherweight-runtime --test transcript -- --ignored regenerate_repeat_cap
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "regenerates committed fixtures; run by hand"]
+async fn regenerate_repeat_cap_fixture() {
+    let file = fixtures_dir().join("repeat-cap.jsonl");
+    let _ = std::fs::remove_file(&file);
+    let cell = run_cycling(TranscriptMode::Record(fixture_provider(file))).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    mirror_fixture("repeat-cap.jsonl");
+}
+
+/// Regenerates the polling probe's artifact and its seeded cross-host
+/// fixture. Run by hand when the probe or the run-length rules change:
+///
+///   cargo test -p featherweight-runtime --test transcript -- --ignored regenerate_poll
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "regenerates committed fixtures; run by hand"]
+async fn regenerate_poll_fixture() {
+    let fixtures = fixtures_dir();
+    let wasm = wat::parse_file(fixtures.join("poll-probe.wat")).unwrap();
+    std::fs::write(fixtures.join("poll-probe.wasm"), &wasm).unwrap();
+    record_poll_probe(fixtures.join("poll-recorded.jsonl")).await;
+    for name in ["poll-probe.wat", "poll-probe.wasm", "poll-recorded.jsonl"] {
+        mirror_fixture(name);
+    }
 }
 
 /// Block identity is a function of the assembly's shape, not the run:
