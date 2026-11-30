@@ -71,7 +71,9 @@
 //! reserved for [`handles::CancelToken`], which signals rather than reclaims.
 //!
 //! **Error taxonomy.** A caller mistake — a malformed cursor, a zero-sized
-//! page, an unsupported record kind — is `Error::InvalidArgument`.
+//! page, an unsupported record kind — is `Error::InvalidArgument`; a
+//! well-formed cursor that does not fit current state (an `OwnedTail` cursor
+//! before its retained range or past its end) is `Error::Conflict`.
 //! `Overloaded` and `ResourceLimit` mean capacity, and `PermissionDenied`
 //! means authority. None of the three doubles as an argument check.
 

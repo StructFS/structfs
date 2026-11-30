@@ -900,7 +900,9 @@ change observable behaviour.
   `Result<(Self, Self), Error>` (zero capacity is `InvalidArgument`), and
   `DuplexStream::store` takes `self: &Arc<Self>`.
 - **Breaking — one page envelope.** `TailRead` is removed, replaced by
-  `Page<Vec<u8>>`.
+  `Page<Vec<u8>>`. An `OwnedTail` cursor before the retained range or past
+  its end is `Conflict` (it depends on the tail's state); a zero-item page
+  stays `InvalidArgument`.
 - **Breaking — stop verbs.** `close()` requests cleanup without blocking;
   `join(timeout)` waits and reports. `Owner`: `cancel`→`close`,
   `close(t)`→`join(t)`, `join()`→`join_indefinitely()`. `OwnerHandle`:

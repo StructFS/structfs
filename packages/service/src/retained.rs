@@ -21,7 +21,9 @@ struct TailInner {
     gate: Gate,
 }
 /// Bounded event tail with explicit acknowledgement. Full tails reject writes;
-/// there is no silent eviction. Stale/future cursors fail. Finish preserves the
+/// there is no silent eviction. A stale or future cursor (before the first
+/// retained item, or past the next one) is `Conflict`: whether a cursor is in
+/// range depends on the tail's current state. Finish preserves the
 /// readable tail; release/owner close clears it and wakes parked readers.
 ///
 /// Reads return a [`Page`] of item bytes: the items from the requested
@@ -129,16 +131,15 @@ impl OwnedTail {
     pub async fn join(&self, timeout: std::time::Duration) -> crate::CloseReport {
         self.registration.join(timeout).await
     }
-    /// Discard entries strictly before cursor. Cursor must be in the retained range.
+    /// Discard entries strictly before cursor. Cursor must be in the retained
+    /// range (`Conflict` otherwise).
     pub fn acknowledge(&self, cursor: u64) -> Result<(), Error> {
         let mut s = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         if s.released {
             return Err(Error::cancelled("tail released"));
         }
         if cursor < s.first || cursor > s.next {
-            return Err(Error::invalid_argument(
-                "tail cursor outside retained range",
-            ));
+            return Err(outside_retained_range());
         }
         while s.first < cursor {
             let v = s.items.pop_front().unwrap();
@@ -178,9 +179,7 @@ impl OwnedTail {
                 return Some(Err(Error::cancelled("tail released")));
             }
             if cursor < s.first || cursor > s.next {
-                return Some(Err(Error::invalid_argument(
-                    "tail cursor outside retained range",
-                )));
+                return Some(Err(outside_retained_range()));
             }
             if cursor == s.next && !s.done {
                 return None;
@@ -212,4 +211,9 @@ impl OwnedTail {
             result = read => result.map_err(|e| e.into_error("tail read"))?,
         }
     }
+}
+
+/// A well-formed cursor that does not fit the tail's current range.
+fn outside_retained_range() -> Error {
+    Error::conflict("tail cursor outside retained range")
 }
