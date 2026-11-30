@@ -1405,6 +1405,9 @@ change observable behaviour.
   written inside a map value), a `_N_` component could reach a plain key a
   second way, and writing through a spelling inserted a shadowing literal
   key.
+- core-store: `PathTrie::remove` left emptied nodes behind, so overlay
+  mount/unmount and redirect churn grew the route trie for good; it prunes
+  them.
 - path-macro: a literal forwarded to `path!` through a `macro_rules!`
   `$x:expr` fragment was type-checked as a `PathComponent` expression and
   failed to compile; it is validated as a literal.
