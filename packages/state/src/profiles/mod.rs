@@ -238,6 +238,39 @@ impl ProcessRequest {
         }
     }
 }
+/// The schema a write-only control path reads as (CLAUDE.md: write-only
+/// action paths read as their schema): a `write` accepting `accepts`.
+#[cfg(feature = "runtime")]
+fn action_schema(accepts: &str) -> structfs_core_store::Value {
+    use structfs_core_store::Value;
+    let text = |s: &str| Value::String(s.into());
+    Value::Map(std::collections::BTreeMap::from([
+        (
+            "type".into(),
+            Value::Map(std::collections::BTreeMap::from([(
+                "name".into(),
+                text("action"),
+            )])),
+        ),
+        ("method".into(), text("write")),
+        ("accepts".into(), text(accepts)),
+    ]))
+}
+
+/// Serve a read of a host piece: `node` is the value at the path's first
+/// component, and the rest of the path navigates it. `None` reads as absent.
+#[cfg(feature = "runtime")]
+fn read_node(
+    path: &structfs_core_store::Path,
+    node: Option<structfs_core_store::Value>,
+) -> structfs_service::Response {
+    let rest = path.slice(path.len().min(1), path.len());
+    structfs_service::Response::Read(
+        node.and_then(|value| value.get(&rest).cloned())
+            .map(structfs_core_store::Record::parsed),
+    )
+}
+
 #[cfg(feature = "runtime")]
 mod host;
 #[cfg(feature = "runtime")]

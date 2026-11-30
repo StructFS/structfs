@@ -64,6 +64,9 @@ chooses and registers its confined path. It does not implement a universal job q
 | read `result` | absent while pending/running; bounded Bytes when completed; error on failure or release |
 | write `cancel`, Null | idempotent cancellation request |
 | write `release`, Null | idempotent cancellation and retained-result release |
+| read `cancel` or `release` | its action schema (a write accepting Null) |
+
+Any other unlisted path reads as absent.
 
 Phases are pending, running, completed and failed. Completed/failed are terminal;
 a cancellation request need not become a failure if work commits or completes.
@@ -130,7 +133,9 @@ after rendering; revisions may coalesce, but cannot move backwards or change epo
 within that session. A new epoch needs a new presentation session. Processing and
 rendering are independent counters. `status` reports session, accepted, processed,
 rendered and closed. Write `release` requests cleanup. Cleanup revokes input, wakes
-waiters, clears retained events and releases the exclusive surface.
+waiters, clears retained events and releases the exclusive surface. Reading a
+write-only control (`input`, `processed`, `presented`, `release`) returns its
+action schema; any other unlisted path reads as absent.
 
 Renderers and reducers are application-owned. The TypeScript headless model uses
 bigint for sequences/revisions and the same Rust input corpus. Browser embedding

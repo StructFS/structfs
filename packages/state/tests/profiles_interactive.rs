@@ -181,7 +181,32 @@ async fn shared_service_client_preserves_session_acceptance_and_release() {
         .unwrap();
     assert_eq!(session.status().processed, 1);
     assert_eq!(session.status().rendered, Some(token));
-    assert!(client.read(&path!("unknown")).await.is_err());
+    // Unknown paths are absent; write-only controls read as their schema,
+    // navigable beneath, and status navigates.
+    assert!(client.read(&path!("unknown")).await.unwrap().is_none());
+    for (control, accepts) in [
+        (path!("input"), "input-envelope"),
+        (path!("processed"), "sequence"),
+        (path!("presented"), "token"),
+        (path!("release"), "null"),
+    ] {
+        let accepted = client
+            .read(&control.join(&path!("accepts")))
+            .await
+            .unwrap()
+            .unwrap()
+            .into_value(&NoCodec)
+            .unwrap();
+        assert_eq!(accepted, Value::from(accepts), "{control}");
+    }
+    let processed = client
+        .read(&path!("status/processed"))
+        .await
+        .unwrap()
+        .unwrap()
+        .into_value(&NoCodec)
+        .unwrap();
+    assert_eq!(processed, to_value(&1u64).unwrap());
     assert!(client
         .write(&path!("unknown"), Record::parsed(Value::Null))
         .await

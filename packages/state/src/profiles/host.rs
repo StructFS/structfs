@@ -275,8 +275,18 @@ impl Service for Session {
             }),
             op => {
                 let result = c.ensure_active().and_then(|()| match op {
-                    Operation::Read(p) if p.to_string() == "status" => {
-                        to_value(&self.status()).map(|v| Response::Read(Some(Record::parsed(v))))
+                    // `status` navigates; the write-only controls read as
+                    // their schema; anything else is absent.
+                    Operation::Read(p) => {
+                        let node = match p.iter().next() {
+                            Some("status") => Some(to_value(&self.status())?),
+                            Some("input") => Some(super::action_schema("input-envelope")),
+                            Some("processed") => Some(super::action_schema("sequence")),
+                            Some("presented") => Some(super::action_schema("token")),
+                            Some("release") => Some(super::action_schema("null")),
+                            _ => None,
+                        };
+                        Ok(super::read_node(&p, node))
                     }
                     Operation::Write(p, r) => {
                         let value = r.into_value(&NoCodec)?;

@@ -43,6 +43,32 @@ async fn cancel_is_not_completion_close_retains_noncooperative_charge() {
     assert!(operation.result().is_err());
 }
 #[tokio::test]
+async fn controls_read_as_their_schema_and_unknown_paths_are_absent() {
+    use structfs_core_store::{path, NoCodec, Path, Value};
+    use structfs_service::{CallContext, Operation, Response, Service};
+    let supervisor = CleanupSupervisor::new(1).unwrap();
+    let owner = supervisor.owner(Default::default()).unwrap();
+    let operation =
+        OperationHandle::start(&owner.handle(), "one".into(), 4, |_| async { Ok(vec![]) }).unwrap();
+    let read = |p: Path| {
+        let response = operation.call(CallContext::default(), Operation::Read(p));
+        async move {
+            match response.await.unwrap() {
+                Response::Read(record) => record.map(|r| r.into_value(&NoCodec).unwrap()),
+                _ => panic!("read answered with a write"),
+            }
+        }
+    };
+    for control in [path!("cancel"), path!("release")] {
+        let accepts = read(control.join(&path!("accepts"))).await;
+        assert_eq!(accepts, Some(Value::from("null")), "{control}");
+    }
+    assert_eq!(read(path!("unknown")).await, None);
+    assert!(read(path!("status/cancel_requested")).await.is_some());
+    operation.close();
+    assert!(owner.join(Duration::from_secs(1)).await.is_quiescent());
+}
+#[tokio::test]
 async fn bounded_result_and_terminal_failure_are_repeatable() {
     let supervisor = CleanupSupervisor::new(1).unwrap();
     let owner = supervisor.owner(Default::default()).unwrap();

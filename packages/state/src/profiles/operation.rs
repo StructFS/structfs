@@ -165,12 +165,19 @@ impl OperationHandle {
 impl Service for OperationHandle {
     fn call(&self, c: CallContext, op: Operation) -> DetachedFuture<Response> {
         let result = c.ensure_active().and_then(|()| match op {
-            Operation::Read(p) if p.to_string() == "status" => {
-                to_value(&self.status()).map(|v| Response::Read(Some(Record::parsed(v))))
-            }
             Operation::Read(p) if p.to_string() == "result" => self
                 .result()
                 .map(|v| Response::Read(v.map(|b| Record::parsed(Value::Bytes(b))))),
+            // `status` navigates; the write-only controls read as their
+            // schema; anything else is absent.
+            Operation::Read(p) => {
+                let node = match p.iter().next() {
+                    Some("status") => Some(to_value(&self.status())?),
+                    Some("cancel" | "release") => Some(super::action_schema("null")),
+                    _ => None,
+                };
+                Ok(super::read_node(&p, node))
+            }
             Operation::Write(p, r) => {
                 if r.into_value(&structfs_core_store::NoCodec)? != Value::Null {
                     return Err(Error::invalid_argument("operation control expects null"));

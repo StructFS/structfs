@@ -966,7 +966,11 @@ change observable behaviour.
   `close` (`async`, returns `Result<(), ClientError>`, no `join`).
   `Session::release`→`close`, plus `join(t)`. `OperationHandle::release`→
   `close`, plus `join(t)`; `OperationHandle::cancel` keeps its name (it
-  cancels the operation's work). `Profiled::new`, `OperationHandle::start`
+  cancels the operation's work). Reads of a `Session`'s or
+  `OperationHandle`'s write-only controls (`input`, `processed`,
+  `presented`, `release`; `cancel`, `release`) return their action schema,
+  `status` navigates, and unknown paths read as absent (all were
+  `PermissionDenied`). `Profiled::new`, `OperationHandle::start`
   and `HeadlessHost::open` return `Self`/`Session` instead of `Arc`.
   `State::shared` is the only `State` constructor.
 - **Breaking —** `ResourceKind::Retained` (was `Registration`) charges an
