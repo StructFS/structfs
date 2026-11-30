@@ -34,4 +34,5 @@ featherweight/host/browser/kernel.wasm
 
 # Agent tooling and standalone release-fixture build trees
 .pnpm-store/
+.claude/worktrees/
 tests/**/target/
