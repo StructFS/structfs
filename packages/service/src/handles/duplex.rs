@@ -145,6 +145,7 @@ pub struct StreamReadiness {
     /// closed.
     pub writable_bytes: usize,
     /// The peer finished transmitting and every queued byte has been read.
+    /// Unset after a [`reset`](Self::reset), whose bytes were discarded.
     pub eof: bool,
     /// This end's transmit is closed (by `shutdown_write`, `finish` or a close).
     pub write_closed: bool,
@@ -270,7 +271,8 @@ impl DuplexStream {
             let state = self.rx.state.lock().unwrap_or_else(|e| e.into_inner());
             (
                 state.bytes.len(),
-                state.closed && state.bytes.is_empty(),
+                // A reset discarded the queue: not a graceful end.
+                state.closed && state.bytes.is_empty() && !state.released,
                 state.released,
             )
         };
@@ -342,6 +344,24 @@ impl StreamReadiness {
     }
 }
 
+/// The schema a write-only action path reads as: a `write` accepting
+/// `accepts` (`"bytes"` or `"null"`).
+fn action_schema(accepts: &str) -> Value {
+    let text = |s: &str| Value::String(s.into());
+    Value::Map(std::collections::BTreeMap::from([
+        (
+            "type".into(),
+            Value::Map(std::collections::BTreeMap::from([(
+                "name".into(),
+                text("action"),
+            )])),
+        ),
+        ("method".into(), text("write")),
+        ("accepts".into(), text(accepts)),
+        ("returns".into(), text("void")),
+    ]))
+}
+
 /// Paths relative to an explicitly granted stream handle:
 /// read `rx/{max}` -> Bytes (empty means EOF; `max` is a canonical decimal),
 /// write `tx` -> Bytes; read `ready/{read|write|both}` parks; write Null to
@@ -349,7 +369,9 @@ impl StreamReadiness {
 ///
 /// Reading the root returns the advisory [`StreamReadiness`] snapshot, without
 /// parking, and each of its fields reads back beneath it
-/// (`readable_bytes`, ...). Any other path reads as absent. No transport
+/// (`readable_bytes`, ...). The write-only actions `tx` and `shutdown` read
+/// as their schema (`method: write`, `accepts: bytes` or `null`). Any other
+/// path reads as absent. No transport
 /// creates ambient network authority.
 #[derive(Clone)]
 pub struct StreamStore(Arc<DuplexStream>);
@@ -373,6 +395,14 @@ impl DetachedReader for StreamStore {
                     .ready(*interest != "write", *interest != "read", &cancel)
                     .await?
                     .to_value(),
+                // Write-only actions read as their schema, navigable beneath.
+                [action @ ("tx" | "shutdown"), ..] => {
+                    let accepts = if *action == "tx" { "bytes" } else { "null" };
+                    return Ok(action_schema(accepts)
+                        .get(&path.slice(1, path.len()))
+                        .cloned()
+                        .map(Record::parsed));
+                }
                 // The root and its fields: a non-parking readiness snapshot.
                 _ => {
                     return Ok(stream
@@ -484,8 +514,21 @@ mod tests {
             let at = Path::parse(key).unwrap();
             assert_eq!(read(at).await.unwrap().as_ref(), Some(value));
         }
-        for absent in [path!("nope"), path!("rx"), path!("ready/sideways")] {
+        for absent in [
+            path!("nope"),
+            path!("rx"),
+            path!("ready/sideways"),
+            path!("tx/more"),
+        ] {
             assert_eq!(read(absent).await.unwrap(), None);
+        }
+        // Write-only actions read as their schema.
+        for (action, accepts) in [(path!("tx"), "bytes"), (path!("shutdown"), "null")] {
+            let schema = read(action.clone()).await.unwrap().expect("action schema");
+            assert_eq!(schema.get(&path!("method")), Some(&Value::from("write")));
+            assert_eq!(schema.get(&path!("accepts")), Some(&Value::from(accepts)));
+            let field = action.join(&path!("accepts"));
+            assert_eq!(read(field).await.unwrap(), Some(Value::from(accepts)));
         }
         // One spelling per read size.
         for size in ["05", "007", "x"] {
@@ -515,8 +558,11 @@ mod tests {
         assert!(matches!(a.try_write(b"x"), Err(Error::Cancelled { .. })));
         assert_eq!(b.try_read(4).unwrap().unwrap(), b"c");
         assert_eq!(b.try_read(4).unwrap().unwrap(), b"", "EOF");
+        assert!(b.readiness().eof);
         a.close();
-        assert!(b.readiness().reset);
+        let r = b.readiness();
+        assert!(r.reset && r.closed, "{r:?}");
+        assert!(!r.eof, "a reset is not a graceful end: {r:?}");
         assert!(matches!(b.try_read(1), Err(Error::Cancelled { .. })));
     }
 

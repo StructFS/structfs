@@ -892,8 +892,10 @@ change observable behaviour.
   `StreamReadiness` key `released`→`closed`; it gains a `reset` field (the
   receive side was torn down and queued bytes lost) and is
   `#[non_exhaustive]`, and its value — what a `StreamStore` read of the
-  readiness snapshot answers — carries a `reset` key. A `StreamStore` root reads the
-  readiness snapshot and unknown paths read as absent (were `NotFound`);
+  readiness snapshot answers — carries a `reset` key; `eof` stays unset
+  after a reset. A `StreamStore` root reads the readiness snapshot, its
+  write-only `tx` and `shutdown` read as their action schema, and unknown
+  paths read as absent (were `NotFound`);
   `rx/{max}` takes a canonical decimal. `DuplexStream::pair` returns
   `Result<(Self, Self), Error>` (zero capacity is `InvalidArgument`), and
   `DuplexStream::store` takes `self: &Arc<Self>`.
