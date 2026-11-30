@@ -1484,6 +1484,82 @@ async fn the_polling_fixture_is_byte_reproducible_and_replays() {
     }
 }
 
+/// The cycling block's reads: a start, 4201 operations cycling
+/// `iso/x`/`iso/y`/`iso/z`, an end — every one absent.
+fn cycling_reads() -> Vec<String> {
+    let mut reads = vec!["iso/start".to_string()];
+    reads.extend((0..4201).map(|i| format!("iso/{}", ["x", "y", "z"][i % 3])));
+    reads.push("iso/end".to_string());
+    reads
+}
+
+/// Run the cycling block under `mode`; the answers it saw.
+async fn run_cycling(mode: TranscriptMode) -> BlockView {
+    struct Cycling;
+    impl NativeBlock for Cycling {
+        fn run(&mut self, ns: &mut Namespace) -> Result<(), Error> {
+            for at in cycling_reads() {
+                if ns
+                    .read(&structfs_core_store::Path::parse(&at).unwrap())?
+                    .is_some()
+                {
+                    return Err(Error::conflict(format!("{at} was present")));
+                }
+            }
+            Ok(())
+        }
+    }
+    let runtime = runtime_with(
+        config().with_transcripts(mode),
+        "probe",
+        Arc::new(|| Box::new(Cycling) as Box<dyn NativeBlock>),
+    );
+    run_assembly(&runtime, UNWIRED).await
+}
+
+/// A period-3 cycle that crosses the recorder's 4096-operation limit in
+/// mid-phase: seven plain lines, a full repeat line, a second one of the
+/// remaining 99, the end — the committed `repeat-cap.jsonl`, which the
+/// browser host's `repeat.test.ts` records to the same bytes. It replays,
+/// and a seek into the second repeat line finishes live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cycle_across_the_repeat_limit_matches_the_fixture() {
+    let out = tempfile::tempdir().unwrap();
+    let fresh = out.path().join("cap.jsonl");
+    let cell = run_cycling(TranscriptMode::Record(fixture_provider(fresh.clone()))).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let committed = fixtures_dir().join("repeat-cap.jsonl");
+    let text = std::fs::read_to_string(&committed).unwrap();
+    assert_eq!(std::fs::read_to_string(&fresh).unwrap(), text);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 10);
+    assert_eq!(lines[7], "{\"count\":4096,\"op\":\"repeat\",\"period\":3}");
+    assert_eq!(lines[8], "{\"count\":99,\"op\":\"repeat\",\"period\":3}");
+
+    let cell = run_cycling(TranscriptMode::Replay(fixture_provider(committed.clone()))).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // Past 7 + 4096: inside the second repeat line.
+    let cell = run_cycling(TranscriptMode::Seek {
+        provider: fixture_provider(committed),
+        to: Arc::new(|_| Some(4150)),
+    })
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+}
+
+/// Regenerates `repeat-cap.jsonl` (the cycling block's recording):
+///
+///   cargo test -p featherweight-runtime --test transcript -- --ignored regenerate_repeat_cap
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "regenerates committed fixtures; run by hand"]
+async fn regenerate_repeat_cap_fixture() {
+    let file = fixtures_dir().join("repeat-cap.jsonl");
+    let _ = std::fs::remove_file(&file);
+    let cell = run_cycling(TranscriptMode::Record(fixture_provider(file))).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    mirror_fixture("repeat-cap.jsonl");
+}
+
 /// Regenerates the polling probe's artifact and its seeded cross-host
 /// fixture. Run by hand when the probe or the run-length rules change:
 ///

@@ -295,6 +295,40 @@ test("a full repeat line ends at the recorder's limit, and the next operation op
   assert.equal(replay.remaining(), RECORDED_REPEAT_LIMIT + 12);
 });
 
+/// The native `cycling_reads`: a start, 4201 operations cycling
+/// x/y/z, an end — every one absent on the iso surface.
+const cyclingReads = (): string[] => [
+  "iso/start",
+  ...Array.from({ length: 4201 }, (_, i) => `iso/${["x", "y", "z"][i % 3]}`),
+  "iso/end",
+];
+
+test("cross-host: a cycle across the repeat limit, mid-phase, is the committed lines", async () => {
+  const committed = await readFile(new URL("./fixtures/repeat-cap.jsonl", import.meta.url), "utf8");
+  const recording = new RecordingStore(new IsoStore());
+  for (const path of cyclingReads()) assert.equal(recording.read(path), undefined);
+  assert.equal(recording.jsonl(), committed);
+  const lines = committed.trimEnd().split("\n");
+  assert.equal(lines.length, 10);
+  assert.equal(lines[7], repeat(3, RECORDED_REPEAT_LIMIT));
+  assert.equal(lines[8], repeat(3, 99));
+
+  const replay = new ReplayingStore(fromJsonl(committed));
+  for (const path of cyclingReads()) assert.equal(replay.read(path), undefined);
+  assert.equal(replay.remaining(), 0);
+  assert.equal(replay.divergence(), undefined);
+
+  // Past 7 + 4096: inside the second repeat line, then live.
+  const sought = new ReplayingStore(fromJsonl(committed), { until: 4150, live: new IsoStore() });
+  const reads = cyclingReads();
+  reads.forEach((path, i) => {
+    assert.equal(sought.handedOff(), i >= 4150);
+    if (i === 4149) assert.equal(sought.position(), 8);
+    assert.equal(sought.read(path), undefined);
+  });
+  assert.ok(sought.handedOff());
+});
+
 test("operations expand lazily: a hostile count costs what is taken", () => {
   const entry: TranscriptLine = { op: "read", path: "iso/time/now", answer: "absent" };
   const ops = operations([entry, { op: "repeat", period: 1, count: MAX_REPEAT_COUNT }]);
