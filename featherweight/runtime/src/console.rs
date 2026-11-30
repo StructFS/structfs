@@ -745,11 +745,12 @@ impl ConsoleOutput {
         }
     }
 
-    /// Standard error, never parking: queued behind the output written
-    /// before it, so it does not overtake it — while at most
+    /// Standard error, never waiting for room: queued behind the output
+    /// written before it, so it does not overtake it — while at most
     /// [`Self::capacity`] bytes of it wait. Past that (behind a stuck
     /// stdout) it goes straight out, ahead of the queue: out of order, but
-    /// never lost and never piling up unseen.
+    /// never lost and never piling up unseen. That direct write blocks
+    /// as long as the host's stderr does (spec 09: `err` may park).
     pub fn write_err(&self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
