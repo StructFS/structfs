@@ -2,7 +2,7 @@
 
 use collection_literals::btree;
 
-use structfs_core_store::{Error, NoCodec, Path, Reader, Record, Value, Writer};
+use structfs_core_store::{Error, NoCodec, Path, PathComponent, Reader, Record, Value, Writer};
 use structfs_serde_store::to_value;
 
 use crate::broker_common::DOCS_PATH;
@@ -17,7 +17,7 @@ fn http_client_docs() -> Value {
         "title".into() => Value::String("HTTP Client Store".into()),
         "description".into() => Value::String("Direct HTTP client with a base URL. Read = GET, Write = POST, Write null = DELETE. Requests stay below the base URL.".into()),
         "paths".into() => Value::Map(btree! {
-            "read /<path>".into() => Value::String("GET request to base_url/<path>; a JSON body reads as its value, any other body as a string".into()),
+            "read /<path>".into() => Value::String("GET request to base_url/<path>; a JSON body reads as its value, any other body as a string. Each component names one URL segment: spell a name such as items.json by its PathComponent::encode form".into()),
             "write /<path> <json>".into() => Value::String("POST request to base_url/<path>".into()),
             "write /<path> null".into() => Value::String("DELETE request to base_url/<path> (a 404 counts as deleted)".into()),
             "write / <HttpRequest>".into() => Value::String("Execute arbitrary request".into()),
@@ -60,6 +60,24 @@ fn http_client_docs() -> Value {
 ///
 /// Writing `Null` to a path sends `DELETE` (the Null-as-deletion
 /// convention); a `404` answer counts as already deleted.
+///
+/// # Path components
+///
+/// Each store path component addresses one URL segment by name, under the
+/// key-addressing rule: a name that is not a plain component
+/// (`items.json`, `my-resource`) is spelled `PathComponent::encode(name)`
+/// in the store path and sent as the decoded name, percent-encoded as one
+/// segment. A component that is the encoding of no name is
+/// `InvalidArgument`, as is a name of `.` or `..` or one holding a
+/// separator (it would not stay one segment).
+///
+/// ```
+/// use structfs_core_store::{Path, PathComponent};
+///
+/// // GET <base>/files/items.json
+/// let path = Path::parse("files").unwrap().child(PathComponent::encode("items.json"));
+/// # let _ = path;
+/// ```
 ///
 /// # Confinement to the base URL
 ///
@@ -340,7 +358,7 @@ impl<E: BlockingHttpExecutor> HttpClientStore<E> {
 
     /// Perform a GET request and return the response
     pub fn get(&self, path: &Path) -> Result<HttpResponse, crate::Error> {
-        let full_request = self.build_request(HttpRequest::new(Method::GET, path.to_string()))?;
+        let full_request = self.build_request(HttpRequest::new(Method::GET, url_path(path)?))?;
         self.executor.execute(&full_request)
     }
 
@@ -357,6 +375,35 @@ impl<E: BlockingHttpExecutor> HttpClientStore<E> {
         request.body = Some(json_value);
         self.execute(request)
     }
+}
+
+/// The URL path a store path addresses, relative to the base URL.
+///
+/// Each component is the address of one name (`PathComponent::key_of`
+/// inverts `PathComponent::encode`), so `items.json` — not a valid
+/// component — is reached through its encoded spelling and sent as the
+/// segment `items.json`. Each name is percent-encoded as one URL segment;
+/// a name that is `.` or `..`, or holds a `/` or `\`, would not stay one
+/// segment and is refused when the path is resolved (and here, for the
+/// dot names URL encoding would drop).
+fn url_path(path: &Path) -> Result<String, crate::Error> {
+    let mut names = Vec::with_capacity(path.len());
+    for component in path.iter() {
+        let name = PathComponent::key_of(component).ok_or_else(|| crate::Error::InvalidUrl {
+            message: format!("path component '{component}' is the encoding of no name"),
+        })?;
+        if name == "." || name == ".." {
+            return Err(escapes(&path.to_string(), "has a dot segment"));
+        }
+        names.push(name);
+    }
+    let mut url = url::Url::parse("http://segments.invalid/").expect("a valid URL");
+    url.path_segments_mut()
+        .expect("an http URL has path segments")
+        .clear()
+        .extend(names.iter().map(|name| name.as_ref()));
+    let encoded = url.path();
+    Ok(encoded.strip_prefix('/').unwrap_or(encoded).to_owned())
 }
 
 /// Whether a root write is a request specification rather than a body.
@@ -419,7 +466,7 @@ impl<E: BlockingHttpExecutor> Writer for HttpClientStore<E> {
         // Null deletes, per the store convention; a resource that is
         // already gone is deleted.
         if value == Value::Null {
-            let response = self.execute(HttpRequest::new(Method::DELETE, to.to_string()))?;
+            let response = self.execute(HttpRequest::new(Method::DELETE, url_path(to)?))?;
             if !response.is_success() && response.status != 404 {
                 return Err(status_error(to, response));
             }
@@ -441,7 +488,7 @@ impl<E: BlockingHttpExecutor> Writer for HttpClientStore<E> {
                 self.post_value(String::new(), value)?
             }
         } else {
-            self.post_value(to.to_string(), value)?
+            self.post_value(url_path(to)?, value)?
         };
 
         if !response.is_success() {

@@ -481,6 +481,61 @@ fn any_origin_sends_default_headers_only_below_the_base() {
 }
 
 #[test]
+fn encoded_components_address_their_names_as_url_segments() {
+    let mock = MockExecutor::new()
+        .with_default_response(MockExecutor::success_response(serde_json::json!({})));
+    let mut store = client(mock.clone());
+    let named = |names: &[&str]| {
+        names.iter().fold(Path::parse("").unwrap(), |path, name| {
+            path.child(PathComponent::encode(name))
+        })
+    };
+
+    store.read(&named(&["files", "items.json"])).unwrap();
+    store
+        .write(&named(&["my-resource"]), Record::parsed(Value::Integer(1)))
+        .unwrap();
+    store
+        .write(&named(&["a b", "my-resource"]), Record::parsed(Value::Null))
+        .unwrap();
+    let sent: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .map(|request| (request.method, request.path))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (Method::GET, "https://api.test/files/items.json".to_string()),
+            (Method::POST, "https://api.test/my-resource".to_string()),
+            (
+                Method::DELETE,
+                "https://api.test/a%20b/my-resource".to_string()
+            ),
+        ]
+    );
+
+    // A name that would not stay one segment, or a spelling of no name,
+    // is refused before anything is sent.
+    mock.clear_recorded();
+    let no_name = Path::parse("_N_plain").unwrap();
+    for refused in [
+        named(&[".."]),
+        named(&["."]),
+        named(&["a/b"]),
+        named(&["a\\b"]),
+        no_name,
+    ] {
+        let error = store.read(&refused).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidArgument { .. }),
+            "{refused}: {error:?}"
+        );
+    }
+    assert!(mock.recorded_requests().is_empty());
+}
+
+#[test]
 fn base_urls_are_validated() {
     for bad in [
         "ftp://api.test/",

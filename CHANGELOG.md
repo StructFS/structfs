@@ -1016,6 +1016,10 @@ change observable behaviour.
   outside the base. At the root, a map with a `method` or `path` key is a
   request and anything else is POSTed. A Null write sends `DELETE`.
   A read of a non-JSON body returns its text as a string (was Null).
+  Store path components name URL segments by key (`PathComponent::key_of`,
+  percent-encoded): `items.json` is reached through its encoded component
+  (was sent as the literal `_N_…` spelling); a spelling of no name, `.`,
+  `..` or a name holding a separator is `InvalidArgument`.
   Header names ignore case: a request's `authorization` overrides a default
   `Authorization`, and a request naming one header twice in different cases
   is `InvalidArgument` (`Error::DuplicateHeader`) instead of sending either.
