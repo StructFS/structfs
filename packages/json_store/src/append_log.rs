@@ -193,7 +193,7 @@ impl AppendBacking for MemoryAppendBacking {
 /// | `read entries` | The first page | Same as `entries/from/0` |
 /// | `read entries/{n}` | One entry | The entry, or `None` past the end |
 /// | `read entries/{n}/{rest}` | Inside one entry | The entry's value at `rest`, or `None` |
-/// | `read entries/from/{n}` | One page from a cursor | `{items, next, done}` |
+/// | `read entries/from/{n}` | One page from a cursor | `{items, next, done}`; `Conflict` when `n > len` |
 /// | `read entries/from/{n}/{rest}` | Inside a page | The page's value at `rest` (`items/0`, `next`, …) |
 /// | `read entries/{items,next,done}/…` | Inside the first page | As for `entries/from/0/…` |
 /// | `read entries/{x}`, `entries/from/{x}` | Not a canonical index | `InvalidArgument` |
@@ -231,8 +231,9 @@ impl AppendBacking for MemoryAppendBacking {
 /// A log is live: an append can always follow, so **`done` is always
 /// `false`**. A page shorter than the page size (in particular an empty one,
 /// with `next` equal to `len`) means the reader has caught up *for now*. A
-/// cursor past the end is clamped: its page is empty and its `next` is
-/// `len`. Entries never move, so following `next` visits each entry exactly
+/// cursor past the end (`> len`) is `Conflict`, never clamped: it does not
+/// fit this log, and a clamped `next` would move the reader backwards onto
+/// entries it would take for new. Entries never move, so following `next` visits each entry exactly
 /// once however appends interleave with the reads.
 ///
 /// - **Follow** a log by reading `entries/from/{next}` again and again from
@@ -339,13 +340,22 @@ impl<B: AppendBacking> LogStore<B> {
     }
 
     /// One page in the shared `{items, next, done}` wire form: at most
-    /// `page_size` entries from `cursor` (clamped to the end), `next` just
-    /// after them, and `done` false because a live log can always grow.
-    fn page(&self, cursor: u64) -> Value {
+    /// `page_size` entries from `cursor`, `next` just after them, and `done`
+    /// false because a live log can always grow. A cursor past the end
+    /// (`> len`) is `Conflict`: it does not fit this log, and answering
+    /// `next = len` would move the reader backwards.
+    fn page(&self, cursor: u64) -> Result<Value, Error> {
         let len = self.entries.len();
-        let start = usize::try_from(cursor).map_or(len, |cursor| cursor.min(len));
+        let start = usize::try_from(cursor)
+            .ok()
+            .filter(|&start| start <= len)
+            .ok_or_else(|| {
+                Error::conflict(format!(
+                    "log tail cursor {cursor} is past the end of the log ({len} entries)"
+                ))
+            })?;
         let end = start.saturating_add(self.page_size.get()).min(len);
-        Value::Map(
+        Ok(Value::Map(
             [
                 (
                     "items".to_string(),
@@ -355,7 +365,7 @@ impl<B: AppendBacking> LogStore<B> {
                 ("done".to_string(), Value::Bool(false)),
             ]
             .into(),
-        )
+        ))
     }
 
     /// Everything below `entries`: an entry by canonical index, a page by
@@ -369,7 +379,7 @@ impl<B: AppendBacking> LogStore<B> {
             )),
             (Some("from"), Some(cursor)) => {
                 let cursor = parse_index(cursor, "log tail cursor")?;
-                self.page(cursor).read_listing(&below(2), not_a_page_key)
+                self.page(cursor)?.read_listing(&below(2), not_a_page_key)
             }
             (Some(first), _) if first.bytes().all(|b| b.is_ascii_digit()) => {
                 let index = parse_index(first, "log entry index")?;
@@ -378,7 +388,7 @@ impl<B: AppendBacking> LogStore<B> {
                     .and_then(|index| self.entries.get(index));
                 Ok(entry.and_then(|entry| entry.get(&below(1)).cloned()))
             }
-            _ => self.page(0).read_listing(rest, |name| {
+            _ => self.page(0)?.read_listing(rest, |name| {
                 Error::invalid_argument(format!(
                     "log entry index must be a canonical decimal index, or one of \
                      items/next/done: '{name}'"
@@ -614,9 +624,13 @@ mod tests {
         assert_eq!(read(&mut log, "entries/from/0"), Some(page(0..2, 2)));
         assert_eq!(read(&mut log, "entries/from/2"), Some(page(2..4, 4)));
         assert_eq!(read(&mut log, "entries/from/4"), Some(page(4..5, 5)));
-        // Caught up: an empty page whose next is len. Stale cursors clamp.
+        // Caught up: an empty page whose next is len. A cursor past the end
+        // does not fit the log: Conflict, never a clamped next.
         assert_eq!(read(&mut log, "entries/from/5"), Some(page(5..5, 5)));
-        assert_eq!(read(&mut log, "entries/from/99"), Some(page(5..5, 5)));
+        for ahead in ["entries/from/6", "entries/from/99", "entries/from/99/next"] {
+            let err = log.read(&Path::parse(ahead).unwrap()).unwrap_err();
+            assert!(matches!(err, Error::Conflict { .. }), "{ahead}: {err:?}");
+        }
         // `entries` is the first page.
         assert_eq!(read(&mut log, "entries"), Some(page(0..2, 2)));
 
@@ -817,15 +831,16 @@ mod tests {
                 "{huge}: {err:?}"
             );
         }
-        // u64::MAX itself is a valid index and cursor: absent, and clamped.
+        // u64::MAX itself is a valid index and cursor: absent, and past
+        // the end.
         assert!(log
             .read(&path!("entries/18446744073709551615"))
             .unwrap()
             .is_none());
-        assert!(log
-            .read(&path!("entries/from/18446744073709551615"))
-            .unwrap()
-            .is_some());
+        assert!(matches!(
+            log.read(&path!("entries/from/18446744073709551615")),
+            Err(Error::Conflict { .. })
+        ));
 
         // An index past the end is genuinely absent, not an error.
         assert!(log.read(&path!("entries/9")).unwrap().is_none());

@@ -851,7 +851,8 @@ change observable behaviour.
   are `items`, `next` and `done`. Tail pages use the shared page form
   `{items, next, done}` (was `{items, next, status: "open"}`), are bounded by
   the page size (were the whole tail), and `next` is the cursor after the
-  returned items; `done` is always `false` for a live log. `LogStore`
+  returned items; `done` is always `false` for a live log. A cursor past
+  the end is `Conflict` (was clamped to `next = len`). `LogStore`
   rejects appending Null with `InvalidArgument`. The store passes
   `conformance::check_read_consistency`.
 - **Breaking —** `append_log` and `persist` are private modules; every item

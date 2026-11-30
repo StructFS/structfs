@@ -64,7 +64,7 @@ an empty store.
 | `read entries` | The first page | Same as `entries/from/0` |
 | `read entries/{n}` | One entry | The entry, or `None` past the end |
 | `read entries/{n}/{rest}` | Inside one entry | The value at `rest`, or `None` |
-| `read entries/from/{n}` | One page from a cursor | `{items, next, done}` |
+| `read entries/from/{n}` | One page from a cursor | `{items, next, done}`; `Conflict` when `n > len` |
 | `read entries/from/{n}/{rest}` | Inside a page | `items/0`, `next`, `done`, … |
 | `read entries/{x}`, `entries/from/{x}` | `{x}` not a canonical index (`05`, `nope`) | `InvalidArgument` |
 
@@ -90,8 +90,9 @@ means the reader has caught up for now. To follow a log, keep reading from the
 last `next`. To drain one with no concurrent writer, read `entries/from/{next}`
 until `items` is empty; to drain a live log in bounded time, read `len` first
 and stop once `next >= len`. Entries never move, so no entry is skipped or
-repeated however appends interleave. A cursor past the end is clamped to an
-empty page whose `next` is `len`.
+repeated however appends interleave. A cursor equal to `len` reads the empty,
+caught-up page; a cursor past the end (`> len`) is `Conflict`, never clamped,
+so a reader ahead of the log is not moved backwards.
 
 **Writing `Null` to `append` is rejected.** It is the one place in this crate
 where `Null` does not mean deletion: an append-only log has nothing to delete,

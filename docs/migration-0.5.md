@@ -348,6 +348,7 @@ leading UTF-8 BOM is ignored.
 | `entries/from/{n}` → `{items: <whole tail>, next: len, status: "open"}` | `{items: <at most page_size>, next: <after them>, done: false}` |
 | `entries/05` → entry 5 | `InvalidArgument`; use `entries/5` |
 | `entries/from/0/bogus` → `None` | `InvalidArgument` (a page has only `items`, `next`, `done`) |
+| `entries/from/{n}`, `n > len` → empty tail, `next: len` | `Conflict` (the cursor is past the end) |
 
 A consumer that read the whole log at once loops: start at cursor 0, read
 `entries/from/{cursor}`, take `items`, set `cursor = next`, and stop when
