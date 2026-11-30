@@ -223,7 +223,7 @@ impl StoreFactory for CoreReplStoreFactory {
 ///
 /// | Mount type | Confined factory |
 /// |---|---|
-/// | `sys` (including the default `/ctx/sys`) | `SysStore::rooted(root)`: fs inside `root`, empty `env` and `proc/self/env`, read-only `proc/self/cwd` (see `structfs_sys::SysStore::rooted` for what it does not confine: pid, args, exe, clocks, randomness) |
+/// | `sys` (including the default `/ctx/sys`) | `SysStore::rooted(root)`: fs inside `root`, empty `env` and `proc/self/env`, read-only `proc/self/cwd`, empty `proc/self/args`, no `proc/self/exe` (see `structfs_sys::SysStore::rooted` for what it does not confine: pid, clocks, randomness) |
 /// | `local`, `log`, `recording` | `path` is resolved by the rooted fs's own rule ([`structfs_sys::confine_path`]) — relative to `root`, or absolute only inside it — and must stay inside `root` after symlink resolution; anything else, including a path through a dangling symlink (creating through it would write wherever it points), is `PermissionDenied`. A path with a `..` component, or naming the root itself, is refused outright. Recordings never follow symlinks inside the directory. |
 /// | `http`, `httpbroker`, `backgroundhttpbroker`, `network` with `"edge": true` | `PermissionDenied`, unless [`with_network`](Self::with_network) allows them (then unconfined, as in [`CoreReplStoreFactory`]) |
 /// | `memory`, `repl`, `registers`, `network` (in-memory) | unchanged: they hold no host resources |

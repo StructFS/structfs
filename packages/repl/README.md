@@ -74,7 +74,7 @@ let core = ReplCore::with_context(StoreContext::confined(factory));
 
 | Mount type | Under `ConfinedReplStoreFactory` |
 |------------|----------------------------------|
-| `sys` (including `/ctx/sys`) | `SysStore::rooted(root)`: fs inside `root` (reported root-relative), empty `env`/`proc/self/env`, read-only `proc/self/cwd` of `"/"`; pid, args, exe, clocks and randomness are not confined |
+| `sys` (including `/ctx/sys`) | `SysStore::rooted(root)`: fs inside `root` (reported root-relative), empty `env`/`proc/self/env`, read-only `proc/self/cwd` of `"/"`, `proc/self/args` of `[]`, no `proc/self/exe`; pid, clocks and randomness are not confined |
 | `local`, `log`, `recording` | `path` relative to `root`, or absolute inside it; must stay inside after symlink resolution, and `..` is refused (`PermissionDenied`); recordings never follow symlinks |
 | `http`, `httpbroker`, `backgroundhttpbroker`, `network` with `"edge": true` | `PermissionDenied` unless `with_network(true)`; `StoreContext::confined` then also leaves out the default `/ctx/http` and `/ctx/http_sync` |
 | `memory`, `repl`, `registers`, `network` (in-memory) | unchanged |
