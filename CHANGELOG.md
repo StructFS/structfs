@@ -957,9 +957,11 @@ change observable behaviour.
   back (`read version` was `PermissionDenied`), `operations` reads as its
   write schema (was `PermissionDenied`), a handle's reply navigates
   (`outstanding/{id}/status` was `NotFound`), and other unknown paths read
-  as absent (were `PermissionDenied`). Snapshot offsets and change
-  revisions must be canonical decimals (`snapshot/05` is
-  `InvalidArgument`).
+  as absent (were `PermissionDenied`), as does a page kind the handle does
+  not serve (`changes/{n}` on a snapshot handle, `snapshot/{n}` on a watch).
+  Snapshot offsets and change revisions must be canonical decimals
+  (`snapshot/05` is `InvalidArgument`). An empty batch and a zero-item
+  page are `Fault::Invalid` (were `Fault::ResourceLimit`).
 - **Breaking — stop verbs and constructors.** `StateHandle::release`→
   `close` (`async`, returns `Result<(), ClientError>`, no `join`).
   `Session::release`→`close`, plus `join(t)`. `OperationHandle::release`→

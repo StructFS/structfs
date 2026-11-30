@@ -147,6 +147,66 @@ async fn fault_budgets_are_per_principal_and_faults_survive_until_released() {
 }
 
 #[tokio::test]
+async fn malformed_requests_fault_invalid_not_resource_limit() {
+    let (_owner, state) = state(StateLimits::default()).await;
+    let view = state.view(path!(""), true);
+    // An empty batch and a zero-item page are malformed whatever the state
+    // holds: Fault::Invalid, not a capacity limit.
+    let empty = submit(&view, empty_batch()).await;
+    assert!(matches!(
+        fault(&view, &empty).await,
+        Some(Fault::Invalid { .. })
+    ));
+    let zero_page = submit(
+        &view,
+        Request::new(Command::Snapshot {
+            prefix: String::new(),
+            limits: ReadLimits::default().with_page_items(0),
+        }),
+    )
+    .await;
+    assert!(matches!(
+        fault(&view, &zero_page).await,
+        Some(Fault::Invalid { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_page_kind_the_handle_does_not_serve_reads_as_absent() {
+    let (_owner, state) = state(StateLimits::default()).await;
+    let view = state.view(path!(""), true);
+    let snapshot = submit(&view, snapshot()).await;
+    let watch = submit(
+        &view,
+        Request::new(Command::Watch {
+            prefix: String::new(),
+            after: state.token(),
+            limits: ReadLimits::default(),
+        }),
+    )
+    .await;
+    assert!(read(&view, &snapshot.join(&path!("snapshot/0")))
+        .await
+        .is_some());
+    assert!(read(&view, &snapshot.join(&path!("changes/0")))
+        .await
+        .is_none());
+    assert!(read(&view, &watch.join(&path!("snapshot/0")))
+        .await
+        .is_none());
+    // One spelling per cursor still holds on a page kind it does not serve.
+    let err = view
+        .call(
+            CallContext::default(),
+            Operation::Read(watch.join(&path!("snapshot/05"))),
+        )
+        .await
+        .err()
+        .expect("a non-canonical cursor is refused");
+    assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
+}
+
+#[tokio::test]
 async fn many_principals_cannot_grow_faults_past_the_global_cap() {
     let (_owner, state) = state(StateLimits::default().with_handles(4).with_max_faults(8)).await;
     let first_view = state.view(path!(""), true);

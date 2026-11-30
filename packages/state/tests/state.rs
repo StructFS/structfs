@@ -459,7 +459,7 @@ async fn views_cannot_read_or_release_each_others_handles_or_faults() {
     for _ in 0..2 {
         assert!(matches!(
             reply(&raw, &fault).await,
-            Some(Reply::Error(Fault::ResourceLimit { .. }))
+            Some(Reply::Error(Fault::Invalid { .. }))
         ));
     }
     raw.write(&fault, Record::parsed(Value::Null))
@@ -670,7 +670,7 @@ async fn a_noisy_multi_owner_view_cannot_evict_another_views_fault() {
     }
     assert!(matches!(
         reply(&quiet, &kept).await,
-        Some(Reply::Error(Fault::ResourceLimit { .. }))
+        Some(Reply::Error(Fault::Invalid { .. }))
     ));
 }
 
@@ -779,6 +779,6 @@ async fn every_listed_key_reads_back_and_cursors_have_one_spelling() {
     );
     assert_eq!(
         value(&format!("{fault}/value/kind")).await.unwrap(),
-        Some(Value::from("resource_limit"))
+        Some(Value::from("invalid"))
     );
 }
