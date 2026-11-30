@@ -502,7 +502,11 @@ Bytes travel by one of two conventions, chosen by what the resource is:
   with `read(2)` semantics — a read returns at least one byte or an
   empty result exactly at end-of-stream, offsets are caller-held cursors,
   and stale offsets clamp. This is what an `fd_read`/`fd_write` shim maps
-  file descriptors onto.
+  file descriptors onto. The pattern's operation words — `append`, `at`,
+  `closed`, `len` — share a namespace with file names, so a POSIX name
+  spelling one of them cannot be a file or directory beneath a mount
+  served this way: a shim refuses it rather than let `logs/append` reach
+  the store as an append to `logs` (spec 10).
 - **Consuming streams** — connections, pipes, consoles — follow the
   duplex-stream pattern (`docs/patterns/duplex-stream.md`): `rx/{max}`
   takes up to `max` bytes away (empty only at EOF), `tx` sends one whole

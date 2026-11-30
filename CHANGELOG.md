@@ -1536,6 +1536,10 @@ change observable behaviour.
   simulation handles deadlocks in a deterministic order.
 - featherweight-wasi: a write after a huge seek grew the file without bound
   and offset arithmetic could overflow.
+- featherweight-wasi: `path_open` refuses a path segment that is a
+  byte-stream operation word (`append`, `at`, `closed`, `len`;
+  `RESERVED_NAMES`) with `ENOTCAPABLE`. It passed them through, so
+  `logs/append` with create appended to a new file `logs` instead.
 - featherweight site: `build.sh` compiles the TypeScript browser host
   (`npm run build`) and serves its `.js` output; it copied `.mjs` files
   that no longer exist.
