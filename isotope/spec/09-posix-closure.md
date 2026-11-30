@@ -200,7 +200,23 @@ terminal raw and reads bytes as typed.
 - **Restoration.** A Block's hold ends with its run, however it ends
   (returned, failed, shut down, panicked); the last hold ending sets the
   terminal cooked. A host restores it on its own exit, and on a panic
-  that ends the host — not on one a Block's run catches.
+  that ends the host — not on one a Block's run catches. A host process
+  ended by a signal restores it too: the reference CLI (`fw`, on unix)
+  catches SIGHUP, SIGINT, SIGQUIT and SIGTERM — each unless it was
+  started ignoring it (`nohup`, a non-interactive shell's `&`), which it
+  leaves ignored — flushes the Blocks' output for at most a second
+  (a write a Block is still making included),
+  cooks the terminal and then dies of the signal by its default action,
+  so its parent sees it killed by the signal (a shell loop stops on
+  Ctrl-C; SIGQUIT dumps core where cores are on). Only if it outlived
+  that would it exit with the shell's status for the signal, 128 + its
+  number. A run the signal ends another way first (its public Block
+  ending) dies of it too. A SIGHUP may come from a terminal that
+  is gone: its writes fail at once and restoring it is refused, so
+  neither waits on it. The runtime itself keeps no process-wide signal
+  state (size changes are polled, not taken from SIGWINCH); signals are
+  the host process's to own. In raw mode no key sends one (no `ISIG`):
+  they come from outside, or from the terminal hanging up.
 - **Size.** `tty` reads sample the terminal's size; while a read (or
   watch) waits on `size/changed/{rev}` the host polls it. The revision
   counts the changes one live terminal has seen: it starts again at 0 in
