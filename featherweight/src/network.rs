@@ -189,14 +189,10 @@ impl FromStr for ConnectRule {
             .unwrap_or(host);
         let local = match host.split_once('/') {
             // A network lying wholly in loopback or unspecified space.
-            Some((net, prefix)) => {
-                let prefix: u8 = prefix.parse().unwrap_or(0);
-                match net.parse::<IpAddr>() {
-                    Ok(IpAddr::V4(v4)) if v4.octets()[0] == 127 => prefix >= 8,
-                    Ok(ip) if is_local_host(net) => prefix >= if ip.is_ipv4() { 32 } else { 128 },
-                    _ => false,
-                }
-            }
+            Some((net, prefix)) => match (net.parse::<IpAddr>(), prefix.parse::<u8>()) {
+                (Ok(ip), Ok(prefix)) => wholly_local(ip, prefix),
+                _ => false,
+            },
             None => host != "*" && is_local_host(host),
         };
         if local {
@@ -210,6 +206,41 @@ impl FromStr for ConnectRule {
             pattern: pattern.to_string(),
         })
     }
+}
+
+/// Whether every address of the network `ip/prefix` is the host's
+/// loopback or unspecified address, as `AddressClass` classes them: an
+/// IPv6 network inside a range embedding IPv4 (mapped `::ffff:0:0/96`,
+/// compatible `::/96`, NAT64 `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4
+/// `2002::/16`) is judged by the IPv4 network it embeds.
+fn wholly_local(ip: IpAddr, prefix: u8) -> bool {
+    let v4_local = |v4: std::net::Ipv4Addr, prefix: u8| {
+        (v4.octets()[0] == 127 && prefix >= 8) || (v4.is_unspecified() && prefix >= 32)
+    };
+    let v6 = match ip {
+        IpAddr::V4(v4) => return v4_local(v4, prefix),
+        IpAddr::V6(v6) => v6,
+    };
+    if (v6.is_loopback() || v6.is_unspecified()) && prefix >= 128 {
+        return true;
+    }
+    let bits = u128::from(v6);
+    // (range, its prefix, where the embedded IPv4 address starts).
+    const EMBEDDING: [(u128, u8, u8); 5] = [
+        (0xffff_0000_0000, 96, 96),
+        (0, 96, 96),
+        (0x0064_ff9b_u128 << 96, 96, 96),
+        ((0x0064_ff9b_0001_u128) << 80, 48, 96),
+        (0x2002_u128 << 112, 16, 16),
+    ];
+    EMBEDDING.iter().any(|&(range, range_prefix, at)| {
+        let mask = u128::MAX << (128 - u32::from(range_prefix));
+        if prefix < range_prefix || bits & mask != range {
+            return false;
+        }
+        let v4 = std::net::Ipv4Addr::from((bits >> (96 - u32::from(at))) as u32);
+        v4_local(v4, prefix.saturating_sub(at).min(32))
+    })
 }
 
 /// What a block declares it needs of the network, in its assembly
@@ -920,6 +951,14 @@ mod tests {
             "127.0.0.0/8:*",
             "127.1.0.0/16:80",
             "[::1/128]:80",
+            // IPv6 networks embedding IPv4 loopback: mapped, compatible,
+            // NAT64 (well-known and local-use) and 6to4.
+            "[::ffff:127.0.0.0/104]:*",
+            "[::ffff:127.0.0.1/128]:80",
+            "[::127.0.0.0/104]:*",
+            "[64:ff9b::7f00:0/104]:*",
+            "[64:ff9b:1::7f00:0/104]:*",
+            "[2002:7f00::/24]:*",
         ] {
             let message = local.parse::<ConnectRule>().unwrap_err();
             assert!(message.contains("never reachable"), "{local}: {message}");
@@ -931,6 +970,12 @@ mod tests {
             "0.0.0.0/0:443",
             "*.example.com:443",
             "169.254.169.254:80",
+            // Embedding ranges wider than the loopback they contain.
+            "[::ffff:0:0/96]:443",
+            "[::ffff:126.0.0.0/103]:443",
+            "[64:ff9b:1::/48]:443",
+            "[2002::/16]:443",
+            "[::/96]:443",
         ] {
             assert!(rule.parse::<ConnectRule>().is_ok(), "{rule}");
         }
