@@ -5,6 +5,7 @@
 //!
 //! Supports both direct store mounts and redirects (path aliases) with cycle detection.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::path_trie::PathTrie;
@@ -59,6 +60,11 @@ pub(crate) enum RouteTarget {
 /// `read_children_page` all reach the mounted store with the prefix
 /// stripped, so names-only discovery is served by the store that owns the
 /// data rather than projected from a full read above the routing layer.
+/// Where routes lie beneath a path, `read_children` merges the routed
+/// store's own names with the routes' (see below), still without reading
+/// values, except when every name the store lists is a canonical id: an
+/// array cannot be told from a map by names alone, so that listing is
+/// projected from `read`. `read_children_page` pages that merged list.
 ///
 /// # Routes are listed
 ///
@@ -481,6 +487,63 @@ impl OverlayStore {
             Err(_) => matches!(route.store.read(&route.suffix), Ok(Some(_))),
         }
     }
+
+    /// `read_children(from)` when routes lie beneath `from`: the names
+    /// `read(from)` would list, built from the routed store's own
+    /// `read_children` and the routes' presence, without reading values.
+    ///
+    /// A listing whose names are all canonical ids may be an array, which
+    /// `read` keeps whole (no routes are merged into it) or replaces
+    /// (when a route beneath is present); names alone cannot tell it from
+    /// a map, so that case is projected from `read`.
+    fn merged_children(
+        &mut self,
+        from: &Path,
+        resolution: &Resolution,
+        routes: BTreeSet<String>,
+    ) -> Result<Option<Vec<String>>, Error> {
+        let stores_below = !self.mounted_children(resolution).is_empty();
+        let at_mount_point = resolution.at_mount_point();
+        let names = match self.route(resolution) {
+            Some(route) => route.store.read_children(&route.suffix)?,
+            None if stores_below => None,
+            None => return Err(resolution.no_route()),
+        };
+        if names.is_none() && !stores_below && !at_mount_point {
+            return Ok(None);
+        }
+        if names.as_ref().is_some_and(|names| {
+            !names.is_empty() && names.iter().all(|n| PathComponent::id_of(n).is_some())
+        }) {
+            return Ok(self
+                .read(from)?
+                .and_then(|record| record.as_value().map(crate::children::names_of_value)));
+        }
+        // A map (or a scalar or empty container, which lists nothing and is
+        // shadowed by present routes): its names, less absent routes, plus
+        // present ones, in key order as `read`'s map lists them.
+        let mut merged: BTreeMap<String, String> = names
+            .unwrap_or_default()
+            .into_iter()
+            .map(|name| {
+                (
+                    PathComponent::key_of(&name).map_or_else(|| name.clone(), Cow::into_owned),
+                    name,
+                )
+            })
+            .collect();
+        for name in routes {
+            let Some(key) = PathComponent::key_of(&name).map(Cow::into_owned) else {
+                continue;
+            };
+            if self.reads_present(&from.child(PathComponent::trusted(name.clone()))) {
+                merged.insert(key, name);
+            } else {
+                merged.remove(&key);
+            }
+        }
+        Ok(Some(merged.into_values().collect()))
+    }
 }
 
 /// Refuse a route path that a parent listing could never show: one with a
@@ -559,11 +622,9 @@ impl Reader for OverlayStore {
 
     fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
         let resolution = self.resolve(from, false)?;
-        if !self.route_children(&resolution).is_empty() {
-            // Routes beneath: list exactly what `read` shows.
-            return Ok(self
-                .read(from)?
-                .and_then(|record| record.as_value().map(crate::children::names_of_value)));
+        let routes = self.route_children(&resolution);
+        if !routes.is_empty() {
+            return self.merged_children(from, &resolution, routes);
         }
         let at_mount_point = resolution.at_mount_point();
         let Some(route) = self.route(&resolution) else {
@@ -1546,6 +1607,92 @@ mod tests {
         let p = value_of(&mut overlay, &path!("p")).unwrap();
         assert_eq!(crate::children::names_of_value(&p).len(), 5);
         assert!(reads.lock().unwrap().is_empty(), "{:?}", reads.lock());
+    }
+
+    #[test]
+    fn listing_names_above_routes_does_not_read_the_routed_store() {
+        use std::sync::{Arc, Mutex};
+        /// Records every `read`; answers `read_children` from its own map.
+        struct Counting(MemoryStore, Arc<Mutex<Vec<String>>>);
+        impl Reader for Counting {
+            fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+                self.1.lock().unwrap().push(from.to_string());
+                self.0.read(from)
+            }
+            fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
+                self.0.read_children(from)
+            }
+        }
+        impl Writer for Counting {
+            fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
+                self.0.write(to, data)
+            }
+        }
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut root = mem(&[("a/deep", Value::from(1)), ("gone", Value::from(2))]);
+        root.write(
+            &Path::from_components(vec![PathComponent::encode("x-y").into_string()]),
+            Record::parsed(Value::from(3)),
+        )
+        .unwrap();
+        let mut overlay = OverlayStore::new();
+        overlay
+            .mount(path!(""), Counting(root, reads.clone()))
+            .unwrap();
+        overlay.mount(path!("m"), MemoryStore::new()).unwrap();
+        // An absent redirect target removes the name it shadows.
+        overlay
+            .add_redirect(
+                path!("gone"),
+                path!("nowhere"),
+                RedirectMode::ReadOnly,
+                None,
+            )
+            .unwrap();
+        let names = overlay.read_children(&path!("")).unwrap().unwrap();
+        let page = overlay
+            .read_children_page(&path!(""), 1, 2)
+            .unwrap()
+            .unwrap();
+        assert!(reads.lock().unwrap().is_empty(), "{:?}", reads.lock());
+        let listed = crate::children::names_of_value(&value_of(&mut overlay, &path!("")).unwrap());
+        assert_eq!(names, listed);
+        assert_eq!(names, ["a", "m", PathComponent::encode("x-y").as_str()]);
+        assert_eq!(page.names, names[1..3]);
+    }
+
+    #[test]
+    fn listing_names_above_routes_matches_read_for_every_shape() {
+        let shapes = [
+            Value::from(7),
+            Value::Array(vec![Value::from(1), Value::from(2)]),
+            Value::map(),
+        ];
+        for shape in shapes {
+            for route in ["0", "5", "k"] {
+                for present in [true, false] {
+                    let mut overlay = OverlayStore::new();
+                    overlay
+                        .mount(path!(""), store_with(&path!("p"), shape.clone()))
+                        .unwrap();
+                    let at = path!("p").join(&Path::parse(route).unwrap());
+                    if present {
+                        overlay.mount(at, MemoryStore::new()).unwrap();
+                    } else {
+                        overlay
+                            .add_redirect(at, path!("nowhere"), RedirectMode::ReadOnly, None)
+                            .unwrap();
+                    }
+                    let listed = value_of(&mut overlay, &path!("p"))
+                        .map(|v| crate::children::names_of_value(&v));
+                    assert_eq!(
+                        overlay.read_children(&path!("p")).unwrap(),
+                        listed,
+                        "{shape:?} {route} {present}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

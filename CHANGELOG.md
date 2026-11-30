@@ -1414,6 +1414,11 @@ change observable behaviour.
   non-normalized names (`ctx/mounts/` + the spelling of `a//b`), which
   mounted `a/b` at an address that then read as nothing. All are
   `InvalidArgument`.
+- core-store: `OverlayStore::read_children` and `read_children_page` at a
+  path with routes beneath did a full routed read (cloning a root-mounted
+  store's whole tree) and projected names from it; they merge the routed
+  store's own names with the routes' presence instead, reading values
+  only for a listing of ids (which may be an array).
 - path-macro: a literal forwarded to `path!` through a `macro_rules!`
   `$x:expr` fragment was type-checked as a `PathComponent` expression and
   failed to compile; it is validated as a literal.
