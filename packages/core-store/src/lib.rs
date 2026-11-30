@@ -64,8 +64,8 @@
 //!   redirects) and [`mount_store::MountStore`] (config-driven mounts
 //!   managed through `ctx/mounts`).
 //! - Combinators: [`ReadOnly`] (reject writes), [`Rooted`] (confine to a
-//!   subtree), [`Cascade`] (layer a primary over a fallback; writes hide the
-//!   fallback beneath them), [`Masked`] (redact every read that reaches a
+//!   subtree), [`Cascade`] (layer a primary over a fallback, merging maps
+//!   both hold; writes hide the fallback beneath them), [`Masked`] (redact every read that reaches a
 //!   path matching a [`PathPattern`]), and [`Shared`] (a cloneable
 //!   `Arc<Mutex<_>>` handle). With the `async` feature, `DetachedShared`
 //!   and `SyncToAsync` do the same for detached and async stores.

@@ -58,7 +58,8 @@ materializing all names. MemoryStore pages directly. Cursors do not pin snapshot
 `Masked` redacts every read that reaches a masked path: the path itself, its
 descendants (the mask's own subtree) and ancestors (the mask in place of the
 content); names and existence stay visible. `Cascade` hides the fallback at and
-beneath every path written through it, so a `Null` write deletes.
+beneath every path written through it, so a `Null` write deletes, and
+merges the two layers' maps key by key where both hold one.
 `OverlayStore` lists mount points in the reads of their parents (as
 `Reference`s) and refuses to put a store and a redirect at the same path.
 `LazyRecord` serializes initialization; decode failures are retryable and the

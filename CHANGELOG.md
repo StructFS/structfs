@@ -772,6 +772,17 @@ change observable behaviour.
   trie shared with detached operations; the fallback is assumed immutable.
   The sync `Writer` impl for `Cascade<A, B>` requires `A: Store` and
   `B: Reader` (was `A: Writer`, `B: Send + Sync`).
+- **Breaking — `Cascade` merges maps.** Where both layers hold a map at the
+  read path, the read is the fallback's map (less hidden paths) overlaid
+  key by key by the primary's, recursively, and `read_children` /
+  `read_children_page` list the merged names, so a deep write no longer
+  drops the fallback's siblings from their parent's listing. Elsewhere
+  (scalars, arrays, links, a primary map over a fallback array) the primary
+  still wins whole. Detached writes now probe the fallback and record a
+  tombstone only where it has data, so the `DetachedWriter` impl requires
+  `Cascade<A, DetachedShared<B>>` with `B: DetachedReader` (was any
+  `B: Send`); a tombstone also absorbs the array-element tombstones beneath
+  a deleted array tail.
 - **Breaking —** `Reference::from_value` accepts only the canonical link
   shape (a map of exactly `path` and an optional well-formed `type`); data
   that merely carries a `path` field is no longer a Reference. `Reference`

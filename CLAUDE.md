@@ -101,7 +101,9 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   projections (`ChildNames` reads `{offset}/{limit}/{target}`, the target
   spelled as one component, and the page's fields beneath it)
 - **Combinators**: `ReadOnly`, `Cascade` (layering; a write hides the
-  fallback at and beneath its path, so `Null` deletes), `Shared` (Arc<Mutex>
+  fallback at and beneath its path, so `Null` deletes; where both layers
+  hold a map the read and listings merge them per key, recursively,
+  primary winning, and elsewhere the primary wins whole), `Shared` (Arc<Mutex>
   handle), `Rooted` (subtree confinement; References it reads are rebased
   onto its root, and one outside the root is `PermissionDenied`), `Masked` (component-wise
   redaction of every read that reaches a masked path — the node, its
