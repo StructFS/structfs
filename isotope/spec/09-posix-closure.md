@@ -95,7 +95,10 @@ expects them; new Blocks should prefer `/config`.
 ```
 
 Stdio is line/value-oriented at this layer (bytes and the terminal are
-`/iso/console`, below; see also *Byte Streams*). Which Blocks get real stdio is a runtime/Assembly
+`/iso/console`, below; see also *Byte Streams*). A string written to
+`stdout` or `stderr` prints as itself; any other value prints as its
+canonical JSON (keys sorted, no whitespace), so every host prints the
+same bytes. Which Blocks get real stdio is a runtime/Assembly
 decision; unattached Blocks read EOF and their writes go to the log.
 This closes the "terminal I/O is out-of-band" hole: an interactive Block
 does all its I/O through its namespace.

@@ -28,18 +28,29 @@ pub trait LogSink: Send + Sync {
     fn log(&self, block: &str, level: &str, message: &Value);
 }
 
+/// The text a value written to `stdio/stdout`, `stdio/stderr` or a log
+/// level prints: a string as itself, anything else as its canonical JSON
+/// (sorted keys, no whitespace; bytes as an array of numbers) — the
+/// rendering the browser host's `canonicalText` gives, so both hosts print
+/// the same bytes.
+pub(crate) fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        other => serde_json::to_string(other).unwrap_or_else(|_| "null".to_string()),
+    }
+}
+
 /// Default sink: format to stderr.
 pub struct StderrLog;
 
 impl LogSink for StderrLog {
     fn log(&self, block: &str, level: &str, message: &Value) {
         let text = match message {
-            Value::String(s) => s.clone(),
             Value::Map(map) => match map.get("msg") {
                 Some(Value::String(s)) => s.clone(),
-                _ => format!("{:?}", map),
+                _ => value_text(message),
             },
-            other => format!("{:?}", other),
+            other => value_text(other),
         };
         // While a block holds the terminal raw — and stderr is that
         // terminal — nothing returns the carriage, so the line ends `\r\n`
@@ -689,13 +700,6 @@ impl IsoSurface {
                 self.console.lower()
             }
             _ => self.console.reassert(),
-        }
-    }
-
-    fn value_to_text(value: &Value) -> String {
-        match value {
-            Value::String(s) => s.clone(),
-            other => format!("{other:?}"),
         }
     }
 
@@ -1504,11 +1508,11 @@ impl IsoSurface {
                 Ok(path.clone())
             }
             ["stdio", "stdout"] => {
-                self.stdio.write_out(&Self::value_to_text(&value));
+                self.stdio.write_out(&value_text(&value));
                 Ok(path.clone())
             }
             ["stdio", "stderr"] => {
-                self.stdio.write_err(&Self::value_to_text(&value));
+                self.stdio.write_err(&value_text(&value));
                 Ok(path.clone())
             }
             ["console", rest @ ..] => {
@@ -2056,6 +2060,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(scripted.output(), "out!err!");
+
+        // Non-strings print as canonical JSON, as the browser host prints
+        // them — never as Rust's Debug form (`Integer(5)`).
+        let map = Value::Map(BTreeMap::from([
+            ("b".to_string(), Value::Bool(true)),
+            (
+                "a".to_string(),
+                Value::Array(vec![Value::Null, Value::Float(1.5)]),
+            ),
+        ]));
+        for value in [Value::Integer(5), Value::Bool(true), Value::Null, map] {
+            iso.write(&path!("stdio/stdout"), value).await.unwrap();
+        }
+        assert_eq!(
+            scripted.output(),
+            r#"out!err!5truenull{"a":[null,1.5],"b":true}"#
+        );
 
         assert_eq!(
             read_value(&iso, &path!("stdio/stdin")).await,

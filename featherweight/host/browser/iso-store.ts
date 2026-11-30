@@ -1004,15 +1004,18 @@ export class IsoStore implements HostStore {
     }
     const stdio = path.match(/^iso\/stdio\/(stdout|stderr)$/);
     if (stdio !== null && stdio[1] !== undefined) {
+      // A string prints as itself, anything else as its canonical JSON —
+      // the native host's rendering, so both print the same bytes.
+      const text = typeof value === "string" ? value : canonicalText(value);
       if (this.console.attached) {
         // Through the console's output, so lines and `tx` keep their
         // order: stdout parks for room, stderr takes its lane.
-        const bytes = encoder.encode(String(value));
+        const bytes = encoder.encode(text);
         if (stdio[1] === "stdout") this.console.writeLine(bytes);
         else this.console.writeErr(bytes);
         return path;
       }
-      this.onStdio?.(stdio[1], String(value));
+      this.onStdio?.(stdio[1], text);
       return path;
     }
     const log = path.match(/^iso\/log\/([^/]+)$/);
