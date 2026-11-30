@@ -198,7 +198,10 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   it via `Stdio::console` (`HostStdio`'s lazy stdin pump and crossterm
   terminal; `ScriptedStdio::terminal` in tests). Raw is held per block
   (`Console::raise`/`lower`, counted): cooked again when the last hold
-  ends; `fw` restores on exits and process-ending panics only
+  ends; `fw` restores on exits, process-ending panics and
+  SIGHUP/SIGINT/SIGQUIT/SIGTERM (then dies of the signal; signals
+  ignored at startup stay ignored). `featherweight/tests/tty.rs` drives
+  `fw shell` on a pseudo-terminal
 - **Page envelope**: `structfs_service::Page<T, C>` (`items`/`next`/`done`)
   for every paged read — `OwnedTail`, state snapshots and changes
 - **Isotope runtime** (`featherweight/`): blocks serve stores via the
