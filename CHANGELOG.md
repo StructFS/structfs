@@ -1447,7 +1447,15 @@ change observable behaviour.
   that did not read back (`docs/title`, `docs/{section}/{key}`, help
   `meta/{topic}/{field}`, registers `docs/{key}`); the help docs redirect
   example is `/ctx/help/ctx/sys`, and the "Make HTTP request" example uses
-  the execute-on-read `/ctx/http_sync` broker.
+  the execute-on-read `/ctx/http_sync` broker. Command paths resolve `.`
+  and `..` anywhere (`cd ../..`, `read ./x`, `a/../b` were refused), and
+  the paths docs say a slash-less path is relative, not the same path.
+  Help links, search results and `help <topic>` reach topics under `meta/`
+  or `search/` at their spelled address instead of the help lenses
+  (`help_store::topic_address`). `help` lists the default mounts its
+  context made, describing a confined REPL's `/ctx/sys` as rooted.
+  `ConfinedReplStoreFactory` matches every mount type exhaustively, so a
+  new type cannot fall through unconfined.
 - structfs facade: `net` re-exports `RedirectPolicy` and (with
   `net-blocking`) `BrokerLimits`, and `os` re-exports `confine_path`; the
   facade's own constructors take or return them.
