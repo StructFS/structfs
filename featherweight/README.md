@@ -286,9 +286,11 @@ waits on it). Raw is `cfmakeraw` (Enter reads `\r`, Ctrl-C `0x03`, and
 output needs `\r\n`). Blocks sharing the terminal each hold it raw; it is
 cooked again when the last hold ends — with the block's run at the
 latest — and `fw` restores it on every exit, on a panic that ends the
-process, and on SIGHUP, SIGINT, SIGQUIT or SIGTERM (unix), which end it
-with status 128 + the signal's number once output is flushed (for at
-most a second); SIGKILL cannot be caught. A terminal's Ctrl-D is a
+process, and on SIGHUP, SIGINT, SIGQUIT or SIGTERM (unix): output is
+flushed (for at most a second), the terminal cooked, and `fw` then dies
+of the signal as it would have, so shells, `make` and `timeout` see it
+killed. A signal it was started ignoring (`nohup`) stays ignored;
+SIGKILL cannot be caught. A terminal's Ctrl-D is a
 one-shot EOF; a pipe's end is final. Other blocks read a console at EOF
 with no terminal.
 Blocks declare their transport in

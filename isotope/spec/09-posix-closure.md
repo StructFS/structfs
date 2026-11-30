@@ -202,10 +202,15 @@ terminal raw and reads bytes as typed.
   terminal cooked. A host restores it on its own exit, and on a panic
   that ends the host — not on one a Block's run catches. A host process
   ended by a signal restores it too: the reference CLI (`fw`, on unix)
-  catches SIGHUP, SIGINT, SIGQUIT and SIGTERM, flushes the Blocks'
-  output for at most a second, cooks the terminal and exits with the
-  shell's status for the signal, 128 + its number (SIGHUP 129, SIGINT
-  130, SIGQUIT 131, SIGTERM 143). A SIGHUP may come from a terminal that
+  catches SIGHUP, SIGINT, SIGQUIT and SIGTERM — each unless it was
+  started ignoring it (`nohup`, a non-interactive shell's `&`), which it
+  leaves ignored — flushes the Blocks' output for at most a second,
+  cooks the terminal and then dies of the signal by its default action,
+  so its parent sees it killed by the signal (a shell loop stops on
+  Ctrl-C; SIGQUIT dumps core where cores are on). Only if it outlived
+  that would it exit with the shell's status for the signal, 128 + its
+  number. A run the signal ends another way first (its public Block
+  ending) dies of it too. A SIGHUP may come from a terminal that
   is gone: its writes fail at once and restoring it is refused, so
   neither waits on it. The runtime itself keeps no process-wide signal
   state (size changes are polled, not taken from SIGWINCH); signals are

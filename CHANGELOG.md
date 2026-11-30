@@ -489,16 +489,21 @@ change observable behaviour.
   raw (unix; spec 09, *Console*). A `fw-signals` thread (signal-hook,
   independent of the async runtime, so busy workers cannot delay it)
   flushes the blocks' output for at most a second, cooks the terminal
-  and exits with 128 + the signal's number; a run the signal ends
-  another way first (a vanished terminal's SIGHUP also ends the
-  console's input) exits with that status too. A run without a terminal
-  differs only in that exit: what was written is out, and the status is
-  128 + n rather than death by the signal (SIGQUIT no longer dumps
-  core). `tests/tty.rs` runs `fw shell` on a pseudo-terminal (rustix):
-  raw while held and cooked after a clean exit and after each signal,
-  `tty/size` from the window size and a `TIOCSWINSZ` change at
-  `tty/size/changed/{rev}`, cooked Ctrl-D as a one-shot EOF, a closed
-  master as a hang-up, and a vanished controlling terminal's SIGHUP.
+  and then dies of the signal by its default action
+  (`emulate_default_handler`; `exit(128 + n)` only should the process
+  outlive it), so a parent still sees it killed by the signal — a shell
+  loop stops on Ctrl-C, SIGQUIT dumps core where cores are on. A run
+  the signal ends another way first (a vanished terminal's SIGHUP also
+  ends the console's input) dies of it too. A signal `fw` was started
+  ignoring (`nohup`, a non-interactive shell's `&`) is left ignored.
+  `tests/tty.rs` runs `fw shell` on a pseudo-terminal (rustix): raw
+  while held and cooked after a clean exit and after each signal, a
+  Ctrl-C keypress (SIGINT when cooked, input when raw), output backed
+  up behind an unread terminal out before the death, ignored signals
+  ignored, `tty/size` from the window size and a `TIOCSWINSZ` change
+  waking a parked `tty/size/changed/{rev}` read, cooked Ctrl-D as a
+  one-shot EOF, a closed master as a hang-up, and a vanished
+  controlling terminal's SIGHUP.
 - browser host: `block-store.ts` (`createBlockStore`, the store
   construction the worker uses), `preambleProfile`, `canonicalText`.
 - browser host: `iso/watches` on `iso/time/after/{ms}` (the only target a

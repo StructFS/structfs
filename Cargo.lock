@@ -669,6 +669,7 @@ dependencies = [
  "clap",
  "featherweight-component",
  "featherweight-runtime",
+ "libc",
  "rustix",
  "serde_json",
  "signal-hook",

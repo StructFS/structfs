@@ -172,11 +172,14 @@ struct Modes {
 /// Exit with `code`, never leaving the user's terminal raw: a block that
 /// set `iso/console/tty/mode` raw restores it when its run ends, and this
 /// catches whatever did not end before the process does. A run a signal
-/// ended exits as the signal says (128 + its number), however it got here.
+/// ended dies of that signal ([`die_of`]), however it got here.
 fn exit(code: i32) -> ! {
     flush_output();
     featherweight_runtime::restore_host_terminal();
-    std::process::exit(signalled().map_or(code, |signal| 128 + signal));
+    if let Some(signal) = signalled() {
+        die_of(signal);
+    }
+    std::process::exit(code);
 }
 
 /// Blocks' standard output and error are written by a thread of their
@@ -195,13 +198,17 @@ const ENDING_SIGNALS: [i32; 4] = [
     signal_hook::consts::SIGTERM,
 ];
 
-/// End the process on any of [`ENDING_SIGNALS`] as [`exit`] does — output
-/// flushed, the terminal cooked — with the shell's status for a signal,
-/// 128 + its number. The flush is brief (1 s, as for a fatal panic): a
-/// SIGHUP may come from a terminal that is gone, whose writes fail at once,
-/// or from one nobody reads. Restoring the terminal never waits on it
-/// (crossterm applies the saved mode at once, and a vanished terminal
-/// refuses it), so the process always ends.
+/// On any of [`ENDING_SIGNALS`], end the process as [`exit`] does (output
+/// flushed, the terminal cooked), then die of the signal ([`die_of`]). The
+/// flush is brief (1 s, as for a fatal panic): a SIGHUP may come from a
+/// terminal that is gone, whose writes fail at once, or from one nobody
+/// reads. Restoring the terminal never waits on it (crossterm applies the
+/// saved mode at once, and a vanished terminal refuses it), so the process
+/// always ends.
+///
+/// A signal `fw` was started ignoring (`nohup`, or a non-interactive
+/// shell's `&` for SIGINT and SIGQUIT) stays ignored: only signals whose
+/// action is not `SIG_IGN` are caught.
 ///
 /// A thread of its own waits for the signals, so a runtime whose workers
 /// are all busy (or a run still being set up) is ended all the same; the
@@ -214,12 +221,19 @@ const ENDING_SIGNALS: [i32; 4] = [
 /// the binary's to own.
 #[cfg(unix)]
 fn exit_on_signals() {
-    let Ok(mut signals) = signal_hook::iterator::Signals::new(ENDING_SIGNALS) else {
+    let caught: Vec<i32> = ENDING_SIGNALS
+        .into_iter()
+        .filter(|signal| !ignored(*signal))
+        .collect();
+    if caught.is_empty() {
+        return;
+    }
+    let Ok(mut signals) = signal_hook::iterator::Signals::new(&caught) else {
         // Not registered: the signals keep their default actions.
         return;
     };
     let received = SIGNALLED.get_or_init(Arc::default);
-    for signal in ENDING_SIGNALS {
+    for &signal in &caught {
         // The iterator handles the signal either way: this only records it.
         let _ = signal_hook::flag::register_usize(signal, received.clone(), signal as usize);
     }
@@ -229,9 +243,37 @@ fn exit_on_signals() {
             if let Some(signal) = signals.forever().next() {
                 featherweight_runtime::console::flush_host_output(Duration::from_secs(1));
                 featherweight_runtime::restore_host_terminal();
-                std::process::exit(128 + signal);
+                die_of(signal);
             }
         });
+}
+
+/// Whether `signal`'s action is `SIG_IGN` (inherited across exec).
+#[cfg(unix)]
+fn ignored(signal: i32) -> bool {
+    // SAFETY: a null new action only reads the current one into `action`,
+    // which is plain data the call fills in.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut action) == 0
+            && action.sa_sigaction == libc::SIG_IGN
+    }
+}
+
+/// Die of `signal` with its default action — so a shell, `make`, `xargs`
+/// or `timeout` sees the process killed by it (and a shell loop stops on
+/// Ctrl-C), and SIGQUIT dumps core where cores are enabled. Should the
+/// process outlive that, it exits with the shell's status for the signal,
+/// 128 + its number.
+#[cfg(unix)]
+fn die_of(signal: i32) -> ! {
+    let _ = signal_hook::low_level::emulate_default_handler(signal);
+    std::process::exit(128 + signal);
+}
+
+#[cfg(not(unix))]
+fn die_of(signal: i32) -> ! {
+    std::process::exit(128 + signal);
 }
 
 /// The last of [`ENDING_SIGNALS`] received (0 for none), set by the
