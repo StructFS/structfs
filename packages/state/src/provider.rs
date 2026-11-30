@@ -254,8 +254,11 @@ impl State {
     }
 
     fn check_read_limits(&self, l: &ReadLimits) -> Result<(), Fault> {
-        if l.page_items == 0
-            || l.page_items > self.limits.page_items
+        // Malformed whatever the state holds, not a capacity limit.
+        if l.page_items == 0 {
+            return Err(invalid("page must hold at least one item"));
+        }
+        if l.page_items > self.limits.page_items
             || l.page_bytes > self.limits.page_bytes
             || l.page_bytes
                 < self
@@ -426,7 +429,10 @@ impl State {
         if !writable {
             return Err(invalid("view is read only"));
         }
-        if mutations.is_empty() || mutations.len() > self.limits.mutations {
+        if mutations.is_empty() {
+            return Err(invalid("empty batch"));
+        }
+        if mutations.len() > self.limits.mutations {
             return Err(limit("batch count"));
         }
         for mutation in mutations {
@@ -646,8 +652,9 @@ impl State {
                 &handle.limits,
             ))));
         }
+        // A page kind this handle does not list reads as absent.
         if &sub[0] != "changes" || !handle.descriptor.watch {
-            return Err(Error::permission_denied("state handle operation"));
+            return Ok(Step::Reply(Ok(None)));
         }
         if cursor < handle.descriptor.token.revision {
             return Ok(Step::Reply(reply::<ChangePage>(Err(invalid(

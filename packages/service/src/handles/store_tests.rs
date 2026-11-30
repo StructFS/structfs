@@ -171,6 +171,14 @@ async fn passes_conformance() {
 }
 
 #[tokio::test]
+async fn conformance_holds_one_handle_at_a_time() {
+    // Every check releases what it opens, so a one-handle budget suffices.
+    let mut store = configured(HandleConfig::default().with_handles(1));
+    crate::handles::conformance::check_handle_conventions(&mut store, Value::from("request")).await;
+    assert_eq!(slots(&store), 0, "the suite must leave no handle behind");
+}
+
+#[tokio::test]
 async fn mint_returns_handle_path() {
     let mut s = store();
     let path = s.write_detached(&path!(""), parsed("req")).await.unwrap();

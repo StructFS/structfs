@@ -237,7 +237,7 @@ async fn owner_close_wakes_parked_tail_reader() {
 }
 
 #[tokio::test]
-async fn tail_argument_errors_are_invalid_argument_not_capacity() {
+async fn tail_argument_errors_are_invalid_argument_or_conflict_not_capacity() {
     let supervisor = CleanupSupervisor::new(1).unwrap();
     let owner = supervisor.owner(OwnerLimits::default()).unwrap();
     assert!(matches!(
@@ -250,17 +250,22 @@ async fn tail_argument_errors_are_invalid_argument_not_capacity() {
         tail.read(0, 0, &cancel).await,
         Err(Error::InvalidArgument { .. })
     ));
+    // A well-formed cursor outside the retained range does not fit the
+    // tail's state: Conflict, before and after the range moves.
     assert!(matches!(
         tail.read(9, 1, &cancel).await,
-        Err(Error::InvalidArgument { .. })
+        Err(Error::Conflict { .. })
     ));
-    assert!(matches!(
-        tail.acknowledge(9),
-        Err(Error::InvalidArgument { .. })
-    ));
+    assert!(matches!(tail.acknowledge(9), Err(Error::Conflict { .. })));
     tail.push(vec![1, 2, 3, 4]).unwrap();
     // Capacity stays capacity.
     assert!(matches!(tail.push(vec![5]), Err(Error::Overloaded { .. })));
+    tail.acknowledge(1).unwrap();
+    assert!(matches!(
+        tail.read(0, 1, &cancel).await,
+        Err(Error::Conflict { .. })
+    ));
+    assert!(matches!(tail.acknowledge(0), Err(Error::Conflict { .. })));
 }
 
 #[tokio::test]

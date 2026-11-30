@@ -18,8 +18,10 @@ use serde::{Deserialize, Serialize};
 /// {"items": [ ... ], "next": <cursor>, "done": false}
 /// ```
 ///
-/// `next` is the cursor for the page after this one (equal to the request
-/// cursor when `items` is empty and more may arrive); `done` is `true` once no
+/// `next` is the cursor to read from next. It may advance even when `items`
+/// is empty (a page can skip entries the reader cannot see, as state's change
+/// pages skip commits outside a handle's view), and it equals the request
+/// cursor only when the page consumed nothing; `done` is `true` once no
 /// further entries will ever follow `next`. A type that needs page-level
 /// metadata wraps the page and flattens it, keeping these three keys at the
 /// top level (state's snapshot page adds a `token` key this way).

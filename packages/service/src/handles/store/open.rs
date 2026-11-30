@@ -364,9 +364,6 @@ fn record_fault<P: HandleProtocol>(
     guard: &mut OpenGuard<P>,
     fault: Value,
 ) -> Path {
-    // Stamp the fault's age at insertion, so the table's insertion order is
-    // also its expiry order.
-    let expires = inner.config.expiry();
     guard.disarm();
     let pending = &guard.pending;
     pending.forget_supervision();
@@ -374,6 +371,9 @@ fn record_fault<P: HandleProtocol>(
         let mut table = inner.lock();
         table.slots.remove(&pending.id);
         if !table.closed {
+            // Stamp the fault's age under the table lock, at insertion, so
+            // the table's insertion order is also its expiry order.
+            let expires = inner.config.expiry();
             table.faults.insert(
                 pending.id,
                 pending.principal,

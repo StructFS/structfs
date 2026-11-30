@@ -899,13 +899,17 @@ change observable behaviour.
   `StreamReadiness` key `released`→`closed`; it gains a `reset` field (the
   receive side was torn down and queued bytes lost) and is
   `#[non_exhaustive]`, and its value — what a `StreamStore` read of the
-  readiness snapshot answers — carries a `reset` key. A `StreamStore` root reads the
-  readiness snapshot and unknown paths read as absent (were `NotFound`);
+  readiness snapshot answers — carries a `reset` key; `eof` stays unset
+  after a reset. A `StreamStore` root reads the readiness snapshot, its
+  write-only `tx` and `shutdown` read as their action schema, and unknown
+  paths read as absent (were `NotFound`);
   `rx/{max}` takes a canonical decimal. `DuplexStream::pair` returns
   `Result<(Self, Self), Error>` (zero capacity is `InvalidArgument`), and
   `DuplexStream::store` takes `self: &Arc<Self>`.
 - **Breaking — one page envelope.** `TailRead` is removed, replaced by
-  `Page<Vec<u8>>`.
+  `Page<Vec<u8>>`. An `OwnedTail` cursor before the retained range or past
+  its end is `Conflict` (it depends on the tail's state); a zero-item page
+  stays `InvalidArgument`.
 - **Breaking — stop verbs.** `close()` requests cleanup without blocking;
   `join(timeout)` waits and reports. `Owner`: `cancel`→`close`,
   `close(t)`→`join(t)`, `join()`→`join_indefinitely()`. `OwnerHandle`:
@@ -960,14 +964,20 @@ change observable behaviour.
   back (`read version` was `PermissionDenied`), `operations` reads as its
   write schema (was `PermissionDenied`), a handle's reply navigates
   (`outstanding/{id}/status` was `NotFound`), and other unknown paths read
-  as absent (were `PermissionDenied`). Snapshot offsets and change
-  revisions must be canonical decimals (`snapshot/05` is
-  `InvalidArgument`).
+  as absent (were `PermissionDenied`), as does a page kind the handle does
+  not serve (`changes/{n}` on a snapshot handle, `snapshot/{n}` on a watch).
+  Snapshot offsets and change revisions must be canonical decimals
+  (`snapshot/05` is `InvalidArgument`). An empty batch and a zero-item
+  page are `Fault::Invalid` (were `Fault::ResourceLimit`).
 - **Breaking — stop verbs and constructors.** `StateHandle::release`→
   `close` (`async`, returns `Result<(), ClientError>`, no `join`).
   `Session::release`→`close`, plus `join(t)`. `OperationHandle::release`→
   `close`, plus `join(t)`; `OperationHandle::cancel` keeps its name (it
-  cancels the operation's work). `Profiled::new`, `OperationHandle::start`
+  cancels the operation's work). Reads of a `Session`'s or
+  `OperationHandle`'s write-only controls (`input`, `processed`,
+  `presented`, `release`; `cancel`, `release`) return their action schema,
+  `status` navigates, and unknown paths read as absent (all were
+  `PermissionDenied`). `Profiled::new`, `OperationHandle::start`
   and `HeadlessHost::open` return `Self`/`Session` instead of `Arc`.
   `State::shared` is the only `State` constructor.
 - **Breaking —** `ResourceKind::Retained` (was `Registration`) charges an
