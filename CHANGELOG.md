@@ -1405,6 +1405,27 @@ change observable behaviour.
   written inside a map value), a `_N_` component could reach a plain key a
   second way, and writing through a spelling inserted a shadowing literal
   key.
+- core-store: `PathTrie::remove` left emptied nodes behind, so overlay
+  mount/unmount and redirect churn grew the route trie for good; it prunes
+  them.
+- core-store: `OverlayStore` accepted a mount or redirect at a `_N_`
+  component that spells no key (`_N_x`), routed but never listed in its
+  parent; `MountStore` accepted such names (`a/_N_x`) and spellings of
+  non-normalized names (`ctx/mounts/` + the spelling of `a//b`), which
+  mounted `a/b` at an address that then read as nothing. All are
+  `InvalidArgument`.
+- core-store: `OverlayStore::read_children` and `read_children_page` at a
+  path with routes beneath did a full routed read (cloning a root-mounted
+  store's whole tree) and projected names from it; they merge the routed
+  store's own names with the routes' presence instead, reading values
+  only for a listing of ids (which may be an array).
+- core-store: `Rooted` passed References in read values through unrebased,
+  so links the inner store minted dangled through it and showed its root;
+  they are rebased onto the root, and a read holding a link outside the
+  root is `PermissionDenied`, like an escaping write result.
+- path-macro: a literal forwarded to `path!` through a `macro_rules!`
+  `$x:expr` fragment was type-checked as a `PathComponent` expression and
+  failed to compile; it is validated as a literal.
 - json_store: the tagged JSON encoder could write values deeper than its
   decoder accepts; a persisted Null root reopens as an empty store.
 - service: handle budgets were checked per (scope, owner), so one state

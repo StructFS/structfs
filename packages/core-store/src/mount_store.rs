@@ -119,7 +119,9 @@ impl<F: StoreFactory> MountStore<F> {
     ///
     /// A name that is itself a `_N_` spelling (`PathComponent::key_of(name)`
     /// is not the name) is `InvalidArgument`: its help alias could equal
-    /// another mount's spelled help address. So is a name in a tree the
+    /// another mount's spelled help address. So is a name with a `_N_`
+    /// component that spells no key (`a/_N_x`): no listing could show it.
+    /// So is a name in a tree the
     /// mount store routes itself: `ctx/mounts` (and beneath), which it
     /// serves, and anything beneath `ctx/help`, where its help redirects
     /// live (a store mounted there would collide with them). Mounting
@@ -133,6 +135,7 @@ impl<F: StoreFactory> MountStore<F> {
                  start with `_N_`"
             )));
         }
+        crate::overlay_store::check_listable(&mount_path)?;
         let help = path!("ctx/help");
         if Self::is_mounts_path(&mount_path)
             || (mount_path.has_prefix(&help) && mount_path.len() > help.len())
@@ -288,6 +291,15 @@ impl<F: StoreFactory> MountStore<F> {
             ))
         })?;
         if path.len() == 3 {
+            // A spelling of a name that is not a normalized path (`a//b`,
+            // `/a`, `a/`) would be a second address for the mount it
+            // normalizes to, and would read back as nothing.
+            if Path::parse(&first).map(|p| p.to_string()).as_deref() != Ok(first.as_ref()) {
+                return Err(Error::invalid_argument(format!(
+                    "'{}' spells '{first}', which is not a normalized mount name",
+                    &path[2]
+                )));
+            }
             return Ok(Some(first.into_owned()));
         }
         let within = path.slice(2, path.len());
@@ -1370,6 +1382,30 @@ mod tests {
             Err(Error::InvalidArgument { .. })
         ));
         assert!(store.list_mounts().is_empty());
+    }
+
+    #[test]
+    fn spellings_of_unnormalized_names_and_unlistable_components_are_refused() {
+        let mut store = MountStore::new(TestFactory);
+        for name in ["a//b", "/a/b", "a/b/"] {
+            let at = path!("ctx/mounts").child(PathComponent::encode(name));
+            assert!(
+                matches!(
+                    store.write(&at, Record::parsed(memory().0)),
+                    Err(Error::InvalidArgument { .. })
+                ),
+                "{name}"
+            );
+        }
+        assert!(matches!(
+            store.mount("a/_N_x", memory()),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(store.list_mounts().is_empty());
+        // The normalized spelling still mounts, and reads back where written.
+        let at = path!("ctx/mounts").child(PathComponent::encode("a/b"));
+        assert_eq!(store.write(&at, Record::parsed(memory().0)).unwrap(), at);
+        assert!(store.read(&at).unwrap().is_some());
     }
 
     #[test]

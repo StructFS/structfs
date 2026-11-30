@@ -62,6 +62,13 @@ pub fn path(input: TokenStream) -> TokenStream {
     let mut component_exprs = Vec::new();
 
     for expr in &args {
+        // A `$x:expr` fragment forwarded by a `macro_rules!` macro arrives
+        // wrapped in an invisible group; peel it so a forwarded literal is
+        // still validated as a literal.
+        let mut expr = expr;
+        while let Expr::Group(group) = expr {
+            expr = &group.expr;
+        }
         match expr {
             Expr::Lit(expr_lit) => match &expr_lit.lit {
                 Lit::Str(s) => {

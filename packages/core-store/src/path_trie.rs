@@ -82,9 +82,24 @@ impl<T> PathTrie<T> {
         node.value.replace(value)
     }
 
-    /// Remove and return value at exact path. Children remain.
+    /// Remove and return value at exact path. Children remain; nodes left
+    /// holding neither a value nor children are pruned, so insert/remove
+    /// churn does not grow the trie.
     pub fn remove(&mut self, path: &Path) -> Option<T> {
-        self.get_node_mut(path)?.value.take()
+        let components: Vec<&str> = path.iter().collect();
+        self.remove_at(&components)
+    }
+
+    fn remove_at(&mut self, components: &[&str]) -> Option<T> {
+        let Some((first, rest)) = components.split_first() else {
+            return self.value.take();
+        };
+        let child = self.children.get_mut(*first)?;
+        let removed = child.remove_at(rest);
+        if child.value.is_none() && child.children.is_empty() {
+            self.children.remove(*first);
+        }
+        removed
     }
 
     /// Remove and return entire subtree at path.
@@ -575,7 +590,35 @@ mod tests {
         trie.insert(&path!("a/b/c"), 1);
         trie.remove(&path!("a/b/c"));
 
-        // Trie has structure but no values
+        // Trie has no values, and the emptied chain is pruned
         assert!(trie.is_empty());
+        assert!(trie.get_subtrie(&path!("a")).is_none());
+    }
+
+    #[test]
+    fn remove_prunes_only_emptied_nodes() {
+        let mut trie: PathTrie<i32> = PathTrie::new();
+        trie.insert(&path!("a"), 1);
+        trie.insert(&path!("a/b/c"), 2);
+        trie.insert(&path!("a/d"), 3);
+
+        assert_eq!(trie.remove(&path!("a/b/c")), Some(2));
+        assert!(trie.get_subtrie(&path!("a/b")).is_none());
+        assert_eq!(trie.get(&path!("a")), Some(&1));
+        assert_eq!(trie.get(&path!("a/d")), Some(&3));
+
+        // A missing path or an intermediate without a value changes nothing.
+        assert_eq!(trie.remove(&path!("a/x/y")), None);
+        trie.insert(&path!("e/f"), 4);
+        assert_eq!(trie.remove(&path!("e")), None);
+        assert_eq!(trie.get(&path!("e/f")), Some(&4));
+
+        for i in 0..100 {
+            let p = Path::parse(&format!("churn/{i}")).unwrap();
+            trie.insert(&p, i);
+            trie.remove(&p);
+        }
+        assert!(trie.get_subtrie(&path!("churn")).is_none());
+        assert_eq!(trie.children().count(), 2);
     }
 }
