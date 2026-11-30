@@ -100,8 +100,12 @@ export type TranscriptLine = TranscriptEntry | ClassRecord | RepeatLine;
 
 /// The longest cycle a repeat line may name (and the recorders detect).
 export const MAX_REPEAT_PERIOD = 64;
-/// The most operations one repeat line may stand for.
+/// The most operations one repeat line may stand for, as readers accept it.
 export const MAX_REPEAT_COUNT = Number.MAX_SAFE_INTEGER;
+/// The most operations a recorder puts in one repeat line (the native
+/// `RECORDED_REPEAT_LIMIT`): a full line ends, and the next operation
+/// opens another.
+export const RECORDED_REPEAT_LIMIT = 4096;
 
 const isRepeatLine = (line: { op: string }): boolean => line.op === "repeat";
 
@@ -192,13 +196,19 @@ function cutSegments(segments: readonly Segment[], until: number): Segment[] {
 
 /// A transcript's operations, its repeat lines expanded, each with the
 /// line index it occupies (class records skipped) — the native
-/// `transcript::operations`.
-export function operations(lines: readonly TranscriptLine[]): { line: number; entry: TranscriptEntry }[] {
-  const out: { line: number; entry: TranscriptEntry }[] = [];
-  for (const { line, cycle, count } of segmentsOf(lines).segments) {
-    for (let j = 0; j < count; j += 1) out.push({ line, entry: cycle[j % cycle.length] as TranscriptEntry });
-  }
-  return out;
+/// `transcript::operations`. Malformed repeat lines are refused at the
+/// call; the expansion is lazy, so a hostile count costs only as many
+/// operations as the caller takes (bound what you take from an untrusted
+/// transcript).
+export function operations(
+  lines: readonly TranscriptLine[],
+): IterableIterator<{ line: number; entry: TranscriptEntry }> {
+  const { segments } = segmentsOf(lines);
+  return (function* () {
+    for (const { line, cycle, count } of segments) {
+      for (let j = 0; j < count; j += 1) yield { line, entry: cycle[j % cycle.length] as TranscriptEntry };
+    }
+  })();
 }
 
 /// The recorders' run detection (spec 12, *Repeated Operations*; the
@@ -210,7 +220,8 @@ export function operations(lines: readonly TranscriptLine[]): { line: number; en
 /// period `k` starts at the first operation with `streak[k-1] > k` (two
 /// whole cycles written, the third begun), the smallest such `k`; it goes
 /// on while operations equal the one `k` before, and ends at the first
-/// that does not, or at a class record.
+/// that does not, at a class record, or at `RECORDED_REPEAT_LIMIT`
+/// operations.
 class RunEncoder {
   private readonly recent: (string | undefined)[] = [];
   private readonly streak: number[] = new Array<number>(MAX_REPEAT_PERIOD).fill(0);
@@ -234,8 +245,11 @@ class RunEncoder {
     this.recent.push(key);
     if (this.recent.length > MAX_REPEAT_PERIOD) this.recent.shift();
     const run = this.run;
-    if (run !== undefined && (this.streak[run.period - 1] as number) > 0 && run.count < MAX_REPEAT_COUNT) {
+    if (run !== undefined && (this.streak[run.period - 1] as number) > 0) {
       run.count += 1;
+      // A full repeat line is done (natively, written at once): the next
+      // operation opens another.
+      if (run.count >= RECORDED_REPEAT_LIMIT) this.run = undefined;
       return { kind: "join" };
     }
     this.run = undefined;
@@ -508,8 +522,9 @@ export class RecordingStore implements HostStore {
 /// what the live sources must be fast-forwarded past before handoff so
 /// the continuation draws exactly what a straight run would have.
 export interface PreambleProfile {
-  /// splitmix64 words the prefix drew from `iso/random`.
-  entropyWords: number;
+  /// splitmix64 words the prefix drew from `iso/random` — exact past 2^53,
+  /// saturating like the native u64 count.
+  entropyWords: bigint;
   /// Virtual-clock ticks (1ms each) the prefix consumed from `iso/time` —
   /// exact past 2^53 (a long virtual wait), saturating like the native
   /// u64 count.
@@ -529,7 +544,7 @@ export function preambleProfile(
   entries: readonly TranscriptLine[],
   until = Infinity,
 ): PreambleProfile {
-  const profile: PreambleProfile = { entropyWords: 0, clockTicks: 0n };
+  const profile: PreambleProfile = { entropyWords: 0n, clockTicks: 0n };
   // Each answer counts at most what a found answer can have consumed
   // (1 MiB of entropy, a MAX_AFTER_MS wait) — the native bounds — so a
   // hostile transcript cannot overflow the count (and the fast-forward is
@@ -539,6 +554,11 @@ export function preambleProfile(
   const tick = (by: bigint): void => {
     const sum = profile.clockTicks + by;
     profile.clockTicks = sum > U64_MAX ? U64_MAX : sum;
+  };
+  // Exact, and saturating like the native u64 count.
+  const draw = (by: bigint): void => {
+    const sum = profile.entropyWords + by;
+    profile.entropyWords = sum > U64_MAX ? U64_MAX : sum;
   };
   const answered: { entry: TranscriptEntry; times: number }[] = [];
   for (const { cycle, count } of cutSegments(segmentsOf(entries).segments, until)) {
@@ -561,11 +581,11 @@ export function preambleProfile(
           ? undefined
           : 0n;
     if (section === "random") {
-      if (argument === undefined && leaf === "uuid") profile.entropyWords += 2 * times;
-      else if (argument === undefined && leaf === "int") profile.entropyWords += times;
+      if (argument === undefined && leaf === "uuid") draw(2n * BigInt(times));
+      else if (argument === undefined && leaf === "int") draw(BigInt(times));
       else if (leaf === "bytes" && count !== undefined) {
         const n = count > BigInt(MAX_ENTROPY_BYTES) ? MAX_ENTROPY_BYTES : Number(count);
-        profile.entropyWords += Math.ceil(n / 8) * times;
+        draw(BigInt(Math.ceil(n / 8)) * BigInt(times));
       }
     } else if (section === "time") {
       if (
@@ -648,9 +668,19 @@ export class ReplayingStore implements HostStore {
     // for), but they are lines of the log.
     const until = options.until ?? Infinity;
     const { segments, pins } = segmentsOf(entries);
-    for (const { before, pin } of pins) if (before < until) options.lens?.adopt(pin);
     this.segments = cutSegments(segments, until);
     this.total = this.segments.reduce((sum, segment) => sum + segment.count, 0);
+    // A horizon past the transcript's end names a state the recording does
+    // not hold: refused, never handed off early (as natively).
+    if (options.until !== undefined && this.total < options.until) {
+      throw new StoreError(
+        status.CONFLICT,
+        `cannot seek to operation ${options.until}: the transcript holds only ` +
+          `${this.total} operations`,
+        { kind: "conflict" },
+      );
+    }
+    for (const { before, pin } of pins) if (before < until) options.lens?.adopt(pin);
     this.live = options.live;
     this.witness = options.witness;
     this.onHandoff = options.onHandoff;

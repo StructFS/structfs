@@ -910,8 +910,12 @@ beneath `config` in a block that has `config`, are rejected (the parser and
 - Transcript and session JSONL lines are canonical (sorted keys).
 - `preambleProfile(lines, until?)` takes the whole transcript and a horizon
   in operations, not a line prefix (`preambleProfile(lines.slice(0, n))`
-  becomes `preambleProfile(lines, n)`). A `Positioned` passed to
-  `tapStore` may implement `linked()`, read after each operation.
+  becomes `preambleProfile(lines, n)`). `PreambleProfile.entropyWords` is a
+  `bigint`; `SeededSources.fastForward` accepts one. `operations(lines)` is
+  an iterator (`[...operations(lines)]` for an array). A `ReplayingStore`
+  whose `until` is past the transcript's end throws `CONFLICT`. A
+  `Positioned` passed to `tapStore` may implement `linked()`, read after
+  each operation.
 
 ## Isotope spec and wire
 

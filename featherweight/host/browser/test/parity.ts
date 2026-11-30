@@ -239,7 +239,7 @@ export function recordParity(ops: readonly ParityOp[]): RecordingStore {
 /// order — every answer on its own line, repeat lines (spec 12) expanded,
 /// as the native half renders each answer.
 export function parityJsonl(recording: RecordingStore): string {
-  const lines = operations(recording.entries).map(({ entry }) => canonicalText(entry));
+  const lines = Array.from(operations(recording.entries), ({ entry }) => canonicalText(entry));
   return lines.length === 0 ? "" : `${lines.join("\n")}\n`;
 }
 

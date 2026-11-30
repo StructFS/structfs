@@ -56,5 +56,9 @@ mod tests {
         assert_eq!(skipped, walked);
         assert_eq!(splitmix64(&mut skipped), splitmix64(&mut walked));
         assert_eq!(splitmix64_skip(7, 0), 7);
+        // A saturated preamble count (u64::MAX words) skips modulo 2^64;
+        // the browser host's `splitmix64Skip` pins the same word.
+        let mut saturated = splitmix64_skip(42, u64::MAX);
+        assert_eq!(splitmix64(&mut saturated), 0xa759_ea27_d472_7622);
     }
 }

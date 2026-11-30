@@ -781,7 +781,9 @@ async fn a_kernel_that_never_parks_breaks_the_spin_bound() {
     let log = featherweight_runtime::transcript::read_log(&provider("kernel/kernel").unwrap())
         .await
         .unwrap();
-    let operations = featherweight_runtime::transcript::operations(&log).unwrap();
+    let operations: Vec<(u64, Value)> = featherweight_runtime::transcript::operations(&log)
+        .unwrap()
+        .collect();
     let repeats: Vec<&Value> = log
         .iter()
         .filter(|line| featherweight_runtime::transcript::is_repeat_record(line))
@@ -1005,7 +1007,6 @@ async fn a_replay_of_a_tampered_recording_fails() {
 fn horizon_at(entries: &[Value], path: &str) -> u64 {
     featherweight_runtime::transcript::operations(entries)
         .unwrap()
-        .iter()
         .position(|(_, entry)| entry.get(&at("path")) == Some(&Value::from(path)))
         .unwrap() as u64
 }

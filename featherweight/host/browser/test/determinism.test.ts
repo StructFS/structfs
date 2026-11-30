@@ -149,7 +149,7 @@ test("the virtual clock saturates and over-long waits are refused", () => {
     ),
   );
   assert.deepEqual(profile, {
-    entropyWords: (1 << 20) / 8,
+    entropyWords: BigInt((1 << 20) / 8),
     clockTicks: 2n * MAX_AFTER_MS + 1n,
   });
 });
@@ -204,7 +204,7 @@ test("a seek fast-forwards the seeded sources past the replayed prefix", () => {
 
   const horizon = 5;
   assert.deepEqual(preambleProfile(fromJsonl(transcript).slice(0, horizon)), {
-    entropyWords: 2 + 2 + 2, // uuid, bytes/12, uuid
+    entropyWords: 2n + 2n + 2n, // uuid, bytes/12, uuid
     clockTicks: 500n + 1n, // after/500, now_unix_ns
   });
 

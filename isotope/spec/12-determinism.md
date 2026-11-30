@@ -557,8 +557,11 @@ For each recorded operation `o_i` and each `k` from 1 to 64, the streak
 `s_k(i)` is `s_k(i − 1) + 1` if `o_i` is identical to `o_{i−k}`, else 0.
 
 1. While a repeat line of period `k` is open, `o_i` joins it — its count
-   grows by one — if `o_i` is identical to `o_{i−k}` and the count is
-   below its maximum.
+   grows by one — if `o_i` is identical to `o_{i−k}`. A line whose count
+   reaches **4096** closes at once (it is written), and the next
+   operation, its streak still past `k`, opens another by rule 2: a
+   recorder never holds more than 4096 operations back, though readers
+   accept counts up to 2^53 − 1.
 2. Otherwise the open line, if any, closes (it is written, at the index
    it reserved), and a new one opens at the next line, standing for
    `o_i`, at the smallest `k` with `s_k(i) > k` — two whole cycles already
@@ -570,11 +573,21 @@ For each recorded operation `o_i` and each `k` from 1 to 64, the streak
 
 The rule looks only backward, so an operation's line index is known when
 it is recorded and its session-log witness links it at once; the open
-repeat line is all a recorder holds back. A host that writes its
-transcript as it goes (the reference runtime appends to a log) writes the
-open line when the next line comes or when the Block's run ends; a
-recording cut short before then — the host process killed — loses that
-line's operations, as it would lose operations it had not yet appended.
+repeat line is all a recorder holds back. That is a real cost in
+durability. A host that writes its transcript as it goes (the reference
+runtime appends each line to a log as it is decided) writes the open line
+when the next line comes, when it fills, or when the Block's run ends. A
+recording cut short before then — the host process killed, or a Block
+that outlives its shutdown deadline when the host exits — loses the open
+line: up to 4096 operations that were already answered, acted on by the
+Block, and witnessed in the session log, whose `entry` links then name a
+line the transcript never got. Without repeat lines each operation is on
+the log as it is answered; with them, the loss is bounded by the limit,
+not by how long the Block polled. A seek into the lost stretch finds its
+horizon past the transcript's end and is refused (see *Seek*). A recorder
+whose append fails stops recording: the operation that needed the line
+fails, and so does every later one, because what the recorder counted no
+longer matches the log.
 
 Repeat lines make a polling Block's recording proportional to its events:
 the reference kernel's never-parking variant (spec 09) records a few
@@ -643,7 +656,10 @@ timeline names a coherent state: each Block's horizon is the count of
 its own operations witnessed up to that `seq`. The count is sound only
 over an unbroken timeline: a runtime must refuse a seek whose `seq` lies
 past a gap (a witnessed operation whose entry the log failed to keep) or
-past the end of the log, rather than hand a Block a miscounted horizon.
+past the end of the log, rather than hand a Block a miscounted horizon —
+and a horizon past the end of the Block's own transcript (operations the
+session log witnessed but the transcript lost) is refused too
+(`conflict`), never cut short at the end.
 
 The handoff is sound only when the world's half of the state needs no
 reconstruction. Replay suppresses effects, so a prefix that wrote into

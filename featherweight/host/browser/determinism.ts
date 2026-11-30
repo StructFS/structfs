@@ -114,9 +114,11 @@ export class SeededSources {
   }
 
   /// Fast-forward past a replayed prefix (spec 12 seek): `words`
-  /// entropy draws and `ticks` clock reads (saturating).
-  fastForward(words: number, ticks: bigint | number): void {
-    splitmix64Skip(this.entropy, BigInt(Math.max(0, Math.floor(words))));
+  /// entropy draws (a jump, modulo 2^64 as natively) and `ticks` clock
+  /// reads (saturating).
+  fastForward(words: bigint | number, ticks: bigint | number): void {
+    const count = typeof words === "bigint" ? words : BigInt(Math.max(0, Math.floor(words)));
+    splitmix64Skip(this.entropy, count < 0n ? 0n : count);
     this.advance(BigInt(ticks));
   }
 }

@@ -12,10 +12,12 @@ import { createBlockStore } from "../block-store.ts";
 import { SeededSources } from "../determinism.ts";
 import { IsoStore } from "../iso-store.ts";
 import { SessionLog } from "../session.ts";
-import { instantiate, JsonFloat, StoreError, type HostStore } from "../structfs-host.ts";
+import { splitmix64, splitmix64Skip } from "../hash.ts";
+import { instantiate, JsonFloat, status, StoreError, type HostStore } from "../structfs-host.ts";
 import {
   fromJsonl,
   MAX_REPEAT_COUNT,
+  RECORDED_REPEAT_LIMIT,
   operations,
   preambleProfile,
   RecordingStore,
@@ -76,7 +78,7 @@ test("repeated operations are one line, linking every operation to it", () => {
     ...Array<number>(9).fill(11),
     12,
   ]);
-  const ops = operations(fromJsonl(recording.jsonl()));
+  const ops = [...operations(fromJsonl(recording.jsonl()))];
   assert.deepEqual(ops.map((op) => op.entry.path), reads);
   assert.deepEqual(ops.map((op) => op.line), linked);
 
@@ -159,7 +161,7 @@ test("the polling fixture replays, and seeks into the middle of each repeat line
     assert.equal((await instantiate(await pollProbe(), sought.store)).run(), 0, `horizon ${horizon}`);
     assert.ok(sought.replaying?.handedOff());
     // The prefix links the lines it consumed; the live rest links none.
-    const lines = operations(fromJsonl(committed)).map((op) => op.line);
+    const lines = Array.from(operations(fromJsonl(committed)), (op) => op.line);
     assert.deepEqual(
       session.entries.map((entry) => entry.entry),
       [...lines.slice(0, horizon), ...Array<undefined>(33 - horizon).fill(undefined)],
@@ -242,8 +244,17 @@ test("malformed repeat lines are refused", () => {
 test("preamble profiles count repeated operations", () => {
   const found = (path: string): TranscriptEntry => ({ op: "read", path, answer: { found: { parsed: "x" } } });
   const lines: TranscriptLine[] = [found("iso/random/uuid"), found("iso/time/now"), found("iso/random/uuid"), found("iso/time/now"), { op: "repeat", period: 2, count: 7 }];
-  assert.deepEqual(preambleProfile(lines), { entropyWords: 12, clockTicks: 5n });
-  assert.deepEqual(preambleProfile(lines, 7), { entropyWords: 8, clockTicks: 3n });
+  assert.deepEqual(preambleProfile(lines), { entropyWords: 12n, clockTicks: 5n });
+  assert.deepEqual(preambleProfile(lines, 7), { entropyWords: 8n, clockTicks: 3n });
+  // Entropy is exact past 2^53 and saturates at 2^64 − 1, as natively
+  // (`preamble_profiles_count_repeated_operations` pins the same counts).
+  const bytes = found("iso/random/bytes/1048576");
+  for (const [count, words] of [
+    [MAX_REPEAT_COUNT, 2n ** 64n - 1n],
+    [2 ** 40, 2n ** 40n * 131_072n + 131_072n],
+  ] as const) {
+    assert.equal(preambleProfile([bytes, { op: "repeat", period: 1, count }]).entropyWords, words);
+  }
   const hostile: TranscriptLine[] = [found("iso/time/after/9223372036854"), { op: "repeat", period: 1, count: MAX_REPEAT_COUNT }];
   assert.equal(preambleProfile(hostile).clockTicks, 2n ** 64n - 1n);
 });
@@ -257,4 +268,55 @@ test("a seek's fast-forward is a jump: a huge prefix count costs nothing", () =>
   const started = Date.now();
   new SeededSources(3, "j/j").fastForward(Number.MAX_SAFE_INTEGER, 0);
   assert.ok(Date.now() - started < 1000);
+  // A saturated count skips modulo 2^64: the native `skipping_is_drawing`
+  // pins the same word.
+  const state = { value: 42n };
+  splitmix64Skip(state, 2n ** 64n - 1n);
+  assert.equal(splitmix64(state), 0xa759ea27d4727622n);
+});
+
+test("a full repeat line ends at the recorder's limit, and the next operation opens another", () => {
+  const recording = new RecordingStore(new Polled());
+  const linked: (number | undefined)[] = [];
+  for (let i = 0; i < RECORDED_REPEAT_LIMIT + 12; i += 1) {
+    recording.read(DRAIN);
+    linked.push(recording.linked());
+  }
+  const lines = recording.jsonl().trimEnd().split("\n");
+  // The native `a_full_repeat_line_is_written_at_once`, line for line.
+  assert.equal(lines.length, 4);
+  assert.equal(lines[2], repeat(1, RECORDED_REPEAT_LIMIT));
+  assert.equal(lines[3], repeat(1, 10));
+  assert.deepEqual(
+    linked,
+    [0, 1, ...Array<number>(RECORDED_REPEAT_LIMIT).fill(2), ...Array<number>(10).fill(3)],
+  );
+  const replay = new ReplayingStore(fromJsonl(recording.jsonl()));
+  assert.equal(replay.remaining(), RECORDED_REPEAT_LIMIT + 12);
+});
+
+test("operations expand lazily: a hostile count costs what is taken", () => {
+  const entry: TranscriptLine = { op: "read", path: "iso/time/now", answer: "absent" };
+  const ops = operations([entry, { op: "repeat", period: 1, count: MAX_REPEAT_COUNT }]);
+  const taken = [];
+  for (const op of ops) {
+    taken.push(op.line);
+    if (taken.length === 3) break;
+  }
+  assert.deepEqual(taken, [0, 1, 1]);
+});
+
+test("a seek past the transcript's end is refused, not handed off early", () => {
+  const recording = new RecordingStore(new Polled());
+  for (let i = 0; i < 11; i += 1) recording.read(DRAIN);
+  const lines = fromJsonl(recording.jsonl());
+  const live = new Polled();
+  assert.equal(new ReplayingStore(lines, { until: 11, live }).remaining(), 11);
+  assert.throws(
+    () => new ReplayingStore(lines, { until: 12, live }),
+    (error: unknown) =>
+      error instanceof StoreError &&
+      error.code === status.CONFLICT &&
+      error.message === "cannot seek to operation 12: the transcript holds only 11 operations",
+  );
 });

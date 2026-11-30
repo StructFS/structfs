@@ -356,8 +356,14 @@ change observable behaviour.
   `{"op": "repeat", "period": k, "count": m}`: the `m` operations that
   follow, each identical to the one `k` before it. A run starts once two
   whole cycles are written and ends at the first operation off it, at a
-  class record, or when the block's run ends (the line in progress is
-  written then; a failure to write it fails the run). A polling block's
+  class record, when it reaches 4096 operations
+  (`transcript::RECORDED_REPEAT_LIMIT`; written at once, the next
+  operation opening another, so a recording cut short loses at most that
+  many answered operations), or when the block's run ends (the line in
+  progress is written then; a failure to write it fails the run). A failed
+  append closes the recording: every later operation fails rather than
+  write lines the encoder's count no longer matches. A seek horizon past
+  the transcript's end is `Conflict`, never an early handoff. A polling block's
   recording grows with what happened, not with its compute time: the
   reference kernel's never-parking variant records a few dozen lines for
   thousands of operations. Seek horizons and `remaining` count
@@ -1249,7 +1255,11 @@ change observable behaviour.
   browser's `preambleProfile` takes the whole transcript and a horizon in
   operations (it was handed a line prefix), and its session tap links the
   line an operation took after it ran (`Positioned.linked`), so a replay
-  that ran out links none, as natively.
+  that ran out links none, as natively. `transcript::operations` (browser:
+  `operations`) is a lazy iterator, never materializing a count. The
+  browser's `PreambleProfile.entropyWords` is a `bigint` (exact, saturating
+  at 2^64 − 1 as natively), and a `ReplayingStore` whose `until` is past
+  the transcript's end throws `CONFLICT`.
 
 #### namecode (0.2.0)
 

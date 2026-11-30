@@ -1059,7 +1059,9 @@ async fn a_polling_block_records_repeat_lines_that_replay_and_seek() {
     // uuid, two rounds, a repeat line of the other eight; uuid, two
     // drains, a repeat line of the other eight; int.
     assert_eq!((lines.len(), repeats), (11, 2), "{lines:?}");
-    let ops = featherweight_runtime::transcript::operations(&lines).unwrap();
+    let ops: Vec<_> = featherweight_runtime::transcript::operations(&lines)
+        .unwrap()
+        .collect();
     assert_eq!(ops.len(), 33);
     let witnessed: Vec<Option<u64>> = session_entries(&session)
         .await
@@ -1450,7 +1452,7 @@ async fn the_polling_fixture_is_byte_reproducible_and_replays() {
     assert_eq!(
         featherweight_runtime::transcript::operations(&lines)
             .unwrap()
-            .len(),
+            .count(),
         33
     );
 
