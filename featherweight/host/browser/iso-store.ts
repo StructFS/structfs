@@ -984,9 +984,16 @@ export class IsoStore implements HostStore {
 
   write(path: string, value: StoreValue): string {
     if (!withinIso(path)) throw unwired(path);
-    const response = path.match(/^iso\/server\/responses\/(\d+)$/);
+    const response = path.match(/^iso\/server\/responses\/([^/]+)$/);
     if (response !== null) {
-      const id = Number(response[1]);
+      // Only the canonical token names a request (`1`, never `01`).
+      const id = idOf(response[1] ?? "");
+      if (id === undefined) {
+        throw new StoreError(
+          status.INVALID_ARGUMENT,
+          `bad response token '${response[1] ?? ""}'`,
+        );
+      }
       this.responses.set(id, value);
       this.onResponse?.(id, value);
       return path;

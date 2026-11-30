@@ -1034,6 +1034,14 @@ fn watch_request(value: &Value) -> Result<(Path, Value), Error> {
     Ok((at, map.get("tag").cloned().unwrap_or(Value::Null)))
 }
 
+/// The request a `server/responses/{token}` or `server/cancelled/{token}`
+/// component names: only its canonical decimal (`1`, never `01` or `+1`);
+/// any other spelling names no request and is `InvalidArgument`.
+pub(crate) fn response_token(component: &str) -> Result<u64, Error> {
+    structfs_core_store::PathComponent::id_of(component)
+        .ok_or_else(|| Error::invalid_argument(format!("bad response token '{component}'")))
+}
+
 /// `{ms, tag}`, as `iso/timers` takes it.
 fn timer_request(value: &Value) -> Result<(u64, Value), Error> {
     let Value::Map(map) = value else {
@@ -1256,9 +1264,7 @@ impl IsoSurface {
                 Some(Value::Map(map))
             }
             (3, "server") if &path[1] == "cancelled" => {
-                let token = path[2]
-                    .parse()
-                    .map_err(|_| Error::invalid_argument("invalid response token"))?;
+                let token = response_token(&path[2])?;
                 Some(Value::Bool(
                     self.cell.request_cancellation(token).is_cancelled(),
                 ))
@@ -1477,9 +1483,7 @@ impl IsoSurface {
         let components: Vec<&str> = path.iter().collect();
         match components.as_slice() {
             ["server", "responses", token] => {
-                let token: u64 = token
-                    .parse()
-                    .map_err(|_| Error::invalid_argument("bad response token"))?;
+                let token = response_token(token)?;
                 self.cell.respond(token, value);
                 Ok(path.clone())
             }
@@ -1905,6 +1909,40 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A request is addressed only by its canonical token: `01` names no
+    /// request, so it is refused and leaves request 1 pending.
+    #[tokio::test]
+    async fn only_the_canonical_response_token_answers() {
+        let (cell, iso) = surface();
+        let _first = cell.enqueue("read", path!("a"), Value::Null);
+        let second = cell.enqueue("read", path!("b"), Value::Null);
+        // (`+1` is no path component, so it never reaches the surface.)
+        for alias in ["01".to_string(), "001".to_string()] {
+            let responses =
+                path!("server/responses").join(&Path::from_components(vec![alias.clone()]));
+            let err = iso.write(&responses, Value::from(1i64)).await.unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument { .. }),
+                "{alias}: {err}"
+            );
+            let cancelled =
+                path!("server/cancelled").join(&Path::from_components(vec![alias.clone()]));
+            let err = iso.read(&cancelled).await.unwrap_err();
+            assert!(
+                matches!(err, Error::InvalidArgument { .. }),
+                "{alias}: {err}"
+            );
+        }
+        assert_eq!(
+            read_value(&iso, &path!("server/cancelled/1")).await,
+            Some(Value::Bool(false))
+        );
+        iso.write(&path!("server/responses/1"), Value::from(7i64))
+            .await
+            .unwrap();
+        assert_eq!(second.await.unwrap(), Value::from(7i64));
     }
 
     /// A timer reserves the envelope it will deliver (`{op, tag}`), as
