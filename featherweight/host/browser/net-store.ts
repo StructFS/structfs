@@ -1293,6 +1293,7 @@ export class Conn {
   }
 
   setOption(key: string, value: StoreValue): void {
+    if (this.phase.name === "failed") throw conflict("connection failed");
     this.options = { ...this.options, [key]: value };
   }
 

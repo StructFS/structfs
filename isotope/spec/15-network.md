@@ -116,7 +116,8 @@ handle's node is the connection's state, and Null closes gracefully.
   socket on a blocking thread, never a runtime worker); any other key, or
   a value of the wrong shape or beyond its range, is `invalid_argument`.
   Every provider validates and records them; a host edge applies them to
-  its socket (the host may round buffer sizes).
+  its socket (the host may round buffer sizes). An option write to a
+  failed connection is `conflict`.
 - **Closing a connecting connection abandons the connect**: the host
   attempt and its socket go at once, so a Block that connects and closes
   in a loop holds nothing beyond its budgets. A closed open connection

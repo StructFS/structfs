@@ -408,6 +408,7 @@ const OPS: &[Op] = &[
     w("web", "tcp/conns/1", "null"),
     w("web", "tcp/connect", r#"{"to": "nowhere:80"}"#),
     r("web", "tcp/conns/2/reason"),
+    w("web", "tcp/conns/2/options/nodelay", "true"),
     w("web", "tcp/conns/2", "null"),
     w("web", "tcp/connect", r#"{"to": "CACHE.:80"}"#),
     r("web", "tcp/conns/3/reason"),

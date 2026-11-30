@@ -815,12 +815,20 @@ impl Conn {
     }
 
     /// Set a validated option, applying it to the transport when it can.
+    /// `Conflict` on a failed connection, as on any failed or reset one.
+    ///
+    /// Applied and recorded under one hold of the state lock, the one
+    /// [`open`](Self::open) applies the recorded options under, so a
+    /// connect completing meanwhile never misses the value recorded.
     pub fn set_option(&self, key: &str, value: Value) -> Result<(), Error> {
-        let control = lock(&self.state).control.clone();
-        if let Some(control) = control {
+        let mut state = lock(&self.state);
+        if matches!(state.phase, Phase::Failed(_)) {
+            return Err(Error::conflict("connection failed"));
+        }
+        if let Some(control) = &state.control {
             control.set_option(key, &value)?;
         }
-        lock(&self.state).options.insert(key.to_string(), value);
+        state.options.insert(key.to_string(), value);
         Ok(())
     }
 
@@ -1156,6 +1164,20 @@ mod tests {
             poll_once(conn.ready(true, false)),
             std::task::Poll::Ready(Err(Error::Cancelled { .. }))
         ));
+    }
+
+    /// An option write to a failed connection is `Conflict` and records
+    /// nothing, as on a policy's failed slot or a reset handle.
+    #[test]
+    fn a_failed_connection_refuses_options() {
+        let conn = Conn::connecting("b:2".into(), crate::schema::default_options());
+        conn.set_option("nodelay", Value::Bool(true)).unwrap();
+        conn.fail(Reason::Refused);
+        assert!(matches!(
+            conn.set_option("nodelay", Value::Bool(false)),
+            Err(Error::Conflict { .. })
+        ));
+        assert_eq!(conn.option("nodelay"), Some(Value::Bool(true)));
     }
 
     /// A connection's lens entry follows its interest, as its

@@ -185,6 +185,7 @@
 {"data":"null","op":"write","path":"tcp/conns/1","view":"web"},
 {"data":"{\"to\": \"nowhere:80\"}","op":"write","path":"tcp/connect","view":"web"},
 {"op":"read","path":"tcp/conns/2/reason","view":"web"},
+{"data":"true","op":"write","path":"tcp/conns/2/options/nodelay","view":"web"},
 {"data":"null","op":"write","path":"tcp/conns/2","view":"web"},
 {"data":"{\"to\": \"CACHE.:80\"}","op":"write","path":"tcp/connect","view":"web"},
 {"op":"read","path":"tcp/conns/3/reason","view":"web"},

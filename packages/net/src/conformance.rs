@@ -554,6 +554,16 @@ where
         "Conflict",
         "tx on a failed connection",
     );
+    assert_err(
+        write(
+            &mut c,
+            &format!("{conn}/options/nodelay"),
+            Value::Bool(true),
+        )
+        .await,
+        "Conflict",
+        "an option write on a failed connection",
+    );
     close(&mut c, &conn).await;
 }
 

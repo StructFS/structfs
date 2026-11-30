@@ -230,6 +230,22 @@ async fn publication_links_and_refusals() {
         read(&mut guest, "resolve/db/ready").await,
         read(&mut guest, "resolve/db").await
     );
+    // Link names compare as a resolver compares them: `DB.` is `db` (no
+    // allow rule admits it otherwise).
+    let shouted = write(&mut guest, "tcp/connect", to("DB.:8080"))
+        .await
+        .unwrap();
+    read(&mut guest, &format!("{shouted}/ready/write"))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&mut guest, &format!("{shouted}/state")).await,
+        Some(Value::from("open"))
+    );
+    assert_eq!(
+        read(&mut guest, "resolve/DB/addrs/0").await,
+        Some(Value::from("127.0.0.1"))
+    );
 
     // UDP: published binds, port-0 client binds, and checked sends.
     let server = write(&mut guest, "udp/bind", map([("port", Value::from(53i64))]))
@@ -918,6 +934,17 @@ async fn held_connections_read_and_write_like_any() {
     assert!(read(&mut guest, &format!("{pending}/shutdown"))
         .await
         .is_some());
+    // Only the declared readiness paths park or answer, as on the Engine:
+    // anything else beneath `ready` reads absent at once.
+    for handle in [&pending, &failed] {
+        for path in ["ready", "ready/bogus", "ready/read/x"] {
+            let at = format!("{handle}/{path}");
+            let got =
+                tokio::time::timeout(std::time::Duration::from_secs(5), read(&mut guest, &at))
+                    .await;
+            assert_eq!(got.expect("does not park"), None, "{at}");
+        }
+    }
     for (path, value, expect) in [
         ("tx", Value::from("x"), "overloaded"),
         ("shutdown", Value::Null, "conflict"),

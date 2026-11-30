@@ -183,6 +183,7 @@
 {"answer":{"wrote":"tcp/conns/1"},"op":"write","path":"tcp/conns/1","view":"web"}
 {"answer":{"wrote":"tcp/conns/2"},"op":"write","path":"tcp/connect","view":"web"}
 {"answer":{"found":"[\"structfs-value\",1,[\"string\",\"unreachable\"]]"},"op":"read","path":"tcp/conns/2/reason","view":"web"}
+{"answer":{"failed":{"kind":"conflict","message":"connection failed"}},"op":"write","path":"tcp/conns/2/options/nodelay","view":"web"}
 {"answer":{"wrote":"tcp/conns/2"},"op":"write","path":"tcp/conns/2","view":"web"}
 {"answer":{"wrote":"tcp/conns/3"},"op":"write","path":"tcp/connect","view":"web"}
 {"answer":{"found":"[\"structfs-value\",1,[\"string\",\"refused\"]]"},"op":"read","path":"tcp/conns/3/reason","view":"web"}
