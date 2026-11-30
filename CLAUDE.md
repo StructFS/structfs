@@ -86,7 +86,8 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   readable components. Lens stores build the node, then `Value::get` the
   rest of the path. Listings keyed by name are maps (name → value or
   `Reference`), never arrays of names (`ctx/mounts`, `ctx/registers`,
-  `ctx/help`). A name that would collide with a lens path is refused where
+  `ctx/help`); the one exception is a `HandleStore`'s handle listing (see
+  *Handle protocol*). A name that would collide with a lens path is refused where
   the lens serves it: the help store refuses topics `meta`/`search` (a store
   mounted at `/meta` is fine, it just gets no help redirect or topic), and
   registers refuse `docs`. Write-only action paths read as
@@ -140,7 +141,12 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   never park, `finish` is a graceful close), lost-wakeup-proof
   parking (`Gate`), and cancellation that fails reads but not writes
   (`CancelToken`); certified by `handles::conformance`. State's outstanding
-  handles are a `HandleStore`
+  handles are a `HandleStore`. Its root and `outstanding` both read as
+  `{"items": [Reference, ...]}` (`outstanding_listing`), not an id-keyed
+  map: the root shares its names with `docs` and `outstanding`, and a
+  handle lives at `outstanding/{id}`, never at `{id}` beneath the root, so
+  ids cannot be the root listing's keys (structfs-net's own handle
+  collections are id → `Reference` maps)
 - **Network profile** (`structfs-net`, facade `network`/`network-edge`;
   isotope/spec/15; `structfs_net::TEMPLATES` is the path list): `tcp/listen`,
   `tcp/connect`, `udp/bind` return handle paths (`tcp/listeners/{id}`,
