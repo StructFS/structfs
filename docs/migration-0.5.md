@@ -856,8 +856,10 @@ let runtime = Runtime::new(config);
 | `SessionEntry::cursors_at(&entries, seq)` → `HashMap<String, u64>` | → `Result<HashMap<String, u64>, Error>`; refuses a `seq` past a gap or the end of the log |
 | reading a transcript/session log root as an array | `transcript::read_log(&store).await` (or `read_log_sync` for a synchronous store); the root is `{len, entries}` |
 | `HostStdio` wrote stdout synchronously | stdout and stderr go through one queue a `fw-stdout` thread writes, in order: call `console::flush_host_output(timeout)` before the process exits, and `console::host_err` for host diagnostics (`fw` flushes on every exit and on a fatal panic) |
-| `iso/console/tx` wrote any length, parking on a slow terminal | at most 64 KiB a write (`InvalidArgument` beyond), whole or `Overloaded`; read `tx/room`, watch `tx/ready` |
-| a diverged replay failed the operation (a block could swallow it and exit 0) | the run fails with the divergence, and every later operation fails with it |
+| a guest written against the earlier `iso/console/{stdin,stdout,stderr}` shape (zaqaru's kernel; spec 09, *Migrating*) | `rx/{max}`, `tx` and `err`, with no aliases. `rx/{max}` never parks: absent is *nothing yet* (it was EOF), and EOF is an empty `Bytes`; instead of parking on `stdin`, watch (or read) `iso/console/ready`, then read `rx/{max}` until it answers absent. A `tx` write is at most 64 KiB (`InvalidArgument` beyond) and moves whole or answers `Overloaded`; read `tx/room`, watch `tx/ready` |
+| `HostStdio`/`ScriptedStdio` `iso/stdio/stdin`: a line with invalid UTF-8 ended stdin | it reads with U+FFFD replacements (lossy); a line longer than 64 KiB is answered in 64 KiB pieces; `ScriptedStdio::with_input` queues each line with a `\n` after it and reads back by splitting on `\n`, so a given line containing `\n` reads as several lines |
+| a diverged replay failed the operation (a block could swallow it and exit 0) | the run fails with the divergence, and every later operation fails with it; a transcript that runs out after shutdown was requested answers `Cancelled` |
+| a seek horizon past a transcript's end handed off to the live run early | refused as `Conflict` ("cannot seek to operation N: the transcript holds only M operations") |
 
 `ExecutionScope::cancel` and `AssemblyRequest::cancel` are unchanged — they
 cancel in-flight calls and own nothing to close. `AssemblyInstance` is
@@ -916,6 +918,14 @@ beneath `config` in a block that has `config`, are rejected (the parser and
   whose `until` is past the transcript's end throws `CONFLICT`. A
   `Positioned` passed to `tapStore` may implement `linked()`, read after
   each operation.
+- A replay divergence fails the run: `WorkerHost.finished()` and
+  `shutdown()` reject with `DivergedRun` (they resolved with whatever exit
+  code the guest returned) and `divergence()` holds it; every later
+  operation fails with the same error. A transcript that runs out after
+  `shutdown()` was asked answers `cancelled` instead. Handle the rejection.
+- With a console attached, `iso/log/{level}` lines also go onto its
+  stderr (`[level] block: text`, `\r\n` while raw), behind earlier stdout;
+  `onLog` is still told, so a page rendering both shows each line twice.
 
 ## Isotope spec and wire
 
@@ -929,7 +939,7 @@ beneath `config` in a block that has `config`, are rejected (the parser and
 | `iso/time/after/{ms}` any span | spans past 9223372036854 ms are `invalid_argument` |
 | `iso/random/bytes/{n}` with an unparsably long `n` → `invalid_argument` (native) | `resource_limit` |
 | transcript floats and key order host-specific | floats render as serde_json (ryu) renders them; keys sorted by UTF-8 bytes |
-| one transcript line per operation (besides class records) | a repeat line `{"op": "repeat", "period": k, "count": m}` stands for `m` operations, each the one `k` before it (spec 12, *Repeated Operations*); count and walk operations with `transcript::operations(&lines)` (browser: `operations(lines)`), not by lines; every operation a repeat line stands for links it in the session log |
+| one transcript line per operation (besides class records) | a repeat line `{"op": "repeat", "period": k, "count": m}` stands for `m` operations, each the one `k` before it (spec 12, *Repeated Operations*); count and walk operations with `transcript::operations(&lines)?` (it returns `Result`; browser: `operations(lines)`), not by lines; every operation a repeat line stands for links it in the session log |
 
 Readers of transcripts written by 0.4 hosts should not expect byte-identical
 re-recordings.

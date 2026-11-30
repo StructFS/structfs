@@ -8,19 +8,16 @@ read/write interface.
 
 ## Library quickstart
 
-This README describes **0.5.0**, which is not yet published (0.4.0 is the
-published release, with the older feature names); until it is, depend on this
-repository by `git` or `path`.
-See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md)
-and [platform matrix](https://github.com/StructFS/structfs/blob/main/docs/platforms.md).
+This README describes **0.5.0**. Its feature names differ from 0.4's; the
+[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
+maps them. See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md),
+[platform matrix](https://github.com/StructFS/structfs/blob/main/docs/platforms.md)
+and [registry status record](https://github.com/StructFS/structfs/blob/main/docs/release-status.md).
 
 ```toml
 [dependencies]
-structfs = { git = "https://github.com/StructFS/structfs", features = ["persist"] }
+structfs = { version = "0.5.0", features = ["persist"] }
 ```
-
-Once 0.5.0 is on crates.io this becomes
-`structfs = { version = "0.5.0", features = ["persist"] }`.
 
 The `path!` macro expands hygienically through the facade, so no direct
 `structfs-core-store` dependency is needed.
@@ -82,15 +79,17 @@ Default features expose only the core contract.
 | `service` | `service` | Portable: `service::handles` (handle stores, gates, cancellation, duplex streams) and `service::Page` | `async` |
 | `service-runtime` | `service` | Native: routing, call contexts, owners and supervisors, adapters, owned tails | `service` |
 | `state` | `state` | Revisioned state, bounded observation and `state::profiles` (capability profiles, headless sessions), with the reference provider | `service-runtime` |
+| `network` | `network` | Portable: the `structfs.network` profile (TCP/UDP as stores), `MemoryNetwork`, `Switch`, `Policy`, `Union`, `Resume`, `conformance` | `service` |
+| `network-edge` | `network` | Native: the host `Edge` over Tokio sockets | `network` |
 | `full` | all | Every feature above | |
 
-The core, `async`, `typed`, `net` and `service` build for
-`wasm32-unknown-unknown`; `net-blocking`, `net-streaming` and `service-runtime`
-need a native HTTP client or Tokio scheduling. Rust 1.96+ is supported. Higher-level consistency, persistence,
+The core, `async`, `typed`, `net`, `service` and `network` build for
+`wasm32-unknown-unknown`; `net-blocking`, `net-streaming`, `service-runtime`
+and `network-edge` need a native HTTP client, host sockets or Tokio scheduling. Rust 1.96+ is supported. Higher-level consistency, persistence,
 observation and process guarantees belong to each store's documented contract.
 
 See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md),
 [0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
-(unreleased line; the [0.4 guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md)
-covers the published release),
+(the [0.4 guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md)
+covers upgrades to 0.4),
 and [release procedure](https://github.com/StructFS/structfs/blob/main/docs/releasing.md).

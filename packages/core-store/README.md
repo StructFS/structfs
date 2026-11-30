@@ -11,8 +11,7 @@ Mounts and overlays compose stores without adding persistence or transaction gua
 
 ## Version and support
 
-0.4.0 is the published release; this checkout is 0.5.0, not yet published.
-Both support Rust 1.96+. See the [API documentation](https://docs.rs/structfs-core-store)
+This README describes 0.5.0, which supports Rust 1.96+. See the [API documentation](https://docs.rs/structfs-core-store)
 for compiled examples and full contracts.
 Read the [0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
 (or the [0.4 guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md) from 0.3) before upgrading

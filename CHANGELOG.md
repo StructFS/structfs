@@ -432,18 +432,10 @@ change observable behaviour.
   lane, so it does not overtake earlier stdout; past 64 KiB of it
   waiting behind a stuck stdout it goes straight out (out of order,
   never lost). A panicking sink cannot wedge parked writers.
-  `Stdio::console_output` supplies it. **Breaking — embedders.**
-  `HostStdio` stdout is now asynchronous, written by one `fw-stdout`
-  thread: call `console::flush_host_output(timeout)` before the process
-  exits (`fw` does, on every exit path and on a fatal panic; `host_err`
-  writes a diagnostic in order). `ScriptedStdio::stall_output`/
+  `Stdio::console_output` supplies it (see *Featherweight* under Changed
+  for `HostStdio`'s asynchronous stdout). `ScriptedStdio::stall_output`/
   `resume_output` script a stalled terminal. `tx/room` and `tx/ready` are
   inputs.
-- featherweight-runtime: a replay that diverges fails its run (spec 12):
-  the first divergence is sticky — every later operation fails with it —
-  and the run ends failed with it whatever the block did with the error.
-  A transcript that runs out after the block's shutdown was requested
-  answers `Cancelled` instead, as the live run would.
 - featherweight-guest: `mailbox` (`next_event`, `pending`,
   `shutdown_requested`, `respond_read`,
   `respond_write`, `respond_error`, `wire_type`), `watch` (`arm`,
@@ -509,8 +501,8 @@ change observable behaviour.
   networked blocks (`network::lookup_share`) and accounted by its path
   across restarts. Recordings keep every byte read from the network
   and are unbounded; the README says how to bound them.
-- fw: SIGHUP, SIGINT, SIGQUIT and SIGTERM no longer leave the terminal
-  raw (unix; spec 09, *Console*). A `fw-signals` thread (signal-hook,
+- fw: a run ended by SIGHUP, SIGINT, SIGQUIT or SIGTERM leaves the
+  terminal cooked (unix; spec 09, *Console*). A `fw-signals` thread (signal-hook,
   independent of the async runtime, so busy workers cannot delay it)
   flushes the blocks' output for at most a second (a block's write still
   moving its pieces included: `ConsoleOutput::drain` now waits for a
@@ -661,12 +653,28 @@ change observable behaviour.
   connections); spec 13 points at the profile instead of prescribing no
   network manager; spec 05 starts blocks granted an instanced provider
   eagerly; `docs/patterns/meta.md` documents the descriptor `consuming`,
-  `template` and `class` fields and the meta-lens opt-in.
+  `template` and `class` fields and the meta-lens opt-in. Spec 15 gains
+  *The browser host* (the page's switch, grant and edge). Spec 09 gains
+  *Console*: `iso/console` as stdin bytes (`rx/{max}`, never parking;
+  absent is nothing yet, empty Bytes EOF) with watchable readiness
+  (`ready`), bounded output (`tx` whole or unavailable, `tx/room`,
+  watchable `tx/ready`; `err` behind earlier stdout), the terminal (`tty`,
+  `mode` raw/cooked, `size`, `size/changed/{rev}`), shared raw holds,
+  restoration on exits, panics and signals, determinism classes, the
+  browser host, and migration from the earlier
+  `iso/console/{stdin,stdout,stderr}` shape; spec 04 lists `console` in
+  the `/iso` tree.
 - namecode: `encode_forced`, `is_encoded`, `DecodeError::NonCanonical`; CLI
   `decode --strict` (the library's `decode` behaviour), accepted in any
   position, with `--` ending options.
 - tooling: `scripts/check-release.sh` fails if any publishable crate's
   package lists `site/`, `node_modules/` or `package.json`.
+- tooling: `scripts/quality_gates.sh` checks that the
+  `wasm32-unknown-unknown` target is installed (`tests/kernel.rs` builds a
+  wasm guest); `scripts/browser_host_test.sh` builds the `kernel` example
+  into `featherweight/host/browser/kernel.wasm` and runs the Node tests
+  with `--test-timeout=120000`; `scripts/check-featherweight-release.sh`
+  builds the `kernel` example.
 
 ### Changed
 
@@ -1122,6 +1130,24 @@ change observable behaviour.
   `ScriptedStdio::with_input` queues each given line with a `\n` after it
   and reads lines back by splitting on `\n`, so a given line containing
   `\n` now reads as several lines.
+- **Breaking — embedders.** `HostStdio` stdout is now asynchronous,
+  written by one `fw-stdout` thread through the bounded console output
+  (see `iso/console` under Added): call
+  `console::flush_host_output(timeout)` before the process exits (`fw`
+  does, on every exit path and on a fatal panic; `host_err` writes a
+  diagnostic in order).
+- **Breaking — replay divergence.** A replay that diverges fails its run
+  (spec 12): the first divergence is sticky — every later operation fails
+  with it — and the run ends failed with it whatever the block did with
+  the error (was: only that operation failed, so a block could swallow it
+  and exit 0). A transcript that runs out after the block's shutdown was
+  requested answers `Cancelled` instead, as the live run would.
+- **Breaking — seek.** A seek horizon past a transcript's end
+  (`TranscriptMode::Seek`'s `to`, and so `fw --seek` over a transcript
+  whose tail was lost) is refused as `Conflict` ("cannot seek to
+  operation N: the transcript holds only M operations"), where it used to
+  hand off to the live run early, at the end. A horizon at the end
+  exactly still seeks the whole transcript.
 - **Breaking — runtime construction.** Runtimes are built from a frozen
   `RuntimeConfig` (see Added); the `Runtime` builders are removed.
   `register_builtins` and `featherweight_component::register` take

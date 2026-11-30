@@ -15,8 +15,8 @@ runtime: blocks are pico-processes whose entire world is
   network connection: `rx/{max}` takes up to `max` bytes without parking
   (empty is EOF, absent is nothing yet), `ready` parks until it would
   answer (so `iso/watches` can wait on it beside sockets and timers),
-  `tx`/`err` write whole chunks, and `tty` reports `{tty, mode, rows,
-  cols}` with `tty/mode` (raw/cooked), `tty/size` `{rows, cols, rev}` and
+  `tx`/`err` write whole chunks, and `tty` reports `{tty, mode, rows?,
+  cols?}` (the size only for a terminal) with `tty/mode` (raw/cooked), `tty/size` `{rows, cols, rev}` and
   a watchable `tty/size/changed/{rev}`. Line reads of `stdio/stdin` take
   from the same queue. A `Stdio` backend supplies it (`Stdio::console`):
   `HostStdio` pumps the process's stdin into a bounded queue,
@@ -171,8 +171,11 @@ their I/O cancellation and deadlines.
 
 `HostStdio` output is asynchronous: blocks' stdout (`iso/console/tx`,
 `iso/stdio/stdout`) and stderr (`iso/console/err`, `stdio/stderr`,
-`StderrLog`) go through one bounded queue written by a `fw-stdout` thread,
-in order. An embedder whose blocks write to the host's terminal calls
+`StderrLog`) go through one bounded queue written by a `fw-stdout` thread.
+Stderr is its own lane: it waits behind the stdout written before it while
+at most 64 KiB of it is waiting; past that (behind a stuck stdout) it goes
+out at once, ahead of the queued stdout — out of order, but never lost.
+An embedder whose blocks write to the host's terminal calls
 `console::flush_host_output(timeout)` before its process exits (and
 `console::host_err` for its own diagnostics, so they keep their place);
 `restore_host_terminal_on_fatal_panic` flushes too.
@@ -332,8 +335,9 @@ missing measurements are absent. Joined execution has zero current memory,
 while peaks and consumption remain available. These are not process RSS or
 request-attributed CPU measurements. `iso/execution/budget` exposes policy
 revisions and accounting read-only; `iso/capabilities` lists granted mount
-prefixes. Network, binary console and configuration providers should be wired
-outside `iso/`.
+prefixes. Network providers are wired outside `iso/` (`services/network`)
+and configuration is injected read-only at `config`; the binary console is `iso/console` itself
+(spec 09), supplied by the `Stdio` backend rather than wired.
 
 Signals, registered timers and armed watches share a per-block event budget
 (`BlockView::event_budget`), defaulting to 256 events and 1 MiB logical

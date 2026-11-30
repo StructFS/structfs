@@ -8,8 +8,9 @@ compatible with Rust, Go, JavaScript, and Python.
 
 ## Version
 
-0.1.1 is the published release; this checkout is 0.2.0, not yet published.
-0.2.0 is breaking: `decode` is strict (it rejects non-canonical spellings),
+This README describes 0.2.0 (see the StructFS
+[changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md)).
+0.2.0 is breaking from 0.1: `decode` is strict (it rejects non-canonical spellings),
 `encode` is no longer idempotent (see below), and the MSRV is Rust 1.96.
 
 ## Usage
@@ -53,8 +54,7 @@ string is already an encoding, and `encode_forced` when you need a
 ## CLI
 
 ```bash
-cargo install --path namecode   # 0.2.0, from a checkout of this repository
-# (`cargo install namecode` installs the published 0.1.1, which has no --strict)
+cargo install namecode --version 0.2.0 --locked   # 0.1 has no --strict
 
 namecode encode "hello world"
 # _N_helloworld__fa0b

@@ -106,8 +106,9 @@ explicitly granted, despite being under `iso/`.
 Do not add runtime-specific `iso/net`, `iso/config` or filesystem branches.
 Application configuration and external services are assembly grants. Suggested
 mount names are `config`, `services/clock`, `services/entropy`,
-`services/console`, `services/network`, `services/storage`, and
-`services/telemetry`; these names are conventions, not reserved prefixes.
+`services/network`, `services/storage`, and `services/telemetry`; these names
+are conventions, not reserved prefixes. The console is not a grant: it is
+`iso/console` (spec 09), served to every Block.
 
 ## Capability service schemas
 
@@ -124,7 +125,7 @@ entropy values. Deterministic providers are explicit grants.
 | Clock | read `realtime_ns`: Integer Unix nanoseconds; read `monotonic_ns`: Integer nanoseconds relative to a provider-defined origin; read `after/{ms}`: cancellable wait, Null on completion |
 | Entropy | read `bytes/{n}`: exactly n Bytes; provider bounds n and total admission |
 | Binary stream | read `rx/{max}`: Bytes, empty only at EOF; write `tx`: Bytes; readiness and half-close as below |
-| Console | `stdin`, `stdout`, `stderr` submounts implement the binary-stream profile; providers restrict directions |
+| Console | `iso/console` ([spec 09](09-posix-closure.md#console)): read `rx/{max}`: Bytes, empty at EOF, absent when nothing is waiting (never parks); read `ready`: park until `rx` would answer (watchable); write `tx`: at most 64 KiB of stdout, whole or `Overloaded`, with `tx/room` and watchable `tx/ready`; write `err`: stderr; `tty`: `{tty, mode, rows?, cols?}`, `mode` raw/cooked, `size`, watchable `size/changed/{rev}` |
 | Telemetry | write `log/{level}`: `{msg: String, fields: Map}`; bounded delivery must reject overload explicitly |
 
 Network connections are consuming byte streams with the binary-stream paths

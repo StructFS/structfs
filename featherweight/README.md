@@ -6,22 +6,17 @@ into assemblies with capability wiring.
 
 ## Install
 
-This checkout is 0.5.0, which is not yet published (see the
-[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md));
-0.4.0 is the published release.
-The [registry status record](https://github.com/StructFS/structfs/blob/main/docs/release-status.md)
-records exact-version availability; the
-[changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md) lists what changed.
-Until 0.5.0 is published, install from this checkout:
-
 ```sh
-cargo install --path featherweight --locked   # 0.5.0, from a checkout
-# once published: cargo install featherweight --version 0.5.0 --locked
+cargo install featherweight --version 0.5.0 --locked
 fw shell
 ```
 
-The published release installs with
-`cargo install featherweight --version 0.4.0 --locked`.
+The [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md)
+lists what changed in 0.5.0, the
+[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
+how to upgrade from 0.4, and the
+[registry status record](https://github.com/StructFS/structfs/blob/main/docs/release-status.md)
+which versions are available on crates.io.
 
 Rust 1.96+ is supported. Embedders depend on `featherweight-runtime`; core-Wasm
 guests depend on `featherweight-guest`. The component-model adapter and WASI shim
@@ -257,7 +252,10 @@ the REPL's network mount serves the same at `observe`.
   lets immediate shutdown and deadlines stop a spinning guest
 - **The browser host** (`featherweight/host/browser`): the core binding
   hosted in TypeScript with no runtime dependencies — the same `kv.wasm`
-  runs resident in a Web Worker, its mailbox read parked in `Atomics.wait`
+  runs resident in a Web Worker, its mailbox read parked in `Atomics.wait`.
+  It grants the network profile (a port of the crate's `Switch`, with the
+  page connecting to published ports) and `iso/console` (the page is the
+  terminal), so the `kernel` example runs there unchanged
   (`./scripts/browser_host_test.sh` for the Node tests; `npm run build &&
   node serve.ts` in `featherweight/host/browser` for the live demo)
 - **The WASI tower** (spec 10): the runtime has no WASI dependency —
@@ -296,4 +294,6 @@ with no terminal.
 Blocks declare their transport in
 the manifest — JSON, CBOR, and FlexBuffers are supported equivalently
 (`MultiCodec::standard()`); cross-format translation between blocks is
-untested, and the browser host speaks JSON only.
+untested. The browser host speaks plain JSON or the tagged Value JSON
+profile (`application/vnd.structfs.value+json;version=1`), not CBOR or
+FlexBuffers.

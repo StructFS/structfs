@@ -59,6 +59,8 @@ cannot wire paths under `/iso/`.
 │   ├── rx/{max}        # Read: <= max bytes; empty = EOF; absent = none yet
 │   ├── ready           # Read: park until rx would answer (watchable)
 │   ├── tx, err         # Write: Bytes (or a string) to stdout / stderr
+│   ├── tx/room         # Read: the bytes a tx write takes now
+│   ├── tx/ready        # Read: park until tx has room (watchable)
 │   └── tty             # {tty, mode, rows?, cols?}; mode, size,
 │                       #   size/changed/{rev} (watchable)
 ├── timers              # Mailbox timers (POSIX closure, see 09)

@@ -27,8 +27,13 @@ The normative specification of Isotope concepts:
 - [06-protocol.md](spec/06-protocol.md) — Store operation semantics
 - [07-server-protocol.md](spec/07-server-protocol.md) — How Blocks serve requests
 - [08-assembly-management.md](spec/08-assembly-management.md) — Deploying and updating Assemblies
-- [14-capability-profiles.md](spec/14-capability-profiles.md) — Optional application store contracts
+- [09-posix-closure.md](spec/09-posix-closure.md) — Environment, stdio, the console, timers, watches and process control
+- [10-wasi-tower.md](spec/10-wasi-tower.md) — WASI as a shim over the Block ABI
+- [11-core-wasm-binding.md](spec/11-core-wasm-binding.md) — The core-wasm binding (`structfs.read`/`structfs.write`)
+- [12-determinism.md](spec/12-determinism.md) — Determinism, transcripts, replay and seek
 - [13-embedding.md](spec/13-embedding.md) — Embedding, resource accounting, and capability service profiles
+- [14-capability-profiles.md](spec/14-capability-profiles.md) — Optional application store contracts
+- [15-network.md](spec/15-network.md) — The `structfs.network` profile: TCP/UDP as stores
 
 ### Rationale (`rationale/`)
 
