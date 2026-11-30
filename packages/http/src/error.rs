@@ -21,7 +21,7 @@
 //! | `Http(e)` carrying 429 / 503 | `Overloaded` |
 //! | `Http(e)` otherwise | `Store { store: "http" }` |
 //! | `Status { .. }` | same status mapping as above |
-//! | `UrlParse`, `InvalidUrl`, `InvalidMethod`, `InvalidHeader*` | `InvalidArgument` |
+//! | `UrlParse`, `InvalidUrl`, `InvalidMethod`, `InvalidHeader*`, `DuplicateHeader` | `InvalidArgument` |
 //! | `Json(e)` | `Codec` (JSON decode) |
 //! | `BodyTooLarge` | `ResourceLimit` |
 //! | `ClientBuild`, `Runtime`, `Other` | `Store { store: "http" }` |
@@ -62,6 +62,12 @@ pub enum Error {
 
     #[error("Invalid header value: {0}")]
     InvalidHeaderValue(#[from] http::header::InvalidHeaderValue),
+
+    /// A request carried two header names that differ only in case.
+    /// HTTP header names are case-insensitive, so one would silently
+    /// replace the other; which one is not determined by the request.
+    #[error("Duplicate header: '{name}' is given more than once (header names ignore case)")]
+    DuplicateHeader { name: String },
 
     /// A response whose status a store treats as the failure itself.
     ///
@@ -200,7 +206,8 @@ impl From<Error> for CoreError {
             | Error::InvalidUrl { .. }
             | Error::InvalidMethod { .. }
             | Error::InvalidHeaderName(_)
-            | Error::InvalidHeaderValue(_) => CoreError::invalid_argument(message),
+            | Error::InvalidHeaderValue(_)
+            | Error::DuplicateHeader { .. } => CoreError::invalid_argument(message),
 
             Error::Json(_) => CoreError::decode(Format::JSON, message),
 

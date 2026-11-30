@@ -851,7 +851,8 @@ change observable behaviour.
   are `items`, `next` and `done`. Tail pages use the shared page form
   `{items, next, done}` (was `{items, next, status: "open"}`), are bounded by
   the page size (were the whole tail), and `next` is the cursor after the
-  returned items; `done` is always `false` for a live log. `LogStore`
+  returned items; `done` is always `false` for a live log. A cursor past
+  the end is `Conflict` (was clamped to `next = len`). `LogStore`
   rejects appending Null with `InvalidArgument`. The store passes
   `conformance::check_read_consistency`.
 - **Breaking —** `append_log` and `persist` are private modules; every item
@@ -861,6 +862,12 @@ change observable behaviour.
   retrying them all on the next write if a sync failed) and, best effort,
   the file's pre-existing ancestor chain on each backing instance's first
   write.
+- `JsonFileBacking` saves keep the replaced file's permissions (were reset
+  to the temp file's `0600`) and rewrite a symlink's target instead of
+  replacing the link with a regular file. `JsonlFileBacking` writes each
+  record with its newline in one write, and under `Synced` syncs the
+  parent directory once per instance and on file creation instead of on
+  every append.
 
 #### service
 
@@ -1015,6 +1022,14 @@ change observable behaviour.
   `with_any_origin()` opts in to other URLs but never sends default headers
   outside the base. At the root, a map with a `method` or `path` key is a
   request and anything else is POSTed. A Null write sends `DELETE`.
+  A read of a non-JSON body returns its text as a string (was Null).
+  Store path components name URL segments by key (`PathComponent::key_of`,
+  percent-encoded): `items.json` is reached through its encoded component
+  (was sent as the literal `_N_…` spelling); a spelling of no name, `.`,
+  `..` or a name holding a separator is `InvalidArgument`.
+  Header names ignore case: a request's `authorization` overrides a default
+  `Authorization`, and a request naming one header twice in different cases
+  is `InvalidArgument` (`Error::DuplicateHeader`) instead of sending either.
 - **Breaking — redirects follow an explicit policy**: the reqwest executors
   follow only same-origin redirects (was reqwest's default, ten hops
   anywhere), and `HttpClientStore::new` follows only redirects that stay
@@ -1027,8 +1042,9 @@ change observable behaviour.
   → `Overloaded`; 16 requests in flight); the background broker uses a
   bounded blocking pool instead of a thread per request, and releasing a
   handle abandons its request. One request builder serves both executors.
-  SSE ids and `retry` persist per the WHATWG spec, and a leading UTF-8 BOM
-  is skipped.
+  SSE ids and `retry` persist per the WHATWG spec, a leading UTF-8 BOM
+  is skipped, and `SseFramer::finish` discards an event the stream ended
+  inside instead of dispatching it truncated.
 
 #### sys
 
@@ -1056,8 +1072,14 @@ change observable behaviour.
   the process cwd. A rooted fs reports root-relative paths
   (`handles/{id}/meta.path`, `meta/handles/{id}/state/file`) instead of host
   paths.
+- **Breaking — fs handles check their mode and keep their cursor.** A
+  write to a `read` handle is `PermissionDenied` and an `at/{offset}` write
+  to an `append` handle is `Conflict` (O_APPEND would silently append it),
+  both before any I/O; a handle read that fails (`ResourceLimit`, invalid
+  UTF-8) leaves the cursor where it was.
 - **Breaking — read consistency.** Root and sub-store roots list children;
-  fs write-only action paths (`open`, `stat`, …) read as their schema;
+  fs write-only action paths (`open`, `stat`, …, and `handles/{id}/close`,
+  was `PermissionDenied`) read as their schema;
   `meta/handles/{id}` links `at` to `meta/handles/{id}/at` and adds a `meta`
   link; an unknown handle id reads as absent (was `NotFound`) and a
   malformed `results/{id}` is `InvalidArgument` (was absent). `docs` lists

@@ -196,7 +196,8 @@ read fs/meta                           # Machine-readable schemas for every acti
 
 Every key a read returns reads back beneath it. The root lists each action
 as a Reference to its schema, and reading a write-only action path returns
-that schema (`read fs/open` is `read fs/meta/open`). `handles` and `results`
+that schema (`read fs/open` is `read fs/meta/open`, and `read
+fs/handles/{id}/close` is `read fs/meta/handles/{id}/close`). `handles` and `results`
 read as `{"items": [...]}` listings of References (`fs/handles/items/0`).
 Under `meta/handles/{id}`, `state` is the live state inline and every other
 entry (`position`, `encoding`, `meta`, `at`, `close`) links to its description
@@ -219,9 +220,9 @@ Byte counts and offsets are unsigned integers everywhere: `stat` `size`,
 
 | `mode` | Behaviour |
 |---|---|
-| `read` (default) | Open an existing file for reading |
+| `read` (default) | Open an existing file for reading; any write is `PermissionDenied` |
 | `write` | Create or truncate, then write |
-| `append` | Create if missing, write at the end |
+| `append` | Create if missing, write at the end; only cursor writes (`handles/{id}`), an `at/{offset}` write is `Conflict` |
 | `readwrite` | Create if missing, read and write without truncating |
 | `create_new` (alias `createnew`) | Create a file that must not already exist |
 
@@ -242,7 +243,8 @@ encodings are `InvalidArgument`; nothing falls back silently.
   configurable with `FsStore::with_max_read_len`). A longer read, or an
   `at/{o}/len/{n}` with `n` above the cap, is `ResourceLimit`; nothing is
   allocated from an unchecked length. Page large files with
-  `at/{offset}/len/{n}`.
+  `at/{offset}/len/{n}`. A read that fails (over the limit, or invalid
+  UTF-8 under `utf8`) leaves the cursor where it was.
 - At most 256 handles may be open at once per store (`DEFAULT_MAX_HANDLES`,
   configurable with `FsStore::with_max_handles`); another `open` is
   `ResourceLimit` until a handle is closed.

@@ -201,6 +201,45 @@ fn default_headers_are_applied_and_overridable() {
     assert_eq!(built.headers.get("X-Custom"), Some(&"override".to_string()));
 }
 
+#[test]
+fn a_request_header_overrides_a_default_whatever_its_case() {
+    let store = client(MockExecutor::new())
+        .with_default_header("authorization", "Bearer first")
+        .with_default_header("Authorization", "Bearer default");
+    let built = store
+        .build_request(HttpRequest::get("/data").with_header("authorization", "Bearer caller"))
+        .unwrap();
+    assert_eq!(built.headers.len(), 1, "{:?}", built.headers);
+    assert_eq!(
+        built.headers.get("authorization"),
+        Some(&"Bearer caller".to_string())
+    );
+
+    // A later default replaces an earlier one spelled in another case.
+    let built = store.build_request(HttpRequest::get("/data")).unwrap();
+    assert_eq!(built.headers.len(), 1, "{:?}", built.headers);
+    assert_eq!(
+        built.headers.get("Authorization"),
+        Some(&"Bearer default".to_string())
+    );
+}
+
+#[test]
+fn a_non_json_body_reads_as_its_text() {
+    let mock = MockExecutor::new().with_response(
+        "https://api.test/robots_txt",
+        HttpResponse::new(200).with_raw_body(b"hello".to_vec()),
+    );
+    let mut store = client(mock);
+    let value = store
+        .read(&path!("robots_txt"))
+        .unwrap()
+        .unwrap()
+        .into_value(&NoCodec)
+        .unwrap();
+    assert_eq!(value, Value::String("hello".into()));
+}
+
 fn resolved(base: &str, path: &str) -> Result<String, crate::Error> {
     HttpClientStore::with_executor(base, MockExecutor::new())
         .unwrap()
@@ -439,6 +478,61 @@ fn any_origin_sends_default_headers_only_below_the_base() {
             Some("Bearer secret")
         );
     }
+}
+
+#[test]
+fn encoded_components_address_their_names_as_url_segments() {
+    let mock = MockExecutor::new()
+        .with_default_response(MockExecutor::success_response(serde_json::json!({})));
+    let mut store = client(mock.clone());
+    let named = |names: &[&str]| {
+        names.iter().fold(Path::parse("").unwrap(), |path, name| {
+            path.child(PathComponent::encode(name))
+        })
+    };
+
+    store.read(&named(&["files", "items.json"])).unwrap();
+    store
+        .write(&named(&["my-resource"]), Record::parsed(Value::Integer(1)))
+        .unwrap();
+    store
+        .write(&named(&["a b", "my-resource"]), Record::parsed(Value::Null))
+        .unwrap();
+    let sent: Vec<_> = mock
+        .recorded_requests()
+        .into_iter()
+        .map(|request| (request.method, request.path))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (Method::GET, "https://api.test/files/items.json".to_string()),
+            (Method::POST, "https://api.test/my-resource".to_string()),
+            (
+                Method::DELETE,
+                "https://api.test/a%20b/my-resource".to_string()
+            ),
+        ]
+    );
+
+    // A name that would not stay one segment, or a spelling of no name,
+    // is refused before anything is sent.
+    mock.clear_recorded();
+    let no_name = Path::parse("_N_plain").unwrap();
+    for refused in [
+        named(&[".."]),
+        named(&["."]),
+        named(&["a/b"]),
+        named(&["a\\b"]),
+        no_name,
+    ] {
+        let error = store.read(&refused).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidArgument { .. }),
+            "{refused}: {error:?}"
+        );
+    }
+    assert!(mock.recorded_requests().is_empty());
 }
 
 #[test]

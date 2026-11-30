@@ -146,7 +146,9 @@ impl HttpRequest {
     /// streaming paths validate the same things at the same time (when the
     /// executor is called, before any I/O) and fail with the same errors:
     /// URL errors as [`HttpRequest::url`], [`crate::Error::InvalidHeaderName`]
-    /// / [`crate::Error::InvalidHeaderValue`] for headers. Query parameters
+    /// / [`crate::Error::InvalidHeaderValue`] for headers, and
+    /// [`crate::Error::DuplicateHeader`] for two names that differ only in
+    /// case (header names are case-insensitive). Query parameters
     /// are appended to the URL; a JSON body is serialized and, unless the
     /// request names its own, `Content-Type: application/json` is set.
     #[cfg(any(feature = "blocking", feature = "streaming"))]
@@ -160,10 +162,15 @@ impl HttpRequest {
 
         let mut headers = HeaderMap::with_capacity(self.headers.len() + 1);
         for (name, value) in &self.headers {
-            headers.insert(
-                HeaderName::try_from(name.as_str())?,
-                HeaderValue::try_from(value.as_str())?,
-            );
+            let header = HeaderName::try_from(name.as_str())?;
+            // Names that differ only in case are one header; letting
+            // HashMap order pick the survivor would make it random.
+            if headers.contains_key(&header) {
+                return Err(crate::Error::DuplicateHeader {
+                    name: header.as_str().to_owned(),
+                });
+            }
+            headers.insert(header, HeaderValue::try_from(value.as_str())?);
         }
 
         let body = match &self.body {
@@ -1109,5 +1116,25 @@ mod tests {
             "{error}"
         );
         assert!(HttpRequest::get("/relative").prepare().is_err());
+    }
+
+    #[cfg(any(feature = "blocking", feature = "streaming"))]
+    #[test]
+    fn prepare_refuses_header_names_that_differ_only_in_case() {
+        let error = HttpRequest::get("https://api.test/x")
+            .with_header("authorization", "Bearer a")
+            .with_header("Authorization", "Bearer b")
+            .prepare()
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&error, crate::Error::DuplicateHeader { name } if name == "authorization"),
+            "{error}"
+        );
+        let core: structfs_core_store::Error = error.into();
+        assert!(
+            matches!(core, structfs_core_store::Error::InvalidArgument { .. }),
+            "{core}"
+        );
     }
 }

@@ -64,7 +64,7 @@ an empty store.
 | `read entries` | The first page | Same as `entries/from/0` |
 | `read entries/{n}` | One entry | The entry, or `None` past the end |
 | `read entries/{n}/{rest}` | Inside one entry | The value at `rest`, or `None` |
-| `read entries/from/{n}` | One page from a cursor | `{items, next, done}` |
+| `read entries/from/{n}` | One page from a cursor | `{items, next, done}`; `Conflict` when `n > len` |
 | `read entries/from/{n}/{rest}` | Inside a page | `items/0`, `next`, `done`, … |
 | `read entries/{x}`, `entries/from/{x}` | `{x}` not a canonical index (`05`, `nope`) | `InvalidArgument` |
 
@@ -90,8 +90,9 @@ means the reader has caught up for now. To follow a log, keep reading from the
 last `next`. To drain one with no concurrent writer, read `entries/from/{next}`
 until `items` is empty; to drain a live log in bounded time, read `len` first
 and stop once `next >= len`. Entries never move, so no entry is skipped or
-repeated however appends interleave. A cursor past the end is clamped to an
-empty page whose `next` is `len`.
+repeated however appends interleave. A cursor equal to `len` reads the empty,
+caught-up page; a cursor past the end (`> len`) is `Conflict`, never clamped,
+so a reader ahead of the log is not moved backwards.
 
 **Writing `Null` to `append` is rejected.** It is the one place in this crate
 where `Null` does not mean deletion: an append-only log has nothing to delete,
@@ -102,7 +103,9 @@ and a stored `Null` entry would read back indistinguishably from an absent one.
 `JsonFileBacking` and `JsonlFileBacking` default to `Durability::Buffered`: an
 acknowledgement means OS writes completed, not power-loss durability. Select
 `with_durability(Durability::Synced)` to synchronize file contents and the parent
-directory before acknowledgement. Both modes create missing parent directories;
+directory before acknowledgement (a log's parent directory once per backing
+instance and after the append that creates the file, the only times its entry
+changes; each log record and its newline go out in one write). Both modes create missing parent directories;
 Synced mode also makes the route to the file durable: directories the backing
 creates are synchronized strictly (a failed sync fails the write and is retried
 in full by the next one), and the first write through each backing instance
@@ -111,6 +114,11 @@ directory found existing may have been created by a process that crashed
 before syncing it. Ancestors this process may not open or sync (traversable
 but unreadable directories, read-only or sync-less filesystems) are skipped. Synced mode requires
 filesystem support for these operations. Use one serialized writer.
+
+A `JsonFileBacking` save writes a sibling temp file and renames it over the
+target. The replacement keeps an existing file's permissions (a new file is
+created owner-only, `0600` on Unix), and a path that is a symlink to an
+existing file has its target replaced, so the link survives.
 
 `BackedStore` and `LogStore` publish memory only after backing acknowledgement.
 A backing error leaves the previous memory state readable. Only a failure that
