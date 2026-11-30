@@ -116,8 +116,11 @@ handle's node is the connection's state, and Null closes gracefully.
   socket on a blocking thread, never a runtime worker); any other key, or
   a value of the wrong shape or beyond its range, is `invalid_argument`.
   Every provider validates and records them; a host edge applies them to
-  its socket (the host may round buffer sizes). An option write to a
-  failed connection is `conflict`.
+  its socket (the host may round buffer sizes) — every one written, and
+  of a connect's, those that differ from the defaults: a default buffer
+  size leaves the host's own sizing (its autotuning) in place, and is
+  charged as 65536. An option write to a failed connection is
+  `conflict`.
 - **Closing a connecting connection abandons the connect**: the host
   attempt and its socket go at once, so a Block that connects and closes
   in a loop holds nothing beyond its budgets. A closed open connection
@@ -125,10 +128,11 @@ handle's node is the connection's state, and Null closes gracefully.
   flushes, and a lingering close a lingering place, in bounded budgets
   (per Block, and per host with a few places reserved for every live
   Block); a close with unsent bytes that finds no drain place is
-  abortive — those bytes are dropped and the peer is reset — and a
-  lingering close that finds no place closes without linger. A close
-  with nothing unsent is always graceful: the peer reads every byte the
-  host queued, then EOF.
+  abortive — those bytes are dropped and the peer is reset — as is a
+  drain the host cuts off (a peer that stopped reading) with bytes still
+  unsent; a lingering close that finds no place closes without linger.
+  A close with nothing unsent is always graceful: the peer reads every
+  byte the host queued, then EOF.
 - **Datagrams** are at most 65,507 bytes (`invalid_argument` beyond). A
   socket queues a bounded number and bytes of them and drops arrivals
   beyond, and a datagram to an unreachable or unresolved destination is

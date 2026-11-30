@@ -34,9 +34,11 @@ const BACKOFF: Duration = Duration::from_millis(10);
 pub struct EdgeConfig {
     /// Handle budgets and buffer sizes.
     pub limits: Limits,
-    /// How long a connect may take before it fails `timeout`.
+    /// How long a connect may take, once its name resolved, before it
+    /// fails `timeout`: one bound over every address it tries.
     pub connect_timeout: Duration,
-    /// How long a name lookup may take before it is given up (absent).
+    /// How long a name lookup may take before it is given up (absent),
+    /// its wait for a lookup slot included.
     pub resolve_timeout: Duration,
     /// Statically known names, consulted before the host resolver
     /// (`localhost` by default).
@@ -57,7 +59,8 @@ pub struct EdgeConfig {
     pub host_addrs: BTreeSet<IpAddr>,
     /// How long a closed connection may keep flushing what the guest sent
     /// to a peer that has stopped reading, before the host socket is
-    /// dropped anyway.
+    /// dropped anyway — abortively when bytes were left unsent, so the
+    /// peer is reset rather than reading a cut stream as complete.
     pub close_drain: Duration,
     /// Where the edge's host name lookups run: a bounded pool shared by
     /// every edge given it, fair between them. The default is the
@@ -291,21 +294,27 @@ const DRAINING_CAP: usize = 1024;
 const LINGERING_CAP: usize = 64;
 /// Of the process-wide caps, the places reserved for every live view:
 /// its first this many closes never wait on other views' (hostile views
-/// share what is left after every view's reservation).
+/// share what is left after every view's reservation). The caps hold
+/// over the reservations: with more views than the cap has room to
+/// reserve for, a close finding the cap full is abortive all the same.
 const DRAINING_RESERVED: usize = 4;
 const LINGERING_RESERVED: usize = 1;
 
-/// The process's closes beyond the views' reservations, and the views
-/// alive (each holding a reservation).
+/// The process's closes (all of them, and those beyond the views'
+/// reservations), and the views alive (each holding a reservation).
 #[derive(Default)]
 struct CloseCaps {
     views: usize,
+    draining_held: usize,
+    lingering_held: usize,
     draining_extra: usize,
     lingering_extra: usize,
 }
 
 static CLOSE_CAPS: Mutex<CloseCaps> = Mutex::new(CloseCaps {
     views: 0,
+    draining_held: 0,
+    lingering_held: 0,
     draining_extra: 0,
     lingering_extra: 0,
 });
@@ -347,10 +356,12 @@ impl Closing {
     fn take(self: &Arc<Self>, draining: bool) -> Option<CloseSlot> {
         let mut caps = close_caps();
         let views = caps.views;
-        let (view, limit, extra, cap, reserved) = if draining {
+        let caps = &mut *caps;
+        let (view, limit, total, extra, cap, reserved) = if draining {
             (
                 &self.draining,
                 self.draining_limit,
+                &mut caps.draining_held,
                 &mut caps.draining_extra,
                 DRAINING_CAP,
                 DRAINING_RESERVED,
@@ -359,13 +370,14 @@ impl Closing {
             (
                 &self.lingering,
                 self.lingering_limit,
+                &mut caps.lingering_held,
                 &mut caps.lingering_extra,
                 LINGERING_CAP,
                 LINGERING_RESERVED,
             )
         };
         let held = view.load(Ordering::SeqCst);
-        if held >= limit {
+        if held >= limit || *total >= cap {
             return None;
         }
         let beyond = held >= reserved;
@@ -375,6 +387,7 @@ impl Closing {
             }
             *extra += 1;
         }
+        *total += 1;
         view.fetch_add(1, Ordering::SeqCst);
         Some(CloseSlot {
             view: self.clone(),
@@ -394,12 +407,22 @@ impl Drop for Closing {
 impl Drop for CloseSlot {
     fn drop(&mut self) {
         let mut caps = close_caps();
-        let (view, extra) = if self.draining {
-            (&self.view.draining, &mut caps.draining_extra)
+        let caps = &mut *caps;
+        let (view, total, extra) = if self.draining {
+            (
+                &self.view.draining,
+                &mut caps.draining_held,
+                &mut caps.draining_extra,
+            )
         } else {
-            (&self.view.lingering, &mut caps.lingering_extra)
+            (
+                &self.view.lingering,
+                &mut caps.lingering_held,
+                &mut caps.lingering_extra,
+            )
         };
         view.fetch_sub(1, Ordering::SeqCst);
+        *total = total.saturating_sub(1);
         if self.extra {
             *extra = extra.saturating_sub(1);
         }
@@ -823,7 +846,9 @@ impl Resolver {
     /// failed. The pool slot is held until the host resolver returns, so
     /// a lookup that outlives its timeout still counts.
     async fn look_up(&self, name: &str) -> Option<Vec<String>> {
-        let permit = tokio::time::timeout(self.timeout, self.pool.acquire(&self.key))
+        // One deadline for the wait on a pool slot and the lookup itself.
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        let permit = tokio::time::timeout_at(deadline, self.pool.acquire(&self.key))
             .await
             .ok()?;
         let query = name.to_string();
@@ -836,7 +861,7 @@ impl Resolver {
                     .map(|addrs| addrs.collect::<Vec<_>>()),
             }
         });
-        match tokio::time::timeout(self.timeout, task).await {
+        match tokio::time::timeout_at(deadline, task).await {
             Ok(Ok(Ok(addrs))) => {
                 let mut found: Vec<String> = Vec::new();
                 for addr in addrs {
@@ -1151,7 +1176,9 @@ impl Control for EdgeControl {
     /// `nodelay` (`TCP_NODELAY`), `keepalive` (`SO_KEEPALIVE`), `rcvbuf`
     /// and `sndbuf` (`SO_RCVBUF`/`SO_SNDBUF`, which the host may round or
     /// double), `linger` (`SO_LINGER`; Null turns it off). A value the host
-    /// refuses fails the write.
+    /// refuses fails the write. A connect's options at their defaults are
+    /// not applied ([`Conn::open`](crate::cells::Conn::open)), so default
+    /// buffers stay autotuned.
     fn set_option(&self, key: &str, value: &Value) -> Result<(), Error> {
         let Some(socket) = &self.socket else {
             return Ok(());
@@ -1299,7 +1326,9 @@ fn terminate(
     // half drops, sending FIN. Once the guest closes (the control drops),
     // the drain is bounded — in time (a peer that stopped reading cannot
     // hold the task, and the socket, forever) and in number (a close with
-    // no drain place is abortive and stops at once).
+    // no drain place is abortive and stops at once). A drain cut off with
+    // bytes unsent drops them, so it resets the peer (linger 0, and no
+    // FIN): the peer never mistakes the cut stream for a whole one.
     let closed = stop.clone();
     let shared = state.clone();
     tokio::spawn(async move {
@@ -1311,9 +1340,13 @@ fn terminate(
             }
         };
         tokio::pin!(deadline);
+        let mut cut = false;
         loop {
             let bytes = tokio::select! {
-                _ = &mut deadline => break,
+                _ = &mut deadline => {
+                    cut = shared.unsent();
+                    break;
+                }
                 read = host.0.read(chunk, &never) => match read {
                     Ok(bytes) if bytes.is_empty() => break,
                     Ok(bytes) => {
@@ -1325,7 +1358,10 @@ fn terminate(
                 },
             };
             let written = tokio::select! {
-                _ = &mut deadline => break,
+                _ = &mut deadline => {
+                    cut = true;
+                    break;
+                }
                 written = tx.write_all(&bytes) => written,
             };
             shared.in_flight.store(false, Ordering::SeqCst);
@@ -1334,7 +1370,15 @@ fn terminate(
                 break;
             }
         }
-        drop_socket(tx, &shared);
+        if cut {
+            // Linger 0 makes the last close a reset; `forget` skips the
+            // write half's shutdown (its FIN), closing with the read half.
+            let _ = socket2::SockRef::from(tx.as_ref()).set_linger(Some(Duration::ZERO));
+            shared.lingering.store(false, Ordering::SeqCst);
+            tx.forget();
+        } else {
+            drop_socket(tx, &shared);
+        }
     });
     Ok((
         guest,
@@ -1459,10 +1503,13 @@ impl Backend for EdgeBackend {
                 if addrs.len() < before {
                     failure = Reason::Denied;
                 }
+                // One deadline for every address tried: a name with many
+                // black-holed addresses holds its connecting place no
+                // longer than one.
+                let deadline = tokio::time::Instant::now() + connect_timeout;
                 for ip in addrs {
                     let attempt =
-                        tokio::time::timeout(connect_timeout, TcpStream::connect((ip, to.port)))
-                            .await;
+                        tokio::time::timeout_at(deadline, TcpStream::connect((ip, to.port))).await;
                     match attempt {
                         Err(_) => failure = Reason::Timeout,
                         Ok(Err(e)) => failure = reason(&e),
@@ -1923,7 +1970,9 @@ mod tests {
     }
 
     /// A closed connection whose peer stopped reading flushes for at most
-    /// the drain, then the host socket goes: the peer sees the end.
+    /// the drain, then the host socket goes: the peer is reset, since the
+    /// bytes left unsent were dropped (a FIN would pass the cut-off stream
+    /// for a complete one).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_close_drains_for_a_bounded_time() {
         let mut edge = Edge::with_config(
@@ -1974,13 +2023,14 @@ mod tests {
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
-        // The writer gave up: the peer reads what was flushed, then the end.
+        // The writer gave up: the peer reads at most what was flushed, then
+        // a reset.
         let mut peer = peer;
         let mut drained = Vec::new();
-        // (A reset ends the read as well as a FIN does.)
-        let _ = tokio::time::timeout(Duration::from_secs(10), peer.read_to_end(&mut drained))
+        let ended = tokio::time::timeout(Duration::from_secs(10), peer.read_to_end(&mut drained))
             .await
             .expect("the host socket was dropped after the drain");
+        assert!(ended.is_err(), "a reset, not EOF: {ended:?}");
         // Without the bound, reading would unblock the writer and every
         // accepted byte would arrive.
         assert!(drained.len() < sent, "{} of {sent}", drained.len());
@@ -2068,6 +2118,37 @@ mod tests {
         assert_eq!(
             read(&mut quick, &format!("{nothing}/reason")).await,
             Some(Value::from("unreachable"))
+        );
+    }
+
+    /// `connect_timeout` bounds the whole connect, not each address: a
+    /// name with several addresses that never answer fails within one
+    /// timeout. (Where these documentation addresses are refused at once
+    /// instead, the connect fails sooner still.)
+    #[tokio::test]
+    async fn one_connect_timeout_covers_every_address() {
+        let timeout = Duration::from_millis(400);
+        let mut edge = Edge::with_config(
+            Handle::current(),
+            EdgeConfig::default()
+                .with_connect_timeout(timeout)
+                .with_name("silent", ["192.0.2.1", "192.0.2.2", "192.0.2.3"]),
+        );
+        let start = std::time::Instant::now();
+        let conn = write(&mut edge, "tcp/connect", connect_to("silent:9"))
+            .await
+            .unwrap();
+        read(&mut edge, &format!("{conn}/ready/write"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read(&mut edge, &format!("{conn}/state")).await,
+            Some(Value::from("failed"))
+        );
+        assert!(
+            start.elapsed() < timeout * 2,
+            "{:?} for three addresses",
+            start.elapsed()
         );
     }
 
@@ -2736,6 +2817,20 @@ mod tests {
         assert!(victim.take(false).is_some(), "the victim's reservation");
         drop(held);
         drop(lingering);
+    }
+
+    /// The process-wide caps hold however many views there are: with more
+    /// views than the cap can reserve a place for, the reserved places
+    /// stop at the cap too.
+    #[test]
+    fn the_close_caps_hold_across_more_views_than_they_reserve_for() {
+        let views: Vec<_> = (0..=LINGERING_CAP)
+            .map(|_| Closing::new(usize::MAX, usize::MAX))
+            .collect();
+        let held: Vec<_> = views.iter().filter_map(|view| view.take(false)).collect();
+        assert!(!held.is_empty());
+        assert!(held.len() <= LINGERING_CAP, "{} lingering", held.len());
+        assert!(close_caps().lingering_held <= LINGERING_CAP);
     }
 
     /// Host-own refusals see through embedded forms: the host's address
