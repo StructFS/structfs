@@ -220,7 +220,9 @@ Within a turn, the runtime guarantees:
   **absent** when it expires. A store whose blocking paths declare
   `deadline_exceeded` therefore answers absent for those paths in the
   continuation of a seek, until the runtime learns the descriptor live
-  again (open question 13).
+  again (open question 13). A class record does keep `readable: false`
+  for an `observation` path, so a continuation knows a sink (*Sinks*)
+  from its record alone.
 - **"Tried once"** means the runtime polls the store's future once and
   drops it if it is not ready (in Rust, with a no-op waker). A store MUST
   NOT take anything away, or change anything, on a poll that does not
@@ -538,6 +540,17 @@ Checkpoints, steps, observation on a paused instance, and the management
   reads `false`, no stop hold is taken after it, and `paused true` and
   `step` are `conflict`. One Block's shutdown (a failed sibling's, a
   nested assembly's) releases nothing.
+- **A capture is answered wherever a held Block waits**: at its next
+  boundary, at a landed pausing seek, and after a serve turn that
+  finished it. A capture waiting on a Block that ends (or on an instance
+  that shuts down) fails `conflict` ("ended before it was captured")
+  rather than waiting for an answer that cannot come; a capture
+  requested from inside the instance, not yet run, fails then too, its
+  `checkpoints/<c>` reading `{"failed": …}`. A Block a serve turn
+  finished while held answers its capture `conflict` ("it has
+  finished").
+- **Actions requested in one turn run in the order written**: a step
+  written before a checkpoint in the same turn runs before it.
 - **Time stands still while held.** While a hold is established, the
   instance's monotonic clock stops (*Time and entropy*). Wake sets, armed
   timers and armed watches are **disarmed**. A timer keeps its remaining
@@ -1133,7 +1146,9 @@ Instance-wide fields:
 - **`determinism`**: `{"mode": "live"}`, `{"mode": "seeded", "seed": n}` or
   `{"mode": "simulation", "seed": n}`.
 - **`scheduler`**: under `Simulation`, the turnstile's draw state
-  (`{"rng": n}`) and the Blocks owed serve turns. Otherwise `null`.
+  (`{"rng": n}`), read when the capture's hold is established (a hold
+  draws nothing, so it is the state the instance's next turn would
+  draw from), and the Blocks owed serve turns. Otherwise `null`.
 
 Per Block:
 
@@ -1145,6 +1160,14 @@ Per Block:
   manifest and the counters.
 - **`wake`**: the wake set in force, if there is one. Its deadline is on
   the captured clock base.
+- **`wake_after`**: once the wake set's `iso/time/after/{ms}` wakes have
+  been given instants (at the idle return that armed it), those instants
+  on the Block's clock, in wake-set order (`null` for one not fixed).
+  A restored Block's time wakes fire at these instants, as the
+  original's would have, not a whole span after the restore.
+- **`remainder`**: when the Block was captured in the middle of a split
+  turn (a seek by unit landed inside it), the budget of the rest of that
+  turn; the restored Block's next turn is that continuation.
 - **`globals`**: every mutable global, by export name, type-tagged so that
   values are exact: `{"i32": n}`, `{"i64": n}`, `{"f32": bits}` and
   `{"f64": bits}` (IEEE bits as an unsigned integer, so NaN payloads
@@ -1156,7 +1179,12 @@ Per Block:
   all zeros.** All-zero pages are never stored.
 - **`iso`**: the `/iso` state the Block holds outside its memory:
   - armed timers (id → `{remaining_ms, tag}`) and watches (id →
-    `{path, tag}`), and the next ids;
+    `{path, tag}`), and the next ids. A timer whose event was delivered
+    but not yet read is held with `remaining_ms: 0`, and a watch whose
+    event was delivered but not read with `fired: true` (and its `error`,
+    if it fired with one): a restore delivers them again at once. Under
+    `Simulation`, a time watch (`iso/time/after/…`) holds its instant,
+    `due_ns`, on the virtual clock;
   - the terminal mode and the declared interface payload;
   - `clock`: `monotonic_ns`, the Block's `iso/time/monotonic` at the
     boundary;
@@ -1185,6 +1213,18 @@ Per Block:
   set it. A restored Block's flags start from its checkpoint's
   `effects`.
 
+**Guest-chosen values are data.** A timer's or watch's `tag`, the
+declared interface, a wake set and a provider's state are chosen by the
+Block, and may look like anything — a `Reference` included. A
+checkpoint's only `Reference`s are its `definition`, each Block's
+`artifact` and its `memory.pages` (the fields an item's count covers,
+*The page and blob stores*), so such a field (`iso`'s `timers`,
+`watches` and `interface`, `wake`, each `providers` entry) that holds a
+`Reference`-shaped map anywhere is held as its Value JSON text,
+`{"encoded": "…"}`, and so is one that is itself shaped like that
+envelope. A restore decodes it, and the Block holds exactly what it
+chose.
+
 `blocks` is keyed by each Block's transcript key, as `<inst>/blocks/<b>`
 names it (the example abbreviates them). A restore matches a Block of
 the fresh instance to its entry by that key with any `#n` instance count
@@ -1197,7 +1237,7 @@ What a checkpoint does **not** hold:
   flight, so every pending Request came from outside the instance. Its
   caller belongs to the original. Pending events from the Block's own
   timers and watches are covered by `iso` (an event delivered but not read
-  is re-armed, as in spec 12's seek). Signals not yet read are dropped,
+  is held as due, above, and delivered again). Signals not yet read are dropped,
   because they are fire-and-forget (spec 09).
 - **Requests taken but not yet answered.** A Block may take an outside
   Request in one turn and answer it in a later one. The checkpoint holds
@@ -1263,8 +1303,11 @@ write blobs <Bytes>                     → blobs/sha256_5e1a…
   changes nothing.
 - An all-zero page is refused (`invalid_argument`), because absence means
   zero.
+- A write beneath an item (`pages/<h>/…`) is `invalid_argument`: an item
+  is written whole.
 - **Reference counting.** An item's count is the number of checkpoints
-  that name it (in `memory.pages`, `definition` or `artifact`), **plus one
+  that name it (in `memory.pages`, `definition` or `artifact`; no other
+  field of a checkpoint holds a `Reference`), **plus one
   for each capture or import in progress that has selected it**. A
   capture counts every page it reuses and every page it writes as soon as
   it selects them. It releases those provisional references when it
@@ -1278,8 +1321,11 @@ write blobs <Bytes>                     → blobs/sha256_5e1a…
   host-set period, and never one with a provisional reference.
 - A runtime MAY share storage across assemblies (spec 08, *Structural
   Sharing*). The names stay per store.
-- A host bounds the stores. Writing past the quota is `resource_limit`,
-  and so is a capture that would exceed it.
+- A host bounds the stores. The quota counts the pages, the blobs and the
+  checkpoint values (each by its Value JSON encoding). Writing an item or
+  importing a checkpoint past it is `resource_limit`, and so is a capture
+  that would exceed it. Releasing a checkpoint or deleting an item gives
+  its bytes back.
 
 ### Incremental capture and the trusted hint
 
@@ -1312,7 +1358,10 @@ when the module exports:
 - **Lost bits are kept.** The runtime keeps the union of every page any
   `written_pages` call reported since the last **committed** capture, and
   clears that union only when a capture commits. A capture that fails
-  after calling `written_pages` therefore loses nothing.
+  after calling `written_pages` therefore loses nothing. A call whose
+  bitmap cannot be read (the call trapped, or the pointer is out of
+  bounds) has reset the Block's tracking all the same, so the runtime
+  then forgets its last image: the next capture hashes every page.
 - Without the export, or on an instance's first capture, the runtime
   hashes every page. A runtime MAY use its own dirty tracking (memory
   protection, say) instead.
@@ -1343,10 +1392,14 @@ write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
   12 refuses a seek. `accept` is for a caller that knows the effects are
   idempotent or irrelevant. A `held` restore is never refused for
   `effects`, because a held fork acts on nothing (*Observation*) until it
-  is released, and releasing the last hold of a fork with unaccepted
-  `effects` is that same `conflict`. To accept them later, write the list
+  is released. Its unaccepted `effects` are themselves a hold: it runs no
+  ordinary turn while any is unaccepted, whatever other holds are
+  released (a stop hold resumed included), and `paused false` is that
+  same `conflict` while any is. To accept them later, write the list
   to `<inst>/accept` (a list of mounts, extending what the restore
-  accepted; other shapes are `invalid_argument`), then release.
+  accepted; other shapes are `invalid_argument`), then release. A fork
+  goes live (providers reconciled, timers re-armed) only once its last
+  hold, this one included, is gone.
 - `replay` (optional) maps Block transcript keys to transcript names the
   management store can read: the host names the transcripts its
   management store may open (the reference
@@ -1366,8 +1419,11 @@ write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
   never had at that instant. The original instance, if it still runs, is
   untouched.
 - Each Block's artifact comes from its `artifact` blob, never from the
-  definition's artifact path. A checkpoint therefore restores in a new
-  process with nothing but its checkpoint value, pages and blobs.
+  definition's artifact path. A definition that names any other artifact
+  for a Block than its entry's `artifact` (a file path, another blob) is
+  `conflict`, before anything runs, so a restore never reads a host file.
+  A checkpoint therefore restores in a new process with nothing but its
+  checkpoint value, pages and blobs.
 - The checkpoint's `determinism` must match the restoring runtime's mode
   and seed (`conflict` otherwise). A seeded continuation is only the
   original's continuation under the same seed.
@@ -1383,15 +1439,19 @@ For each Block that has state, the runtime:
 3. builds the `/iso` surface with the captured `iso` state. It offsets the
    monotonic clock so that `iso/time/monotonic` continues from
    `clock.monotonic_ns`, and seeds the entropy stream and virtual clock
-   from `sources`. Under `Simulation`, it restores the scheduler from
-   `scheduler`.
+   from `sources`. Under `Simulation`, it restores the scheduler's draw
+   state from `scheduler` only when the restoring runtime's scheduler
+   serves nothing else (a fresh runtime, as a restore in a new process
+   has): rewinding a scheduler that also schedules other instances would
+   change their runs. A restore that fails changes nothing.
 4. If the instance starts `running`:
    1. resumable providers reconcile from their `providers` state (spec 15:
       connections `reset`, listeners re-bound at the ports the Block saw
       where policy allows, otherwise `lost`, and new ids past the held
       ones), before the Block's first operation, as at a seek's handoff;
    2. timers and watches are armed with their remaining spans, as spec
-      12's seek re-arms them (late, never early);
+      12's seek re-arms them (late, never early); a timer or watch held
+      as delivered but unread is delivered again at once;
    3. the wake set is armed when `status` is `idle`, `turn` is called next
       (reason `restore`) when it is `running`, and the stop hold is taken
       when it is `stopped`.
@@ -1418,13 +1478,24 @@ write B: instances {"from": {"path": "checkpoints/0"}}
 ```
 
 - Writing a checkpoint value to `checkpoints` **imports** it and mints a
-  new id. Every page and blob it names must be present (`not_found`,
-  naming the first missing item). The import counts provisional references
-  on them as it checks, so they cannot be deleted mid-import. References
-  name items by hash, and the hash is what counts. `instance` and `parent`
-  are kept as given, as lineage.
-- A non-Null write to an existing `checkpoints/<c>` is `conflict`,
-  because checkpoints are immutable.
+  new id. The value is checked first, and anything else is
+  `invalid_argument`: only the fields of *What a checkpoint holds* at
+  the top level; `definition` a blob `Reference`; `determinism` one of
+  its three shapes; `scheduler` `null` or `{rng}`; `label` a string of
+  at most 256 bytes; `instance` and `parent` non-negative integers; each
+  Block entry a map with a known `status`, an `artifact` blob
+  `Reference`, a `memory` of `page_size` 65536 whose page indexes are
+  canonical decimals below `size` and whose pages are page
+  `Reference`s, and type-tagged `globals`; no other `Reference`
+  anywhere; and the whole at most 16 MiB as Value JSON (the reference
+  runtime's bound; `resource_limit` past it). Every page and blob it
+  names must be present (`not_found`, naming the first missing item).
+  The import counts provisional references on them as it checks, so
+  they cannot be deleted mid-import. References name items by hash, and
+  the hash is what counts. `instance` and `parent` are kept as given, as
+  lineage.
+- Any non-Null write to an existing `checkpoints/<c>`, or beneath it, is
+  `conflict`, because checkpoints are immutable.
 - A checkpoint is valid in any store. Its definition and artifacts travel
   with it, so a restore depends only on what the checkpoint names, the
   runtime's mode, and the host grants the definition imports.
@@ -1447,6 +1518,11 @@ write B: instances {"from": {"path": "checkpoints/0"}}
   runtime: 1024). Taking one past the bound is `resource_limit`. Pending
   and failed entries do not count toward it. Nothing is released
   automatically.
+- A host also bounds the pending and failed entries a store holds
+  together (the reference runtime: 64). Requesting a checkpoint past it,
+  from inside the instance or not, is `overloaded` until a capture runs
+  or a failed entry is released. This bounds the captures a Block can
+  queue from inside its own turns.
 
 ### Checkpointable modules
 
@@ -1456,6 +1532,8 @@ checkpointable, and reports it at `<inst>/blocks/<b>/turn` as
 module is checkpointable when:
 
 - it has one memory, exported as `memory` (spec 11);
+- it has no mutable global of a reference type (`funcref`,
+  `externref`), whose value a checkpoint cannot hold;
 - **every mutable global is exported**, because a host can read only
   exported globals. A Rust guest adds
   `-C link-arg=--export=__stack_pointer`.

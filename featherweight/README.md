@@ -103,11 +103,22 @@ an assembly that imports `$manage`, so its turn-driven blocks can
 checkpoint their own instance (`write
 services/manage/instances/self/checkpoints {}`); when the run ends every
 checkpoint is written to `DIR/checkpoints/<c>.json`, with its pages and
-blobs under `DIR/pages` and `DIR/blobs`. `fw restore DIR ID [--accept
-MOUNT]` restores checkpoint `ID` in a fresh process from nothing but that
+blobs under `DIR/pages` and `DIR/blobs`. The checkpoints already in DIR
+are read first and keep their ids, so a run's own ids continue after them,
+and nothing in DIR is ever overwritten (a file holding another checkpoint
+under an id is an error). Each file is written under a temporary name,
+synced and renamed into place, and an item file whose bytes no longer
+match its name is written again. `fw restore DIR ID [--accept MOUNT]`
+restores checkpoint `ID` in a fresh process from nothing but that
 directory (the definition and artifacts travel with it) and exits with the
-public block's code. `--verify-pages` checks each block's `written_pages`
-hint at every capture.
+public block's code; it reads only the items the checkpoint names, as
+regular files inside DIR within their size bounds, and refuses any whose
+bytes do not hash to its name. A checkpoint value has no hash of its own:
+it is checked strictly, so an edited but well-formed value restores as
+edited. `--verify-pages` checks each block's `written_pages` hint at every
+capture, and `--checkpoint-quota BYTES` bounds what the management store
+holds in memory (default 16 times `--memory-limit`, else 1 GiB). A managed
+run stops on signals as any run does (below).
 
 ### Stopping
 

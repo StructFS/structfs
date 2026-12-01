@@ -46,14 +46,42 @@ marks changes that need caller edits or change observable behaviour.
   block's `artifact` may be a nested definition inline (`BlockDef::inline`).
   `WasmBlockDriver::checkpointable` and `artifact_bytes` (defaulted) say
   what a binding takes. The `turn-counter` fixture exports `written_pages`.
+  What a Block owes crosses too: timer and watch events delivered but
+  unread (re-delivered), time wakes' instants (`wake_after`; under
+  `Simulation`, time watches' `due_ns`), a split turn's `remainder`, and
+  the scheduler's draws (read when the hold is established, restored only
+  into a scheduler serving nothing else). A capture is answered wherever
+  a held Block waits (a landed pausing seek, a finished serve turn), and
+  fails `conflict` when its Block ends or its instance shuts down; actions
+  requested in one turn run in order. A fork's unaccepted effects are a
+  hold of their own. Guest-chosen values shaped like References (tags,
+  the interface, wake sets, provider state) are held encoded
+  (`{"encoded": …}`), and a checkpoint's only References are its
+  definition, artifacts and pages: an import checks the whole value
+  strictly (`invalid_argument`), a restore loads each artifact from its
+  blob and refuses a definition naming another (`conflict`) and a
+  replay-key mismatch. Checkpoint values count toward the archive quota;
+  at most 64 pending and failed entries (`overloaded` past it); a module
+  with a mutable reference-typed global is not checkpointable.
+  `ManagementStore` gains `instance`, `checkpoint_items`, `item_path`,
+  `import_checkpoint`, `skip_checkpoint_id` and the bounds as constants.
 - structfs-net: `Resume::export` and `Resume::import` carry a view's
   handles (with the requests that opened them) across a checkpoint; a
-  restore's `resume` reconciles them as a seek's handoff does.
+  restore's `resume` reconciles them as a seek's handoff does. An import
+  is strict and atomic, and only into a fresh view (`conflict`).
 - featherweight (fw): `fw run --checkpoints DIR` runs an assembly through a
   management store (wired to a definition importing `$manage`) and writes
   the checkpoints taken, with their pages and blobs, to DIR when the run
   ends; `fw restore DIR ID [--accept MOUNT]` restores one in a fresh
-  process; `--verify-pages` turns on capture verification.
+  process; `--verify-pages` turns on capture verification, and
+  `--checkpoint-quota BYTES` bounds the store (default 16 times
+  `--memory-limit`, else 1 GiB); both are refused without a management
+  store. The checkpoints already in DIR keep their ids (a run's own
+  continue after them), and nothing in DIR is overwritten. A restore
+  reads only verified items inside DIR (regular files, size-bounded,
+  never through a symlink). Files are written crash-consistently
+  (temporary name, sync, rename), and a damaged item is written again. A
+  managed run stops on signals as any run does.
 - featherweight-runtime: holds, steps and the management store (spec 16
   stage 2a: *Holds*, *The Management Store*, *Controlling turns*).
   **Breaking:** `Runtime::management_store` answers a `ManagementStore`

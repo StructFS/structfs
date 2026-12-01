@@ -246,9 +246,13 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   replies were written into); `with_verification` checks it.
   Checkpointability is decided at load (`core_wasm/checkpointable.rs`). A
   restore is always a fresh instance (artifacts from blobs; `start: held`
-  forks release only with their `effects` accepted). `fw run --checkpoints
-  DIR` / `fw restore DIR ID` carry them between processes
-  (`featherweight::checkpoints`). Observation is the next stage
+  forks release only with their `effects` accepted). A checkpoint's only
+  References are its definition, artifacts and pages
+  (`archive::checkpoint_items`, which an import checks strictly);
+  guest-chosen values are held encoded (`checkpoint::guest_out`). `fw run
+  --checkpoints DIR` / `fw restore DIR ID` carry them between processes
+  (`featherweight::checkpoints`: ids kept, nothing overwritten, items
+  verified). Observation is the next stage
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus
   `DetachedReader`/`DetachedWriter` (futures that don't borrow the store,
   for concurrent in-flight operations) and the erased `SharedReader`/
