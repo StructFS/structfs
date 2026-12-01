@@ -22,6 +22,7 @@ import { keyOf as namecodeKeyOf } from "./namecode.ts";
 import {
   DESCRIPTOR_FIELDS,
   DOCS,
+  FIXED_NODES,
   LIMITS,
   OPTIONS,
   TEMPLATES,
@@ -522,17 +523,6 @@ const matches = (template: NetTemplate, parts: readonly string[]): boolean => {
 export const templateOf = (parts: readonly string[]): NetTemplate | undefined =>
   TEMPLATES.find((t) => matches(t, parts));
 
-/// The nodes whose children are exactly the templates beneath them, as
-/// schema.rs's `CLOSED` (the root is one too).
-const CLOSED: readonly string[] = [
-  "tcp",
-  "udp",
-  "tcp/listeners",
-  "tcp/conns",
-  "udp/sockets",
-  "tcp/conns/{id}/options",
-];
-
 /// Whether a component has a template component's shape (`shapes`).
 const shapes = (template: string, part: string): boolean => {
   switch (template) {
@@ -554,23 +544,26 @@ const shaped = (template: NetTemplate, parts: readonly string[], whole: boolean)
   return fits && parts.every((p, i) => shapes(t[i] ?? "", p));
 };
 
-/// The refusal of a read of a path the profile does not serve
+/// The refusal of a read or write of a path the profile does not serve
 /// (`unserved`): `InvalidArgument`, never absent — absent reads as
 /// "nothing yet", so a guest waiting on a misspelled `ready` path would
-/// spin. Below a closed node, beneath a parking or consuming path, or part
-/// of a template; beneath any other node a read navigates its value.
+/// spin. A child of a fixed-shape node (`FIXED_NODES`) that is neither a
+/// template nor one of its fields, anything beneath a parking or consuming
+/// path, or part of a template; beneath any other node, or a field, a read
+/// navigates the node's value.
 export function unserved(parts: readonly string[]): StoreError | undefined {
   if (parts.length === 0 || TEMPLATES.some((t) => shaped(t, parts, true))) return undefined;
-  const refuse = invalid(`'${parts.join("/")}' is not a path of structfs.network (meta describes every path)`);
+  const refuse = invalid(`'${parts.join("/")}' is not a path of structfs.network (meta lists every template)`);
   for (let k = parts.length - 1; k >= 0; k -= 1) {
     const above = parts.slice(0, k);
     const template = TEMPLATES.find((t) => shaped(t, above, true));
     if (k > 0 && template === undefined) continue;
     if (template === undefined) return refuse;
     const leaf = template.blocking || template.consuming;
-    const closed = CLOSED.includes(template.path);
+    const fields = FIXED_NODES.find(([node]) => node === template.path)?.[1];
+    const unknownField = fields !== undefined && !fields.includes(parts[k] ?? "");
     const startsOne = TEMPLATES.some((t) => shaped(t, parts.slice(0, k + 1), false));
-    return leaf || closed || startsOne ? refuse : undefined;
+    return leaf || unknownField || startsOne ? refuse : undefined;
   }
   return refuse;
 }
@@ -1325,10 +1318,8 @@ export class Conn {
     } catch {
       throw conflict("connection reset");
     }
-    if (bytes !== undefined && bytes.length === 0 && !this.eofRead) {
-      this.eofRead = true;
-      this.mark?.changed();
-    }
+    // EOF seen: no mark needed, as `Conn::rx` (still a candidate).
+    if (bytes !== undefined && bytes.length === 0) this.eofRead = true;
     return bytes;
   }
 
@@ -1848,7 +1839,7 @@ export class Engine {
 
   write(path: string, value: StoreValue): string {
     const parts = split(path);
-    const refused = policyWrite(parts);
+    const refused = unserved(parts) ?? policyWrite(parts);
     if (refused !== undefined) throw refused;
     const joined = parts.join("/");
     if (joined === "tcp/listen") {
@@ -1916,12 +1907,11 @@ export class Engine {
       return `udp/sockets/${id}`;
     }
     const handle = handleOf(parts);
-    if (handle === undefined || handle.id === undefined) {
-      throw templateOf(parts) !== undefined ? readOnly(joined) : notFound(joined);
-    }
+    // Served (`unserved` passed) and not an action: read-only.
+    if (handle === undefined || handle.id === undefined) throw readOnly(joined);
     const { kind, id, rest } = handle;
     if (rest.length === 0) return this.writeHandle(kind, id, joined, value);
-    const refuse = (): StoreError => (templateOf(parts) !== undefined ? readOnly(joined) : notFound(joined));
+    const refuse = (): StoreError => readOnly(joined);
     switch (kind) {
       case "conn": {
         const conn = this.conn(id);

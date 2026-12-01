@@ -1233,17 +1233,34 @@ pub fn template_of(path: &Path) -> Option<&'static Template> {
     TEMPLATES.iter().find(|t| t.matches(&parts))
 }
 
-/// The nodes whose children are exactly the templates beneath them (the
-/// root is one too): a path below one that no template shapes is not a
-/// path of the profile. Below every other node a path reads inside the
-/// node's value (`tcp/ready/conns/3`, `tcp/conns/3/state`).
-const CLOSED: [&str; 6] = [
-    "tcp",
-    "udp",
-    "tcp/listeners",
-    "tcp/conns",
-    "udp/sockets",
-    "tcp/conns/{id}/options",
+/// The nodes of a fixed shape, and the value fields each holds besides the
+/// templates beneath it (none: its children are exactly those templates;
+/// the root is one such too). A child of one that is neither a template
+/// nor one of its fields is not a path of the profile, so a misspelling
+/// (`tcp/ready/waits`, `tcp/listeners/3/accpet`) is refused. Beneath a
+/// field, and below every node not listed here (`interfaces`, `policy`,
+/// `docs`, `meta`, an action's descriptor), a path reads inside the
+/// node's value (`tcp/conns/3/state`, `tcp/ready/conns/3/room`).
+pub const FIXED_NODES: &[(&str, &[&str])] = &[
+    ("tcp", &[]),
+    ("udp", &[]),
+    ("tcp/listeners", &[]),
+    ("tcp/conns", &[]),
+    ("udp/sockets", &[]),
+    ("tcp/conns/{id}/options", &[]),
+    ("tcp/ready", &["conns", "listeners"]),
+    ("udp/ready", &["sockets"]),
+    (
+        "tcp/conns/{id}",
+        &["state", "local", "remote", "readable", "room", "reason"],
+    ),
+    (
+        "tcp/listeners/{id}",
+        &["state", "local", "published", "pending"],
+    ),
+    // `state` only on a socket a seek handoff lost (`Resume`).
+    ("udp/sockets/{id}", &["state", "local", "pending"]),
+    ("resolve/{name}", &["addrs"]),
 ];
 
 /// Whether a component has the shape of a template component: any
@@ -1270,19 +1287,23 @@ fn shaped(template: &Template, parts: &[&str], whole: bool) -> bool {
     fits && components.iter().zip(parts).all(|(t, p)| shapes(t, p))
 }
 
-/// Refuse a read of a path the profile does not serve: `None` when it is
-/// one, the `InvalidArgument` to answer when it is not.
+/// Refuse an operation on a path the profile does not serve: `None` when
+/// it is one, the `InvalidArgument` to answer when it is not. Reads and
+/// writes alike are refused by it (a write's `NotFound` is kept for an
+/// unknown handle).
 ///
 /// A path is served when a template has its shape, or when it lies inside
 /// a described node's value: beneath the deepest template above it, which
-/// must be neither a parking nor a consuming path (those are leaves), nor
-/// a node whose children are only templates (the root, `tcp`, `udp`, the
-/// handle collections, a connection's `options`), and must not start into
-/// a template it does not complete (`tcp/conns/3/rx`, `tcp/conns/3/ready`).
-/// So `tcp/ready/wait/100` and `tcp/wait` are refused rather than read as
-/// absent — an absent answer there would read as "nothing yet" forever —
-/// while absent stays the answer on a served path. A client checks a path
-/// against `meta` before it waits on it.
+/// must not be a parking or consuming path (those are leaves), and must
+/// not start into a template it does not complete (`tcp/conns/3/rx`,
+/// `tcp/conns/3/ready`); beneath a node of a fixed shape
+/// ([`FIXED_NODES`]: the root, `tcp`, `udp`, the collections, the lenses,
+/// the handles, `resolve/{name}`) its first component must also be a
+/// field of that node. So `tcp/ready/wait/100`, `tcp/wait` and
+/// `tcp/ready/waits` are refused rather than read as absent — an absent
+/// answer there would read as "nothing yet" forever — while absent stays
+/// the answer on a served path. `meta` describes every template; a path
+/// beneath a node that no template covers reads inside the node's value.
 pub fn unserved(path: &Path) -> Option<Error> {
     let parts: Vec<&str> = path.iter().collect();
     if parts.is_empty() || TEMPLATES.iter().any(|t| shaped(t, &parts, true)) {
@@ -1290,7 +1311,7 @@ pub fn unserved(path: &Path) -> Option<Error> {
     }
     let refuse = || {
         Some(Error::invalid_argument(format!(
-            "'{path}' is not a path of structfs.network (meta describes every path)"
+            "'{path}' is not a path of structfs.network (meta lists every template)"
         )))
     };
     for k in (0..parts.len()).rev() {
@@ -1304,9 +1325,12 @@ pub fn unserved(path: &Path) -> Option<Error> {
             return refuse();
         };
         let leaf = template.blocking || template.consuming;
-        let closed = CLOSED.contains(&template.path);
+        let unknown_field = FIXED_NODES
+            .iter()
+            .find(|(node, _)| *node == template.path)
+            .is_some_and(|(_, fields)| !fields.contains(&parts[k]));
         let starts_one = TEMPLATES.iter().any(|t| shaped(t, &parts[..=k], false));
-        return (leaf || closed || starts_one).then(refuse).flatten();
+        return (leaf || unknown_field || starts_one).then(refuse).flatten();
     }
     refuse()
 }
@@ -1373,8 +1397,8 @@ pub(crate) fn docs() -> Value {
             "InvalidArgument",
             Value::from(
                 "malformed address, request, option key or value; a zero or non-canonical \
-                 read size; port 0 for connect or send; an oversized datagram; a read of a \
-                 path outside the profile (meta describes every path)",
+                 read size; port 0 for connect or send; an oversized datagram; a read or \
+                 write of a path outside the profile (meta lists every template)",
             ),
         ),
         (
@@ -1396,10 +1420,7 @@ pub(crate) fn docs() -> Value {
             "Overloaded",
             Value::from("full buffer: tx larger than room (or while connecting), send would block"),
         ),
-        (
-            "NotFound",
-            Value::from("a write below an unknown handle, or outside the profile"),
-        ),
+        ("NotFound", Value::from("a write below an unknown handle")),
     ]);
     let states = map([
         (
@@ -1956,6 +1977,46 @@ mod tests {
         }
     }
 
+    /// `TEMPLATES` is spec 15's path table, row for row: every path the
+    /// table names (`{read,write,both}` expanded) is a template, and every
+    /// template is in the table. Skipped where the spec is not at hand (a
+    /// packaged crate).
+    #[test]
+    fn templates_are_the_spec_path_table() {
+        let spec = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../isotope/spec/15-network.md");
+        let Ok(spec) = std::fs::read_to_string(spec) else {
+            return;
+        };
+        let table = spec
+            .split("| Path | Read | Write |")
+            .nth(1)
+            .expect("spec 15 has a path table");
+        let mut named = std::collections::BTreeSet::new();
+        for row in table.lines().skip(2).take_while(|l| l.starts_with('|')) {
+            let cell = row.split('|').nth(1).unwrap();
+            for path in cell.split('`').skip(1).step_by(2) {
+                if path == "meta/{path}" {
+                    continue; // `meta`'s own lens, not a template
+                }
+                match path.rsplit_once('{').filter(|(_, rest)| rest.contains(',')) {
+                    Some((head, rest)) => {
+                        let (alternatives, tail) = rest.split_once('}').unwrap();
+                        for alternative in alternatives.split(',') {
+                            named.insert(format!("{head}{alternative}{tail}"));
+                        }
+                    }
+                    None => {
+                        named.insert(path.to_string());
+                    }
+                }
+            }
+        }
+        let templates: std::collections::BTreeSet<String> =
+            TEMPLATES.iter().map(|t| t.path.to_string()).collect();
+        assert_eq!(named, templates, "spec 15's path table and TEMPLATES");
+    }
+
     #[test]
     fn reads_outside_the_profile_are_refused_and_served_paths_are_not() {
         for served in [
@@ -1963,7 +2024,10 @@ mod tests {
             "tcp",
             "tcp/ready/wait",
             "tcp/ready/conns/3/readable",
-            "tcp/ready/nope",
+            "tcp/ready/conns/nope",
+            "tcp/conns/3/state/nope",
+            "tcp/listeners/3/pending",
+            "udp/sockets/3/local",
             "tcp/conns/03",
             "tcp/conns/x",
             "tcp/conns/3/state",
@@ -1999,6 +2063,14 @@ mod tests {
             "tcp/listeners/3/accept/x",
             "udp/sockets/3/recv/from",
             "udp/sockets/3/ready/both",
+            // Misspellings beneath a node of a fixed shape.
+            "tcp/ready/nope",
+            "tcp/ready/waits",
+            "udp/ready/conns",
+            "tcp/conns/3/redy/read",
+            "tcp/listeners/3/accpet",
+            "udp/sockets/3/recieve",
+            "resolve/x/raedy",
         ] {
             assert!(
                 matches!(

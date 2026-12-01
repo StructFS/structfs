@@ -744,7 +744,7 @@ where
     }
 
     async fn write(self, path: Path, value: Value) -> Result<Path, Error> {
-        if let Some(refused) = policy_write(&path) {
+        if let Some(refused) = unserved(&path).or_else(|| policy_write(&path)) {
             return Err(refused);
         }
         let parts: Vec<&str> = path.iter().collect();

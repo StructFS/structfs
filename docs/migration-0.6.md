@@ -125,11 +125,12 @@ be visible.
 | 0.5.0 | 0.6.0 |
 | --- | --- |
 | A `Policy` link matched only its exact written name | Matched by `host_key` (`DB.:5432` reaches the link `db`); linking a name replaces any equal link |
-| A policy-held connection answered `Failed` (or parked while resolving) on any path beneath `ready` | Only `ready/{read,write,both}` are served; other paths read as absent |
+| A policy-held connection answered `Failed` (or parked while resolving) on any path beneath `ready` | Only `ready/{read,write,both}` are served; other paths beneath `ready` are `InvalidArgument` |
 | An option write to a failed connection | `Conflict` |
 | All of `3ff0::/12` classed as documentation | Only `3fff::/20`; wildcard and name rules admit the rest as global |
 | A `{name}` template component never matched a descriptor field name | It does, except where it ends the template (`resolve/type/ready` is watchable) |
-| A read whose path matches no template (`tcp/ready/wait/100`, `tcp/conns/3/rx`) was absent | `InvalidArgument` (`structfs_net::unserved`); check `meta` for what a provider serves |
+| A read of a path outside the profile (`tcp/ready/wait/100`, `tcp/conns/3/rx`, `tcp/ready/waits`, `tcp/listeners/3/accpet`) was absent | `InvalidArgument` (`structfs_net::unserved`); `meta` lists every template, and a path beneath a node no template covers (`tcp/conns/3/state`) still reads inside its value |
+| A write of a path outside the profile was `NotFound` | `InvalidArgument`, as a read; `NotFound` stays for a write beneath an unknown handle, and a write to a node's field is `PermissionDenied` |
 | A connection whose end of file had been read stayed on `tcp/ready` while it had read interest | It leaves the lens once `rx` answers empty; `ready/read` still answers |
 
 Policies that relied on two links differing only in case or a trailing dot

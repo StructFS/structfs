@@ -12,8 +12,8 @@ use crate::cells::{Conn, Interest, Listener, Mark, ReadySet, Sink, Socket};
 use crate::observe::{Counts, Observation};
 use crate::schema::{
     action_read, bytes_of, check_option, handle_of, links_policy, policy_write, read_static,
-    ready_is_empty, ready_value, resolved, template_of, unserved, BindRequest, ConnectRequest,
-    Kind, Lens, ListenRequest, Ready, SendRequest,
+    ready_is_empty, ready_value, resolved, unserved, BindRequest, ConnectRequest, Kind, Lens,
+    ListenRequest, Ready, SendRequest,
 };
 
 /// Bounds on one provider view: handle budgets (exhausted: `ResourceLimit`)
@@ -806,7 +806,7 @@ impl Engine {
 
     /// Serve a write.
     pub async fn write(self: Arc<Self>, path: Path, value: Value) -> Result<Path, Error> {
-        if let Some(refused) = policy_write(&path) {
+        if let Some(refused) = unserved(&path).or_else(|| policy_write(&path)) {
             return Err(refused);
         }
         let parts: Vec<&str> = path.iter().collect();
@@ -879,11 +879,9 @@ impl Engine {
             }
             _ => {}
         }
+        // Served (`unserved` passed) and not an action: read-only.
         let Some((kind, Some(id), rest)) = handle_of(&path) else {
-            return Err(match template_of(&path) {
-                Some(_) => read_only(&path),
-                None => Error::not_found(path),
-            });
+            return Err(read_only(&path));
         };
         if rest.is_empty() {
             return self.write_handle(kind, id, path, value);
@@ -945,11 +943,10 @@ impl Engine {
         Ok(path)
     }
 
+    /// A write beneath a live handle that is not one of its actions: the
+    /// path is served (`unserved` passed), so it is read-only.
     fn refuse(&self, path: &Path) -> Error {
-        match template_of(path) {
-            Some(_) => read_only(path),
-            None => Error::not_found(path.clone()),
-        }
+        read_only(path)
     }
 
     /// A write to a handle itself: Null closes (unknown: a no-op), anything
@@ -1442,6 +1439,7 @@ mod tests {
             Err(Error::PermissionDenied { .. }) => "denied",
             Err(Error::NotFound { .. }) => "missing",
             Err(Error::Conflict { .. }) => "conflict",
+            Err(Error::InvalidArgument { .. }) => "outside",
             Ok(_) => "ok",
             Err(_) => "other",
         };
@@ -1455,8 +1453,9 @@ mod tests {
             (format!("{listener}/accept"), "denied"),
             (format!("{socket}/recv"), "denied"),
             (format!("{conn}/rx/4"), "denied"),
-            (format!("{conn}/nope"), "missing"),
-            (format!("{socket}/nope"), "missing"),
+            (format!("{conn}/nope"), "outside"),
+            (format!("{socket}/nope"), "outside"),
+            (format!("{conn}/state"), "denied"),
             ("tcp/listeners/9/accept".into(), "missing"),
             ("udp/sockets/9/send".into(), "missing"),
             ("tcp/conns".into(), "denied"),
@@ -1483,7 +1482,7 @@ mod tests {
             Some(Value::from("null"))
         );
         // Beneath a lens, what it does not list is absent.
-        for absent in ["tcp/ready/nope", "udp/ready/sockets/9"] {
+        for absent in ["tcp/ready/conns/nope", "udp/ready/sockets/9"] {
             let read = net
                 .read_detached(&Path::parse(absent).unwrap())
                 .await
@@ -1492,7 +1491,13 @@ mod tests {
         }
         // Beneath a parking path nothing is served: refused, never absent
         // (which a waiting guest would read as "nothing ready" forever).
-        for refused in ["tcp/ready/wait/x", "tcp/ready/wait/100", "nope", "tcp/nope"] {
+        for refused in [
+            "tcp/ready/wait/x",
+            "tcp/ready/wait/100",
+            "tcp/ready/nope",
+            "nope",
+            "tcp/nope",
+        ] {
             assert!(
                 matches!(
                     net.read_detached(&Path::parse(refused).unwrap()).await,
