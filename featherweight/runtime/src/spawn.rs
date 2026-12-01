@@ -583,9 +583,7 @@ impl Spawner {
         // Instantiated, nothing started yet (its Blocks enroll when the
         // handle starts them): the draws continue, if nothing else draws.
         if let Some((turnstile, rng)) = rewind {
-            if turnstile.serves_nothing() {
-                turnstile.set_rng(rng);
-            }
+            turnstile.set_rng_if_alone(rng);
         }
         Ok(SpawnedAssembly {
             instance,

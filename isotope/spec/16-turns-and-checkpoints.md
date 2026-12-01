@@ -700,8 +700,12 @@ real input:
 
 A hold established during the wait disarms the wake set, as every hold
 does (*Holds*, *Time stands still while held*): the wait ends without
-moving the clock, and the next idle wait, its `time/after` spans
-measured afresh, begins at the release. Serve and step turns run while
+moving the clock, and the next idle wait begins at the release. Its
+`time/after` instants are the ones fixed at the idle return that armed
+the wake set, not spans measured afresh (the clock stood still while
+held, so a wake not yet due is due as far ahead as before, and one that
+was already due fires at once): they are what a checkpoint holds as
+`wake_after`. Serve and step turns run while
 held see the clock as it stopped, so their lines carry no `advance_ns`
 unless a wait that ended before the hold was established left one
 unrecorded, which the first of them then carries.
@@ -1179,12 +1183,16 @@ Per Block:
   all zeros.** All-zero pages are never stored.
 - **`iso`**: the `/iso` state the Block holds outside its memory:
   - armed timers (id → `{remaining_ms, tag}`) and watches (id →
-    `{path, tag}`), and the next ids. A timer whose event was delivered
-    but not yet read is held with `remaining_ms: 0`, and a watch whose
-    event was delivered but not read with `fired: true` (and its `error`,
-    if it fired with one): a restore delivers them again at once. Under
-    `Simulation`, a time watch (`iso/time/after/…`) holds its instant,
-    `due_ns`, on the virtual clock;
+    `{path, tag}`), and the next ids. Under `Simulation`, a time watch
+    (`iso/time/after/…`) holds its instant, `due_ns`, on the virtual
+    clock;
+  - `unread`: the timer and watch events delivered but not yet read, as
+    a list in mailbox order (`{timer: id, tag}` or `{watch: id, path,
+    tag, error?}`). A restore posts them again in that order, under
+    every mode, before anything else reaches the mailbox, so a fork
+    reads them as the original's continuation would. It reserves their
+    room (and every restored timer's and watch's) when it is planned: an
+    event a limit refuses fails the restore with that error;
   - the terminal mode and the declared interface payload;
   - `clock`: `monotonic_ns`, the Block's `iso/time/monotonic` at the
     boundary;
@@ -1219,11 +1227,13 @@ Block, and may look like anything — a `Reference` included. A
 checkpoint's only `Reference`s are its `definition`, each Block's
 `artifact` and its `memory.pages` (the fields an item's count covers,
 *The page and blob stores*), so such a field (`iso`'s `timers`,
-`watches` and `interface`, `wake`, each `providers` entry) that holds a
-`Reference`-shaped map anywhere is held as its Value JSON text,
+`watches`, `unread` and `interface`, `wake`, each `providers` entry) that
+holds a `Reference`-shaped map anywhere is held as its Value JSON text,
 `{"encoded": "…"}`, and so is one that is itself shaped like that
 envelope. A restore decodes it, and the Block holds exactly what it
-chose.
+chose, with one exception: Value JSON has one NaN, so a NaN payload
+inside an encoded field comes back as the canonical NaN. A field Value
+JSON cannot encode (deeper than its bound) fails the capture.
 
 `blocks` is keyed by each Block's transcript key, as `<inst>/blocks/<b>`
 names it (the example abbreviates them). A restore matches a Block of
@@ -1237,7 +1247,7 @@ What a checkpoint does **not** hold:
   flight, so every pending Request came from outside the instance. Its
   caller belongs to the original. Pending events from the Block's own
   timers and watches are covered by `iso` (an event delivered but not read
-  is held as due, above, and delivered again). Signals not yet read are dropped,
+  is held in `unread`, above, and posted again in order). Signals not yet read are dropped,
   because they are fire-and-forget (spec 09).
 - **Requests taken but not yet answered.** A Block may take an outside
   Request in one turn and answer it in a later one. The checkpoint holds
@@ -1449,9 +1459,9 @@ For each Block that has state, the runtime:
       connections `reset`, listeners re-bound at the ports the Block saw
       where policy allows, otherwise `lost`, and new ids past the held
       ones), before the Block's first operation, as at a seek's handoff;
-   2. timers and watches are armed with their remaining spans, as spec
-      12's seek re-arms them (late, never early); a timer or watch held
-      as delivered but unread is delivered again at once;
+   2. the `unread` events are posted again, in their order; then timers
+      and watches are armed with their remaining spans, as spec 12's
+      seek re-arms them (late, never early);
    3. the wake set is armed when `status` is `idle`, `turn` is called next
       (reason `restore`) when it is `running`, and the stop hold is taken
       when it is `stopped`.

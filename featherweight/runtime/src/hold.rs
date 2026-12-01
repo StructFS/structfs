@@ -1023,6 +1023,8 @@ impl Holds {
         };
         // The scheduler's draw state at the boundary, before any other
         // instance draws on (spec 16, *What a checkpoint holds*).
+        // Exact only when this instance is the turnstile's sole user; a
+        // restore applies it only into a turnstile of its own (spec 16).
         info.scheduler_rng = info.turnstile.as_ref().map(|turnstile| turnstile.rng());
         let mut answers = Vec::new();
         let shut = self.change(|state| {

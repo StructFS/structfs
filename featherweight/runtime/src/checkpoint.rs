@@ -52,19 +52,29 @@ fn is_envelope(value: &Value) -> bool {
 /// it would put a Reference-shaped map into the checkpoint (a checkpoint's
 /// only References are its pages and blobs; spec 16, *What a checkpoint
 /// holds*), when it is held as its Value JSON text, `{"encoded": "…"}`.
-/// An envelope-shaped value is encoded too, so [`guest_in`] is exact.
-pub(crate) fn guest_out(value: Value) -> Value {
+/// An envelope-shaped value is encoded too, so [`guest_in`] is exact —
+/// except that Value JSON carries one NaN, so a NaN payload inside an
+/// encoded value comes back as the canonical NaN. A value Value JSON
+/// cannot encode (past its depth bound) fails the capture.
+pub(crate) fn guest_out(value: Value) -> Result<Value, Error> {
     if !holds_reference(&value) && !is_envelope(&value) {
-        return value;
+        return Ok(value);
     }
     use structfs_core_store::Codec;
-    let text = structfs_serde_store::MultiCodec::standard()
+    let bytes = structfs_serde_store::MultiCodec::standard()
         .encode(&value, &structfs_core_store::Format::VALUE_JSON)
-        .ok()
-        .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
-        .unwrap_or_default();
-    Value::Map(BTreeMap::from([(ENCODED.to_string(), Value::String(text))]))
+        .map_err(|e| Error::invalid_argument(format!("a guest value cannot be held: {e}")))?;
+    let text = String::from_utf8(bytes.to_vec())
+        .map_err(|e| Error::invalid_argument(format!("a guest value cannot be held: {e}")))?;
+    Ok(Value::Map(BTreeMap::from([(
+        ENCODED.to_string(),
+        Value::String(text),
+    )])))
 }
+
+/// The `/iso` fields a Block chooses the contents of, held through
+/// [`guest_out`].
+pub(crate) const GUEST_ISO_FIELDS: [&str; 4] = ["timers", "watches", "unread", "interface"];
 
 /// The guest's value [`guest_out`] held.
 pub(crate) fn guest_in(value: Value) -> Result<Value, Error> {
@@ -576,7 +586,7 @@ impl BlockPlan {
         // The guest-chosen fields, as the guest chose them.
         let iso = match map.get("iso").cloned() {
             Some(Value::Map(mut iso)) => {
-                for key in ["timers", "watches", "interface"] {
+                for key in GUEST_ISO_FIELDS {
                     if let Some(value) = iso.remove(key) {
                         iso.insert(key.to_string(), guest_in(value)?);
                     }
@@ -763,11 +773,21 @@ mod tests {
             Value::Array(vec![Value::Null, link]),
             envelope,
         ] {
-            let held = guest_out(value.clone());
+            let held = guest_out(value.clone()).unwrap();
             assert!(!holds_reference(&held), "{held:?}");
             assert_eq!(guest_in(held).unwrap(), value);
         }
-        assert_eq!(guest_out(Value::from("plain")), Value::from("plain"));
+        assert_eq!(
+            guest_out(Value::from("plain")).unwrap(),
+            Value::from("plain")
+        );
+        // Semantics R2-4: a value Value JSON cannot encode (here, past its
+        // depth bound) fails, rather than being held as an empty text.
+        let mut deep = Reference::new("pages/x").to_value();
+        for _ in 0..300 {
+            deep = Value::Array(vec![deep]);
+        }
+        assert!(guest_out(deep).is_err());
     }
 
     /// The smallest checkpoint value a commit accepts.

@@ -260,15 +260,18 @@ impl Turnstile {
         self.lock().rng
     }
 
-    /// Continue from a checkpoint's draw state (spec 16, *Restoring*, 3).
-    pub(crate) fn set_rng(&self, rng: u64) {
-        self.lock().rng = rng;
-    }
-
-    /// Whether it schedules no Block at all (none enrolled and not yet
-    /// gone): only then is its draw state one restore's to set.
-    pub(crate) fn serves_nothing(&self) -> bool {
-        self.lock().grants.is_empty()
+    /// Continue from a checkpoint's draw state (spec 16, *Restoring*, 3),
+    /// only when it schedules no Block at all (none enrolled and not yet
+    /// gone): only then is its draw state one restore's to set. The check
+    /// and the set are one step, so nothing enrols between them. Whether
+    /// it was set.
+    pub(crate) fn set_rng_if_alone(&self, rng: u64) -> bool {
+        let mut state = self.lock();
+        if !state.grants.is_empty() {
+            return false;
+        }
+        state.rng = rng;
+        true
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
@@ -638,6 +641,18 @@ impl Turnstile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Spec 16 (semantics R2-6): a restore's draw state is set only in a
+    /// turnstile that schedules nothing, checked and set as one step.
+    #[test]
+    fn draws_are_rewound_only_when_alone() {
+        let turnstile = Turnstile::new(1);
+        assert!(turnstile.set_rng_if_alone(42));
+        assert_eq!(turnstile.rng(), 42);
+        turnstile.enroll("other/b");
+        assert!(!turnstile.set_rng_if_alone(7));
+        assert_eq!(turnstile.rng(), 42);
+    }
 
     /// Drain a schedule by repeatedly parking the holder: the order
     /// turns are granted is a function of the seed alone.

@@ -1499,6 +1499,25 @@ impl IsoSurface {
         }
         self.next_timer.fetch_max(arms.next_timer, Ordering::SeqCst);
         self.next_watch.fetch_max(arms.next_watch, Ordering::SeqCst);
+        // A restored Block's unread events first, in the order its mailbox
+        // held them (spec 16), on the reservations its restore took.
+        let mut charges = arms.unread_charges.into_iter();
+        for (origin, event) in arms.unread {
+            let charge = match charges.next() {
+                Some(charge) => charge,
+                None => match &event {
+                    BlockEvent::Ready { path, tag, .. } => match self.reserve_ready(path, tag) {
+                        Ok(charge) => charge,
+                        Err(_) => continue,
+                    },
+                    other => match self.cell.reserve_event(&other.to_value()) {
+                        Ok(charge) => charge,
+                        Err(_) => continue,
+                    },
+                },
+            };
+            let _ = self.cell.deliver_event_from(event, charge, Some(origin));
+        }
         if self.refuses_simulated_arms() && !(arms.timers.is_empty() && arms.watches.is_empty()) {
             tracing::warn!(block = %self.cell.name,
                 "a seek's armed timers and watches are not re-armed under deterministic simulation");
@@ -1506,8 +1525,14 @@ impl IsoSurface {
         }
         // A turn-driven Block's are re-armed for the scheduler to fire.
         let simulated = self.simulates_turns();
+        let mut timer_charges = arms.timer_charges;
+        let mut watch_charges = arms.watch_charges;
         for (id, (ms, tag)) in arms.timers {
-            match self.cell.reserve_timer(&tag) {
+            let reserved = match timer_charges.remove(&id) {
+                Some(charge) => Ok(charge),
+                None => self.cell.reserve_timer(&tag),
+            };
+            match reserved {
                 Ok(charge) if simulated => self.start_simulated_timer(id, ms, tag, charge),
                 Ok(charge) => self.start_timer(id, ms, tag, charge),
                 Err(error) => {
@@ -1516,7 +1541,11 @@ impl IsoSurface {
             }
         }
         for (id, (at, tag)) in arms.watches {
-            let charge = match self.reserve_ready(&at, &tag) {
+            let reserved = match watch_charges.remove(&id) {
+                Some(charge) => Ok(charge),
+                None => self.reserve_ready(&at, &tag),
+            };
+            let charge = match reserved {
                 Ok(charge) => charge,
                 Err(error) => {
                     tracing::warn!(block = %self.cell.name, id, %error, "a seek's watch was not re-armed");
@@ -1555,26 +1584,6 @@ impl IsoSurface {
                         charge,
                         Some(EventOrigin::Watch(id)),
                     );
-                }
-            }
-        }
-        // A restored Block's watch events that had fired, unread: delivered
-        // again at once.
-        for (id, (at, tag, error)) in arms.fired {
-            match self.reserve_ready(&at, &tag) {
-                Ok(charge) => {
-                    let _ = self.cell.deliver_event_from(
-                        BlockEvent::Ready {
-                            tag,
-                            path: at,
-                            error,
-                        },
-                        charge,
-                        Some(EventOrigin::Watch(id)),
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(block = %self.cell.name, id, %error, "a restored watch event was not delivered");
                 }
             }
         }
@@ -1635,8 +1644,7 @@ impl IsoSurface {
                 })
                 .collect()
         };
-        let mut timers = timers;
-        let mut watches: BTreeMap<String, Value> = self
+        let watches: BTreeMap<String, Value> = self
             .watches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1660,34 +1668,34 @@ impl IsoSurface {
                 (id.to_string(), value)
             })
             .collect();
-        // An event delivered but not read is re-armed (spec 16, *What a
-        // checkpoint holds*): a timer's at once (`remaining_ms` 0), a
-        // watch's delivered again as it fired.
-        for (origin, event) in self.cell.unread_arms() {
-            match (origin, event) {
+        // The timer and watch events delivered but not read, in mailbox
+        // order (spec 16, *What a checkpoint holds*): a restore posts them
+        // again, in that order, before anything else.
+        let unread: Vec<Value> = self
+            .cell
+            .unread_arms()
+            .into_iter()
+            .filter_map(|(origin, event)| match (origin, event) {
                 (EventOrigin::Timer(id), BlockEvent::Timer { tag }) => {
-                    timers.insert(
-                        id.to_string(),
-                        Value::Map(BTreeMap::from([
-                            ("remaining_ms".to_string(), Value::Unsigned(0)),
-                            ("tag".to_string(), tag),
-                        ])),
-                    );
+                    Some(Value::Map(BTreeMap::from([
+                        ("timer".to_string(), Value::Unsigned(id)),
+                        ("tag".to_string(), tag),
+                    ])))
                 }
                 (EventOrigin::Watch(id), BlockEvent::Ready { tag, path, error }) => {
                     let mut fired = BTreeMap::from([
+                        ("watch".to_string(), Value::Unsigned(id)),
                         ("path".to_string(), Value::String(path.to_string())),
                         ("tag".to_string(), tag),
-                        ("fired".to_string(), Value::Bool(true)),
                     ]);
                     if let Some(error) = error {
                         fired.insert("error".to_string(), error);
                     }
-                    watches.insert(id.to_string(), Value::Map(fired));
+                    Some(Value::Map(fired))
                 }
-                _ => {}
-            }
-        }
+                _ => None,
+            })
+            .collect();
         let mode = match self.holding.load(Ordering::SeqCst) {
             true => TtyMode::Raw,
             false => TtyMode::Cooked,
@@ -1696,6 +1704,7 @@ impl IsoSurface {
         Ok(Value::Map(BTreeMap::from([
             ("timers".to_string(), Value::Map(timers)),
             ("watches".to_string(), Value::Map(watches)),
+            ("unread".to_string(), Value::Array(unread)),
             (
                 "next_timer".to_string(),
                 Value::Unsigned(self.next_timer.load(Ordering::SeqCst)),
@@ -1772,16 +1781,36 @@ impl IsoSurface {
                 let Ok((at, tag)) = watch_request(watch) else {
                     continue;
                 };
-                if watch.get(&path!("fired")) == Some(&Value::Bool(true)) {
-                    // It had fired, its event unread: delivered again.
-                    let error = watch.get(&path!("error")).cloned();
-                    arms.fired.insert(id, (at, tag, error));
-                    continue;
-                }
                 if let Some(Value::Integer(due)) = watch.get(&path!("due_ns")) {
                     arms.due.insert(id, *due);
                 }
                 arms.watches.insert(id, (at, tag));
+            }
+        }
+        // The unread events, in mailbox order.
+        if let Some(Value::Array(unread)) = field("unread") {
+            for entry in unread {
+                let bad = || Error::invalid_argument(format!("an unread event: {entry:?}"));
+                let tag = entry.get(&path!("tag")).cloned().unwrap_or(Value::Null);
+                let event = match (
+                    number(entry.get(&path!("timer"))),
+                    number(entry.get(&path!("watch"))),
+                ) {
+                    (Some(id), None) => (EventOrigin::Timer(id), BlockEvent::Timer { tag }),
+                    (None, Some(id)) => {
+                        let path = match entry.get(&path!("path")) {
+                            Some(Value::String(at)) => Path::parse(at).map_err(|_| bad())?,
+                            _ => return Err(bad()),
+                        };
+                        let error = entry.get(&path!("error")).cloned();
+                        (
+                            EventOrigin::Watch(id),
+                            BlockEvent::Ready { tag, path, error },
+                        )
+                    }
+                    _ => return Err(bad()),
+                };
+                arms.unread.push(event);
             }
         }
         arms.next_timer = number(field("next_timer")).unwrap_or(0);
@@ -1789,7 +1818,31 @@ impl IsoSurface {
         arms.console_mode = field("tty_mode")
             .and_then(|mode| TtyMode::from_value(mode).ok())
             .filter(|mode| *mode == TtyMode::Raw);
+        self.reserve_arms(&mut arms)?;
         Ok(arms)
+    }
+
+    /// Reserve, now, the event each restored timer, watch and unread event
+    /// will deliver (spec 16, *Restoring*): a limit that refuses one fails
+    /// the restore with its error, rather than dropping the event when the
+    /// Block goes live.
+    fn reserve_arms(&self, arms: &mut PrefixArms) -> Result<(), Error> {
+        for (id, (_, tag)) in &arms.timers {
+            arms.timer_charges
+                .insert(*id, self.cell.reserve_timer(tag)?);
+        }
+        for (id, (at, tag)) in &arms.watches {
+            arms.watch_charges.insert(*id, self.reserve_ready(at, tag)?);
+        }
+        for (_, event) in &arms.unread {
+            let charge = match event {
+                BlockEvent::Timer { tag } => self.cell.reserve_timer(tag)?,
+                BlockEvent::Ready { path, tag, .. } => self.reserve_ready(path, tag)?,
+                _ => continue,
+            };
+            arms.unread_charges.push(charge);
+        }
+        Ok(())
     }
 }
 
@@ -2332,8 +2385,14 @@ pub(crate) struct PrefixArms {
     watches: BTreeMap<u64, (Path, Value)>,
     /// A restored simulated time watch's instant, by id.
     due: BTreeMap<u64, i64>,
-    /// A restored watch's event that had fired and was not read, by id.
-    fired: BTreeMap<u64, (Path, Value, Option<Value>)>,
+    /// A restored Block's timer and watch events delivered and not read,
+    /// in mailbox order.
+    unread: Vec<(EventOrigin, BlockEvent)>,
+    /// A restore's reservations, taken when it was planned: for each
+    /// timer, each watch, and each unread event (in order).
+    timer_charges: BTreeMap<u64, crate::admission::CallCharge>,
+    watch_charges: BTreeMap<u64, crate::admission::CallCharge>,
+    unread_charges: Vec<crate::admission::CallCharge>,
     next_timer: u64,
     next_watch: u64,
     console_mode: Option<TtyMode>,
@@ -4333,6 +4392,76 @@ mod tests {
             arms.timers.into_iter().collect::<Vec<_>>(),
             [(1, (60000, Value::from("t")))]
         );
+    }
+
+    /// Spec 16 (semantics R2-1, R2-2, R2-3): the timer and watch events a
+    /// Block was delivered and had not read cross a restore in mailbox
+    /// order — `[timer 3, watch 1, timer 1]` comes back so, not sorted or
+    /// grouped by kind — a watch's error with it; and a restore whose
+    /// events a limit refuses fails with that limit's error.
+    #[tokio::test]
+    async fn unread_events_cross_a_restore_in_mailbox_order() {
+        let (cell, iso) = surface();
+        let error = Value::Map(BTreeMap::from([(
+            "type".to_string(),
+            Value::from("forbidden"),
+        )]));
+        let events = [
+            (
+                EventOrigin::Timer(3),
+                BlockEvent::Timer {
+                    tag: Value::from("t3"),
+                },
+            ),
+            (
+                EventOrigin::Watch(1),
+                BlockEvent::Ready {
+                    tag: Value::from("w1"),
+                    path: path!("services/net/ready"),
+                    error: Some(error.clone()),
+                },
+            ),
+            (
+                EventOrigin::Timer(1),
+                BlockEvent::Timer {
+                    tag: Value::from("t1"),
+                },
+            ),
+        ];
+        for (origin, event) in events {
+            let charge = cell.reserve_event(&event.to_value()).unwrap();
+            cell.deliver_event_from(event, charge, Some(origin))
+                .unwrap();
+        }
+        let captured = iso.capture(0).unwrap();
+        let (fork, restored) = surface();
+        let arms = restored.restore(&captured).unwrap();
+        restored.rearm(arms);
+        for (tag, errored) in [("t3", false), ("w1", true), ("t1", false)] {
+            let event = fork.next_event().await.unwrap().unwrap().to_value();
+            assert_eq!(
+                event.get(&path!("tag")),
+                Some(&Value::from(tag)),
+                "{event:?}"
+            );
+            assert_eq!(event.get(&path!("error")).is_some(), errored, "{event:?}");
+        }
+        // The fork holds them as the original did: a capture of it now
+        // (its mailbox drained) holds none, and one of the original all.
+        let unread = captured.get(&path!("unread")).unwrap();
+        assert_eq!(
+            restored.capture(0).unwrap().get(&path!("unread")),
+            Some(&Value::Array(Vec::new()))
+        );
+        assert!(matches!(unread, Value::Array(list) if list.len() == 3));
+        // A limit that cannot hold them fails the restore.
+        let (limited, refusing) = surface();
+        limited.events.set_limits(
+            crate::CallLimits::default()
+                .with_calls(1)
+                .with_calls_per_block(1),
+        );
+        assert!(refusing.restore(&captured).is_err());
     }
 
     /// Same-tagged timers: the delivered event is taken to be the shorter

@@ -1587,11 +1587,11 @@ async fn an_unread_timer_event_crosses_a_restore() {
         let id = checkpoint(&mut mgmt, inst).await.unwrap();
         let captured = entry(&mut mgmt, id, "held/c").await;
         assert_eq!(
-            field(&captured, "iso/timers/0/remaining_ms"),
+            field(&captured, "iso/unread/0/timer"),
             Some(Value::Unsigned(0)),
             "{captured:?}"
         );
-        assert_eq!(field(&captured, "iso/timers/0/tag"), Some(Value::from("t")));
+        assert_eq!(field(&captured, "iso/unread/0/tag"), Some(Value::from("t")));
         assert_eq!(field(&captured, "iso/next_timer"), Some(Value::Unsigned(1)));
         // The fork has it: its own capture finds it again, unread.
         let fork = restore(&mut mgmt, id, none()).await.unwrap();
@@ -1602,9 +1602,118 @@ async fn an_unread_timer_event_crosses_a_restore() {
         let again = checkpoint(&mut mgmt, fork).await.unwrap();
         let recaptured = entry(&mut mgmt, again, "held/c#2").await;
         assert_eq!(
-            field(&recaptured, "iso/timers/0/tag"),
+            field(&recaptured, "iso/unread/0/tag"),
             Some(Value::from("t")),
             "{recaptured:?}"
+        );
+        release(&mut mgmt, fork).await;
+        release(&mut mgmt, inst).await;
+    }
+}
+
+/// A guest that arms timers 0 to 3 and watches 0 and 1 and idles, never
+/// reading its mailbox: only timer 3 (10 ms) and watch 1 (`watch_ms`)
+/// fire.
+fn unread_ordering(watch_ms: u64) -> String {
+    let watch = format!(r#"{{"path":"iso/time/after/{watch_ms}","tag":"w1"}}"#);
+    scripted(
+        &[(
+            &[
+                ("iso/timers", r#"{"ms":600000,"tag":"t0"}"#),
+                ("iso/timers", r#"{"ms":600000,"tag":"t1"}"#),
+                ("iso/timers", r#"{"ms":600000,"tag":"t2"}"#),
+                ("iso/timers", r#"{"ms":10,"tag":"t3"}"#),
+                (
+                    "iso/watches",
+                    r#"{"path":"iso/time/after/600000","tag":"w0"}"#,
+                ),
+                ("iso/watches", &watch),
+            ],
+            1,
+        )],
+        "",
+    )
+}
+
+/// The `(kind, id)` of each unread event a captured Block entry holds, in
+/// order.
+fn unread_of(entry: &Value) -> Vec<(String, u64)> {
+    let Some(Value::Array(unread)) = field(entry, "iso/unread") else {
+        return Vec::new();
+    };
+    unread
+        .iter()
+        .map(
+            |event| match (field(event, "timer"), field(event, "watch")) {
+                (Some(id), _) => ("timer".to_string(), number(Some(id))),
+                (_, Some(id)) => ("watch".to_string(), number(Some(id))),
+                _ => panic!("{event:?}"),
+            },
+        )
+        .collect()
+}
+
+/// Spec 16 (semantics R2-1, R2-2): unread timer and watch events cross a
+/// restore in mailbox order — `[timer 3, watch 1]`, not grouped by kind or
+/// sorted by id — under `Seeded` and `Simulation`, so a fork reads them
+/// as the original's continuation would. (A simulated Block stays runnable
+/// on its unread first event, and its virtual clock with it, so there the
+/// two are due at one instant; the scheduler fires the timer first.)
+#[tokio::test(flavor = "multi_thread")]
+async fn unread_events_cross_a_restore_in_order() {
+    let expected = vec![("timer".to_string(), 3), ("watch".to_string(), 1)];
+    for (mode, determinism, watch_ms) in [
+        ("seeded", Determinism::Seeded { seed: 5 }, 30),
+        ("simulation", Determinism::Simulation { seed: 5 }, 10),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(
+            config().with_determinism(determinism),
+            ScriptedStdio::interactive(),
+        );
+        let mut mgmt = runtime.management_store(dir.path());
+        let inst = spawn(
+            &mut mgmt,
+            dir.path(),
+            "held",
+            &[("c", &unread_ordering(watch_ms), &[], none())],
+            &[],
+            &[],
+        )
+        .await;
+        // Captures until both events are delivered.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let id = loop {
+            let id = checkpoint(&mut mgmt, inst).await.unwrap();
+            let captured = entry(&mut mgmt, id, "held/c").await;
+            if unread_of(&captured).len() == 2 {
+                break id;
+            }
+            put(
+                &mut mgmt,
+                &format!("checkpoints/{id}"),
+                serde_json::Value::Null,
+            )
+            .await
+            .unwrap();
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{mode}: {:?}",
+                field(&captured, "iso")
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert_eq!(unread_of(&entry(&mut mgmt, id, "held/c").await), expected);
+        let fork = restore(&mut mgmt, id, none()).await.unwrap();
+        turn_when(&mut mgmt, fork, "held/c#2", |t| {
+            number(field(t, "turns")) > 2
+        })
+        .await;
+        let again = checkpoint(&mut mgmt, fork).await.unwrap();
+        assert_eq!(
+            unread_of(&entry(&mut mgmt, again, "held/c#2").await),
+            expected,
+            "{mode}"
         );
         release(&mut mgmt, fork).await;
         release(&mut mgmt, inst).await;
