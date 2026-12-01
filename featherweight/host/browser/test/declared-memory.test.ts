@@ -15,6 +15,7 @@ import {
   instantiate,
   status,
   StoreError,
+  unsigned,
   type HostStore,
 } from "../structfs-host.ts";
 
@@ -131,6 +132,69 @@ test("a malformed declaration is a manifest error", () => {
       JSON.stringify(memory),
     );
   }
+});
+
+/// A guest of 2 GiB + 64 KiB whose run() reads the path `answer`, which
+/// it keeps at address 2^31 (an i32 that JS receives as negative), and
+/// returns the status.
+function highPathGuest(): Uint8Array {
+  const high = -2147483648; // 0x80000000 as an i32
+  const manifest = [...new TextEncoder().encode("{}")];
+  const answer = [...new TextEncoder().encode("answer")];
+  const bytes = [
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    // Types: (i32) -> i32, () -> i32, (i32 i32 i32) -> i32.
+    ...section(1, [
+      0x03, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x00, 0x01, 0x7f,
+      0x60, 0x03, 0x7f, 0x7f, 0x7f, 0x01, 0x7f,
+    ]),
+    ...section(2, [0x01, ...name("structfs"), ...name("read"), 0x00, 0x02]),
+    ...section(3, [0x03, 0x00, 0x00, 0x01]),
+    ...section(5, [0x01, 0x00, ...uleb(32769)]),
+    ...section(7, [
+      0x04,
+      ...name("memory"), 0x02, 0x00,
+      ...name("block_alloc"), 0x00, 0x01,
+      ...name("manifest"), 0x00, 0x02,
+      ...name("run"), 0x00, 0x03,
+    ]),
+    ...section(10, [
+      0x03,
+      ...body([0x41, ...sleb(4096)]),
+      ...body([
+        0x20, 0x00, 0x41, ...sleb(1024), 0x36, 0x02, 0x00,
+        0x20, 0x00, 0x41, ...sleb(manifest.length), 0x36, 0x02, 0x04,
+        0x41, 0x00,
+      ]),
+      ...body([0x41, ...sleb(high), 0x41, ...sleb(answer.length), 0x41, ...sleb(2048), 0x10, 0x00]),
+    ]),
+    ...section(11, [
+      0x02,
+      0x00, 0x41, ...sleb(1024), 0x0b, ...uleb(manifest.length), ...manifest,
+      0x00, 0x41, ...sleb(high), 0x0b, ...uleb(answer.length), ...answer,
+    ]),
+  ];
+  return new Uint8Array(bytes);
+}
+
+test("addresses are unsigned: i32 values at or above 2 GiB", () => {
+  assert.equal(unsigned(-2147483648), 2147483648);
+  assert.equal(unsigned(-1), 4294967295);
+  assert.equal(unsigned(4096), 4096);
+});
+
+test("an import's path above 2 GiB is read where it is", async () => {
+  const seen: string[] = [];
+  const answering: HostStore = {
+    read: (path) => {
+      seen.push(path);
+      return path === "answer" ? 42 : undefined;
+    },
+    write: (path) => path,
+  };
+  const reader = await instantiate(highPathGuest(), answering);
+  assert.equal(reader.run(), status.OK);
+  assert.deepEqual(seen, ["answer"]);
 });
 
 test("a block_alloc answering 0 traps instead of being written through", async () => {

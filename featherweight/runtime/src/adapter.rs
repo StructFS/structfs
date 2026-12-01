@@ -185,12 +185,15 @@ impl MemoryBudget {
     }
 
     /// The memory a pre-wiring `manifest` call may use, before the block's
-    /// declaration is known: the undeclared grant, raised to what the
-    /// artifact needs to instantiate at all (`initial`, see
-    /// [`InitialMemory::total_at_most`]), within the ceiling. `manifest`
-    /// never needs to grow.
+    /// declaration is known: what the artifact needs to instantiate at all
+    /// (`initial`, see [`InitialMemory::total_at_most`]) plus the
+    /// undeclared grant as headroom — a `manifest` may allocate its answer
+    /// (a component's `list<u8>` result always does) — within the ceiling.
     pub fn inspection(&self, initial: &InitialMemory) -> usize {
-        self.undeclared.max(initial.total_at_most).min(self.ceiling)
+        initial
+            .total_at_most
+            .saturating_add(self.undeclared)
+            .min(self.ceiling)
     }
 }
 
@@ -223,16 +226,25 @@ impl InitialMemory {
     /// Refuse an artifact whose memory cannot start within `admitted`
     /// bytes, with a typed `resource_limit` error naming both numbers —
     /// at preparation, rather than as an engine error at instantiation.
+    /// This checks the largest memory; [`admit_initial`] checks the exact
+    /// total an instantiation measured.
     pub fn check(&self, admitted: usize) -> Result<()> {
-        if self.largest > admitted {
-            return Err(structfs_core_store::Error::resource_limit(format!(
-                "the block's initial linear memory is {} bytes; it is admitted {admitted} bytes",
-                self.largest
-            ))
-            .into());
-        }
-        Ok(())
+        admit_initial(self.largest, admitted)
     }
+}
+
+/// Refuse a block whose memories start with `initial` bytes in all — as
+/// a [`BlockLimiter`] measures them once instantiated
+/// ([`BlockLimiter::memory_used`]) — when that exceeds `admitted`, with a
+/// typed `resource_limit` error naming both numbers.
+pub fn admit_initial(initial: usize, admitted: usize) -> Result<()> {
+    if initial > admitted {
+        return Err(structfs_core_store::Error::resource_limit(format!(
+            "the block's initial linear memory is {initial} bytes; it is admitted {admitted} bytes"
+        ))
+        .into());
+    }
+    Ok(())
 }
 
 /// The resource limiter for a block's store: `memory_bytes` bounds the
@@ -509,19 +521,21 @@ mod tests {
     }
 
     #[test]
-    fn inspection_runs_under_the_grant_raised_to_the_initial_memory() {
+    fn inspection_runs_under_the_initial_memory_plus_the_grant() {
         let budget = MemoryBudget::default();
         let small = InitialMemory {
             largest: 65_536,
             total_at_most: 65_536,
         };
-        assert_eq!(budget.inspection(&small), DEFAULT_MEMORY_LIMIT);
+        assert_eq!(budget.inspection(&small), 65_536 + DEFAULT_MEMORY_LIMIT);
         let large = InitialMemory {
             largest: 81 << 20,
             total_at_most: 81 << 20,
         };
-        assert_eq!(budget.inspection(&large), 81 << 20);
+        assert_eq!(budget.inspection(&large), (81 << 20) + DEFAULT_MEMORY_LIMIT);
         assert_eq!(MemoryBudget::explicit(1 << 20).inspection(&large), 1 << 20);
+        assert!(admit_initial(3 << 20, 2 << 20).is_err());
+        assert!(admit_initial(2 << 20, 2 << 20).is_ok());
         let err = large.check(64 << 20).unwrap_err();
         let message = err.to_string();
         assert!(

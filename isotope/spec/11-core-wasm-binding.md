@@ -173,17 +173,18 @@ Then, at preparation — before any block of the assembly starts:
 - a need above the ceiling refuses the block with a typed
   `resource_limit` error (status `-8` where it crosses the boundary)
   whose diagnostic names both numbers;
-- the block is admitted its need, or the grant when it declares none; an
-  initial memory above what it is admitted is refused the same way,
-  naming both numbers;
+- the block is admitted its need, or the grant when it declares none;
+  initial memory above what it is admitted — all its memories' initial
+  sizes together — is refused the same way, naming both numbers;
 - at run time the admitted bytes cap the block's memories together:
   growth past them fails (`memory.grow` returns -1, or traps, as the
   host's policy says).
 
 The `manifest` call itself runs before the declaration is known: hosts
-give that instance the grant (raised to what its initial memory needs,
-within the ceiling), never the ceiling — `manifest` has no reason to
-grow memory.
+give that instance its initial memory plus the grant as headroom (a
+`manifest` may allocate its answer; a component's `list<u8>` result is
+always allocated in the guest), within the ceiling — never the ceiling
+itself.
 
 A malformed `memory` (not an object, or a `max` that is not a positive
 integer) is a manifest error. The declaration is the binding-neutral part

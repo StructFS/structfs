@@ -209,3 +209,33 @@ async fn a_driver_runs_the_core_binding_in_turns() {
     );
     assert!(assembly.shutdown(Duration::from_secs(2)).await.complete());
 }
+
+/// Metered imports on an engine that does not consume fuel trap, naming
+/// the cause, rather than report nothing consumed.
+#[test]
+fn metered_imports_need_an_engine_with_fuel() {
+    struct Host {
+        imports: CoreImports<structfs_core_store::MemoryStore, structfs_serde_store::JsonCodec>,
+    }
+    // No `adapter::configure_engine`: fuel is off.
+    let engine = wasmtime::Engine::new(&wasmtime::Config::new()).unwrap();
+    let mut linker = wasmtime::Linker::<Host>::new(&engine);
+    core_wasm::add_to_linker(&mut linker, |host| &mut host.imports).unwrap();
+    let imports = CoreImports::new(
+        structfs_core_store::MemoryStore::new(),
+        structfs_serde_store::JsonCodec,
+        structfs_core_store::Format::JSON,
+    )
+    .metered(featherweight_runtime::ExecutionMeter::default(), 1_000);
+    let mut store = wasmtime::Store::new(&engine, Host { imports });
+    let module = wasmtime::Module::new(&engine, TURNS_GUEST).unwrap();
+    let instance = linker.instantiate(&mut store, &module).unwrap();
+    let turn = instance
+        .get_typed_func::<(), i32>(&mut store, "turn")
+        .unwrap();
+    let err = turn.call(&mut store, ()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("metered imports need an engine that consumes fuel"),
+        "{err:#}"
+    );
+}

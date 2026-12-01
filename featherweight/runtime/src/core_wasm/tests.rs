@@ -616,11 +616,12 @@ async fn a_declared_need_caps_growth() {
     assert_eq!(grew.result.unwrap(), 0);
 }
 
-/// Manifest inspection runs under the undeclared grant (raised to the
-/// module's initial memory), not the engine's ceiling: a `manifest` that
-/// grows its memory to 128 MiB fails preparation under the default engine.
+/// Manifest inspection runs under the initial memory plus the undeclared
+/// grant, not the engine's ceiling: a `manifest` that grows its memory to
+/// 128 MiB fails preparation under the default engine, and the error says
+/// why (the limiter's refusal).
 #[tokio::test]
-async fn manifest_inspection_runs_under_the_undeclared_grant() {
+async fn manifest_inspection_runs_under_the_initial_memory_plus_the_grant() {
     let guest = r#"(module
       (memory (export "memory") 1)
       (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
@@ -636,14 +637,48 @@ async fn manifest_inspection_runs_under_the_undeclared_grant() {
         .prepare(guest.as_bytes().to_vec())
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("manifest"), "{err}");
-    // Within the grant it may (pointlessly) grow: 32 MiB is accepted.
+    let message = err.to_string();
+    assert!(message.contains("manifest"), "{message}");
+    assert!(message.contains("growing memory"), "{message}");
+    // Within the headroom it may grow: 32 MiB is accepted.
     let small = guest.replace("2047", "511");
     CoreWasmEngine::new(1)
         .unwrap()
         .prepare(small.into_bytes())
         .await
         .unwrap();
+}
+
+/// The motivating case: an 81 MiB module declaring 128 MiB whose
+/// `manifest` allocates (grows a page) prepares and runs. Inspection has
+/// headroom above the initial memory, though that is above the grant.
+#[tokio::test]
+async fn a_large_declared_block_whose_manifest_allocates_prepares() {
+    let guest = String::from_utf8(large_guest(DECLARES_128_MIB))
+        .unwrap()
+        .replace(
+            "(func (export \"manifest\") (param $ret i32) (result i32)",
+            "(func (export \"manifest\") (param $ret i32) (result i32)\n\
+             (drop (memory.grow (i32.const 1)))",
+        );
+    assert!(guest.contains("memory.grow"));
+    let block = Arc::new(
+        CoreWasmEngine::new(1)
+            .unwrap()
+            .prepare(guest.into_bytes())
+            .await
+            .unwrap(),
+    );
+    let outcome = block
+        .run_host_async(run(
+            NoOpStore,
+            JsonCodec,
+            Format::JSON,
+            ExecutionPolicy::default(),
+            CancelToken::new(),
+        ))
+        .await;
+    assert_eq!(outcome.result.unwrap(), 0);
 }
 
 /// A run policy only tightens: it cannot raise an undeclared block's grant
