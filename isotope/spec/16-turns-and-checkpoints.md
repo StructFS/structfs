@@ -1,10 +1,12 @@
 # Turns, Checkpoints and Inspection
 
-**Status: Draft — stages 1 and 2a implemented in the reference runtime**
+**Status: Draft — stages 1, 2a and 2b implemented in the reference runtime**
 (stage 1: *Turns*, *Transcript Additions* and *Turns Under Determinism*;
-stage 2a: *Holds*, step, *The Management Store* without checkpoints, pages,
-blobs, restore, `accept`, `checkpointable` and `observe`, and the parts of
-*Controlling turns* that need no checkpoint). The browser host has stage
+stage 2a: *Holds*, step, *The Management Store* and the parts of
+*Controlling turns* that need no checkpoint; stage 2b: *Checkpoints* —
+taking, the page and blob stores, incremental capture, restoring,
+`accept`, `checkpointable`, checkpoints as values, through `fw` too).
+*Observation* (`observe`) is the next stage. The browser host has stage
 1 but *Turns Under Determinism*; the rest is later (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
@@ -993,9 +995,12 @@ four children beneath each assembly, with the same shapes.
   component, and `read <inst>/blocks` lists every Block as encoded name →
   `Reference`.
 - **Listings.** `checkpoints` reads as id → `Reference`. `pages` and
-  `blobs` read as name → `Reference`, and a store MUST serve them through
-  paged child names (`read_children_page`, `ChildNames`), since a store may
-  hold tens of thousands of pages. A prefix read of the management root
+  `blobs` read as name → `Reference`, and a store SHOULD also serve them
+  through paged child names (`read_children_page`, `ChildNames`), since a
+  store may hold tens of thousands of pages. (Those are synchronous
+  `Reader` projections; the reference management store is a detached
+  store and serves the whole listing, paging being a later revision.) A
+  prefix read of the management root
   lists its four children as `Reference`s and never inlines a page.
   `<inst>/checkpoints` lists the checkpoints taken from that instance and
   still held, as id → `Reference` to `checkpoints/<c>`.
@@ -1057,7 +1062,11 @@ write <inst>/checkpoints {"label": "booted"}
   checkpoint records them (`effects`, below), and a running restore
   decides (*Restoring*).
 - Blocks not yet started (`Created`, spec 05) have no state. They are
-  recorded as `created` and start fresh in a restore.
+  recorded as `created` and start fresh in a restore. So is a Block whose
+  first ordinary turn has not returned (its `turn.status` reads
+  `created`), even if a serve turn ran before it. A restored Block with
+  state starts with its instance, never lazily; one captured `stopped`
+  holds its stop hold from its instantiation.
 - A transcribed instance stays transcribed. The capture itself adds no
   transcript line, and the Block cannot tell it happened (spec 12,
   *Runtime Obligations*, 4). The hold it takes can add recorded serve turns
@@ -1152,8 +1161,12 @@ Per Block:
   - `clock`: `monotonic_ns`, the Block's `iso/time/monotonic` at the
     boundary;
   - `sources`: under `Seeded` and `Simulation`, `{"entropy": n,
-    "clock_ticks": n}`, the splitmix64 state and the virtual clock's tick
-    count. Otherwise `null`.
+    "clock_ticks": n, "advance_ns": n}`, the splitmix64 state, the virtual
+    clock's tick count, and the clock advance no transcript line carries
+    yet (the `advance_ns` the Block's next operation line would carry,
+    *Clock advances*). Otherwise `null`. A restore continues all three:
+    a restored Block that records carries `advance_ns` on its first
+    operation line, as the original would have.
 - **`cursor`**: when the instance is transcribed, `{"operations": n}`, the
   number of the Block's operations at the boundary (spec 12's operation
   count, the same count a seek horizon uses). It is absent otherwise.
@@ -1167,7 +1180,16 @@ Per Block:
   seek feed.
 - **`effects`**: the mounts outside `/iso` that are neither resumable nor
   checkpoint-safe sinks (*Sinks*), and that the Block has written through
-  since its run began. The runtime keeps one written flag per mount.
+  since its run began. The runtime keeps one written flag per mount. A
+  write the store refused (an error answer) wrote nothing and does not
+  set it. A restored Block's flags start from its checkpoint's
+  `effects`.
+
+`blocks` is keyed by each Block's transcript key, as `<inst>/blocks/<b>`
+names it (the example abbreviates them). A restore matches a Block of
+the fresh instance to its entry by that key with any `#n` instance count
+removed, so a checkpoint restores in the same runtime (where the fork's
+keys gain `#2`) and in a new one alike.
 
 What a checkpoint does **not** hold:
 
@@ -1305,11 +1327,13 @@ when the module exports:
 
 ```
 write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
-→ outstanding/1
+→ instances/outstanding/1
 ```
 
 - `from` is a `Reference` to a checkpoint in this store. Other shapes are
-  `invalid_argument`, and a missing checkpoint is `not_found`.
+  `invalid_argument`, and a missing checkpoint is `not_found`. Keys other
+  than `from`, `start`, `accept` and `replay` are `invalid_argument`. The
+  answer is root-relative, as every path the store answers.
 - `start` is `"running"` (the default) or `"held"`. A held fork starts with
   its management hold taken, so `paused` reads `true`.
 - `accept` (optional) is a list of mounts. A `running` restore of a
@@ -1323,12 +1347,18 @@ write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
   `effects` is that same `conflict`. To accept them later, write the list
   to `<inst>/accept` (a list of mounts, extending what the restore
   accepted; other shapes are `invalid_argument`), then release.
-- `replay` (optional) maps Block transcript keys to transcript paths the
-  management store can read. A Block named there continues **in replay**
-  from its checkpoint's `cursor`. With `until` (an operation horizon, or a
-  stamp as in *Seek to a unit*, per Block) it hands off live there, as a
-  seek does. Without `until`, it replays to the transcript's end. Blocks
-  not named run live.
+- `replay` (optional) maps Block transcript keys to transcript names the
+  management store can read: the host names the transcripts its
+  management store may open (the reference
+  `ManagementStore::with_transcripts`, a provider from name to store), and
+  a store that opens none refuses `replay` (`permission_denied`). A Block
+  named there continues **in replay** from its checkpoint's `cursor`: the
+  transcript's first `cursor` operations are the checkpoint's state and
+  are passed over (their class records kept). With `until` (an operation
+  horizon, or a stamp as in *Seek to a unit*, per Block) it hands off live
+  there, as a seek does. Without `until`, it replays to the transcript's
+  end. Blocks not named run live. (The reference runtime does not take
+  `until` yet.)
 - Restore always creates a **fresh** instance: a new instantiation, a new
   `/iso` surface, and a new namespace built from the checkpoint's
   `definition`. It must be fresh because memory only grows. Restoring an
@@ -1650,7 +1680,7 @@ fork in place as above, and discard it:
 
 ```
 write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
-→ outstanding/1
+→ instances/outstanding/1
 read  instances/outstanding/1/blocks/container/observe/processes/1/regs
 write instances/outstanding/1 null
 ```
@@ -1880,7 +1910,12 @@ into `featherweight/host/browser/test/fixtures/`) with:
   `__stack_pointer`;
 - an exported `written_pages` that tracks its own page writes, a build
   variant without it (`turn-counter-nohint.wat`), and a deliberately wrong
-  variant that never reports page 6 (`turn-counter-badhint.wat`);
+  variant that never reports page 6 (`turn-counter-badhint.wat`). The
+  fixture tracks the pages it writes in a bitmap in page 0, so its
+  `written_pages` always reports page 0 (the call writes the report
+  there). The reference tests derive the variants from the fixture by
+  substitution rather than keeping copies; test 8's under-reporting
+  variant omits page 2, which ordinary turns write;
 - a breakpoint: a write of `{"at": N}` to its store's `break` makes the
   turn that reaches tick N return `3`;
 - a variant `turn-caller` that, every 500 ticks, reads `count` from a peer
