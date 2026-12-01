@@ -26,8 +26,8 @@
 //! (`"memory": {"max": <bytes>}`, spec 11 *Declared memory*). It is
 //! admitted against the engine's ceiling at preparation (a need above it
 //! is a `resource_limit` error naming both) and against a run policy's
-//! tighter ceiling at each run; an undeclared need gets 64 MiB
-//! ([`crate::adapter::DEFAULT_MEMORY_LIMIT`]).
+//! tighter ceiling at each run. An undeclared need gets 64 MiB, or the
+//! engine's explicit limit when it has one ([`crate::adapter::MemoryBudget`]).
 
 use std::sync::Arc;
 
@@ -94,8 +94,9 @@ pub struct CoreWasmEngine {
     handle: tokio::runtime::Handle,
     _ticker: adapter::EpochTicker,
     compilation: Arc<tokio::sync::Semaphore>,
-    /// The most linear memory a block may declare (and a run policy grant).
-    memory_ceiling: usize,
+    /// The ceiling a block's declared memory (and a run policy) is
+    /// admitted against, and the grant for a block that declares none.
+    memory: adapter::MemoryBudget,
     sessions: Arc<tokio::sync::Semaphore>,
 }
 
@@ -116,42 +117,63 @@ impl CoreWasmEngine {
     /// observe the pressure with [`CoreWasmEngine::available_sessions`].
     /// Each store gets the linear memory its block's manifest declares, up
     /// to a 4 GiB ceiling ([`adapter::DEFAULT_MEMORY_CEILING`]), or 64 MiB
-    /// when it declares none. Use [`CoreWasmEngine::with_limits`] for other
-    /// caps; a runtime's built-in `.wasm` loader uses these defaults unless
-    /// given an engine with `RuntimeConfig::with_core_engine`.
+    /// when it declares none ([`adapter::MemoryBudget::default`]). Use
+    /// [`CoreWasmEngine::with_limits`] for other caps; a runtime's built-in
+    /// `.wasm` loader uses these defaults unless given an engine with
+    /// `RuntimeConfig::with_core_engine`.
     pub fn new(compile_parallelism: usize) -> Result<Arc<Self>> {
-        Self::with_limits(compile_parallelism, 10_000, adapter::DEFAULT_MEMORY_CEILING)
+        Self::build(
+            compile_parallelism,
+            10_000,
+            adapter::MemoryBudget::default(),
+            adapter::DEFAULT_EPOCH_INTERVAL,
+        )
     }
 
-    /// Bound active stores and per-store linear memory: `memory_ceiling`
-    /// is the most a block's manifest may declare (a block that declares
-    /// more is refused at preparation) and a run policy may grant; a block
-    /// that declares nothing gets 64 MiB, or the ceiling when lower.
-    /// Waiting for a store slot is cancellable; the HTTP edge must
-    /// separately bound admission.
+    /// Bound active stores and per-store linear memory with an explicit
+    /// `memory_limit` ([`adapter::MemoryBudget::explicit`]): the most a
+    /// block's manifest may declare (a block that declares more is refused
+    /// at preparation) or a run policy may grant, and what a block that
+    /// declares nothing gets. Waiting for a store slot is cancellable; the
+    /// HTTP edge must separately bound admission.
     pub fn with_limits(
         compile_parallelism: usize,
         max_sessions: usize,
-        memory_ceiling: usize,
+        memory_limit: usize,
     ) -> Result<Arc<Self>> {
         Self::with_epoch_interval(
             compile_parallelism,
             max_sessions,
-            memory_ceiling,
+            memory_limit,
             adapter::DEFAULT_EPOCH_INTERVAL,
         )
     }
 
     /// Engine-wide epoch cadence: how often a running guest observes
     /// cancellation and its deadline. Any positive interval is accepted.
-    /// Per-run policy never changes the shared ticker.
+    /// Per-run policy never changes the shared ticker. `memory_limit` is
+    /// explicit, as in [`CoreWasmEngine::with_limits`].
     pub fn with_epoch_interval(
         compile_parallelism: usize,
         max_sessions: usize,
-        memory_ceiling: usize,
+        memory_limit: usize,
         epoch_interval: std::time::Duration,
     ) -> Result<Arc<Self>> {
-        if max_sessions == 0 || memory_ceiling == 0 {
+        Self::build(
+            compile_parallelism,
+            max_sessions,
+            adapter::MemoryBudget::explicit(memory_limit),
+            epoch_interval,
+        )
+    }
+
+    fn build(
+        compile_parallelism: usize,
+        max_sessions: usize,
+        memory: adapter::MemoryBudget,
+        epoch_interval: std::time::Duration,
+    ) -> Result<Arc<Self>> {
+        if max_sessions == 0 || memory.ceiling == 0 || memory.undeclared == 0 {
             return Err(RuntimeError::EngineConfig(
                 "session and memory limits must be positive".into(),
             ));
@@ -170,7 +192,7 @@ impl CoreWasmEngine {
             handle: tokio::runtime::Handle::current(),
             _ticker: ticker,
             compilation: Arc::new(tokio::sync::Semaphore::new(compile_parallelism)),
-            memory_ceiling,
+            memory,
             sessions: Arc::new(tokio::sync::Semaphore::new(max_sessions)),
         }))
     }
@@ -237,7 +259,7 @@ impl CoreWasmEngine {
         // A need above the ceiling is refused here, before any block of
         // the assembly starts.
         let declared_memory = adapter::declared_memory(&manifest)?;
-        adapter::admit_memory(declared_memory, self.memory_ceiling)?;
+        self.memory.admit(declared_memory)?;
         Ok(CoreWasmBlock {
             engine: self.clone(),
             module,
@@ -261,7 +283,7 @@ impl CoreWasmEngine {
             &self.engine,
             CoreState {
                 imports: CoreImports::new(NoOpStore, NoCodec, Format::OCTET_STREAM),
-                limits: self.store_limits(self.memory_ceiling, GrowthFailure::Trap),
+                limits: self.store_limits(self.memory.ceiling, GrowthFailure::Trap),
                 memory: None,
             },
         );
@@ -384,16 +406,17 @@ impl CoreWasmBlock {
     /// positive and within the engine ceiling; it is the run's ceiling
     /// for a declared need (one above it is a `resource_limit` error) and
     /// the run's limit for a block that declares none. Without a policy
-    /// limit, a declared need gets what it declares and an undeclared one
-    /// 64 MiB (or the engine ceiling, when lower).
+    /// limit, the engine's budget decides: a declared need gets what it
+    /// declares, an undeclared one the engine's undeclared grant.
     fn run_memory(&self, policy: &ExecutionPolicy) -> Result<usize> {
-        let ceiling = self.engine.memory_ceiling;
+        let budget = self.engine.memory;
         match (self.declared_memory, policy.memory_bytes) {
-            (_, Some(bytes)) if bytes == 0 || bytes > ceiling => Err(RuntimeError::Policy(
+            (_, Some(bytes)) if bytes == 0 || bytes > budget.ceiling => Err(RuntimeError::Policy(
                 "memory limit must be positive and cannot exceed engine ceiling".into(),
             )),
             (None, Some(bytes)) => Ok(bytes),
-            (declared, bytes) => adapter::admit_memory(declared, bytes.unwrap_or(ceiling)),
+            (declared, Some(bytes)) => adapter::MemoryBudget::explicit(bytes).admit(declared),
+            (declared, None) => budget.admit(declared),
         }
     }
 

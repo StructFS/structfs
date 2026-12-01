@@ -72,14 +72,14 @@ pub fn start_ticker(engine: &wasmtime::Engine, interval: Duration) -> Result<Epo
 }
 
 /// The linear memory every binding grants a block whose manifest declares
-/// no need (spec 11, *Declared memory*): 64 MiB, or the engine's ceiling
-/// when that is lower.
+/// no need (spec 11, *Declared memory*) when no explicit limit is set:
+/// 64 MiB.
 pub const DEFAULT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
-/// The default memory ceiling of the runtime's own engines: the most a
-/// manifest may declare before instantiation is refused. 4 GiB, the whole
-/// wasm32 address space (`usize::MAX` on a 32-bit host). An operator lowers
-/// or raises it per engine (`fw --memory-limit`).
+/// The memory ceiling of the runtime's own engines when no explicit limit
+/// is set: the most a manifest may declare before instantiation is
+/// refused. 4 GiB, the whole wasm32 address space (`usize::MAX` on a
+/// 32-bit host). An explicit limit (`fw --memory-limit`) replaces it.
 pub const DEFAULT_MEMORY_CEILING: usize = (u32::MAX as usize).saturating_add(1);
 
 /// The linear memory a block's manifest declares it needs: the `memory`
@@ -109,18 +109,55 @@ pub fn declared_memory(manifest: &[u8]) -> Result<Option<usize>> {
         })
 }
 
-/// Admit a block's memory need against `ceiling` (the engine's, or a run
-/// policy's tighter one): the declared need when it fits, otherwise a
-/// typed `resource_limit` error naming both numbers; an undeclared need
-/// gets [`DEFAULT_MEMORY_LIMIT`], capped at the ceiling.
-pub fn admit_memory(declared: Option<usize>, ceiling: usize) -> Result<usize> {
-    match declared {
-        None => Ok(DEFAULT_MEMORY_LIMIT.min(ceiling)),
-        Some(need) if need <= ceiling => Ok(need),
-        Some(need) => Err(structfs_core_store::Error::resource_limit(format!(
-            "the block declares {need} bytes of linear memory; the ceiling is {ceiling} bytes"
-        ))
-        .into()),
+/// An engine's linear-memory budget (spec 11, *Declared memory*): the
+/// ceiling a manifest's declared need is admitted against, and what a
+/// block that declares nothing gets.
+///
+/// Without an explicit limit ([`MemoryBudget::default`]) the ceiling is
+/// 4 GiB and an undeclared block gets 64 MiB. An operator's explicit limit
+/// ([`MemoryBudget::explicit`], `fw --memory-limit`) is both: the ceiling
+/// for declared needs and the grant for undeclared blocks, as a single
+/// limit was before blocks could declare.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBudget {
+    /// The most a block may declare.
+    pub ceiling: usize,
+    /// What a block that declares nothing gets (never above the ceiling).
+    pub undeclared: usize,
+}
+
+impl Default for MemoryBudget {
+    fn default() -> Self {
+        Self {
+            ceiling: DEFAULT_MEMORY_CEILING,
+            undeclared: DEFAULT_MEMORY_LIMIT,
+        }
+    }
+}
+
+impl MemoryBudget {
+    /// An explicit limit: the ceiling for declared needs and the grant
+    /// for undeclared blocks.
+    pub fn explicit(limit: usize) -> Self {
+        Self {
+            ceiling: limit,
+            undeclared: limit,
+        }
+    }
+
+    /// Admit a block's memory need: the declared need when it fits the
+    /// ceiling, otherwise a typed `resource_limit` error naming both
+    /// numbers; an undeclared need gets the undeclared grant.
+    pub fn admit(&self, declared: Option<usize>) -> Result<usize> {
+        let ceiling = self.ceiling;
+        match declared {
+            None => Ok(self.undeclared.min(ceiling)),
+            Some(need) if need <= ceiling => Ok(need),
+            Some(need) => Err(structfs_core_store::Error::resource_limit(format!(
+                "the block declares {need} bytes of linear memory; the ceiling is {ceiling} bytes"
+            ))
+            .into()),
+        }
     }
 }
 
@@ -209,12 +246,21 @@ mod tests {
 
     #[test]
     fn memory_is_admitted_against_the_ceiling() {
+        // No explicit limit: 64 MiB undeclared, declared up to 4 GiB.
+        let default = MemoryBudget::default();
+        assert_eq!(default.admit(None).unwrap(), DEFAULT_MEMORY_LIMIT);
+        assert_eq!(default.admit(Some(1 << 30)).unwrap(), 1 << 30);
+        // An explicit limit is the ceiling and the undeclared grant.
         let ceiling = 256 << 20;
-        assert_eq!(admit_memory(None, ceiling).unwrap(), DEFAULT_MEMORY_LIMIT);
-        assert_eq!(admit_memory(None, 1 << 20).unwrap(), 1 << 20);
-        assert_eq!(admit_memory(Some(100 << 20), ceiling).unwrap(), 100 << 20);
-        assert_eq!(admit_memory(Some(ceiling), ceiling).unwrap(), ceiling);
-        let err = admit_memory(Some(ceiling + 1), ceiling).unwrap_err();
+        let explicit = MemoryBudget::explicit(ceiling);
+        assert_eq!(explicit.admit(None).unwrap(), ceiling);
+        assert_eq!(
+            MemoryBudget::explicit(1 << 20).admit(None).unwrap(),
+            1 << 20
+        );
+        assert_eq!(explicit.admit(Some(100 << 20)).unwrap(), 100 << 20);
+        assert_eq!(explicit.admit(Some(ceiling)).unwrap(), ceiling);
+        let err = explicit.admit(Some(ceiling + 1)).unwrap_err();
         assert_eq!(
             crate::ErrorKind::of(match &err {
                 RuntimeError::Store(e) => e,

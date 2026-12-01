@@ -386,16 +386,18 @@ marks changes that need caller edits or change observable behaviour.
 
 #### Isotope spec 11 (block_alloc alignment, the manifest's ret record)
 
-- **`block_alloc` returns 8-aligned buffers, and the `manifest` ret record
-  is the host's to provide and the guest's to fill.** Spec 11 said nothing
-  about alignment, while both reference hosts pass `block_alloc(8)` to
+- **`block_alloc(8)` is 8-aligned, and the `manifest` ret record is the
+  host's to provide and the guest's to fill.** Spec 11 said nothing about
+  alignment, while both reference hosts pass `block_alloc(8)` to
   `manifest` as a 4-aligned ret record; and its prose had the host fill
   every ret record, while `manifest` has the guest fill it. The binding
-  now requires 8-byte alignment of `block_alloc` (hosts rely on it only
-  to place that record; payloads are copied byte-wise) and states who
-  provides and fills each record. `featherweight-guest`'s `block_alloc`
-  allocated with alignment 1 (8 only by its allocator's habit); it now
-  allocates with alignment 8 and frees received buffers with that layout.
+  now requires `block_alloc(8)` to return an 8-aligned pointer (hosts rely
+  on nothing else; payloads are copied byte-wise, and other buffers need
+  only byte alignment) and states who provides and fills each record.
+  `featherweight-guest`'s `block_alloc` allocated everything with
+  alignment 1 (8 only by its allocator's habit); it now allocates 8-byte
+  requests with alignment 8, and other buffers as before, so received
+  payloads still become their `Vec<u8>` without a copy.
 
 #### Featherweight (raw records)
 
@@ -410,24 +412,23 @@ marks changes that need caller edits or change observable behaviour.
 
 #### Featherweight (declared memory)
 
-- **Breaking — a block declares its linear memory; engines hold a
-  ceiling.** A manifest may declare `"memory": {"max": BYTES}` (spec 11,
-  *Declared memory*). Both bindings admit it against the engine's
-  ceiling at preparation — a need above it refuses instantiation with a
-  typed `resource_limit` error naming both numbers — and cap the block's
-  memories at it; a block declaring nothing keeps 64 MiB. The ceiling
-  defaults to 4 GiB (`adapter::DEFAULT_MEMORY_CEILING`), so a block whose
-  initial memory exceeds 64 MiB (a container) starts under `fw`'s
-  defaults once it declares its need, beside small blocks that keep
-  64 MiB. `CoreWasmEngine::with_limits` and `ComponentEngine::with_limits`
-  now take that ceiling, and `fw --memory-limit` sets it: an undeclared
-  block no longer gets the raised limit, so a block that relied on
-  `--memory-limit` alone declares `memory.max` instead.
+- **A block declares its linear memory.** A manifest may declare
+  `"memory": {"max": BYTES}` (spec 11, *Declared memory*). Both bindings
+  admit it at preparation — a need above the ceiling refuses
+  instantiation with a typed `resource_limit` error naming both numbers —
+  and cap the block's memories at it. Without an explicit limit
+  (`CoreWasmEngine::new`, `ComponentEngine::new`, bare `fw`) a declared
+  need is admitted up to 4 GiB and an undeclared block keeps 64 MiB, so a
+  block whose initial memory exceeds 64 MiB (a container) starts under
+  `fw`'s defaults once it declares its need, beside small blocks that keep
+  64 MiB. An explicit limit (`with_limits`, `fw --memory-limit`) keeps its
+  0.5 meaning — every undeclared block's limit — and is also the ceiling
+  for declared needs, so every 0.5 command line runs as before.
   `ExecutionPolicy::with_memory_bytes` still grants an undeclared block its
   limit, and is the run's ceiling for a declared one.
   `CoreWasmBlock::declared_memory` reports the declaration;
-  `adapter::declared_memory` and `adapter::admit_memory` are the shared
-  rule for adapters.
+  `adapter::declared_memory` and `adapter::MemoryBudget` (`default`,
+  `explicit`, `admit`) are the shared rule for adapters.
 
 ## 0.5.0 — published
 

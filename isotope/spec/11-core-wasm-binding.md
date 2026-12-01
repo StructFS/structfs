@@ -36,12 +36,16 @@ The guest provides:
 ```
 
 - `block_alloc(len)` returns a pointer to `len` bytes of guest memory
-  the host may write into during the current call, **aligned to 8
-  bytes**. It is the guest's single obligation beyond the entry points;
-  a bump allocator suffices if it rounds its cursor up to 8. Hosts may
-  rely on that alignment only to place a ret record (see below); they
-  copy payloads byte-wise and assume nothing else about the buffer.
-  The host calls it only with `len > 0`.
+  the host may write into during the current call. It is the guest's
+  single obligation beyond the entry points. A buffer needs only byte
+  alignment, except that **`block_alloc(8)` returns an 8-aligned
+  pointer**: it is where a host places a ret record (see below). A guest
+  may align every buffer to 8 (a bump allocator that rounds its cursor
+  up to 8 suffices); a guest that hands out buffers in its language's
+  byte-array layout aligns only 8-byte requests. Hosts rely on the
+  alignment of `block_alloc(8)` alone; they copy payloads byte-wise and
+  assume nothing else about a buffer. The host calls it only with
+  `len > 0`.
 - `manifest` fills the ret record it is passed with `{ptr, len}` of the
   JSON manifest bytes (spec 01) and returns status 0. The guest fills
   this record itself, pointing at bytes in its own memory (static bytes
@@ -146,17 +150,26 @@ in bytes:
 ```
 
 `memory` is an object; its `max` is a positive integer number of bytes.
-Hosts admit the declared need against the instance's budget — the
-runtime's configured ceiling (in `fw`, `--memory-limit`; 4 GiB, the whole
-wasm32 address space, by default), or a per-run policy's tighter one:
+Hosts admit the declared need against the instance's budget, which has
+two parts — a ceiling for declared needs and a grant for blocks that
+declare none:
 
-- a need within the budget caps each of the block's linear memories at
+- without an explicit limit, the ceiling is 4 GiB (the whole wasm32
+  address space) and the grant 64 MiB;
+- an operator's explicit limit (in `fw`, `--memory-limit`) is both the
+  ceiling and the grant, so blocks that declare nothing get it, as they
+  did before blocks could declare;
+- a per-run policy may tighten the ceiling for one run.
+
+Then:
+
+- a need within the ceiling caps each of the block's linear memories at
   that need (its initial size included: a module whose initial memory
   exceeds it cannot instantiate, and growth past it fails);
-- a need above the budget refuses instantiation with a typed
+- a need above the ceiling refuses instantiation with a typed
   `resource_limit` error (status `-8` where it crosses the boundary) whose
   diagnostic names both numbers;
-- a block that declares nothing gets 64 MiB (or the budget, when lower).
+- a block that declares nothing gets the grant.
 
 A malformed `memory` (not an object, or a `max` that is not a positive
 integer) is a manifest error. The declaration is the binding-neutral part
@@ -188,7 +201,7 @@ declare function structfs_read(p: usize, pl: i32, ret: usize): i32;
 @external("structfs", "write")
 declare function structfs_write(p: usize, pl: i32, d: usize, dl: i32, ret: usize): i32;
 
-// heap.alloc aligns to 16, which satisfies block_alloc's 8.
+// heap.alloc aligns to 16, which satisfies block_alloc(8)'s 8.
 export function block_alloc(len: i32): usize { return heap.alloc(len); }
 
 // Copy out and free the host-filled buffer. An empty payload has no

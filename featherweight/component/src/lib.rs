@@ -119,9 +119,10 @@ fn wasm(operation: &'static str) -> impl Fn(wasmtime::Error) -> RuntimeError {
 pub struct ComponentEngine {
     engine: Engine,
     _ticker: adapter::EpochTicker,
-    /// The most linear memory a component's manifest may declare (spec 11,
-    /// *Declared memory*, shared by both bindings).
-    memory_ceiling: usize,
+    /// The ceiling a component's declared memory is admitted against, and
+    /// the grant for one that declares none (spec 11, *Declared memory*,
+    /// shared by both bindings).
+    memory: adapter::MemoryBudget,
 }
 
 impl ComponentEngine {
@@ -132,19 +133,23 @@ impl ComponentEngine {
         Self::with_epoch_interval(adapter::DEFAULT_EPOCH_INTERVAL)
     }
 
-    /// An engine whose ticker interrupts cancelled guests every `interval`.
+    /// An engine whose ticker interrupts cancelled guests every `interval`,
+    /// with the default memory budget.
     pub fn with_epoch_interval(interval: std::time::Duration) -> Result<Arc<Self>> {
-        Self::with_limits(interval, adapter::DEFAULT_MEMORY_CEILING)
+        Self::build(interval, adapter::MemoryBudget::default())
     }
 
-    /// An engine whose ticker interrupts cancelled guests every `interval`
-    /// and which admits a component's declared memory against
-    /// `memory_ceiling` bytes (a component declaring more is refused at
-    /// preparation). Each core memory is capped at the declared need, or
-    /// at 64 MiB (the ceiling, when lower) for a component declaring none;
-    /// growth past the cap traps the guest.
-    pub fn with_limits(interval: std::time::Duration, memory_ceiling: usize) -> Result<Arc<Self>> {
-        if memory_ceiling == 0 {
+    /// An engine whose ticker interrupts cancelled guests every `interval`,
+    /// with an explicit `memory_limit` in bytes: the most a component's
+    /// manifest may declare (one declaring more is refused at preparation)
+    /// and each core memory's cap for a component declaring none. Growth
+    /// past a cap traps the guest.
+    pub fn with_limits(interval: std::time::Duration, memory_limit: usize) -> Result<Arc<Self>> {
+        Self::build(interval, adapter::MemoryBudget::explicit(memory_limit))
+    }
+
+    fn build(interval: std::time::Duration, memory: adapter::MemoryBudget) -> Result<Arc<Self>> {
+        if memory.ceiling == 0 || memory.undeclared == 0 {
             return Err(RuntimeError::EngineConfig(
                 "memory limit must be positive".into(),
             ));
@@ -157,7 +162,7 @@ impl ComponentEngine {
         Ok(Arc::new(Self {
             engine,
             _ticker: ticker,
-            memory_ceiling,
+            memory,
         }))
     }
 
@@ -192,7 +197,7 @@ impl ComponentEngine {
             NoOpStore,
             NoCodec,
             Format::OCTET_STREAM,
-            self.memory_ceiling,
+            self.memory.ceiling,
         );
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
@@ -214,9 +219,9 @@ impl ComponentEngine {
     }
 
     /// Each core memory's cap for a component with this manifest: its
-    /// declared need, admitted against the ceiling, or the 64 MiB default.
+    /// declared need, admitted against the ceiling, or the undeclared grant.
     fn admit_memory(&self, manifest: &[u8]) -> Result<usize> {
-        adapter::admit_memory(adapter::declared_memory(manifest)?, self.memory_ceiling)
+        self.memory.admit(adapter::declared_memory(manifest)?)
     }
 }
 
@@ -557,9 +562,21 @@ mod tests {
 
     /// Components share the core binding's declared-memory admission: the
     /// manifest's `memory.max` caps each core memory, a need above the
-    /// ceiling is a typed `resource_limit`, and none declared is 64 MiB.
+    /// ceiling is a typed `resource_limit`, and none declared is 64 MiB —
+    /// or the explicit limit, when the engine has one.
     #[tokio::test]
     async fn declared_memory_is_admitted_against_the_ceiling() {
+        let default = ComponentEngine::new().unwrap();
+        assert_eq!(
+            default.admit_memory(br#"{"name":"x"}"#).unwrap(),
+            adapter::DEFAULT_MEMORY_LIMIT
+        );
+        assert_eq!(
+            default
+                .admit_memory(br#"{"memory":{"max":1073741824}}"#)
+                .unwrap(),
+            1 << 30
+        );
         let ceiling = 96 << 20;
         let engine =
             ComponentEngine::with_limits(adapter::DEFAULT_EPOCH_INTERVAL, ceiling).unwrap();
@@ -569,10 +586,7 @@ mod tests {
                 .unwrap(),
             80 << 20
         );
-        assert_eq!(
-            engine.admit_memory(br#"{"name":"x"}"#).unwrap(),
-            adapter::DEFAULT_MEMORY_LIMIT
-        );
+        assert_eq!(engine.admit_memory(br#"{"name":"x"}"#).unwrap(), ceiling);
         let err = engine
             .admit_memory(br#"{"memory":{"max":134217728}}"#)
             .unwrap_err();

@@ -195,9 +195,10 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `network::block_limits`. `--replay` mounts `network::unmounted()`,
   `--record-effects` keeps effect payloads, `--seek` hands off through the
   resumable mount (conns `reset`, listeners re-bound or `lost`, watches
-  re-armed); `--memory-limit BYTES` is both wasm bindings' ceiling for
-  a manifest's declared `memory.max` (default 4 GiB; undeclared blocks
-  get 64 MiB). A stopped block's view is released
+  re-armed); `--memory-limit BYTES` is both wasm bindings' memory limit:
+  an undeclared block's grant and a declared `memory.max`'s ceiling
+  (without it: 64 MiB undeclared, declared up to 4 GiB;
+  `adapter::MemoryBudget`). A stopped block's view is released
 - **Console** (`featherweight_runtime::console`, spec 09): `iso/console`
   is stdin as bytes, net-shaped — `rx/{max}` never parks, `ready` is
   watchable, `tx`/`err` write — plus `tty` (`mode` raw/cooked, `size`,
