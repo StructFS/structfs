@@ -10,6 +10,7 @@ use std::io::Read;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,7 +23,7 @@ const PRELUDE: &str = r#"
   (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
   (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1)
-  (global $bump (mut i32) (i32.const 8192))
+  (global $bump (mut i32) (i32.const 16384))
   (func (export "block_alloc") (param $len i32) (result i32)
     (local $ptr i32)
     (local.set $ptr (global.get $bump))
@@ -44,15 +45,25 @@ const PRELUDE: &str = r#"
       (i32.const 120) (i32.const 11) (i32.const 1024))))
 "#;
 
+/// How many bytes of output a [`cooperative`] block writes as its
+/// clean-up when asked to: 32 lines of 8 KiB, more than a pipe (64 KiB)
+/// and `fw`'s console queue (64 KiB) hold, so it cannot finish while
+/// nobody reads `fw`'s stdout.
+const CLEANUP_LINES: u32 = 32;
+const CLEANUP_LINE: usize = 8 * 1024;
+
 /// A block that says it is waiting, parks on its mailbox until
-/// `iso/shutdown/requested` reads `true`, sleeps `linger_ms` (cleaning
-/// up), and then completes its shutdown with exit code 7.
-fn cooperative(linger_ms: u32) -> String {
-    let sleep = format!("iso/time/after/{linger_ms}");
+/// `iso/shutdown/requested` reads `true`, then — with `cleanup` — writes
+/// [`CLEANUP_LINES`] lines to stdout (its clean-up, which waits for a
+/// reader), and completes its shutdown with exit code 7.
+fn cooperative(cleanup: bool) -> String {
+    let line = "c".repeat(CLEANUP_LINE - 1);
+    let lines = if cleanup { CLEANUP_LINES } else { 0 };
     format!(
         r#"(module {PRELUDE}
-  (data (i32.const 300) "{sleep}")
+  (data (i32.const 2048) "\22{line}\\n\22")
   (func (export "run") (result i32)
+    (local $i i32)
     (call $waiting)
     (block $requested
       (loop $park
@@ -64,13 +75,20 @@ fn cooperative(linger_ms: u32) -> String {
             (i32.eqz (call $read (i32.const 160) (i32.const 22) (i32.const 1024)))
             (i32.eq (i32.load (i32.const 1028)) (i32.const 4))))
         (br $park)))
-    (if (call $read (i32.const 300) (i32.const {len}) (i32.const 1024))
-      (then (return (i32.const 9))))
+    (block $done
+      (loop $write
+        (br_if $done (i32.ge_u (local.get $i) (i32.const {lines})))
+        (if (call $write (i32.const 100) (i32.const 16)
+              (i32.const 2048) (i32.const {len}) (i32.const 1024))
+          (then (return (i32.const 9))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $write)))
     (if (call $write (i32.const 190) (i32.const 21) (i32.const 220) (i32.const 1)
           (i32.const 1024))
       (then (return (i32.const 8))))
     (i32.const 0)))"#,
-        len = sleep.len(),
+        // The quoted JSON string: quotes, the line, and `\n` (2 bytes).
+        len = CLEANUP_LINE - 1 + 4,
     )
 }
 
@@ -107,14 +125,22 @@ struct Fw {
     child: Child,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// While set, nobody reads `fw`'s stdout: its output backs up.
+    stdout_paused: Arc<AtomicBool>,
 }
 
-fn collect(mut source: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
+fn collect(mut source: impl Read + Send + 'static, paused: Arc<AtomicBool>) -> Arc<Mutex<Vec<u8>>> {
     let into = Arc::new(Mutex::new(Vec::new()));
     let sink = into.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
-        while let Ok(n) = source.read(&mut buf) {
+        loop {
+            while paused.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let Ok(n) = source.read(&mut buf) else {
+                break;
+            };
             if n == 0 {
                 break;
             }
@@ -126,8 +152,15 @@ fn collect(mut source: impl Read + Send + 'static) -> Arc<Mutex<Vec<u8>>> {
 
 impl Fw {
     fn spawn(dir: &Path, flags: &[&str]) -> Fw {
+        Self::spawn_with(dir, flags, &[], false)
+    }
+
+    /// With `stderr_closed`, `fw`'s stderr is a pipe nobody can read: its
+    /// writes fail (EPIPE).
+    fn spawn_with(dir: &Path, flags: &[&str], env: &[(&str, &str)], stderr_closed: bool) -> Fw {
         let mut command = Command::new(env!("CARGO_BIN_EXE_fw"));
         command
+            .envs(env.iter().copied())
             .current_dir(dir)
             .arg("run")
             .arg("assembly.json")
@@ -147,12 +180,22 @@ impl Fw {
             });
         }
         let mut child = command.spawn().expect("fw runs");
-        let stdout = collect(child.stdout.take().unwrap());
-        let stderr = collect(child.stderr.take().unwrap());
+        let stdout_paused = Arc::new(AtomicBool::new(false));
+        let stdout = collect(child.stdout.take().unwrap(), stdout_paused.clone());
+        let stderr = if stderr_closed {
+            drop(child.stderr.take());
+            Arc::default()
+        } else {
+            collect(
+                child.stderr.take().unwrap(),
+                Arc::new(AtomicBool::new(false)),
+            )
+        };
         let fw = Fw {
             child,
             stdout,
             stderr,
+            stdout_paused,
         };
         fw.until("the block to wait", |fw| fw.says_out("waiting"));
         fw
@@ -219,7 +262,7 @@ impl Drop for Fw {
 fn a_signal_requests_a_graceful_stop_and_the_exit_code_propagates() {
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         let dir = tempfile::tempdir().unwrap();
-        assembly(dir.path(), &cooperative(0));
+        assembly(dir.path(), &cooperative(false));
         let mut fw = Fw::spawn(dir.path(), &[]);
         fw.signal(signal);
         let status = fw.exits();
@@ -233,14 +276,16 @@ fn a_signal_requests_a_graceful_stop_and_the_exit_code_propagates() {
     }
 }
 
-/// A second (and third) signal does not escalate: while the block takes
-/// its time cleaning up, resent signals only log how long the stop has
-/// left, and the block's own exit code still stands.
+/// A second (and third) signal does not escalate: the block's clean-up
+/// cannot finish until the test reads `fw`'s stdout, which it does only
+/// once the resent signals have been logged — they only say how long the
+/// stop has left — and then the block's own exit code still stands.
 #[test]
 fn a_repeated_signal_does_not_escalate() {
     let dir = tempfile::tempdir().unwrap();
-    assembly(dir.path(), &cooperative(1500));
+    assembly(dir.path(), &cooperative(true));
     let mut fw = Fw::spawn(dir.path(), &[]);
+    fw.stdout_paused.store(true, Ordering::SeqCst);
     fw.signal(libc::SIGTERM);
     fw.until("the stop to begin", |fw| fw.stderr().contains("stopping"));
     fw.signal(libc::SIGTERM);
@@ -248,9 +293,101 @@ fn a_repeated_signal_does_not_escalate() {
     fw.until("the repeats to be logged", |fw| {
         fw.stderr().matches("already stopping").count() == 2
     });
+    assert!(fw.child.try_wait().unwrap().is_none(), "{}", fw.stderr());
+    fw.stdout_paused.store(false, Ordering::SeqCst);
     let status = fw.exits();
     assert_eq!(status.code(), Some(7), "{status:?}: {}", fw.stderr());
     assert!(fw.stderr().contains("s left"), "{}", fw.stderr());
+    let written = fw.stdout.lock().unwrap().len();
+    assert!(
+        written >= CLEANUP_LINES as usize * CLEANUP_LINE,
+        "{written} bytes"
+    );
+}
+
+/// A stop timeout too large for a deadline (`u64::MAX` seconds) means no
+/// deadline: the signal still asks the block to stop, and its code stands.
+#[test]
+fn a_huge_stop_timeout_means_no_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    assembly(dir.path(), &cooperative(false));
+    let max = u64::MAX.to_string();
+    let mut fw = Fw::spawn(dir.path(), &["--stop-timeout", &max]);
+    fw.signal(libc::SIGTERM);
+    let status = fw.exits();
+    assert_eq!(status.code(), Some(7), "{status:?}: {}", fw.stderr());
+    assert!(!fw.stderr().contains("panicked"), "{}", fw.stderr());
+
+    // A repeat says so, and SIGQUIT still ends `fw` at once.
+    let dir = tempfile::tempdir().unwrap();
+    assembly(dir.path(), &stubborn());
+    let mut fw = Fw::spawn(dir.path(), &["--stop-timeout", &max]);
+    fw.signal(libc::SIGTERM);
+    fw.until("the stop to begin", |fw| fw.stderr().contains("stopping"));
+    fw.signal(libc::SIGTERM);
+    fw.until("the repeat", |fw| fw.stderr().contains("no deadline"));
+    fw.signal(libc::SIGQUIT);
+    let status = fw.exits();
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGQUIT),
+        "{status:?}: {}",
+        fw.stderr()
+    );
+}
+
+/// A stderr nobody reads (a closed pipe, a vanished terminal) fails the
+/// signal thread's log lines, and never takes the thread down: a later
+/// SIGQUIT still ends `fw` at once.
+#[test]
+fn a_failing_stderr_never_stops_signals_being_served() {
+    let dir = tempfile::tempdir().unwrap();
+    assembly(dir.path(), &stubborn());
+    let mut fw = Fw::spawn_with(dir.path(), &["--stop-timeout", "60"], &[], true);
+    fw.signal(libc::SIGTERM);
+    // Served one at a time: each log line has failed before the next.
+    std::thread::sleep(Duration::from_millis(500));
+    fw.signal(libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(500));
+    let sent = Instant::now();
+    fw.signal(libc::SIGQUIT);
+    let status = fw.exits();
+    assert_eq!(status.signal(), Some(libc::SIGQUIT), "{status:?}");
+    assert!(
+        sent.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        sent.elapsed()
+    );
+}
+
+/// The watchdog: a run that does not exit after the deadline's forced
+/// stop (held there by `fw`'s test hook, as a run stuck in a host call
+/// would be) is ended by it, `FORCED_STOP_GRACE` (5 s) later, dying of
+/// the signal.
+#[test]
+fn the_watchdog_ends_a_run_stuck_past_the_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    assembly(dir.path(), &stubborn());
+    let mut fw = Fw::spawn_with(
+        dir.path(),
+        &["--stop-timeout", "1"],
+        &[("FW_TEST_STALL_FORCED_STOP", "1")],
+        false,
+    );
+    let sent = Instant::now();
+    fw.signal(libc::SIGTERM);
+    let status = fw.exits();
+    let took = sent.elapsed();
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGTERM),
+        "{status:?}: {}",
+        fw.stderr()
+    );
+    // The run reached its forced stop, then stalled: the watchdog ended it.
+    assert!(fw.stderr().contains("stopped forcibly"), "{}", fw.stderr());
+    assert!(took >= Duration::from_secs(6), "ended after {took:?}");
+    assert!(took < Duration::from_secs(30), "ended after {took:?}");
 }
 
 /// Only the deadline escalates: a block that never looks at the request
@@ -275,7 +412,8 @@ fn the_stop_timeout_forces_the_stop() {
         fw.stderr()
     );
     assert!(took >= Duration::from_secs(2), "forced after {took:?}");
-    assert!(took < Duration::from_secs(30), "forced after {took:?}");
+    // The run's own forced stop, before the watchdog's (deadline + 5 s).
+    assert!(took < Duration::from_secs(7), "forced after {took:?}");
     let stderr = fw.stderr();
     assert!(stderr.contains("already stopping"), "{stderr}");
     assert!(stderr.contains("stopped forcibly"), "{stderr}");

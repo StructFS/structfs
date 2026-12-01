@@ -356,6 +356,13 @@ impl BlockCell {
             if unless_terminal && cell.state.is_terminal() {
                 return;
             }
+            // Cancelled before the request is visible (readers take this
+            // lock to see it): a parked read that sees an immediate
+            // shutdown requested sees it cancelled too, and fails rather
+            // than answering a graceful EOF.
+            if mode == ShutdownMode::Immediate {
+                self.cancel.cancel();
+            }
             cell.shutdown.requested = true;
             cell.shutdown.mode = Some(mode);
             if !cell.state.is_terminal() && cell.state != BlockState::Created {
@@ -372,9 +379,6 @@ impl BlockCell {
         // (see `fail_in_flight`).
         if let Some((key, turnstile)) = &self.sim {
             turnstile.wake_mailbox(key);
-        }
-        if mode == ShutdownMode::Immediate {
-            self.cancel.cancel();
         }
     }
 

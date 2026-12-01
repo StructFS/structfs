@@ -115,6 +115,12 @@ pub struct IsoSurface {
     /// Whether this block holds the terminal raw: its run's end lets go
     /// (the terminal is cooked again once no block holds it).
     holding: AtomicBool,
+    /// Latched once this block, asked to shut down, has read all the
+    /// input that was queued: from then on its input is at EOF for good
+    /// (`stdio/stdin` null, `console/rx` empty, `console/ready` eof),
+    /// whatever arrives later. Per block: the queue itself is shared
+    /// with the other blocks granted the console, whose input goes on.
+    input_ended: AtomicBool,
     env: Arc<BTreeMap<String, String>>,
     args: Arc<Vec<String>>,
     proc: Option<ProcStore>,
@@ -514,6 +520,7 @@ impl IsoSurface {
             output: config.stdio.console_output(),
             console: attached.unwrap_or_else(|| Arc::new(Console::null())),
             holding: AtomicBool::new(false),
+            input_ended: AtomicBool::new(false),
             stdio: config.stdio,
             env: config.env,
             args: config.args,
@@ -649,6 +656,19 @@ impl IsoSurface {
         Value::Map(map)
     }
 
+    /// Whether this block's input has ended for good ([`Self::input_ended`]).
+    fn input_ended(&self) -> bool {
+        self.input_ended.load(Ordering::SeqCst)
+    }
+
+    /// A read found nothing left: once the block is asked to shut down,
+    /// that is its input's end, latched.
+    fn end_input_if_stopping(&self) {
+        if self.cell.shutdown_requested() {
+            self.input_ended.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Serve a read beneath `iso/console` (`rest` is beneath it).
     async fn read_console(&self, rest: &[&str]) -> Result<Option<Value>, Error> {
         Ok(match rest {
@@ -690,21 +710,41 @@ impl IsoSurface {
             ["err"] => Some(Value::from(CONSOLE_ERR)),
             ["rx", max] => {
                 let max = console_read_size(max)?;
+                if self.input_ended() {
+                    return Ok(Some(Value::Bytes(Vec::new())));
+                }
                 match self.console.try_read(max) {
-                    // Nothing yet, and the block is asked to stop: its
-                    // input has ended (EOF, empty), as for `ready`.
-                    None if self.cell.shutdown_requested() => Some(Value::Bytes(Vec::new())),
-                    read => read.map(Value::Bytes),
+                    Some(bytes) if !bytes.is_empty() => Some(Value::Bytes(bytes)),
+                    // EOF, or nothing queued while the block is asked to
+                    // stop: its input has ended (empty), for good.
+                    read if read.is_some() || self.cell.shutdown_requested() => {
+                        self.end_input_if_stopping();
+                        Some(Value::Bytes(Vec::new()))
+                    }
+                    _ => None,
                 }
             }
             ["ready"] => {
-                let (readable, eof) = tokio::select! {
-                    biased;
-                    ready = self.console.ready() => ready,
-                    // Asked to stop: no more input is waited for.
-                    () = self.cell.wait_shutdown_requested() => (0, true),
-                    _ = self.cell.cancel.cancelled() => {
-                        return Err(Error::cancelled("console wait interrupted by shutdown"));
+                let (readable, eof) = if self.input_ended() {
+                    (0, true)
+                } else {
+                    // Immediate shutdown fails the wait first; a graceful
+                    // request ends it with what is queued now.
+                    let ready = tokio::select! {
+                        biased;
+                        _ = self.cell.cancel.cancelled() => {
+                            return Err(Error::cancelled("console wait interrupted by shutdown"));
+                        }
+                        ready = self.console.ready() => ready,
+                        () = self.cell.wait_shutdown_requested() => self.console.readiness(),
+                    };
+                    match ready {
+                        // Asked to stop, with nothing left: the end.
+                        (0, _) if self.cell.shutdown_requested() => {
+                            self.end_input_if_stopping();
+                            (0, true)
+                        }
+                        ready => ready,
                     }
                 };
                 Some(Value::Map(BTreeMap::from([
@@ -1389,18 +1429,34 @@ impl IsoSurface {
             (2, "env") => self.env.get(&path[1]).map(|v| Value::String(v.clone())),
             // === stdio ===
             (2, "stdio") if &path[1] == "stdin" && self.console_attached => {
-                // The console's queue, shared with `console/rx/{max}`. A
-                // line already queued is still taken; once a shutdown is
-                // requested, waiting for more answers EOF (spec 05: the
-                // block is asked to stop, so its input ends).
-                let line = tokio::select! {
-                    biased;
-                    line = self.console.read_line() => line,
-                    () = self.cell.wait_shutdown_requested() => None,
-                    _ = self.cell.cancel.cancelled() => {
-                        return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                // The console's queue, shared with `console/rx/{max}`. Once
+                // a shutdown is requested (spec 05: the block is asked to
+                // stop) the block's input ends: what is queued is still
+                // read — a partial line as a last line — and then EOF, for
+                // good. Immediate shutdown fails the wait instead.
+                if self.input_ended() {
+                    return Ok(None);
+                }
+                if !self.cell.shutdown_requested() {
+                    let line = tokio::select! {
+                        biased;
+                        _ = self.cell.cancel.cancelled() => {
+                            return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                        }
+                        line = self.console.read_line() => Some(line),
+                        () = self.cell.wait_shutdown_requested() => None,
+                    };
+                    if let Some(line) = line {
+                        return Ok(line.map(|line| Record::parsed(Value::String(line))));
                     }
-                };
+                }
+                if self.cell.cancel.is_cancelled() {
+                    return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                }
+                let line = self.console.take_last_line();
+                if line.is_none() {
+                    self.end_input_if_stopping();
+                }
                 return Ok(line.map(|line| Record::parsed(Value::String(line))));
             }
             (2, "stdio") if &path[1] == "stdin" => {
@@ -1408,16 +1464,33 @@ impl IsoSurface {
                 // blocking pool, never on a runtime worker. Immediate
                 // shutdown interrupts the wait; a blocking stdin read
                 // already in progress cannot be interrupted and finishes
-                // on its worker, its line discarded. A requested shutdown
-                // ends the wait as EOF, likewise.
+                // on its worker, its line discarded. A graceful request
+                // ends the wait as EOF, likewise, and for good; a read
+                // after it never starts (so it takes nothing).
+                if self.input_ended() {
+                    return Ok(None);
+                }
+                if self.cell.shutdown_requested() {
+                    if self.cell.cancel.is_cancelled() {
+                        return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                    }
+                    self.end_input_if_stopping();
+                    return Ok(None);
+                }
                 let stdio = self.stdio.clone();
                 let read = crate::turnstile::blocking(move || stdio.read_line());
                 let line = tokio::select! {
                     biased;
-                    line = read => line.map_err(|e| Error::store("iso", "stdin", e.to_string()))?,
-                    () = self.cell.wait_shutdown_requested() => None,
                     _ = self.cell.cancel.cancelled() => {
                         return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                    }
+                    line = read => line.map_err(|e| Error::store("iso", "stdin", e.to_string()))?,
+                    () = self.cell.wait_shutdown_requested() => {
+                        if self.cell.cancel.is_cancelled() {
+                            return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                        }
+                        self.end_input_if_stopping();
+                        None
                     }
                 };
                 return Ok(line.map(|line| Record::parsed(Value::String(line))));
@@ -2934,14 +3007,96 @@ mod tests {
             .unwrap();
         assert_eq!(answer.get(&path!("eof")), Some(&Value::Bool(true)));
         assert_eq!(read_value(&iso, &at("console/rx/4")).await, bytes(""));
-        // What was queued is still read, before the end.
-        stdio.push("q\nrest");
-        assert_eq!(
-            read_value(&iso, &path!("stdio/stdin")).await,
-            Some(Value::from("q"))
-        );
-        assert_eq!(read_value(&iso, &at("console/rx/64")).await, bytes("rest"));
+        // The end is final: input arriving after it is never read.
+        stdio.push("late\nmore");
         assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+        assert_eq!(read_value(&iso, &at("console/rx/64")).await, bytes(""));
+        let answer = read_value(&iso, &path!("console/ready")).await.unwrap();
+        assert_eq!(answer.get(&path!("eof")), Some(&Value::Bool(true)));
+        assert_eq!(answer.get(&path!("readable")), Some(&Value::Integer(0)));
+    }
+
+    /// What was queued when the request came is still read — a partial
+    /// line as a last line, without a newline — and then the input ends.
+    #[tokio::test]
+    async fn queued_input_and_a_partial_line_are_read_before_the_end() {
+        let stdio = ScriptedStdio::interactive();
+        let (cell, iso) = console_surface(&stdio);
+        stdio.push("one\r\ntwo\npart");
+        cell.request_shutdown(ShutdownMode::Graceful);
+        for line in ["one", "two", "part"] {
+            assert_eq!(
+                read_value(&iso, &path!("stdio/stdin")).await,
+                Some(Value::from(line))
+            );
+        }
+        assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+        stdio.push("after\n");
+        assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+        assert_eq!(read_value(&iso, &at("console/rx/64")).await, bytes(""));
+
+        // Bytes alike: queued bytes, then empty for good.
+        let stdio = ScriptedStdio::interactive();
+        let (cell, iso) = console_surface(&stdio);
+        stdio.push("xyz");
+        cell.request_shutdown(ShutdownMode::Graceful);
+        let answer = read_value(&iso, &path!("console/ready")).await.unwrap();
+        assert_eq!(answer.get(&path!("readable")), Some(&Value::Integer(3)));
+        assert_eq!(answer.get(&path!("eof")), Some(&Value::Bool(false)));
+        assert_eq!(read_value(&iso, &at("console/rx/2")).await, bytes("xy"));
+        assert_eq!(read_value(&iso, &at("console/rx/2")).await, bytes("z"));
+        assert_eq!(read_value(&iso, &at("console/rx/2")).await, bytes(""));
+        stdio.push("w");
+        assert_eq!(read_value(&iso, &at("console/rx/2")).await, bytes(""));
+        assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+    }
+
+    /// An immediate shutdown fails a parked input read as cancelled, as it
+    /// always did — never a graceful EOF.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_immediate_shutdown_fails_parked_input_reads() {
+        let stdio = ScriptedStdio::interactive();
+        let (cell, iso) = console_surface(&stdio);
+        let iso = Arc::new(iso);
+        let parked = |path: Path| {
+            let iso = iso.clone();
+            tokio::spawn(async move { iso.read(&path).await })
+        };
+        let line = parked(path!("stdio/stdin"));
+        let ready = parked(path!("console/ready"));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cell.request_shutdown(ShutdownMode::Immediate);
+        let wait = std::time::Duration::from_secs(5);
+        for read in [line, ready] {
+            let err = tokio::time::timeout(wait, read)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(err.is_cancelled(), "{err}");
+        }
+
+        // Without a console: the blocking-pool read fails alike.
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (cell, iso) = surface_with(
+            Arc::new(BlockedStdin(std::sync::Mutex::new(blocked))),
+            BTreeMap::new(),
+            Vec::new(),
+        );
+        let iso = Arc::new(iso);
+        let reader = {
+            let iso = iso.clone();
+            tokio::spawn(async move { iso.read(&path!("stdio/stdin")).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cell.request_shutdown(ShutdownMode::Immediate);
+        let err = tokio::time::timeout(wait, reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_cancelled(), "{err}");
+        release.send(()).unwrap();
     }
 
     /// Without a console, a stdin read on the blocking pool ends as EOF

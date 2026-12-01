@@ -421,6 +421,38 @@ impl Console {
         Some(line.map(|line| String::from_utf8_lossy(&line).into_owned()))
     }
 
+    /// The next line for a reader whose input is ending (its block was
+    /// asked to shut down), without parking: a whole line if one is
+    /// queued, else what is left (a partial line) as its last line; `None`
+    /// when nothing is queued before the next EOF (a one-shot EOF at the
+    /// front is consumed: it ends the input all the same).
+    pub fn take_last_line(&self) -> Option<String> {
+        let mut input = self.input();
+        let line = if input.at_mark() {
+            input.marks.pop_front();
+            None
+        } else {
+            let readable = input.readable().min(self.capacity);
+            if readable == 0 {
+                return None;
+            }
+            match input.bytes.iter().take(readable).position(|b| *b == b'\n') {
+                Some(newline) => {
+                    let mut line = input.take(newline + 1);
+                    line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    Some(line)
+                }
+                None => Some(input.take(readable)),
+            }
+        };
+        drop(input);
+        self.notify_input();
+        line.map(|line| String::from_utf8_lossy(&line).into_owned())
+    }
+
     /// Park until a line (or EOF) is available, and take it.
     pub async fn read_line(&self) -> Option<String> {
         self.gate.wait_until(|| self.try_line()).await

@@ -369,15 +369,23 @@ marks changes that need caller edits or change observable behaviour.
   a kill — and only log how long the stop has left. The new
   `--stop-timeout SECS` (default 10, as for `docker stop`) is the only
   escalation: past it the assembly is shut down immediately and `fw` dies
-  of the signal. SIGQUIT still ends `fw` at once. Output is flushed and
-  the terminal cooked on every path; signals ignored at startup stay
-  ignored. A shutdown request also ends a block's input: a
-  `stdio/stdin` read or `console/ready` waiting on it answers EOF, and
-  `console/rx/{max}` with nothing queued answers empty (EOF) instead of
-  absent; input already queued is still read first. So the demo shell,
-  waiting for a line, exits 0 at once on Ctrl-C or SIGTERM. A block that
-  parks elsewhere and never looks at the request ends at the stop
-  timeout.
+  of the signal; should the run not exit within 5 s of that, a watchdog
+  ends the process (it stands down once the run has finished). A timeout
+  too large for a deadline means none. SIGQUIT still ends `fw` at once,
+  and `fw`'s diagnostics never panic on a closed or vanished stderr, so
+  the signal thread keeps serving signals. Output is flushed and the
+  terminal cooked on every path; signals ignored at startup stay
+  ignored. When the public block ends just before the deadline, the rest
+  of the assembly still gets at least 1 s to shut down.
+- A graceful shutdown request ends a block's input (spec 09): what is
+  queued is still delivered — a partial line as a last line, without its
+  newline — and then the end is latched for good: `stdio/stdin` answers
+  null, `console/rx/{max}` empty (instead of absent) and `console/ready`
+  `{eof: true}`, whatever arrives later. A read waiting for input when
+  the request comes ends so, which lets the demo shell, waiting for a
+  line, exit 0 at once on Ctrl-C or SIGTERM. An immediate shutdown still
+  fails a waiting read as `cancelled`. A block that parks elsewhere and
+  never looks at the request ends at the stop timeout.
 
 #### featherweight (`fw`): `fw run`'s public block prints by default
 

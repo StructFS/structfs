@@ -147,11 +147,19 @@ terminal raw and reads bytes as typed.
   its newline has taken nothing, so a byte read meanwhile takes from the
   front. The queue is bounded; the host stops reading its stdin while it
   is full, and a line longer than the queue is answered in queue-sized
-  pieces. Once shutdown is requested (spec 05) the input ends for the
-  Block: what is queued is still read, and then `stdio/stdin` answers
-  null, `rx/{max}` empty and `ready` `{eof: true}` — a read waiting on
-  input ends so, rather than waiting out the shutdown. A line read splits on `\n` only: in raw mode Enter arrives as
+  pieces. A line read splits on `\n` only: in raw mode Enter arrives as
   `\r`, so a raw Block reads bytes, not lines.
+- **Shutdown ends the input.** Once a graceful shutdown is requested
+  (spec 05), the Block's input ends, as at a pipe's end. Everything
+  already queued is still delivered first: a line read takes the queued
+  lines, then what is left (a partial line) as a last line without its
+  newline; a byte read takes the queued bytes. Then the end is latched
+  for the Block, for good: `stdio/stdin` answers null, `rx/{max}` empty
+  and `ready` `{readable: 0, eof: true}`, whatever arrives later — input
+  arriving after the end is never delivered to it (a console shared
+  with other Blocks keeps it for them). A read already waiting for input
+  when the request comes ends so, rather than waiting out the shutdown.
+  An immediate shutdown instead fails a waiting read as `cancelled`.
 - **EOF.** Input from a pipe or file ends for good at its end: every
   later read answers EOF. A terminal's EOF (Ctrl-D in cooked mode) is
   one-shot, as a terminal's `read(2)` returning 0 is: it sits in the
