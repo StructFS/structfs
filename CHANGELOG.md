@@ -33,8 +33,10 @@ marks changes that need caller edits or change observable behaviour.
   so a checkpoint restores in a new process. Restores always create fresh
   instances. Inspection uses a dedicated `iso/server/observe` path served
   in unrecorded observation turns, rolled back on a held instance. Live
-  views use the same path, and write-only telemetry sinks never block a
-  checkpoint. Transcripts gain `turn` and `turned` lines, block-supplied
+  views use the same path, with globals and a declared observation arena
+  restored after each turn, and write-only telemetry sinks never block a
+  checkpoint. Serve and observation turns never change a Block's
+  scheduling state. Transcripts gain `turn` and `turned` lines, block-supplied
   `stamp`s for seeking by unit, and a manifest `replay_key` checked before
   replay. Specs 08, 11, 12 and 13 cross-reference it, and spec 13's
   "Resumable execution and inspection" points to it.
