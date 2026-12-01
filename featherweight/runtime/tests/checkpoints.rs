@@ -1611,6 +1611,61 @@ async fn an_unread_timer_event_crosses_a_restore() {
     }
 }
 
+/// Spec 16 (archive R2-N4): a restore's definition holds only the
+/// checkpoint's Blocks — a `builtin:` Block it adds is refused before any
+/// builtin is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_adds_no_block_the_checkpoint_does_not_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config();
+    featherweight_runtime::register_builtins(&mut config);
+    let runtime = runtime_with(config, ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["100000", "600000", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let value = get(&mut mgmt, &format!("checkpoints/{id}")).await.unwrap();
+    let Some(Value::String(definition)) = field(&value, "definition/path") else {
+        panic!("{value:?}")
+    };
+    let Some(Value::Bytes(bytes)) = get(&mut mgmt, &definition).await else {
+        panic!("no definition")
+    };
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    json["blocks"]["extra"] = serde_json::json!("builtin:echo");
+    let blob = put_value(
+        &mut mgmt,
+        "blobs",
+        Value::Bytes(serde_json::to_vec(&json).unwrap()),
+    )
+    .await
+    .unwrap();
+    let mut edited = value.clone();
+    if let Value::Map(map) = &mut edited {
+        map.insert(
+            "definition".to_string(),
+            Reference::new(blob.to_string()).to_value(),
+        );
+    }
+    let other = put_value(&mut mgmt, "checkpoints", edited).await.unwrap();
+    let refused = restore(&mut mgmt, other[1].parse().unwrap(), none())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("does not hold")),
+        "{refused}"
+    );
+    release(&mut mgmt, inst).await;
+}
+
 /// A guest that arms timers 0 to 3 and watches 0 and 1 and idles, never
 /// reading its mailbox: only timer 3 (10 ms) and watch 1 (`watch_ms`)
 /// fire.

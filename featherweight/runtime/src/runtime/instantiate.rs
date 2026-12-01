@@ -558,6 +558,20 @@ impl RuntimeInner {
                 continue;
             }
             let prepared = self.prepared.get(artifact).cloned();
+            // A restore's definition holds only the checkpoint's Blocks: a
+            // `builtin:` one included, it may add or substitute nothing
+            // (spec 16, *Restoring*).
+            if let Some(plan) = &source.plan {
+                let base = format!("{scope}/{name}");
+                if !plan.artifacts.contains_key(&base) {
+                    return Err(RuntimeError::Store(structfs_core_store::Error::conflict(
+                        format!(
+                            "the checkpoint's definition names block '{base}' ('{artifact}'), \
+                             which the checkpoint does not hold"
+                        ),
+                    )));
+                }
+            }
             let driver = if let Some(builtin) = artifact.strip_prefix("builtin:") {
                 let factory = self.builtins.get(builtin).cloned().ok_or_else(|| {
                     RuntimeError::assembly(format!("unknown builtin block '{builtin}'"))

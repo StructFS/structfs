@@ -96,9 +96,14 @@ pub(crate) fn item_of(path: &str) -> Option<(Kind, String)> {
 /// are items, not part of it).
 pub(crate) const MAX_VALUE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The most pending and failed checkpoint entries one store keeps: past it
-/// a new capture is `overloaded` until some are released.
-pub(crate) const MAX_UNSETTLED: usize = 64;
+/// The most pending and failed checkpoint entries one instance's captures
+/// may leave in a store: past it a new capture of that instance is
+/// `overloaded` until some are released, and other instances' are not.
+pub(crate) const MAX_UNSETTLED_PER_INSTANCE: usize = 64;
+
+/// The most pending and failed checkpoint entries one store keeps, all
+/// instances together.
+pub(crate) const MAX_UNSETTLED: usize = 1024;
 
 /// A checkpoint value's encoded size (Value JSON), as the quota counts it.
 pub(crate) fn value_size(value: &Value) -> u64 {
@@ -303,13 +308,47 @@ pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>
                         }
                     }
                 }
-                _ if has_reference(value) => {
+                "status" => {}
+                "replay_key" | "unit" if matches!(value, Value::String(_)) => {}
+                "stamp" | "turns" | "remainder" if non_negative(value).is_some() => {}
+                "wake_after" => {
+                    let fits = matches!(value, Value::Array(instants)
+                        if instants.iter().all(|at| matches!(at, Value::Null | Value::Integer(_))));
+                    if !fits {
+                        return bad(format!("block '{key}' wake_after is a list of instants"));
+                    }
+                }
+                "cursor" => {
+                    let fits = matches!(value, Value::Map(cursor)
+                        if cursor.len() == 1
+                            && cursor.get("operations").and_then(non_negative).is_some());
+                    if !fits {
+                        return bad(format!("block '{key}' cursor is {{operations}}"));
+                    }
+                }
+                "effects" => {
+                    let fits = matches!(value, Value::Array(mounts)
+                        if mounts.iter().all(|mount| matches!(mount, Value::String(_))));
+                    if !fits {
+                        return bad(format!("block '{key}' effects is a list of mounts"));
+                    }
+                }
+                // Guest-chosen state, decoded at restore: a map, holding no
+                // Reference (one is held encoded).
+                "iso" | "providers" | "wake" => {
+                    if !matches!(value, Value::Map(_)) || has_reference(value) {
+                        return bad(format!(
+                            "block '{key}' {field} is a map holding no Reference (only pages \
+                             and blobs are named by Reference)"
+                        ));
+                    }
+                }
+                _ => {
                     return bad(format!(
-                        "block '{key}' holds a Reference at '{field}': only pages and blobs are \
-                         named by Reference"
+                        "block '{key}' field '{field}' is not one a checkpoint holds, or not \
+                         its shape"
                     ));
                 }
-                _ => {}
             }
         }
         if status == "created" && entry.contains_key("memory") {
@@ -704,11 +743,25 @@ impl Archive {
     }
 
     /// Mint a pending checkpoint id for a capture of instance `from`:
-    /// `overloaded` while [`MAX_UNSETTLED`] pending and failed entries are
-    /// held (until a capture runs or a failure is released).
+    /// `overloaded` while that instance's captures have left
+    /// [`MAX_UNSETTLED_PER_INSTANCE`] pending and failed entries, or the
+    /// store holds [`MAX_UNSETTLED`] (until a capture runs or a failure is
+    /// released).
     pub(crate) fn reserve(&self, from: Option<u64>) -> Result<u64, Error> {
         let mut state = self.lock();
         self.bounded(&state)?;
+        let own = state
+            .checkpoints
+            .values()
+            .filter(|entry| !matches!(entry, Entry::Held { .. }) && entry.from() == from)
+            .count();
+        if own >= MAX_UNSETTLED_PER_INSTANCE {
+            return Err(Error::overloaded(format!(
+                "instance {} has {MAX_UNSETTLED_PER_INSTANCE} pending and failed checkpoints; \
+                 release its failed ones first",
+                from.map_or("?".to_string(), |from| from.to_string())
+            )));
+        }
         if state.unsettled() >= MAX_UNSETTLED {
             return Err(Error::overloaded(format!(
                 "the store holds {MAX_UNSETTLED} pending and failed checkpoints; release the \
@@ -1145,7 +1198,13 @@ mod tests {
                             "globals",
                             map(vec![("g", map(vec![("i32", Value::Integer(-3))]))]),
                         ),
-                        ("timers", map(vec![("tag", Value::from("t"))])),
+                        (
+                            "iso",
+                            map(vec![("timers", map(vec![("tag", Value::from("t"))]))]),
+                        ),
+                        ("stamp", Value::Unsigned(9)),
+                        ("cursor", map(vec![("operations", Value::Unsigned(3))])),
+                        ("effects", Value::Array(vec![Value::from("services/out")])),
                         (
                             "memory",
                             map(vec![
@@ -1212,7 +1271,7 @@ mod tests {
             ("status", Some(Value::from("dancing"))),
             ("artifact", Some(Kind::Page.link(&p))),
             ("artifact", None),
-            ("timers/tag", Some(Kind::Page.link(&q))),
+            ("iso/timers/tag", Some(Kind::Page.link(&q))),
             ("memory/page_size", Some(Value::Unsigned(4096))),
             ("memory/pages/2", Some(Kind::Page.link(&q))),
             ("memory/pages/0", Some(Kind::Blob.link(&b))),
@@ -1222,6 +1281,14 @@ mod tests {
                 "globals/g",
                 Some(map(vec![("v128", Value::Bytes(vec![0; 3]))])),
             ),
+            // Archive R2-N3: only the known block fields, in their shapes.
+            ("extra", Some(Value::from(1))),
+            ("stamp", Some(Value::from("s"))),
+            ("replay_key", Some(Value::from(1))),
+            ("cursor/operations", Some(Value::from("x"))),
+            ("effects", Some(Value::Array(vec![Value::from(1)]))),
+            ("wake_after", Some(Value::Array(vec![Value::from("x")]))),
+            ("iso", Some(Value::from("x"))),
         ];
         for (at, to) in blocks {
             let Value::Map(top) = &good else { panic!() };
@@ -1291,20 +1358,33 @@ mod tests {
     #[test]
     fn pending_and_failed_entries_are_bounded() {
         let archive = Archive::new();
-        let ids: Vec<u64> = (0..MAX_UNSETTLED)
-            .map(|_| archive.reserve(None).unwrap())
+        let ids: Vec<u64> = (0..MAX_UNSETTLED_PER_INSTANCE)
+            .map(|_| archive.reserve(Some(0)).unwrap())
             .collect();
         assert!(matches!(
-            archive.reserve(None),
+            archive.reserve(Some(0)),
             Err(Error::Overloaded { .. })
         ));
         archive.fail(ids[0], &Error::conflict("no"));
         assert!(matches!(
-            archive.reserve(None),
+            archive.reserve(Some(0)),
             Err(Error::Overloaded { .. })
         ));
+        // Archive R2-N1: one instance's backlog leaves others' captures be.
+        archive.reserve(Some(1)).unwrap();
         archive.release(ids[0]).unwrap();
-        archive.reserve(None).unwrap();
+        archive.reserve(Some(0)).unwrap();
+        // The store-wide bound, across instances.
+        let mut instance = 2;
+        while archive.lock().unsettled() < MAX_UNSETTLED {
+            if archive.reserve(Some(instance)).is_err() {
+                instance += 1;
+            }
+        }
+        assert!(matches!(
+            archive.reserve(Some(instance + 1)),
+            Err(Error::Overloaded { .. })
+        ));
     }
 
     /// Archive N1: a restore's read of a checkpoint and its references on
