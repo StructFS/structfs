@@ -636,11 +636,19 @@ impl IsoSurface {
             ["err"] => Some(Value::from(CONSOLE_ERR)),
             ["rx", max] => {
                 let max = console_read_size(max)?;
-                self.console.try_read(max).map(Value::Bytes)
+                match self.console.try_read(max) {
+                    // Nothing yet, and the block is asked to stop: its
+                    // input has ended (EOF, empty), as for `ready`.
+                    None if self.cell.shutdown_requested() => Some(Value::Bytes(Vec::new())),
+                    read => read.map(Value::Bytes),
+                }
             }
             ["ready"] => {
                 let (readable, eof) = tokio::select! {
+                    biased;
                     ready = self.console.ready() => ready,
+                    // Asked to stop: no more input is waited for.
+                    () = self.cell.wait_shutdown_requested() => (0, true),
                     _ = self.cell.cancel.cancelled() => {
                         return Err(Error::cancelled("console wait interrupted by shutdown"));
                     }
@@ -1323,9 +1331,14 @@ impl IsoSurface {
             (2, "env") => self.env.get(&path[1]).map(|v| Value::String(v.clone())),
             // === stdio ===
             (2, "stdio") if &path[1] == "stdin" && self.console_attached => {
-                // The console's queue, shared with `console/rx/{max}`.
+                // The console's queue, shared with `console/rx/{max}`. A
+                // line already queued is still taken; once a shutdown is
+                // requested, waiting for more answers EOF (spec 05: the
+                // block is asked to stop, so its input ends).
                 let line = tokio::select! {
+                    biased;
                     line = self.console.read_line() => line,
+                    () = self.cell.wait_shutdown_requested() => None,
                     _ = self.cell.cancel.cancelled() => {
                         return Err(Error::cancelled("stdin read interrupted by shutdown"));
                     }
@@ -1337,11 +1350,14 @@ impl IsoSurface {
                 // blocking pool, never on a runtime worker. Immediate
                 // shutdown interrupts the wait; a blocking stdin read
                 // already in progress cannot be interrupted and finishes
-                // on its worker, its line discarded.
+                // on its worker, its line discarded. A requested shutdown
+                // ends the wait as EOF, likewise.
                 let stdio = self.stdio.clone();
                 let read = crate::turnstile::blocking(move || stdio.read_line());
                 let line = tokio::select! {
+                    biased;
                     line = read => line.map_err(|e| Error::store("iso", "stdin", e.to_string()))?,
+                    () = self.cell.wait_shutdown_requested() => None,
                     _ = self.cell.cancel.cancelled() => {
                         return Err(Error::cancelled("stdin read interrupted by shutdown"));
                     }
@@ -1632,7 +1648,7 @@ impl IsoSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::block::FailurePolicy;
+    use crate::block::{FailurePolicy, ShutdownMode};
     use crate::stdio::{NullStdio, ScriptedStdio};
     use structfs_core_store::path;
 
@@ -2825,6 +2841,75 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stdio.output_bytes(), b"\0\xff!");
+    }
+
+    /// A graceful shutdown request ends the block's input: a `stdio/stdin`
+    /// read or `console/ready` parked on it answers EOF, and `console/rx`
+    /// with nothing queued answers empty (EOF) instead of absent — while
+    /// input already queued is still taken first.
+    #[tokio::test]
+    async fn a_graceful_shutdown_request_ends_waiting_input_as_eof() {
+        let stdio = ScriptedStdio::interactive();
+        let (cell, iso) = console_surface(&stdio);
+        let iso = Arc::new(iso);
+        let line = {
+            let iso = iso.clone();
+            tokio::spawn(async move { read_value(&iso, &path!("stdio/stdin")).await })
+        };
+        let ready = {
+            let iso = iso.clone();
+            tokio::spawn(async move { read_value(&iso, &path!("console/ready")).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!line.is_finished() && !ready.is_finished());
+        assert_eq!(read_value(&iso, &at("console/rx/4")).await, None);
+        cell.request_shutdown(ShutdownMode::Graceful);
+        let wait = std::time::Duration::from_secs(5);
+        assert_eq!(
+            tokio::time::timeout(wait, line).await.unwrap().unwrap(),
+            None
+        );
+        let answer = tokio::time::timeout(wait, ready)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(answer.get(&path!("eof")), Some(&Value::Bool(true)));
+        assert_eq!(read_value(&iso, &at("console/rx/4")).await, bytes(""));
+        // What was queued is still read, before the end.
+        stdio.push("q\nrest");
+        assert_eq!(
+            read_value(&iso, &path!("stdio/stdin")).await,
+            Some(Value::from("q"))
+        );
+        assert_eq!(read_value(&iso, &at("console/rx/64")).await, bytes("rest"));
+        assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+    }
+
+    /// Without a console, a stdin read on the blocking pool ends as EOF
+    /// once a graceful shutdown is requested.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_parked_stdin_read_ends_on_a_graceful_shutdown_request() {
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (cell, iso) = surface_with(
+            Arc::new(BlockedStdin(std::sync::Mutex::new(blocked))),
+            BTreeMap::new(),
+            Vec::new(),
+        );
+        let iso = Arc::new(iso);
+        let reader = {
+            let iso = iso.clone();
+            tokio::spawn(async move { iso.read(&path!("stdio/stdin")).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cell.request_shutdown(ShutdownMode::Graceful);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), reader)
+            .await
+            .expect("the shutdown request ended the stdin wait")
+            .unwrap()
+            .unwrap();
+        assert!(answer.is_none());
+        release.send(()).unwrap();
     }
 
     #[tokio::test]
