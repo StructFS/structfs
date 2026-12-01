@@ -58,7 +58,7 @@ const MANIFEST_FUEL: u64 = 10_000_000_000;
 /// The Block world declares no resources, so no resource table is needed.
 struct WasmBlockState<S, C> {
     root: Arc<Mutex<CoreToLL<S, C>>>,
-    limits: wasmtime::StoreLimits,
+    limits: adapter::BlockLimiter,
 }
 
 impl<S, C> WasmBlockState<S, C> {
@@ -67,13 +67,13 @@ impl<S, C> WasmBlockState<S, C> {
         Self::limited(root, codec, format, adapter::DEFAULT_MEMORY_LIMIT)
     }
 
-    /// State whose store caps every linear memory at `memory_limit`
-    /// bytes, with the limiter every binding shares (growth past the cap
-    /// traps, as in the core binding).
+    /// State whose store caps all the component's linear memories together
+    /// at `memory_limit` bytes, with the limiter every binding shares
+    /// (growth past the cap traps, as in the core binding).
     fn limited(root: S, codec: C, format: Format, memory_limit: usize) -> Self {
         Self {
             root: Arc::new(Mutex::new(CoreToLL::new(root, codec, format))),
-            limits: adapter::store_limits(memory_limit, true).build(),
+            limits: adapter::BlockLimiter::new(memory_limit, true),
         }
     }
 
@@ -142,14 +142,24 @@ impl ComponentEngine {
     /// An engine whose ticker interrupts cancelled guests every `interval`,
     /// with an explicit `memory_limit` in bytes: the most a component's
     /// manifest may declare (one declaring more is refused at preparation)
-    /// and each core memory's cap for a component declaring none. Growth
-    /// past a cap traps the guest.
+    /// and the cap on all its core memories together when it declares
+    /// none. Growth past the cap traps the guest.
     pub fn with_limits(interval: std::time::Duration, memory_limit: usize) -> Result<Arc<Self>> {
         Self::build(interval, adapter::MemoryBudget::explicit(memory_limit))
     }
 
+    /// An engine with a memory budget chosen outright: its ceiling for
+    /// declared needs and its grant for undeclared components
+    /// ([`adapter::MemoryBudget::new`]).
+    pub fn with_memory_budget(
+        interval: std::time::Duration,
+        memory: adapter::MemoryBudget,
+    ) -> Result<Arc<Self>> {
+        Self::build(interval, memory)
+    }
+
     fn build(interval: std::time::Duration, memory: adapter::MemoryBudget) -> Result<Arc<Self>> {
-        if memory.ceiling == 0 || memory.undeclared == 0 {
+        if memory.ceiling() == 0 || memory.undeclared() == 0 {
             return Err(RuntimeError::EngineConfig(
                 "memory limit must be positive".into(),
             ));
@@ -190,14 +200,21 @@ impl ComponentEngine {
     /// [why-manifest](https://github.com/StructFS/structfs/blob/main/isotope/rationale/04-why-manifest.md)).
     pub fn prepare(self: &Arc<Self>, bytes: &[u8]) -> Result<PreparedComponent> {
         let component = Component::new(&self.engine, bytes).map_err(wasm("component"))?;
+        // What its core memories need to start (unknown for a component
+        // whose resources Wasmtime cannot tell: the undeclared grant).
+        let initial = component
+            .resources_required()
+            .map(|r| adapter::InitialMemory::of(&r))
+            .unwrap_or_default();
+        initial.check(self.memory.ceiling())?;
         let linker = self.linker::<NoOpStore, NoCodec>()?;
-        // Up to the ceiling: what the component declares is not known
-        // until its manifest is read.
+        // What the component declares is not known until its manifest is
+        // read: the undeclared grant, raised to what it needs to start.
         let state = WasmBlockState::limited(
             NoOpStore,
             NoCodec,
             Format::OCTET_STREAM,
-            self.memory.ceiling,
+            self.memory.inspection(&initial),
         );
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
@@ -210,6 +227,9 @@ impl ComponentEngine {
             .call_manifest(&mut store)
             .map_err(wasm("manifest"))?;
         let memory = self.admit_memory(&manifest)?;
+        // No one memory may start above what the component is admitted
+        // (their sum is the limiter's, at instantiation).
+        initial.check(memory)?;
         Ok(PreparedComponent {
             engine: self.clone(),
             component,
@@ -218,8 +238,9 @@ impl ComponentEngine {
         })
     }
 
-    /// Each core memory's cap for a component with this manifest: its
-    /// declared need, admitted against the ceiling, or the undeclared grant.
+    /// The cap on all core memories of a component with this manifest
+    /// together: its declared need, admitted against the ceiling, or the
+    /// undeclared grant.
     fn admit_memory(&self, manifest: &[u8]) -> Result<usize> {
         self.memory.admit(adapter::declared_memory(manifest)?)
     }

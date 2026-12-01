@@ -1,14 +1,16 @@
 //! An out-of-tree driver that reuses the core binding's imports with its
 //! own run loop (`core_wasm::add_to_linker_async`): the guest runs in
 //! turns rather than through one `run()` call, and the imports keep the
-//! runtime's checks — here, metering samples and the cancellation check.
+//! runtime's checks — here, metering samples (across per-turn fuel grants)
+//! and the cancellation check — while a `BlockLimiter` applies the block's
+//! declared memory.
 
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use featherweight_runtime::adapter::{self, wasmtime};
+use featherweight_runtime::adapter::{self, wasmtime, BlockLimiter, MemoryBudget};
 use featherweight_runtime::core_wasm::{self, CoreImports};
 use featherweight_runtime::{
     register_builtins, AssemblyDef, BlockState, DriverContext, ExecutionPolicy, Namespace, Result,
@@ -27,7 +29,10 @@ const TURNS_GUEST: &str = r#"(module
   (global $n (mut i32) (i32.const 0))
   (func (export "block_alloc") (param $len i32) (result i32)
     (global.get $bump)
-    (global.set $bump (i32.add (global.get $bump) (local.get $len))))
+    (global.set $bump (i32.and (i32.add (i32.add (global.get $bump) (local.get $len))
+                                        (i32.const 7)) (i32.const -8))))
+  (func (export "grow") (param $pages i32) (result i32)
+    (memory.grow (local.get $pages)))
   (data (i32.const 1024) "peer/n")
   (func (export "turn") (result i32)
     (global.set $n (i32.add (global.get $n) (i32.const 1)))
@@ -39,9 +44,17 @@ const TURNS_GUEST: &str = r#"(module
 
 type Seen = Arc<Mutex<Vec<String>>>;
 
-/// The driver's store data: the binding's imports over the namespace.
+/// The block's manifest: it declares two pages (128 KiB) of memory.
+const MANIFEST: &[u8] = br#"{"serialization":"application/json","memory":{"max":131072}}"#;
+
+/// Fuel the driver grants each turn.
+const TURN_FUEL: u64 = 1_000_000;
+
+/// The driver's store data: the binding's imports over the namespace, and
+/// the limiter that applies the block's declared memory.
 struct Turns {
     imports: CoreImports<Namespace, MultiCodec>,
+    limiter: BlockLimiter,
 }
 
 struct TurnDriver {
@@ -61,10 +74,14 @@ impl TurnDriver {
         // The driver's own interrupt, checked by every import.
         let interrupt = CancelToken::new();
         let imports = CoreImports::new(context.namespace, MultiCodec::standard(), context.format)
-            .metered(context.usage.clone(), u64::MAX)
+            .metered(context.usage.clone(), TURN_FUEL)
             .governed(ExecutionPolicy::default(), interrupt.clone());
-        let mut store = wasmtime::Store::new(&self.engine, Turns { imports });
-        adapter::arm_store(&mut store, None, true, || Ok(()))?;
+        // The block's declared memory, admitted as the runtime admits it.
+        let limiter = BlockLimiter::for_manifest(MANIFEST, &MemoryBudget::default(), false)?
+            .single_instance();
+        let mut store = wasmtime::Store::new(&self.engine, Turns { imports, limiter });
+        store.limiter(|turns| &mut turns.limiter);
+        adapter::arm_store(&mut store, Some(TURN_FUEL), true, || Ok(()))?;
         let instance = linker
             .instantiate_async(&mut store, &self.module)
             .await
@@ -72,20 +89,32 @@ impl TurnDriver {
         let turn = instance
             .get_typed_func::<(), i32>(&mut store, "turn")
             .map_err(wasm("turn"))?;
+        let grow = instance
+            .get_typed_func::<i32, i32>(&mut store, "grow")
+            .map_err(wasm("grow"))?;
 
-        // The driver's loop: turns until the guest is done.
+        // The driver's loop: turns until the guest is done, each with a
+        // fresh grant of fuel; the meter keeps counting across grants.
         let mut turns = 0;
+        let mut consumed = Vec::new();
         loop {
             turns += 1;
-            if turn
+            let done = turn
                 .call_async(&mut store, ())
                 .await
                 .map_err(wasm("turn"))?
-                != 0
-            {
+                != 0;
+            consumed.push(context.usage.snapshot().wasm_fuel_consumed.unwrap_or(0));
+            let remaining = store.get_fuel().map_err(wasm("fuel"))?;
+            store.set_fuel(TURN_FUEL).map_err(wasm("fuel"))?;
+            store.data_mut().imports.refueled(remaining, TURN_FUEL);
+            if done {
                 break;
             }
         }
+        // One page more fits the declared two; two more do not.
+        let grew = grow.call_async(&mut store, 1).await.map_err(wasm("grow"))?;
+        let refused = grow.call_async(&mut store, 1).await.map_err(wasm("grow"))?;
         let n = store
             .data_mut()
             .imports
@@ -101,6 +130,13 @@ impl TurnDriver {
         seen.push(format!(
             "memory sampled: {:?}",
             context.usage.snapshot().linear_memory_bytes
+        ));
+        seen.push(format!(
+            "fuel counted across grants: {}",
+            consumed.windows(2).all(|w| w[0] > 0 && w[1] > w[0])
+        ));
+        seen.push(format!(
+            "grow within the declaration: {grew}; past it: {refused}"
         ));
         // Interrupted, the next turn's import refuses to dispatch.
         interrupt.cancel();
@@ -123,7 +159,7 @@ impl WasmBlockDriver for TurnDriver {
     }
 
     fn manifest(&self) -> Result<Vec<u8>> {
-        Ok(br#"{"serialization":"application/json"}"#.to_vec())
+        Ok(MANIFEST.to_vec())
     }
 }
 
@@ -166,6 +202,8 @@ async fn a_driver_runs_the_core_binding_in_turns() {
         vec![
             "3 turns; peer/n = Some(Integer(3))".to_string(),
             "memory sampled: Some(65536)".to_string(),
+            "fuel counted across grants: true".to_string(),
+            "grow within the declaration: 1; past it: -1".to_string(),
             "after interrupt: cancelled = true".to_string(),
         ]
     );

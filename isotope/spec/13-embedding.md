@@ -75,9 +75,13 @@ dropped — and in every case the runtime removes it from the deterministic
 schedule and records its outcome, so a panicking adapter cannot wedge the other
 Blocks of a simulated Assembly.
 
-Adapters install the same per-store resource limiter as the core binding: each
-linear memory capped (64 MiB by default), table elements bounded, and growth past
-the cap trapping. The reference component adapter builds on the runtime's
+Adapters install the same per-store resource limiter as the core binding
+(`adapter::BlockLimiter`): the block's linear memories capped together at what
+it is admitted — its declared `memory.max` within the engine's ceiling, or the
+grant for a block that declares none (64 MiB by default; spec 11, *Declared
+memory*) — table elements bounded, and growth past the cap trapping. A driver
+that runs the core binding itself builds the limiter from the block's manifest
+(`BlockLimiter::for_manifest`). The reference component adapter builds on the runtime's
 re-exported Wasmtime (`featherweight_runtime::adapter::wasmtime`, with the
 runtime's `component-model` feature) rather than linking its own engine release.
 

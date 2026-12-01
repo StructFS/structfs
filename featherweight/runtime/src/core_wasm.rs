@@ -167,13 +167,29 @@ impl CoreWasmEngine {
         )
     }
 
+    /// Bound active stores and choose the memory budget outright: its
+    /// ceiling for declared needs and its grant for undeclared blocks
+    /// ([`adapter::MemoryBudget::new`]).
+    pub fn with_memory_budget(
+        compile_parallelism: usize,
+        max_sessions: usize,
+        memory: adapter::MemoryBudget,
+    ) -> Result<Arc<Self>> {
+        Self::build(
+            compile_parallelism,
+            max_sessions,
+            memory,
+            adapter::DEFAULT_EPOCH_INTERVAL,
+        )
+    }
+
     fn build(
         compile_parallelism: usize,
         max_sessions: usize,
         memory: adapter::MemoryBudget,
         epoch_interval: std::time::Duration,
     ) -> Result<Arc<Self>> {
-        if max_sessions == 0 || memory.ceiling == 0 || memory.undeclared == 0 {
+        if max_sessions == 0 || memory.ceiling() == 0 || memory.undeclared() == 0 {
             return Err(RuntimeError::EngineConfig(
                 "session and memory limits must be positive".into(),
             ));
@@ -222,12 +238,8 @@ impl CoreWasmEngine {
         }))
     }
 
-    fn store_limits(&self, memory: usize, growth: GrowthFailure) -> wasmtime::StoreLimits {
-        adapter::store_limits(memory, growth == GrowthFailure::Trap)
-            .memories(1)
-            .tables(1)
-            .instances(1)
-            .build()
+    fn store_limits(&self, memory: usize, growth: GrowthFailure) -> adapter::BlockLimiter {
+        adapter::BlockLimiter::new(memory, growth == GrowthFailure::Trap).single_instance()
     }
 
     /// Compile host-resolved bytes and inspect the manifest once using the same
@@ -255,35 +267,43 @@ impl CoreWasmEngine {
     pub(crate) fn prepare_blocking(self: &Arc<Self>, bytes: &[u8]) -> Result<CoreWasmBlock> {
         let module =
             Module::new(&self.engine, bytes).map_err(|e| RuntimeError::wasm("module", e))?;
-        let manifest = self.inspect(&module)?;
-        // A need above the ceiling is refused here, before any block of
-        // the assembly starts.
+        let initial = adapter::InitialMemory::of(&module.resources_required());
+        // A memory that cannot start under the ceiling is refused before
+        // anything runs.
+        initial.check(self.memory.ceiling())?;
+        let manifest = self.inspect(&module, &initial)?;
+        // A need above the ceiling, or an initial memory above what the
+        // block is admitted, is refused here, before any block of the
+        // assembly starts.
         let declared_memory = adapter::declared_memory(&manifest)?;
-        self.memory.admit(declared_memory)?;
+        initial.check(self.memory.admit(declared_memory)?)?;
         Ok(CoreWasmBlock {
             engine: self.clone(),
             module,
             manifest,
             declared_memory,
+            initial,
             session: None,
         })
     }
 
     /// Instantiate once over a no-op store and call the guest's `manifest`
     /// export (spec 01), fuel-bounded. Also checks the `run` export exists.
-    /// The instance may use up to the engine's ceiling: what the block
-    /// declares is not known until its manifest is read.
+    /// What the block declares is not known until its manifest is read, so
+    /// the instance gets the undeclared grant, raised to the module's
+    /// initial memory ([`adapter::MemoryBudget::inspection`]): `manifest`
+    /// never needs to grow.
     ///
     /// The host takes the ret record's 8 bytes from the guest's
     /// `block_alloc` (8-aligned, spec 11); the guest fills it, pointing at
     /// manifest bytes of its own.
-    fn inspect(&self, module: &Module) -> Result<Vec<u8>> {
+    fn inspect(&self, module: &Module, initial: &adapter::InitialMemory) -> Result<Vec<u8>> {
         let linker = sync_linker::<NoOpStore, NoCodec>(&self.engine)?;
         let mut store = Store::new(
             &self.engine,
             CoreState {
                 imports: CoreImports::new(NoOpStore, NoCodec, Format::OCTET_STREAM),
-                limits: self.store_limits(self.memory.ceiling, GrowthFailure::Trap),
+                limits: self.store_limits(self.memory.inspection(initial), GrowthFailure::Trap),
                 memory: None,
             },
         );
@@ -304,6 +324,13 @@ impl CoreWasmEngine {
         let ret = alloc
             .call(&mut store, 8)
             .map_err(|e| RuntimeError::wasm("block_alloc", e))?;
+        if ret == 0 {
+            // Spec 11: a null block_alloc is a guest-contract violation.
+            return Err(RuntimeError::wasm(
+                "block_alloc",
+                "guest block_alloc returned 0 for the 8-byte manifest ret record",
+            ));
+        }
         let code = instance
             .get_typed_func::<i32, i32>(&mut store, "manifest")
             .map_err(|e| RuntimeError::wasm("manifest export", e))?
@@ -352,6 +379,8 @@ pub struct CoreWasmBlock {
     manifest: Vec<u8>,
     /// The manifest's `memory.max`, admitted against the engine ceiling.
     declared_memory: Option<usize>,
+    /// What the module's memory needs to instantiate.
+    initial: adapter::InitialMemory,
     session: Option<Arc<CoreWasmSession>>,
 }
 
@@ -402,22 +431,27 @@ impl CoreWasmBlock {
         self.declared_memory
     }
 
-    /// The run's linear-memory limit. A policy's `memory_bytes` must be
-    /// positive and within the engine ceiling; it is the run's ceiling
-    /// for a declared need (one above it is a `resource_limit` error) and
-    /// the run's limit for a block that declares none. Without a policy
-    /// limit, the engine's budget decides: a declared need gets what it
-    /// declares, an undeclared one the engine's undeclared grant.
+    /// The run's linear-memory limit. The engine's budget decides: a
+    /// declared need gets what it declares, an undeclared one the engine's
+    /// undeclared grant. A policy's `memory_bytes` (positive, within the
+    /// engine ceiling) only tightens: it is the run's ceiling for a declared
+    /// need (one above it is a `resource_limit` error) and caps an
+    /// undeclared block's grant. An initial memory above the result is a
+    /// `resource_limit` error too.
     fn run_memory(&self, policy: &ExecutionPolicy) -> Result<usize> {
         let budget = self.engine.memory;
-        match (self.declared_memory, policy.memory_bytes) {
-            (_, Some(bytes)) if bytes == 0 || bytes > budget.ceiling => Err(RuntimeError::Policy(
-                "memory limit must be positive and cannot exceed engine ceiling".into(),
-            )),
-            (None, Some(bytes)) => Ok(bytes),
-            (declared, Some(bytes)) => adapter::MemoryBudget::explicit(bytes).admit(declared),
-            (declared, None) => budget.admit(declared),
-        }
+        let memory = match (self.declared_memory, policy.memory_bytes) {
+            (_, Some(bytes)) if bytes == 0 || bytes > budget.ceiling() => {
+                return Err(RuntimeError::Policy(
+                    "memory limit must be positive and cannot exceed engine ceiling".into(),
+                ))
+            }
+            (None, Some(bytes)) => bytes.min(budget.undeclared()),
+            (declared, Some(bytes)) => adapter::MemoryBudget::explicit(bytes).admit(declared)?,
+            (declared, None) => budget.admit(declared)?,
+        };
+        self.initial.check(memory)?;
+        Ok(memory)
     }
 
     /// Wait for an execution slot (the session's, or the engine's) and

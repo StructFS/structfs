@@ -43,6 +43,8 @@ pub struct CoreImports<S, C> {
     pub(super) format: Format,
     /// The run's meter and its initial fuel, for samples at imports.
     pub(super) meter: Option<(ExecutionMeter, u64)>,
+    /// Fuel consumed under earlier grants ([`CoreImports::refueled`]).
+    pub(super) fuel_spent: u64,
     /// Checked at every import: a cancelled or expired run dispatches
     /// nothing further.
     pub(super) execution: Option<(ExecutionPolicy, CancelToken)>,
@@ -58,16 +60,36 @@ impl<S, C> CoreImports<S, C> {
             codec,
             format,
             meter: None,
+            fuel_spent: 0,
             execution: None,
         }
     }
 
     /// Sample the guest's consumed fuel and linear-memory size into
     /// `meter` at every import. `initial_fuel` is the fuel the Wasmtime
-    /// store started with (consumed = initial - remaining).
+    /// store holds when the run starts: consumed = what earlier grants
+    /// used ([`CoreImports::refueled`]) + `initial_fuel` - remaining.
+    ///
+    /// The engine must consume fuel ([`crate::adapter::configure_engine`]
+    /// turns it on): a metered import on an engine without fuel traps
+    /// rather than report nothing consumed.
     pub fn metered(mut self, meter: ExecutionMeter, initial_fuel: u64) -> Self {
         self.meter = Some((meter, initial_fuel));
+        self.fuel_spent = 0;
         self
+    }
+
+    /// A driver that grants fuel per turn calls this when it sets the
+    /// store's fuel to `fuel`, with the fuel `remaining` before it did, so
+    /// samples keep counting the whole run rather than restarting at each
+    /// grant. A no-op when the imports are not metered.
+    pub fn refueled(&mut self, remaining: u64, fuel: u64) {
+        if let Some((_, grant)) = &mut self.meter {
+            self.fuel_spent = self
+                .fuel_spent
+                .saturating_add(grant.saturating_sub(remaining));
+            *grant = fuel;
+        }
     }
 
     /// Check `policy`'s deadline and `cancel` at every import: once
@@ -97,7 +119,7 @@ impl<S, C> CoreImports<S, C> {
 /// the store's limiter and the instance's memory, for final accounting.
 pub(super) struct CoreState<S, C> {
     pub(super) imports: CoreImports<S, C>,
-    pub(super) limits: wasmtime::StoreLimits,
+    pub(super) limits: crate::adapter::BlockLimiter,
     pub(super) memory: Option<wasmtime::Memory>,
 }
 
@@ -169,15 +191,24 @@ fn check_host<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) -> wasmtim
     Ok(())
 }
 
-fn sample_caller<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) {
-    if let Some((meter, initial)) = get(caller.data_mut()).meter.clone() {
+fn sample_caller<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) -> wasmtime::Result<()> {
+    let imports = get(caller.data_mut());
+    let spent = imports.fuel_spent;
+    if let Some((meter, initial)) = imports.meter.clone() {
+        let remaining = caller.get_fuel().map_err(|_| {
+            wasmtime::Error::msg(
+                "metered imports need an engine that consumes fuel \
+                 (adapter::configure_engine)",
+            )
+        })?;
         if let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) {
             meter.sample_wasm(
-                initial.saturating_sub(caller.get_fuel().unwrap_or(initial)),
+                spent.saturating_add(initial.saturating_sub(remaining)),
                 memory.data_size(&*caller),
             );
         }
     }
+    Ok(())
 }
 
 pub(super) fn checked_range(
@@ -260,6 +291,14 @@ macro_rules! deliver {
         } else {
             let alloc = guest_alloc(&mut $caller)?;
             let ptr = alloc.$call(&mut $caller, payload.len() as i32)$(.$aw)??;
+            if ptr == 0 {
+                // Spec 11: a null block_alloc is a guest-contract
+                // violation; never write through it.
+                return Err(wasmtime::Error::msg(format!(
+                    "guest block_alloc returned 0 for {} bytes",
+                    payload.len()
+                )));
+            }
             memory.write(&mut $caller, ptr as u32 as usize, &payload)?;
             ptr as u32
         };
@@ -272,7 +311,7 @@ macro_rules! deliver {
 macro_rules! read_import {
     ($caller:ident, $get:ident, $path_ptr:ident, $path_len:ident, $ret_ptr:ident,
      $read:ident, $call:ident $(, $aw:ident)?) => {{
-        sample_caller(&mut $caller, $get);
+        sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
         let reply = match guest_path(&mut $caller, $path_ptr, $path_len)? {
             Err(message) => Reply::invalid_path(message),
@@ -290,7 +329,7 @@ macro_rules! read_import {
 macro_rules! write_import {
     ($caller:ident, $get:ident, $path_ptr:ident, $path_len:ident, $data_ptr:ident,
      $data_len:ident, $ret_ptr:ident, $write:ident, $call:ident $(, $aw:ident)?) => {{
-        sample_caller(&mut $caller, $get);
+        sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
         let reply = match guest_path(&mut $caller, $path_ptr, $path_len)? {
             Err(message) => Reply::invalid_path(message),
@@ -332,32 +371,44 @@ macro_rules! write_import {
 /// every store). Use [`add_to_linker_async`] for an asynchronous store —
 /// a block's [`crate::Namespace`] in a driver.
 ///
+/// The imports do not limit memory: the store's limiter does. Keep a
+/// [`crate::adapter::BlockLimiter`] in the store data, built from the
+/// block's manifest with [`crate::adapter::BlockLimiter::for_manifest`],
+/// and install it (`store.limiter(|data| &mut data.limiter)`), so the
+/// block's declared `memory.max` applies as in the runtime's own bindings
+/// (spec 11, *Declared memory*).
+///
 /// ```
-/// use featherweight_runtime::adapter::{self, wasmtime};
+/// use featherweight_runtime::adapter::{self, wasmtime, BlockLimiter, MemoryBudget};
 /// use featherweight_runtime::core_wasm::{self, CoreImports};
 /// use structfs_core_store::{path, Format, MemoryStore, Reader, Value};
 /// use structfs_serde_store::JsonCodec;
 ///
-/// // The driver's own store data, holding the imports' state.
+/// // The driver's own store data: the imports' state and the limiter.
 /// struct Turns {
 ///     imports: CoreImports<MemoryStore, JsonCodec>,
+///     limiter: BlockLimiter,
 /// }
 ///
 /// // A guest driven in turns: each `turn` writes the JSON text `7`
 /// // to `ticks`, and the reply (the written path) lands in memory
-/// // `block_alloc` hands out.
+/// // `block_alloc` hands out (a bump allocator rounding to 8).
 /// const GUEST: &str = r#"(module
 ///   (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
 ///   (memory (export "memory") 1)
 ///   (global $bump (mut i32) (i32.const 4096))
 ///   (func (export "block_alloc") (param $len i32) (result i32)
 ///     (global.get $bump)
-///     (global.set $bump (i32.add (global.get $bump) (local.get $len))))
+///     (global.set $bump (i32.and (i32.add (i32.add (global.get $bump) (local.get $len))
+///                                         (i32.const 7))
+///                                (i32.const -8))))
 ///   (data (i32.const 1024) "ticks")
 ///   (data (i32.const 1040) "7")
 ///   (func (export "turn") (result i32)
 ///     (call $write (i32.const 1024) (i32.const 5) (i32.const 1040) (i32.const 1)
 ///                  (i32.const 1056))))"#;
+/// // The block's manifest, read before wiring; it declares 1 MiB.
+/// let manifest = br#"{"serialization":"application/json","memory":{"max":1048576}}"#;
 ///
 /// let mut config = wasmtime::Config::new();
 /// adapter::configure_engine(&mut config);
@@ -366,7 +417,11 @@ macro_rules! write_import {
 /// core_wasm::add_to_linker(&mut linker, |turns| &mut turns.imports).unwrap();
 ///
 /// let imports = CoreImports::new(MemoryStore::new(), JsonCodec, Format::JSON);
-/// let mut store = wasmtime::Store::new(&engine, Turns { imports });
+/// let limiter = BlockLimiter::for_manifest(manifest, &MemoryBudget::default(), true)
+///     .unwrap()
+///     .single_instance();
+/// let mut store = wasmtime::Store::new(&engine, Turns { imports, limiter });
+/// store.limiter(|turns| &mut turns.limiter);
 /// adapter::arm_store(&mut store, Some(1_000_000), false, || Ok(())).unwrap();
 /// let module = wasmtime::Module::new(&engine, GUEST).unwrap();
 /// let instance = linker.instantiate(&mut store, &module).unwrap();
