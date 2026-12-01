@@ -3649,7 +3649,11 @@ mod tests {
         for case in 0..2_000 {
             let lower = random_lower(&mut rng);
             let mut model = snapshot(&lower);
-            let mut cascade = Cascade::new(lower);
+            // Persisted, so every edit also goes through `to_value` into a
+            // store, and restarts come back through `from_value`.
+            let saved = Shared::new(MapStore::new());
+            let at = path!("layers/config");
+            let mut cascade = Cascade::persisted(lower, saved.clone(), at.clone()).unwrap();
             let mut history = vec![format!("lower {:?}", model.root())];
             // Deletes beneath maps or nothing (in the cascade's view), not
             // rewritten since: they hold whatever the lower store gains.
@@ -3685,6 +3689,24 @@ mod tests {
                 );
             }
             check_restart_and_commit(&mut cascade, &probes, &case);
+            // The store holds the layer, and a restart from it reads the same.
+            let stored = value_of(&mut saved.clone(), &at);
+            let encoded = Some(cascade.layer().to_value()).filter(|v| !v.is_null());
+            assert_eq!(stored, encoded, "stored: {case}");
+            let lower = snapshot(cascade.lower());
+            let mut restarted = Cascade::persisted(lower, saved.clone(), at.clone()).unwrap();
+            assert_eq!(
+                restarted.layer(),
+                cascade.layer(),
+                "persisted restart: {case}"
+            );
+            for probe in &probes {
+                assert_eq!(
+                    value_of(&mut restarted, probe),
+                    value_of(&mut cascade, probe),
+                    "persisted restart at {probe}: {case}"
+                );
+            }
             if let Some(root) = cascade.layer().root() {
                 count_nodes(root, &mut kinds);
             }
@@ -3754,6 +3776,109 @@ mod tests {
         // The histories reached every kind of node, and tested whiteouts.
         assert!(kinds.iter().all(|&n| n > 100), "{kinds:?}");
         assert!(regained > 100, "{regained}");
+    }
+
+    /// A cascade over a random lower store after a random history, and the
+    /// history.
+    fn random_cascade(rng: &mut Rng) -> (Cascade<MapStore>, Vec<String>) {
+        let lower = random_lower(rng);
+        let mut history = vec![format!("lower {:?}", lower.root())];
+        let mut cascade = Cascade::new(lower);
+        for _ in 0..rng.below(10) {
+            let (at, value) = random_write(rng);
+            history.push(format!("write {at} = {value:?}"));
+            let _ = cascade.write(&at, Record::parsed(value));
+        }
+        (cascade, history)
+    }
+
+    #[test]
+    fn layer_to_value_round_trips_random_layers_through_a_store() {
+        let mut rng = Rng(0x7a1e_0bad_cafe_0001);
+        let mut kinds = [0usize; 5];
+        let at = path!("layers/x");
+        for case in 0..2_000 {
+            let (cascade, history) = random_cascade(&mut rng);
+            let layer = cascade.layer();
+            if let Some(root) = layer.root() {
+                count_nodes(root, &mut kinds);
+            }
+            let mut store = MapStore::new();
+            store.write(&at, Record::parsed(layer.to_value())).unwrap();
+            let back = match value_of(&mut store, &at) {
+                None => Layer::new(),
+                Some(value) => Layer::from_value(&value).unwrap(),
+            };
+            assert_eq!(&back, layer, "case {case}: {history:#?}");
+            assert_eq!(&round_trip(layer), layer, "serde, case {case}");
+        }
+        assert!(kinds.iter().all(|&n| n > 50), "{kinds:?}");
+    }
+
+    #[test]
+    fn cascade_revert_laws_hold_for_random_histories() {
+        let probes = random_probes();
+        let mut rng = Rng(0x0ebe_47a1_5eed_0002);
+        let mut reverted = 0;
+        let mut compared = 0;
+        for case in 0..2_000 {
+            let (mut cascade, mut history) = random_cascade(&mut rng);
+            for _ in 0..rng.below(4) {
+                let (at, value) = random_write(&mut rng);
+                history.push(format!("lower {at} = {value:?}"));
+                let _ = cascade.lower_mut().write(&at, Record::parsed(value));
+            }
+            let target = random_path(&mut rng);
+            history.push(format!("revert {target}"));
+            // Whether only merging nodes (transparent maps, `Whiteouts`)
+            // over lower maps stand above `target` in the layer.
+            let mut merging_above = true;
+            let mut lower = snapshot(cascade.lower());
+            let mut node = cascade.layer().root();
+            for depth in 0..target.len() {
+                let Some(here) = node else { break };
+                let over_map = matches!(
+                    value_of(&mut lower, &target.slice(0, depth)),
+                    Some(Value::Map(map)) if mergeable(&map)
+                );
+                let Some(children) = here.transparent_children().filter(|_| over_map) else {
+                    merging_above = false;
+                    break;
+                };
+                node = PathComponent::key_of(&target[depth])
+                    .and_then(|key| children.get(key.as_ref()));
+            }
+            if cascade.revert(&target).unwrap() {
+                reverted += 1;
+            }
+            let case = format!("case {case}: {history:#?}");
+            if merging_above {
+                compared += 1;
+                assert_eq!(
+                    value_of(&mut cascade, &target),
+                    value_of(cascade.lower_mut(), &target),
+                    "reverted {target}: {case}"
+                );
+            }
+            for at in &probes {
+                let names = value_of(&mut cascade, at)
+                    .as_ref()
+                    .map(crate::children::names_of_value);
+                assert_eq!(
+                    cascade.read_children(at).unwrap(),
+                    names,
+                    "names at {at}: {case}"
+                );
+            }
+            check_restart_and_commit(&mut cascade, &probes, &case);
+            // (A link the generator stored would dangle, as in MemoryStore.)
+            let shown = value_of(&mut cascade, &path!(""));
+            if shown.as_ref().is_some_and(|shown| !has_link(shown)) {
+                crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+            }
+        }
+        assert!(reverted > 200, "{reverted}");
+        assert!(compared > 200, "{compared}");
     }
 
     /// Counts of `Set`, `Delete`, opaque map, transparent map and
