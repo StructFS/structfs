@@ -246,9 +246,14 @@ impl PollWait {
 
     /// Poll the wait once with `waker`: its outcome once it completes
     /// (after which a later poll starts a new wait), `None` while pending.
+    /// The wait is taken out of its slot while it is polled, so no lock is
+    /// held across the store's poll (the `IdleWakes` contract). Polls are
+    /// serialized by the scheduler's decisions, the only callers; were two
+    /// to overlap, the second would find the slot empty and start a second
+    /// read, and the slot would keep whichever was put back last.
     fn poll(&self, waker: &std::task::Waker) -> Option<Result<(), Error>> {
-        let mut slot = self.wait.lock().unwrap_or_else(|e| e.into_inner());
-        let wait = slot.get_or_insert_with(|| {
+        let taken = self.wait.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut wait = taken.unwrap_or_else(|| {
             // Unconstrained: a scheduling decision may run inside a task
             // whose cooperative budget is spent, and a budget-exhausted
             // poll wakes its waker at once, which would ask for decisions
@@ -263,11 +268,11 @@ impl PollWait {
             .as_mut()
             .poll(&mut std::task::Context::from_waker(waker))
         {
-            std::task::Poll::Ready(outcome) => {
-                *slot = None;
-                Some(outcome)
+            std::task::Poll::Ready(outcome) => Some(outcome),
+            std::task::Poll::Pending => {
+                *self.wait.lock().unwrap_or_else(|e| e.into_inner()) = Some(wait);
+                None
             }
-            std::task::Poll::Pending => None,
         }
     }
 }
