@@ -950,6 +950,89 @@ async fn a_seek_into_a_simulated_run_keeps_its_clock() {
     assert_eq!(seeked.output(), "22000000|33000000|");
 }
 
+/// Two `sim_clocker` Blocks, `a` (public) and `b`, as assembly `turns`,
+/// each with its own stdout.
+fn two_clockers(
+    config: RuntimeConfig,
+    dir: &std::path::Path,
+) -> (Arc<AssemblyInstance>, ScriptedStdio, ScriptedStdio) {
+    let (a, b) = (ScriptedStdio::interactive(), ScriptedStdio::interactive());
+    let stdios = (a.clone(), b.clone());
+    let runtime = Runtime::new(config.with_stdio_provider(Arc::new(move |name: &str| {
+        let stdio = if name == "a" { &stdios.0 } else { &stdios.1 };
+        Some(Arc::new(stdio.clone()) as Arc<dyn Stdio>)
+    })));
+    std::fs::write(
+        dir.join("clock.wasm"),
+        wat::parse_str(sim_clocker()).unwrap(),
+    )
+    .unwrap();
+    let def = serde_json::json!({
+        "assembly": "turns",
+        "blocks": {"a": {"artifact": "clock.wasm"}, "b": {"artifact": "clock.wasm"}},
+        "public": "a",
+    });
+    let def = AssemblyDef::from_str(&def.to_string()).unwrap();
+    let assembly = runtime.instantiate(&def, HashMap::new(), dir).unwrap();
+    (assembly, a, b)
+}
+
+/// The instants a `sim_clocker` wrote, in nanoseconds.
+fn instants(output: &str) -> Vec<i64> {
+    output
+        .split('|')
+        .filter(|text| !text.is_empty())
+        .map(|text| text.parse().unwrap())
+        .collect()
+}
+
+/// Spec 16, *Clock records*: while a Block replays, the scheduler's
+/// passages of time skip its clock, so time a live peer passes is not
+/// counted on top of the passages its prefix's clock records hold. Here
+/// `b` seeks to stamp 2 and pauses at its landing while `a` (horizon 0,
+/// live from the start) passes 30 ms; released by the shutdown, `b`'s next
+/// two reads are one and two ticks past its straight run's second read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaying_block_skips_a_live_peers_passage_of_time() {
+    let (_, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let simulated = || config().with_determinism(Determinism::Simulation { seed: 3 });
+    let (assembly, _, straight) = two_clockers(
+        simulated().with_transcripts(TranscriptMode::Record(provider.clone())),
+        dir.path(),
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        assembly.cell("b").unwrap().wait_terminal(),
+    )
+    .await
+    .expect("b finished");
+    let cell = finish(assembly).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let read = instants(&straight.output());
+    assert_eq!(read.len(), 4, "{read:?}");
+
+    let (assembly, live, seeked) = two_clockers(
+        simulated().with_transcripts(TranscriptMode::SeekStamp {
+            provider,
+            target: "turns/b".to_string(),
+            stamp: 2,
+            pause: true,
+            to: Arc::new(|key: &str| (key == "turns/a").then_some(0)),
+        }),
+        dir.path(),
+    );
+    let cell = finish(assembly).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // The live peer passed its time while `b` was paused...
+    assert_eq!(instants(&live.output()).len(), 4);
+    // ...and none of it reached `b`, whose shutdown woke it at once.
+    assert_eq!(
+        instants(&seeked.output()),
+        [read[1] + 1_000_000, read[1] + 2_000_000]
+    );
+}
+
 /// Under `Simulation`, a run-driven Block is refused `iso/timers` and
 /// `iso/watches` (`conflict`) exactly as before turn-driven Blocks were
 /// admitted them (spec 09; spec 16, *Turns Under Determinism*).
