@@ -103,7 +103,9 @@ impl<S: Reader> Writer for ReadOnly<S> {
 ///   back.
 /// - A write that passes through an atomic value (a scalar, an array or a
 ///   link at or above the path) copies the value the cascade shows into the
-///   layer as `Set` and edits the copy with the same [`Value`] path methods
+///   layer as `Set`, every lower link inside it replaced by the value its
+///   path reads as (a copy keeps content, not links whose meaning would
+///   change), and edits the copy with the same [`Value`] path methods
 ///   `MemoryStore` uses, so the array rule holds (a `Null` on an element
 ///   other than the last is `Conflict`). The copy no longer follows the
 ///   lower store. A `Set` already in the layer is edited the same way.
@@ -771,26 +773,36 @@ fn has_link(value: &Value) -> bool {
     }
 }
 
-/// Inline the links beneath `value`, the lower store's value at `at`, whose
-/// targets the layer touches.
+/// Which lower links to inline.
+#[derive(Clone, Copy, PartialEq)]
+enum Links {
+    /// Those whose target the layer touches (a read).
+    Touched,
+    /// Every one (a copy-up: the copy holds what each path reads as).
+    All,
+}
+
+/// Inline the links beneath `value`, the lower store's value at `at`.
 fn inline_beneath<L: Reader + ?Sized>(
     lower: &mut L,
     layer: &Layer,
     value: &mut Value,
     at: &Path,
+    links: Links,
 ) -> Result<(), Error> {
     match value {
         Value::Map(map) if mergeable(map) => {
             for (key, child) in map.iter_mut() {
                 if has_link(child) {
-                    inline_at(lower, layer, child, &at.child(PathComponent::encode(key)))?;
+                    let child_at = at.child(PathComponent::encode(key));
+                    inline_at(lower, layer, child, &child_at, links)?;
                 }
             }
         }
         Value::Array(items) => {
             for (index, child) in items.iter_mut().enumerate() {
                 if has_link(child) {
-                    inline_at(lower, layer, child, &at.child(index))?;
+                    inline_at(lower, layer, child, &at.child(index), links)?;
                 }
             }
         }
@@ -799,19 +811,21 @@ fn inline_beneath<L: Reader + ?Sized>(
     Ok(())
 }
 
-/// `value`, the lower store's listing of its child at `at`: a link whose
-/// target the layer touches becomes the lower store's own read of `at`.
+/// `value`, the lower store's listing of its child at `at`: a link to inline
+/// becomes the lower store's own read of `at`.
 fn inline_at<L: Reader + ?Sized>(
     lower: &mut L,
     layer: &Layer,
     value: &mut Value,
     at: &Path,
+    links: Links,
 ) -> Result<(), Error> {
     if is_link(value) {
-        let touched = Reference::from_value(value)
-            .and_then(|link| Path::parse(&link.path).ok())
-            .is_some_and(|target| layer.touches(&target));
-        if !touched {
+        let inline = links == Links::All
+            || Reference::from_value(value)
+                .and_then(|link| Path::parse(&link.path).ok())
+                .is_some_and(|target| layer.touches(&target));
+        if !inline {
             return Ok(());
         }
         match parsed(lower.read(at)?)? {
@@ -819,7 +833,7 @@ fn inline_at<L: Reader + ?Sized>(
             _ => return Ok(()),
         }
     }
-    inline_beneath(lower, layer, value, at)
+    inline_beneath(lower, layer, value, at, links)
 }
 
 /// The layer's `node` at `at` (a transparent map or `Whiteouts`) merged over
@@ -839,7 +853,7 @@ fn merge<L: Reader + ?Sized>(
         Some(Value::Map(map)) if mergeable(&map) => map,
         // Whiteouts over anything but a map are inert.
         Some(mut value) if weak => {
-            inline_beneath(lower, layer, &mut value, at)?;
+            inline_beneath(lower, layer, &mut value, at, Links::Touched)?;
             return Ok(Some(value));
         }
         None if weak => return Ok(None),
@@ -847,7 +861,8 @@ fn merge<L: Reader + ?Sized>(
     };
     for (key, value) in entries.iter_mut() {
         if !children.contains_key(key) && has_link(value) {
-            inline_at(lower, layer, value, &at.child(PathComponent::encode(key)))?;
+            let child_at = at.child(PathComponent::encode(key));
+            inline_at(lower, layer, value, &child_at, Links::Touched)?;
         }
     }
     for (key, child) in children {
@@ -1072,7 +1087,8 @@ impl<L: Reader> Reader for Cascade<L> {
             Meet::Below(_) => {
                 return match self.lower.read(from)? {
                     Some(Record::Parsed(mut value)) if !self.layer.is_empty() => {
-                        inline_beneath(&mut self.lower, &self.layer, &mut value, from)?;
+                        let links = Links::Touched;
+                        inline_beneath(&mut self.lower, &self.layer, &mut value, from, links)?;
                         Ok(Some(Record::Parsed(value)))
                     }
                     record => Ok(record),
@@ -1177,8 +1193,12 @@ impl<L: Reader> Cascade<L> {
             }
         }
         if let Some(depth) = atomic {
-            let held = parsed(self.read(&to.slice(0, depth))?)?
+            // Copy-up keeps content: every lower link inside the copy becomes
+            // the value its path reads as, as copy-up breaks a hard link.
+            let at = to.slice(0, depth);
+            let mut held = parsed(self.read(&at)?)?
                 .ok_or_else(|| Error::conflict("the lower store changed during the write"))?;
+            inline_beneath(&mut self.lower, &self.layer, &mut held, &at, Links::All)?;
             return edit_held(held, to, depth, value);
         }
         if let Some(component) = to
@@ -2667,6 +2687,55 @@ mod tests {
                 ("y", Value::from(2i64)),
                 ("z", Value::from(3i64))
             ]))
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    fn link_list() -> Value {
+        Value::Array(vec![
+            Reference::new("data").to_value(),
+            Value::from("plain"),
+        ])
+    }
+
+    /// A lower store that serves `list` as an array whose element 0 is a
+    /// link to `data` (and reads as `data`), like a handle listing.
+    struct LinkArray(MapStore);
+
+    impl Reader for LinkArray {
+        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+            let parts: Vec<&str> = from.iter().collect();
+            match parts.as_slice() {
+                ["list"] => Ok(Some(Record::parsed(link_list()))),
+                ["list", "0", ..] => self.0.read(&path!("data").join(&from.slice(2, from.len()))),
+                ["list", "1"] => Ok(Some(Record::parsed(Value::from("plain")))),
+                ["list", ..] => Ok(None),
+                _ => {
+                    let mut value = parsed(self.0.read(from)?)?;
+                    if let (true, Some(Value::Map(map))) = (from.is_empty(), &mut value) {
+                        map.insert("list".into(), link_list());
+                    }
+                    Ok(value.map(Record::parsed))
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cascade_copy_up_keeps_what_lower_links_read_as() {
+        let mut lower = LinkArray(mem(&[("data/key", Value::from("v"))]));
+        crate::conformance::check_read_consistency(&mut lower, &path!(""), 6);
+        let mut cascade = Cascade::new(lower);
+        let data = map_of(&[("key", Value::from("v"))]);
+        assert_eq!(read_at(&mut cascade, "list/0"), Some(data.clone()));
+        // Edit the other element, which copies `list` up.
+        put(&mut cascade, "list/1", "edited");
+        assert_eq!(read_at(&mut cascade, "list/1"), Some(Value::from("edited")));
+        // `list/0` was never written: it still reads as `data` did.
+        assert_eq!(read_at(&mut cascade, "list/0"), Some(data.clone()));
+        assert_eq!(
+            read_at(&mut cascade, "list"),
+            Some(Value::Array(vec![data, Value::from("edited")]))
         );
         crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
     }
