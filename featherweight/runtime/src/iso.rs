@@ -1527,6 +1527,21 @@ impl IsoSurface {
                 .recheck_watchable(&at)
                 .and_then(|()| self.watch_target(&at))
             {
+                // A restored simulated time watch keeps its instant.
+                Ok(WatchTarget::After(_)) if simulated && arms.due.contains_key(&id) => {
+                    let what = SimWait::At(arms.due[&id]);
+                    self.watches
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(
+                            id,
+                            ArmedWatch {
+                                path: at,
+                                tag,
+                                task: Arm::Simulated { what, charge },
+                            },
+                        );
+                }
                 Ok(target) if simulated => self.start_simulated_watch(id, at, tag, target, charge),
                 Ok(target) => self.start_watch(id, at, tag, target, charge),
                 Err(error) => {
@@ -1540,6 +1555,26 @@ impl IsoSurface {
                         charge,
                         Some(EventOrigin::Watch(id)),
                     );
+                }
+            }
+        }
+        // A restored Block's watch events that had fired, unread: delivered
+        // again at once.
+        for (id, (at, tag, error)) in arms.fired {
+            match self.reserve_ready(&at, &tag) {
+                Ok(charge) => {
+                    let _ = self.cell.deliver_event_from(
+                        BlockEvent::Ready {
+                            tag,
+                            path: at,
+                            error,
+                        },
+                        charge,
+                        Some(EventOrigin::Watch(id)),
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(block = %self.cell.name, id, %error, "a restored watch event was not delivered");
                 }
             }
         }
@@ -1600,14 +1635,59 @@ impl IsoSurface {
                 })
                 .collect()
         };
-        let watches: BTreeMap<String, Value> = self
+        let mut timers = timers;
+        let mut watches: BTreeMap<String, Value> = self
             .watches
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
             .filter(|(_, watch)| !watch.task.is_finished())
-            .map(|(id, watch)| (id.to_string(), watch.to_value()))
+            .map(|(id, watch)| {
+                let mut value = watch.to_value();
+                // A simulated `iso/time/after/{ms}` watch is due at a
+                // virtual instant: kept, so a fork fires when the original
+                // would (the clock continues across a restore).
+                if let (
+                    Arm::Simulated {
+                        what: SimWait::At(due),
+                        ..
+                    },
+                    Value::Map(map),
+                ) = (&watch.task, &mut value)
+                {
+                    map.insert("due_ns".to_string(), Value::Integer(*due));
+                }
+                (id.to_string(), value)
+            })
             .collect();
+        // An event delivered but not read is re-armed (spec 16, *What a
+        // checkpoint holds*): a timer's at once (`remaining_ms` 0), a
+        // watch's delivered again as it fired.
+        for (origin, event) in self.cell.unread_arms() {
+            match (origin, event) {
+                (EventOrigin::Timer(id), BlockEvent::Timer { tag }) => {
+                    timers.insert(
+                        id.to_string(),
+                        Value::Map(BTreeMap::from([
+                            ("remaining_ms".to_string(), Value::Unsigned(0)),
+                            ("tag".to_string(), tag),
+                        ])),
+                    );
+                }
+                (EventOrigin::Watch(id), BlockEvent::Ready { tag, path, error }) => {
+                    let mut fired = BTreeMap::from([
+                        ("path".to_string(), Value::String(path.to_string())),
+                        ("tag".to_string(), tag),
+                        ("fired".to_string(), Value::Bool(true)),
+                    ]);
+                    if let Some(error) = error {
+                        fired.insert("error".to_string(), error);
+                    }
+                    watches.insert(id.to_string(), Value::Map(fired));
+                }
+                _ => {}
+            }
+        }
         let mode = match self.holding.load(Ordering::SeqCst) {
             true => TtyMode::Raw,
             false => TtyMode::Cooked,
@@ -1689,9 +1769,19 @@ impl IsoSurface {
                 let Some(id) = structfs_core_store::PathComponent::id_of(id) else {
                     continue;
                 };
-                if let Ok(request) = watch_request(watch) {
-                    arms.watches.insert(id, request);
+                let Ok((at, tag)) = watch_request(watch) else {
+                    continue;
+                };
+                if watch.get(&path!("fired")) == Some(&Value::Bool(true)) {
+                    // It had fired, its event unread: delivered again.
+                    let error = watch.get(&path!("error")).cloned();
+                    arms.fired.insert(id, (at, tag, error));
+                    continue;
                 }
+                if let Some(Value::Integer(due)) = watch.get(&path!("due_ns")) {
+                    arms.due.insert(id, *due);
+                }
+                arms.watches.insert(id, (at, tag));
             }
         }
         arms.next_timer = number(field("next_timer")).unwrap_or(0);
@@ -1805,6 +1895,30 @@ impl IsoSurface {
     /// operation line (spec 16, *Clock advances*). Every wake found ready
     /// is listed in
     /// the `woke` it answers. Immediate shutdown ends the wait `cancelled`.
+    /// The idle return that armed the wake set: under the virtual clock its
+    /// time wakes are fixed now, `ms` past this instant.
+    pub(crate) fn fix_wake(&self, turns: &Turns) {
+        let Some(now) = self.sources.peek_monotonic() else {
+            return;
+        };
+        let watches = turns.wake().map(|w| w.watches).unwrap_or_default();
+        turns.after_instants(|| self.after_instants(&watches, now));
+    }
+
+    /// The instant each of `watches` is due when it is `iso/time/after/{ms}`
+    /// (`ms` past `now` on the virtual clock), `None` for any other.
+    fn after_instants(&self, watches: &[(Path, Value)], now: i64) -> Vec<Option<i64>> {
+        watches
+            .iter()
+            .map(|(at, _)| match self.watch_target(at) {
+                Ok(WatchTarget::After(ms)) => {
+                    Some(now.saturating_add((ms as i64).saturating_mul(1_000_000)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     pub(crate) async fn idle_wait(&self, turns: &Turns) -> Result<IdleExit, Error> {
         let wake = turns.wake();
         let watches = wake.as_ref().map(|w| w.watches.clone()).unwrap_or_default();
@@ -1830,16 +1944,12 @@ impl IsoSurface {
         let start = self.sources.peek_monotonic();
         // Under the virtual clock an `iso/time/after/{ms}` watch is a time
         // wake at the virtual instant `ms` past the idle return, kept by the
-        // clock below rather than waited on as a sleep.
-        let afters: Vec<Option<i64>> = watches
-            .iter()
-            .map(|(at, _)| match (start, self.watch_target(at)) {
-                (Some(now), Ok(WatchTarget::After(ms))) => {
-                    Some(now.saturating_add((ms as i64).saturating_mul(1_000_000)))
-                }
-                _ => None,
-            })
-            .collect();
+        // clock below rather than waited on as a sleep. Its instant is fixed
+        // once: a wait a hold broke resumes with it.
+        let afters: Vec<Option<i64>> = match start {
+            Some(now) => turns.after_instants(|| self.after_instants(&watches, now)),
+            None => vec![None; watches.len()],
+        };
         for (wait, after) in waits.iter_mut().zip(&afters) {
             if after.is_some() {
                 *wait = None;
@@ -1941,20 +2051,25 @@ impl IsoSurface {
     /// instants now (when the Block goes idle).
     pub(crate) fn simulated_idle(self: &Arc<Self>, turns: &Turns) -> Arc<SimIdle> {
         let wake = turns.wake();
-        let watches = wake
+        let listed = wake
             .as_ref()
             .map(|wake| wake.watches.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // Fixed once per idle return: a wait a hold broke keeps them.
+        let afters = turns.after_instants(|| self.after_instants(&listed, self.virtual_now()));
+        let watches = listed
             .into_iter()
-            .map(|(at, tag)| {
+            .zip(afters)
+            .map(|((at, tag), after)| {
                 // A target refused now (unwired, a peer's, unwatchable)
                 // counts as fired, as a refused live wait does.
                 let peer = self
                     .watch_route
                     .get()
                     .is_some_and(|route| Self::peer_served(route, &at));
-                let wait = match self.watch_target(&at) {
-                    Ok(target) if !peer => Some(self.simulated_wait(target, &at)),
+                let wait = match (after, self.watch_target(&at)) {
+                    (Some(due), Ok(_)) => Some(SimWait::At(due)),
+                    (None, Ok(target)) if !peer => Some(self.simulated_wait(target, &at)),
                     _ => None,
                 };
                 (tag, wait)
@@ -2215,6 +2330,10 @@ fn timer_request(value: &Value) -> Result<(u64, Value), Error> {
 pub(crate) struct PrefixArms {
     timers: BTreeMap<u64, (u64, Value)>,
     watches: BTreeMap<u64, (Path, Value)>,
+    /// A restored simulated time watch's instant, by id.
+    due: BTreeMap<u64, i64>,
+    /// A restored watch's event that had fired and was not read, by id.
+    fired: BTreeMap<u64, (Path, Value, Option<Value>)>,
     next_timer: u64,
     next_watch: u64,
     console_mode: Option<TtyMode>,

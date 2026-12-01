@@ -234,11 +234,16 @@ impl CoreWasmBlock {
             status = match block.status.as_str() {
                 "idle" => Status::Idle(None),
                 "stopped" => Status::Stopped { held: false },
-                _ => Status::Running { remainder: None },
+                _ => Status::Running {
+                    remainder: block.remainder,
+                },
             };
             // A Block captured stopped holds its stop hold from its
-            // instantiation (taken there, so a release can never come first).
-            restore_reason = block.status != "idle";
+            // instantiation (taken there, so a release can never come
+            // first); once released, it continues (`budget`). One captured
+            // running turns next for the reason `restore` (spec 16,
+            // *Restoring*, 4.3).
+            restore_reason = block.status == "running";
         }
         // A serve turn returned `2`: the run ends when the last hold is
         // released, and the Block gets no further turns.
@@ -262,7 +267,8 @@ impl CoreWasmBlock {
                     return Err(unit_refused(target, now));
                 }
                 if now == target {
-                    namespace(store).land().await?;
+                    self.landed(store, instance, &mut tracker, &status, count, &hold, None)
+                        .await?;
                 }
             }
             // The budget a seek to a unit calls the recorded turn with,
@@ -296,7 +302,8 @@ impl CoreWasmBlock {
                         holds.set_replaying(key, false);
                     }
                     if finished {
-                        self.until_released(store, &hold).await?;
+                        self.until_released(store, instance, &mut tracker, &status, count, &hold)
+                            .await?;
                         return Ok(0);
                     }
                     // One that handed off at a replayed stop keeps the stop
@@ -415,13 +422,15 @@ impl CoreWasmBlock {
                     holds.report(key, Some("running"), stamped, count, wake);
                 }
                 // A replayed turn is not counted in flight; the landing may
-                // wait for a pausing seek's release.
+                // wait for a pausing seek's release. The rest of the recorded
+                // turn's budget, b − (N − s), is the next turn's (and what a
+                // capture at the landing holds).
                 drop(returned);
-                namespace(store).land().await?;
-                // The rest of the recorded turn's budget: b − (N − s).
                 status = Status::Running {
                     remainder: short.map(|short| budget - short),
                 };
+                self.landed(store, instance, &mut tracker, &status, count, &hold, None)
+                    .await?;
                 namespace(store).end_grant().await;
                 continue;
             }
@@ -436,7 +445,16 @@ impl CoreWasmBlock {
                     return Err(unit_refused(target, now));
                 }
                 if result == turn::FINISHED {
-                    namespace(store).land().await?;
+                    self.landed(
+                        store,
+                        instance,
+                        &mut tracker,
+                        &status,
+                        count,
+                        &hold,
+                        Some("it has finished"),
+                    )
+                    .await?;
                 }
             }
             if !(turn::RUNNING..=turn::STOPPED).contains(&result) {
@@ -468,7 +486,11 @@ impl CoreWasmBlock {
                 // The wake set is armed at the gate before the next turn
                 // (under replay no wake is evaluated: the next recorded turn
                 // is called at once).
-                turn::IDLE => Status::Idle(None),
+                turn::IDLE => {
+                    // Its time wakes are measured from this idle return.
+                    namespace(store).idle_returned();
+                    Status::Idle(None)
+                }
                 turn::FINISHED => {
                     report(Some("finished"), wake());
                     drop(returned);
@@ -524,7 +546,16 @@ impl CoreWasmBlock {
     /// Request its own instance's turns make of it meanwhile fails
     /// `conflict` at once, as one its serve turn left unanswered does
     /// (spec 16, *Holds*): no turn is left waiting on it.
-    async fn until_released(&self, store: &mut TurnStore, hold: &Held) -> Result<()> {
+    /// A capture ordered of it meanwhile is refused: the Block has finished.
+    async fn until_released(
+        &self,
+        store: &mut TurnStore,
+        instance: &wasmtime::Instance,
+        tracker: &mut crate::checkpoint::Tracker,
+        status: &Status,
+        count: u64,
+        hold: &Held,
+    ) -> Result<()> {
         let Some((holds, _)) = hold else {
             return Ok(());
         };
@@ -534,11 +565,96 @@ impl CoreWasmBlock {
                 return Ok(());
             }
             cell.fail_unserved(&cell.owed_serve());
-            let (cell, holds) = (cell.clone(), holds.clone());
+            let (c, h) = (cell.clone(), holds.clone());
+            self.park(
+                store,
+                instance,
+                tracker,
+                status,
+                count,
+                hold,
+                Arc::new(move || c.shutdown_requested() || !h.held() || c.owes_serve()),
+                Some("it has finished"),
+            )
+            .await?;
+        }
+    }
+
+    /// A seek to a unit reached its landing point: a pausing one waits
+    /// there, held, answering what is asked of the Block (a capture), and
+    /// then hands off.
+    #[allow(clippy::too_many_arguments)]
+    async fn landed(
+        &self,
+        store: &mut TurnStore,
+        instance: &wasmtime::Instance,
+        tracker: &mut crate::checkpoint::Tracker,
+        status: &Status,
+        count: u64,
+        hold: &Held,
+        refuse: Option<&str>,
+    ) -> Result<()> {
+        if !namespace(store).land().await? {
+            return Ok(());
+        }
+        if let Some((holds, _)) = hold {
+            let cell = namespace(store).block_cell();
+            let held = holds.clone();
+            self.park(
+                store,
+                instance,
+                tracker,
+                status,
+                count,
+                hold,
+                Arc::new(move || cell.shutdown_requested() || !held.held()),
+                refuse,
+            )
+            .await?;
+        }
+        namespace(store).finish_landing().await;
+        Ok(())
+    }
+
+    /// Wait, held, until `go_on` holds, answering every capture ordered of
+    /// this Block meanwhile (spec 16: a capture is answered wherever a held
+    /// Block waits) — or refusing it with `refuse`, when the Block has
+    /// nothing to capture.
+    #[allow(clippy::too_many_arguments)]
+    async fn park(
+        &self,
+        store: &mut TurnStore,
+        instance: &wasmtime::Instance,
+        tracker: &mut crate::checkpoint::Tracker,
+        status: &Status,
+        count: u64,
+        hold: &Held,
+        go_on: Arc<dyn Fn() -> bool + Send + Sync>,
+        refuse: Option<&str>,
+    ) -> Result<()> {
+        let Some((holds, key)) = hold else {
+            return Ok(());
+        };
+        loop {
+            if let Some(order) = holds.take_capture(key) {
+                let part = match refuse {
+                    Some(why) => Err(StoreError::conflict(format!(
+                        "cannot checkpoint: block '{key}': {why}"
+                    ))),
+                    None => {
+                        self.capture_part(store, instance, tracker, status, count, &order)
+                            .await
+                    }
+                };
+                order.answer(part);
+                continue;
+            }
+            if go_on() {
+                return Ok(());
+            }
+            let (held, key, go_on) = (holds.clone(), key.clone(), go_on.clone());
             namespace(store)
-                .wait_hold(Arc::new(move || {
-                    cell.shutdown_requested() || !holds.held() || cell.owes_serve()
-                }))
+                .wait_hold(Arc::new(move || go_on() || held.capture_ready(&key)))
                 .await?;
         }
     }
@@ -567,12 +683,13 @@ impl CoreWasmBlock {
             return Ok(Gate::Run);
         };
         loop {
-            // A restored Block goes live unless its instance's management
-            // hold is taken — a fork restored held waits for its release
-            // (spec 16, *Restoring*, 4): its mounts reconcile and its timers
-            // and watches are armed (they stay disarmed while any hold is
-            // established), before its wake set is.
-            if !holds.paused() || cell.shutdown_requested() {
+            // A restored Block goes live (spec 16, *Restoring*, 4): one
+            // restored running unless its management hold is taken, a fork
+            // restored held once its last hold is released. Its mounts
+            // reconcile and its timers and watches are armed (they stay
+            // disarmed while any hold is established), before its wake set
+            // is.
+            if holds.may_go_live() || cell.shutdown_requested() {
                 namespace(store).go_live().await;
             }
             // An ordinary turn after `running` takes a fresh grant, drawn
@@ -650,12 +767,19 @@ impl CoreWasmBlock {
                     .await
                     .map_err(|e| StoreError::conflict(format!("written_pages trapped: {e:#}")))?;
                 let pages = memory.size(&*store) as usize;
-                let range = super::imports::checked_range(
+                let range = match super::imports::checked_range(
                     ptr as u32 as usize,
                     pages.div_ceil(8),
                     memory.data_size(&*store),
-                )
-                .map_err(|e| StoreError::conflict(format!("written_pages: {e}")))?;
+                ) {
+                    Ok(range) => range,
+                    Err(e) => {
+                        // The call reset the guest's tracking: what it
+                        // reported is lost, so the next capture hashes all.
+                        tracker.forget();
+                        return Err(StoreError::conflict(format!("written_pages: {e}")));
+                    }
+                };
                 let bitmap = &memory.data(&*store)[range];
                 Some(
                     (0..pages)
@@ -700,8 +824,31 @@ impl CoreWasmBlock {
         if let Some(stamp) = namespace(store).stamp_slot().get() {
             part.insert("stamp".to_string(), Value::Unsigned(stamp));
         }
-        if let Some(wake) = turns.and_then(|turns| turns.wake()) {
-            part.insert("wake".to_string(), wake.value);
+        if let Some(turns) = &turns {
+            if let Some(wake) = turns.wake() {
+                part.insert("wake".to_string(), wake.value);
+            }
+            // Its time wakes' instants, once fixed: a fork wakes when the
+            // original would (spec 16, *What a checkpoint holds*).
+            if let Some(afters) = turns.fixed_afters() {
+                part.insert(
+                    "wake_after".to_string(),
+                    Value::Array(
+                        afters
+                            .into_iter()
+                            .map(|at| at.map_or(Value::Null, Value::Integer))
+                            .collect(),
+                    ),
+                );
+            }
+        }
+        // The rest of a split turn (after a seek landed inside one): the
+        // next turn's budget.
+        if let Status::Running {
+            remainder: Some(remainder),
+        } = status
+        {
+            part.insert("remainder".to_string(), Value::Unsigned(*remainder));
         }
         if let Some(operations) = captured.cursor {
             part.insert(

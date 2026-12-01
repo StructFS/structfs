@@ -808,6 +808,15 @@ impl Namespace {
         }
     }
 
+    /// The Block returned idle: its wake set's time wakes are measured from
+    /// now (fixed at once under the virtual clock).
+    pub(crate) fn idle_returned(&self) {
+        if let Some(turns) = &self.turns {
+            turns.rearm_wake();
+            self.iso.fix_wake(turns);
+        }
+    }
+
     /// This Block is restored from a checkpoint: its driver applies `plan`
     /// before its first turn.
     pub(crate) fn set_plan(&mut self, plan: RestoreOf) {
@@ -853,6 +862,7 @@ impl Namespace {
         }
         if let (Some(turns), Some(wake)) = (&self.turns, &block.wake) {
             turns.set_wake(crate::turn::WakeSet::parse(wake).ok());
+            turns.set_fixed_afters(block.wake_after.clone());
         }
         // Each mount takes back its state now (its ids known before the
         // Block's first operation); it reconciles when the Block goes live.
@@ -1069,9 +1079,12 @@ impl Namespace {
     /// (other than through a resumable mount) is refused, seeded sources
     /// are fast-forwarded past it, and the Block hands off to live
     /// execution.
-    pub(crate) async fn land(&mut self) -> Result<(), Error> {
+    /// Answers whether the Block is to wait here, held, before it hands off
+    /// ([`Self::finish_landing`]): its driver waits, answering what the
+    /// management side asks of it meanwhile (a capture).
+    pub(crate) async fn land(&mut self) -> Result<bool, Error> {
         let Some(transcript) = &mut self.transcript else {
-            return Ok(());
+            return Ok(false);
         };
         let wiring = self.wiring.clone();
         let pause = transcript.pauses();
@@ -1100,17 +1113,21 @@ impl Namespace {
                 Some((holds, key)) => {
                     tracing::info!(block = %self.cell.name, "seek landed; held until released");
                     // Landed: it replays nothing more, so it does not stand
-                    // in the way of a `paused true` while it waits.
+                    // in the way of a `paused true` (or a capture) while it
+                    // waits — which its driver does.
                     holds.set_replaying(&key, false);
-                    let cell = self.cell.clone();
-                    self.wait_hold(Arc::new(move || cell.shutdown_requested() || !holds.held()))
-                        .await?;
+                    return Ok(true);
                 }
                 None => self.wait_hold_release().await,
             }
         }
         self.hand_off().await;
-        Ok(())
+        Ok(false)
+    }
+
+    /// A pausing seek's held wait is over: hand off live.
+    pub(crate) async fn finish_landing(&mut self) {
+        self.hand_off().await;
     }
 
     /// A split turn returned at the seek's `stamp`: check that it made

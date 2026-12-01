@@ -534,13 +534,17 @@ impl Spawner {
             guard,
             replay,
         )?);
-        // The scheduler continues from the checkpoint's draws.
-        if let (Some(turnstile), Some(Value::Unsigned(rng))) = (
+        // The scheduler continues from the checkpoint's draws only when it
+        // serves nothing else: its draws are the whole runtime's, and
+        // rewinding them would rewind every other instance's (spec 16,
+        // *Restoring*). Decided now, applied once the fork exists.
+        let rewind = match (
             runtime.ctx().turnstile(),
             value.get(&path!("scheduler/rng")),
         ) {
-            turnstile.set_rng(*rng);
-        }
+            (Some(turnstile), Some(Value::Unsigned(rng))) => Some((turnstile.clone(), *rng)),
+            _ => None,
+        };
         let mut imports = HashMap::new();
         for (name, store) in self
             .host_imports
@@ -565,14 +569,25 @@ impl Spawner {
             .map_err(|e| match e {
                 crate::RuntimeError::Store(error) => error,
                 crate::RuntimeError::Assembly(message) => Error::invalid_argument(message),
+                mismatch @ crate::RuntimeError::ReplayKeyMismatch { .. } => {
+                    Error::conflict(mismatch.to_string())
+                }
                 other => Error::store("proc", "restore", other.to_string()),
             })?;
         // A held fork starts with its management hold taken, and acts on
         // nothing until it is released with its effects accepted.
         if held {
             instance.holds.pause_now();
+            instance.holds.set_restored_held();
         }
         instance.holds.set_unaccepted(effects, accept);
+        // Instantiated, nothing started yet (its Blocks enroll when the
+        // handle starts them): the draws continue, if nothing else draws.
+        if let Some((turnstile, rng)) = rewind {
+            if turnstile.serves_nothing() {
+                turnstile.set_rng(rng);
+            }
+        }
         Ok(SpawnedAssembly {
             instance,
             cancel: cx.cancel,

@@ -265,6 +265,13 @@ impl Pin {
         if !self.host {
             map.insert("host".into(), Value::Bool(false));
         }
+        // A sink (a write-only `observation` path, spec 16 *Sinks*) says
+        // so, so a run that learned it from the record knows it is one.
+        if self.descriptor.class == Some(Class::Observation)
+            && self.descriptor.readable == Some(false)
+        {
+            map.insert("readable".into(), Value::Bool(false));
+        }
         Value::Map(map)
     }
 
@@ -294,7 +301,10 @@ impl Pin {
                 consuming,
                 class,
                 expired: None,
-                readable: None,
+                readable: match value.get(&path!("readable")) {
+                    Some(Value::Bool(false)) => Some(false),
+                    _ => None,
+                },
             },
             host: value.get(&path!("host")) != Some(&Value::Bool(false)),
         })
@@ -675,6 +685,35 @@ pub(crate) fn iso_class(rel: &Path) -> Option<Class> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Semantics F16: a sink's class record says it is write-only, so a run
+    /// that learned the descriptor from the record knows it is a sink.
+    #[test]
+    fn a_sinks_class_record_keeps_its_readability() {
+        let pin = Pin {
+            prefix: path!("services/sink"),
+            template: Some("log".to_string()),
+            descriptor: Descriptor {
+                blocking: None,
+                consuming: None,
+                class: Some(Class::Observation),
+                expired: None,
+                readable: Some(false),
+            },
+            host: true,
+        };
+        let back = Pin::from_value(&pin.to_value()).unwrap();
+        assert_eq!(back.descriptor.readable, Some(false));
+        // Any other path's record is as before.
+        let plain = Pin {
+            descriptor: Descriptor {
+                class: Some(Class::Input),
+                ..pin.descriptor.clone()
+            },
+            ..pin
+        };
+        assert_eq!(plain.to_value().get(&path!("readable")), None);
+    }
 
     fn map(entries: &[(&str, Value)]) -> Value {
         Value::Map(

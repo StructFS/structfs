@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use featherweight_runtime::transcript::{operations, read_log};
 use featherweight_runtime::{
-    host_store, BlockState, Determinism, HostStore, ManagementStore, Runtime, RuntimeConfig,
-    ScriptedStdio, Stdio, TranscriptMode, TranscriptProvider,
+    host_store, Determinism, HostStore, ManagementStore, Runtime, RuntimeConfig, ScriptedStdio,
+    Stdio, TranscriptMode, TranscriptProvider,
 };
 use structfs_core_store::{
     path, DetachedReader, DetachedWriter, Error, Path, PathComponent, Reader, Record, Reference,
@@ -875,7 +875,7 @@ async fn time_and_entropy_continue_across_restore() {
     release(&mut mgmt, inst).await;
 
     // Seeded: the tail of the original's transcript after the cursor is
-    // the fork's, but for the reason of the fork's first turn (`restore`).
+    // the fork's.
     let dir = tempfile::tempdir().unwrap();
     let (transcripts, provider) = shared_transcripts();
     let runtime = runtime_with(
@@ -915,22 +915,15 @@ async fn time_and_entropy_continue_across_restore() {
     drop(mgmt);
     drop(runtime);
     let original = ops_of(&transcripts, "held/c").await;
-    let mut tail = ops_of(&transcripts, "held/c#2").await;
+    let tail = ops_of(&transcripts, "held/c#2").await;
+    // A Block captured stopped continues, once resumed, as the original
+    // did (`budget`): only one captured running turns for `restore`.
     assert_eq!(
         field(&tail[0], "woke/reason"),
-        Some(Value::from("restore")),
+        Some(Value::from("budget")),
         "{:?}",
         tail[0]
     );
-    if let Value::Map(line) = &mut tail[0] {
-        line.insert(
-            "woke".to_string(),
-            Value::Map(BTreeMap::from([(
-                "reason".to_string(),
-                Value::from("budget"),
-            )])),
-        );
-    }
     assert_eq!(original[cursor as usize..].to_vec(), tail);
 }
 
@@ -1448,15 +1441,471 @@ async fn the_archive_is_read_consistent() {
     }
     let missing = restore(&mut mgmt, 99, none()).await.unwrap_err();
     assert!(matches!(missing, Error::NotFound { .. }), "{missing}");
-    // A turn reads as a Block whose run continues.
-    let public = runtime.registered_blocks();
-    assert!(public > 0);
+    // The instance lists what was taken from it.
+    let taken = get(
+        &mut mgmt,
+        &format!("instances/outstanding/{inst}/checkpoints"),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        get(&mut mgmt, &format!("instances/outstanding/{inst}/blocks"))
-            .await
-            .map(|_| ()),
-        Some(())
+        field(&taken, &format!("{id}/path")),
+        Some(Value::from(format!("checkpoints/{id}")))
+    );
+    // Released, its checkpoint still reads, and the store stays
+    // read-consistent.
+    release(&mut mgmt, inst).await;
+    assert!(get(&mut mgmt, &format!("checkpoints/{id}")).await.is_some());
+    structfs_core_store::conformance::check_read_consistency(
+        &mut Blocking(&mut mgmt),
+        &path!(""),
+        10,
+    );
+}
+
+// === Review round: capture and restore semantics ===
+
+/// Copy checkpoint `id` with its pages and blobs from `from` to `to`: its
+/// id there.
+async fn transfer(from: &mut ManagementStore, to: &mut ManagementStore, id: u64) -> u64 {
+    let value = get(from, &format!("checkpoints/{id}")).await.unwrap();
+    let mut items = Vec::new();
+    collect_links(&value, &mut items);
+    for item in &items {
+        let (collection, _) = item.split_once('/').unwrap();
+        let bytes = get(from, item).await.unwrap();
+        put_value(to, collection, bytes).await.unwrap();
+    }
+    let minted = put_value(to, "checkpoints", value).await.unwrap();
+    minted[1].parse().unwrap()
+}
+
+/// Spec 16 (semantics F2, F13): a pausing seek that landed inside a turn is
+/// checkpointed where it waits — the capture is answered, not wedged — and
+/// the checkpoint holds the rest of the split turn, which a restore's next
+/// turn takes as its budget.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landed_seek_is_checkpointed_with_its_remainder() {
+    let seeded = || config().with_determinism(Determinism::Seeded { seed: 7 });
+    let dir = tempfile::tempdir().unwrap();
+    let (_transcripts, provider) = shared_transcripts();
+    let recorder = runtime_with(
+        seeded().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = recorder.management_store(dir.path());
+    let blocks = [("c", counter_wat(), ["12000", "5"])];
+    let blocks: Vec<(&str, &str, &[&str], serde_json::Value)> = blocks
+        .iter()
+        .map(|(n, w, a)| (*n, w.as_str(), &a[..], none()))
+        .collect();
+    let inst = spawn(&mut mgmt, dir.path(), "held", &blocks, &[], &[]).await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
+    release(&mut mgmt, inst).await;
+    drop(mgmt);
+    drop(recorder);
+
+    let seeker = runtime_with(
+        seeded().with_transcripts(TranscriptMode::SeekStamp {
+            provider,
+            target: "held/c".to_string(),
+            stamp: 3050,
+            pause: true,
+            to: Arc::new(|_: &str| None),
+        }),
+        ScriptedStdio::interactive(),
+    );
+    let mut seeking = seeker.management_store(dir.path());
+    let inst = spawn(&mut seeking, dir.path(), "held", &blocks, &[], &[]).await;
+    turn_when(&mut seeking, inst, "held/c", |t| {
+        field(t, "stamp") == Some(Value::Unsigned(3050))
+            && field(t, "held") == Some(Value::Bool(true))
+    })
+    .await;
+    let id = checkpoint(&mut seeking, inst).await.unwrap();
+    let captured = entry(&mut seeking, id, "held/c").await;
+    assert_eq!(field(&captured, "status"), Some(Value::from("running")));
+    assert_eq!(field(&captured, "remainder"), Some(Value::Unsigned(950)));
+
+    // Restored elsewhere, its next turn is the rest of the split turn.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (forked, fork_provider) = shared_transcripts();
+    let fresh = runtime_with(
+        seeded().with_transcripts(TranscriptMode::Record(fork_provider)),
+        ScriptedStdio::interactive(),
+    );
+    let mut target = fresh.management_store(elsewhere.path());
+    let imported = transfer(&mut seeking, &mut target, id).await;
+    let fork = restore(&mut target, imported, none()).await.unwrap();
+    turn_when(&mut target, fork, "held/c", status_is("finished")).await;
+    release(&mut target, fork).await;
+    release(&mut seeking, inst).await;
+    drop(target);
+    drop(fresh);
+    let first = ops_of(&forked, "held/c")
+        .await
+        .into_iter()
+        .find(|line| field(line, "op") == Some(Value::from("turn")))
+        .unwrap();
+    assert_eq!(
+        field(&first, "budget"),
+        Some(Value::Integer(950)),
+        "{first:?}"
+    );
+    assert_eq!(field(&first, "woke/reason"), Some(Value::from("restore")));
+}
+
+/// A guest that arms a 10 ms timer and goes idle, never reading its
+/// mailbox: the timer's event is delivered and stays unread.
+fn timer_arming() -> String {
+    scripted(&[(&[("iso/timers", r#"{"ms":10,"tag":"t"}"#)], 1)], "")
+}
+
+/// Spec 16 (semantics F1): a timer event delivered but not read is in the
+/// checkpoint (`remaining_ms` 0), and the restored Block gets it, under
+/// `Live` and under `Simulation`.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unread_timer_event_crosses_a_restore() {
+    for determinism in [Determinism::Live, Determinism::Simulation { seed: 3 }] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(
+            config().with_determinism(determinism),
+            ScriptedStdio::interactive(),
+        );
+        let mut mgmt = runtime.management_store(dir.path());
+        let inst = spawn(
+            &mut mgmt,
+            dir.path(),
+            "held",
+            &[("c", &timer_arming(), &[], none())],
+            &[],
+            &[],
+        )
+        .await;
+        // The event is delivered: the Block idles on, its mailbox full.
+        turn_when(&mut mgmt, inst, "held/c", |t| number(field(t, "turns")) > 2).await;
+        let id = checkpoint(&mut mgmt, inst).await.unwrap();
+        let captured = entry(&mut mgmt, id, "held/c").await;
+        assert_eq!(
+            field(&captured, "iso/timers/0/remaining_ms"),
+            Some(Value::Unsigned(0)),
+            "{captured:?}"
+        );
+        assert_eq!(field(&captured, "iso/timers/0/tag"), Some(Value::from("t")));
+        assert_eq!(field(&captured, "iso/next_timer"), Some(Value::Unsigned(1)));
+        // The fork has it: its own capture finds it again, unread.
+        let fork = restore(&mut mgmt, id, none()).await.unwrap();
+        turn_when(&mut mgmt, fork, "held/c#2", |t| {
+            number(field(t, "turns")) > 2
+        })
+        .await;
+        let again = checkpoint(&mut mgmt, fork).await.unwrap();
+        let recaptured = entry(&mut mgmt, again, "held/c#2").await;
+        assert_eq!(
+            field(&recaptured, "iso/timers/0/tag"),
+            Some(Value::from("t")),
+            "{recaptured:?}"
+        );
+        release(&mut mgmt, fork).await;
+        release(&mut mgmt, inst).await;
+    }
+}
+
+/// A guest that arms a 10 s timer, a watch on the console, sets the
+/// terminal raw, and idles (its timer running: an idle instance is not
+/// held).
+fn arming() -> String {
+    scripted(
+        &[(
+            &[
+                ("iso/timers", r#"{"ms":10000,"tag":"long"}"#),
+                ("iso/watches", r#"{"path":"iso/console/ready","tag":"tty"}"#),
+                ("iso/console/tty/mode", r#""raw""#),
+            ],
+            1,
+        )],
+        "",
+    )
+}
+
+/// Spec 16 (semantics F7): a checkpoint holds the `/iso` state — a live
+/// timer's remaining span (below its whole span), a watch, the next ids
+/// and the terminal mode — and the restored Block holds it again.
+#[tokio::test(flavor = "multi_thread")]
+async fn iso_timers_watches_and_the_terminal_cross_a_restore() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::terminal(24, 80));
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &arming(), &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("idle")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let iso = field(&entry(&mut mgmt, id, "held/c").await, "iso").unwrap();
+    let remaining = number(field(&iso, "timers/0/remaining_ms"));
+    assert!(remaining > 0 && remaining < 10000, "{iso:?}");
+    assert_eq!(field(&iso, "timers/0/tag"), Some(Value::from("long")));
+    assert_eq!(
+        field(&iso, "watches/0/path"),
+        Some(Value::from("iso/console/ready"))
+    );
+    assert_eq!(field(&iso, "next_timer"), Some(Value::Unsigned(1)));
+    assert_eq!(field(&iso, "next_watch"), Some(Value::Unsigned(1)));
+    assert_eq!(field(&iso, "tty_mode"), Some(Value::from("raw")));
+    // The fork holds it all again; its timer never earlier than the
+    // original's.
+    let fork = restore(&mut mgmt, id, none()).await.unwrap();
+    turn_when(&mut mgmt, fork, "held/c#2", status_is("idle")).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let again = checkpoint(&mut mgmt, fork).await.unwrap();
+    let forked = field(&entry(&mut mgmt, again, "held/c#2").await, "iso").unwrap();
+    assert!(number(field(&forked, "timers/0/remaining_ms")) <= remaining);
+    assert_eq!(field(&forked, "watches/0/tag"), Some(Value::from("tty")));
+    assert_eq!(field(&forked, "next_timer"), Some(Value::Unsigned(1)));
+    assert_eq!(field(&forked, "next_watch"), Some(Value::Unsigned(1)));
+    assert_eq!(field(&forked, "tty_mode"), Some(Value::from("raw")));
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, inst).await;
+}
+
+/// Spec 16 (semantics F6): the pages replies are written into count, with
+/// no help from the hint: under verification, a capture after a reply
+/// changed page 1 (the counter's `iso/random/int` answer at tick 4000),
+/// which the counter's hint never reports, is complete.
+#[tokio::test(flavor = "multi_thread")]
+async fn replies_count_as_written_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path()).with_verification(true);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["100000", "600000", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let first = checkpoint(&mut mgmt, inst).await.unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "step"),
+        serde_json::json!({"budget": 1000}),
+    )
+    .await
+    .unwrap();
+    let second = checkpoint(&mut mgmt, inst).await.unwrap();
+    assert_ne!(
+        field(&entry(&mut mgmt, first, "held/c").await, "memory/pages/1"),
+        field(&entry(&mut mgmt, second, "held/c").await, "memory/pages/1"),
+        "page 1 did not change"
     );
     release(&mut mgmt, inst).await;
-    let _ = BlockState::Stopped;
+}
+
+/// Spec 16 (semantics F3): a fork restored held with unaccepted effects
+/// runs no ordinary turn until they are accepted — even captured stopped,
+/// when releasing the management hold and the stop hold would leave it
+/// unheld.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_fork_never_runs_its_unaccepted_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let imports = HashMap::from([(
+        "out".to_string(),
+        host_store(structfs_core_store::MemoryStore::new()),
+    )]);
+    let mut mgmt = runtime.management_store(dir.path()).with_imports(imports);
+    let wat = scripted(
+        &[
+            (&[("services/out/x", "1")], 3),
+            (&[("services/out/y", "2")], 1),
+        ],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &["c:/services/out -> $out"],
+        &["out"],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let fork = restore(&mut mgmt, id, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let paused = format!("instances/outstanding/{fork}/paused");
+    let refused = put(&mut mgmt, &paused, serde_json::json!(false))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Conflict { .. }), "{refused}");
+    // Resuming the stop hold leaves it held by its unaccepted effects.
+    put(
+        &mut mgmt,
+        &block_at(fork, "held/c#2", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let turn = get(&mut mgmt, &block_at(fork, "held/c#2", "turn"))
+        .await
+        .unwrap();
+    assert_eq!(number(field(&turn, "turns")), 1, "{turn:?}");
+    assert_eq!(field(&turn, "held"), Some(Value::Bool(true)));
+    // Accepted and released, it runs.
+    put(
+        &mut mgmt,
+        &format!("instances/outstanding/{fork}/accept"),
+        serde_json::json!(["services/out"]),
+    )
+    .await
+    .unwrap();
+    put(&mut mgmt, &paused, serde_json::json!(false))
+        .await
+        .unwrap();
+    turn_when(&mut mgmt, fork, "held/c#2", |t| {
+        number(field(t, "turns")) > 1
+    })
+    .await;
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, inst).await;
+}
+
+/// A guest whose wake set waits 1 s of `iso/time/after`, then finishes.
+fn after_sleeper() -> String {
+    let wake = r#"{"watches":[{"path":"iso/time/after/1000","tag":"a"}]}"#;
+    scripted(&[(&[("iso/turn/wake", wake)], 1), (&[], 2)], "")
+}
+
+/// Spec 16 (semantics F5): under the virtual clock a wake-set time wake is
+/// due at the instant fixed when the Block went idle; a checkpoint holds
+/// that instant and a restore keeps it, rather than measuring the span again
+/// from the restore, so the fork wakes when the original would. (`Seeded`
+/// waits a time wake in wall time, which leaves the 1 s to checkpoint in.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_time_wake_keeps_its_instant() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(
+        config().with_determinism(Determinism::Seeded { seed: 4 }),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let a = spawn(
+        &mut mgmt,
+        dir.path(),
+        "a",
+        &[("c", &after_sleeper(), &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, a, "a/c", status_is("idle")).await;
+    // Checkpointed while its wake is pending.
+    put(
+        &mut mgmt,
+        &format!("instances/outstanding/{a}/paused"),
+        serde_json::json!(true),
+    )
+    .await
+    .unwrap();
+    let id = checkpoint(&mut mgmt, a).await.unwrap();
+    let captured = entry(&mut mgmt, id, "a/c").await;
+    let due = match field(&captured, "wake_after") {
+        Some(Value::Array(instants)) => instants[0].clone(),
+        other => panic!("no fixed instant: {other:?} in {captured:?}"),
+    };
+    let fork = restore(&mut mgmt, id, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let again = checkpoint(&mut mgmt, fork).await.unwrap();
+    let recaptured = entry(&mut mgmt, again, "a/c#2").await;
+    assert_eq!(
+        field(&recaptured, "wake_after"),
+        Some(Value::Array(vec![due])),
+        "{recaptured:?}"
+    );
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, a).await;
+}
+
+/// `value` with `edit` applied to block `key`'s entry.
+fn edited_block(
+    value: &Value,
+    key: &str,
+    edit: impl FnOnce(&mut BTreeMap<String, Value>),
+) -> Value {
+    let mut value = value.clone();
+    if let Value::Map(map) = &mut value {
+        if let Some(Value::Map(blocks)) = map.get_mut("blocks") {
+            if let Some(Value::Map(entry)) = blocks.get_mut(key) {
+                edit(entry);
+            }
+        }
+    }
+    value
+}
+
+/// Spec 16 (semantics F12, archive S8): a restore checks the artifact's
+/// replay key against the checkpoint's before anything runs, and loads each
+/// Block's artifact from its blob in the checkpoint — a definition naming
+/// anything else is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_checks_the_replay_key_and_the_artifact() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["100000", "600000", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let value = get(&mut mgmt, &format!("checkpoints/{id}")).await.unwrap();
+    let rekeyed = edited_block(&value, "held/c", |entry| {
+        entry.insert("replay_key".to_string(), Value::from("turn-counter/2"));
+    });
+    let other = put_value(&mut mgmt, "checkpoints", rekeyed).await.unwrap();
+    let refused = restore(&mut mgmt, other[1].parse().unwrap(), none())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("replay key")),
+        "{refused}"
+    );
+    // Another blob as the block's artifact than its definition names.
+    let blob = put_value(&mut mgmt, "blobs", Value::Bytes(b"(module)".to_vec()))
+        .await
+        .unwrap();
+    let swapped = edited_block(&value, "held/c", |entry| {
+        entry.insert(
+            "artifact".to_string(),
+            Reference::new(blob.to_string()).to_value(),
+        );
+    });
+    let other = put_value(&mut mgmt, "checkpoints", swapped).await.unwrap();
+    let refused = restore(&mut mgmt, other[1].parse().unwrap(), none())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("artifact")),
+        "{refused}"
+    );
+    release(&mut mgmt, inst).await;
 }

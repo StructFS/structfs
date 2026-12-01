@@ -216,6 +216,12 @@ struct TurnState {
     woke: Value,
     /// The wake set in force.
     wake: Option<WakeSet>,
+    /// Under the virtual clock, the instant each wake-set watch on
+    /// `iso/time/after/{ms}` is due (`None` for any other watch), fixed at
+    /// the first evaluation after the idle return that armed the wake set,
+    /// so a wait broken by a hold (or a checkpoint and restore) resumes
+    /// with the same instants rather than measuring the spans again.
+    after_at: Option<Vec<Option<i64>>>,
 }
 
 impl Turns {
@@ -226,8 +232,38 @@ impl Turns {
                 in_turn: false,
                 woke: woke("start"),
                 wake: None,
+                after_at: None,
             }),
         }
+    }
+
+    /// The idle return arms the wake set afresh: its time wakes are fixed
+    /// again at their next evaluation.
+    pub(crate) fn rearm_wake(&self) {
+        self.lock().after_at = None;
+    }
+
+    /// The fixed instants of the wake set's time wakes, fixing them with
+    /// `fix` when they are not yet.
+    pub(crate) fn after_instants(
+        &self,
+        fix: impl FnOnce() -> Vec<Option<i64>>,
+    ) -> Vec<Option<i64>> {
+        let mut state = self.lock();
+        if state.after_at.is_none() {
+            state.after_at = Some(fix());
+        }
+        state.after_at.clone().unwrap_or_default()
+    }
+
+    /// The fixed instants, if fixed (a checkpoint holds them).
+    pub(crate) fn fixed_afters(&self) -> Option<Vec<Option<i64>>> {
+        self.lock().after_at.clone()
+    }
+
+    /// A restored Block's fixed instants.
+    pub(crate) fn set_fixed_afters(&self, after_at: Option<Vec<Option<i64>>>) {
+        self.lock().after_at = after_at;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
@@ -258,7 +294,9 @@ impl Turns {
 
     /// Replace (or, with `None`, clear) the wake set.
     pub(crate) fn set_wake(&self, wake: Option<WakeSet>) {
-        self.lock().wake = wake;
+        let mut state = self.lock();
+        state.wake = wake;
+        state.after_at = None;
     }
 
     /// `iso/turn`: `{unit, wake?, woke}`.

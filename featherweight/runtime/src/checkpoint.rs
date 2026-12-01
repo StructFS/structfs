@@ -121,11 +121,9 @@ pub(crate) fn assemble(
         }
         entries.insert(key.clone(), Value::Map(entry));
     }
-    let scheduler = match &info.turnstile {
-        Some(turnstile) => Value::Map(BTreeMap::from([(
-            "rng".to_string(),
-            Value::Unsigned(turnstile.rng()),
-        )])),
+    // Read when the hold was established (`hold::Holds::capture`).
+    let scheduler = match info.scheduler_rng {
+        Some(rng) => Value::Map(BTreeMap::from([("rng".to_string(), Value::Unsigned(rng))])),
         None => Value::Null,
     };
     let mut value = BTreeMap::from([
@@ -174,6 +172,14 @@ impl Tracker {
             }),
             ..Self::default()
         }
+    }
+
+    /// What `written_pages` reported was lost (its bitmap could not be
+    /// read after the call reset the guest's tracking): the next capture
+    /// hashes every page.
+    pub(crate) fn forget(&mut self) {
+        self.last = None;
+        self.staged = None;
     }
 
     /// Settle the previous capture: committed, its image is the last and
@@ -265,20 +271,30 @@ pub(crate) fn capture_pages(
         let Some(name) = name else { continue };
         let reused = !hashed.contains(&page)
             && job.with_guard(|guard| job.archive().select(Kind::Page, &name, guard))?;
-        if !reused {
-            // New, or a reused page someone deleted since: stored again.
-            let content = bytes(page);
-            let name = match hashed.contains(&page) {
-                true => name.clone(),
-                false => {
-                    counts.hashed += 1;
-                    name_of(content)
+        let name = match reused {
+            true => name,
+            false => {
+                // New, or a reused page someone deleted since: hashed and
+                // stored again, under the name its bytes have now.
+                let content = bytes(page);
+                let name = match hashed.contains(&page) {
+                    true => name,
+                    false => {
+                        counts.hashed += 1;
+                        if content.iter().all(|b| *b == 0) {
+                            continue;
+                        }
+                        name_of(content)
+                    }
+                };
+                if job.with_guard(|guard| {
+                    job.archive().put_hashed_page(name.clone(), content, guard)
+                })?? {
+                    counts.stored += 1;
                 }
-            };
-            if job.with_guard(|guard| job.archive().put_hashed_page(name, content, guard))?? {
-                counts.stored += 1;
+                name
             }
-        }
+        };
         pages.insert(page, name);
     }
     let value = Value::Map(BTreeMap::from([
@@ -383,6 +399,10 @@ pub(crate) struct BlockPlan {
     pub(crate) globals: BTreeMap<String, Value>,
     pub(crate) iso: Value,
     pub(crate) wake: Option<Value>,
+    /// The fixed instants of the wake set's time wakes.
+    pub(crate) wake_after: Option<Vec<Option<i64>>>,
+    /// The rest of a split turn's budget.
+    pub(crate) remainder: Option<u64>,
     pub(crate) stamp: Option<u64>,
     pub(crate) turns: u64,
     pub(crate) cursor: Option<u64>,
@@ -396,6 +416,11 @@ pub(crate) struct BlockPlan {
 /// copied them in.
 pub(crate) struct RestorePlan {
     pub(crate) blocks: BTreeMap<String, Arc<BlockPlan>>,
+    /// Every Block's artifact blob (created ones' too), by base key: what
+    /// a restore loads, never the definition's paths.
+    pub(crate) artifacts: BTreeMap<String, String>,
+    /// Every Block's recorded replay key, by base key.
+    pub(crate) replay_keys: BTreeMap<String, Option<String>>,
     pub(crate) archive: Arc<Archive>,
     pub(crate) guard: Mutex<Option<Provisional>>,
     /// Blocks with state that have not yet copied their pages in.
@@ -503,6 +528,19 @@ impl BlockPlan {
             globals: globals.into_iter().collect(),
             iso: map.get("iso").cloned().unwrap_or(Value::Null),
             wake: map.get("wake").cloned().filter(|wake| !wake.is_null()),
+            wake_after: match map.get("wake_after") {
+                Some(Value::Array(instants)) => Some(
+                    instants
+                        .iter()
+                        .map(|at| match at {
+                            Value::Integer(at) => Some(*at),
+                            _ => None,
+                        })
+                        .collect(),
+                ),
+                _ => None,
+            },
+            remainder: number(map.get("remainder")),
             stamp: number(map.get("stamp")),
             turns: number(map.get("turns")).unwrap_or(0),
             cursor: number(
@@ -525,14 +563,36 @@ impl RestorePlan {
         replay: BTreeMap<String, crate::namespace::HostStore>,
     ) -> Result<Self, Error> {
         let mut blocks = BTreeMap::new();
+        let mut artifacts = BTreeMap::new();
+        let mut replay_keys = BTreeMap::new();
         if let Some(Value::Map(entries)) = value.get(&structfs_core_store::path!("blocks")) {
             for (key, entry) in entries {
+                let base = base_key(key).to_string();
+                let artifact = entry
+                    .get(&structfs_core_store::path!("artifact"))
+                    .and_then(Reference::from_value)
+                    .and_then(|link| crate::archive::item_of(&link.path))
+                    .filter(|(kind, _)| *kind == Kind::Blob)
+                    .map(|(_, name)| name)
+                    .ok_or_else(|| {
+                        Error::invalid_argument(format!(
+                            "the checkpoint's block '{key}' names no artifact blob"
+                        ))
+                    })?;
+                artifacts.insert(base.clone(), artifact);
+                let replay_key = match entry.get(&structfs_core_store::path!("replay_key")) {
+                    Some(Value::String(replay_key)) => Some(replay_key.clone()),
+                    _ => None,
+                };
+                replay_keys.insert(base.clone(), replay_key);
                 if let Some(plan) = BlockPlan::from_entry(key, entry)? {
-                    blocks.insert(base_key(key).to_string(), Arc::new(plan));
+                    blocks.insert(base, Arc::new(plan));
                 }
             }
         }
         Ok(Self {
+            artifacts,
+            replay_keys,
             remaining: std::sync::atomic::AtomicUsize::new(blocks.len()),
             blocks,
             archive,
@@ -745,6 +805,66 @@ mod tests {
             &next,
         )
         .unwrap();
+    }
+
+    /// Semantics F9: a page the last capture named, deleted since, is
+    /// stored again under the name its bytes have now — never named in the
+    /// map by a page the store does not hold. F8: a capture whose hint was
+    /// lost hashes every page.
+    #[test]
+    fn a_page_stored_again_is_named_by_its_bytes() {
+        let archive = Archive::new();
+        let mut tracker = Tracker::default();
+        let mut data = memory(&[(0, 1), (1, 1)], 2);
+        let first = CaptureJob::new(&archive);
+        capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &first,
+        )
+        .unwrap();
+        let id = archive.reserve(None).unwrap();
+        first.commit(id, Value::Map(BTreeMap::new())).unwrap();
+        // Page 1 changes; the hint (dishonestly) omits it; its stored copy
+        // is deleted.
+        data[PAGE_SIZE + 9] = 7;
+        for name in archive.names(Kind::Page) {
+            archive.delete(Kind::Page, &name).unwrap();
+        }
+        let second = CaptureJob::new(&archive);
+        let (value, _) = capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &second,
+        )
+        .unwrap();
+        let Some(Value::Map(pages)) = value.get(&structfs_core_store::path!("pages")) else {
+            panic!("{value:?}")
+        };
+        for link in pages.values() {
+            let (_, name) =
+                crate::archive::item_of(&Reference::from_value(link).unwrap().path).unwrap();
+            assert!(
+                archive.get(Kind::Page, &name).is_some(),
+                "{name} not stored"
+            );
+        }
+        // A lost hint: everything is hashed.
+        tracker.forget();
+        let third = CaptureJob::new(&archive);
+        let (_, counts) = capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &third,
+        )
+        .unwrap();
+        assert_eq!(counts.hashed, 2);
     }
 
     #[test]

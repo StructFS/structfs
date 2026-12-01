@@ -4396,6 +4396,20 @@ async fn a_block_finished_by_a_serve_turn_fails_later_calls_at_once() {
     )
     .await
     .unwrap();
+    // A checkpoint asks `p` where it waits for the release (spec 16): it
+    // answers, refusing — it has finished — rather than leaving the
+    // capture waiting on it.
+    let refused = put(
+        &mut mgmt,
+        "instances/outstanding/0/checkpoints",
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("finished")),
+        "{refused}"
+    );
     release(&mut mgmt).await;
     drop(mgmt);
     drop(runtime);

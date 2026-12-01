@@ -265,6 +265,12 @@ impl Turnstile {
         self.lock().rng = rng;
     }
 
+    /// Whether it schedules no Block at all (none enrolled and not yet
+    /// gone): only then is its draw state one restore's to set.
+    pub(crate) fn serves_nothing(&self) -> bool {
+        self.lock().grants.is_empty()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }

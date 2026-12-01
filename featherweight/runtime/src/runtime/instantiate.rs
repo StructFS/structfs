@@ -411,6 +411,7 @@ impl RuntimeInner {
             definition: prepared.resolved.clone(),
             determinism: determinism_value(&self.ctx.determinism),
             turnstile: self.ctx.turnstile().cloned(),
+            scheduler_rng: None,
         });
         self.check_seek_target(scope)?;
         // A pausing seek whose target is a Block of this instance holds the
@@ -563,23 +564,43 @@ impl RuntimeInner {
                 })?;
                 resolved.insert(name.clone(), structfs_core_store::Value::from(artifact));
                 Driver::Native(factory)
-            } else if let Some((crate::archive::Kind::Blob, blob)) = source
-                .archive
-                .as_ref()
-                .and_then(|_| crate::archive::item_of(artifact))
-            {
-                // A restore's artifact, from the checkpoint's blob: exactly
-                // the captured code.
-                let bytes = source
-                    .archive
-                    .as_ref()
-                    .and_then(|archive| archive.get(crate::archive::Kind::Blob, &blob))
+            } else if let (Some(archive), Some(plan)) = (&source.archive, &source.plan) {
+                // A restore: each Block's artifact comes from its blob in
+                // the checkpoint, never from a path (spec 16, *Restoring*);
+                // the definition must name that same blob.
+                let conflict = |message: String| {
+                    RuntimeError::Store(structfs_core_store::Error::conflict(message))
+                };
+                let base = format!("{scope}/{name}");
+                let blob = plan.artifacts.get(&base).ok_or_else(|| {
+                    conflict(format!(
+                        "the checkpoint holds no artifact for block '{base}'"
+                    ))
+                })?;
+                if crate::archive::item_of(artifact)
+                    != Some((crate::archive::Kind::Blob, blob.clone()))
+                {
+                    return Err(conflict(format!(
+                        "the checkpoint's definition names '{artifact}' for block '{base}', \
+                         whose artifact is blobs/{blob}"
+                    )));
+                }
+                let bytes = archive
+                    .get(crate::archive::Kind::Blob, blob)
                     .ok_or_else(|| {
                         RuntimeError::Store(structfs_core_store::Error::not_found(
-                            Path::parse(artifact).unwrap_or_else(|_| path!("blobs")),
+                            Path::from_components(vec!["blobs".to_string(), blob.clone()]),
                         ))
                     })?;
                 let driver = self.load_artifact(artifact, bytes.to_vec())?;
+                // The replay key the checkpoint recorded is the artifact's
+                // (spec 16, *Restoring*, 1).
+                let declared = crate::turn::manifest_replay_key(&driver.manifest()?)
+                    .map_err(RuntimeError::Manifest)?;
+                let recorded = plan.replay_keys.get(&base).cloned().flatten();
+                if recorded != declared {
+                    return Err(RuntimeError::ReplayKeyMismatch { recorded, declared });
+                }
                 resolved.insert(name.clone(), structfs_core_store::Value::from(artifact));
                 let format = wasm_format(&driver.manifest()?, block_def.serialization.as_str())?;
                 Driver::Wasm(driver, format)

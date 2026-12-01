@@ -1046,6 +1046,64 @@ mod tests {
             .unwrap();
     }
 
+    /// Spec 16 (semantics F4): a restore continues the checkpoint's draw
+    /// state only in a scheduler that serves nothing else (a fresh runtime);
+    /// in one that serves other instances it leaves their draws alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_restore_continues_the_draws_only_in_a_scheduler_of_its_own() {
+        use structfs_service::handles::{CancelToken, HandleCx, HandleProtocol, Opened};
+        let (runtime, mut mgmt, dir, _turn) =
+            stopped(crate::Determinism::Simulation { seed: 9 }).await;
+        let taken = put(
+            &mut mgmt,
+            "instances/outstanding/0/checkpoints",
+            Value::Map(BTreeMap::new()),
+        )
+        .await
+        .unwrap();
+        let value = get(&mut mgmt, &taken.to_string()).await.unwrap();
+        let Some(Value::Unsigned(captured)) = value.get(&path!("scheduler/rng")).cloned() else {
+            panic!("no draw state: {value:?}")
+        };
+        let request = Value::Map(BTreeMap::from([(
+            "from".to_string(),
+            Reference::new("checkpoints/0").to_value(),
+        )]));
+        let open = |mgmt: &ManagementStore| {
+            let protocol = mgmt.inner.instances.protocol();
+            protocol.open(HandleCx::new(9, CancelToken::new()), request.clone())
+        };
+        // A fresh runtime, with the checkpoint and its items imported.
+        let fresh = crate::Runtime::new(
+            crate::RuntimeConfig::new(tokio::runtime::Handle::current())
+                .with_determinism(crate::Determinism::Simulation { seed: 9 }),
+        );
+        let other = fresh.management_store(dir.path());
+        for (kind, name) in crate::archive::items_named(&value) {
+            let bytes = mgmt.inner.archive.get(kind, &name).unwrap();
+            other.inner.archive.put(kind, &bytes, None).unwrap();
+        }
+        other.inner.archive.import(value.clone()).unwrap();
+        let initial = fresh.turnstile().unwrap().rng();
+        assert_ne!(initial, captured);
+        let Opened::Handle(fork) = open(&other).await.unwrap() else {
+            panic!("no fork")
+        };
+        assert_eq!(fresh.turnstile().unwrap().rng(), captured);
+        fork.instance().request_shutdown();
+        // The original runtime serves the original instance: its draws stay.
+        let turnstile = runtime.turnstile().unwrap();
+        let before = turnstile.rng();
+        let Opened::Handle(fork) = open(&mgmt).await.unwrap() else {
+            panic!("no fork")
+        };
+        assert_eq!(turnstile.rng(), before);
+        fork.instance().request_shutdown();
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
     /// Spec 16, *The Management Store*: a spawn's instance starts only once
     /// its handle is published, so a Block's first turn can already name
     /// its own instance (`instances/self`).

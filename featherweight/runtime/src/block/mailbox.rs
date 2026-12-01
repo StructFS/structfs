@@ -394,6 +394,17 @@ impl BlockCell {
     }
 
     /// Drain all pending mailbox events without blocking.
+    /// The timer and watch events delivered and not yet read, with the
+    /// timer or watch that posted each (a checkpoint re-arms them, spec 16,
+    /// *What a checkpoint holds*).
+    pub(crate) fn unread_arms(&self) -> Vec<(EventOrigin, BlockEvent)> {
+        self.lock()
+            .queue
+            .iter()
+            .filter_map(|queued| queued.origin.map(|origin| (origin, queued.event.clone())))
+            .collect()
+    }
+
     pub(crate) fn pending_events(&self) -> Vec<BlockEvent> {
         let mut cell = self.lock();
         cell.queue.drain(..).map(|queued| queued.event).collect()

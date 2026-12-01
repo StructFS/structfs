@@ -84,7 +84,15 @@ fn analyse(binary: &[u8]) -> Result<(), Refused> {
             Payload::MemorySection(section) => memories += section.count(),
             Payload::GlobalSection(section) => {
                 for (i, global) in section.into_iter().enumerate() {
-                    if global?.ty.mutable {
+                    let ty = global?.ty;
+                    if ty.mutable && matches!(ty.content_type, wasmparser::ValType::Ref(_)) {
+                        return refuse(format!(
+                            "its mutable global {} holds a reference, which a checkpoint \
+                             cannot capture",
+                            imported_globals + i as u32
+                        ));
+                    }
+                    if ty.mutable {
                         mutable.insert(imported_globals + i as u32);
                     }
                 }
@@ -219,6 +227,10 @@ mod tests {
             (
                 r#"(global $g (mut i32) (i32.const 0))"#,
                 "mutable global 0 is not exported",
+            ),
+            (
+                r#"(global $r (export "r") (mut funcref) (ref.null func))"#,
+                "holds a reference",
             ),
             (
                 r#"(table 1 funcref) (func (table.set 0 (i32.const 0) (ref.null func)))"#,

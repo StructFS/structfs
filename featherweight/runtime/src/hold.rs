@@ -161,6 +161,8 @@ pub(crate) struct InstanceInfo {
     pub(crate) determinism: Value,
     /// The scheduler, under `Simulation`.
     pub(crate) turnstile: Option<Arc<crate::turnstile::Turnstile>>,
+    /// Its draw state when a capture's hold was established.
+    pub(crate) scheduler_rng: Option<u64>,
 }
 
 struct State {
@@ -197,9 +199,15 @@ struct State {
 }
 
 impl State {
+    /// A fork's unaccepted effects hold it too (spec 16, *Restoring*): it
+    /// runs no ordinary turn until they are accepted, whichever other hold
+    /// is released.
     fn held(&self) -> bool {
         !self.shutdown
-            && (self.paused == Paused::Taken || !self.stops.is_empty() || self.actions > 0)
+            && (self.paused == Paused::Taken
+                || !self.stops.is_empty()
+                || self.actions > 0
+                || !self.unaccepted.is_empty())
     }
 
     /// Whether `key` may not start an ordinary turn: the instance is held,
@@ -235,6 +243,12 @@ pub(crate) struct Holds {
     gate: structfs_service::handles::Gate,
     /// Actions are serialized per instance.
     actions: tokio::sync::Mutex<()>,
+    /// Fired by the instance's shutdown: a capture requested from inside
+    /// the instance (which no caller waits on) ends with it.
+    stopping: structfs_service::handles::CancelToken,
+    /// Restored held (`start: held`): its Blocks go live only once the
+    /// instance holds nothing.
+    restored_held: std::sync::atomic::AtomicBool,
     /// The instance's virtual clocks (under `Seeded` and `Simulation`),
     /// which the scheduler's passages of time skip while a hold is
     /// established.
@@ -280,8 +294,43 @@ impl Holds {
             cells: Mutex::new(Vec::new()),
             gate: structfs_service::handles::Gate::new(),
             actions: tokio::sync::Mutex::new(()),
+            stopping: structfs_service::handles::CancelToken::new(),
+            restored_held: std::sync::atomic::AtomicBool::new(false),
             clocks: Mutex::new(Vec::new()),
         })
+    }
+
+    /// A restore with `start: held`: its Blocks go live (their mounts
+    /// reconcile, their timers arm) only once the instance holds nothing.
+    pub(crate) fn set_restored_held(&self) {
+        self.restored_held
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether a restored Block may go live now (spec 16, *Restoring*, 4):
+    /// a fork restored held once its last hold is released; one restored
+    /// running unless its management hold is taken.
+    pub(crate) fn may_go_live(&self) -> bool {
+        let state = self.lock();
+        match self.restored_held.load(std::sync::atomic::Ordering::SeqCst) {
+            true => !state.held(),
+            false => state.shutdown || state.paused == Paused::Released,
+        }
+    }
+
+    /// This Block's capture order, when the hold is established.
+    pub(crate) fn take_capture(&self, key: &str) -> Option<CaptureOrder> {
+        let mut state = self.lock();
+        match state.established() {
+            true => state.captures.remove(key),
+            false => None,
+        }
+    }
+
+    /// Whether a capture order waits for this Block now.
+    pub(crate) fn capture_ready(&self, key: &str) -> bool {
+        let state = self.lock();
+        state.established() && state.captures.contains_key(key)
     }
 
     /// A Block of the instance started with this virtual clock.
@@ -383,12 +432,6 @@ impl Holds {
         );
     }
 
-    /// Whether the management hold is taken or pending.
-    pub(crate) fn paused(&self) -> bool {
-        let state = self.lock();
-        !state.shutdown && state.paused != Paused::Released
-    }
-
     /// Whether the instance holds any hold.
     pub(crate) fn held(&self) -> bool {
         self.lock().held()
@@ -412,12 +455,17 @@ impl Holds {
     /// A shutdown of the instance was requested: it releases every hold
     /// (spec 16), and none is held again.
     pub(crate) fn shut_down(&self) {
-        self.change(|state| {
+        // Orders no Block will take any more are withdrawn: the capture
+        // fails (`conflict`) rather than waiting on them.
+        let withdrawn = self.change(|state| {
             state.shutdown = true;
             state.paused = Paused::Released;
             state.stops.clear();
             state.solo.clear();
+            std::mem::take(&mut state.captures)
         });
+        drop(withdrawn);
+        self.stopping.cancel();
     }
 
     /// How long the instance has stood still (held and established) in all.
@@ -494,8 +542,7 @@ impl Holds {
                 .into_iter()
                 .partition(|(caller, _)| caller == key);
             state.deferred = rest;
-            let mut steps = Vec::new();
-            let mut captures = Vec::new();
+            let mut actions = Vec::new();
             for (_, action) in mine {
                 match action {
                     Deferred::Pause => {
@@ -503,46 +550,48 @@ impl Holds {
                             state.paused = Paused::Taken;
                         }
                     }
-                    Deferred::Step { block, budget } => {
-                        // Its hold is taken now, before any Block reaches
-                        // its gate again; the step runs in its turn among
-                        // the instance's actions.
+                    // Each one's hold is taken now, before any Block reaches
+                    // its gate again; they run among the instance's actions
+                    // in the order they were written.
+                    action => {
                         state.actions += 1;
-                        steps.push((block, budget));
-                    }
-                    Deferred::Capture { spec, id } => {
-                        state.actions += 1;
-                        captures.push((spec, id));
+                        actions.push(action);
                     }
                 }
             }
-            (steps, captures)
+            actions
         });
-        let (deferred, captures) = deferred;
-        for (spec, id) in captures {
-            let holds = self.clone();
-            tokio::spawn(async move {
-                let cancel = structfs_service::handles::CancelToken::new();
-                if let Err(error) = holds.capture(spec, Some(id), true, &cancel).await {
-                    tracing::warn!(id, %error, "a checkpoint requested from inside failed");
-                }
-            });
+        if deferred.is_empty() {
+            return;
         }
-        for (block, budget) in deferred {
-            let holds = self.clone();
-            tokio::spawn(async move {
-                let result = holds.step(&block, budget, true).await;
-                if let Err(error) = &result {
-                    tracing::warn!(block = %block, %error, "a step requested from inside failed");
-                }
-                holds.report_change(|state| {
-                    if let Some(info) = state.blocks.get_mut(&block) {
-                        info.step_pending = false;
-                        info.step_failed = result.err().map(|error| error.to_string());
+        let holds = self.clone();
+        tokio::spawn(async move {
+            for action in deferred {
+                match action {
+                    Deferred::Step { block, budget } => {
+                        let result = holds.step(&block, budget, true).await;
+                        if let Err(error) = &result {
+                            tracing::warn!(block = %block, %error, "a step requested from inside failed");
+                        }
+                        holds.report_change(|state| {
+                            if let Some(info) = state.blocks.get_mut(&block) {
+                                info.step_pending = false;
+                                info.step_failed = result.err().map(|error| error.to_string());
+                            }
+                        });
                     }
-                });
-            });
-        }
+                    Deferred::Capture { spec, id } => {
+                        // No caller waits on it: the instance's shutdown
+                        // ends it.
+                        let cancel = holds.stopping.clone();
+                        if let Err(error) = holds.capture(spec, Some(id), true, &cancel).await {
+                            tracing::warn!(id, %error, "a checkpoint requested from inside failed");
+                        }
+                    }
+                    Deferred::Pause => {}
+                }
+            }
+        });
     }
 
     /// `key` returned `3`: its stop hold — or, in an instance that cannot be
@@ -606,10 +655,10 @@ impl Holds {
         }
     }
 
-    /// `key`'s run ended: it is finished, and a step queued for it, or its
-    /// stop hold, goes with it.
+    /// `key`'s run ended: it is finished, and a step or capture queued for
+    /// it (the capture then fails), or its stop hold, goes with it.
     pub(crate) fn ended(&self, key: &str) {
-        self.change(|state| {
+        let withdrawn = self.change(|state| {
             if let Some(info) = state.blocks.get_mut(key) {
                 info.status = "finished";
                 // It replays nothing any more.
@@ -618,7 +667,9 @@ impl Holds {
             state.steps.remove(key);
             state.stops.remove(key);
             state.solo.remove(key);
+            state.captures.remove(key)
         });
+        drop(withdrawn);
     }
 
     // === The management side ===
@@ -949,8 +1000,11 @@ impl Holds {
     ) -> Result<u64, Error> {
         self.capturable()?;
         self.wait_established(cancel).await?;
+        // Established: no Block ran out from under the check (a shutdown,
+        // a Block that finished meanwhile).
+        self.capturable()?;
         let job = crate::checkpoint::CaptureJob::new(&spec.archive);
-        let (info, blocks) = {
+        let (mut info, blocks) = {
             let state = self.lock();
             let info = state.instance.clone().ok_or_else(|| {
                 Error::conflict("cannot checkpoint: the instance's definition is not known")
@@ -967,8 +1021,15 @@ impl Holds {
                 .collect();
             (info, blocks)
         };
+        // The scheduler's draw state at the boundary, before any other
+        // instance draws on (spec 16, *What a checkpoint holds*).
+        info.scheduler_rng = info.turnstile.as_ref().map(|turnstile| turnstile.rng());
         let mut answers = Vec::new();
-        self.change(|state| {
+        let shut = self.change(|state| {
+            // After a shutdown no Block takes an order: none is posted.
+            if state.shutdown {
+                return true;
+            }
             for (key, _, asked) in &blocks {
                 if *asked {
                     let (reply, answer) = oneshot::channel();
@@ -982,7 +1043,13 @@ impl Holds {
                     answers.push((key.clone(), answer));
                 }
             }
+            false
         });
+        if shut {
+            return Err(Error::conflict(
+                "the instance cannot be held: it is shutting down",
+            ));
+        }
         // Orders no Block took are withdrawn, however this ends.
         let _untaken = Uncaptured(self);
         let mut parts = std::collections::BTreeMap::new();
@@ -1021,12 +1088,13 @@ impl Holds {
     /// A fork restored with `effects` not accepted: releasing its last hold
     /// is `conflict` until they are.
     pub(crate) fn set_unaccepted(&self, effects: BTreeSet<String>, accepted: BTreeSet<String>) {
-        let mut state = self.lock();
-        state.unaccepted = effects
-            .into_iter()
-            .filter(|effect| !accepted.contains(effect))
-            .collect();
-        state.accepted = accepted;
+        self.change(|state| {
+            state.unaccepted = effects
+                .into_iter()
+                .filter(|effect| !accepted.contains(effect))
+                .collect();
+            state.accepted = accepted;
+        });
     }
 
     /// `<inst>/accept`: the mounts accepted.
@@ -1040,26 +1108,24 @@ impl Holds {
         )
     }
 
-    /// `write <inst>/accept [mount, …]`: accept these too.
+    /// `write <inst>/accept [mount, …]`: accept these too. Once none is
+    /// left unaccepted, the fork runs as soon as nothing else holds it.
     pub(crate) fn accept(&self, mounts: Vec<String>) {
-        let mut state = self.lock();
-        for mount in mounts {
-            state.unaccepted.remove(&mount);
-            state.accepted.insert(mount);
-        }
+        self.change(|state| {
+            for mount in mounts {
+                state.unaccepted.remove(&mount);
+                state.accepted.insert(mount);
+            }
+        });
     }
 
-    /// Whether releasing the management hold would release the last hold
-    /// of a fork whose effects are not all accepted: the first such mount.
+    /// A fork's effect not yet accepted, if any: while one is, `paused
+    /// false` is refused (the fork stays held whatever else is released).
     fn unaccepted_release(&self) -> Option<String> {
         let state = self.lock();
-        let last = state.paused != Paused::Released
-            && state.stops.is_empty()
-            && state.actions == 0
-            && !state.shutdown;
-        match last {
-            true => state.unaccepted.iter().next().cloned(),
-            false => None,
+        match state.shutdown {
+            true => None,
+            false => state.unaccepted.iter().next().cloned(),
         }
     }
 }
@@ -1315,5 +1381,116 @@ mod tests {
         assert!(stood >= Duration::from_millis(20), "{stood:?}");
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert_eq!(holds.stopped_for(), stood);
+    }
+
+    fn capture_spec() -> CaptureSpec {
+        CaptureSpec {
+            archive: crate::archive::Archive::new(),
+            from: 0,
+            label: None,
+        }
+    }
+
+    fn info() -> InstanceInfo {
+        InstanceInfo {
+            definition: Value::Map(BTreeMap::new()),
+            determinism: Value::Null,
+            turnstile: None,
+            scheduler_rng: None,
+        }
+    }
+
+    /// Spec 16 (semantics F2): a capture's order is withdrawn when its Block
+    /// ends or the instance shuts down, so the capture fails `conflict`
+    /// instead of waiting forever on a Block that will never answer.
+    #[tokio::test]
+    async fn a_capture_fails_when_its_block_ends_or_its_instance_shuts_down() {
+        for end in [true, false] {
+            let (holds, _cells) = instance(&[("a", true)]);
+            holds.set_instance(info());
+            holds.report("a", Some("running"), None, 1, None);
+            let capturing = {
+                let holds = holds.clone();
+                tokio::spawn(async move {
+                    let cancel = structfs_service::handles::CancelToken::new();
+                    holds.request_checkpoint(capture_spec(), &cancel).await
+                })
+            };
+            while !holds.lock().captures.contains_key("a") {
+                tokio::task::yield_now().await;
+            }
+            match end {
+                true => holds.ended("a"),
+                false => holds.shut_down(),
+            }
+            let result = tokio::time::timeout(Duration::from_secs(5), capturing)
+                .await
+                .expect("the capture wedged")
+                .unwrap();
+            assert!(matches!(result, Err(Error::Conflict { .. })), "{result:?}");
+        }
+    }
+
+    /// Spec 16 (semantics F2, F15): checkpoints and steps requested from
+    /// inside a turn run in the order they were written, and a capture no
+    /// caller waits on fails (its pending checkpoint too) when the instance
+    /// shuts down before it could be taken.
+    #[tokio::test]
+    async fn deferred_actions_run_in_order_and_end_with_the_instance() {
+        let (holds, _cells) = instance(&[("a", true), ("b", true)]);
+        holds.set_instance(info());
+        holds.report("a", Some("running"), None, 1, None);
+        holds.report("b", Some("running"), None, 1, None);
+        let spec = capture_spec();
+        let archive = spec.archive.clone();
+        // `b` is mid-turn: nothing can be established.
+        assert!(matches!(holds.gate("b", Vec::new), Gate::Run));
+        let cancel = structfs_service::handles::CancelToken::new();
+        let id = in_turn_of(
+            holds.clone(),
+            "a".to_string(),
+            holds.request_checkpoint(spec, &cancel),
+        )
+        .await
+        .unwrap();
+        holds.turn_returned("a", false);
+        holds.shut_down();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while archive
+            .checkpoint(id)
+            .and_then(|value| value.get(&structfs_core_store::path!("failed")).cloned())
+            .is_none()
+        {
+            assert!(tokio::time::Instant::now() < deadline, "never failed");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // A step written before a checkpoint runs before it.
+        let (holds, _cells) = instance(&[("a", true)]);
+        holds.set_instance(info());
+        holds.report("a", Some("running"), None, 1, None);
+        let cancel = structfs_service::handles::CancelToken::new();
+        in_turn_of(holds.clone(), "a".to_string(), async {
+            holds.request_step("a", 1).await.unwrap();
+            holds
+                .request_checkpoint(capture_spec(), &cancel)
+                .await
+                .unwrap();
+        })
+        .await;
+        holds.turn_returned("a", false);
+        loop {
+            match holds.gate("a", Vec::new) {
+                Gate::Step(order) => {
+                    order.answer(Ok(()));
+                    break;
+                }
+                Gate::Capture(_) => panic!("the checkpoint ran before the step"),
+                Gate::Run => holds.turn_returned("a", true),
+                _ => {}
+            }
+            tokio::task::yield_now().await;
+        }
+        holds.shut_down();
     }
 }
