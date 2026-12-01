@@ -87,7 +87,8 @@ subcommand: `--record DIR [--record-effects]`, `--replay DIR`, `--seek DIR
 [--at SEQ | --at BLOCK@N [--pause]]` (transcripts; `--record-effects`
 keeps effect payloads for inspection; `BLOCK@N` seeks a turn-driven
 block, by its transcript key, to stamp N of its own unit, and `--pause`
-holds it there until the run is stopped), `--seed N` or `--sim N`
+holds its instance there until the run is stopped: `fw` mounts no
+management store, so nothing else can release it), `--seed N` or `--sim N`
 (determinism), and `--session FILE`
 (the forensic session log), plus the grants below and `--memory-limit
 BYTES` (each wasm block's linear-memory limit; `512M`, `4G` accepted). A

@@ -31,8 +31,11 @@ marks changes that need caller edits or change observable behaviour.
   Request left unanswered by it fails `conflict` at once. A hold-taking
   write from a turn of the same instance answers at once and takes effect
   when the caller's turn returns. A run-driven Block makes its instance
-  unholdable (`conflict`). A pausing seek (`--pause`) takes the
-  management hold and hands off when it is released. `ManagementStore::
+  unholdable (`conflict`); there a `stopped` Block stops alone, as
+  before. A pausing seek holds its instance from instantiation (the other
+  Blocks round their horizons up to their next turned line) and hands off
+  when the hold is released; `fw` mounts no management store, so there
+  only stopping the run releases it. Shutdown releases every hold. `ManagementStore::
   with_imports` offers host imports to spawned definitions, and
   `ManagementStore::host_store` wires the store into its own instances.
   The `turn-counter` fixture takes a first breakpoint as `args[2]`, and a
