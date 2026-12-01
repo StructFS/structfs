@@ -239,11 +239,34 @@ pub struct Cascade<L> {
 /// keep it at a path in a store with [`Cascade::persisted`]. As a value it
 /// has a stable encoding: [`Layer::to_value`].
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "LayerShape")]
 pub struct Layer {
     root: Option<LayerNode>,
 }
 
+/// [`Layer`]'s serde shape, checked on the way in.
+#[derive(serde::Deserialize)]
+struct LayerShape {
+    root: Option<LayerNode>,
+}
+
+impl TryFrom<LayerShape> for Layer {
+    type Error = Error;
+
+    fn try_from(shape: LayerShape) -> Result<Self, Error> {
+        let layer = Layer { root: shape.root };
+        layer.check()?;
+        Ok(layer)
+    }
+}
+
 /// One node of a [`Layer`].
+///
+/// A cascade only makes these shapes, and decoding a layer
+/// ([`Layer::from_value`] or serde) refuses others: a `Set` never holds a
+/// mergeable map (that is an opaque map), an opaque map holds no
+/// transparent map or `Whiteouts`, and `Whiteouts` hold only `Delete`s and
+/// `Whiteouts`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerNode {
@@ -468,6 +491,41 @@ impl LayerNode {
         }
     }
 
+    /// Refuse shapes no cascade makes; `at` is the keys walked so far.
+    fn check(&self, at: &mut Vec<String>) -> Result<(), Error> {
+        let refuse = |at: &[String], what: &str| {
+            Err(Error::invalid_argument(format!(
+                "not a Cascade layer: {what} at /{}",
+                at.join("/")
+            )))
+        };
+        let children = match self {
+            LayerNode::Set(Value::Map(map)) if mergeable(map) => {
+                return refuse(at, "a set holds a map");
+            }
+            LayerNode::Set(_) | LayerNode::Delete => return Ok(()),
+            LayerNode::Map { children, .. } | LayerNode::Whiteouts(children) => children,
+        };
+        for (key, child) in children {
+            at.push(key.clone());
+            match (self, child) {
+                (LayerNode::Whiteouts(_), LayerNode::Delete | LayerNode::Whiteouts(_)) => {}
+                (LayerNode::Whiteouts(_), _) => {
+                    return refuse(at, "whiteouts hold something other than deletes");
+                }
+                (LayerNode::Map { opaque: true, .. }, child)
+                    if child.transparent_children().is_some() =>
+                {
+                    return refuse(at, "an opaque map holds a transparent map or whiteouts");
+                }
+                _ => {}
+            }
+            child.check(at)?;
+            at.pop();
+        }
+        Ok(())
+    }
+
     /// The children of a node reads merge into the lower store (a
     /// transparent map or `Whiteouts`).
     fn transparent_children(&self) -> Option<&Children> {
@@ -602,14 +660,28 @@ impl Layer {
     }
 
     /// Decode [`to_value`](Self::to_value)'s encoding. `Null` is an empty
-    /// layer; anything that is not the encoding is `InvalidArgument`.
+    /// layer; anything that is not the encoding, or a node shape no cascade
+    /// makes (see [`LayerNode`]: a `Whiteouts` holding anything but
+    /// `Delete`s and `Whiteouts`, a `Set` holding a mergeable map, an
+    /// opaque map holding a transparent map or `Whiteouts`), is
+    /// `InvalidArgument`. Serde deserialisation checks the same shapes.
     pub fn from_value(value: &Value) -> Result<Self, Error> {
-        Ok(Self {
+        let layer = Self {
             root: match value {
                 Value::Null => None,
                 node => Some(LayerNode::decode(node, &mut Vec::new())?),
             },
-        })
+        };
+        layer.check()?;
+        Ok(layer)
+    }
+
+    /// Refuse node shapes no cascade makes.
+    fn check(&self) -> Result<(), Error> {
+        match &self.root {
+            None => Ok(()),
+            Some(root) => root.check(&mut Vec::new()),
+        }
     }
 
     /// The layer squashed onto `lower`, a snapshot of the lower store's
@@ -673,7 +745,6 @@ impl Layer {
 
     /// Remove the node at `at` and any transparent maps that leaves empty.
     /// Descends only through maps.
-
     fn remove(&mut self, at: &Path) -> bool {
         if at.is_empty() {
             return self.root.take().is_some();
@@ -2639,6 +2710,56 @@ mod tests {
             Cascade::persisted(defaults(), store.clone(), at),
             Err(Error::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn decoded_layers_keep_the_node_invariants() {
+        let node = |tag: &str, body: Value| map_of(&[(tag, body)]);
+        let set = |value: Value| node("set", value);
+        let map = |opaque: bool, children: Value| {
+            node(
+                "map",
+                map_of(&[("opaque", Value::Bool(opaque)), ("children", children)]),
+            )
+        };
+        let bad = [
+            // Whiteouts holding something that shows.
+            node("whiteouts", map_of(&[("a", set(Value::from(1i64)))])),
+            node("whiteouts", map_of(&[("a", map(false, map_of(&[])))])),
+            // A set holding a mergeable map.
+            map(
+                false,
+                map_of(&[("a", set(map_of(&[("x", Value::from(1i64))])))]),
+            ),
+            // An opaque map holding a transparent map or whiteouts.
+            map(true, map_of(&[("a", map(false, map_of(&[])))])),
+            map(true, map_of(&[("a", node("whiteouts", map_of(&[])))])),
+        ];
+        for value in bad {
+            let decoded = Layer::from_value(&value);
+            assert!(
+                matches!(decoded, Err(Error::InvalidArgument { .. })),
+                "{value:?}: {decoded:?}"
+            );
+            // Serde refuses the same shapes, well-formed as they are.
+            let node = LayerNode::decode(&value, &mut Vec::new()).unwrap();
+            let json = serde_json::json!({ "root": node });
+            let deserialized = serde_json::from_value::<Layer>(json.clone());
+            let message = deserialized.unwrap_err().to_string();
+            assert!(message.contains("not a Cascade layer"), "{json}: {message}");
+        }
+        // The shapes a cascade makes pass both ways.
+        let good = [
+            node("whiteouts", map_of(&[("a", Value::from("delete"))])),
+            map(true, map_of(&[("a", set(Value::from(vec![1i64])))])),
+            map(false, map_of(&[("a", set(Reference::new("x").to_value()))])),
+        ];
+        for value in good {
+            let layer = Layer::from_value(&value).unwrap();
+            assert_eq!(round_trip(&layer), layer);
+            let json = serde_json::json!({ "root": layer.root() });
+            assert_eq!(serde_json::from_value::<Layer>(json).unwrap(), layer);
+        }
     }
 
     #[test]
