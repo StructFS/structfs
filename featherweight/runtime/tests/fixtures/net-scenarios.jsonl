@@ -27,7 +27,7 @@
 {"answer":{"found":"[\"structfs-value\",1,[\"string\",\"reset\"]]"},"op":"read","path":"tcp/conns/1/state","view":"b"}
 {"answer":{"failed":{"kind":"conflict","message":"connection reset"}},"op":"read","path":"tcp/conns/1/rx/10","view":"b"}
 {"answer":{"failed":{"kind":"conflict","message":"the peer closed the connection"}},"op":"write","path":"tcp/conns/1/tx","view":"b"}
-{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[[\"0\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"peer_closed\"]]]]],[\"1\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"reset\"]]]]]]]],[\"listeners\",[\"map\",[]]]]]]"},"op":"read","path":"tcp/ready","view":"b"}
+{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[[\"1\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"reset\"]]]]]]]],[\"listeners\",[\"map\",[]]]]]]"},"op":"read","path":"tcp/ready","view":"b"}
 {"answer":{"wrote":"tcp/listeners/2"},"op":"write","path":"tcp/listen","view":"a"}
 {"answer":{"wrote":"tcp/conns/2"},"op":"write","path":"tcp/connect","view":"b"}
 {"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"path\",[\"string\",\"tcp/conns/1\"]],[\"type\",[\"map\",[[\"name\",[\"string\",\"connection\"]]]]]]]]"},"op":"read","path":"tcp/listeners/2/accept","view":"a"}

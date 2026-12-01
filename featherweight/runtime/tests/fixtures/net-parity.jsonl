@@ -174,6 +174,15 @@
 {"answer":{"found":"[\"structfs-value\",1,[\"string\",\"closed\"]]"},"op":"read","path":"tcp/conns/0/state","view":"web"}
 {"answer":{"found":"[\"structfs-value\",1,[\"bytes\",\"\"]]"},"op":"read","path":"tcp/conns/0/rx/10","view":"web"}
 {"answer":{"found":"[\"structfs-value\",1,[\"string\",\"closed\"]]"},"op":"read","path":"tcp/conns/0/state","view":"web"}
+{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[]]],[\"listeners\",[\"map\",[]]]]]]"},"op":"read","path":"tcp/ready","view":"web"}
+{"answer":{"found":"[\"structfs-value\",1,[\"bytes\",\"\"]]"},"op":"read","path":"tcp/conns/0/rx/10","view":"web"}
+{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[]]],[\"listeners\",[\"map\",[]]]]]]"},"op":"read","path":"tcp/ready","view":"web"}
+{"answer":"pending","op":"read","path":"tcp/ready/wait","view":"web"}
+{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"interest\",[\"string\",\"read\"]],[\"local\",[\"string\",\"web:49152\"]],[\"options\",[\"map\",[[\"keepalive\",[\"bool\",false]],[\"linger\",[\"null\"]],[\"nodelay\",[\"bool\",false]],[\"rcvbuf\",[\"int\",\"65536\"]],[\"sndbuf\",[\"int\",\"65536\"]]]]],[\"readable\",[\"int\",\"0\"]],[\"remote\",[\"string\",\"db:5432\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"closed\"]]]]]"},"op":"read","path":"tcp/conns/0/ready/read","view":"web"}
+{"answer":{"wrote":"tcp/conns/0/interest"},"op":"write","path":"tcp/conns/0/interest","view":"web"}
+{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[[\"0\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"closed\"]]]]]]]],[\"listeners\",[\"map\",[]]]]]]"},"op":"read","path":"tcp/ready","view":"web"}
+{"answer":{"wrote":"tcp/conns/0/interest"},"op":"write","path":"tcp/conns/0/interest","view":"web"}
+{"answer":"pending","op":"read","path":"tcp/ready/wait","view":"web"}
 {"answer":{"wrote":"tcp/conns/0"},"op":"write","path":"tcp/conns/0","view":"db"}
 {"answer":{"failed":{"kind":"not_found","message":"","path":"tcp/conns/0"}},"op":"write","path":"tcp/conns/0","view":"db"}
 {"answer":"absent","op":"read","path":"tcp/conns/0","view":"db"}
@@ -190,7 +199,7 @@
 {"answer":{"failed":{"kind":"conflict","message":"connection failed: refused"}},"op":"read","path":"tcp/conns/1/rx/1","view":"web"}
 {"answer":{"failed":{"kind":"conflict","message":"connection failed: refused"}},"op":"write","path":"tcp/conns/1/tx","view":"web"}
 {"answer":{"failed":{"kind":"conflict","message":"connection failed: refused"}},"op":"write","path":"tcp/conns/1/shutdown","view":"web"}
-{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[[\"0\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"closed\"]]]]],[\"1\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"failed\"]]]]]]]],[\"listeners\",[\"map\",[]]]]]]"},"op":"read","path":"tcp/ready","view":"web"}
+{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[[\"1\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"failed\"]]]]]]]],[\"listeners\",[\"map\",[]]]]]]"},"op":"read","path":"tcp/ready","view":"web"}
 {"answer":{"wrote":"tcp/conns/1"},"op":"write","path":"tcp/conns/1","view":"web"}
 {"answer":{"wrote":"tcp/conns/2"},"op":"write","path":"tcp/connect","view":"web"}
 {"answer":{"found":"[\"structfs-value\",1,[\"string\",\"unreachable\"]]"},"op":"read","path":"tcp/conns/2/reason","view":"web"}
@@ -245,7 +254,7 @@
 {"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"local\",[\"string\",\"0.0.0.0:80\"]],[\"pending\",[\"int\",\"2\"]],[\"published\",[\"bool\",false]],[\"state\",[\"string\",\"listening\"]]]]]"},"op":"read","path":"tcp/listeners/0","view":"web"}
 {"answer":{"failed":{"kind":"resource_limit","message":"buffer budget of 600000 bytes exhausted"}},"op":"read","path":"tcp/listeners/0/accept","view":"web"}
 {"answer":"absent","op":"read","path":"tcp/conns/12","view":"web"}
-{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[[\"0\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"closed\"]]]]],[\"10\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"failed\"]]]]],[\"8\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"16\"]],[\"state\",[\"string\",\"open\"]]]]],[\"9\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"16\"]],[\"state\",[\"string\",\"open\"]]]]]]]],[\"listeners\",[\"map\",[[\"0\",[\"map\",[[\"pending\",[\"int\",\"2\"]],[\"state\",[\"string\",\"listening\"]]]]]]]]]]]"},"op":"read","path":"tcp/ready","view":"web"}
+{"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[[\"10\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"failed\"]]]]],[\"8\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"16\"]],[\"state\",[\"string\",\"open\"]]]]],[\"9\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"16\"]],[\"state\",[\"string\",\"open\"]]]]]]]],[\"listeners\",[\"map\",[[\"0\",[\"map\",[[\"pending\",[\"int\",\"2\"]],[\"state\",[\"string\",\"listening\"]]]]]]]]]]]"},"op":"read","path":"tcp/ready","view":"web"}
 {"answer":{"wrote":"udp/sockets/0"},"op":"write","path":"udp/bind","view":"db"}
 {"answer":{"failed":{"kind":"conflict","message":"udp port 53 is taken"}},"op":"write","path":"udp/bind","view":"db"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"'nowhere' is not a local address"}},"op":"write","path":"udp/bind","view":"db"}

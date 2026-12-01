@@ -267,10 +267,13 @@
 //!   one is done.
 //! - **The aggregate lenses** (`tcp/ready`, `udp/ready`) list, without
 //!   parking, the handles a single-threaded guest has something to do
-//!   with: a connection when its `interest` is met — `read`: bytes, EOF, a
-//!   reset or a failure; `write`: room or a closed transmit (or a failure
-//!   or reset); `both`; `none`: never — as its `ready/{read,write,both}`
-//!   would answer now; a listener with an accept pending; a socket with a
+//!   with: a connection when its `interest` is met — `read`: bytes, an EOF
+//!   not yet read, a reset or a failure; `write`: room or a closed
+//!   transmit (or a failure or reset); `both`; `none`: never — as its
+//!   `ready/{read,write,both}` would answer now, but for an EOF the guest
+//!   has read (once an `rx` answered EOF the read side is not listed
+//!   again, so a guest that read it and waits parks; the write side still
+//!   counts, per the interest); a listener with an accept pending; a socket with a
 //!   datagram; and, through [`Resume`], every `reset` or `lost` handle.
 //!   Entries are inline (`{state, readable, room}`, `{state, pending}`,
 //!   `{pending}`), so the guest learns what to do in one read; each reads

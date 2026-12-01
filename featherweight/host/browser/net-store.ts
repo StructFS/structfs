@@ -1167,6 +1167,8 @@ export class Conn {
   private interest: Interest = "write";
   /// Whether the guest wrote the interest.
   private explicit = false;
+  /// Whether an `rx` answered EOF: the lens lists the read side no more.
+  private eofRead = false;
   inbound = false;
   private mark: Mark | undefined;
   /// The connection's own gate: its `ready/*` park here; its stream's
@@ -1213,11 +1215,12 @@ export class Conn {
     if (before !== this.interest) this.changed();
   }
 
-  /// `(state, readable, room)` when the interest is met.
+  /// `(state, readable, room)` when the interest is met (`Conn::met`): an
+  /// EOF the guest has read lists the read side no more.
   private met(): [string, number, number] | undefined {
-    const read = this.interest === "read" || this.interest === "both";
+    const wantRead = this.interest === "read" || this.interest === "both";
     const write = this.interest === "write" || this.interest === "both";
-    if (!read && !write) return undefined;
+    if (!wantRead && !write) return undefined;
     switch (this.phase.name) {
       case "connecting":
         return undefined;
@@ -1225,8 +1228,11 @@ export class Conn {
         return ["failed", 0, 0];
       case "open": {
         const r = this.phase.stream.readiness();
+        const read = wantRead && !this.eofRead;
         const ok =
-          r.closed || (read && (r.readable > 0 || r.eof)) || (write && (r.writable > 0 || r.writeClosed));
+          r.reset ||
+          (read && (r.readable > 0 || r.eof || r.closed)) ||
+          (write && (r.writable > 0 || r.writeClosed || r.closed));
         return ok ? [openState(r, this.shut), r.readable, r.writable] : undefined;
       }
     }
@@ -1313,11 +1319,17 @@ export class Conn {
     this.useIt();
     const stream = this.stream();
     if (stream === undefined) return undefined;
+    let bytes: Uint8Array | undefined;
     try {
-      return stream.tryRead(max);
+      bytes = stream.tryRead(max);
     } catch {
       throw conflict("connection reset");
     }
+    if (bytes !== undefined && bytes.length === 0 && !this.eofRead) {
+      this.eofRead = true;
+      this.mark?.changed();
+    }
+    return bytes;
   }
 
   tx(bytes: Uint8Array): void {

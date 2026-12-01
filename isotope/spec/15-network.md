@@ -92,16 +92,22 @@ handle's node is the connection's state, and Null closes gracefully.
 - **One wait for all.** `tcp/ready` and `udp/ready` are the aggregate
   readiness lenses, the profile's `epoll_wait`: one read, never parking,
   lists every handle with something to do, its entry inline — a
-  connection whose `interest` is met (`read`: bytes, EOF, a reset or a
-  failure; `write`: room or a closed transmit, a reset or a failure;
-  `both`: either; `none`: never — as its `ready/{read,write,both}` would
-  answer now), a listener with an accept pending, a socket with a
+  connection whose `interest` is met (`read`: bytes, an EOF not yet
+  read, a reset or a failure; `write`: room or a closed transmit, a
+  reset or a failure; `both`: either; `none`: never — as its
+  `ready/{read,write,both}` would answer now, but for an EOF the Block
+  has read), a listener with an accept pending, a socket with a
   datagram, and every handle a seek left `reset` or `lost`. UDP write
   readiness stays per socket. `*/ready/wait` parks until the lens lists
   something, so one watch serves a whole server. The lenses are
   level-triggered: a handle stays listed until it has nothing to do, so
   a Block that cannot act on one (an echo with no room to send what it
-  read) writes its `interest` — `epoll_ctl` as a write. An accepted
+  read) writes its `interest` — `epoll_ctl` as a write. An EOF is
+  something to do once: after an `rx` answered it (empty), the
+  connection is no longer listed for reading — its write side still
+  counts, per its `interest` — so a Block that read EOF and waits on
+  `tcp/ready/wait` parks rather than returning at once. Its own
+  `ready/read` still answers at EOF. An accepted
   connection's interest starts `read`; a connecting one's is `write`
   until it is first used once open (`rx`, `tx`, `shutdown` — a use while
   it still connects leaves it `write`), then `read`, unless the Block set

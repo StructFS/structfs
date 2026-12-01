@@ -4,6 +4,20 @@
 
 ### Changed
 
+#### net: a read EOF leaves the readiness lens
+
+- **A connection whose EOF the guest has read is no longer listed for
+  reading by `tcp/ready`.** The level-triggered lens listed a connection
+  for as long as it had something to read, its EOF included, so after a
+  guest read EOF every `tcp/ready/wait` returned at once until it wrote
+  `interest: "none"` — a busy loop by default. Now, once an `rx` answers
+  EOF (empty), the read side lists nothing more; the write side still
+  counts per the `interest`, writing `interest` works as before, and the
+  connection's own `ready/read` still answers at EOF. Every provider (and
+  the browser host's port) follows; `conformance::check_network`
+  certifies that a guest that read EOF and waits on `tcp/ready/wait`
+  parks. Spec 15 and the parity fixtures are updated.
+
 #### net: reads outside the profile are refused
 
 - **Breaking — a read of a path the `structfs.network` profile does not

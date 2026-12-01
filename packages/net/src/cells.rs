@@ -479,6 +479,9 @@ struct ConnState {
     /// Whether the guest wrote the interest; until it does, a connecting
     /// connection's is `write`, and `read` once it is first used.
     explicit: bool,
+    /// Whether an `rx` answered EOF (empty): the read side has nothing
+    /// more to say, so the aggregate lens no longer lists it for reading.
+    eof_read: bool,
 }
 
 impl ConnState {
@@ -545,6 +548,7 @@ impl Conn {
                 control: None,
                 interest: Interest::Write,
                 explicit: false,
+                eof_read: false,
             }),
             gate: Gate::new(),
             observer: Observer::default(),
@@ -633,9 +637,12 @@ impl Conn {
 
     /// The aggregate lens entry `{state, readable, room}`, when the
     /// connection's interest is met — as its `ready/{read,write,both}`
-    /// would answer now: read for bytes, EOF or an end; write for room or
-    /// a closed transmit; either for a failure or a reset. A connection
-    /// still connecting, or with interest `none`, has none.
+    /// would answer now, but for an EOF the guest has read: read for
+    /// bytes, or an EOF or end not yet read; write for room, a closed
+    /// transmit or an end; either for a failure or a reset. Once an `rx`
+    /// answered EOF the read side lists nothing more, so a guest that read
+    /// it and waits parks. A connection still connecting, or with interest
+    /// `none`, has none.
     pub fn entry(&self) -> Option<Value> {
         self.met()
             .map(|(state, readable, room)| conn_entry(state, readable, room))
@@ -659,9 +666,10 @@ impl Conn {
             Phase::Failed(_) => Some(("failed", 0, 0)),
             Phase::Open(stream) => {
                 let r = stream.readiness();
-                let met = r.closed
-                    || (read && (r.readable_bytes > 0 || r.eof))
-                    || (write && (r.writable_bytes > 0 || r.write_closed));
+                let read = read && !state.eof_read;
+                let met = r.reset
+                    || (read && (r.readable_bytes > 0 || r.eof || r.closed))
+                    || (write && (r.writable_bytes > 0 || r.write_closed || r.closed));
                 met.then(|| {
                     (
                         open_state(&r, state.shut),
@@ -781,6 +789,11 @@ impl Conn {
             .map_err(|_| Error::conflict("connection reset"))?;
         if let Some(bytes) = &read {
             self.traffic.received(bytes.len());
+            if bytes.is_empty() && !std::mem::replace(&mut lock(&self.state).eof_read, true) {
+                // The guest has seen EOF: the lens stops listing it for
+                // reading once it examines it again.
+                self.observer.notify();
+            }
         }
         Ok(read)
     }

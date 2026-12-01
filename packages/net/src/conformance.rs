@@ -30,7 +30,8 @@
 //! - nothing parks outside `ready`, and a `tcp/connect` answers on its
 //!   first poll;
 //! - the aggregate lenses (`tcp/ready`, `udp/ready`): exactly the handles
-//!   with something to do, connections by their `interest`; `*/ready/wait`
+//!   with something to do, connections by their `interest` (an EOF until
+//!   it is read, then not for reading: a wait parks); `*/ready/wait`
 //!   parks until they list something;
 //! - the connect state machine (`connecting` → `open`, `failed` with reason
 //!   `refused`), data in both directions, half-close and EOF, graceful
@@ -1029,6 +1030,37 @@ where
         "peer_closed",
         "EOF is listed: {eof:?}"
     );
+    // Once the guest has read EOF it is not listed for reading again, so a
+    // guest that reads EOF and waits parks rather than spinning; its own
+    // `ready/read` still answers, and its write side still counts.
+    expect_eof(&mut s, &accepted).await;
+    assert!(
+        read(&mut s, &format!("tcp/ready/conns/{}", &accepted[2]))
+            .await
+            .is_none(),
+        "EOF read, {accepted} has nothing to read"
+    );
+    assert_parks(&mut s, "tcp/ready/wait", "once EOF was read");
+    assert!(
+        read(&mut s, &format!("{accepted}/ready/read"))
+            .await
+            .is_some(),
+        "{accepted}/ready/read answers at EOF"
+    );
+    must_write(
+        &mut s,
+        &format!("{accepted}/interest"),
+        Value::from("write"),
+    )
+    .await;
+    assert!(
+        read(&mut s, &format!("tcp/ready/conns/{}", &accepted[2]))
+            .await
+            .is_some(),
+        "EOF read, {accepted}'s write side still counts"
+    );
+    must_write(&mut s, &format!("{accepted}/interest"), Value::from("read")).await;
+    assert_parks(&mut s, "tcp/ready/wait", "once EOF was read");
     close(&mut s, &accepted).await;
     close(&mut s, &listener).await;
 

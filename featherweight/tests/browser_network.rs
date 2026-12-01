@@ -399,6 +399,17 @@ const OPS: &[Op] = &[
     r("web", "tcp/conns/0/state"),
     r("web", "tcp/conns/0/rx/10"),
     r("web", "tcp/conns/0/state"),
+    // EOF read: the lens lists the read side no more; the write side
+    // still counts, per the interest.
+    r("web", "tcp/ready"),
+    r("web", "tcp/conns/0/rx/10"),
+    r("web", "tcp/ready"),
+    r("web", "tcp/ready/wait"),
+    r("web", "tcp/conns/0/ready/read"),
+    w("web", "tcp/conns/0/interest", r#""both""#),
+    r("web", "tcp/ready"),
+    w("web", "tcp/conns/0/interest", r#""read""#),
+    r("web", "tcp/ready/wait"),
     w("db", "tcp/conns/0", "null"),
     w("db", "tcp/conns/0", "5"),
     r("db", "tcp/conns/0"),
