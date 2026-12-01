@@ -846,8 +846,11 @@ impl Namespace {
                 .cloned()
                 .filter(|(holds, _)| holds.can_hold())
             {
-                Some((holds, _)) => {
+                Some((holds, key)) => {
                     tracing::info!(block = %self.cell.name, "seek landed; held until released");
+                    // Landed: it replays nothing more, so it does not stand
+                    // in the way of a `paused true` while it waits.
+                    holds.set_replaying(&key, false);
                     let cell = self.cell.clone();
                     self.wait_hold(Arc::new(move || cell.shutdown_requested() || !holds.held()))
                         .await?;

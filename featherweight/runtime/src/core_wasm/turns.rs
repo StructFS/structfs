@@ -255,6 +255,10 @@ impl CoreWasmBlock {
                     (budget, woke, kind)
                 }
                 NextTurn::Live => {
+                    // Live from here (a seek may just have handed off).
+                    if let Some((holds, key)) = &hold {
+                        holds.set_replaying(key, false);
+                    }
                     if finished {
                         self.until_released(store, &hold).await?;
                         return Ok(0);

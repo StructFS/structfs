@@ -3767,6 +3767,17 @@ async fn a_pausing_seek_holds_its_instance_until_released() {
             let p = get(&mut mgmt, &block_at("held/p", "turn")).await.unwrap();
             assert_eq!(stamp_of(&p), boundary, "another Block ran a live turn");
         }
+        if !mixed {
+            // Landed, the target replays nothing more: pausing again is
+            // accepted (and changes nothing).
+            put(
+                &mut mgmt,
+                "instances/outstanding/0/paused",
+                serde_json::json!(true),
+            )
+            .await
+            .expect("a landed seek's instance can be paused");
+        }
         // The release through the store.
         put(
             &mut mgmt,
@@ -4502,4 +4513,138 @@ async fn a_pausing_seek_that_cannot_land_stays_paused() {
     .unwrap();
     turn_when(&mut mgmt, "held/p", |t| stamp_of(t) > boundary).await;
     release(&mut mgmt).await;
+}
+
+// === Review round 3 ===
+
+/// Spec 16, *Holds*: once a seek has handed off, its instance can be
+/// paused, although a lazy Block nothing called never ran (and so never
+/// replayed) and another Block finished inside its replayed prefix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seeks_instance_can_be_paused_after_its_hand_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let wat = wat::parse_str(counter_wat()).unwrap();
+    for name in ["c", "f", "l"] {
+        std::fs::write(dir.path().join(format!("{name}.wasm")), &wat).unwrap();
+    }
+    // `c` idles for good at 5000; `f` (eager) finishes at 1000; `l` is
+    // lazy, and nothing calls it.
+    let def = serde_json::json!({
+        "assembly": "held",
+        "blocks": {
+            "c": {"artifact": "c.wasm", "args": ["100000", "600000"]},
+            "f": {"artifact": "f.wasm", "args": ["1000", "0"]},
+            "l": {"artifact": "l.wasm", "args": ["1000", "0"]},
+        },
+        "public": "c",
+        "imports": {"scratch": "an instanced import"},
+        "wiring": ["f:/scratch -> $scratch"],
+    });
+    let (_transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = record
+        .management_store(dir.path())
+        .with_imports(eager_import());
+    put(&mut mgmt, "instances", def.clone()).await.unwrap();
+    turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    turn_when(&mut mgmt, "held/f", status_is("finished")).await;
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(record);
+
+    // `c` goes live a few operations in; `f` replays its whole run.
+    let seek = runtime_with(
+        config().with_transcripts(TranscriptMode::Seek {
+            provider,
+            to: Arc::new(|key: &str| (key == "held/c").then_some(5)),
+        }),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = seek
+        .management_store(dir.path())
+        .with_imports(eager_import());
+    put(&mut mgmt, "instances", def).await.unwrap();
+    turn_when(&mut mgmt, "held/f", status_is("finished")).await;
+    turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(true),
+    )
+    .await
+    .expect("the instance can be paused once its seek handed off");
+    release(&mut mgmt).await;
+}
+
+/// Spec 16, *The Management Store*: `instances/self` names the caller's own
+/// instance and no other. Two instances spawned through one store: the
+/// second pauses itself through `instances/self`, which holds it and
+/// leaves the first alone; the host has no `instances/self`.
+#[tokio::test(flavor = "multi_thread")]
+async fn instances_self_names_only_the_callers_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mgmt = runtime.management_store(dir.path());
+    let mut mgmt = mgmt
+        .clone()
+        .with_imports(HashMap::from([("manage".to_string(), mgmt.host_store())]));
+    // `a` idles for good; `b` pauses its own instance at once.
+    let idler: Vec<(&[Step], i32)> = vec![(&[], 1); 2];
+    let pauser = prober(&[
+        (
+            &[Step::Write("services/manage/instances/self/paused", "true")],
+            0,
+        ),
+        (&[], 2),
+    ]);
+    for (name, wat) in [("a", prober(&idler)), ("b", pauser)] {
+        std::fs::write(
+            dir.path().join(format!("{name}.wasm")),
+            wat::parse_str(wat).unwrap(),
+        )
+        .unwrap();
+        put(
+            &mut mgmt,
+            "instances",
+            serde_json::json!({
+                "assembly": name,
+                "blocks": {name: format!("{name}.wasm")},
+                "public": name,
+                "imports": {"manage": "the management store"},
+                "wiring": [format!("{name}:/services/manage -> $manage")],
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while get(&mut mgmt, "instances/outstanding/1/paused").await != Some(Value::Bool(true)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "b never paused itself"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        get(&mut mgmt, "instances/outstanding/0/paused").await,
+        Some(Value::Bool(false)),
+        "b's instances/self reached a"
+    );
+    assert_eq!(get(&mut mgmt, "instances/self").await, None);
+    assert!(matches!(
+        put(&mut mgmt, "instances/self/paused", serde_json::json!(true)).await,
+        Err(Error::NotFound { .. })
+    ));
+    for id in [0, 1] {
+        put(
+            &mut mgmt,
+            &format!("instances/outstanding/{id}"),
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
+    }
 }

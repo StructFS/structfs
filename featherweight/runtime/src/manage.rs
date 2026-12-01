@@ -447,16 +447,6 @@ const TEMPLATES: &[Template] = &[
     node("instances/outstanding", OBSERVATION, "The live instances"),
     Template {
         writable: true,
-        ..node(
-            "instances/self",
-            None,
-            "From a turn of an instance spawned here, that instance's own handle: every path \
-             beneath it is the same path beneath instances/outstanding/{id}; absent otherwise \
-             (not listed)",
-        )
-    },
-    Template {
-        writable: true,
         accepts: Some("null: shut the instance down and release the handle"),
         ..node(
             "instances/outstanding/{id}",
@@ -536,14 +526,32 @@ const TEMPLATES: &[Template] = &[
     ),
 ];
 
+/// The templates beneath one instance's handle.
+const HANDLE: &str = "instances/outstanding/{id}";
+
+/// Every template the store serves, by path: each one beneath a handle is
+/// served beneath `instances/self` too, with the same descriptor (a watch
+/// on `instances/self/wait` is a watch on a handle's `wait`).
+fn templates() -> Vec<(String, &'static Template)> {
+    let mut all = Vec::new();
+    for template in TEMPLATES {
+        all.push((template.path.to_string(), template));
+        if let Some(rest) = template.path.strip_prefix(HANDLE) {
+            all.push((format!("{INSTANCES}/{SELF}{rest}"), template));
+        }
+    }
+    all
+}
+
 impl Template {
-    fn descriptor(&self) -> Value {
+    /// The descriptor of this template served at `path`.
+    fn descriptor_at(&self, path: &str) -> Value {
         let mut map = BTreeMap::from([
             ("readable".to_string(), Value::Bool(self.readable)),
             ("writable".to_string(), Value::Bool(self.writable)),
             ("blocking".to_string(), Value::Bool(self.blocking)),
             ("consuming".to_string(), Value::Bool(false)),
-            ("template".to_string(), Value::from(self.path)),
+            ("template".to_string(), Value::from(path)),
             ("description".to_string(), Value::from(self.description)),
         ]);
         if let Some(class) = self.class {
@@ -558,18 +566,24 @@ impl Template {
         Value::Map(map)
     }
 
-    fn matches(&self, parts: &[&str]) -> bool {
-        if self.path.is_empty() {
-            return parts.is_empty();
-        }
-        let template: Vec<&str> = self.path.split('/').collect();
-        template.len() == parts.len()
-            && template.iter().zip(parts).all(|(t, p)| match *t {
-                "{id}" => PathComponent::id_of(p).is_some(),
-                "{name}" => PathComponent::key_of(p).is_some(),
-                literal => literal == *p,
-            })
+    /// The descriptor at the template's own path.
+    fn descriptor(&self) -> Value {
+        self.descriptor_at(self.path)
     }
+}
+
+/// Whether `parts` match the template `path`.
+fn matches(path: &str, parts: &[&str]) -> bool {
+    if path.is_empty() {
+        return parts.is_empty();
+    }
+    let template: Vec<&str> = path.split('/').collect();
+    template.len() == parts.len()
+        && template.iter().zip(parts).all(|(t, p)| match *t {
+            "{id}" => PathComponent::id_of(p).is_some(),
+            "{name}" => PathComponent::key_of(p).is_some(),
+            literal => literal == *p,
+        })
 }
 
 /// What a step path reads as: its descriptor.
@@ -584,11 +598,11 @@ fn step_schema() -> Value {
 /// `meta`: every template's descriptor, by template (one component each);
 /// `meta/<path>`: the descriptor of the template `path` matches, navigable.
 fn read_meta(rest: &Path) -> Option<Value> {
+    let all = templates();
     if rest.is_empty() {
         return Some(Value::Map(
-            TEMPLATES
-                .iter()
-                .map(|t| (t.path.to_string(), t.descriptor()))
+            all.iter()
+                .map(|(path, t)| (path.clone(), t.descriptor_at(path)))
                 .collect(),
         ));
     }
@@ -596,14 +610,14 @@ fn read_meta(rest: &Path) -> Option<Value> {
     // The longest prefix that is a served path names the descriptor; what
     // follows navigates it.
     for k in (1..=parts.len()).rev() {
-        if let Some(template) = TEMPLATES.iter().find(|t| t.matches(&parts[..k])) {
-            return navigate(template.descriptor(), &parts[k..]);
+        if let Some((path, template)) = all.iter().find(|(path, _)| matches(path, &parts[..k])) {
+            return navigate(template.descriptor_at(path), &parts[k..]);
         }
     }
     // A key of the `meta` listing itself: the template, one component.
     let key = PathComponent::key_of(parts[0])?;
-    let template = TEMPLATES.iter().find(|t| t.path == key)?;
-    navigate(template.descriptor(), &parts[1..])
+    let (path, template) = all.iter().find(|(path, _)| *path == key)?;
+    navigate(template.descriptor_at(path), &parts[1..])
 }
 
 #[cfg(test)]
@@ -740,6 +754,38 @@ mod tests {
         handle.instance().request_shutdown();
     }
 
+    /// Spec 16, *Holds*: a Block that will replay is registered replaying
+    /// when it is instantiated, before it ever runs, so a `paused true` sent
+    /// right after the spawn is refused while it replays.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_block_that_will_replay_is_registered_replaying() {
+        use structfs_service::handles::{CancelToken, HandleCx, HandleProtocol, Opened};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.wasm"), wat::parse_str(STOPPER).unwrap()).unwrap();
+        let provider: Arc<crate::TranscriptProvider> =
+            Arc::new(|_: &str| Ok(crate::host_store(structfs_core_store::MemoryStore::new())));
+        let runtime = crate::Runtime::new(
+            crate::RuntimeConfig::new(tokio::runtime::Handle::current())
+                .with_transcripts(crate::TranscriptMode::Replay(provider)),
+        );
+        let mgmt = runtime.management_store(dir.path());
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "one", "blocks": {"s": "s.wasm"}, "public": "s"
+        }))
+        .unwrap();
+        let opened = mgmt
+            .inner
+            .protocol()
+            .open(HandleCx::new(0, CancelToken::new()), def)
+            .await
+            .unwrap();
+        let Opened::Handle(handle) = opened else {
+            panic!("no handle")
+        };
+        assert!(handle.holds().replaying("one/s"));
+        handle.instance().request_shutdown();
+    }
+
     /// Spec 16, *Holds*: the instance's shutdown releases every hold, and
     /// after it nothing is held again: `paused true` and `step` are
     /// `conflict`.
@@ -784,7 +830,31 @@ mod tests {
         let Value::Map(map) = &meta else {
             panic!("meta is a map")
         };
-        assert_eq!(map.len(), TEMPLATES.len());
+        assert_eq!(map.len(), templates().len());
+        // Beneath `instances/self`, every handle path is described as it is
+        // beneath a handle (`wait` is watchable there too).
+        for (handle, own) in [
+            ("instances/outstanding/3", "instances/self"),
+            ("instances/outstanding/3/wait", "instances/self/wait"),
+            ("instances/outstanding/3/paused", "instances/self/paused"),
+            (
+                "instances/outstanding/3/blocks/c/turn",
+                "instances/self/blocks/c/turn",
+            ),
+        ] {
+            let mut by_handle = read_meta(&Path::parse(handle).unwrap()).unwrap();
+            let mut by_self = read_meta(&Path::parse(own).unwrap()).unwrap();
+            for descriptor in [&mut by_handle, &mut by_self] {
+                if let Value::Map(map) = descriptor {
+                    map.remove("template");
+                }
+            }
+            assert_eq!(by_handle, by_self, "{own}");
+        }
+        assert_eq!(
+            read_meta(&path!("instances/self/wait/blocking")),
+            Some(Value::Bool(true))
+        );
         let step = read_meta(&path!("instances/outstanding/3/blocks/c/step")).unwrap();
         assert_eq!(step, step_schema());
         assert_eq!(

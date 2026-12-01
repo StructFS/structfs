@@ -65,6 +65,8 @@ struct BlockTurn {
     /// Why the last step requested from inside the instance failed, until
     /// the next step is requested.
     step_failed: Option<String>,
+    /// The Block's cell: whether it has started at all.
+    cell: Weak<BlockCell>,
 }
 
 /// A queued step: one ordinary turn of `budget`, answered when it returns.
@@ -286,6 +288,7 @@ impl Holds {
                 replaying,
                 step_pending: false,
                 step_failed: None,
+                cell: Arc::downgrade(cell),
             },
         );
     }
@@ -472,6 +475,15 @@ impl Holds {
         });
     }
 
+    /// Whether `key` is marked replaying.
+    #[cfg(test)]
+    pub(crate) fn replaying(&self, key: &str) -> bool {
+        self.lock()
+            .blocks
+            .get(key)
+            .is_some_and(|info| info.replaying)
+    }
+
     /// Whether `key`'s turns come from a transcript.
     pub(crate) fn set_replaying(&self, key: &str, replaying: bool) {
         let mut state = self.lock();
@@ -486,6 +498,8 @@ impl Holds {
         self.change(|state| {
             if let Some(info) = state.blocks.get_mut(key) {
                 info.status = "finished";
+                // It replays nothing any more.
+                info.replaying = false;
             }
             state.steps.remove(key);
             state.stops.remove(key);
@@ -517,7 +531,17 @@ impl Holds {
     fn pausable(&self) -> Result<(), Error> {
         self.holdable()?;
         let state = self.lock();
-        match state.blocks.iter().find(|(_, info)| info.replaying) {
+        // A Block never started replays nothing yet (started during a hold,
+        // it replays its prefix and parks at its gate); a finished one
+        // replays nothing any more.
+        let replays = |info: &BlockTurn| {
+            let started = info
+                .cell
+                .upgrade()
+                .is_some_and(|cell| cell.state() != crate::block::BlockState::Created);
+            info.replaying && started && info.status != "finished"
+        };
+        match state.blocks.iter().find(|(_, info)| replays(info)) {
             Some((key, _)) => Err(Error::conflict(format!(
                 "the instance cannot be paused: block '{key}' is being replayed"
             ))),
@@ -809,6 +833,7 @@ mod tests {
             .iter()
             .map(|(key, turn_driven)| {
                 let cell = Arc::new(BlockCell::new(*key, FailurePolicy::FailFast));
+                cell.set_state(crate::BlockState::Running);
                 holds.register(key, turn_driven.then(|| "ticks".to_string()), false, &cell);
                 cell
             })
@@ -916,6 +941,7 @@ mod tests {
     async fn a_block_registered_replaying_refuses_a_pause_before_it_runs() {
         let holds = Holds::new();
         let cell = Arc::new(BlockCell::new("a", FailurePolicy::FailFast));
+        cell.set_state(crate::BlockState::Running);
         holds.register("a", Some("ticks".into()), true, &cell);
         let cancel = structfs_service::handles::CancelToken::new();
         assert!(matches!(

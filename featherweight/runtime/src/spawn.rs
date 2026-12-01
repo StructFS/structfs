@@ -237,9 +237,6 @@ impl HandleProtocol for SpawnProtocol {
 
     fn read(&self, handle: Arc<Self::Handle>, sub: Path) -> DetachedFuture<Option<Record>> {
         let management = self.spawner.management;
-        // A handle in use is a published one: its instance starts (if the
-        // spawning write was dropped before it could start it).
-        handle.start();
         Box::pin(async move {
             // Status: {name, state, code}; on the management surface also
             // paused, blocks and endpoints (spec 16).
