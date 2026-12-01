@@ -18,6 +18,22 @@ marks changes that need caller edits or change observable behaviour.
   waits its turn on the caller's task instead of parking a thread; a write
   dropped before its turn gives the turn up.
 
+### Added
+
+#### Isotope spec: turns, checkpoints and inspection (draft)
+
+- **Spec 16 drafted** (`isotope/spec/16-turns-and-checkpoints.md`, status
+  Draft, nothing implemented). It proposes an optional core-binding
+  `turn(budget)` export with a declared unit, never-parking turns and a
+  wake set at `iso/turn/wake`. Simulation admits watches and timers for
+  turn-driven Blocks. Checkpoints become values in the management store
+  (`instances/<i>/checkpoints`), with memory in a content-addressed page
+  store and restores into fresh instances. Inspection reads a paused fork's
+  `served` tree as class `observation`. Transcripts gain `turn` lines,
+  block-supplied `stamp`s for seeking by unit, and a manifest
+  `replay_key` checked before replay. Specs 08, 11, 12 and 13 cross-reference
+  it, and spec 13's "Resumable execution and inspection" points to it.
+
 ### Changed
 
 #### core-store

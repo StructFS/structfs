@@ -34,6 +34,7 @@ The normative specification of Isotope concepts:
 - [13-embedding.md](spec/13-embedding.md) — Embedding, resource accounting, and capability service profiles
 - [14-capability-profiles.md](spec/14-capability-profiles.md) — Optional application store contracts
 - [15-network.md](spec/15-network.md) — The `structfs.network` profile: TCP/UDP as stores
+- [16-turns-and-checkpoints.md](spec/16-turns-and-checkpoints.md) — Draft: turns, checkpoints and inspection
 
 ### Rationale (`rationale/`)
 
