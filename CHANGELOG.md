@@ -10,10 +10,14 @@
   primary over a fallback, with an in-memory set of hidden fallback paths)
   is replaced by `Cascade<L>`: a live lower `Reader` that is never written,
   under a copy-on-write `Layer` the cascade holds. The layer is a tree of
-  `LayerNode`s (`Set` for atomic values, `Delete` whiteouts, and opaque or
-  transparent `Map`s) and is serde-serialisable, so overrides *and* deletes
-  survive a restart: in 0.5.0 the hidden set was never persisted, and a
-  deleted default came back when the cascade was rebuilt. A whole-map write
+  `LayerNode`s (`Set` for atomic values, `Delete` whiteouts, opaque or
+  transparent `Map`s, and `Whiteouts` maps that only hold deletes) and is
+  serde-serialisable, so overrides *and* deletes survive a restart: in
+  0.5.0 the hidden set was never persisted, and a deleted default came back
+  when the cascade was rebuilt. A delete holds even beneath a parent the
+  lower store lacks, so a path deleted before the lower store has it stays
+  deleted once it does; such a delete still reads as `MemoryStore`'s (no
+  parent appears). A whole-map write
   is opaque (keys the lower store gains beneath it later stay hidden), a
   deep write is transparent (they show), and a write through an atomic
   lower value (an array element) copies that value into the layer first.
