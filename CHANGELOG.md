@@ -87,7 +87,8 @@ marks changes that need caller edits or change observable behaviour.
 
 - **Breaking — reads.** A page kind the handle does not serve
   (`changes/{n}` on a snapshot handle, `snapshot/{n}` on a watch) reads as
-  absent (was `PermissionDenied`). An empty batch and a zero-item page are `Fault::Invalid` (were
+  absent (was `PermissionDenied`). An empty batch and a zero-item page
+  are `Fault::Invalid` (were
   `Fault::ResourceLimit`). Reads of a `Session`'s or `OperationHandle`'s
   write-only controls (`input`, `processed`, `presented`, `release`;
   `cancel`, `release`) return their action schema, `status` navigates, and
@@ -206,7 +207,8 @@ marks changes that need caller edits or change observable behaviour.
   applied the old value; it applies and records under one hold.
 - net: a view's reserved drain and linger places skipped `Edge`'s
   process-wide close caps, so the total grew past `DRAINING_CAP` and
-  `LINGERING_CAP` with the number of views; the caps count every place. A drain that gives up with bytes unsent resets the
+  `LINGERING_CAP` with the number of views; the caps count every place.
+  A drain that gives up with bytes unsent resets the
   peer instead of sending a FIN. A connect's options at their defaults are
   no longer applied (pinning `SO_RCVBUF`/`SO_SNDBUF` turned off kernel
   autotuning). `connect_timeout` and `resolve_timeout` are each one
@@ -253,7 +255,8 @@ breaking change below.
 
 Every workspace crate was published at 0.5.0 and `namecode` at 0.2.0, as
 verified against the registry on 2026-11-30 (see
-[registry status](docs/release-status.md)). Two crates are retired at their published 0.4.0: `structfs-handles` and
+[registry status](docs/release-status.md)). Two crates are retired at
+their published 0.4.0: `structfs-handles` and
 `structfs-profiles` (see *service* and *state* under Changed).
 
 Entries are grouped by crate in the same order in every section: core-store,

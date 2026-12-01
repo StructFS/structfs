@@ -62,9 +62,10 @@ a previous `next`) and is unaffected.
 | `OwnedTail` cursor before the retained range or past its end (`acknowledge` and reads) → `InvalidArgument` | `Conflict` (a zero-item page stays `InvalidArgument`) |
 | `handles::conformance::check_handle_conventions*` did not check the `outstanding` listing | Also runs `check_listing`: a live handle is listed by a Reference that reads back, a released one is not |
 
-A store certified with the handle conventions suite must list its live
-handles in `outstanding` (as `{"items": [Reference, ...]}`, the form
-`HandleStore` serves) and drop them on release.
+A store certified with the handle conventions suite must list each live
+handle in `outstanding` by a Reference that reads back (any listing shape:
+`HandleStore`'s `{"items": [Reference, ...]}` or an id → Reference map)
+and drop it on release.
 
 ## state
 
@@ -91,7 +92,7 @@ Code matching `Fault::ResourceLimit` to detect an empty batch matches
 Callers that relied on a Null read to detect a non-JSON body check for a
 string instead.
 
-## http: every executor
+## http: every executor, and `SseFramer`
 
 | 0.5.0 | 0.6.0 |
 | --- | --- |
@@ -147,7 +148,7 @@ anything parsing a block's stdout for the `Debug` form reads JSON instead.
 
 | 0.5.0 | 0.6.0 |
 | --- | --- |
-| `path_open` of a segment named `append`, `at`, `closed` or `len` opened it | `ENOTCAPABLE` |
+| `path_open` of a segment named `append`, `at`, `closed` or `len` was passed through as a byte-stream operation | `ENOTCAPABLE` |
 
 These words are byte-stream operations beneath a file
 (`featherweight_wasi::RESERVED_NAMES`); `logs/append` with create appended
