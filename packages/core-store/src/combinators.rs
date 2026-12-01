@@ -638,34 +638,41 @@ impl Layer {
         }
     }
 
-    /// Install `node` at `at`. Missing intermediates of a `Delete` become
-    /// `Whiteouts`; those of anything else become transparent maps, and
-    /// `Whiteouts` it passes through turn transparent. Planned edits only
-    /// pass through maps.
-    fn put(&mut self, at: &Path, node: LayerNode) {
+    /// Install `node` at `at`. Missing intermediates become transparent
+    /// maps, except those of a `Delete` at depths `whiteouts_from` and
+    /// beyond (where the cascade showed nothing), which become `Whiteouts`.
+    /// Anything but a `Delete` turns the `Whiteouts` it passes through
+    /// transparent. Planned edits only pass through maps.
+    fn put(&mut self, at: &Path, node: LayerNode, whiteouts_from: usize) {
         if at.is_empty() {
             self.root = Some(node);
             return;
         }
-        let whiteout = node == LayerNode::Delete;
-        let root = self
-            .root
-            .get_or_insert_with(|| LayerNode::intermediate(whiteout));
-        put_beneath(root, at, 0, node, whiteout);
+        let put = Put {
+            asserting: node != LayerNode::Delete,
+            whiteouts_from,
+        };
+        let root = self.root.get_or_insert_with(|| put.intermediate(0));
+        put_beneath(root, at, 0, node, put);
     }
 
-    /// Remove the node at `at` and any transparent maps that leaves empty.
-    /// Descends only through maps.
     fn edit(&mut self, edit: Edit) -> bool {
         match edit {
             Edit::Keep => false,
             Edit::Put(at, node) => {
-                self.put(&at, node);
+                self.put(&at, node, usize::MAX);
+                true
+            }
+            Edit::Whiteout(at, from) => {
+                self.put(&at, LayerNode::Delete, from);
                 true
             }
             Edit::Remove(at) => self.remove(&at),
         }
     }
+
+    /// Remove the node at `at` and any transparent maps that leaves empty.
+    /// Descends only through maps.
 
     fn remove(&mut self, at: &Path) -> bool {
         if at.is_empty() {
@@ -682,17 +689,34 @@ impl Layer {
     }
 }
 
-fn put_beneath(parent: &mut LayerNode, at: &Path, depth: usize, node: LayerNode, whiteout: bool) {
+/// How [`Layer::put`] treats the intermediates on its way.
+#[derive(Clone, Copy)]
+struct Put {
+    /// Whether the node shows something (anything but a `Delete`).
+    asserting: bool,
+    /// The depth from which a `Delete`'s missing intermediates are
+    /// `Whiteouts`.
+    whiteouts_from: usize,
+}
+
+impl Put {
+    /// A missing intermediate at `depth`.
+    fn intermediate(self, depth: usize) -> LayerNode {
+        LayerNode::intermediate(!self.asserting && depth >= self.whiteouts_from)
+    }
+}
+
+fn put_beneath(parent: &mut LayerNode, at: &Path, depth: usize, node: LayerNode, put: Put) {
     match parent {
         LayerNode::Map { .. } => {}
-        LayerNode::Whiteouts(children) if !whiteout => {
+        LayerNode::Whiteouts(children) if put.asserting => {
             *parent = LayerNode::Map {
                 opaque: false,
                 children: std::mem::take(children),
             };
         }
         LayerNode::Whiteouts(_) => {}
-        _ => *parent = LayerNode::intermediate(whiteout),
+        _ => *parent = put.intermediate(depth),
     }
     let (LayerNode::Map { children, .. } | LayerNode::Whiteouts(children)) = parent else {
         return;
@@ -706,8 +730,8 @@ fn put_beneath(parent: &mut LayerNode, at: &Path, depth: usize, node: LayerNode,
     }
     let child = children
         .entry(key)
-        .or_insert_with(|| LayerNode::intermediate(whiteout));
-    put_beneath(child, at, depth + 1, node, whiteout);
+        .or_insert_with(|| put.intermediate(depth + 1));
+    put_beneath(child, at, depth + 1, node, put);
 }
 
 fn remove_beneath(parent: &mut LayerNode, at: &Path, depth: usize) -> bool {
@@ -940,6 +964,9 @@ fn merge<L: Reader + ?Sized>(
 enum Edit {
     Keep,
     Put(Path, LayerNode),
+    /// A `Delete` whose missing intermediates from this depth on (where
+    /// the cascade shows nothing) become `Whiteouts`.
+    Whiteout(Path, usize),
     Remove(Path),
 }
 
@@ -1274,8 +1301,9 @@ impl<L: Reader> Cascade<L> {
     /// decides whether the write passes through an atomic value (copy-up),
     /// lands on an existing parent, or creates intermediates. A delete
     /// beneath something absent still lands, its missing intermediates
-    /// becoming `Whiteouts`, so it holds if the lower store gains the path
-    /// later.
+    /// where the cascade shows nothing becoming `Whiteouts`, so it holds if
+    /// the lower store gains the path later; above them (over lower maps)
+    /// they are transparent maps, as for any edit.
     fn plan_below(
         &mut self,
         to: &Path,
@@ -1340,6 +1368,16 @@ impl<L: Reader> Cascade<L> {
         // listing alone.
         if let Some((bottom, Kind::Map)) = deepest {
             parsed(self.lower.read(&to.slice(0, bottom))?)?;
+        }
+        if null {
+            // Intermediates over the lower map at `bottom` and above show
+            // something, so they are transparent maps; beneath it the
+            // cascade shows nothing, so they are `Whiteouts`.
+            let from = match deepest {
+                Some((bottom, _)) => bottom + 1,
+                None => top,
+            };
+            return Ok(Edit::Whiteout(to.clone(), from));
         }
         Ok(land(to, value))
     }
@@ -2974,6 +3012,8 @@ mod tests {
     struct Counting {
         inner: MapStore,
         reads: Vec<(Path, usize)>,
+        /// The paths `read_children` was asked for.
+        lists: Vec<Path>,
     }
 
     fn nodes(value: &Value) -> usize {
@@ -2992,6 +3032,7 @@ mod tests {
             Ok(record)
         }
         fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
+            self.lists.push(from.clone());
             self.inner.read_children(from)
         }
         fn read_children_page(
@@ -3013,11 +3054,39 @@ mod tests {
         Cascade::new(Counting {
             inner,
             reads: Vec::new(),
+            lists: Vec::new(),
         })
     }
 
     fn take_reads(cascade: &mut Cascade<Counting>) -> Vec<(Path, usize)> {
+        cascade.lower_mut().lists.clear();
         std::mem::take(&mut cascade.lower_mut().reads)
+    }
+
+    #[test]
+    fn cascade_deleting_a_present_key_costs_what_an_override_does() {
+        for ids in [1..=1000, 0..=999] {
+            let mut over = counting("", ids.clone());
+            put(&mut over, "conns/5", "edited"); // transparent map
+            let mut gone = counting("", ids);
+            put(&mut gone, "conns/5", Value::Null);
+            // No `Whiteouts`: the cascade showed `conns`.
+            assert!(!format!("{:?}", gone.layer()).contains("Whiteouts"));
+            for cascade in [&mut over, &mut gone] {
+                take_reads(cascade);
+                read_at(cascade, "conns/7");
+                read_at(cascade, "conns/5000");
+            }
+            assert_eq!(over.lower().reads, gone.lower().reads);
+            assert_eq!(over.lower().lists, gone.lower().lists);
+        }
+        // A leaf read through the delete's parents lists nothing.
+        let mut cascade = counting("k", 0..10);
+        put(&mut cascade, "conns/k5", Value::Null);
+        take_reads(&mut cascade);
+        assert_eq!(read_at(&mut cascade, "conns/k7"), Some(Value::from(7i64)));
+        assert_eq!(cascade.lower().lists, Vec::<Path>::new());
+        assert_eq!(take_reads(&mut cascade), vec![(path!("conns/k7"), 1)]);
     }
 
     #[test]
