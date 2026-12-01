@@ -59,8 +59,11 @@ materializing all names. MemoryStore pages directly. Cursors do not pin snapshot
 descendants (the mask's own subtree) and ancestors (the mask in place of the
 content); names and existence stay visible. `Cascade` is an overlay mount: a
 live lower store that is never written, under a copy-on-write `Layer` of sets,
-deletes and opaque or transparent maps. The layer is serde-serialisable, so
-overrides and deletes survive a restart (`Cascade::with_layer`), and
+deletes and opaque or transparent maps. The layer is a value
+(`Layer::to_value`/`Layer::from_value`, and serde): `Cascade::persisted`
+keeps it at a path in any store, writing each change there before the
+cascade shows it, so overrides and deletes survive a restart (durably over
+a `structfs-json-store` `BackedStore` with `Durability::Synced`), and
 `Layer::write_to` commits it into a store.
 `OverlayStore` lists mount points in the reads of their parents (as
 `Reference`s) and refuses to put a store and a redirect at the same path.

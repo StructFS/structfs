@@ -122,9 +122,11 @@ impl<S: Reader> Writer for ReadOnly<S> {
 /// 1. **Defaults under overrides.** A live defaults store (system config, a
 ///    shipped catalogue) sits under the user's overrides. A change to the
 ///    defaults shows through wherever the user has not overridden, and the
-///    overrides *and deletes* survive a restart: persist [`layer`](Self::layer)
-///    (it is serde-serialisable) and restore it with
-///    [`with_layer`](Self::with_layer).
+///    overrides *and deletes* survive a restart: make the cascade with
+///    [`persisted`](Self::persisted) and its layer lives at a path in a
+///    store, written there before each change shows (a
+///    `structfs-json-store` `BackedStore` with `Durability::Synced` makes
+///    that durable), and restored from there.
 /// 2. **Sandbox / fork.** Many copy-on-write views over one shared base (a
 ///    [`Shared`] handle, say). A view's edits never touch the base; drop the
 ///    view to throw it away, or commit it with [`Layer::write_to`].
@@ -134,21 +136,23 @@ impl<S: Reader> Writer for ReadOnly<S> {
 ///    [`lower_mut`](Self::lower_mut).
 ///
 /// ```
-/// use structfs_core_store::{path, Cascade, Layer, MemoryStore, Reader, Record, Value, Writer};
+/// use structfs_core_store::{path, Cascade, MemoryStore, Reader, Record, Shared, Value, Writer};
 ///
 /// let mut defaults = MemoryStore::new();
 /// defaults.write(&path!("theme"), Record::parsed(Value::from("dark")))?;
 /// defaults.write(&path!("font"), Record::parsed(Value::from("mono")))?;
 ///
-/// let mut config = Cascade::new(defaults);
+/// // The layer lives at `layers/config` in a store (here in memory; a
+/// // `BackedStore` keeps it in a file).
+/// let saved = Shared::new(MemoryStore::new());
+/// let mut config = Cascade::persisted(defaults, saved.clone(), path!("layers/config"))?;
+/// // Each write reaches the store before the cascade shows it.
 /// config.write(&path!("theme"), Record::parsed(Value::from("light")))?;
 /// config.write(&path!("font"), Record::parsed(Value::Null))?;
 ///
-/// // Persist the layer anywhere serde reaches, then restore it.
-/// let saved = serde_json::to_string(config.layer()).unwrap();
+/// // After a restart: the layer is restored from the store.
 /// let (_, defaults) = config.into_parts();
-/// let layer: Layer = serde_json::from_str(&saved).unwrap();
-/// let mut config = Cascade::with_layer(defaults, layer);
+/// let mut config = Cascade::persisted(defaults, saved.clone(), path!("layers/config"))?;
 ///
 /// let read = |c: &mut Cascade<MemoryStore>, p| c.read(&p).unwrap().map(|r| r.as_value().unwrap().clone());
 /// assert_eq!(read(&mut config, path!("theme")), Some(Value::from("light")));
@@ -163,10 +167,15 @@ impl<S: Reader> Writer for ReadOnly<S> {
 /// # API
 ///
 /// [`new`](Self::new) starts with an empty layer, [`with_layer`](Self::with_layer)
-/// restores one; [`layer`](Self::layer), [`lower`](Self::lower),
+/// restores one, and [`persisted`](Self::persisted) keeps it at a path in a
+/// store; [`layer`](Self::layer), [`lower`](Self::lower),
 /// [`lower_mut`](Self::lower_mut) and [`into_parts`](Self::into_parts)
 /// expose the parts; [`revert`](Self::revert) drops the layer's edits at and
-/// beneath a path. On the layer, [`Layer::apply`] squashes it onto a
+/// beneath a path. Persisted, a write or revert that changes the layer
+/// builds the new layer, writes its [`Layer::to_value`] to the store, and
+/// only then adopts it: if that write fails the call returns its error and
+/// the cascade reads exactly as before. Otherwise the layer is edited in
+/// place. On the layer, [`Layer::apply`] squashes it onto a
 /// snapshot of the lower store's root and [`Layer::write_to`] commits it into
 /// a store. For detached (async) access, wrap the cascade in [`Shared`]:
 /// `Shared::new(cascade)` implements `DetachedReader`/`DetachedWriter`.
@@ -206,6 +215,8 @@ impl<S: Reader> Writer for ReadOnly<S> {
 pub struct Cascade<L> {
     lower: L,
     layer: Layer,
+    /// Where [`persisted`](Self::persisted) keeps the layer.
+    persist: Option<(Box<dyn Store>, Path)>,
 }
 
 /// The copy-on-write upper layer of a [`Cascade`]: its sets, deletes and
@@ -214,8 +225,9 @@ pub struct Cascade<L> {
 ///
 /// An empty layer reads as its lower store. A layer is plain data:
 /// `Clone`, comparable, and serde-serialisable, so a caller can persist it
-/// anywhere (`write_typed` into a `BackedStore`, a JSON file) and restore it
-/// with [`Cascade::with_layer`].
+/// anywhere and restore it with [`Cascade::with_layer`], or have the cascade
+/// keep it at a path in a store with [`Cascade::persisted`]. As a value it
+/// has a stable encoding: [`Layer::to_value`].
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Layer {
     root: Option<LayerNode>,
@@ -329,6 +341,88 @@ impl LayerNode {
             LayerNode::Whiteouts(Children::new())
         } else {
             LayerNode::transparent()
+        }
+    }
+
+    /// This node in [`Layer::to_value`]'s encoding.
+    fn encode(&self) -> Value {
+        let children = |children: &Children| {
+            Value::Map(
+                children
+                    .iter()
+                    .map(|(key, child)| (key.clone(), child.encode()))
+                    .collect(),
+            )
+        };
+        let tagged =
+            |tag: &str, value: Value| Value::Map(Entries::from([(tag.to_string(), value)]));
+        match self {
+            LayerNode::Set(value) => tagged("set", value.clone()),
+            LayerNode::Delete => Value::from("delete"),
+            LayerNode::Map {
+                opaque,
+                children: c,
+            } => tagged(
+                "map",
+                Value::Map(Entries::from([
+                    ("opaque".to_string(), Value::Bool(*opaque)),
+                    ("children".to_string(), children(c)),
+                ])),
+            ),
+            LayerNode::Whiteouts(c) => tagged("whiteouts", children(c)),
+        }
+    }
+
+    /// Decode [`encode`](Self::encode)'s form; `at` is the keys walked so
+    /// far, for the error.
+    fn decode(value: &Value, at: &mut Vec<String>) -> Result<Self, Error> {
+        let malformed = |at: &[String], what: &str| {
+            Error::invalid_argument(format!("not a Cascade layer: {what} at /{}", at.join("/")))
+        };
+        let children = |value: &Value, at: &mut Vec<String>| -> Result<Children, Error> {
+            let Value::Map(entries) = value else {
+                return Err(malformed(at, "children are not a map"));
+            };
+            entries
+                .iter()
+                .map(|(key, child)| {
+                    at.push(key.clone());
+                    let node = LayerNode::decode(child, at);
+                    at.pop();
+                    Ok((key.clone(), node?))
+                })
+                .collect()
+        };
+        if matches!(value, Value::String(tag) if tag == "delete") {
+            return Ok(LayerNode::Delete);
+        }
+        let Value::Map(entries) = value else {
+            return Err(malformed(at, "a node is neither \"delete\" nor a map"));
+        };
+        let mut tagged = entries.iter();
+        let (Some((tag, body)), None) = (tagged.next(), tagged.next()) else {
+            return Err(malformed(at, "a node map does not have exactly one key"));
+        };
+        match tag.as_str() {
+            "set" => Ok(LayerNode::Set(body.clone())),
+            "whiteouts" => Ok(LayerNode::Whiteouts(children(body, at)?)),
+            "map" => {
+                let fields = match body {
+                    Value::Map(fields) if fields.len() == 2 => fields,
+                    _ => return Err(malformed(at, "a map node is not {opaque, children}")),
+                };
+                let Some(Value::Bool(opaque)) = fields.get("opaque") else {
+                    return Err(malformed(at, "a map node's opaque is not a bool"));
+                };
+                let Some(beneath) = fields.get("children") else {
+                    return Err(malformed(at, "a map node has no children"));
+                };
+                Ok(LayerNode::Map {
+                    opaque: *opaque,
+                    children: children(beneath, at)?,
+                })
+            }
+            _ => Err(malformed(at, &format!("unknown node kind {tag:?}"))),
         }
     }
 
@@ -448,6 +542,34 @@ impl Layer {
         self.root.as_ref()
     }
 
+    /// The layer as a [`Value`], to keep in a store. This encoding is
+    /// stable:
+    ///
+    /// - an empty layer is `Null` (written to a store, it deletes);
+    /// - otherwise the root node, where a node is
+    ///   - `Set(v)`: `{"set": v}`,
+    ///   - `Delete`: the string `"delete"`,
+    ///   - `Map { opaque, children }`:
+    ///     `{"map": {"opaque": bool, "children": {key: node, ...}}}`,
+    ///   - `Whiteouts(children)`: `{"whiteouts": {key: node, ...}}`,
+    ///
+    ///   with children keyed by raw map key. That is [`LayerNode`]'s serde
+    ///   form.
+    pub fn to_value(&self) -> Value {
+        self.root.as_ref().map_or(Value::Null, LayerNode::encode)
+    }
+
+    /// Decode [`to_value`](Self::to_value)'s encoding. `Null` is an empty
+    /// layer; anything that is not the encoding is `InvalidArgument`.
+    pub fn from_value(value: &Value) -> Result<Self, Error> {
+        Ok(Self {
+            root: match value {
+                Value::Null => None,
+                node => Some(LayerNode::decode(node, &mut Vec::new())?),
+            },
+        })
+    }
+
     /// The layer squashed onto `lower`, a snapshot of the lower store's
     /// root: what the cascade's root reads as over a lower store holding
     /// that snapshot. Links in the snapshot are data here.
@@ -511,6 +633,17 @@ impl Layer {
 
     /// Remove the node at `at` and any transparent maps that leaves empty.
     /// Descends only through maps.
+    fn edit(&mut self, edit: Edit) -> bool {
+        match edit {
+            Edit::Keep => false,
+            Edit::Put(at, node) => {
+                self.put(&at, node);
+                true
+            }
+            Edit::Remove(at) => self.remove(&at),
+        }
+    }
+
     fn remove(&mut self, at: &Path) -> bool {
         if at.is_empty() {
             return self.root.take().is_some();
@@ -828,7 +961,51 @@ impl<L> Cascade<L> {
 
     /// A cascade over `lower` with `layer` (a persisted layer, restored).
     pub fn with_layer(lower: L, layer: Layer) -> Self {
-        Self { lower, layer }
+        Self {
+            lower,
+            layer,
+            persist: None,
+        }
+    }
+
+    /// A cascade over `lower` whose layer lives at `at` in `store`: restored
+    /// from `store.read(at)` ([`Layer::from_value`]; nothing there, or
+    /// `Null`, is an empty layer), and written back there
+    /// ([`Layer::to_value`]) by every write or revert that changes it,
+    /// before the cascade adopts it. If that write fails, the cascade's
+    /// write or revert returns its error and nothing changes. An empty
+    /// layer writes `Null`, deleting the value at `at`. Durability is the
+    /// store's: a `structfs-json-store` `BackedStore` with
+    /// `Durability::Synced`, say.
+    ///
+    /// Errors: the store's read error; `UnsupportedFormat` for a raw record
+    /// at `at`; `InvalidArgument` for a value that is not a layer.
+    pub fn persisted<S: Store + 'static>(lower: L, mut store: S, at: Path) -> Result<Self, Error> {
+        let layer = match parsed(store.read(&at)?)? {
+            None => Layer::new(),
+            Some(value) => Layer::from_value(&value)?,
+        };
+        Ok(Self {
+            lower,
+            layer,
+            persist: Some((Box::new(store), at)),
+        })
+    }
+
+    /// Apply `edit`: in place when not persisted; otherwise on a copy that
+    /// is written to the store first and adopted only once written.
+    /// Returns whether the layer changed.
+    fn commit(&mut self, edit: Edit) -> Result<bool, Error> {
+        let Some((store, at)) = self.persist.as_mut() else {
+            return Ok(self.layer.edit(edit));
+        };
+        let mut next = self.layer.clone();
+        if !next.edit(edit) {
+            return Ok(false);
+        }
+        store.write(at, Record::parsed(next.to_value()))?;
+        self.layer = next;
+        Ok(true)
     }
 
     /// The layer of edits.
@@ -847,7 +1024,7 @@ impl<L> Cascade<L> {
         &mut self.lower
     }
 
-    /// Unwrap, returning `(layer, lower)`.
+    /// Unwrap, returning `(layer, lower)`. A persistence store is dropped.
     pub fn into_parts(self) -> (Layer, L) {
         (self.layer, self.lower)
     }
@@ -856,9 +1033,11 @@ impl<L> Cascade<L> {
     /// lower store again (beneath an opaque map, which the layer alone
     /// answers, it then reads absent). Edits above `path` stay: inside a
     /// `Set` or beneath a `Delete` there is nothing to revert. Returns
-    /// whether anything changed.
-    pub fn revert(&mut self, path: &Path) -> bool {
-        self.layer.remove(path)
+    /// whether anything changed. A [`persisted`](Self::persisted) cascade
+    /// writes the change to its store first, and a failed write is returned
+    /// with the layer unchanged.
+    pub fn revert(&mut self, path: &Path) -> Result<bool, Error> {
+        self.commit(Edit::Remove(path.clone()))
     }
 }
 
@@ -1020,13 +1199,8 @@ impl<L: Reader> Cascade<L> {
 impl<L: Reader> Writer for Cascade<L> {
     fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
         let value = data.into_value(&crate::NoCodec)?;
-        match self.plan(to, value)? {
-            Edit::Keep => {}
-            Edit::Put(at, node) => self.layer.put(&at, node),
-            Edit::Remove(at) => {
-                self.layer.remove(&at);
-            }
-        }
+        let edit = self.plan(to, value)?;
+        self.commit(edit)?;
         Ok(to.clone())
     }
 }
@@ -2026,16 +2200,16 @@ mod tests {
         let mut cascade = Cascade::new(defaults());
         put(&mut cascade, "cfg/theme", "light");
         put(&mut cascade, "k", Value::Null);
-        assert!(cascade.revert(&path!("cfg/theme")));
+        assert!(cascade.revert(&path!("cfg/theme")).unwrap());
         assert_eq!(
             read_at(&mut cascade, "cfg/theme"),
             Some(Value::from("dark"))
         );
-        assert!(cascade.revert(&path!("k")));
+        assert!(cascade.revert(&path!("k")).unwrap());
         assert_eq!(read_at(&mut cascade, "k"), Some(Value::from("default k")));
         // Emptied transparent maps go with them.
         assert!(cascade.layer().is_empty());
-        assert!(!cascade.revert(&path!("cfg")));
+        assert!(!cascade.revert(&path!("cfg")).unwrap());
         // Inside an opaque map the layer alone answers: reverted, it is gone.
         put(
             &mut cascade,
@@ -2045,7 +2219,7 @@ mod tests {
                 ("font", Value::from("serif")),
             ]),
         );
-        assert!(cascade.revert(&path!("cfg/theme")));
+        assert!(cascade.revert(&path!("cfg/theme")).unwrap());
         assert_eq!(read_at(&mut cascade, "cfg/theme"), None);
         assert_eq!(
             read_at(&mut cascade, "cfg"),
@@ -2053,13 +2227,13 @@ mod tests {
         );
         // Inside a `Set` there is nothing to revert; the `Set` itself is.
         put(&mut cascade, "items/3", "d");
-        assert!(!cascade.revert(&path!("items/0")));
-        assert!(cascade.revert(&path!("items")));
+        assert!(!cascade.revert(&path!("items/0")).unwrap());
+        assert!(cascade.revert(&path!("items")).unwrap());
         assert_eq!(
             read_at(&mut cascade, "items"),
             Some(Value::from(vec!["a", "b", "c"]))
         );
-        assert!(cascade.revert(&path!("")));
+        assert!(cascade.revert(&path!("")).unwrap());
         assert!(cascade.layer().is_empty());
         assert_eq!(
             read_at(&mut cascade, "cfg/theme"),
@@ -2154,7 +2328,7 @@ mod tests {
                 ("theme", Value::from("solar")),
             ]))
         );
-        assert!(user.revert(&path!("size")));
+        assert!(user.revert(&path!("size")).unwrap());
         assert_eq!(read_at(&mut user, "size"), Some(Value::from(11i64)));
         crate::conformance::check_read_consistency(&mut user, &path!(""), 4);
     }
@@ -2191,6 +2365,147 @@ mod tests {
         assert_eq!(read_at(&mut base, "a"), Some(Value::map()));
     }
 
+    /// A store that counts its writes, and fails them while `failing`.
+    #[derive(Default)]
+    struct FlakyStore {
+        inner: MapStore,
+        writes: usize,
+        failing: bool,
+    }
+
+    impl Reader for FlakyStore {
+        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+            self.inner.read(from)
+        }
+    }
+
+    impl Writer for FlakyStore {
+        fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
+            if self.failing {
+                return Err(Error::Io(std::io::Error::other("disk full")));
+            }
+            self.writes += 1;
+            self.inner.write(to, data)
+        }
+    }
+
+    #[test]
+    fn cascade_persisted_writes_each_change_before_adopting_it() {
+        let store = Shared::new(FlakyStore::default());
+        let at = path!("layers/config");
+        let writes = || store.lock().writes;
+        let stored = || read_at(&mut store.lock().inner, "layers/config");
+        let mut cascade = Cascade::persisted(defaults(), store.clone(), at.clone()).unwrap();
+        assert!(cascade.layer().is_empty());
+        put(&mut cascade, "cfg/theme", "light");
+        put(&mut cascade, "k", Value::Null);
+        put(&mut cascade, "plugins/foo", Value::Null);
+        assert_eq!(writes(), 3);
+        assert_eq!(stored(), Some(cascade.layer().to_value()));
+        // A write that changes nothing writes nothing.
+        put(cascade.lower_mut(), "list", Value::from(vec![1i64]));
+        put(&mut cascade, "list/5", Value::Null);
+        assert!(!cascade.revert(&path!("nothing/here")).unwrap());
+        assert_eq!(writes(), 3);
+
+        // A failed store write refuses the change: the cascade reads as
+        // before.
+        let before = read_at(&mut cascade, "");
+        let layer = cascade.layer().clone();
+        store.lock().failing = true;
+        let refused = cascade.write(&path!("cfg/font"), Record::parsed(Value::from("serif")));
+        assert!(matches!(refused, Err(Error::Io(_))), "{refused:?}");
+        let refused = cascade.write(&path!("cfg"), Record::parsed(Value::Null));
+        assert!(matches!(refused, Err(Error::Io(_))), "{refused:?}");
+        assert!(matches!(
+            cascade.revert(&path!("cfg/theme")),
+            Err(Error::Io(_))
+        ));
+        assert_eq!(cascade.layer(), &layer);
+        assert_eq!(read_at(&mut cascade, ""), before);
+        assert_eq!(stored(), Some(layer.to_value()));
+
+        store.lock().failing = false;
+        assert!(cascade.revert(&path!("cfg/theme")).unwrap());
+        assert_eq!(writes(), 4);
+        // Restored from the store, it reads the same.
+        let lower = snapshot(cascade.lower());
+        let mut restarted = Cascade::persisted(lower, store.clone(), at.clone()).unwrap();
+        assert_eq!(restarted.layer(), cascade.layer());
+        for p in PROBES {
+            assert_eq!(read_at(&mut restarted, p), read_at(&mut cascade, p), "{p}");
+        }
+        // An emptied layer deletes its value.
+        assert!(cascade.revert(&path!("")).unwrap());
+        assert_eq!(stored(), None);
+        assert!(Cascade::persisted(defaults(), store.clone(), at.clone())
+            .unwrap()
+            .layer()
+            .is_empty());
+        // A value that is not a layer is refused.
+        put(
+            &mut *store.lock(),
+            "layers/config",
+            map_of(&[("set", 1i64.into()), ("x", 1i64.into())]),
+        );
+        assert!(matches!(
+            Cascade::persisted(defaults(), store.clone(), at),
+            Err(Error::InvalidArgument { .. })
+        ));
+    }
+
+    #[test]
+    fn layer_value_encoding_is_stable_and_round_trips() {
+        let mut cascade = Cascade::new(defaults());
+        put(&mut cascade, "cfg/theme", "light");
+        put(
+            &mut cascade,
+            "cfg/deep",
+            map_of(&[("y", Value::from(2i64))]),
+        );
+        put(&mut cascade, "k", Value::Null);
+        put(&mut cascade, "items/1", "B");
+        put(&mut cascade, "plugins/foo", Value::Null);
+        let layer = cascade.layer();
+        let encoded = layer.to_value();
+        // The documented shape, which is also the serde form.
+        assert_eq!(
+            encoded.get(&path!("map/children/k")),
+            Some(&Value::from("delete"))
+        );
+        assert_eq!(
+            encoded.get(&path!("map/children/cfg/map/opaque")),
+            Some(&Value::Bool(false))
+        );
+        assert_eq!(
+            encoded.get(&path!("map/children/cfg/map/children/theme/set")),
+            Some(&Value::from("light"))
+        );
+        assert_eq!(
+            encoded.get(&path!("map/children/plugins/whiteouts/foo")),
+            Some(&Value::from("delete"))
+        );
+        assert_eq!(
+            serde_json::to_value(layer.root().unwrap()).unwrap(),
+            serde_json::to_value(&encoded).unwrap()
+        );
+        assert_eq!(&Layer::from_value(&encoded).unwrap(), layer);
+        assert_eq!(Layer::new().to_value(), Value::Null);
+        assert_eq!(Layer::from_value(&Value::Null).unwrap(), Layer::new());
+        for bad in [
+            Value::from("gone"),
+            Value::from(1i64),
+            map_of(&[("map", map_of(&[("opaque", Value::from(1i64))]))]),
+            map_of(&[("whiteouts", Value::from("x"))]),
+            map_of(&[("other", Value::Null)]),
+        ] {
+            assert!(
+                matches!(Layer::from_value(&bad), Err(Error::InvalidArgument { .. })),
+                "{bad:?}"
+            );
+        }
+    }
+
     /// A lower store that refuses every write by panicking.
     struct PanicsOnWrite(MapStore);
 
@@ -2218,7 +2533,7 @@ mod tests {
         put(&mut cascade, "cfg", Value::Null);
         put(&mut cascade, "items/1", "B");
         put(&mut cascade, "k", Value::Null);
-        assert!(cascade.revert(&path!("")));
+        assert!(cascade.revert(&path!("")).unwrap());
         put(&mut cascade, "items/2", Value::Null);
         crate::conformance::check_conventions(&mut cascade);
         // A lower store that errors on write passes the conventions too.

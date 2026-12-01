@@ -66,15 +66,16 @@
 //!
 //! ## Persisting a cascade's layer
 //!
-//! A [`Cascade`] keeps its overrides and deletes in a serde-serialisable
-//! [`Layer`], so with `persist` they can live in a [`persist::BackedStore`]
-//! beside anything else and come back after a restart:
+//! A [`Cascade`] keeps its overrides and deletes in a [`Layer`], which is a
+//! value: [`Cascade::persisted`] keeps it at a path in any store, writing
+//! each change there before the cascade shows it. With `persist`, a
+//! [`persist::BackedStore`] at [`persist::Durability::Synced`] makes every
+//! acknowledged change durable, and it comes back after a restart:
 //!
 //! ```rust
 //! # #[cfg(feature = "persist")] {
-//! use structfs::persist::{BackedStore, JsonFileBacking};
-//! use structfs::typed::{TypedReader, TypedWriter};
-//! use structfs::{path, Cascade, Layer, MemoryStore, Reader, Record, Value, Writer};
+//! use structfs::persist::{BackedStore, Durability, JsonFileBacking};
+//! use structfs::{path, Cascade, MemoryStore, Reader, Record, Value, Writer};
 //!
 //! let file = std::env::temp_dir().join(format!("structfs-layer-{}.json", std::process::id()));
 //! let defaults = || {
@@ -82,17 +83,15 @@
 //!     store.write(&path!("font"), Record::parsed(Value::from("mono"))).unwrap();
 //!     store
 //! };
+//! let saved = || BackedStore::open(JsonFileBacking::new(&file).with_durability(Durability::Synced));
 //!
-//! let mut config = Cascade::new(defaults());
+//! let mut config = Cascade::persisted(defaults(), saved()?, path!("layers/config"))?;
+//! // Synced to the file before the write returns.
 //! config.write(&path!("font"), Record::parsed(Value::Null))?;
-//! let mut saved = BackedStore::open(JsonFileBacking::new(&file))?;
-//! saved.write_typed(&path!("layers/config"), config.layer())?;
-//! drop((saved, config));
+//! drop(config);
 //!
 //! // After a restart: the delete still holds.
-//! let mut saved = BackedStore::open(JsonFileBacking::new(&file))?;
-//! let layer: Layer = saved.read_typed(&path!("layers/config"))?.unwrap();
-//! let mut config = Cascade::with_layer(defaults(), layer);
+//! let mut config = Cascade::persisted(defaults(), saved()?, path!("layers/config"))?;
 //! assert!(config.read(&path!("font"))?.is_none());
 //! # std::fs::remove_file(&file).ok();
 //! # }
