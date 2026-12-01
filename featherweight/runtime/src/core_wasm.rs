@@ -271,12 +271,12 @@ impl CoreWasmEngine {
         // A memory that cannot start under the ceiling is refused before
         // anything runs.
         initial.check(self.memory.ceiling())?;
-        let manifest = self.inspect(&module, &initial)?;
+        let (manifest, started) = self.inspect(&module, &initial)?;
         // A need above the ceiling, or an initial memory above what the
         // block is admitted, is refused here, before any block of the
         // assembly starts.
         let declared_memory = adapter::declared_memory(&manifest)?;
-        initial.check(self.memory.admit(declared_memory)?)?;
+        adapter::admit_initial(started, self.memory.admit(declared_memory)?)?;
         Ok(CoreWasmBlock {
             engine: self.clone(),
             module,
@@ -290,14 +290,23 @@ impl CoreWasmEngine {
     /// Instantiate once over a no-op store and call the guest's `manifest`
     /// export (spec 01), fuel-bounded. Also checks the `run` export exists.
     /// What the block declares is not known until its manifest is read, so
-    /// the instance gets the undeclared grant, raised to the module's
-    /// initial memory ([`adapter::MemoryBudget::inspection`]): `manifest`
-    /// never needs to grow.
+    /// the instance gets the module's initial memory plus the undeclared
+    /// grant as headroom ([`adapter::MemoryBudget::inspection`]). Returns
+    /// the manifest and the bytes the memory started with, as measured.
+    /// A failure keeps its cause (`{e:#}`): a limiter's refusal names the
+    /// numbers.
     ///
     /// The host takes the ret record's 8 bytes from the guest's
     /// `block_alloc` (8-aligned, spec 11); the guest fills it, pointing at
     /// manifest bytes of its own.
-    fn inspect(&self, module: &Module, initial: &adapter::InitialMemory) -> Result<Vec<u8>> {
+    fn inspect(
+        &self,
+        module: &Module,
+        initial: &adapter::InitialMemory,
+    ) -> Result<(Vec<u8>, usize)> {
+        let cause = |operation: &'static str| {
+            move |e: wasmtime::Error| RuntimeError::wasm(operation, format!("{e:#}"))
+        };
         let linker = sync_linker::<NoOpStore, NoCodec>(&self.engine)?;
         let mut store = Store::new(
             &self.engine,
@@ -314,16 +323,15 @@ impl CoreWasmEngine {
         store.set_epoch_deadline(u64::MAX / 2);
         let instance = linker
             .instantiate(&mut store, module)
-            .map_err(|e| RuntimeError::wasm("instantiate", e))?;
+            .map_err(cause("instantiate"))?;
+        let started = store.data().limits.memory_used();
         instance
             .get_typed_func::<(), i32>(&mut store, "run")
             .map_err(|e| RuntimeError::wasm("run export", e))?;
         let alloc = instance
             .get_typed_func::<i32, i32>(&mut store, "block_alloc")
             .map_err(|e| RuntimeError::wasm("block_alloc", e))?;
-        let ret = alloc
-            .call(&mut store, 8)
-            .map_err(|e| RuntimeError::wasm("block_alloc", e))?;
+        let ret = alloc.call(&mut store, 8).map_err(cause("block_alloc"))?;
         if ret == 0 {
             // Spec 11: a null block_alloc is a guest-contract violation.
             return Err(RuntimeError::wasm(
@@ -335,7 +343,7 @@ impl CoreWasmEngine {
             .get_typed_func::<i32, i32>(&mut store, "manifest")
             .map_err(|e| RuntimeError::wasm("manifest export", e))?
             .call(&mut store, ret)
-            .map_err(|e| RuntimeError::wasm("manifest", e))?;
+            .map_err(cause("manifest"))?;
         if code != status::OK {
             return Err(RuntimeError::Manifest(format!(
                 "guest manifest returned status {code}"
@@ -358,7 +366,7 @@ impl CoreWasmEngine {
         let manifest = memory.data(&store)[range].to_vec();
         serde_json::from_slice::<serde_json::Value>(&manifest)
             .map_err(|e| RuntimeError::Manifest(e.to_string()))?;
-        Ok(manifest)
+        Ok((manifest, started))
     }
 }
 

@@ -230,8 +230,8 @@ apart. `ExecutionPolicy::with_memory_bytes` only tightens: it lowers the
 ceiling per run and caps an undeclared block's grant. Prepared stores also
 allow one memory, one table (up to 100,000 elements), and one instance.
 These are host policy defaults, not new binding requirements. Manifest
-inspection runs under the undeclared grant, raised to the module's initial
-memory. Hosts must budget aggregate memory separately.
+inspection runs under the module's initial memory plus the undeclared
+grant, within the ceiling. Hosts must budget aggregate memory separately.
 
 Call `engine.prepare(bytes).await` once for a verified artifact and retain the
 returned `CoreWasmBlock` in an `Arc`. Preparation compiles once and retrieves a

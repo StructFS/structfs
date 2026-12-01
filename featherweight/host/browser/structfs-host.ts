@@ -389,6 +389,11 @@ export interface InstantiateOptions {
   memoryCeiling?: number;
 }
 
+/// A wasm `i32` address or length, as the unsigned `u32` spec 11 reads.
+export function unsigned(value: number): number {
+  return value >>> 0;
+}
+
 /// A guest broke the binding's contract (spec 11): the host traps the
 /// call — it propagates out of the import — rather than answer it.
 export class GuestContractError extends Error {}
@@ -449,14 +454,16 @@ export async function instantiate(
 
   // Views into guest memory are never cached: block_alloc may grow the
   // memory, detaching earlier ArrayBuffers.
+  // Every pointer and length crossing the binding is a u32 (spec 11); JS
+  // receives an i32 at or above 2 GiB as a negative number.
   const guestBytes = (ptr: number, len: number): Uint8Array =>
-    new Uint8Array(exports.memory.buffer, ptr, len).slice();
+    new Uint8Array(exports.memory.buffer, unsigned(ptr), unsigned(len)).slice();
 
   // block_alloc, as an unsigned address (an i32 above 2 GiB is negative
   // in JS); 0 is a guest-contract violation (spec 11): trap, never write
   // through it.
   const alloc = (len: number): number => {
-    const ptr = exports.block_alloc(len) >>> 0;
+    const ptr = unsigned(exports.block_alloc(len));
     if (ptr === 0) {
       throw new GuestContractError(`guest block_alloc returned 0 for ${len} bytes`);
     }
@@ -472,8 +479,8 @@ export async function instantiate(
       new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
     }
     const view = new DataView(exports.memory.buffer);
-    view.setUint32(retPtr >>> 0, ptr, true);
-    view.setUint32((retPtr >>> 0) + 4, bytes.length, true);
+    view.setUint32(unsigned(retPtr), ptr, true);
+    view.setUint32(unsigned(retPtr) + 4, bytes.length, true);
   };
 
   const fail = (retPtr: number, error: unknown): number => {

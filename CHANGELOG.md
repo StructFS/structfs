@@ -497,11 +497,12 @@ marks changes that need caller edits or change observable behaviour.
   for declared needs, so every 0.5 command line runs as before;
   `with_memory_budget` (both engines) sets the ceiling and the grant
   apart. `memory.max` is the block's total: a component's core memories
-  share it (`adapter::BlockLimiter` sums them). An initial memory above
-  what the block is admitted is refused at preparation, typed and naming
-  both numbers, rather than failing at instantiation; manifest inspection
-  runs under the undeclared grant (raised to the initial memory), not the
-  ceiling. `ExecutionPolicy::with_memory_bytes` only tightens: it is the
+  share it (`adapter::BlockLimiter` sums them). Initial memory above what
+  the block is admitted (a component's memories summed, as measured) is
+  refused at preparation, typed and naming both numbers, rather than
+  failing at instantiation; manifest inspection runs under the initial
+  memory plus the undeclared grant, not the ceiling, and its failures
+  keep their cause. `ExecutionPolicy::with_memory_bytes` only tightens: it is the
   run's ceiling for a declared need and caps an undeclared block's grant.
   `CoreWasmBlock::declared_memory` reports the declaration;
   `adapter::declared_memory`, `adapter::MemoryBudget`,
