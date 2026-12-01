@@ -100,6 +100,9 @@ Stdio is line/value-oriented at this layer (bytes and the terminal are
 canonical JSON (keys sorted, no whitespace), so every host prints the
 same bytes. Which Blocks get real stdio is a runtime/Assembly
 decision; unattached Blocks read EOF and their writes go to the log.
+(The reference CLI attaches the public Block of the Assembly `fw run`
+runs unless its definition says `stdio: "null"`; every other Block is
+unattached unless it says `stdio: host`.)
 This closes the "terminal I/O is out-of-band" hole: an interactive Block
 does all its I/O through its namespace.
 

@@ -672,6 +672,7 @@ dependencies = [
  "libc",
  "rustix",
  "serde_json",
+ "serde_norway",
  "signal-hook",
  "structfs-core-store",
  "structfs-json-store",

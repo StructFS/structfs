@@ -59,6 +59,17 @@
   waiting for a line) now ends on SIGTERM/SIGINT after the stop timeout
   rather than at once.
 
+#### featherweight (`fw`): `fw run`'s public block prints by default
+
+- The public block of the assembly `fw run` runs now gets the host's
+  stdio (`stdio: host`) when its definition leaves `stdio` out. With the
+  runtime's `null` default, a one-block assembly whose block wrote
+  `iso/console/tx` or `iso/stdio/stdout` printed nothing and exited 0.
+  An explicit `stdio: "null"` is honoured; other blocks, `fw shell`, a
+  public block that is a nested assembly, and the runtime library's own
+  `null` default are unchanged. Such a block now also reads `fw`'s real
+  stdin rather than EOF.
+
 ## Unreleased (0.5.0)
 
 0.5 is a breaking release guided by the

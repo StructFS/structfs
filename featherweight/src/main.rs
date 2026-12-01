@@ -646,7 +646,11 @@ fn main() {
             (source, base)
         }
     };
-    let def = AssemblyDef::from_str(&source).unwrap_or_else(|e| failure(e));
+    let mut def = AssemblyDef::from_str(&source).unwrap_or_else(|e| failure(e));
+    if let Command::Run { .. } = &cli.command {
+        // The block being run prints to the terminal unless it says not to.
+        featherweight::default_public_stdio(&mut def, &source);
+    }
     let grant = NetworkGrant::new(cli.grants.publish.clone(), cli.grants.allow_connect.clone());
     grant
         .check(&def, &base_dir)

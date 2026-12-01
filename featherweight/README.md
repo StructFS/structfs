@@ -71,6 +71,13 @@ Run an assembly definition:
 $ cargo run -p featherweight -- run featherweight/demo.assembly.yaml
 ```
 
+The public block of the assembly `fw run` runs gets the host's stdio and
+terminal (`stdio: host`) unless its definition says `stdio: "null"`, so a
+one-block assembly prints what it writes to `iso/stdio/stdout` or
+`iso/console/tx`. Every other block defaults to `null`: input at EOF, its
+output to the log. (A public block that is itself a nested assembly takes
+no `stdio`; its own definition decides.)
+
 Try `spawn {"assembly": "child", "blocks": {"kv": "builtin:kv"}, "public": "kv"}`
 in the shell: spawn(2) is a write to `iso/proc`, wait(2) is a blocking
 read of the returned handle, and kill(2) is a Null write to it.
