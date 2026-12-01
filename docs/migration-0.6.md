@@ -129,6 +129,8 @@ be visible.
 | An option write to a failed connection | `Conflict` |
 | All of `3ff0::/12` classed as documentation | Only `3fff::/20`; wildcard and name rules admit the rest as global |
 | A `{name}` template component never matched a descriptor field name | It does, except where it ends the template (`resolve/type/ready` is watchable) |
+| A read whose path matches no template (`tcp/ready/wait/100`, `tcp/conns/3/rx`) was absent | `InvalidArgument` (`structfs_net::unserved`); check `meta` for what a provider serves |
+| A connection whose end of file had been read stayed on `tcp/ready` while it had read interest | It leaves the lens once `rx` answers empty; `ready/read` still answers |
 
 Policies that relied on two links differing only in case or a trailing dot
 now see one replace the other; give them distinct names.
@@ -165,7 +167,11 @@ to a new file `logs`. Rename such files or directories.
 | `--replay` with `-p`/`--publish` or `--allow-connect` | Usage error: a replay mounts the network unmounted, so these flags have nothing to grant |
 | Two blocks whose keys map to one transcript file (`a b` and `a_b`; `Web` and `web`) shared it | `Conflict` naming both blocks |
 | `--allow-connect` accepted IPv4-embedding IPv6 loopback networks (`[::ffff:127.0.0.0/104]:*` and NAT64, compatible, 6to4 spellings) | Refused, like `127.0.0.0/8` |
+| SIGTERM, SIGINT or SIGHUP killed `fw` at once | A graceful assembly shutdown (`iso/shutdown/requested`); repeats never escalate; `--stop-timeout SECS` (default 10) forces it; SIGQUIT still exits at once |
+| `fw run`'s public block with no `stdio` got `null` | `host`; say `"stdio": "null"` to keep it silent |
 
 Drop the network flags from replay command lines, give blocks keys that
 differ by more than case or punctuation when recording, and drop loopback
-rules: loopback is always the block's own.
+rules: loopback is always the block's own. Guests that should stop on a
+signal read `iso/shutdown/requested`; scripts that relied on an instant
+kill send SIGQUIT or pass a short `--stop-timeout`.
