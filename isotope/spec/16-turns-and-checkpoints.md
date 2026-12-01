@@ -202,7 +202,21 @@ Within a turn, the runtime guarantees:
   `iso/server/requests` with an empty mailbox (shutdown still answers
   Null), `iso/stdio/stdin` with no line waiting, `iso/time/after/{ms}`
   (which never sleeps in a turn), `iso/console/ready`, and the `proc`
-  waits.
+  waits. Without a console, `iso/stdio/stdin` answers absent in a turn
+  **always**: its line source cannot be tried once without taking the
+  line, so a turn never reads it. With a console, stdin lines share the
+  console's queue and are tried once like `rx`. A turn-driven Block that
+  needs input reads `iso/console/rx/{max}` and waits on
+  `iso/console/ready` through its wake set.
+- **Descriptors known only from a pin.** `expired` is not part of a class
+  record (spec 12, *Classes Declared by Stores*), because a replay
+  performs no read and has no use for it. A descriptor the runtime learned
+  live keeps its `expired`. One it knows only from a class record, which
+  is the case after a seek's handoff for a path a pin covers, answers
+  **absent** when it expires. A store whose blocking paths declare
+  `deadline_exceeded` therefore answers absent for those paths in the
+  continuation of a seek, until the runtime learns the descriptor live
+  again (open question 13).
 - **"Tried once"** means the runtime polls the store's future once and
   drops it if it is not ready (in Rust, with a no-op waker). A store MUST
   NOT take anything away, or change anything, on a poll that does not
@@ -278,7 +292,12 @@ read iso/turn/woke
 
 `reason` is one of those in *Continuation and split invariance*.
 `watches` lists the tags whose targets were ready when the runtime
-checked, in wake-set order, and more than one may be listed. The value is
+checked, in wake-set order, and more than one may be listed. A watch
+whose target read is refused or fails while the Block is idle (an
+unwired path, a released handle, a store error) **counts as fired** and
+is listed, just as a failed `iso/watches` watch delivers its `ready`
+event with an error (spec 09). The Block learns the error by reading the
+target itself. The value is
 fixed when the turn begins and is recorded **on the turn's turn line**
 (*Turn lines*). Reading it is therefore not a transcript operation. A
 replay answers it from the turn line being replayed, and the remainder of
@@ -388,7 +407,9 @@ never from the interleaved turn:
   the runtime evaluated the wake set (a mailbox event already consumed by
   a serve turn is no longer pending, so it is not listed);
 - after `stopped`, the next ordinary turn is a `step`, or a `budget` turn
-  once the stop hold is released by `{"resume": true}`;
+  once the stop hold is released by `{"resume": true}`. The first ordinary
+  turn after that release reads `{"reason": "budget"}`, a continuation,
+  because a stopped Block's computation resumes where it halted;
 - a management `step` always reads `{"reason": "step"}`. It is a
   continuation after `running` or `stopped`, and an ordinary
   non-continuation turn after `idle` (*Continuation and split
@@ -595,7 +616,7 @@ A transcribed turn-driven Block's transcript gains two lines per turn: a
 - Both lines are **operations**. They count in seek horizons and replay
   counts, and each has a session-log witness: `"op": "turn"` with
   `outcome` `"turn"`, and `"op": "turned"` with `outcome`
-  `"turned:<result>"`. Both take part in repeat lines. Two turn lines are
+  `"turned:<result>"`, both with `"path": "iso/turn"`. Both take part in repeat lines. Two turn lines are
   identical when `budget` and `woke` are equal. Two turned lines are
   identical when `result` is equal, and their stamps are handled as
   entry stamps are (below). 300,000 identical idle turns therefore record
@@ -662,7 +683,13 @@ The runtime finds it online, replaying turn by turn:
    no `turn_stamp`.
 
 Split invariance makes the short turn's operations a prefix of the
-recorded turn's. If the replay continues past the landing point, the
+recorded turn's. **Which prefix** is fixed by the entry stamps: the short
+turn's operations are the recorded turn's operations stamped **at or
+before N**. The rest, stamped after N, belong to the remainder. This puts
+an obligation on the Block: an operation due at unit count N (stamped N)
+is performed before a turn that has spent its budget at N returns, and
+never as the first act of the next turn. That is the same rule a
+continuation already obeys. If the replay continues past the landing point, the
 remainder turn is a continuation (`woke` answers `budget`). Its operations
 are the rest of the recorded turn's, and its result is checked against
 the recorded turned line.
@@ -700,9 +727,14 @@ claim to replay each other's transcripts.
   checkpoint's, with the artifact's manifest **before the Block starts**.
   A mismatch, including a key on one side only, is refused with a typed
   error: `conflict`, "replay key mismatch: recorded `<a>`, artifact
-  declares `<b>`". In the reference runtime this is a `RuntimeError`
-  variant naming both keys, raised by instantiation, so no operation is
-  answered and nothing diverges later.
+  declares `<b>`". The check happens when the Block's task opens its
+  transcript, **before its namespace is built** and before any operation,
+  so no operation is answered and nothing diverges later. In the
+  reference runtime this is a `RuntimeError` variant naming both keys,
+  and the Block's run fails with it. It is not raised by
+  `Runtime::instantiate`, which is synchronous while transcript stores
+  are asynchronous. A host sees the refusal as the Block's failure, not
+  as an instantiation error.
 - The key does not replace the artifact hash. A checkpoint also names its
   artifact (below), and memory images never cross artifacts.
 
@@ -1718,8 +1750,9 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     stepped to the first boundary at stamp N.
 14. `a_mismatched_replay_key_is_refused_before_start`: replaying a
     `turn-counter/1` transcript with an artifact declaring
-    `turn-counter/2` fails at instantiation with the typed error, and the
-    Block answers no operation.
+    `turn-counter/2` fails the Block's run with the typed error when its
+    task opens the transcript, before its namespace exists, and the Block
+    answers no operation.
 15. `a_changed_stamp_diverges`: a transcript with one stamp edited diverges
     at that entry.
 16. `restore_reconciles_the_network`: a `turn-counter` variant holds a
@@ -1855,6 +1888,14 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     let a host store declare it only through `with_meta_lens` hosts the
     embedder opts in, as classes are today. Never take it from a guest or
     a peer Block.
+13. **`expired` after a seek.** A descriptor known only from a class
+    record answers absent when it expires (*A turn never waits on a
+    declared wait*), so a store declaring `deadline_exceeded` answers
+    differently in a seek's continuation than in a straight run.
+    *Recommendation:* add an optional `expired` field to class records in
+    a later revision, written only when the descriptor declares
+    `deadline_exceeded`. That keeps every existing transcript and fixture
+    valid. No consumer in zaqaru's asks needs it yet.
 
 ## Relation to Other Chapters
 
