@@ -119,6 +119,8 @@ impl Drop for PendingCall {
             cancel.cancel();
         }
         cell.callers.remove(&self.token);
+        cell.inside.remove(&self.token);
+        cell.served.remove(&self.token);
         cell.queue.retain(
             |event| !matches!(&event.event, BlockEvent::Request(request) if request.token == self.token),
         );
@@ -179,6 +181,15 @@ impl BlockCell {
             }
             cell.responses.insert(token, tx);
             cell.request_cancels.insert(token, CancelToken::new());
+            // A turn of this block's own instance is calling it: while the
+            // instance is held, the request is owed a serve turn (spec 16).
+            let inside = match (crate::hold::caller(), self.holds()) {
+                (Some((caller, _)), Some((mine, _))) => Arc::ptr_eq(&caller, mine),
+                _ => false,
+            };
+            if inside {
+                cell.inside.insert(token);
+            }
             if self.sim.is_some() {
                 // Remember who parks on this token, so the response can
                 // make them runnable during the responder's turn.
@@ -410,6 +421,8 @@ impl BlockCell {
             if let Some(cancel) = cell.request_cancels.remove(&token) {
                 cancel.cancel();
             }
+            cell.inside.remove(&token);
+            cell.served.remove(&token);
             (cell.responses.remove(&token), cell.callers.remove(&token))
         };
         if let Some(sender) = sender {
@@ -432,6 +445,53 @@ impl BlockCell {
         // (the responder's) turn.
         if let (Some((_, turnstile)), Some(caller)) = (&self.sim, caller) {
             turnstile.wake_response(&caller);
+        }
+    }
+
+    /// Whether [`Self::owed_serve`] would name a Request (nothing is marked).
+    pub(crate) fn owes_serve(&self) -> bool {
+        let cell = self.lock();
+        cell.inside
+            .iter()
+            .any(|token| !cell.served.contains(token) && cell.responses.contains_key(token))
+    }
+
+    /// The unanswered Requests a turn of this block's own instance made of
+    /// it that have not had their serve turn yet (spec 16, *Holds*): each
+    /// is marked served, so it gets exactly one.
+    pub(crate) fn owed_serve(&self) -> Vec<u64> {
+        let mut cell = self.lock();
+        let owed: Vec<u64> = cell
+            .inside
+            .iter()
+            .filter(|token| !cell.served.contains(token) && cell.responses.contains_key(token))
+            .copied()
+            .collect();
+        cell.served.extend(owed.iter().copied());
+        owed
+    }
+
+    /// A serve turn returned: each of `tokens` still unanswered fails its
+    /// caller at once with `conflict` — nothing else can answer it while
+    /// the instance is held — and leaves the mailbox if it was never read.
+    pub(crate) fn fail_unserved(&self, tokens: &[u64]) {
+        let unanswered: Vec<u64> = {
+            let mut cell = self.lock();
+            let unanswered: Vec<u64> = tokens
+                .iter()
+                .filter(|token| cell.responses.contains_key(token))
+                .copied()
+                .collect();
+            cell.queue.retain(|event| {
+                !matches!(&event.event, BlockEvent::Request(request)
+                    if unanswered.contains(&request.token))
+            });
+            unanswered
+        };
+        let error =
+            Error::conflict("callee is held or stopped and did not answer in its serve turn");
+        for token in unanswered {
+            self.respond(token, crate::protocol::error_to_response(&error));
         }
     }
 

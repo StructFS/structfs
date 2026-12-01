@@ -50,8 +50,10 @@ There are exactly two supported ways to run guest code:
    `builtin:` native block, a `.wasm` file (loaded by the built-in core-wasm
    loader or a registered adapter loader), or an artifact identifier
    registered ahead of time with `RuntimeConfig::register_core_artifact` /
-   `register_artifact`. `Runtime::management_store` and a block's granted
-   `iso/proc` are the store-surface form of the same call.
+   `register_artifact`. `Runtime::management_store` (whose `instances`
+   collection spawns, and whose handles also hold and step turn-driven
+   instances, spec 16) and a block's granted `iso/proc` are the
+   store-surface form of the same call.
 2. **Owned embedding** — `CoreWasmBlock::start_sync` / `start_async` run one
    prepared core-wasm artifact over a host store you own, under an explicit
    `CleanupSupervisor` and `ExecutionPolicy`, and give the host store back

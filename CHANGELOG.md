@@ -10,6 +10,52 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-runtime: holds, steps and the management store (spec 16
+  stage 2a: *Holds*, *The Management Store*, *Controlling turns*).
+  **Breaking:** `Runtime::management_store` answers a `ManagementStore`
+  whose root lists `instances` and `meta`: spawn by writing to `instances`
+  (handles at `instances/outstanding/{id}`); References are relative to the
+  store's root. Each handle adds `paused` (the management hold: `true`,
+  `false`, or `"pending"`), `blocks/<b>/turn` (`{status, held, unit,
+  stamp?, turns, wake?, step?}`; `{"resume": true}` releases the Block's
+  stop hold), `blocks/<b>/step` (`{"budget": n}` runs one ordinary turn,
+  reason `step`, once the hold is established) and `endpoints.store`;
+  `meta` describes every path, and an `iso/proc` handle answers these
+  `not_found`. Holds are counted per instance (nested assemblies share
+  one): the management hold, each Block's stop hold — **Breaking:** a
+  `stopped` Block now holds its instance until resumed instead of waiting
+  for its shutdown — and each step. While held, ordinary turns stop
+  instance-wide, an idle Block's wake set is disarmed, and a Block that a
+  turn of its own instance is calling gets one recorded serve turn
+  (`turn(0)`, `woke` `serve`, never changing its scheduling state); a
+  Request left unanswered by it fails `conflict` at once. A hold-taking
+  write from a turn of the same instance answers at once and takes effect
+  when the caller's turn returns. A run-driven Block makes its instance
+  unholdable (`conflict`); there a `stopped` Block stops alone, as
+  before. A pausing seek holds its instance from instantiation (the other
+  Blocks round their horizons up to their next turned line) and hands off
+  when the hold is released; `fw` mounts no management store, so there
+  only stopping the run releases it. The instance's shutdown (not one
+  Block's) releases every hold, after which `paused true` and `step` are
+  `conflict`. A Block stopped alone serves, in serve turns, the calls its
+  instance's Blocks make of it, run-driven ones included. A spawned
+  instance starts once its handle is published, and its Blocks name it at
+  `instances/self`. Under
+  `Determinism::Simulation` a held Block parks with the scheduler (its
+  grant given up), and what a hold lets it do (a step, a serve turn, the
+  release, a step's end) is granted at a scheduling point without a draw,
+  so a hold neither wedges nor perturbs the seeded draws, and a held
+  instance's virtual clocks skip the scheduler's passages of time. `ManagementStore::
+  with_imports` offers host imports to spawned definitions, and
+  `ManagementStore::host_store` wires the store into its own instances.
+  The `turn-counter` fixture takes a first breakpoint as `args[2]`, and a
+  `turn-caller` variant calls a peer. Checkpoints, pages, blobs, restore,
+  `accept`, `checkpointable` and observation are stage 2b.
+- featherweight-runtime: time stands still while an instance is held (spec
+  16, *Holds*). `iso/time/monotonic` does not move while a hold is
+  established, an `iso/timers` timer keeps its remaining span across a hold
+  and fires only after the release, and an `iso/watches` event is posted
+  only once the instance is released. Wall-clock reads still move.
 - service: `handles::conformance::check_listing` certifies that
   `outstanding` lists a minted handle by a Reference that reads back at its
   address and whose target reads, and that a released handle is no longer

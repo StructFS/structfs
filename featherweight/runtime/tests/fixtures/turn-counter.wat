@@ -19,7 +19,13 @@
 ;; reaches a multiple of 5000 it writes a wake set (`iso/console/ready`,
 ;; and a deadline `iso/self/args[1]` ms ahead on `iso/time/monotonic`,
 ;; 10 ms by default) and returns 1. It returns 2 (finished) at the tick
-;; count `iso/self/args[0]` names.
+;; count `iso/self/args[0]` names. `iso/self/args[2]`, when given, is a
+;; first breakpoint, as if `break {"at": N}` had been written before it
+;; started.
+;;
+;; A zero-budget turn (an interleaved serve turn, spec 16) serves its
+;; mailbox and spends nothing: it reaches no breakpoint, and its result does
+;; not count as the Block's last return.
 ;;
 ;; Observation, `written_pages` and the hint variants are later stages.
 (module
@@ -60,6 +66,7 @@
   (data (i32.const 1392) "{\22present\22:false,\22result\22:\22ok\22}")    ;; 31
   (data (i32.const 1424)
     "{\22serialization\22:\22application/json\22,\22turn\22:{\22unit\22:\22ticks\22,\22quantum\22:1000},\22replay_key\22:\22turn-counter/1\22}") ;; 105
+  (data (i32.const 1536) "iso/self/args/2")               ;; 15
 
   (func (export "manifest") (param $ret i32) (result i32)
     (i32.store (local.get $ret) (i32.const 1424))
@@ -247,13 +254,17 @@
     (drop (call $wr (i32.const 1160) (i32.const 13) (i32.const 4096)
       (i32.add (local.get $n) (i32.const 83)))))
 
-  ;; The first non-budget turn: the tick limit and the deadline span.
+  ;; The first non-budget turn: the tick limit, the deadline span and the
+  ;; first breakpoint.
   (func $init
     (if (i32.eqz (call $rd (i32.const 1064) (i32.const 15)))
       (then (i64.store (i32.const 520) (call $parse (i32.load (i32.const 16))
         (i32.add (i32.load (i32.const 16)) (i32.load (i32.const 20)))))))
     (if (i32.eqz (call $rd (i32.const 1080) (i32.const 15)))
       (then (i64.store (i32.const 536) (call $parse (i32.load (i32.const 16))
+        (i32.add (i32.load (i32.const 16)) (i32.load (i32.const 20)))))))
+    (if (i32.eqz (call $rd (i32.const 1536) (i32.const 15)))
+      (then (i64.store (i32.const 528) (call $parse (i32.load (i32.const 16))
         (i32.add (i32.load (i32.const 16)) (i32.load (i32.const 20))))))))
 
   ;; Read `iso/turn/woke`: whether it reads `budget`. Any other woke is
@@ -294,7 +305,10 @@
   (func (export "turn") (param $budget i64) (result i32)
     (local $result i32)
     (local.set $result (call $ticking (local.get $budget)))
-    (i32.store (i32.const 2604) (local.get $result))
+    ;; An interleaved (zero-budget) turn's result is not the Block's last
+    ;; return: its scheduling state is unchanged.
+    (if (i64.ne (local.get $budget) (i64.const 0))
+      (then (i32.store (i32.const 2604) (local.get $result))))
     (local.get $result))
 
   (func $ticking (param $budget i64) (result i32)
@@ -308,7 +322,8 @@
         (call $drain)))
     (local.set $end (i64.add (global.get $ticks) (local.get $budget)))
     (loop $tick
-      (if (i64.eq (global.get $ticks) (i64.load (i32.const 528)))
+      (if (i32.and (i64.ne (local.get $budget) (i64.const 0))
+                   (i64.eq (global.get $ticks) (i64.load (i32.const 528))))
         (then (i64.store (i32.const 528) (i64.const -1)) (return (i32.const 3))))
       (if (i64.ge_u (global.get $ticks) (i64.load (i32.const 520)))
         (then (return (i32.const 2))))

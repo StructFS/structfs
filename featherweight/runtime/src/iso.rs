@@ -436,6 +436,11 @@ async fn run_watch(
         // Immediate shutdown: the watch ends unfired.
         _ = cell.cancel.cancelled() => None,
     };
+    // Disarmed while the instance is held (spec 16): the event is posted
+    // once the last hold is released.
+    if outcome.is_some() && cell.wait_released().await.is_err() {
+        return;
+    }
     // One-shot: the id leaves the table as the event is posted, both
     // under the table's lock (or before the reservation is refunded,
     // unfired). A cancel that removed it first wins, and nothing is
@@ -1400,19 +1405,38 @@ impl IsoSurface {
         let table = self.timers.clone();
         let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         let task = self.handle.spawn(async move {
-            tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {
-                    let mut timers = table.lock().unwrap_or_else(|e| e.into_inner());
-                    // A cancel that came first wins: nothing is posted.
-                    if timers.remove(&id).is_some() {
-                        let _ = cell.deliver_event_from(
-                            BlockEvent::Timer { tag },
-                            charge,
-                            Some(EventOrigin::Timer(id)),
-                        );
-                    }
+            // The block's clock stands still while its instance is held
+            // (spec 16): a timer keeps its remaining span across a hold —
+            // it is pushed back by however long the instance stood still —
+            // and fires only once the hold is released. The span is measured
+            // on tokio's clock and the held time on the std clock: the two
+            // agree unless tokio's time is paused (a test harness), where
+            // only an instance that is never held keeps exact timers.
+            let mut until = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
+            let mut counted = cell.stood_still();
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(until) => {}
+                    _ = cell.cancel.cancelled() => return,
                 }
-                _ = cell.cancel.cancelled() => {}
+                if cell.wait_released().await.is_err() {
+                    return;
+                }
+                let stood = cell.stood_still();
+                if stood <= counted {
+                    break;
+                }
+                until += stood - counted;
+                counted = stood;
+            }
+            let mut timers = table.lock().unwrap_or_else(|e| e.into_inner());
+            // A cancel that came first wins: nothing is posted.
+            if timers.remove(&id).is_some() {
+                let _ = cell.deliver_event_from(
+                    BlockEvent::Timer { tag },
+                    charge,
+                    Some(EventOrigin::Timer(id)),
+                );
             }
         });
         timers.retain(|_, task| !task.is_finished());

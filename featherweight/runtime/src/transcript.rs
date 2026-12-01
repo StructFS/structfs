@@ -1379,6 +1379,21 @@ impl BlockTranscript {
     /// Load a transcript prefix for seek-then-live: replay `to` entries
     /// (`None` = all of them), then hand off instead of failing.
     pub(crate) async fn seeking(log: HostStore, to: Option<u64>) -> Result<Self, Error> {
+        Self::seeking_prefix(log, to, false).await
+    }
+
+    /// [`Self::seeking`] for a Block that is not a pausing seek's target
+    /// (spec 16, *Seek to a unit*): its horizon is rounded up to its next
+    /// boundary — past the turned line of a turn it falls inside — so it
+    /// hands off between turns, where the held instance stops it.
+    pub(crate) async fn seeking_to_boundary(
+        log: HostStore,
+        to: Option<u64>,
+    ) -> Result<Self, Error> {
+        Self::seeking_prefix(log, to, true).await
+    }
+
+    async fn seeking_prefix(log: HostStore, to: Option<u64>, round: bool) -> Result<Self, Error> {
         let mut loaded = Self::replaying(log).await?;
         let BlockTranscript::Replaying {
             entries,
@@ -1390,6 +1405,10 @@ impl BlockTranscript {
             unreachable!("replaying() builds Replaying");
         };
         if let Some(horizon) = to {
+            let horizon = match round {
+                true => next_boundary(entries, horizon),
+                false => horizon,
+            };
             let ops = truncate_prefix(entries, horizon);
             // A horizon past the transcript's end names a state the
             // recording does not hold (its tail lost, or the wrong
@@ -1544,6 +1563,39 @@ pub(crate) struct UnitSeek {
     pause: bool,
     total: u64,
     lines: VecDeque<Line>,
+}
+
+/// The first operation count at or after `horizon` that is not inside a
+/// turn: `horizon` itself, or the count just past the turned line of the
+/// turn it falls inside (the transcript's end, when that turn never
+/// returned).
+fn next_boundary(entries: &VecDeque<Line>, horizon: u64) -> u64 {
+    let mut ops = 0u64;
+    let mut open = false;
+    for line in entries {
+        let (cycle, count): (&[Arc<Recorded>], u64) = match line {
+            Line::Op(_, record) => (std::slice::from_ref(record), 1),
+            Line::Repeat { cycle, count, .. } => (cycle.as_slice(), *count),
+            // Not operations.
+            _ => (&[], 0),
+        };
+        if cycle.is_empty() {
+            continue;
+        }
+        // A repeat line's operations, without expanding it.
+        for j in 0..count {
+            if ops >= horizon && !open {
+                return ops;
+            }
+            match &*cycle[(j % cycle.len() as u64) as usize] {
+                Recorded::Turn { .. } => open = true,
+                Recorded::Turned { .. } => open = false,
+                Recorded::Entry(_) => {}
+            }
+            ops += 1;
+        }
+    }
+    ops
 }
 
 /// Cut `entries` just after their `horizon`-th operation — each a repeat

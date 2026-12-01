@@ -63,6 +63,8 @@ struct Prepared {
     eager: Vec<Arc<BlockCell>>,
     provider_owner: structfs_service::Owner,
     spawned: super::SpawnedChildren,
+    /// The instance's holds, shared by every level of the tree.
+    holds: Arc<crate::hold::Holds>,
 }
 
 impl Prepared {
@@ -81,6 +83,8 @@ impl Prepared {
                 .map(|(_, child)| child.into_instance(ctx))
                 .collect(),
             spawned: self.spawned,
+            holds: self.holds,
+            deferred_start: std::sync::Mutex::new(Vec::new()),
         })
     }
 }
@@ -267,7 +271,23 @@ impl RuntimeInner {
         imports: HashMap<String, HostStore>,
         base_dir: &std::path::Path,
     ) -> Result<Arc<AssemblyInstance>> {
-        let instance = self.instantiate_scoped(def, imports, base_dir, &def.name);
+        self.instantiate_starting(def, imports, base_dir, true)
+    }
+
+    /// [`Self::instantiate`]; with `start` false nothing starts until
+    /// [`AssemblyInstance::start_deferred`] (the management surface publishes
+    /// an instance's handle first, so its Blocks' first turns can name it).
+    fn instantiate_starting(
+        self: &Arc<Self>,
+        def: &AssemblyDef,
+        imports: HashMap<String, HostStore>,
+        base_dir: &std::path::Path,
+        start: bool,
+    ) -> Result<Arc<AssemblyInstance>> {
+        let instance = self.instantiate_scoped(def, imports, base_dir, &def.name, start);
+        if !start {
+            return instance;
+        }
         // Simulation: the first scheduling decision waits until the
         // WHOLE tree — nested assemblies included — is enrolled, so the
         // schedule never races the host thread's remaining enrollment.
@@ -292,13 +312,26 @@ impl RuntimeInner {
         imports: HashMap<String, HostStore>,
         base_dir: &std::path::Path,
     ) -> Result<Arc<AssemblyInstance>> {
+        self.instantiate_async_starting(def, imports, base_dir, true)
+            .await
+    }
+
+    /// [`Self::instantiate_async`]; with `start` false, see
+    /// [`Self::instantiate_starting`].
+    pub(crate) async fn instantiate_async_starting(
+        self: &Arc<Self>,
+        def: &AssemblyDef,
+        imports: HashMap<String, HostStore>,
+        base_dir: &std::path::Path,
+        start: bool,
+    ) -> Result<Arc<AssemblyInstance>> {
         let inner = self.clone();
         let def = def.clone();
         let base_dir = base_dir.to_path_buf();
         let task = self
             .ctx
             .handle
-            .spawn_blocking(move || inner.instantiate(&def, imports, &base_dir));
+            .spawn_blocking(move || inner.instantiate_starting(&def, imports, &base_dir, start));
         let mut pending = PendingInstantiation {
             ctx: self.ctx.clone(),
             task: Some(task),
@@ -320,6 +353,7 @@ impl RuntimeInner {
         imports: HashMap<String, HostStore>,
         base_dir: &std::path::Path,
         scope: &str,
+        start: bool,
     ) -> Result<Arc<AssemblyInstance>> {
         for import in def.imports.keys() {
             if !imports.contains_key(import) {
@@ -335,12 +369,42 @@ impl RuntimeInner {
             claims: Vec::new(),
             armed: true,
         };
-        let mut prepared = self.prepare(def.clone(), base_dir, scope, &mut rollback)?;
+        // One instance, one set of holds (spec 16): nested assemblies share
+        // it; an assembly a block spawns is instantiated here as an
+        // instance of its own.
+        let holds = crate::hold::Holds::new();
+        let mut prepared = self.prepare(def.clone(), base_dir, scope, &holds, &mut rollback)?;
         self.check_seek_target(scope)?;
+        // A pausing seek whose target is a Block of this instance holds the
+        // instance before anything starts (spec 16, *Seek to a unit*): every
+        // other Block replays to its next boundary and waits there, so none
+        // runs a live turn before the target lands.
+        if let crate::TranscriptMode::SeekStamp {
+            target,
+            pause: true,
+            ..
+        } = &self.ctx.transcript_mode
+        {
+            if holds.contains(target) {
+                holds.pause_now();
+            }
+        }
         self.register(&mut prepared, &imports, base_dir)?;
-        self.start(&prepared)?;
+        let order = self.start_order(&prepared);
+        if start {
+            for cell in &order {
+                self.ctx.ensure_started(cell)?;
+            }
+        }
         rollback.armed = false;
-        Ok(prepared.into_instance(&self.ctx))
+        let instance = prepared.into_instance(&self.ctx);
+        if !start {
+            *instance
+                .deferred_start
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = order;
+        }
+        Ok(instance)
     }
 
     /// A seek to a unit names its target by transcript key
@@ -414,6 +478,7 @@ impl RuntimeInner {
         def: AssemblyDef,
         base_dir: &std::path::Path,
         scope: &str,
+        holds: &Arc<crate::hold::Holds>,
         rollback: &mut Rollback,
     ) -> Result<Prepared> {
         // A definition built or edited in code skips the parser's checks;
@@ -460,7 +525,7 @@ impl RuntimeInner {
                 // definition's name: two nestings of one definition must
                 // not share transcript identities.
                 let child_scope = format!("{scope}/{name}");
-                let child = self.prepare(child_def, base_dir, &child_scope, rollback)?;
+                let child = self.prepare(child_def, base_dir, &child_scope, holds, rollback)?;
                 cells.insert(name.clone(), child.public.clone());
                 children.push((name.clone(), child));
                 continue;
@@ -476,6 +541,21 @@ impl RuntimeInner {
                 cell.attach_simulation(&key, turnstile.clone());
             }
             let cell = Arc::new(cell);
+            // A native block, or a module without `turn`, is run-driven.
+            let unit = match &driver {
+                Driver::Wasm(driver, _) => driver.turn_unit(),
+                Driver::Native(_) => None,
+            };
+            // A Block that will replay a transcript is replaying from the
+            // start (spec 16: `paused true` is refused while one replays).
+            let replaying = matches!(
+                self.ctx.transcript_mode,
+                crate::TranscriptMode::Replay(_)
+                    | crate::TranscriptMode::Seek { .. }
+                    | crate::TranscriptMode::SeekStamp { .. }
+            );
+            holds.register(&key, unit, replaying, &cell);
+            cell.attach_holds(holds.clone(), key.clone());
             rollback.cells.push(cell.clone());
             cells.insert(name.clone(), cell);
             keys.insert(name.clone(), key);
@@ -496,6 +576,7 @@ impl RuntimeInner {
             eager: Vec::new(),
             provider_owner,
             spawned: Arc::default(),
+            holds: holds.clone(),
         })
     }
 
@@ -628,24 +709,22 @@ impl RuntimeInner {
     /// under simulation, where every block starts at once: autonomous
     /// blocks are what concurrency means, and the seeded schedule needs
     /// them all in the runnable set from the top.
-    fn start(self: &Arc<Self>, prepared: &Prepared) -> Result<()> {
+    /// The cells to start, in that order (starting one twice is nothing).
+    fn start_order(self: &Arc<Self>, prepared: &Prepared) -> Vec<Arc<BlockCell>> {
+        let mut order = Vec::new();
         for (_, child) in &prepared.children {
-            self.start(child)?;
+            order.extend(self.start_order(child));
         }
         // Blocks bound to an instanced import (a network) may be reached
         // through it, which lazy startup cannot see: they start first.
-        for cell in &prepared.eager {
-            self.ctx.ensure_started(cell)?;
-        }
-        self.ctx.ensure_started(&prepared.public)?;
+        order.extend(prepared.eager.iter().cloned());
+        order.push(prepared.public.clone());
         if self.ctx.turnstile().is_some() {
             // Under simulation every block starts (and enrolls) here,
             // in deterministic iteration order; the launch happens once,
             // at the top of the tree, after all enrollment.
-            for cell in prepared.cells.values() {
-                self.ctx.ensure_started(cell)?;
-            }
+            order.extend(prepared.cells.values().cloned());
         }
-        Ok(())
+        order
     }
 }

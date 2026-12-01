@@ -557,18 +557,56 @@ fn route_context(ctx: &RtCtx) -> structfs_service::CallContext {
 
 /// A held Block's one wake under `Simulation`: a shutdown request (which
 /// releases every hold). It has no instant, so time never advances for it.
-struct ShutdownWake(Arc<BlockCell>);
+/// When a held Block may go on: a hold released, a step or a serve turn
+/// due, a shutdown.
+type HoldCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
-impl crate::turnstile::IdleWakes for ShutdownWake {
+/// A Block parked on a hold under `Simulation` (spec 16, *Turns Under
+/// Determinism*, 6): what lets it go on is a management action, so it is
+/// granted without a draw.
+struct HoldWake(HoldCheck);
+
+impl crate::turnstile::IdleWakes for HoldWake {
+    fn urgent(&self) -> bool {
+        (self.0)()
+    }
+
     fn evaluate(&self) -> bool {
-        self.0.shutdown_requested()
+        false
     }
 
     fn next_span(&self) -> Option<i64> {
+        // Held: the Block's timers and deadline are disarmed.
         None
     }
 
     fn fire_due(&self) {}
+}
+
+/// An idle Block's wakes under `Simulation`, and its instance becoming
+/// held, which disarms them: that is a management action, granted without
+/// a draw, checked before the wakes are.
+struct IdleOrHeld {
+    wakes: Arc<crate::iso::SimIdle>,
+    held: HoldCheck,
+}
+
+impl crate::turnstile::IdleWakes for IdleOrHeld {
+    fn urgent(&self) -> bool {
+        (self.held)()
+    }
+
+    fn evaluate(&self) -> bool {
+        self.wakes.evaluate()
+    }
+
+    fn next_span(&self) -> Option<i64> {
+        self.wakes.next_span()
+    }
+
+    fn fire_due(&self) {
+        self.wakes.fire_due()
+    }
 }
 
 /// Where a turn-driven Block's next turn comes from.
@@ -796,11 +834,29 @@ impl Namespace {
         self.iso
             .fast_forward(profile.entropy_words, profile.clock_ticks);
         if pause {
-            // Held at the landing point. Holds are a later stage: until
-            // then the Block's shutdown, which releases every hold, is the
-            // release, and the Block hands off live then.
-            tracing::info!(block = %self.cell.name, "seek landed; held until shutdown");
-            self.wait_hold_release().await;
+            // Held at the landing point: the instance's management hold was
+            // taken when it was instantiated (so no other Block runs a live
+            // turn first), and the Block hands off live when the last hold
+            // is released (`paused false`) — or at its shutdown, which
+            // releases every hold. An instance that cannot be held (it has
+            // a run-driven Block) keeps the pre-hold rule: only shutdown.
+            match self
+                .cell
+                .holds()
+                .cloned()
+                .filter(|(holds, _)| holds.can_hold())
+            {
+                Some((holds, key)) => {
+                    tracing::info!(block = %self.cell.name, "seek landed; held until released");
+                    // Landed: it replays nothing more, so it does not stand
+                    // in the way of a `paused true` while it waits.
+                    holds.set_replaying(&key, false);
+                    let cell = self.cell.clone();
+                    self.wait_hold(Arc::new(move || cell.shutdown_requested() || !holds.held()))
+                        .await?;
+                }
+                None => self.wait_hold_release().await,
+            }
         }
         self.hand_off().await;
         Ok(())
@@ -844,23 +900,70 @@ impl Namespace {
             .ok_or_else(|| Error::cancelled("idle wait ended: the block left the schedule"))
     }
 
-    /// Wait until a hold on this Block is released: a stop hold, or a
-    /// seek paused at its landing. Holds are a later stage, so in this one
-    /// only a shutdown request releases them. Under `Simulation` the
-    /// scheduler grant is released first, parked on a wake only the
-    /// shutdown satisfies, so the other Blocks keep running (spec 16, *Turns
-    /// Under Determinism*, 5: a hold never creates a deadlock), and taken
-    /// again before the Block goes on.
-    pub(crate) async fn wait_hold_release(&self) {
-        let Some((key, turnstile)) = self.cell.sim() else {
-            self.cell.wait_shutdown_requested().await;
-            return;
+    /// [`Self::idle_wait`] that also ends — answering `None` — when `held`
+    /// holds: the instance became held, which disarms the wake set (spec 16,
+    /// *Holds*). Under `Simulation` that is a management action, granted
+    /// without a draw; otherwise the hold is raced against the wait, the
+    /// hold first, so a virtual clock is not advanced to a deadline the hold
+    /// disarmed.
+    pub(crate) async fn idle_wait_or_held(
+        &self,
+        held: HoldCheck,
+    ) -> Result<Option<crate::turn::IdleExit>, Error> {
+        let Some(turns) = &self.turns else {
+            return Err(Error::conflict("not a turn-driven block"));
         };
-        if self.cell.shutdown_requested() {
-            return;
+        if held() {
+            return Ok(None);
         }
-        turnstile.park_idle(key, Arc::new(ShutdownWake(self.cell.clone())));
+        let Some((key, turnstile)) = self.cell.sim() else {
+            let cell = self.cell.clone();
+            return tokio::select! {
+                biased;
+                waited = cell.wait_gate(|| held().then_some(())) => waited.map(|()| None),
+                woke = self.iso.idle_wait(turns) => woke.map(Some),
+            };
+        };
+        let wakes = self.iso.simulated_idle(turns);
+        turnstile.park_idle(
+            key,
+            Arc::new(IdleOrHeld {
+                wakes: wakes.clone(),
+                held,
+            }),
+        );
         turnstile.wait_turn(key).await;
+        Ok(wakes.take_woke().map(crate::turn::IdleExit::Woke))
+    }
+
+    /// Wait while held, until `go_on` holds: a hold released, a step or a
+    /// serve turn due, a shutdown (spec 16, *Holds*). Under `Simulation` the
+    /// scheduler grant is released first, so the other Blocks keep running
+    /// (*Turns Under Determinism*, 5: a hold never creates a deadlock), and
+    /// taken again — without a draw, at a scheduling point (6) — before the
+    /// Block goes on. Immediate shutdown ends the wait `cancelled`.
+    pub(crate) async fn wait_hold(&self, go_on: HoldCheck) -> Result<(), Error> {
+        if go_on() {
+            return Ok(());
+        }
+        let Some((key, turnstile)) = self.cell.sim() else {
+            return self.cell.wait_gate(|| go_on().then_some(())).await;
+        };
+        turnstile.park_idle(key, Arc::new(HoldWake(go_on)));
+        turnstile.wait_turn(key).await;
+        if self.cell.cancel.is_cancelled() {
+            return Err(Error::cancelled("block shutdown (immediate)"));
+        }
+        Ok(())
+    }
+
+    /// Wait until a stop or a paused seek that no instance hold covers is
+    /// released: only a shutdown releases it ([`Self::wait_hold`]).
+    pub(crate) async fn wait_hold_release(&self) {
+        let cell = self.cell.clone();
+        let _ = self
+            .wait_hold(Arc::new(move || cell.shutdown_requested()))
+            .await;
     }
 
     /// Between two ordinary turns under `Simulation`: the grant ends, and

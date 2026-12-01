@@ -82,6 +82,12 @@ pub(crate) trait IdleWakes: Send + Sync {
     /// Step 4, after the advance: fire what is now due (timers deliver
     /// their events).
     fn fire_due(&self);
+    /// Whether a management action (spec 16, *Turns Under Determinism*, 6:
+    /// a hold's step, serve turn or release) lets the block go on: checked
+    /// before [`Self::evaluate`], and granted without a draw.
+    fn urgent(&self) -> bool {
+        false
+    }
 }
 
 // The block key the current OS thread is executing, when it is a
@@ -148,6 +154,9 @@ where
     T: Send + 'static,
 {
     let key = current_block();
+    // A turn's identity travels too (spec 16, *Holds*: a hold-taking write
+    // from inside the instance answers at once).
+    let caller = crate::hold::carry();
     tokio::task::spawn_blocking(move || {
         struct Clear;
         impl Drop for Clear {
@@ -157,6 +166,7 @@ where
         }
         set_current_block(key);
         let _clear = Clear;
+        let _caller = caller.install();
         work()
     })
     .await
@@ -168,6 +178,9 @@ struct TurnState {
     holder: Option<String>,
     /// Ready to run, awaiting a grant.
     runnable: BTreeSet<String>,
+    /// Made runnable by a management action: granted first, in key order,
+    /// without a draw.
+    urgent: BTreeSet<String>,
     /// Parked, with whether the park is a dependency on a peer (a
     /// call) rather than idleness (a mailbox wait). Only dependency
     /// parks arm deadlock detection.
@@ -222,6 +235,7 @@ impl Turnstile {
                 rng: seed ^ 0x7375_6c61_7469_6f6e, // "sulation"
                 holder: None,
                 runnable: BTreeSet::new(),
+                urgent: BTreeSet::new(),
                 parked: BTreeMap::new(),
                 gone: BTreeSet::new(),
                 grants: BTreeMap::new(),
@@ -240,6 +254,12 @@ impl Turnstile {
         *self.on_deadlock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(handler));
     }
 
+    /// The seeded draw state (tests pin it across management actions).
+    #[cfg(test)]
+    pub(crate) fn rng(&self) -> u64 {
+        self.lock().rng
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -248,6 +268,14 @@ impl Turnstile {
     /// the schedule is wedged (deadlock).
     fn schedule(state: &mut TurnState) -> bool {
         if state.holder.is_some() {
+            return false;
+        }
+        // Granted in key order, without a draw.
+        if let Some(key) = state.urgent.pop_first() {
+            state.holder = Some(key.clone());
+            if let Some(grant) = state.grants.get(&key) {
+                grant.notify_one();
+            }
             return false;
         }
         if state.runnable.is_empty() {
@@ -330,17 +358,25 @@ impl Turnstile {
                     .collect()
             };
             for (key, wakes) in &idle {
-                if wakes.evaluate() {
+                // A management action (a hold's step, serve turn or
+                // release) is granted without a draw (spec 16, *Turns
+                // Under Determinism*, 6); it is checked before the wakes.
+                let urgent = wakes.urgent();
+                if urgent || wakes.evaluate() {
                     let mut state = self.lock();
                     if state.idle.remove(key).is_some() {
                         state.parked.remove(key);
-                        state.runnable.insert(key.clone());
+                        match urgent {
+                            true => state.urgent.insert(key.clone()),
+                            false => state.runnable.insert(key.clone()),
+                        };
                     }
                 }
             }
-            // Step 3: the seeded draw.
+            // Step 3: the seeded draw (management actions first, drawing
+            // nothing).
             let mut state = self.lock();
-            if state.holder.is_some() || !state.runnable.is_empty() {
+            if state.holder.is_some() || !state.runnable.is_empty() || !state.urgent.is_empty() {
                 return Self::schedule(&mut state);
             }
             // Step 4: nothing can happen but the passage of time.
@@ -577,6 +613,7 @@ impl Turnstile {
                 state.holder = None;
             }
             state.runnable.remove(key);
+            state.urgent.remove(key);
             state.parked.remove(key);
             state.idle.remove(key);
             state.clocks.remove(key);
@@ -650,6 +687,56 @@ mod tests {
         // A response wake recovers the schedule.
         turnstile.wake_response("a/hermit");
         assert_eq!(turnstile.lock().holder.as_deref(), Some("a/hermit"));
+    }
+
+    /// A held block's wake: urgent (a management action) once its flag is
+    /// set, never an ordinary wake.
+    struct Held(Arc<AtomicBool>);
+
+    impl IdleWakes for Held {
+        fn urgent(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn evaluate(&self) -> bool {
+            false
+        }
+        fn next_span(&self) -> Option<i64> {
+            None
+        }
+        fn fire_due(&self) {}
+    }
+
+    /// Spec 16, *Turns Under Determinism*, 5 and 6: a block a management
+    /// action lets go on (a hold's step, serve turn or release) is granted
+    /// first and without a draw, so the seeded draws are the same as without
+    /// it; and a call parked on a held block, whose serve turn is due, is no
+    /// deadlock.
+    #[test]
+    fn management_actions_draw_nothing_and_holds_wedge_nothing() {
+        let turnstile = Turnstile::new(11);
+        let fired = Arc::new(AtomicBool::new(false));
+        let seen = fired.clone();
+        turnstile.set_deadlock_handler(move || seen.store(true, Ordering::SeqCst));
+        for key in ["a/caller", "a/held"] {
+            turnstile.enroll(key);
+        }
+        {
+            let mut state = turnstile.lock();
+            state.runnable.remove("a/caller");
+            state.holder = Some("a/caller".to_string());
+        }
+        let due = Arc::new(AtomicBool::new(false));
+        turnstile.park_idle("a/held", Arc::new(Held(due.clone())));
+        let rng = turnstile.lock().rng;
+        // The caller calls the held block, whose serve turn is now due.
+        due.store(true, Ordering::SeqCst);
+        turnstile.park("a/caller", ParkKind::Call);
+        assert_eq!(turnstile.lock().holder.as_deref(), Some("a/held"));
+        assert_eq!(turnstile.lock().rng, rng, "the grant drew");
+        assert!(
+            !fired.load(Ordering::SeqCst),
+            "a hold was taken for a deadlock"
+        );
     }
 
     /// An idle block's wakes: a deadline on its own clock.

@@ -1,0 +1,979 @@
+//! Holds: keeping an instance quiescent
+//! ([spec 16](https://github.com/StructFS/structfs/blob/main/isotope/spec/16-turns-and-checkpoints.md),
+//! *Holds*).
+//!
+//! One [`Holds`] belongs to each instance — a top-level assembly with its
+//! nested assemblies; an assembly spawned through `iso/proc` is an
+//! instance of its own. It counts the holds taken on the instance (the
+//! management `paused` hold, each Block's stop hold, and each step in
+//! progress), the ordinary turns in flight, and what the management store
+//! reports about each Block's turns.
+//!
+//! The instance runs ordinary turns only while it holds none. A hold is
+//! *established* once no ordinary turn is in flight; until then the turns
+//! already running finish normally. While held, a Block runs only:
+//!
+//! - a step queued for it, once the hold is established;
+//! - one **serve** turn (`turn(0)`) for each Request a caller inside the
+//!   instance made of it mid-turn, so a turn waiting on a held peer is
+//!   answered or fails `conflict` at once instead of wedging the hold.
+//!
+//! Shutdown releases every hold. The instance's monotonic clock stops while
+//! a hold is established (*Time stands still while held*).
+//!
+//! A hold-taking write made from a turn of the instance itself is never
+//! awaited inside that turn (the turn is in flight, so the hold could never
+//! be established): it answers at once and takes effect when the caller's
+//! turn returns. The caller is known from [`in_turn_of`], which every turn
+//! call runs inside.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use structfs_core_store::{Error, Path, PathComponent, Value};
+use tokio::sync::oneshot;
+
+use crate::block::BlockCell;
+
+/// The management hold (`<inst>/paused`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Paused {
+    Released,
+    /// Requested from inside the instance: taken when the caller's turn
+    /// returns.
+    Pending,
+    Taken,
+}
+
+/// What the management store reports about one Block's turns
+/// (`<inst>/blocks/<b>/turn`).
+#[derive(Clone, Debug)]
+struct BlockTurn {
+    /// The Block's unit; `None` for a run-driven Block.
+    unit: Option<String>,
+    /// `created`, `running`, `idle`, `stopped` or `finished`.
+    status: &'static str,
+    stamp: Option<u64>,
+    turns: u64,
+    wake: Option<Value>,
+    /// Its turns come from a transcript: it cannot be stepped.
+    replaying: bool,
+    /// A step requested from inside the instance waits for its caller's
+    /// turn to return.
+    step_pending: bool,
+    /// Why the last step requested from inside the instance failed, until
+    /// the next step is requested.
+    step_failed: Option<String>,
+    /// The Block's cell: whether it has started at all.
+    cell: Weak<BlockCell>,
+}
+
+/// A queued step: one ordinary turn of `budget`, answered when it returns.
+pub(crate) struct StepOrder {
+    pub(crate) budget: u64,
+    reply: oneshot::Sender<Result<(), Error>>,
+}
+
+impl StepOrder {
+    /// The step's turn returned (or failed).
+    pub(crate) fn answer(self, result: Result<(), Error>) {
+        let _ = self.reply.send(result);
+    }
+}
+
+/// A hold-taking write from inside the instance, taken when its caller's
+/// turn returns.
+enum Deferred {
+    Pause,
+    Step { block: String, budget: u64 },
+}
+
+struct State {
+    paused: Paused,
+    /// Blocks holding their stop hold, by transcript key.
+    stops: BTreeSet<String>,
+    /// Blocks stopped in an instance that cannot be held (it has a
+    /// run-driven Block): each stops alone, holding nothing.
+    solo: BTreeSet<String>,
+    /// A shutdown was requested: it releases every hold, for good.
+    shutdown: bool,
+    /// Actions in progress (steps), each one hold.
+    actions: usize,
+    /// Ordinary turns in flight.
+    in_flight: usize,
+    /// The first run-driven Block registered: holds are refused.
+    run_driven: Option<String>,
+    blocks: BTreeMap<String, BlockTurn>,
+    steps: BTreeMap<String, StepOrder>,
+    deferred: Vec<(String, Deferred)>,
+    /// While a hold is established, since when; and how long the instance
+    /// has stood still in all.
+    stopped_since: Option<Instant>,
+    stopped_for: Duration,
+}
+
+impl State {
+    fn held(&self) -> bool {
+        !self.shutdown
+            && (self.paused == Paused::Taken || !self.stops.is_empty() || self.actions > 0)
+    }
+
+    /// Whether `key` may not start an ordinary turn: the instance is held,
+    /// or `key` stopped alone.
+    fn blocked(&self, key: &str) -> bool {
+        self.held() || (!self.shutdown && self.solo.contains(key))
+    }
+
+    fn established(&self) -> bool {
+        self.held() && self.in_flight == 0
+    }
+
+    /// Start or stop the clock to match whether a hold is established.
+    fn retime(&mut self) {
+        match (self.established(), self.stopped_since) {
+            (true, None) => self.stopped_since = Some(Instant::now()),
+            (false, Some(since)) => {
+                self.stopped_for += since.elapsed();
+                self.stopped_since = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The holds on one instance.
+pub(crate) struct Holds {
+    state: Mutex<State>,
+    /// Every cell of the instance, notified on each change so a Block
+    /// waiting at its gate re-checks.
+    cells: Mutex<Vec<Weak<BlockCell>>>,
+    /// Notified on each change, for the management side's waits.
+    gate: structfs_service::handles::Gate,
+    /// Actions are serialized per instance.
+    actions: tokio::sync::Mutex<()>,
+    /// The instance's virtual clocks (under `Seeded` and `Simulation`),
+    /// which the scheduler's passages of time skip while a hold is
+    /// established.
+    clocks: Mutex<Vec<Weak<crate::determinism::VirtualClock>>>,
+}
+
+/// What a Block's gate allows next.
+pub(crate) enum Gate {
+    /// Not held: an ordinary turn may begin (the caller is counted in
+    /// flight).
+    Run,
+    /// Held and established: this step's turn.
+    Step(StepOrder),
+    /// Held: one serve turn for these inside Requests.
+    Serve(Vec<u64>),
+    /// Held, and nothing to do here: wait for a change.
+    Wait,
+}
+
+impl Holds {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                paused: Paused::Released,
+                stops: BTreeSet::new(),
+                solo: BTreeSet::new(),
+                shutdown: false,
+                actions: 0,
+                in_flight: 0,
+                run_driven: None,
+                blocks: BTreeMap::new(),
+                steps: BTreeMap::new(),
+                deferred: Vec::new(),
+                stopped_since: None,
+                stopped_for: Duration::ZERO,
+            }),
+            cells: Mutex::new(Vec::new()),
+            gate: structfs_service::handles::Gate::new(),
+            actions: tokio::sync::Mutex::new(()),
+            clocks: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// A Block of the instance started with this virtual clock.
+    pub(crate) fn attach_clock(&self, clock: &Arc<crate::determinism::VirtualClock>) {
+        clock.hold_for_instance(self.lock().established());
+        self.clocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(clock));
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Apply `change`, restart or stop the clock, and wake every waiter.
+    fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        let out = {
+            let mut state = self.lock();
+            let out = change(&mut state);
+            state.retime();
+            // Time stands still while held: the scheduler's passages of
+            // time skip the instance's virtual clocks too.
+            let established = state.established();
+            for clock in self
+                .clocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(Weak::upgrade)
+            {
+                clock.hold_for_instance(established);
+            }
+            out
+        };
+        self.notify();
+        out
+    }
+
+    /// [`Self::change`] for a change no Block's gate waits on (what the
+    /// management store reports): only the management side is woken.
+    fn report_change(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.lock());
+        self.gate.notify();
+    }
+
+    fn notify(&self) {
+        self.gate.notify();
+        let cells: Vec<Arc<BlockCell>> = self
+            .cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for cell in &cells {
+            cell.notify_gate();
+        }
+        // Under `Simulation` a held Block parks with the scheduler, which
+        // finds what a hold change allows at its next scheduling point.
+        if let Some((_, turnstile)) = cells.iter().find_map(|cell| cell.sim()) {
+            turnstile.poke();
+        }
+    }
+
+    /// Register a Block of the instance under its transcript key; `unit` is
+    /// `None` for a run-driven Block, which makes the instance unholdable.
+    /// `replaying`: its turns will come from a transcript (it is refused
+    /// `paused true` from the start, not only once it runs).
+    pub(crate) fn register(
+        &self,
+        key: &str,
+        unit: Option<String>,
+        replaying: bool,
+        cell: &Arc<BlockCell>,
+    ) {
+        self.cells
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(cell));
+        let mut state = self.lock();
+        if unit.is_none() && state.run_driven.is_none() {
+            state.run_driven = Some(key.to_string());
+        }
+        state.blocks.insert(
+            key.to_string(),
+            BlockTurn {
+                unit,
+                status: "created",
+                stamp: None,
+                turns: 0,
+                wake: None,
+                replaying,
+                step_pending: false,
+                step_failed: None,
+                cell: Arc::downgrade(cell),
+            },
+        );
+    }
+
+    /// Whether the instance holds any hold.
+    pub(crate) fn held(&self) -> bool {
+        self.lock().held()
+    }
+
+    /// Whether `key` may not start an ordinary turn now.
+    pub(crate) fn blocked(&self, key: &str) -> bool {
+        self.lock().blocked(key)
+    }
+
+    /// Whether the instance can be held: every Block is turn-driven.
+    pub(crate) fn can_hold(&self) -> bool {
+        self.lock().run_driven.is_none()
+    }
+
+    /// Whether `key` is a Block of the instance.
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.lock().blocks.contains_key(key)
+    }
+
+    /// A shutdown of the instance was requested: it releases every hold
+    /// (spec 16), and none is held again.
+    pub(crate) fn shut_down(&self) {
+        self.change(|state| {
+            state.shutdown = true;
+            state.paused = Paused::Released;
+            state.stops.clear();
+            state.solo.clear();
+        });
+    }
+
+    /// How long the instance has stood still (held and established) in all.
+    pub(crate) fn stopped_for(&self) -> Duration {
+        self.stopped_for_at(Instant::now())
+    }
+
+    /// [`Self::stopped_for`] as of `now`, so a clock that subtracts it from
+    /// its own elapsed time at the same instant never goes backwards.
+    pub(crate) fn stopped_for_at(&self, now: Instant) -> Duration {
+        let state = self.lock();
+        state.stopped_for
+            + state
+                .stopped_since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
+    }
+
+    // === The driver's side ===
+
+    /// What `key`'s gate allows now. `owed` names the inside Requests it
+    /// owes a serve turn, asked only while the instance is held.
+    pub(crate) fn gate(&self, key: &str, owed: impl FnOnce() -> Vec<u64>) -> Gate {
+        let mut state = self.lock();
+        if !state.held() {
+            // A Block stopped alone waits for its own release, serving the
+            // calls its instance's turns make of it meanwhile.
+            if state.blocked(key) {
+                let owed = owed();
+                return match owed.is_empty() {
+                    true => Gate::Wait,
+                    false => Gate::Serve(owed),
+                };
+            }
+            state.in_flight += 1;
+            state.retime();
+            return Gate::Run;
+        }
+        if state.established() {
+            if let Some(order) = state.steps.remove(key) {
+                return Gate::Step(order);
+            }
+        }
+        let owed = owed();
+        if owed.is_empty() {
+            Gate::Wait
+        } else {
+            Gate::Serve(owed)
+        }
+    }
+
+    /// Whether a step queued for `key` may run now.
+    pub(crate) fn step_ready(&self, key: &str) -> bool {
+        let state = self.lock();
+        state.established() && state.steps.contains_key(key)
+    }
+
+    /// Count an ordinary turn in flight whatever is held: shutdown releases
+    /// every hold.
+    pub(crate) fn enter_released(&self) {
+        self.change(|state| state.in_flight += 1);
+    }
+
+    /// `key`'s turn returned (`ordinary`: one counted in flight). Hold-taking
+    /// writes it made from inside the instance take effect now.
+    pub(crate) fn turn_returned(self: &Arc<Self>, key: &str, ordinary: bool) {
+        let deferred = self.change(|state| {
+            if ordinary {
+                state.in_flight = state.in_flight.saturating_sub(1);
+            }
+            let (mine, rest) = std::mem::take(&mut state.deferred)
+                .into_iter()
+                .partition(|(caller, _)| caller == key);
+            state.deferred = rest;
+            let mut steps = Vec::new();
+            for (_, action) in mine {
+                match action {
+                    Deferred::Pause => {
+                        if state.paused == Paused::Pending {
+                            state.paused = Paused::Taken;
+                        }
+                    }
+                    Deferred::Step { block, budget } => {
+                        // Its hold is taken now, before any Block reaches
+                        // its gate again; the step runs in its turn among
+                        // the instance's actions.
+                        state.actions += 1;
+                        steps.push((block, budget));
+                    }
+                }
+            }
+            steps
+        });
+        for (block, budget) in deferred {
+            let holds = self.clone();
+            tokio::spawn(async move {
+                let result = holds.step(&block, budget, true).await;
+                if let Err(error) = &result {
+                    tracing::warn!(block = %block, %error, "a step requested from inside failed");
+                }
+                holds.report_change(|state| {
+                    if let Some(info) = state.blocks.get_mut(&block) {
+                        info.step_pending = false;
+                        info.step_failed = result.err().map(|error| error.to_string());
+                    }
+                });
+            });
+        }
+    }
+
+    /// `key` returned `3`: its stop hold — or, in an instance that cannot be
+    /// held (it has a run-driven Block), a stop of `key` alone, as before
+    /// holds (spec 16, *Holds*).
+    pub(crate) fn stop(&self, key: &str) {
+        self.change(|state| {
+            if state.run_driven.is_some() {
+                state.solo.insert(key.to_string());
+            } else {
+                state.stops.insert(key.to_string());
+            }
+        });
+    }
+
+    /// A pausing seek: the management hold is taken, when the instance can
+    /// be held.
+    pub(crate) fn pause_now(&self) {
+        self.change(|state| {
+            if state.run_driven.is_none() {
+                state.paused = Paused::Taken;
+            }
+        });
+    }
+
+    /// Update what the management store reports about `key`.
+    pub(crate) fn report(
+        &self,
+        key: &str,
+        status: Option<&'static str>,
+        stamp: Option<u64>,
+        turns: u64,
+        wake: Option<Value>,
+    ) {
+        self.report_change(|state| {
+            if let Some(info) = state.blocks.get_mut(key) {
+                if let Some(status) = status {
+                    info.status = status;
+                }
+                info.stamp = stamp.or(info.stamp);
+                info.turns = turns;
+                info.wake = wake;
+            }
+        });
+    }
+
+    /// Whether `key` is marked replaying.
+    #[cfg(test)]
+    pub(crate) fn replaying(&self, key: &str) -> bool {
+        self.lock()
+            .blocks
+            .get(key)
+            .is_some_and(|info| info.replaying)
+    }
+
+    /// Whether `key`'s turns come from a transcript.
+    pub(crate) fn set_replaying(&self, key: &str, replaying: bool) {
+        let mut state = self.lock();
+        if let Some(info) = state.blocks.get_mut(key) {
+            info.replaying = replaying;
+        }
+    }
+
+    /// `key`'s run ended: it is finished, and a step queued for it, or its
+    /// stop hold, goes with it.
+    pub(crate) fn ended(&self, key: &str) {
+        self.change(|state| {
+            if let Some(info) = state.blocks.get_mut(key) {
+                info.status = "finished";
+                // It replays nothing any more.
+                info.replaying = false;
+            }
+            state.steps.remove(key);
+            state.stops.remove(key);
+            state.solo.remove(key);
+        });
+    }
+
+    // === The management side ===
+
+    /// Holds need every Block of the instance turn-driven (`conflict`,
+    /// naming the first that is not).
+    fn holdable(&self) -> Result<(), Error> {
+        let state = self.lock();
+        if state.shutdown {
+            return Err(Error::conflict(
+                "the instance cannot be held: it is shutting down",
+            ));
+        }
+        match &state.run_driven {
+            Some(key) => Err(Error::conflict(format!(
+                "the instance cannot be held: block '{key}' is run-driven"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// `paused true` also needs no Block replaying: replayed turns never
+    /// pass the gate, so the hold would hold nothing.
+    fn pausable(&self) -> Result<(), Error> {
+        self.holdable()?;
+        let state = self.lock();
+        // A Block never started replays nothing yet (started during a hold,
+        // it replays its prefix and parks at its gate); a finished one
+        // replays nothing any more.
+        let replays = |info: &BlockTurn| {
+            let started = info
+                .cell
+                .upgrade()
+                .is_some_and(|cell| cell.state() != crate::block::BlockState::Created);
+            info.replaying && started && info.status != "finished"
+        };
+        match state.blocks.iter().find(|(_, info)| replays(info)) {
+            Some((key, _)) => Err(Error::conflict(format!(
+                "the instance cannot be paused: block '{key}' is being replayed"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether the caller is a turn of this instance, and which Block's.
+    fn inside(self: &Arc<Self>) -> Option<String> {
+        caller().and_then(|(holds, key)| Arc::ptr_eq(&holds, self).then_some(key))
+    }
+
+    /// Park until the holds are established (or nothing is held any more:
+    /// another writer released them), or `cancel` fires.
+    async fn wait_established(
+        &self,
+        cancel: &structfs_service::handles::CancelToken,
+    ) -> Result<(), Error> {
+        self.gate
+            .wait_until_cancellable(cancel, || {
+                let state = self.lock();
+                (state.in_flight == 0 || !state.held()).then_some(())
+            })
+            .await
+            .map_err(|c| c.into_error("the hold's handle was released"))
+    }
+
+    /// `write <inst>/paused <bool>`. `true` takes the management hold and
+    /// answers once it is established — at once, with `paused` reading
+    /// `"pending"`, when the caller is a turn of the instance. `false`
+    /// releases only the management hold.
+    pub(crate) async fn set_paused(
+        self: &Arc<Self>,
+        paused: bool,
+        cancel: &structfs_service::handles::CancelToken,
+    ) -> Result<(), Error> {
+        if !paused {
+            self.change(|state| {
+                state.paused = Paused::Released;
+                state
+                    .deferred
+                    .retain(|(_, a)| !matches!(a, Deferred::Pause));
+            });
+            return Ok(());
+        }
+        self.pausable()?;
+        if let Some(caller) = self.inside() {
+            self.change(|state| {
+                if state.paused == Paused::Released {
+                    state.paused = Paused::Pending;
+                    state.deferred.push((caller, Deferred::Pause));
+                }
+            });
+            return Ok(());
+        }
+        self.change(|state| state.paused = Paused::Taken);
+        self.wait_established(cancel).await
+    }
+
+    /// `paused`: `true`, `false`, or `"pending"`.
+    pub(crate) fn paused_value(&self) -> Value {
+        match self.lock().paused {
+            Paused::Released => Value::Bool(false),
+            Paused::Pending => Value::from("pending"),
+            Paused::Taken => Value::Bool(true),
+        }
+    }
+
+    /// The transcript keys of the instance's Blocks.
+    pub(crate) fn block_keys(&self) -> Vec<String> {
+        self.lock().blocks.keys().cloned().collect()
+    }
+
+    /// `<inst>/blocks/<b>/turn`, or `None` for no such Block.
+    pub(crate) fn turn_value(&self, key: &str) -> Option<Value> {
+        let state = self.lock();
+        let info = state.blocks.get(key)?;
+        let mut map = BTreeMap::from([
+            ("status".to_string(), Value::from(info.status)),
+            ("held".to_string(), Value::Bool(state.held())),
+            ("turns".to_string(), Value::Unsigned(info.turns)),
+        ]);
+        match &info.unit {
+            Some(unit) => map.insert("unit".to_string(), Value::from(unit.as_str())),
+            None => map.insert("run_driven".to_string(), Value::Bool(true)),
+        };
+        if let Some(stamp) = info.stamp {
+            map.insert("stamp".to_string(), Value::Unsigned(stamp));
+        }
+        if let Some(wake) = &info.wake {
+            map.insert("wake".to_string(), wake.clone());
+        }
+        if info.step_pending {
+            map.insert("step".to_string(), Value::from("pending"));
+        } else if let Some(failed) = &info.step_failed {
+            map.insert(
+                "step".to_string(),
+                Value::Map(BTreeMap::from([(
+                    "failed".to_string(),
+                    Value::from(failed.as_str()),
+                )])),
+            );
+        }
+        Some(Value::Map(map))
+    }
+
+    /// `write <inst>/blocks/<b>/turn {"resume": true}`: release `key`'s stop
+    /// hold (nothing changes when it holds none).
+    pub(crate) fn resume(&self, key: &str) -> Result<(), Error> {
+        if !self.lock().blocks.contains_key(key) {
+            return Err(no_block(key));
+        }
+        self.change(|state| {
+            state.stops.remove(key);
+            state.solo.remove(key);
+        });
+        Ok(())
+    }
+
+    /// Why `key` cannot be stepped, if it cannot.
+    fn steppable(&self, key: &str) -> Result<(), Error> {
+        let state = self.lock();
+        let Some(info) = state.blocks.get(key) else {
+            return Err(no_block(key));
+        };
+        let refused = |why: &str| Err(Error::conflict(format!("cannot step block '{key}': {why}")));
+        if info.unit.is_none() {
+            return refused("it is run-driven");
+        }
+        if info.replaying {
+            return refused("it is being replayed (seek it by unit instead)");
+        }
+        match info.status {
+            "created" => refused("it has not started"),
+            "finished" => refused("it has finished"),
+            _ => Ok(()),
+        }
+    }
+
+    /// `write <inst>/blocks/<b>/step {"budget": n}`: take a hold, run one
+    /// ordinary turn of `key` with `budget` once the hold is established,
+    /// and release it. Answers when the turn returns — at once, with `turn`
+    /// reading `"step": "pending"`, when the caller is a turn of the
+    /// instance.
+    pub(crate) async fn request_step(
+        self: &Arc<Self>,
+        key: &str,
+        budget: u64,
+    ) -> Result<(), Error> {
+        self.holdable()?;
+        self.steppable(key)?;
+        if let Some(caller) = self.inside() {
+            self.change(|state| {
+                if let Some(info) = state.blocks.get_mut(key) {
+                    info.step_pending = true;
+                    info.step_failed = None;
+                }
+                state.deferred.push((
+                    caller,
+                    Deferred::Step {
+                        block: key.to_string(),
+                        budget,
+                    },
+                ));
+            });
+            return Ok(());
+        }
+        self.step(key, budget, false).await
+    }
+
+    /// One step, serialized with the instance's other actions. Its hold is
+    /// taken first (`held`: already taken), and released when it ends.
+    async fn step(self: &Arc<Self>, key: &str, budget: u64, held: bool) -> Result<(), Error> {
+        if !held {
+            self.change(|state| state.actions += 1);
+        }
+        let _release = Release(self);
+        let _serial = self.actions.lock().await;
+        // Dropped before `_serial`: the next action finds no order left.
+        let _untaken = Untaken(self, key);
+        self.steppable(key)?;
+        let (reply, answer) = oneshot::channel();
+        self.change(|state| {
+            state
+                .steps
+                .insert(key.to_string(), StepOrder { budget, reply });
+        });
+        answer.await.unwrap_or_else(|_| {
+            Err(Error::conflict(format!(
+                "block '{key}' ended before its step ran"
+            )))
+        })
+    }
+}
+
+/// A step's hold, released when the step ends (or is abandoned).
+struct Release<'a>(&'a Holds);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0
+            .change(|state| state.actions = state.actions.saturating_sub(1));
+    }
+}
+
+/// A step's order, withdrawn if its Block never took it.
+struct Untaken<'a>(&'a Holds, &'a str);
+
+impl Drop for Untaken<'_> {
+    fn drop(&mut self) {
+        let key = self.1;
+        self.0.change(|state| state.steps.remove(key));
+    }
+}
+
+/// `blocks/<b>` names no Block of the instance.
+fn no_block(key: &str) -> Error {
+    Error::not_found(Path::from_components(vec![
+        "blocks".to_string(),
+        PathComponent::encode(key).to_string(),
+    ]))
+}
+
+/// The turn running on this task: its instance's holds and its Block's key.
+#[derive(Clone)]
+struct Caller {
+    holds: Arc<Holds>,
+    key: String,
+}
+
+tokio::task_local! {
+    static CALLER: Caller;
+}
+
+std::thread_local! {
+    static BLOCKING_CALLER: std::cell::RefCell<Option<Caller>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `turn` as a turn of `key` in the instance `holds` guards: operations
+/// it makes know their caller ([`caller`]).
+pub(crate) async fn in_turn_of<F: std::future::Future>(
+    holds: Arc<Holds>,
+    key: String,
+    turn: F,
+) -> F::Output {
+    CALLER.scope(Caller { holds, key }, turn).await
+}
+
+/// The instance and Block whose turn this code runs in, if any.
+pub(crate) fn caller() -> Option<(Arc<Holds>, String)> {
+    CALLER
+        .try_with(|caller| caller.clone())
+        .ok()
+        .or_else(|| BLOCKING_CALLER.with(|caller| caller.borrow().clone()))
+        .map(|caller| (caller.holds, caller.key))
+}
+
+/// The current caller, to carry onto a blocking-pool thread
+/// ([`crate::blocking`]).
+pub(crate) struct CarriedCaller(Option<Caller>);
+
+pub(crate) fn carry() -> CarriedCaller {
+    CarriedCaller(CALLER.try_with(|caller| caller.clone()).ok())
+}
+
+impl CarriedCaller {
+    /// Install on this (blocking-pool) thread until the guard drops.
+    pub(crate) fn install(self) -> impl Drop {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                BLOCKING_CALLER.with(|caller| *caller.borrow_mut() = None);
+            }
+        }
+        BLOCKING_CALLER.with(|caller| *caller.borrow_mut() = self.0);
+        Clear
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::FailurePolicy;
+
+    fn instance(keys: &[(&str, bool)]) -> (Arc<Holds>, Vec<Arc<BlockCell>>) {
+        let holds = Holds::new();
+        let cells = keys
+            .iter()
+            .map(|(key, turn_driven)| {
+                let cell = Arc::new(BlockCell::new(*key, FailurePolicy::FailFast));
+                cell.set_state(crate::BlockState::Running);
+                holds.register(key, turn_driven.then(|| "ticks".to_string()), false, &cell);
+                cell
+            })
+            .collect();
+        (holds, cells)
+    }
+
+    #[tokio::test]
+    async fn holds_are_counted_and_established_when_no_turn_is_in_flight() {
+        let (holds, _cells) = instance(&[("a", true), ("b", true)]);
+        assert!(matches!(holds.gate("a", Vec::new), Gate::Run));
+        let cancel = structfs_service::handles::CancelToken::new();
+        let pausing = {
+            let holds = holds.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move { holds.set_paused(true, &cancel).await })
+        };
+        tokio::task::yield_now().await;
+        // Held, but `a`'s turn is in flight: the pause has not answered.
+        assert!(holds.held());
+        assert!(!pausing.is_finished());
+        assert!(matches!(holds.gate("b", Vec::new), Gate::Wait));
+        holds.stop("b");
+        holds.turn_returned("a", true);
+        pausing.await.unwrap().unwrap();
+        // Releasing the management hold leaves the stop hold.
+        holds.set_paused(false, &cancel).await.unwrap();
+        assert!(holds.held());
+        assert!(matches!(holds.gate("a", || vec![7]), Gate::Serve(t) if t == [7]));
+        holds.resume("b").unwrap();
+        assert!(!holds.held());
+        assert_eq!(holds.paused_value(), Value::Bool(false));
+    }
+
+    #[tokio::test]
+    async fn a_run_driven_block_makes_the_instance_unholdable() {
+        let (holds, _cells) = instance(&[("a", true), ("r", false)]);
+        let cancel = structfs_service::handles::CancelToken::new();
+        let error = holds.set_paused(true, &cancel).await.unwrap_err();
+        assert!(matches!(&error, Error::Conflict { message } if message.contains("'r'")));
+        assert!(matches!(
+            holds.request_step("a", 1).await,
+            Err(Error::Conflict { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_step_runs_once_established_and_answers_when_its_turn_returns() {
+        let (holds, _cells) = instance(&[("a", true)]);
+        holds.report("a", Some("idle"), Some(5), 1, None);
+        let stepping = {
+            let holds = holds.clone();
+            tokio::spawn(async move { holds.request_step("a", 3).await })
+        };
+        let order = loop {
+            match holds.gate("a", Vec::new) {
+                Gate::Step(order) => break order,
+                Gate::Run => holds.turn_returned("a", true),
+                _ => {}
+            }
+            tokio::task::yield_now().await;
+        };
+        assert_eq!(order.budget, 3);
+        order.answer(Ok(()));
+        stepping.await.unwrap().unwrap();
+        assert!(!holds.held(), "the step released its hold");
+        // A finished Block cannot be stepped.
+        holds.ended("a");
+        assert!(matches!(
+            holds.request_step("a", 1).await,
+            Err(Error::Conflict { .. })
+        ));
+        assert!(matches!(
+            holds.request_step("nobody", 1).await,
+            Err(Error::NotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_every_hold_for_good() {
+        let (holds, _cells) = instance(&[("a", true), ("b", true)]);
+        let cancel = structfs_service::handles::CancelToken::new();
+        holds.set_paused(true, &cancel).await.unwrap();
+        holds.stop("b");
+        assert!(holds.held());
+        holds.shut_down();
+        assert!(!holds.held());
+        assert_eq!(holds.paused_value(), Value::Bool(false));
+        holds.stop("a");
+        assert!(!holds.held(), "held again after the shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_replaying_instance_is_not_paused() {
+        let (holds, _cells) = instance(&[("a", true), ("b", true)]);
+        holds.set_replaying("b", true);
+        let cancel = structfs_service::handles::CancelToken::new();
+        let error = holds.set_paused(true, &cancel).await.unwrap_err();
+        assert!(matches!(&error, Error::Conflict { message } if message.contains("'b'")));
+        holds.set_replaying("b", false);
+        holds.set_paused(true, &cancel).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_block_registered_replaying_refuses_a_pause_before_it_runs() {
+        let holds = Holds::new();
+        let cell = Arc::new(BlockCell::new("a", FailurePolicy::FailFast));
+        cell.set_state(crate::BlockState::Running);
+        holds.register("a", Some("ticks".into()), true, &cell);
+        let cancel = structfs_service::handles::CancelToken::new();
+        assert!(matches!(
+            holds.set_paused(true, &cancel).await,
+            Err(Error::Conflict { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_stop_in_an_unholdable_instance_stops_its_block_alone() {
+        let (holds, _cells) = instance(&[("a", true), ("r", false)]);
+        holds.stop("a");
+        assert!(!holds.held());
+        assert!(holds.blocked("a"));
+        assert!(matches!(holds.gate("a", Vec::new), Gate::Wait));
+        assert!(matches!(holds.gate("r", Vec::new), Gate::Run));
+        holds.resume("a").unwrap();
+        assert!(!holds.blocked("a"));
+        // A pausing seek takes no hold either.
+        holds.pause_now();
+        assert!(!holds.held());
+    }
+
+    #[tokio::test]
+    async fn the_clock_stands_still_while_a_hold_is_established() {
+        let (holds, _cells) = instance(&[("a", true)]);
+        holds.stop("a");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        holds.resume("a").unwrap();
+        let stood = holds.stopped_for();
+        assert!(stood >= Duration::from_millis(20), "{stood:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert_eq!(holds.stopped_for(), stood);
+    }
+}

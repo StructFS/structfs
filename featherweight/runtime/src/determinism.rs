@@ -278,6 +278,10 @@ pub(crate) struct VirtualClock {
     /// While set, the scheduler's passages of time skip this clock: its
     /// block is replaying a seek's prefix, whose clock the landing sets.
     passage_held: AtomicBool,
+    /// While set, the scheduler's passages of time skip this clock too:
+    /// its instance is held, and time stands still while held (spec 16,
+    /// *Holds*).
+    instance_held: AtomicBool,
 }
 
 /// Nanoseconds per virtual-clock tick (each clock read advances one).
@@ -289,7 +293,7 @@ impl VirtualClock {
     /// the block's own accounts for, so it is counted for the block's
     /// transcript to record. Skipped while the passage is held.
     pub(crate) fn pass_ns(&self, ns: i64) {
-        if self.passage_held.load(Ordering::SeqCst) {
+        if self.passage_held.load(Ordering::SeqCst) || self.instance_held.load(Ordering::SeqCst) {
             return;
         }
         self.advance_unrecorded(ns);
@@ -322,6 +326,12 @@ impl VirtualClock {
     /// Hold (or let go of) the scheduler's passage of time for this clock.
     pub(crate) fn hold_passage(&self, held: bool) {
         self.passage_held.store(held, Ordering::SeqCst);
+    }
+
+    /// Hold (or let go of) the scheduler's passage of time for this clock
+    /// because its instance is held (independent of [`Self::hold_passage`]).
+    pub(crate) fn hold_for_instance(&self, held: bool) {
+        self.instance_held.store(held, Ordering::SeqCst);
     }
 
     /// Monotonic nanoseconds now, without the tick a read takes.
@@ -363,6 +373,7 @@ impl Default for VirtualClock {
             ticks: AtomicI64::new(0),
             unrecorded: AtomicI64::new(0),
             passage_held: AtomicBool::new(false),
+            instance_held: AtomicBool::new(false),
         }
     }
 }

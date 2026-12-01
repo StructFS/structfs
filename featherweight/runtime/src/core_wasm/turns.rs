@@ -16,9 +16,12 @@
 //! | `2` finished | the run ends, as `run` returning would |
 //! | `3` stopped | the Block's stop hold: no ordinary turn until it is released |
 //!
-//! Holds are a later stage: in this one, a stopped Block's only release is
-//! a shutdown (which releases every hold), after which it is driven on to
-//! its end.
+//! Every live turn passes the instance's gate (`crate::hold`): while the
+//! instance holds any hold, the Block runs only a step queued for it (once
+//! the hold is established) or one **serve** turn — `turn(0)`, interleaved,
+//! never changing the Block's scheduling state — for Requests its own
+//! instance's turns made of it; an idle Block's wake set is disarmed until
+//! the last hold is released. Shutdown releases every hold.
 //!
 //! The run's fuel limit, when it has one, is the per-turn **backstop**: a
 //! turn that exhausts it traps `resource_limit`. Epoch interruption
@@ -33,6 +36,7 @@ use wasmtime::Store;
 use super::imports::{async_linker, stamp_of, CoreState};
 use super::{catching, CoreWasmBlock, HostRun};
 use crate::error::{Result, RuntimeError};
+use crate::hold::{self, Gate, Holds, StepOrder};
 use crate::namespace::{Namespace, NextTurn};
 use crate::turn::{self, IdleExit};
 use crate::ExecutionOutcome;
@@ -50,13 +54,22 @@ enum Status {
     /// The last turn returned `1`; the wake that ended its wait, once one
     /// did (a replay takes `woke` from the transcript instead).
     Idle(Option<structfs_core_store::Value>),
-    /// The last turn returned `3`. `held` until its stop hold is released
-    /// (a stop replayed in a seek's prefix still holds when the seek goes
-    /// live).
+    /// The last turn returned `3`. `held`: a stop replayed in a seek's
+    /// prefix, whose stop hold is taken when the seek goes live.
     Stopped { held: bool },
 }
 
 impl Status {
+    /// The status the management store reports (`<inst>/blocks/<b>/turn`).
+    fn name(&self) -> &'static str {
+        match self {
+            Status::Start => "created",
+            Status::Running { .. } => "running",
+            Status::Idle(_) => "idle",
+            Status::Stopped { .. } => "stopped",
+        }
+    }
+
     /// The `woke` of the next ordinary turn, derived from the scheduling
     /// state.
     fn woke(&self) -> structfs_core_store::Value {
@@ -69,6 +82,34 @@ impl Status {
             // Only a replay idles without a wake, and it takes `woke` from
             // its transcript.
             Status::Idle(None) => turn::woke("wake"),
+        }
+    }
+}
+
+/// What a turn is for.
+enum Kind {
+    /// An ordinary turn: `start`, `budget`, `wake` (or replayed).
+    Ordinary,
+    /// A management step: an ordinary turn, answered when it returns.
+    Step(StepOrder),
+    /// An interleaved serve turn, for these Requests (none when replayed).
+    Serve(Vec<u64>),
+}
+
+/// The instance's holds and this Block's key in them.
+type Held = Option<(Arc<Holds>, String)>;
+
+/// Counts a live ordinary turn down when it returns, however it returns,
+/// and lets hold-taking writes it made from inside take effect.
+struct Returned<'a> {
+    hold: &'a Held,
+    ordinary: bool,
+}
+
+impl Drop for Returned<'_> {
+    fn drop(&mut self) {
+        if let Some((holds, key)) = self.hold {
+            holds.turn_returned(key, self.ordinary);
         }
     }
 }
@@ -162,13 +203,23 @@ impl CoreWasmBlock {
             .ok_or_else(|| RuntimeError::Policy("the namespace serves no iso/turn".into()))?;
         let cell = namespace(store).block_cell();
         let slot = namespace(store).stamp_slot();
+        let hold: Held = cell.holds().cloned();
         let mut status = Status::Start;
         let mut count = 0u64;
+        // A serve turn returned `2`: the run ends when the last hold is
+        // released, and the Block gets no further turns.
+        let mut finished = false;
+        // The last live turn returned `running`: under `Simulation` the
+        // next ordinary turn waits for a fresh, drawn grant.
+        let mut needs_grant = false;
         loop {
             if cell.cancel.is_cancelled() {
                 // Immediate shutdown at a boundary: dropped without calling
                 // into the guest.
                 return Err(StoreError::cancelled("block shutdown (immediate)").into());
+            }
+            if let Some((holds, key)) = &hold {
+                holds.set_replaying(key, namespace(store).replays_turns());
             }
             // A seek to a unit lands at the first boundary at its stamp.
             if let Some(target) = namespace(store).stamp_horizon() {
@@ -183,7 +234,9 @@ impl CoreWasmBlock {
             // The budget a seek to a unit calls the recorded turn with,
             // when the turn crosses the stamp: it is split there.
             let mut short = None;
-            let (budget, woke) = match namespace(store).next_turn().await? {
+            // A live ordinary turn is counted in flight by the gate.
+            let mut counted = false;
+            let (budget, woke, kind) = match namespace(store).next_turn().await? {
                 NextTurn::Recorded { budget, woke } => {
                     if let Some(target) = namespace(store).stamp_horizon() {
                         let now = stamp_of(stamp, &mut *store).unwrap_or_default();
@@ -191,33 +244,53 @@ impl CoreWasmBlock {
                             short = Some(target - now);
                         }
                     }
-                    (budget, woke)
+                    // A recorded serve turn applies by the interleaved-turn
+                    // table, as it did live.
+                    let kind = match woke.get(&structfs_core_store::path!("reason")) {
+                        Some(structfs_core_store::Value::String(r)) if r == "serve" => {
+                            Kind::Serve(Vec::new())
+                        }
+                        _ => Kind::Ordinary,
+                    };
+                    (budget, woke, kind)
                 }
                 NextTurn::Live => {
-                    match &mut status {
-                        // A seek that handed off at an idle boundary waits
-                        // for its wake set now: its prefix evaluated none.
-                        Status::Idle(None) => {
-                            status = match namespace(store).idle_wait().await? {
-                                IdleExit::Woke(woke) => Status::Idle(Some(woke)),
-                                IdleExit::Interleaved(never) => match never {},
-                            };
-                        }
-                        // One that handed off at a replayed stop keeps the
-                        // stop hold: the Block gets no ordinary turn until
-                        // it is released (in this stage, by its shutdown).
-                        Status::Stopped { held } if *held => {
-                            namespace(store).wait_hold_release().await;
-                            *held = false;
-                        }
-                        _ => {}
+                    // Live from here (a seek may just have handed off).
+                    if let Some((holds, key)) = &hold {
+                        holds.set_replaying(key, false);
                     }
-                    // The remainder of a split turn, then the quantum.
-                    let budget = match &mut status {
-                        Status::Running { remainder } => remainder.take(),
-                        _ => None,
-                    };
-                    (budget.unwrap_or(spec.quantum), status.woke())
+                    if finished {
+                        self.until_released(store, &hold).await?;
+                        return Ok(0);
+                    }
+                    // One that handed off at a replayed stop keeps the stop
+                    // hold: the Block gets no ordinary turn until it is
+                    // released.
+                    if let Status::Stopped { held } = &mut status {
+                        if std::mem::take(held) {
+                            self.stop_hold(store, &hold).await;
+                        }
+                    }
+                    match self
+                        .gate(store, &mut status, &hold, &mut needs_grant)
+                        .await?
+                    {
+                        Gate::Step(order) => (order.budget, turn::woke("step"), Kind::Step(order)),
+                        Gate::Serve(tokens) => (0, turn::woke("serve"), Kind::Serve(tokens)),
+                        Gate::Run | Gate::Wait => {
+                            counted = hold.is_some();
+                            // The remainder of a split turn, then the quantum.
+                            let budget = match &mut status {
+                                Status::Running { remainder } => remainder.take(),
+                                _ => None,
+                            };
+                            (
+                                budget.unwrap_or(spec.quantum),
+                                status.woke(),
+                                Kind::Ordinary,
+                            )
+                        }
+                    }
                 }
                 // A replay whose transcript ends at a boundary: the
                 // recorded run ended there — short of a seek's stamp, the
@@ -230,6 +303,10 @@ impl CoreWasmBlock {
                     return Ok(0);
                 }
             };
+            let returned = Returned {
+                hold: &hold,
+                ordinary: counted,
+            };
             namespace(store).begin_turn(budget, &woke).await?;
             if let Some(fuel) = backstop {
                 // A fresh backstop per turn; the meter keeps counting the
@@ -241,14 +318,33 @@ impl CoreWasmBlock {
                 store.data_mut().imports.refueled(remaining, fuel);
             }
             turns.begin(woke);
-            let called = turn
-                .call_async(
-                    &mut *store,
-                    i64::try_from(short.unwrap_or(budget)).unwrap_or(i64::MAX),
-                )
-                .await;
+            let call = turn.call_async(
+                &mut *store,
+                i64::try_from(short.unwrap_or(budget)).unwrap_or(i64::MAX),
+            );
+            // The turn's operations know their caller: a hold-taking write
+            // it makes on its own instance answers at once, and a Request it
+            // makes of a held peer is owed a serve turn.
+            let called = match &hold {
+                Some((holds, key)) => hold::in_turn_of(holds.clone(), key.clone(), call).await,
+                None => call.await,
+            };
             turns.end();
-            let result = called.map_err(turn_trap)?;
+            // The turn counts as returned (in flight, for holds) only once
+            // its turned line is recorded, its stop hold taken and its
+            // `turn` reported: `returned` drops after them, or on an error.
+            let result = match called {
+                Ok(result) => result,
+                Err(error) => {
+                    let error = turn_trap(error);
+                    if let Kind::Step(order) = kind {
+                        order.answer(Err(StoreError::conflict(format!(
+                            "the step's turn failed: {error}"
+                        ))));
+                    }
+                    return Err(error);
+                }
+            };
             let stamped = stamp_of(stamp, &mut *store);
             slot.set(stamped);
             count += 1;
@@ -269,6 +365,13 @@ impl CoreWasmBlock {
                     return Err(unit_refused(target, stamped.unwrap_or_default()));
                 }
                 namespace(store).check_split(target)?;
+                if let Some((holds, key)) = &hold {
+                    let wake = turns.wake().map(|wake| wake.value);
+                    holds.report(key, Some("running"), stamped, count, wake);
+                }
+                // A replayed turn is not counted in flight; the landing may
+                // wait for a pausing seek's release.
+                drop(returned);
                 namespace(store).land().await?;
                 // The rest of the recorded turn's budget: b − (N − s).
                 status = Status::Running {
@@ -291,44 +394,187 @@ impl CoreWasmBlock {
                     namespace(store).land().await?;
                 }
             }
+            if !(turn::RUNNING..=turn::STOPPED).contains(&result) {
+                return Err(RuntimeError::wasm(
+                    "turn",
+                    format!("turn returned {result}, not 0, 1, 2 or 3"),
+                ));
+            }
+            let report = |status: Option<&'static str>, wake| {
+                if let Some((holds, key)) = &hold {
+                    holds.report(key, status, stamped, count, wake);
+                }
+            };
+            let wake = || turns.wake().map(|wake| wake.value);
+            if let Kind::Serve(tokens) = &kind {
+                // An interleaved turn never changes the scheduling state
+                // (spec 16, *Ordinary and interleaved turns*): only `2`
+                // counts, and the run ends once the last hold is released.
+                // A Request it was given and left unanswered fails its
+                // caller at once.
+                cell.fail_unserved(tokens);
+                finished |= result == turn::FINISHED;
+                report(None, wake());
+                drop(returned);
+                continue;
+            }
             status = match result {
-                turn::RUNNING => {
-                    // Under `Simulation` the next turn needs a fresh grant.
-                    namespace(store).end_grant().await;
-                    Status::Running { remainder: None }
-                }
-                turn::IDLE => {
-                    if namespace(store).replays_turns() {
-                        // Under replay no wake is evaluated: the next
-                        // recorded turn is called at once (under
-                        // `Simulation`, with its next grant).
-                        namespace(store).end_grant().await;
-                        Status::Idle(None)
-                    } else {
-                        match namespace(store).idle_wait().await? {
-                            IdleExit::Woke(woke) => Status::Idle(Some(woke)),
-                            IdleExit::Interleaved(never) => match never {},
-                        }
+                turn::RUNNING => Status::Running { remainder: None },
+                // The wake set is armed at the gate before the next turn
+                // (under replay no wake is evaluated: the next recorded turn
+                // is called at once).
+                turn::IDLE => Status::Idle(None),
+                turn::FINISHED => {
+                    report(Some("finished"), wake());
+                    drop(returned);
+                    if let Kind::Step(order) = kind {
+                        order.answer(Ok(()));
                     }
+                    return Ok(0);
                 }
-                turn::FINISHED => return Ok(0),
-                turn::STOPPED => {
-                    // The stop hold. Holds are a later stage: until then
-                    // only a shutdown (which releases every hold) ends it.
-                    // Replayed, it holds until the seek (if any) goes live.
+                // turn::STOPPED: the stop hold; replayed, it is taken when
+                // the seek (if any) goes live.
+                _ => {
                     let replayed = namespace(store).replays_turns();
                     if !replayed {
-                        namespace(store).wait_hold_release().await;
+                        self.stop_hold(store, &hold).await;
                     }
                     Status::Stopped { held: replayed }
                 }
-                other => {
-                    return Err(RuntimeError::wasm(
-                        "turn",
-                        format!("turn returned {other}, not 0, 1, 2 or 3"),
-                    ))
-                }
             };
+            report(Some(status.name()), wake());
+            drop(returned);
+            if let Kind::Step(order) = kind {
+                order.answer(Ok(()));
+            }
+            // Under `Simulation` the next turn needs a fresh grant: after
+            // `running`, and after a replayed `idle` (whose next recorded
+            // turn is called at once). A live idle, stop or hold parks at
+            // the gate, giving the grant up there. A live `running` Block
+            // gives it up at the gate too, drawn for only if its next turn
+            // is an ordinary one: one a hold stops (after a step, say)
+            // parks there without a draw (spec 16, *Turns Under
+            // Determinism*, 6).
+            if namespace(store).replays_turns() {
+                if result == turn::RUNNING || result == turn::IDLE {
+                    namespace(store).end_grant().await;
+                }
+            } else if result == turn::RUNNING {
+                needs_grant = true;
+            }
+        }
+    }
+
+    /// Take the Block's stop hold. A Block outside any instance's holds
+    /// keeps stage 1's rule: only its shutdown releases the stop.
+    async fn stop_hold(&self, store: &mut TurnStore, hold: &Held) {
+        match hold {
+            Some((holds, key)) => holds.stop(key),
+            None => namespace(store).wait_hold_release().await,
+        }
+    }
+
+    /// A serve turn finished the Block: park until the instance holds
+    /// nothing (or the Block is shut down). It gets no more turns, so a
+    /// Request its own instance's turns make of it meanwhile fails
+    /// `conflict` at once, as one its serve turn left unanswered does
+    /// (spec 16, *Holds*): no turn is left waiting on it.
+    async fn until_released(&self, store: &mut TurnStore, hold: &Held) -> Result<()> {
+        let Some((holds, _)) = hold else {
+            return Ok(());
+        };
+        let cell = namespace(store).block_cell();
+        loop {
+            if cell.shutdown_requested() || !holds.held() {
+                return Ok(());
+            }
+            cell.fail_unserved(&cell.owed_serve());
+            let (cell, holds) = (cell.clone(), holds.clone());
+            namespace(store)
+                .wait_hold(Arc::new(move || {
+                    cell.shutdown_requested() || !holds.held() || cell.owes_serve()
+                }))
+                .await?;
+        }
+    }
+
+    /// The instance's gate before a live turn (spec 16, *Holds*): what the
+    /// Block may run next. Not held, it is an ordinary turn — after its wake
+    /// set fires, when it is idle; held, a step queued for it once the hold
+    /// is established, or one serve turn for the Requests its own
+    /// instance's turns made of it. Shutdown releases every hold.
+    async fn gate(
+        &self,
+        store: &mut TurnStore,
+        status: &mut Status,
+        hold: &Held,
+        needs_grant: &mut bool,
+    ) -> Result<Gate> {
+        let cell = namespace(store).block_cell();
+        let Some((holds, key)) = hold else {
+            if std::mem::take(needs_grant) {
+                namespace(store).end_grant().await;
+            }
+            if let Status::Idle(None) = status {
+                *status = Status::Idle(Some(Self::idle(namespace(store).idle_wait().await?)));
+            }
+            return Ok(Gate::Run);
+        };
+        loop {
+            // An ordinary turn after `running` takes a fresh grant, drawn
+            // as usual; held, the Block parks below instead, drawing
+            // nothing.
+            if *needs_grant && !holds.blocked(key) {
+                *needs_grant = false;
+                namespace(store).end_grant().await;
+                continue;
+            }
+            if cell.shutdown_requested() {
+                if let Status::Idle(None) = status {
+                    // Shutdown is a wake: the wait answers at once.
+                    *status = Status::Idle(Some(Self::idle(namespace(store).idle_wait().await?)));
+                }
+                holds.enter_released();
+                return Ok(Gate::Run);
+            }
+            if let (Status::Idle(None), false) = (&status, holds.held()) {
+                // The wake set is armed; the instance becoming held disarms
+                // it again (re-armed at the release).
+                let held = holds.clone();
+                let woke = namespace(store)
+                    .idle_wait_or_held(Arc::new(move || held.held()))
+                    .await?;
+                if let Some(woke) = woke {
+                    *status = Status::Idle(Some(Self::idle(woke)));
+                }
+                continue;
+            }
+            match holds.gate(key, || cell.owed_serve()) {
+                Gate::Wait => {
+                    // A wake found before the hold came is evaluated again
+                    // at the release: the wake set was disarmed meanwhile.
+                    if let Status::Idle(Some(_)) = status {
+                        *status = Status::Idle(None);
+                    }
+                    let (cell, holds, key) = (cell.clone(), holds.clone(), key.clone());
+                    namespace(store)
+                        .wait_hold(Arc::new(move || {
+                            cell.shutdown_requested()
+                                || !holds.blocked(&key)
+                                || holds.step_ready(&key)
+                                || (holds.blocked(&key) && cell.owes_serve())
+                        }))
+                        .await?;
+                }
+                other => return Ok(other),
+            }
+        }
+    }
+
+    fn idle(exit: IdleExit) -> structfs_core_store::Value {
+        match exit {
+            IdleExit::Woke(woke) => woke,
+            IdleExit::Interleaved(never) => match never {},
         }
     }
 }

@@ -60,6 +60,13 @@ struct Spawner {
     /// assembly's shutdown deadline covers them. `None` for the management
     /// surface, whose handles belong to the host.
     registry: Option<SpawnedChildren>,
+    /// The management surface (spec 16): its handles also serve `paused`,
+    /// `blocks` and `endpoints`; an `iso/proc` handle answers them
+    /// `not_found`.
+    management: bool,
+    /// Host imports the management surface offers every definition it
+    /// spawns ([`crate::ManagementStore::with_imports`]).
+    host_imports: std::sync::Mutex<HashMap<String, HostStore>>,
 }
 
 impl SpawnProtocol {
@@ -70,6 +77,8 @@ impl SpawnProtocol {
         spawner_wiring: Option<Arc<WiringTable>>,
         registry: Option<SpawnedChildren>,
     ) -> ProcStore {
+        // The management surface is the one without a spawner's wiring.
+        let management = spawner_wiring.is_none() && registry.is_none();
         HandleStore::with_config(
             Self {
                 spawner: Arc::new(Spawner {
@@ -77,6 +86,8 @@ impl SpawnProtocol {
                     base_dir,
                     spawner_wiring,
                     registry,
+                    management,
+                    host_imports: std::sync::Mutex::default(),
                 }),
                 handle,
             },
@@ -86,6 +97,18 @@ impl SpawnProtocol {
                 .with_handles(MAX_SPAWNED)
                 .with_max_handles(MAX_SPAWNED),
         )
+    }
+}
+
+impl SpawnProtocol {
+    /// Offer `imports` to every definition this (management) surface
+    /// spawns.
+    pub(crate) fn set_host_imports(&self, imports: HashMap<String, HostStore>) {
+        *self
+            .spawner
+            .host_imports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = imports;
     }
 }
 
@@ -167,6 +190,38 @@ impl Spawner {
 pub struct SpawnedAssembly {
     instance: Arc<AssemblyInstance>,
     cancel: CancelToken,
+    /// The handle's id, for the References its reads mint.
+    id: u64,
+}
+
+impl SpawnedAssembly {
+    /// Start the instance (the management surface spawns it unstarted, and
+    /// starts it once its handle is published). Nothing, the second time.
+    pub(crate) fn start(&self) {
+        self.instance.start_deferred();
+    }
+
+    /// The holds on the instance: who its turns are (`instances/self`).
+    pub(crate) fn holds(&self) -> &Arc<crate::hold::Holds> {
+        &self.instance.holds
+    }
+
+    /// The spawned instance.
+    #[cfg(test)]
+    pub(crate) fn instance(&self) -> &Arc<AssemblyInstance> {
+        &self.instance
+    }
+}
+
+/// The spawned instance a handle path (`outstanding/<i>`) names.
+pub(crate) fn handle_of(store: &ProcStore, at: &Path) -> Option<Arc<SpawnedAssembly>> {
+    let (id, _) = structfs_service::handles::parse_handle_path(at)?;
+    store.get_handle(id)
+}
+
+/// The management paths, which only the management surface serves.
+fn management_path(sub: &Path) -> bool {
+    matches!(sub.iter().next(), Some("paused" | "blocks" | "endpoints"))
 }
 
 impl HandleProtocol for SpawnProtocol {
@@ -181,12 +236,19 @@ impl HandleProtocol for SpawnProtocol {
     }
 
     fn read(&self, handle: Arc<Self::Handle>, sub: Path) -> DetachedFuture<Option<Record>> {
+        let management = self.spawner.management;
         Box::pin(async move {
+            // Status: {name, state, code}; on the management surface also
+            // paused, blocks and endpoints (spec 16).
+            let status = || {
+                let status = handle.instance.public_cell().status_value();
+                match management {
+                    true => crate::manage::handle_value(status, &handle.instance.holds, handle.id),
+                    false => status,
+                }
+            };
             if sub.is_empty() {
-                // Status: {name, state, code}.
-                return Ok(Some(Record::parsed(
-                    handle.instance.public_cell().status_value(),
-                )));
+                return Ok(Some(Record::parsed(status())));
             }
             if &sub[0] == "store" {
                 // The parent's channel to its child: route to the
@@ -209,11 +271,23 @@ impl HandleProtocol for SpawnProtocol {
                 }
                 return Ok(Some(Record::parsed(public.status_value())));
             }
-            Ok(None)
+            if management {
+                if let Some(found) =
+                    crate::manage::read_handle(&handle.instance.holds, handle.id, &sub)
+                {
+                    return Ok(found.map(Record::parsed));
+                }
+            } else if management_path(&sub) {
+                return Err(Error::not_found(sub));
+            }
+            // The status's own fields read back.
+            Ok(status().get(&sub).cloned().map(Record::parsed))
         })
     }
 
     fn write(&self, handle: Arc<Self::Handle>, sub: Path, data: Record) -> DetachedFuture<Path> {
+        let management = self.spawner.management;
+        handle.start();
         Box::pin(async move {
             if !sub.is_empty() && &sub[0] == "store" {
                 let rel = sub.slice(1, sub.len());
@@ -221,6 +295,17 @@ impl HandleProtocol for SpawnProtocol {
                 let result = handle.instance.write(rel, value).await?;
                 // Result paths come back in the handle's namespace.
                 return Ok(path!("store").join(&result));
+            }
+            if management {
+                let value = data.into_value(&structfs_core_store::NoCodec)?;
+                let holds = &handle.instance.holds;
+                if let Some(result) =
+                    crate::manage::write_handle(holds, &sub, value, &handle.cancel).await
+                {
+                    return result;
+                }
+            } else if management_path(&sub) {
+                return Err(Error::not_found(sub));
             }
             Err(Error::permission_denied(format!(
                 "spawn handles accept writes only under 'store/': {sub}"
@@ -243,9 +328,22 @@ impl Spawner {
         let (definition, grants) = Self::parse_request(&request)?;
         let def = AssemblyDef::from_value(&definition)
             .map_err(|e| Error::invalid_argument(e.to_string()))?;
-        let imports = self.resolve_grants(&runtime, grants)?;
+        let mut imports = self.resolve_grants(&runtime, grants)?;
+        // The management surface's host imports, for what grants left
+        // unbound.
+        for (name, store) in self
+            .host_imports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            imports.entry(name.clone()).or_insert_with(|| store.clone());
+        }
+        // The management surface starts the instance only once its handle
+        // is published ([`SpawnedAssembly::start`]), so a Block's first turn
+        // can already name its own instance (`instances/self`).
         let instance = runtime
-            .instantiate_async(&def, imports, &self.base_dir)
+            .instantiate_async_starting(&def, imports, &self.base_dir, !self.management)
             .await
             .map_err(|e| match e {
                 crate::RuntimeError::Store(error) => error,
@@ -258,6 +356,7 @@ impl Spawner {
         Ok(SpawnedAssembly {
             instance,
             cancel: cx.cancel,
+            id: cx.id,
         })
     }
 }

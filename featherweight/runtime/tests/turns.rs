@@ -771,12 +771,12 @@ fn sim_stopper() -> String {
 }
 
 /// Spec 16, *Turns Under Determinism*, 5: a hold never creates a deadlock.
-/// Under `Simulation` a stopped Block releases the scheduler's grant while
-/// it waits for its stop hold's release, so a turn-counter beside it runs
-/// to its end on every seed; the shutdown then releases the stopper, which
-/// finishes too.
+/// Under `Simulation` a stopped Block's stop hold holds its instance: the
+/// turn-counter beside it parks at its gate, giving up the scheduler's
+/// grant, and nothing is reported wedged. The shutdown releases every hold,
+/// and both run to their ends.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stopped_block_does_not_freeze_a_simulation() {
+async fn a_stop_hold_is_no_deadlock_in_a_simulation() {
     for seed in 0..6 {
         let dir = tempfile::tempdir().unwrap();
         let runtime = runtime_with(
@@ -793,7 +793,7 @@ async fn a_stopped_block_does_not_freeze_a_simulation() {
         let def = serde_json::json!({
             "assembly": "stop",
             "blocks": {
-                "c": {"artifact": "c.wasm", "args": ["6000", "10"]},
+                "c": {"artifact": "c.wasm", "args": ["100000", "10"]},
                 "s": {"artifact": "s.wasm"},
             },
             "public": "c",
@@ -802,12 +802,28 @@ async fn a_stopped_block_does_not_freeze_a_simulation() {
         let assembly = runtime
             .instantiate(&def, HashMap::new(), dir.path())
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), assembly.wait_public_terminal())
-            .await
-            .unwrap_or_else(|_| panic!("seed {seed}: the stopped block froze the counter"));
+        // Held, not wedged: no deadlock shut the counter down.
+        let stopper = assembly.cell("s").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stopper.usage().counters.get("turns").map_or(0, |c| c.value) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {seed}: the stopper never stopped"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let counter = assembly.public_cell();
-        assert_eq!(counter.usage().counters["stamp"].value, 6000, "seed {seed}");
-        assembly.shutdown(Duration::from_secs(5)).await;
+        assert_eq!(counter.state(), BlockState::Running, "seed {seed}");
+        assert!(
+            counter.usage().counters.get("stamp").map_or(0, |c| c.value) < 100000,
+            "seed {seed}: the counter ran on through the stop hold"
+        );
+        assert!(assembly.shutdown(Duration::from_secs(5)).await.complete());
+        assert_eq!(
+            counter.usage().counters["stamp"].value,
+            100000,
+            "seed {seed}"
+        );
         let stopper = assembly.cell("s").unwrap();
         assert_eq!(
             stopper.state(),
@@ -1309,12 +1325,18 @@ async fn a_seeded_mixed_wake_set_does_not_spin() {
     );
 }
 
-/// Two `sim_clocker` Blocks, `a` (public) and `b`, as assembly `turns`,
-/// each with its own stdout.
+/// Two `sim_clocker` Blocks, `a` and `b`, each the public Block of an
+/// instance of its own (assemblies `clocka` and `clockb`: one scheduler
+/// serves both, so they share one time, but a hold on one holds nothing of
+/// the other), each with its own stdout.
 fn two_clockers(
     config: RuntimeConfig,
     dir: &std::path::Path,
-) -> (Arc<AssemblyInstance>, ScriptedStdio, ScriptedStdio) {
+) -> (
+    (Arc<AssemblyInstance>, Arc<AssemblyInstance>),
+    ScriptedStdio,
+    ScriptedStdio,
+) {
     let (a, b) = (ScriptedStdio::interactive(), ScriptedStdio::interactive());
     let stdios = (a.clone(), b.clone());
     let runtime = Runtime::new(config.with_stdio_provider(Arc::new(move |name: &str| {
@@ -1326,14 +1348,16 @@ fn two_clockers(
         wat::parse_str(sim_clocker()).unwrap(),
     )
     .unwrap();
-    let def = serde_json::json!({
-        "assembly": "turns",
-        "blocks": {"a": {"artifact": "clock.wasm"}, "b": {"artifact": "clock.wasm"}},
-        "public": "a",
-    });
-    let def = AssemblyDef::from_str(&def.to_string()).unwrap();
-    let assembly = runtime.instantiate(&def, HashMap::new(), dir).unwrap();
-    (assembly, a, b)
+    let instance = |name: &str| {
+        let def = serde_json::json!({
+            "assembly": format!("clock{name}"),
+            "blocks": {name: {"artifact": "clock.wasm"}},
+            "public": name,
+        });
+        let def = AssemblyDef::from_str(&def.to_string()).unwrap();
+        runtime.instantiate(&def, HashMap::new(), dir).unwrap()
+    };
+    ((instance("a"), instance("b")), a, b)
 }
 
 /// The instants a `sim_clocker` wrote, in nanoseconds.
@@ -1349,39 +1373,40 @@ fn instants(output: &str) -> Vec<i64> {
 /// passages of time skip its clock, so time a live peer passes is not
 /// counted on top of the advances its prefix's lines carry. Here
 /// `b` seeks to stamp 2 and pauses at its landing while `a` (horizon 0,
-/// live from the start) passes 30 ms; released by the shutdown, `b`'s next
-/// two reads are one and two ticks past its straight run's second read.
+/// live from the start, in another instance, so `b`'s pause holds nothing
+/// of it) passes 30 ms; released by its shutdown, `b`'s next two reads are
+/// one and two ticks past its straight run's second read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_replaying_block_skips_a_live_peers_passage_of_time() {
     let (_, provider) = shared_transcripts();
     let dir = tempfile::tempdir().unwrap();
     let simulated = || config().with_determinism(Determinism::Simulation { seed: 3 });
-    let (assembly, _, straight) = two_clockers(
+    let ((a, b), _, straight) = two_clockers(
         simulated().with_transcripts(TranscriptMode::Record(provider.clone())),
         dir.path(),
     );
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        assembly.cell("b").unwrap().wait_terminal(),
-    )
-    .await
-    .expect("b finished");
-    let cell = finish(assembly).await;
+    let cell = finish(b).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let cell = finish(a).await;
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
     let read = instants(&straight.output());
     assert_eq!(read.len(), 4, "{read:?}");
 
-    let (assembly, live, seeked) = two_clockers(
+    let ((a, b), live, seeked) = two_clockers(
         simulated().with_transcripts(TranscriptMode::SeekStamp {
             provider,
-            target: "turns/b".to_string(),
+            target: "clockb/b".to_string(),
             stamp: 2,
             pause: true,
-            to: Arc::new(|key: &str| (key == "turns/a").then_some(0)),
+            to: Arc::new(|key: &str| (key == "clocka/a").then_some(0)),
         }),
         dir.path(),
     );
-    let cell = finish(assembly).await;
+    let cell = finish(a).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // `b` waits at its landing until its shutdown releases it.
+    assert!(b.shutdown(Duration::from_secs(5)).await.complete());
+    let cell = b.public_cell();
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
     // The live peer passed its time while `b` was paused...
     assert_eq!(instants(&live.output()).len(), 4);
@@ -2315,6 +2340,8 @@ enum Step<'a> {
     Write(&'a str, &'a str),
     /// Read the path and write its answer, as is, to `iso/self/interface`.
     Keep(&'a str),
+    /// Read the path and write its answer (a string) to `iso/stdio/stdout`.
+    Print(&'a str),
 }
 
 /// A turn-driven guest that runs `turns` one per turn — each its steps,
@@ -2364,6 +2391,15 @@ fn prober(turns: &[(&[Step], i32)]) -> String {
                          (i32.load (i32.const 20)))\n      \
                          (drop (call $wr (i32.const {ip}) (i32.const {il}) (i32.const 40000) \
                          (i32.load (i32.const 20))))\n"
+                    ));
+                }
+                Step::Print(path) => {
+                    let (p, l) = place(path);
+                    let (sp, sl) = stdout;
+                    code.push_str(&format!(
+                        "      (drop (call $rd (i32.const {p}) (i32.const {l})))\n      \
+                         (drop (call $wr (i32.const {sp}) (i32.const {sl}) \
+                         (i32.load (i32.const 16)) (i32.load (i32.const 20))))\n"
                     ));
                 }
             }
@@ -2913,4 +2949,2129 @@ async fn a_seek_target_that_names_no_block_is_refused() {
         "{error}"
     );
     assert!(error.to_string().contains("turns/nobody"), "{error}");
+}
+
+// === Holds, steps and the management store (spec 16 stage 2a) ===
+
+use featherweight_runtime::ManagementStore;
+use structfs_core_store::{DetachedReader, DetachedWriter, PathComponent};
+
+fn caller_wat() -> String {
+    std::fs::read_to_string(fixtures_dir().join("turn-caller.wat")).unwrap()
+}
+
+/// The counter, but a zero-budget (serve) turn serves nothing.
+fn counter_not_serving() -> String {
+    let wat = counter_wat();
+    let drain = "        (call $drain)))\n    (local.set $end";
+    assert!(wat.contains(drain));
+    wat.replace(
+        drain,
+        "        (if (i64.ne (local.get $budget) (i64.const 0)) (then (call $drain)))))\n    \
+         (local.set $end",
+    )
+}
+
+/// The counter, but a zero-budget (serve) turn returns 1 (idle).
+fn counter_serving_idle() -> String {
+    let wat = counter_wat();
+    let tail = "(then (i32.store (i32.const 2604) (local.get $result))))\n    (local.get $result))";
+    assert!(wat.contains(tail));
+    wat.replace(
+        tail,
+        "(then (i32.store (i32.const 2604) (local.get $result))))\n    \
+         (select (i32.const 1) (local.get $result) (i64.eqz (local.get $budget))))",
+    )
+}
+
+/// A path in the management store.
+fn at(text: &str) -> Path {
+    Path::parse(text).unwrap()
+}
+
+async fn get(mgmt: &mut ManagementStore, text: &str) -> Option<Value> {
+    mgmt.read_detached(&at(text))
+        .await
+        .unwrap()
+        .map(|record| record.as_value().unwrap().clone())
+}
+
+async fn put(
+    mgmt: &mut ManagementStore,
+    text: &str,
+    json: serde_json::Value,
+) -> Result<Path, Error> {
+    let value = structfs_serde_store::json_to_value(json).unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        mgmt.write_detached(&at(text), Record::parsed(value)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("write {text} wedged"))
+}
+
+/// The management path of block `key`'s `leaf` in instance 0.
+fn block_at(key: &str, leaf: &str) -> String {
+    format!(
+        "instances/outstanding/0/blocks/{}/{leaf}",
+        PathComponent::encode(key)
+    )
+}
+
+/// Wait until block `key`'s `turn` satisfies `check`; answers it.
+async fn turn_when(mgmt: &mut ManagementStore, key: &str, check: impl Fn(&Value) -> bool) -> Value {
+    let path = block_at(key, "turn");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let turn = get(mgmt, &path).await.expect("the block's turn");
+        if check(&turn) {
+            return turn;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{key}'s turn never got there: {turn:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn status_is(status: &str) -> impl Fn(&Value) -> bool + '_ {
+    move |turn| field(turn, "status") == Some(Value::from(status))
+}
+
+fn stamp_of(turn: &Value) -> u64 {
+    match field(turn, "stamp") {
+        Some(Value::Unsigned(n)) => n,
+        Some(Value::Integer(n)) => n as u64,
+        other => panic!("no stamp: {other:?}"),
+    }
+}
+
+fn turns_of(turn: &Value) -> u64 {
+    match field(turn, "turns") {
+        Some(Value::Unsigned(n)) => n,
+        Some(Value::Integer(n)) => n as u64,
+        other => panic!("no turns: {other:?}"),
+    }
+}
+
+/// Spawn `blocks` (name → wat and args) as assembly `held` through `mgmt`,
+/// public block `c`, with `wiring`.
+async fn spawn(
+    mgmt: &mut ManagementStore,
+    dir: &std::path::Path,
+    blocks: &[(&str, &str, &[&str])],
+    wiring: &[&str],
+    imports: &[&str],
+) -> Path {
+    let mut defs = serde_json::Map::new();
+    for (name, wat, args) in blocks {
+        let file = format!("{name}.wasm");
+        std::fs::write(dir.join(&file), wat::parse_str(wat).unwrap()).unwrap();
+        defs.insert(
+            name.to_string(),
+            serde_json::json!({"artifact": file, "args": args}),
+        );
+    }
+    let imports: serde_json::Map<_, _> = imports
+        .iter()
+        .map(|name| (name.to_string(), serde_json::json!("an import")))
+        .collect();
+    let def = serde_json::json!({
+        "assembly": "held",
+        "blocks": defs,
+        "public": "c",
+        "wiring": wiring,
+        "imports": imports,
+    });
+    put(mgmt, "instances", def).await.unwrap()
+}
+
+/// Every operation line of `key`'s transcript (repeats expanded).
+async fn ops_of(transcripts: &Transcripts, key: &str) -> Vec<Value> {
+    let log = transcripts.lock().unwrap()[key].clone();
+    let lines = read_log(&log).await.unwrap();
+    operations(&lines).unwrap().map(|(_, line)| line).collect()
+}
+
+fn reason_of(line: &Value) -> Option<Value> {
+    field(line, "woke/reason")
+}
+
+/// Release the instance and wait until its public Block is terminal.
+async fn release(mgmt: &mut ManagementStore) {
+    put(mgmt, "instances/outstanding/0", serde_json::Value::Null)
+        .await
+        .unwrap();
+}
+
+/// Spec 16 test 18: a breakpoint at N returns `3`, `turn.status` reads
+/// `stopped`, a `step {"budget": 1}` advances one tick (and keeps the stop
+/// hold), and `{"resume": true}` releases the stop hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn stopped_holds_and_step_resumes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let wat = counter_wat();
+    spawn(
+        &mut mgmt,
+        dir.path(),
+        &[("c", &wat, &["100000", "600000", "3000"])],
+        &[],
+        &[],
+    )
+    .await;
+    let turn = turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+    assert_eq!(stamp_of(&turn), 3000);
+    assert_eq!(field(&turn, "held"), Some(Value::Bool(true)));
+    assert_eq!(field(&turn, "unit"), Some(Value::from("ticks")));
+    assert_eq!(
+        get(&mut mgmt, "instances/outstanding/0/paused").await,
+        Some(Value::Bool(false))
+    );
+
+    // Refusals: only the runtime calls turn(0); a step takes a map.
+    for bad in [
+        serde_json::json!({"budget": 0}),
+        serde_json::json!({"budget": -3}),
+        serde_json::json!(5),
+    ] {
+        let error = put(&mut mgmt, &block_at("held/c", "step"), bad.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidArgument { .. }),
+            "{bad}: {error}"
+        );
+    }
+    let error = put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!("yes"),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument { .. }), "{error}");
+
+    // One step of one tick: answered with the turn's path.
+    let answered = put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(answered, at(&block_at("held/c", "turn")));
+    let turn = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(stamp_of(&turn), 3001);
+    assert_eq!(field(&turn, "status"), Some(Value::from("running")));
+    assert_eq!(
+        field(&turn, "held"),
+        Some(Value::Bool(true)),
+        "the stop hold stays"
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let turn = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(stamp_of(&turn), 3001, "a held block got an ordinary turn");
+
+    // Released, it runs on to its idle phase at 5000.
+    put(
+        &mut mgmt,
+        &block_at("held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    let turn = turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    assert_eq!(stamp_of(&turn), 5000);
+    assert_eq!(field(&turn, "held"), Some(Value::Bool(false)));
+    assert!(field(&turn, "wake").is_some(), "{turn:?}");
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+
+    // The step is a recorded turn: its budget, and `woke` `step`.
+    let ops = ops_of(&transcripts, "held/c").await;
+    let steps: Vec<&Value> = ops
+        .iter()
+        .filter(|l| op_of(l) == "turn" && reason_of(l) == Some(Value::from("step")))
+        .collect();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(field(steps[0], "budget"), Some(Value::Integer(1)));
+}
+
+/// Spec 16, *Holds* and *Turns Under Determinism*: under `Seeded` a hold
+/// established during an idle Block's wall-time wait ends the wait with no
+/// clock advance; a step run while held sees the clock as it stopped (its
+/// turn line carries no `advance_ns`); and at the release a fresh wait
+/// measures its `time/after` span from there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_ends_a_seeded_idle_wait_without_advancing_the_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let stdio = ScriptedStdio::interactive();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        stdio.clone(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    // Turn 1 reads 0 and idles on a 1 s `time/after`; turn 2 runs as a
+    // step while held; turn 3, after the release, finishes.
+    let wat = clocker(
+        r#"{"watches":[{"path":"iso/time/after/1000","tag":"t"}]}"#,
+        3,
+    );
+    spawn(&mut mgmt, dir.path(), &[("c", &wat, &[])], &[], &[]).await;
+    turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(true),
+    )
+    .await
+    .unwrap();
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 1}),
+    )
+    .await
+    .unwrap();
+    // Held past the span: a wait the hold did not end would have fired.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+    let turn = turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    assert_eq!(turns_of(&turn), 3);
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    // The step read the clock as it stood; the last wait passed 1 s.
+    assert_eq!(stdio.output(), "0|1000000|1002000000|");
+    let ops = ops_of(&transcripts, "held/c").await;
+    let advances: Vec<Option<Value>> = ops
+        .iter()
+        .filter(|line| op_of(line) == "turn")
+        .map(|line| field(line, "advance_ns"))
+        .collect();
+    assert_eq!(
+        advances,
+        [None, None, Some(Value::Integer(1_000_000_000))],
+        "{ops:?}"
+    );
+}
+
+/// The two-block assembly of tests 19 and 24: `turn-caller` `c` (public,
+/// stopping at its breakpoint 501, after its first call to `p` at 500) and
+/// a peer `p` started by that call and stopping at its breakpoint 0. Both
+/// stopped, the instance is held by their stop holds. `c` finishes at
+/// 2000, `p` at `limit`.
+async fn caller_and_peer(
+    runtime: &Runtime,
+    dir: &std::path::Path,
+    peer: &str,
+    limit: &str,
+) -> ManagementStore {
+    let mut mgmt = runtime.management_store(dir);
+    let caller = caller_wat();
+    spawn(
+        &mut mgmt,
+        dir,
+        &[
+            ("c", &caller, &["2000", "600000", "501"]),
+            ("p", peer, &[limit, "600000", "0"]),
+        ],
+        &["c:/services/peer -> p"],
+        &[],
+    )
+    .await;
+    let c = turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+    assert_eq!(stamp_of(&c), 501);
+    // Its start turn (answering `c`'s meta lens) and one serve turn, for
+    // `c`'s read at 500.
+    let p = turn_when(&mut mgmt, "held/p", |t| turns_of(t) == 2).await;
+    assert_eq!(field(&p, "status"), Some(Value::from("stopped")));
+    assert_eq!(stamp_of(&p), 0);
+    mgmt
+}
+
+/// The answer `c`'s peer read at tick 1000 got: `found` or `failed`.
+fn peer_reads(ops: &[Value]) -> Vec<Value> {
+    ops.iter()
+        .filter(|l| {
+            op_of(l) == "read" && field(l, "path") == Some(Value::from("services/peer/count"))
+        })
+        .map(|l| field(l, "answer").unwrap())
+        .collect()
+}
+
+/// The lines of `ops` up to and including the first that `last` picks.
+fn through(ops: &[Value], last: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let end = ops.iter().position(last).expect("the cut line");
+    ops[..=end].to_vec()
+}
+
+/// Spec 16 test 19: `turn-caller` steps into a call to its held peer. The
+/// peer gets exactly one serve turn and the call is answered; run with a
+/// peer that does not serve in `turn(0)`, the peer still gets exactly one
+/// serve turn, and the call fails `conflict` as soon as it returns. No
+/// execution-scope deadline is set, and nothing wedges. Under `Seeded`
+/// both runs give the same transcripts every time.
+///
+/// The hold here is a step's (stage 2a): taking it while the caller is
+/// mid-turn, with a checkpoint, is stage 2b's half. The `Simulation` half
+/// waits for its admissions (turn-driven Blocks are refused there).
+#[tokio::test(flavor = "multi_thread")]
+async fn holds_do_not_wedge_peer_calls() {
+    let serving = counter_wat();
+    let silent = counter_not_serving();
+    for (peer, answered) in [(&serving, true), (&silent, false)] {
+        let mut runs = Vec::new();
+        for (mode, determinism) in [
+            ("live", Determinism::Live),
+            ("seeded", Determinism::Seeded { seed: 7 }),
+            ("seeded", Determinism::Seeded { seed: 7 }),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (transcripts, provider) = shared_transcripts();
+            let runtime = runtime_with(
+                config()
+                    .with_determinism(determinism)
+                    .with_transcripts(TranscriptMode::Record(provider)),
+                ScriptedStdio::interactive(),
+            );
+            let mut mgmt = caller_and_peer(&runtime, dir.path(), peer, "100000").await;
+            // The caller's next call to its held peer is at 1000.
+            let started = std::time::Instant::now();
+            put(
+                &mut mgmt,
+                &block_at("held/c", "step"),
+                serde_json::json!({"budget": 499}),
+            )
+            .await
+            .unwrap();
+            assert!(started.elapsed() < Duration::from_secs(5));
+            let c = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+            assert_eq!(stamp_of(&c), 1000);
+            assert_eq!(field(&c, "status"), Some(Value::from("running")));
+            // The peer stays stopped: its serve turn changed nothing.
+            let p = turn_when(&mut mgmt, "held/p", |t| turns_of(t) == 3).await;
+            assert_eq!(field(&p, "status"), Some(Value::from("stopped")));
+            assert_eq!(stamp_of(&p), 0);
+            release(&mut mgmt).await;
+            drop(mgmt);
+            drop(runtime);
+
+            let p_ops = ops_of(&transcripts, "held/p").await;
+            let serves = p_ops
+                .iter()
+                .filter(|l| op_of(l) == "turn" && reason_of(l) == Some(Value::from("serve")))
+                .count();
+            // One serve turn per call made of the held peer: the caller's
+            // read at 500 (the peer stopped after answering its meta
+            // lens, so that read is served while the hold is pending) and
+            // the stepped read at 1000.
+            assert_eq!(serves, 2, "{mode}");
+            let c_ops = ops_of(&transcripts, "held/c").await;
+            let reads = peer_reads(&c_ops);
+            for read in &reads[..2] {
+                if answered {
+                    assert!(field(read, "found").is_some(), "{reads:?}");
+                } else {
+                    assert_eq!(
+                        field(read, "failed/kind"),
+                        Some(Value::from("conflict")),
+                        "{reads:?}"
+                    );
+                }
+            }
+            // The held phase: the caller through its step, the peer
+            // through its serve turn.
+            let held_c = through(&c_ops, |l| {
+                op_of(l) == "turn" && reason_of(l) == Some(Value::from("step"))
+            });
+            let step_end = c_ops[held_c.len()..]
+                .iter()
+                .position(|l| op_of(l) == "turned")
+                .unwrap();
+            let held_c = c_ops[..held_c.len() + step_end + 1].to_vec();
+            let serve_start = p_ops
+                .iter()
+                .rposition(|l| op_of(l) == "turn" && reason_of(l) == Some(Value::from("serve")))
+                .unwrap();
+            let serve_end = p_ops[serve_start..]
+                .iter()
+                .position(|l| op_of(l) == "turned")
+                .unwrap();
+            let held_p = p_ops[..serve_start + serve_end + 1].to_vec();
+            if mode == "seeded" {
+                runs.push((held_c, held_p));
+            }
+        }
+        assert_eq!(runs[0], runs[1], "seeded runs differ");
+
+        // Under `Simulation`: no hold wedges and the deadlock detector does
+        // not fire (every Block of the instance starts at once, so the
+        // peer's first turns depend on the seed), and two runs with one
+        // seed are identical, holds and serve turns included.
+        let first = simulated_held_run(peer, answered).await;
+        let second = simulated_held_run(peer, answered).await;
+        assert_eq!(first, second, "simulated runs differ");
+    }
+}
+
+/// Test 19's assembly under `Simulation { seed: 5 }`: both Blocks stopped,
+/// `c` stepped into a call to its held peer, then both resumed and run to
+/// their ends. Every operation line of `c` and `p`.
+async fn simulated_held_run(peer: &str, answered: bool) -> (Vec<Value>, Vec<Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Simulation { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let caller = caller_wat();
+    spawn(
+        &mut mgmt,
+        dir.path(),
+        &[
+            ("c", &caller, &["2000", "600000", "501"]),
+            // No breakpoint: `c`'s stop holds the instance wherever the
+            // seed has brought `p` by then.
+            ("p", peer, &["20000", "600000"]),
+        ],
+        &["c:/services/peer -> p"],
+        &[],
+    )
+    .await;
+    let c = turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+    assert_eq!(stamp_of(&c), 501);
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 499}),
+    )
+    .await
+    .unwrap();
+    let c = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(stamp_of(&c), 1000);
+    for key in ["held/p", "held/c"] {
+        put(
+            &mut mgmt,
+            &block_at(key, "turn"),
+            serde_json::json!({"resume": true}),
+        )
+        .await
+        .unwrap();
+    }
+    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    turn_when(&mut mgmt, "held/p", status_is("finished")).await;
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    let c_ops = ops_of(&transcripts, "held/c").await;
+    let p_ops = ops_of(&transcripts, "held/p").await;
+    let serves = p_ops
+        .iter()
+        .filter(|l| op_of(l) == "turn" && reason_of(l) == Some(Value::from("serve")))
+        .count();
+    assert!(serves >= 1, "no serve turn");
+    // The stepped read at 1000 was served by a serve turn.
+    let at_1000 = c_ops
+        .iter()
+        .find(|l| {
+            field(l, "path") == Some(Value::from("services/peer/count"))
+                && field(l, "stamp") == Some(Value::Integer(1000))
+        })
+        .expect("the read at 1000");
+    match answered {
+        true => assert!(field(at_1000, "answer/found").is_some(), "{at_1000:?}"),
+        false => assert_eq!(
+            field(at_1000, "answer/failed/kind"),
+            Some(Value::from("conflict"))
+        ),
+    }
+    (c_ops, p_ops)
+}
+
+/// Spec 16 test 20 (the hold half): a `paused` hold, two concurrent steps
+/// and a stop hold are counted, not torn: the steps run one at a time, a
+/// `paused false` during them releases only the management hold, and the
+/// instance resumes only once the last hold — the stop hold — is released.
+/// Two checkpoint writes at once, verified, are stage 2b's half.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_holds_do_not_tear() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let wat = counter_wat();
+    spawn(
+        &mut mgmt,
+        dir.path(),
+        &[("c", &wat, &["100000", "600000", "3000"])],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+
+    let paths = (
+        block_at("held/c", "step"),
+        "instances/outstanding/0/paused".to_string(),
+    );
+    let mut a = mgmt.clone();
+    let mut b = mgmt.clone();
+    let mut d = mgmt.clone();
+    let (step_a, step_b, paused) = tokio::join!(
+        put(&mut a, &paths.0, serde_json::json!({"budget": 1})),
+        put(&mut b, &paths.0, serde_json::json!({"budget": 1})),
+        async {
+            put(&mut d, &paths.1, serde_json::json!(true)).await?;
+            put(&mut d, &paths.1, serde_json::json!(false)).await
+        },
+    );
+    step_a.unwrap();
+    step_b.unwrap();
+    paused.unwrap();
+    assert_eq!(
+        get(&mut mgmt, &paths.1).await,
+        Some(Value::Bool(false)),
+        "paused false released the management hold"
+    );
+    let turn = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(stamp_of(&turn), 3002, "each step ran one tick");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let turn = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(field(&turn, "held"), Some(Value::Bool(true)));
+    assert_eq!(
+        stamp_of(&turn),
+        3002,
+        "resumed before the last hold was released"
+    );
+
+    put(
+        &mut mgmt,
+        &block_at("held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    let turn = turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    assert_eq!(stamp_of(&turn), 5000);
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+
+    // The steps did not interleave: each turn line is followed by its
+    // turned line before the next turn begins.
+    let ops = ops_of(&transcripts, "held/c").await;
+    let mut open = false;
+    for line in ops
+        .iter()
+        .filter(|l| matches!(op_of(l).as_str(), "turn" | "turned"))
+    {
+        assert_ne!(op_of(line) == "turn", open, "torn turns: {ops:?}");
+        open = op_of(line) == "turn";
+    }
+    let steps = ops
+        .iter()
+        .filter(|l| op_of(l) == "turn" && reason_of(l) == Some(Value::from("step")))
+        .count();
+    assert_eq!(steps, 2);
+}
+
+/// The two-block assembly with `p` also wired to an instanced import, so it
+/// starts eagerly: replayed, it replays its own transcript.
+fn eager_import() -> HashMap<String, HostStore> {
+    HashMap::from([(
+        "scratch".to_string(),
+        featherweight_runtime::instanced_host_store(|_, _| {
+            Ok(host_store(structfs_core_store::MemoryStore::new()))
+        }),
+    )])
+}
+
+/// Spec 16 test 24: a running `turn-counter` whose serve turn returns `1`
+/// keeps running, and its next ordinary turn's `woke` is `budget`; an idle
+/// one keeps its wake set through a serve turn and wakes with `wake`. A
+/// serve turn's turned line records the actual result, and replay applies
+/// it by the same table. The observe-turn half is stage 2b's.
+#[tokio::test(flavor = "multi_thread")]
+async fn interleaved_turns_keep_the_scheduling_state() {
+    // Running: stepped to 100, then served (returning 1) while held.
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let idler = counter_serving_idle();
+    // `p` finishes at 3000, so the recording is whole for the replay.
+    let mut mgmt = caller_and_peer(&runtime, dir.path(), &idler, "3000").await;
+    put(
+        &mut mgmt,
+        &block_at("held/p", "step"),
+        serde_json::json!({"budget": 100}),
+    )
+    .await
+    .unwrap();
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 499}),
+    )
+    .await
+    .unwrap();
+    // start, the serve at 500, the step, the serve at 1000.
+    let p = turn_when(&mut mgmt, "held/p", |t| turns_of(t) == 4).await;
+    assert_eq!(field(&p, "status"), Some(Value::from("running")));
+    for key in ["held/p", "held/c"] {
+        put(
+            &mut mgmt,
+            &block_at(key, "turn"),
+            serde_json::json!({"resume": true}),
+        )
+        .await
+        .unwrap();
+    }
+    // Both run to their ends, so both transcripts are whole for the replay.
+    turn_when(&mut mgmt, "held/p", status_is("finished")).await;
+    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    let ops = ops_of(&transcripts, "held/p").await;
+    // The serve turn while running (the one at 1000; the one at 500 came
+    // while it was stopped).
+    let serve = ops
+        .iter()
+        .rposition(|l| op_of(l) == "turn" && reason_of(l) == Some(Value::from("serve")))
+        .expect("a serve turn");
+    let turned = serve
+        + ops[serve..]
+            .iter()
+            .position(|l| op_of(l) == "turned")
+            .unwrap();
+    assert_eq!(field(&ops[turned], "result"), Some(Value::Integer(1)));
+    let next = &ops[turned + 1];
+    assert_eq!(op_of(next), "turn");
+    assert_eq!(field(next, "woke"), Some(reason("budget")), "{next:?}");
+
+    // Replayed — `p` started eagerly, so it replays its own transcript —
+    // the serve turn's `1` is checked and applied by the same table: no
+    // divergence.
+    let replay = runtime_with(
+        config().with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let def = serde_json::json!({
+        "assembly": "held",
+        "blocks": {
+            "c": {"artifact": "c.wasm", "args": ["2000", "600000", "501"]},
+            "p": {"artifact": "p.wasm", "args": ["100000", "600000", "0"]},
+        },
+        "public": "c",
+        "imports": {"scratch": "an instanced import"},
+        "wiring": ["c:/services/peer -> p", "p:/scratch -> $scratch"],
+    });
+    let def = AssemblyDef::from_str(&def.to_string()).unwrap();
+    let assembly = replay
+        .instantiate(&def, eager_import(), dir.path())
+        .unwrap();
+    let p = assembly.cell("p").unwrap();
+    tokio::time::timeout(Duration::from_secs(20), p.wait_terminal())
+        .await
+        .expect("the peer's replay ended");
+    assert_eq!(p.state(), BlockState::Stopped, "{:?}", p.last_error());
+    let c = finish(assembly).await;
+    assert_eq!(c.state(), BlockState::Stopped, "{:?}", c.last_error());
+
+    // Idle: stepped into its idle phase, served while held; its wake set
+    // stands, and the next ordinary turn is a wake.
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let counter = counter_wat();
+    let mut mgmt = caller_and_peer(&runtime, dir.path(), &counter, "100000").await;
+    put(
+        &mut mgmt,
+        &block_at("held/p", "step"),
+        serde_json::json!({"budget": 5000}),
+    )
+    .await
+    .unwrap();
+    let before = turn_when(&mut mgmt, "held/p", status_is("idle")).await;
+    assert!(field(&before, "wake").is_some(), "{before:?}");
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 499}),
+    )
+    .await
+    .unwrap();
+    let after = turn_when(&mut mgmt, "held/p", |t| turns_of(t) == 4).await;
+    assert_eq!(field(&after, "status"), Some(Value::from("idle")));
+    assert_eq!(field(&after, "wake"), field(&before, "wake"));
+    for key in ["held/p", "held/c"] {
+        put(
+            &mut mgmt,
+            &block_at(key, "turn"),
+            serde_json::json!({"resume": true}),
+        )
+        .await
+        .unwrap();
+    }
+    turn_when(&mut mgmt, "held/p", |t| turns_of(t) > 4).await;
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    let ops = ops_of(&transcripts, "held/p").await;
+    let serve = ops
+        .iter()
+        .rposition(|l| op_of(l) == "turn" && reason_of(l) == Some(Value::from("serve")))
+        .expect("a serve turn");
+    let next = serve
+        + 1
+        + ops[serve + 1..]
+            .iter()
+            .position(|l| op_of(l) == "turn")
+            .unwrap();
+    assert_eq!(
+        reason_of(&ops[next]),
+        Some(Value::from("wake")),
+        "{:?}",
+        ops[next]
+    );
+}
+
+/// Spec 16 test 25: a Block wired its own instance's management store
+/// writes `paused true` and a `step` from inside a turn. Each write answers
+/// at once; `paused` reads `"pending"` and the turn's `step` reads
+/// `"pending"` until the caller's turn returns, and each then takes effect
+/// at the next boundary. No call reaches a deadline. The checkpoint half
+/// (`{"pending": true}`, `effects`, restoring while pending) is stage 2b's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_never_holds_itself_from_inside_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let stdio = ScriptedStdio::interactive();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        stdio.clone(),
+    );
+    let mgmt = runtime.management_store(dir.path());
+    let mut mgmt = mgmt
+        .clone()
+        .with_imports(HashMap::from([("manage".to_string(), mgmt.host_store())]));
+    // The Block names its own instance (`instances/self`), from its very
+    // first turn: the handle is published before the instance starts.
+    let me = "services/manage/instances/self";
+    let paused = format!("{me}/paused");
+    let step = format!("{me}/blocks/{}/step", PathComponent::encode("held/c"));
+    let step_pending = format!("{me}/blocks/{}/turn/step", PathComponent::encode("held/c"));
+    let wat = prober(&[
+        (&[Step::Write(&paused, "true"), Step::Print(&paused)], 0),
+        (
+            &[
+                Step::Write(&step, r#"{"budget":1}"#),
+                Step::Print(&step_pending),
+            ],
+            0,
+        ),
+        (&[], 2),
+    ]);
+    let started = std::time::Instant::now();
+    spawn(
+        &mut mgmt,
+        dir.path(),
+        &[("c", &wat, &[])],
+        &["c:/services/manage -> $manage"],
+        &["manage"],
+    )
+    .await;
+    // The pause took effect when the turn returned: held, one turn run.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while get(&mut mgmt, "instances/outstanding/0/paused").await != Some(Value::Bool(true)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the pause never took"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let turn = turn_when(&mut mgmt, "held/c", |t| turns_of(t) == 1).await;
+    assert_eq!(field(&turn, "held"), Some(Value::Bool(true)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let turn = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(turns_of(&turn), 1, "a paused block got an ordinary turn");
+
+    // Released: the next turn asks for a step, which runs (as turn 3, reason
+    // `step`) once that turn returns.
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgmt.read_detached(&at("instances/outstanding/0/wait")),
+    )
+    .await
+    .expect("the block finished")
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        field(status.as_value().unwrap(), "state"),
+        Some(Value::from("stopped"))
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // Both writes answered `ok` (`K`) at once and read back `pending`.
+    assert_eq!(stdio.output(), "pendingpendingKK");
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    // The third turn was the step: budget 1, reason `step`.
+    let wokes: Vec<(Option<Value>, Option<Value>)> = ops_of(&transcripts, "held/c")
+        .await
+        .iter()
+        .filter(|l| op_of(l) == "turn")
+        .map(|l| (field(l, "budget"), reason_of(l)))
+        .collect();
+    assert_eq!(wokes.len(), 3, "{wokes:?}");
+    assert_eq!(
+        wokes[2],
+        (Some(Value::Integer(1)), Some(Value::from("step")))
+    );
+}
+
+/// A sync view of the management store, for the conformance walk.
+struct Blocking<'a>(&'a mut ManagementStore);
+
+impl Reader for Blocking<'_> {
+    fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        let read = self.0.read_detached(from);
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(read))
+    }
+}
+
+/// Spec 16, *The Management Store*: every listed path reads back and every
+/// Reference resolves (`store` and `wait` are not listed; `endpoints` names
+/// `store` as a string); `meta` describes every path; an unrouted
+/// checkpoint path is absent; Null releases holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_management_store_is_read_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = caller_and_peer(&runtime, dir.path(), &counter_wat(), "100000").await;
+    let root = get(&mut mgmt, "").await.unwrap();
+    assert_eq!(
+        field(&root, "instances/path"),
+        Some(Value::from("instances"))
+    );
+    let handle = get(&mut mgmt, "instances/outstanding/0").await.unwrap();
+    assert_eq!(
+        field(&handle, "endpoints/store"),
+        Some(Value::from("instances/outstanding/0/store"))
+    );
+    assert_eq!(
+        field(&handle, "blocks/path"),
+        Some(Value::from("instances/outstanding/0/blocks"))
+    );
+    assert_eq!(get(&mut mgmt, "checkpoints").await, None);
+    // A write-only path reads as its schema, which is its descriptor.
+    let step = get(&mut mgmt, &block_at("held/c", "step")).await.unwrap();
+    let described = get(&mut mgmt, &format!("meta/{}", block_at("held/c", "step")))
+        .await
+        .unwrap();
+    assert_eq!(step, described);
+    assert_eq!(field(&step, "writable"), Some(Value::Bool(true)));
+    structfs_core_store::conformance::check_read_consistency(
+        &mut Blocking(&mut mgmt),
+        &path!(""),
+        8,
+    );
+    // Null deletes: the management hold, then a stop hold.
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(true),
+    )
+    .await
+    .unwrap();
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::Value::Null,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        get(&mut mgmt, "instances/outstanding/0/paused").await,
+        Some(Value::Bool(false))
+    );
+    put(
+        &mut mgmt,
+        &block_at("held/p", "turn"),
+        serde_json::Value::Null,
+    )
+    .await
+    .unwrap();
+    let error = put(
+        &mut mgmt,
+        &block_at("held/nobody", "step"),
+        serde_json::json!({"budget": 1}),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::NotFound { .. }), "{error}");
+    release(&mut mgmt).await;
+}
+
+/// Spec 16, *Holds* (time stands still while held): a timer armed before a
+/// hold keeps its remaining span. It does not fire while the instance is
+/// held, and after the release it waits out the rest of its span, not
+/// none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timer_keeps_its_remaining_span_across_a_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    // Arm a 300 ms timer and stop; idle on the mailbox once released; end
+    // when the timer's event wakes it.
+    let wat = prober(&[
+        (&[Step::Write("iso/timers", r#"{"ms":300,"tag":"t"}"#)], 3),
+        (&[], 1),
+        (&[], 2),
+    ]);
+    spawn(&mut mgmt, dir.path(), &[("c", &wat, &[])], &[], &[]).await;
+    turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let released = std::time::Instant::now();
+    put(
+        &mut mgmt,
+        &block_at("held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    let waited = released.elapsed();
+    assert!(
+        waited >= Duration::from_millis(150),
+        "the timer fired while held ({waited:?} after the release)"
+    );
+    release(&mut mgmt).await;
+}
+
+// === Review round: mixed instances, pausing seeks, and what a hold freezes ===
+
+/// The counter `c` (stopping at 3000) and an eager counter `p` that runs
+/// on through its idle phases (a zero span); with `mixed`, also a native
+/// (run-driven) `k`.
+fn pair_def(mixed: bool, c_args: &[&str], p_args: &[&str]) -> serde_json::Value {
+    let mut blocks = serde_json::json!({
+        "c": {"artifact": "c.wasm", "args": c_args},
+        "p": {"artifact": "p.wasm", "args": p_args},
+    });
+    if mixed {
+        blocks["k"] = serde_json::json!("builtin:kv");
+    }
+    serde_json::json!({
+        "assembly": "held",
+        "blocks": blocks,
+        "public": "c",
+        "imports": {"scratch": "an instanced import"},
+        "wiring": ["p:/scratch -> $scratch"],
+    })
+}
+
+fn builtins_config() -> RuntimeConfig {
+    let mut config = config();
+    featherweight_runtime::register_builtins(&mut config);
+    config
+}
+
+fn write_pair(dir: &std::path::Path) {
+    let wat = wat::parse_str(counter_wat()).unwrap();
+    std::fs::write(dir.join("c.wasm"), &wat).unwrap();
+    std::fs::write(dir.join("p.wasm"), &wat).unwrap();
+}
+
+/// `key`'s stamp once it has one.
+async fn stamp_now(mgmt: &mut ManagementStore, key: &str) -> u64 {
+    stamp_of(&turn_when(mgmt, key, |t| field(t, "stamp").is_some()).await)
+}
+
+/// Spec 16, *Holds*: in an instance whose Blocks are all turn-driven, a
+/// stopped return holds the whole instance, and `paused` and `step` are
+/// served; in one with a run-driven Block, taking any hold is `conflict`,
+/// and a stopped return stops its Block alone, as before holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_driven_block_keeps_holds_off_its_instance() {
+    for mixed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        write_pair(dir.path());
+        let runtime = runtime_with(builtins_config(), ScriptedStdio::interactive());
+        let mut mgmt = runtime
+            .management_store(dir.path())
+            .with_imports(eager_import());
+        put(
+            &mut mgmt,
+            "instances",
+            pair_def(mixed, &["100000", "600000", "3000"], &["3000000", "0"]),
+        )
+        .await
+        .unwrap();
+        let c = turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+        assert_eq!(stamp_of(&c), 3000);
+        assert_eq!(
+            field(&c, "held"),
+            Some(Value::Bool(!mixed)),
+            "mixed {mixed}"
+        );
+        // Whether `p` still runs while `c` is stopped.
+        stamp_now(&mut mgmt, "held/p").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let before = stamp_now(&mut mgmt, "held/p").await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let after = stamp_now(&mut mgmt, "held/p").await;
+        assert_eq!(
+            after > before,
+            mixed,
+            "mixed {mixed}: p {before} -> {after}"
+        );
+
+        let paused = put(
+            &mut mgmt,
+            "instances/outstanding/0/paused",
+            serde_json::json!(true),
+        )
+        .await;
+        let step = put(
+            &mut mgmt,
+            &block_at("held/c", "step"),
+            serde_json::json!({"budget": 1}),
+        )
+        .await;
+        if mixed {
+            for refused in [paused.unwrap_err(), step.unwrap_err()] {
+                assert!(
+                    matches!(&refused, Error::Conflict { message } if message.contains("held/k")),
+                    "{refused}"
+                );
+            }
+        } else {
+            paused.unwrap();
+            step.unwrap();
+            put(
+                &mut mgmt,
+                "instances/outstanding/0/paused",
+                serde_json::json!(false),
+            )
+            .await
+            .unwrap();
+            let c = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+            assert_eq!(stamp_of(&c), 3001);
+        }
+        // Resumed, `c` runs on in either.
+        put(
+            &mut mgmt,
+            &block_at("held/c", "turn"),
+            serde_json::json!({"resume": true}),
+        )
+        .await
+        .unwrap();
+        turn_when(&mut mgmt, "held/c", |t| stamp_of(t) > 3001).await;
+        release(&mut mgmt).await;
+    }
+}
+
+/// Spec 16, *Seek to a unit*: a pausing seek holds its instance from the
+/// start. The target lands at its stamp; every other Block replays on to
+/// its next boundary (rounding a horizon inside a turn up to the turn's
+/// turned line) and waits there. Releasing the management hold
+/// (`paused false`) hands off live. In an instance with a run-driven Block
+/// nothing is held: the target waits for its shutdown, as before holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pausing_seek_holds_its_instance_until_released() {
+    for mixed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        write_pair(dir.path());
+        // Record both counters to their ends.
+        let (transcripts, provider) = shared_transcripts();
+        let record = runtime_with(
+            builtins_config().with_transcripts(TranscriptMode::Record(provider.clone())),
+            ScriptedStdio::interactive(),
+        );
+        let mut mgmt = record
+            .management_store(dir.path())
+            .with_imports(eager_import());
+        let def = pair_def(mixed, &["20000", "0"], &["20000", "0"]);
+        put(&mut mgmt, "instances", def.clone()).await.unwrap();
+        turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+        turn_when(&mut mgmt, "held/p", status_is("finished")).await;
+        release(&mut mgmt).await;
+        drop(mgmt);
+        drop(record);
+
+        // `p`'s horizon: three operations into its fourth turn. Rounded up,
+        // it is past that turn's turned line, at that line's stamp.
+        let p_ops = ops_of(&transcripts, "held/p").await;
+        let turn_at: Vec<usize> = p_ops
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| op_of(l) == "turn")
+            .map(|(i, _)| i)
+            .collect();
+        let horizon = turn_at[3] + 3;
+        let turned = horizon
+            + p_ops[horizon..]
+                .iter()
+                .position(|l| op_of(l) == "turned")
+                .unwrap();
+        let boundary = match field(&p_ops[turned], "stamp") {
+            Some(Value::Integer(n)) => n as u64,
+            other => panic!("{other:?}"),
+        };
+
+        let session = memory_log();
+        let seek = runtime_with(
+            builtins_config()
+                .with_session_log(session.clone())
+                .with_transcripts(TranscriptMode::SeekStamp {
+                    provider: provider.clone(),
+                    target: "held/c".into(),
+                    stamp: 7500,
+                    pause: true,
+                    to: Arc::new(move |key: &str| (key == "held/p").then_some(horizon as u64)),
+                }),
+            ScriptedStdio::interactive(),
+        );
+        let mut mgmt = seek
+            .management_store(dir.path())
+            .with_imports(eager_import());
+        put(&mut mgmt, "instances", def).await.unwrap();
+        let c = turn_when(&mut mgmt, "held/c", |t| {
+            field(t, "stamp").is_some() && stamp_of(t) == 7500
+        })
+        .await;
+        assert_eq!(field(&c, "held"), Some(Value::Bool(!mixed)));
+        let paused = get(&mut mgmt, "instances/outstanding/0/paused").await;
+        assert_eq!(paused, Some(Value::Bool(!mixed)), "mixed {mixed}");
+        if !mixed {
+            turn_when(&mut mgmt, "held/p", |t| {
+                field(t, "stamp").is_some() && stamp_of(t) == boundary
+            })
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let c = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+        assert_eq!(stamp_of(&c), 7500, "the target ran on before a release");
+        if !mixed {
+            let p = get(&mut mgmt, &block_at("held/p", "turn")).await.unwrap();
+            assert_eq!(stamp_of(&p), boundary, "another Block ran a live turn");
+        }
+        if !mixed {
+            // Landed, the target replays nothing more: pausing again is
+            // accepted (and changes nothing).
+            put(
+                &mut mgmt,
+                "instances/outstanding/0/paused",
+                serde_json::json!(true),
+            )
+            .await
+            .expect("a landed seek's instance can be paused");
+        }
+        // The release through the store.
+        put(
+            &mut mgmt,
+            "instances/outstanding/0/paused",
+            serde_json::json!(false),
+        )
+        .await
+        .unwrap();
+        if mixed {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let c = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+            assert_eq!(stamp_of(&c), 7500, "only shutdown releases a mixed pause");
+        } else {
+            turn_when(&mut mgmt, "held/c", |t| stamp_of(t) > 7500).await;
+            turn_when(&mut mgmt, "held/p", |t| stamp_of(t) > boundary).await;
+        }
+        release(&mut mgmt).await;
+        drop(mgmt);
+        drop(seek);
+        if !mixed {
+            // The turn `p`'s horizon fell inside was replayed whole: its
+            // draw at 4000 (the fourth) came from the transcript, not live.
+            let draws: Vec<bool> = read_log(&session)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|w| {
+                    field(w, "block") == Some(Value::from("held/p"))
+                        && field(w, "path") == Some(Value::from("iso/random/int"))
+                })
+                .map(|w| field(w, "entry").is_some())
+                .collect();
+            assert_eq!(draws[..4], [true; 4], "{draws:?}");
+        }
+    }
+}
+
+/// Spec 16, *Holds*: once `paused true` answers, the held Blocks' `turn`
+/// is current (their last turn recorded and reported) and stays put.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_answers_with_every_turn_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let wat = counter_wat();
+    spawn(
+        &mut mgmt,
+        dir.path(),
+        &[("c", &wat, &["100000000", "0"])],
+        &[],
+        &[],
+    )
+    .await;
+    stamp_now(&mut mgmt, "held/c").await;
+    for _ in 0..150 {
+        put(
+            &mut mgmt,
+            "instances/outstanding/0/paused",
+            serde_json::json!(true),
+        )
+        .await
+        .unwrap();
+        let first = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let later = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+        assert_eq!(
+            first, later,
+            "the pause answered before the turn was reported"
+        );
+        put(
+            &mut mgmt,
+            "instances/outstanding/0/paused",
+            serde_json::json!(false),
+        )
+        .await
+        .unwrap();
+    }
+    release(&mut mgmt).await;
+}
+
+/// The counter, but a zero-budget (serve) turn returns 2 (finished).
+fn counter_serving_finished() -> String {
+    counter_serving_idle().replace(
+        "(select (i32.const 1) (local.get $result)",
+        "(select (i32.const 2) (local.get $result)",
+    )
+}
+
+/// Spec 16, *Ordinary and interleaved turns* and *Holds*: a Block that a
+/// serve turn finished gets no more turns, so a Request its instance's turns
+/// make of it while the instance is still held fails `conflict` at once,
+/// rather than waiting for the release that waits on the caller.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_finished_by_a_serve_turn_fails_later_calls_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let finisher = counter_serving_finished();
+    let mut mgmt = caller_and_peer(&runtime, dir.path(), &finisher, "100000").await;
+    // `p`'s serve turn for the read at 500 returned 2; the read at 1000
+    // fails at once.
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 499}),
+    )
+    .await
+    .unwrap();
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    let reads = peer_reads(&ops_of(&transcripts, "held/c").await);
+    assert!(field(&reads[0], "found").is_some(), "{reads:?}");
+    assert_eq!(
+        field(&reads[1], "failed/kind"),
+        Some(Value::from("conflict")),
+        "{reads:?}"
+    );
+}
+
+/// Spec 16, *Holds* (time stands still while held): a watch whose target
+/// becomes ready while the instance is held posts nothing until the
+/// release, and `iso/time/monotonic` does not move across a held wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_freezes_watches_and_the_clock() {
+    let dir = tempfile::tempdir().unwrap();
+    let stdio = ScriptedStdio::interactive();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        stdio.clone(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let pending = "iso/server/requests/pending";
+    let wat = prober(&[
+        (
+            &[Step::Write(
+                "iso/watches",
+                r#"{"path":"iso/console/ready","tag":"w"}"#,
+            )],
+            3,
+        ),
+        (&[Step::Read(pending), Step::Read("iso/time/monotonic")], 0),
+        (&[Step::Read("iso/time/monotonic")], 0),
+        (&[], 1),
+        (&[Step::Read(pending)], 2),
+    ]);
+    spawn(&mut mgmt, dir.path(), &[("c", &wat, &[])], &[], &[]).await;
+    turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+    // The watch's target is ready while the instance is held.
+    stdio.push("x");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let step = || serde_json::json!({"budget": 1});
+    put(&mut mgmt, &block_at("held/c", "step"), step())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    put(&mut mgmt, &block_at("held/c", "step"), step())
+        .await
+        .unwrap();
+    put(
+        &mut mgmt,
+        &block_at("held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    let ops = ops_of(&transcripts, "held/c").await;
+    let answers = |path: &str| -> Vec<Value> {
+        ops.iter()
+            .filter(|l| op_of(l) == "read" && field(l, "path") == Some(Value::from(path)))
+            .map(|l| field(l, "answer/found/parsed").unwrap())
+            .collect()
+    };
+    let mailbox = answers(pending);
+    assert_eq!(mailbox[0], Value::Array(Vec::new()), "posted while held");
+    assert!(
+        matches!(&mailbox[1], Value::Array(events) if events.len() == 1),
+        "{mailbox:?}"
+    );
+    let clock: Vec<i64> = answers("iso/time/monotonic")
+        .iter()
+        .map(|v| match v {
+            Value::Integer(n) => *n,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(clock[1] >= clock[0], "the clock went backwards: {clock:?}");
+    let moved = Duration::from_nanos((clock[1] - clock[0]) as u64);
+    assert!(
+        moved < Duration::from_millis(100),
+        "the clock moved {moved:?} while held"
+    );
+}
+
+/// Spec 16, *Holds*: an idle Block's wake set is disarmed while its instance
+/// is held and armed again at the release — its watch's wait is dropped and
+/// started anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_disarms_an_idle_wake_set_until_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let waited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lensed = featherweight_runtime::async_host_store(Lensed {
+        waited: waited.clone(),
+    })
+    .with_meta_lens();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_imports(HashMap::from([("host".to_string(), lensed)]));
+    let wat = prober(&[(
+        &[Step::Write(
+            "iso/turn/wake",
+            r#"{"watches":[{"path":"services/host/wait","tag":"h"}]}"#,
+        )],
+        1,
+    )]);
+    spawn(
+        &mut mgmt,
+        dir.path(),
+        &[("c", &wat, &[])],
+        &["c:/services/host -> $host"],
+        &["host"],
+    )
+    .await;
+    let armed = |n: usize| {
+        let waited = waited.clone();
+        async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while waited.load(std::sync::atomic::Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("the wake set was not armed {n} times"));
+        }
+    };
+    armed(1).await;
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(true),
+    )
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(waited.load(std::sync::atomic::Ordering::SeqCst), 1);
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+    armed(2).await;
+    release(&mut mgmt).await;
+}
+
+/// Spec 16, *Holds*: a step runs only once its hold is established — never
+/// while another Block's ordinary turn is in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_waits_for_every_turn_in_flight() {
+    let dir = tempfile::tempdir().unwrap();
+    write_pair(dir.path());
+    // `c` idles with no wake set after every turn, steps included, so
+    // every turn after its first is a step; `p` runs on.
+    const STEPS: usize = 20;
+    let idler: Vec<(&[Step], i32)> = vec![(&[], 1); STEPS + 4];
+    std::fs::write(
+        dir.path().join("c.wasm"),
+        wat::parse_str(prober(&idler)).unwrap(),
+    )
+    .unwrap();
+    let session = memory_log();
+    let (_transcripts, provider) = shared_transcripts();
+    // Seeded: `p`'s idle deadlines complete at once on the virtual clock,
+    // so it is nearly always mid-turn.
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 3 })
+            .with_transcripts(TranscriptMode::Record(provider))
+            .with_session_log(session.clone()),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_imports(eager_import());
+    put(
+        &mut mgmt,
+        "instances",
+        pair_def(false, &[], &["100000000", "0"]),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    stamp_now(&mut mgmt, "held/p").await;
+    for _ in 0..STEPS {
+        put(
+            &mut mgmt,
+            &block_at("held/c", "step"),
+            serde_json::json!({"budget": 1}),
+        )
+        .await
+        .unwrap();
+    }
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    // At each of `c`'s step turns (every turn after its first, until the
+    // release's shutdown wakes it), `p` has returned every turn it began.
+    let witnesses = read_log(&session).await.unwrap();
+    let mut open = 0i64;
+    let mut c_turns = 0;
+    for w in &witnesses {
+        let p = field(w, "block") == Some(Value::from("held/p"));
+        let op = field(w, "op").unwrap();
+        if p && op == Value::from("turn") {
+            open += 1;
+        } else if p && op == Value::from("turned") {
+            open -= 1;
+        } else if !p && op == Value::from("turn") {
+            c_turns += 1;
+            if c_turns > STEPS + 1 {
+                break;
+            }
+            assert!(
+                c_turns == 1 || open == 0,
+                "step {} of c began while p's turn was in flight",
+                c_turns - 1
+            );
+        }
+    }
+    assert!(c_turns > STEPS, "{c_turns}");
+}
+
+/// Spec 16, *Holds*: a step requested from inside the instance that fails
+/// when it runs (here, its Block finished first) reads as
+/// `"step": {"failed": …}` in the Block's `turn`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deferred_step_that_fails_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mgmt = runtime.management_store(dir.path());
+    let mut mgmt = mgmt
+        .clone()
+        .with_imports(HashMap::from([("manage".to_string(), mgmt.host_store())]));
+    let step = format!(
+        "services/manage/instances/self/blocks/{}/step",
+        PathComponent::encode("held/c")
+    );
+    // Its second turn (a step of a Block before its first turn returned is
+    // refused) asks for a step and finishes before the step can run.
+    let wat = prober(&[(&[], 0), (&[Step::Write(&step, r#"{"budget":1}"#)], 2)]);
+    spawn(
+        &mut mgmt,
+        dir.path(),
+        &[("c", &wat, &[])],
+        &["c:/services/manage -> $manage"],
+        &["manage"],
+    )
+    .await;
+    let turn = turn_when(&mut mgmt, "held/c", |t| field(t, "step/failed").is_some()).await;
+    assert_eq!(field(&turn, "status"), Some(Value::from("finished")));
+    release(&mut mgmt).await;
+}
+
+// === Review round 2 ===
+
+/// The answers a Block's transcript holds for its reads of `path`.
+fn read_answers(ops: &[Value], path: &str) -> Vec<Value> {
+    ops.iter()
+        .filter(|l| op_of(l) == "read" && field(l, "path") == Some(Value::from(path)))
+        .map(|l| field(l, "answer/found/parsed").unwrap())
+        .collect()
+}
+
+fn integer(value: &Value) -> i64 {
+    match value {
+        Value::Integer(n) => *n,
+        Value::Unsigned(n) => *n as i64,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Spec 16, *Holds* (time stands still while held), under `Simulation`:
+/// while one instance is held, another idles to a deadline and the
+/// scheduler passes time; the held instance's clock does not move, and its
+/// timer keeps its remaining span — it fires a span after it was armed in
+/// the held Block's own time, not at once at the release.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_time_stands_still_under_simulation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Simulation { seed: 4 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let now = "iso/time/monotonic";
+    let wat = prober(&[
+        (
+            &[
+                Step::Read(now),
+                Step::Write("iso/timers", r#"{"ms":100,"tag":"t"}"#),
+            ],
+            3,
+        ),
+        (&[Step::Read(now)], 0),
+        (&[Step::Read(now)], 0),
+        (&[], 1),
+        (&[Step::Read(now)], 2),
+    ]);
+    spawn(&mut mgmt, dir.path(), &[("c", &wat, &[])], &[], &[]).await;
+    turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+    let step = || serde_json::json!({"budget": 1});
+    put(&mut mgmt, &block_at("held/c", "step"), step())
+        .await
+        .unwrap();
+    // Another instance idles to a 200 ms deadline: the scheduler passes
+    // time while `held` stands still.
+    std::fs::write(
+        dir.path().join("o.wasm"),
+        wat::parse_str(counter_wat()).unwrap(),
+    )
+    .unwrap();
+    put(
+        &mut mgmt,
+        "instances",
+        serde_json::json!({
+            "assembly": "other",
+            "blocks": {"c": {"artifact": "o.wasm", "args": ["6000", "200"]}},
+            "public": "c",
+        }),
+    )
+    .await
+    .unwrap();
+    let other = format!(
+        "instances/outstanding/1/blocks/{}/turn",
+        PathComponent::encode("other/c")
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while get(&mut mgmt, &other)
+        .await
+        .and_then(|t| field(&t, "status"))
+        != Some(Value::from("finished"))
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the other instance never finished"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    put(&mut mgmt, &block_at("held/c", "step"), step())
+        .await
+        .unwrap();
+    put(
+        &mut mgmt,
+        &block_at("held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    let clock: Vec<i64> = read_answers(&ops_of(&transcripts, "held/c").await, now)
+        .iter()
+        .map(integer)
+        .collect();
+    assert_eq!(clock.len(), 4, "{clock:?}");
+    let ms = |ns: i64| Duration::from_nanos(ns.max(0) as u64);
+    assert!(
+        ms(clock[2] - clock[1]) < Duration::from_millis(10),
+        "the held clock moved: {clock:?}"
+    );
+    assert!(
+        ms(clock[3] - clock[0]) < Duration::from_millis(150),
+        "the timer fired late or at the release: {clock:?}"
+    );
+}
+
+/// Spec 16, *Holds*: a nested assembly's failing Block shuts its siblings
+/// down, which releases nothing: only the instance's own shutdown does, so
+/// the instance can still be held.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_blocks_failure_leaves_its_instance_holdable() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let idler: Vec<(&[Step], i32)> = vec![(&[], 1); 4];
+    let idler = wat::parse_str(prober(&idler)).unwrap();
+    std::fs::write(dir.path().join("c.wasm"), &idler).unwrap();
+    std::fs::write(dir.path().join("ok.wasm"), &idler).unwrap();
+    let trapper = literal_module(
+        TURNS_MANIFEST,
+        &[],
+        r#"(func (export "turn") (param i64) (result i32) unreachable)"#,
+    );
+    std::fs::write(
+        dir.path().join("bad.wasm"),
+        wat::parse_str(trapper).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("sub.json"),
+        serde_json::json!({
+            "assembly": "sub",
+            "blocks": {"bad": "bad.wasm", "ok": "ok.wasm"},
+            "public": "bad",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    put(
+        &mut mgmt,
+        "instances",
+        serde_json::json!({
+            "assembly": "held",
+            "blocks": {"c": "c.wasm", "sub": "sub.json"},
+            "public": "c",
+        }),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, "held/sub/bad", status_is("finished")).await;
+    turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(true),
+    )
+    .await
+    .expect("the instance is still holdable");
+    let c = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(field(&c, "held"), Some(Value::Bool(true)));
+    release(&mut mgmt).await;
+}
+
+/// A native Block that reads its peer's `count` three times and keeps the
+/// last answer: at least the later reads reach the peer once it stopped.
+struct Asker(Answer);
+
+/// The answer an [`Asker`] kept, once it has one.
+type Answer = Arc<Mutex<Option<Result<Option<Record>, Error>>>>;
+
+impl featherweight_runtime::NativeBlock for Asker {
+    fn run(&mut self, ns: &mut featherweight_runtime::Namespace) -> Result<(), Error> {
+        let mut last = None;
+        for _ in 0..3 {
+            last = Some(ns.read(&path!("services/peer/count")));
+        }
+        *self.0.lock().unwrap() = last;
+        Ok(())
+    }
+}
+
+/// Spec 16, *Holds* (run-driven Blocks): in an instance that cannot be held,
+/// a Block that returned `stopped` stops alone, and serves the calls its
+/// instance's Blocks make of it meanwhile — a turn-driven caller's and a
+/// run-driven one's alike — in serve turns, so neither waits for its
+/// release.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_block_stopped_alone_serves_its_instances_calls() {
+    // With a turn-driven caller beside the run-driven one; then the
+    // run-driven one alone (the caller's serve turns would also drain its
+    // requests).
+    for with_caller in [true, false] {
+        stopped_alone_serves(with_caller).await;
+    }
+}
+
+async fn stopped_alone_serves(with_caller: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let asked = Arc::new(Mutex::new(None));
+    let mut config = config();
+    let answer = asked.clone();
+    config.register_builtin(
+        "asker",
+        Arc::new(move || {
+            Box::new(Asker(answer.clone())) as Box<dyn featherweight_runtime::NativeBlock>
+        }),
+    );
+    let runtime = runtime_with(config, ScriptedStdio::interactive());
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_imports(eager_import());
+    std::fs::write(
+        dir.path().join("c.wasm"),
+        wat::parse_str(caller_wat()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("p.wasm"),
+        wat::parse_str(counter_wat()).unwrap(),
+    )
+    .unwrap();
+    let mut def = serde_json::json!({
+        "assembly": "held",
+        "blocks": {
+            "c": {"artifact": "c.wasm", "args": ["100000", "600000"]},
+            "p": {"artifact": "p.wasm", "args": ["100000", "600000", "0"]},
+            "k": "builtin:asker",
+        },
+        "public": "k",
+        "imports": {"scratch": "an instanced import"},
+        "wiring": [
+            "c:/services/peer -> p",
+            "k:/services/peer -> p",
+            "c:/scratch -> $scratch",
+        ],
+    });
+    if !with_caller {
+        def["blocks"].as_object_mut().unwrap().remove("c");
+        def["wiring"] = serde_json::json!(["k:/services/peer -> p"]);
+        def.as_object_mut().unwrap().remove("imports");
+    }
+    put(&mut mgmt, "instances", def).await.unwrap();
+    // `c` calls `p` every 500 ticks; `p` is stopped alone from its start.
+    if with_caller {
+        turn_when(&mut mgmt, "held/c", |t| {
+            field(t, "stamp").is_some() && stamp_of(t) >= 3000
+        })
+        .await;
+    }
+    turn_when(&mut mgmt, "held/p", status_is("stopped")).await;
+    let p = get(&mut mgmt, &block_at("held/p", "turn")).await.unwrap();
+    assert_eq!(field(&p, "status"), Some(Value::from("stopped")));
+    assert_eq!(field(&p, "held"), Some(Value::Bool(false)));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(answer) = asked.lock().unwrap().as_ref() {
+            assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run-driven call waited"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    release(&mut mgmt).await;
+}
+
+/// Spec 16, *Seek to a unit*: a pausing seek whose target cannot land (its
+/// recording ends short of the stamp) is refused — the target's run fails —
+/// and the instance stays held at its other Blocks' boundaries, releasable
+/// like any pause.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pausing_seek_that_cannot_land_stays_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    write_pair(dir.path());
+    let def = || {
+        let mut def = pair_def(false, &["3000", "0"], &["100000", "0"]);
+        def["failure"] = serde_json::json!({"c": "isolate"});
+        def
+    };
+    let (transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = record
+        .management_store(dir.path())
+        .with_imports(eager_import());
+    put(&mut mgmt, "instances", def()).await.unwrap();
+    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    turn_when(&mut mgmt, "held/p", |t| turns_of(t) >= 6).await;
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(record);
+    let p_ops = ops_of(&transcripts, "held/p").await;
+    let turn_at: Vec<usize> = p_ops
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| op_of(l) == "turn")
+        .map(|(i, _)| i)
+        .collect();
+    let horizon = turn_at[3] + 3;
+    let turned = horizon
+        + p_ops[horizon..]
+            .iter()
+            .position(|l| op_of(l) == "turned")
+            .unwrap();
+    let boundary = integer(&field(&p_ops[turned], "stamp").unwrap()) as u64;
+
+    let seek = runtime_with(
+        config().with_transcripts(TranscriptMode::SeekStamp {
+            provider,
+            target: "held/c".into(),
+            stamp: 5000,
+            pause: true,
+            to: Arc::new(move |key: &str| (key == "held/p").then_some(horizon as u64)),
+        }),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = seek
+        .management_store(dir.path())
+        .with_imports(eager_import());
+    put(&mut mgmt, "instances", def()).await.unwrap();
+    // The target's seek is refused: its run ends.
+    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    turn_when(&mut mgmt, "held/p", |t| {
+        field(t, "stamp").is_some() && stamp_of(t) == boundary
+    })
+    .await;
+    assert_eq!(
+        get(&mut mgmt, "instances/outstanding/0/paused").await,
+        Some(Value::Bool(true))
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let p = get(&mut mgmt, &block_at("held/p", "turn")).await.unwrap();
+    assert_eq!(stamp_of(&p), boundary, "a held Block ran on");
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, "held/p", |t| stamp_of(t) > boundary).await;
+    release(&mut mgmt).await;
+}
+
+// === Review round 3 ===
+
+/// Spec 16, *Holds*: once a seek has handed off, its instance can be
+/// paused, although a lazy Block nothing called never ran (and so never
+/// replayed) and another Block finished inside its replayed prefix.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seeks_instance_can_be_paused_after_its_hand_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let wat = wat::parse_str(counter_wat()).unwrap();
+    for name in ["c", "f", "l"] {
+        std::fs::write(dir.path().join(format!("{name}.wasm")), &wat).unwrap();
+    }
+    // `c` idles for good at 5000; `f` (eager) finishes at 1000; `l` is
+    // lazy, and nothing calls it.
+    let def = serde_json::json!({
+        "assembly": "held",
+        "blocks": {
+            "c": {"artifact": "c.wasm", "args": ["100000", "600000"]},
+            "f": {"artifact": "f.wasm", "args": ["1000", "0"]},
+            "l": {"artifact": "l.wasm", "args": ["1000", "0"]},
+        },
+        "public": "c",
+        "imports": {"scratch": "an instanced import"},
+        "wiring": ["f:/scratch -> $scratch"],
+    });
+    let (_transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = record
+        .management_store(dir.path())
+        .with_imports(eager_import());
+    put(&mut mgmt, "instances", def.clone()).await.unwrap();
+    turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    turn_when(&mut mgmt, "held/f", status_is("finished")).await;
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(record);
+
+    // `c` goes live a few operations in; `f` replays its whole run.
+    let seek = runtime_with(
+        config().with_transcripts(TranscriptMode::Seek {
+            provider,
+            to: Arc::new(|key: &str| (key == "held/c").then_some(5)),
+        }),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = seek
+        .management_store(dir.path())
+        .with_imports(eager_import());
+    put(&mut mgmt, "instances", def).await.unwrap();
+    turn_when(&mut mgmt, "held/f", status_is("finished")).await;
+    turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(true),
+    )
+    .await
+    .expect("the instance can be paused once its seek handed off");
+    release(&mut mgmt).await;
+}
+
+/// Spec 16, *The Management Store*: `instances/self` names the caller's own
+/// instance and no other. Two instances spawned through one store: the
+/// second pauses itself through `instances/self`, which holds it and
+/// leaves the first alone; the host has no `instances/self`.
+#[tokio::test(flavor = "multi_thread")]
+async fn instances_self_names_only_the_callers_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mgmt = runtime.management_store(dir.path());
+    let mut mgmt = mgmt
+        .clone()
+        .with_imports(HashMap::from([("manage".to_string(), mgmt.host_store())]));
+    // `a` idles for good; `b` pauses its own instance at once.
+    let idler: Vec<(&[Step], i32)> = vec![(&[], 1); 2];
+    let pauser = prober(&[
+        (
+            &[Step::Write("services/manage/instances/self/paused", "true")],
+            0,
+        ),
+        (&[], 2),
+    ]);
+    for (name, wat) in [("a", prober(&idler)), ("b", pauser)] {
+        std::fs::write(
+            dir.path().join(format!("{name}.wasm")),
+            wat::parse_str(wat).unwrap(),
+        )
+        .unwrap();
+        put(
+            &mut mgmt,
+            "instances",
+            serde_json::json!({
+                "assembly": name,
+                "blocks": {name: format!("{name}.wasm")},
+                "public": name,
+                "imports": {"manage": "the management store"},
+                "wiring": [format!("{name}:/services/manage -> $manage")],
+            }),
+        )
+        .await
+        .unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while get(&mut mgmt, "instances/outstanding/1/paused").await != Some(Value::Bool(true)) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "b never paused itself"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        get(&mut mgmt, "instances/outstanding/0/paused").await,
+        Some(Value::Bool(false)),
+        "b's instances/self reached a"
+    );
+    assert_eq!(get(&mut mgmt, "instances/self").await, None);
+    assert!(matches!(
+        put(&mut mgmt, "instances/self/paused", serde_json::json!(true)).await,
+        Err(Error::NotFound { .. })
+    ));
+    for id in [0, 1] {
+        put(
+            &mut mgmt,
+            &format!("instances/outstanding/{id}"),
+            serde_json::Value::Null,
+        )
+        .await
+        .unwrap();
+    }
 }

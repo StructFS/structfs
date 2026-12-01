@@ -76,7 +76,7 @@ impl RtCtx {
                 .map(TranscriptSource::Replay)
                 .map_err(|e| format!("transcript for block '{key}': {e}")),
             TranscriptMode::Seek { provider, to } => provider(key)
-                .map(|store| TranscriptSource::Seek(store, to(key)))
+                .map(|store| TranscriptSource::Seek(store, to(key), false))
                 .map_err(|e| format!("seek transcript for block '{key}': {e}")),
             TranscriptMode::SeekStamp {
                 provider,
@@ -84,12 +84,21 @@ impl RtCtx {
                 stamp,
                 pause,
                 to,
-            } => provider(key)
-                .map(|store| match key == target {
-                    true => TranscriptSource::SeekStamp(store, *stamp, *pause),
-                    false => TranscriptSource::Seek(store, to(key)),
-                })
-                .map_err(|e| format!("seek transcript for block '{key}': {e}")),
+            } => {
+                // The other Blocks of a pausing seek's held instance round
+                // their horizons up to their next boundary (spec 16).
+                let round = *pause
+                    && block
+                        .cell
+                        .holds()
+                        .is_some_and(|(holds, _)| holds.contains(target) && holds.can_hold());
+                provider(key)
+                    .map(|store| match key == target {
+                        true => TranscriptSource::SeekStamp(store, *stamp, *pause),
+                        false => TranscriptSource::Seek(store, to(key), round),
+                    })
+                    .map_err(|e| format!("seek transcript for block '{key}': {e}"))
+            }
         };
         opened.map(Some).map_err(RuntimeError::Assembly)
     }
@@ -154,6 +163,11 @@ impl RtCtx {
             },
         };
 
+        // Time stands still while the instance is held (spec 16): its holds
+        // keep the scheduler's passages of time off this Block's clock.
+        if let (Some((holds, _)), Some(clock)) = (block.cell.holds(), iso.sources.shared_clock()) {
+            holds.attach_clock(&clock);
+        }
         let sim_key = block.transcript_key.clone();
         // Enroll before the task exists: the schedule's view of who is
         // runnable follows instantiation order, never task-start races.
@@ -195,7 +209,9 @@ impl RtCtx {
 enum TranscriptSource {
     Record(HostStore),
     Replay(HostStore),
-    Seek(HostStore, Option<u64>),
+    /// A seek by operation count, and whether its horizon rounds up to the
+    /// Block's next boundary (another Block of a pausing seek's instance).
+    Seek(HostStore, Option<u64>, bool),
     /// A seek to a unit's target: its stamp, and whether it pauses there.
     SeekStamp(HostStore, u64, bool),
 }
@@ -226,10 +242,13 @@ impl TranscriptSource {
             TranscriptSource::Replay(store) => BlockTranscript::replaying(store)
                 .await
                 .map_err(|e| format!("transcript for block '{key}': {e}")),
-            TranscriptSource::Seek(store, to) => {
-                let transcript = BlockTranscript::seeking(store, to)
-                    .await
-                    .map_err(|e| format!("seek transcript for block '{key}': {e}"))?;
+            TranscriptSource::Seek(store, to, round) => {
+                let seeking = match round {
+                    true => BlockTranscript::seeking_to_boundary(store, to).await,
+                    false => BlockTranscript::seeking(store, to).await,
+                };
+                let transcript =
+                    seeking.map_err(|e| format!("seek transcript for block '{key}': {e}"))?;
                 let profile = transcript.preamble_profile(|at| wiring.resumable(at).is_some());
 
                 if let Some((index, at)) = &profile.peer_write {
@@ -408,7 +427,7 @@ async fn run_namespace(
     transcript: Option<BlockTranscript>,
     session: Option<SessionWitness>,
 ) -> std::result::Result<(), String> {
-    let mut namespace = Namespace::new(
+    let namespace = Namespace::new(
         ctx.clone(),
         Arc::new(IsoSurface::new(iso)),
         block.wiring.clone(),
@@ -430,6 +449,26 @@ async fn run_namespace(
             cell.request_shutdown(ShutdownMode::Immediate);
         }))
     });
+    // A run-driven Block's operations know their caller, as a turn's do: a
+    // Request it makes of a Block of its own instance that is stopped is
+    // owed a serve turn (spec 16, *Holds*).
+    let run_driven = match &block.driver {
+        Driver::Native(_) => true,
+        Driver::Wasm(driver, _) => driver.turn_unit().is_none(),
+    };
+    let run = run_driver(ctx, block, namespace);
+    match block.cell.holds().cloned().filter(|_| run_driven) {
+        Some((holds, key)) => crate::hold::in_turn_of(holds, key, run).await,
+        None => run.await,
+    }
+}
+
+/// Run the Block's driver over its namespace.
+async fn run_driver(
+    ctx: &Arc<RtCtx>,
+    block: &Arc<BlockRuntime>,
+    mut namespace: Namespace,
+) -> std::result::Result<(), String> {
     match &block.driver {
         Driver::Native(factory) => {
             let factory = factory.clone();
@@ -486,6 +525,11 @@ impl Drop for RunGuard {
         // stopped server frees its published host ports at once, not when
         // the assembly is dropped).
         self.block.wiring.stopped();
+        // Its run is over: a step queued for it, or its stop hold, goes
+        // with it (spec 16, *Holds*).
+        if let Some((holds, key)) = self.block.cell.holds() {
+            holds.ended(key);
+        }
         finalize(&self.block, outcome);
     }
 }
