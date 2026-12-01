@@ -85,7 +85,7 @@ impl<S: Reader> Writer for ReadOnly<S> {
 /// same names, and pass straight to the lower store where the layer has
 /// nothing.
 ///
-/// **Writes** edit the layer and nothing else, with [`MemoryStore`]'s
+/// **Writes** edit the layer and nothing else, with [`MemoryStore`](crate::MemoryStore)'s
 /// conventions:
 ///
 /// - `Null` records a `Delete` at the path, whether or not the lower store
