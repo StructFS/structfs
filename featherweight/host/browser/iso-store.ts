@@ -11,12 +11,14 @@
 // there. The shared parity fixture (test/fixtures/iso-parity.jsonl)
 // holds both hosts to it.
 //
-// A path beneath a section this surface does not serve (`iso/net/...`)
-// is refused at routing (`no_route`; `proc`, never granted here, is
-// `permission_denied`) for reads, writes and watches. Within a served
-// section, unknown readable paths are absent (the store convention) and
-// writes this surface does not accept are refused as not writable; any
-// path outside iso/ is denied as an unwired namespace path would be.
+// A path this surface does not serve — beneath an unknown section
+// (`iso/net/...`), or off a fixed-shape section's META templates
+// (`iso/console/stderr`) — is refused at routing (`no_route`; `proc`,
+// never granted here, is `permission_denied`) for reads, writes and
+// watches. An open section (env, timers, watches) answers absent for a
+// name it does not hold; writes to a served path this surface does not
+// accept are refused as not writable; any path outside iso/ is denied as
+// an unwired namespace path would be.
 
 import {
   CONSOLE_BUFFER,
@@ -386,18 +388,55 @@ const unwired = (path: string): StoreError =>
 const withinIso = (path: string): boolean =>
   path === "iso" || path.startsWith("iso/");
 
-/// Refuse, at routing, an `iso/` path whose section this surface does not
-/// serve — for reads, writes and watches alike, as natively (spec 04):
+/// The sections whose children are named by data (variables, armed timer
+/// and watch ids), so a name they do not hold reads absent. Every other
+/// section has a fixed shape its `META` templates spell (as natively).
+const OPEN_SECTIONS = new Set(["env", "timers", "watches"]);
+
+/// Readable lenses beneath a fixed node that `META` describes only as the
+/// node: the fields of `console/tty` and of its `size`.
+const LENSES = [
+  "console/tty/tty",
+  "console/tty/rows",
+  "console/tty/cols",
+  "console/tty/size/rows",
+  "console/tty/size/cols",
+  "console/tty/size/rev",
+];
+
+/// Whether `rel`, in a fixed-shape section, is the section itself, a
+/// `META` template or a node on the way to one (`time/after`), or a lens.
+const spells = (rel: readonly string[]): boolean =>
+  rel.length === 1 ||
+  [...Object.keys(META), ...LENSES].some((template) => {
+    const parts = template.split("/");
+    return (
+      parts.length >= rel.length &&
+      rel.every(
+        (component, i) =>
+          ((parts[i] ?? "").length > 2 &&
+            (parts[i] ?? "").startsWith("{") &&
+            (parts[i] ?? "").endsWith("}")) ||
+          parts[i] === component,
+      )
+    );
+  });
+
+/// Refuse, at routing, an `iso/` path this surface does not serve — for
+/// reads, writes and watches alike, as natively (spec 04, *Routing*):
 /// absent is "nothing yet" on a served path, so an unserved one must not
-/// answer it. An unknown section is `no_route` (status -1, the whole path,
-/// no message); `proc`, which this host never grants, is
+/// answer it. An unknown section, or a path off a fixed-shape section's
+/// templates (`iso/console/stderr`), is `no_route` (status -1, the whole
+/// path, no message); `proc`, which this host never grants, is
 /// `permission_denied`, as an ungranted wiring is.
 const route = (path: string): void => {
-  const section = path.split("/")[1];
-  if (section === undefined || section === "console" || Object.hasOwn(SECTIONS, section)) return;
+  const rel = path.split("/").slice(1);
+  const section = rel[0];
+  if (section === undefined || OPEN_SECTIONS.has(section)) return;
   if (section === "proc") {
     throw new StoreError(status.PERMISSION_DENIED, "spawn capability not granted to this block");
   }
+  if ((section === "console" || Object.hasOwn(SECTIONS, section)) && spells(rel)) return;
   throw new StoreError(status.NOT_FOUND, "", { kind: "no_route", path });
 };
 

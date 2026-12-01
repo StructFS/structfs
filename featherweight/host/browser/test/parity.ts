@@ -210,6 +210,13 @@ export const PARITY_OPS: readonly ParityOp[] = [
   read("iso/proc"),
   write("iso/proc", "{}"),
   write("iso/watches", '{"path":"iso/proc/outstanding/0/wait","tag":"t"}'),
+  // Paths off a fixed-shape section's templates are refused too; a lens
+  // field and an open section's unheld name stay absent.
+  read("iso/console/stderr"),
+  write("iso/console/stderr"),
+  read("iso/time/never"),
+  read("iso/console/tty/rows"),
+  read("iso/env/UNSET"),
 ];
 
 /// Run `ops` against a fresh seeded surface behind this host's boundary

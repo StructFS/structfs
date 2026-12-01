@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { IsoStore } from "../iso-store.ts";
 import { SessionLog } from "../session.ts";
 import {
   canonicalText,
@@ -157,6 +158,33 @@ test("a malformed write payload is a codec failure", () => {
     "busy",
   );
   assert.equal(decoder.decode(failurePayload(new Error("boom"))), "boom");
+});
+
+test("typed not-found and no-route failures carry the native rendering", () => {
+  // They carry a path, not a message; the guest reads what the native
+  // binding sends (the core error's Display).
+  assert.equal(
+    decoder.decode(
+      failurePayload(
+        new StoreError(status.NOT_FOUND, "", { kind: "no_route", path: "iso/net/events" }),
+      ),
+    ),
+    "no route to iso/net/events",
+  );
+  assert.equal(
+    decoder.decode(
+      failurePayload(new StoreError(status.NOT_FOUND, "", { kind: "not_found", path: "a/b" })),
+    ),
+    "not found: a/b",
+  );
+  // As a guest of the iso surface sees it: an unserved path.
+  let caught: unknown;
+  try {
+    new IsoStore().read("iso/console/stderr");
+  } catch (error) {
+    caught = error;
+  }
+  assert.equal(decoder.decode(failurePayload(caught)), "no route to iso/console/stderr");
 });
 
 test("transcripts and session logs label a decode failure codec", () => {

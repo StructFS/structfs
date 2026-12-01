@@ -170,5 +170,10 @@
 {"op":"write","path":"iso/watches","data":"{\"path\":\"iso/net/events\",\"tag\":\"t\"}"},
 {"op":"read","path":"iso/proc"},
 {"op":"write","path":"iso/proc","data":"{}"},
-{"op":"write","path":"iso/watches","data":"{\"path\":\"iso/proc/outstanding/0/wait\",\"tag\":\"t\"}"}
+{"op":"write","path":"iso/watches","data":"{\"path\":\"iso/proc/outstanding/0/wait\",\"tag\":\"t\"}"},
+{"op":"read","path":"iso/console/stderr"},
+{"op":"write","path":"iso/console/stderr"},
+{"op":"read","path":"iso/time/never"},
+{"op":"read","path":"iso/console/tty/rows"},
+{"op":"read","path":"iso/env/UNSET"}
 ]
