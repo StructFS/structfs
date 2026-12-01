@@ -468,7 +468,8 @@ fn sim_runner() -> String {
 /// its first turn arms an `iso/timers` timer (30 ms) and an `iso/watches`
 /// watch on `iso/time/after/20`, and goes idle with no wake set. Each
 /// later turn drains its mailbox; the third reads `iso/time/monotonic`
-/// and finishes.
+/// and finishes. Its first turn also reads `iso/time/after/5`, which no
+/// turn waits for.
 fn sim_arms() -> String {
     literal_module(
         TURNS_MANIFEST,
@@ -479,16 +480,18 @@ fn sim_arms() -> String {
             r#"{"path":"iso/time/after/20","tag":"w"}"#,
             "iso/server/requests/pending",
             "iso/time/monotonic",
+            "iso/time/after/5",
         ],
         &format!(
             r#"(func (export "turn") (param i64) (result i32)
                  (global.set $bump (i32.const 65536))
-                 (if (i32.eqz (global.get $turns)) (then {} {}))
+                 (if (i32.eqz (global.get $turns)) (then {} {} {}))
                  (if (global.get $turns) (then {}))
                  (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
                  (if (i32.eq (global.get $turns) (i32.const 3))
                    (then {} (return (i32.const 2))))
                  (i32.const 1))"#,
+            read_lit(7),
             write_lit(1, 2),
             write_lit(3, 4),
             read_lit(5),
@@ -603,25 +606,55 @@ fn refused(answer: &Value, kind: &str) -> bool {
     format!("{answer:?}").contains(&format!("\"{kind}\""))
 }
 
-/// The order in which the session log saw the blocks operate.
-fn schedule_of(session: &[Value]) -> Vec<String> {
+/// The block of a session-log entry, and its op and outcome.
+fn witnessed(entry: &Value) -> (String, String, String) {
+    let text = |at: &str| match field(entry, at) {
+        Some(Value::String(text)) => text,
+        _ => String::new(),
+    };
+    (text("block"), text("op"), text("outcome"))
+}
+
+/// The order in which the turn-driven counters' turns began, by block: what
+/// the seeded scheduler decides for them.
+fn turn_schedule_of(session: &[Value]) -> Vec<String> {
     session
         .iter()
-        .filter_map(|entry| match field(entry, "block") {
-            Some(Value::String(block)) => Some(block),
-            _ => None,
-        })
+        .map(witnessed)
+        .filter(|(block, op, _)| op == "turn" && (block == "sim/a" || block == "sim/b"))
+        .map(|(block, _, _)| block)
         .collect()
 }
 
+/// Whether another Block operated between a counter's `running` return
+/// and its next turn: each turn began with a fresh grant (spec 16, *Turns
+/// Under Determinism*, 1), not as the last one's continuation.
+fn interleaves_running_turns(session: &[Value]) -> bool {
+    let mut running: Option<String> = None;
+    for (block, op, outcome) in session.iter().map(witnessed) {
+        match &running {
+            Some(held) if *held != block => return true,
+            Some(_) if op == "turn" => running = None,
+            _ => {}
+        }
+        if (block == "sim/a" || block == "sim/b") && op == "turned" && outcome == "turned:0" {
+            running = Some(block);
+        }
+    }
+    false
+}
+
 /// Spec 16 test 4: two `turn-counter` Blocks under `Simulation { seed }`,
-/// idling on deadlines and a console watch, give identical transcripts and
-/// session logs for one seed, and different schedules for some pair among
-/// eight seeds. A run-driven Block in the same assembly is still refused
-/// `iso/watches` and `iso/timers` (`conflict`), a wake watch on a
-/// peer-served path is refused `conflict`, and a turn-driven Block is
-/// admitted both, fired in virtual time. (The live observation viewer the
-/// spec adds to this test is a later stage.)
+/// idling on deadlines (their console watches never ready; see
+/// `live_input_wakes_an_idle_block_under_simulation`), give identical
+/// transcripts and session logs for one seed, and among eight seeds the
+/// counters' turns are scheduled differently, a running counter's next
+/// turn sometimes after another Block's operation. A run-driven Block in
+/// the same assembly is still refused `iso/watches` and `iso/timers`
+/// (`conflict`), a wake watch on a peer-served path is refused `conflict`,
+/// a turn's `iso/time/after/5` answers absent, and a turn-driven Block is
+/// admitted timers and watches, fired in virtual time. (The live
+/// observation viewer the spec adds to this test is a later stage.)
 #[tokio::test(flavor = "multi_thread")]
 async fn simulation_admits_turn_wakes_deterministically() {
     let blocks = |_: u64| -> Vec<(&str, String, &[&str])> {
@@ -655,6 +688,9 @@ async fn simulation_admits_turn_wakes_deterministically() {
     // before the timer (30 ms), each a mailbox wake, and virtual time has
     // passed the timer's instant when it finishes.
     let w = &lines["sim/w"];
+    // Inside a turn no virtual time passes: the wait is absent.
+    let after = answer_of(&lines, "w", "read", "iso/time/after/5");
+    assert!(field(&after, "found").is_none(), "{after:?}");
     assert!(!refused(
         &answer_of(&lines, "w", "write", "iso/timers"),
         "conflict"
@@ -709,12 +745,17 @@ async fn simulation_admits_turn_wakes_deterministically() {
         assert_eq!(field(&turned, "stamp"), Some(Value::from(limit as u64)));
     }
 
-    // Some pair among eight seeds schedules differently.
+    // Among eight seeds the counters' turns are scheduled differently, and
+    // some seed runs another Block between two turns of a running counter.
     let mut schedules = std::collections::BTreeSet::new();
+    let mut interleaved = false;
     for seed in 0..8 {
-        schedules.insert(schedule_of(&simulate(seed, &blocks(seed)).await.1));
+        let session = simulate(seed, &blocks(seed)).await.1;
+        interleaved |= interleaves_running_turns(&session);
+        schedules.insert(turn_schedule_of(&session));
     }
-    assert!(schedules.len() > 1, "eight seeds, one schedule");
+    assert!(schedules.len() > 1, "eight seeds, one schedule of turns");
+    assert!(interleaved, "no seed interleaved a running counter's turns");
 }
 
 /// A turn-driven Block whose first turn returns `3` (stopped) and whose

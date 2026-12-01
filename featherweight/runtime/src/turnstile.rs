@@ -679,6 +679,80 @@ mod tests {
         assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
     }
 
+    /// An idle block's wakes: satisfied once its flag is set.
+    struct Flagged(Arc<AtomicBool>);
+
+    impl IdleWakes for Flagged {
+        fn evaluate(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+        fn next_span(&self) -> Option<i64> {
+            None
+        }
+        fn fire_due(&self) {}
+    }
+
+    /// An idle block's wakes whose first evaluation says it has begun and
+    /// then waits to be let go; never satisfied.
+    struct Stalling {
+        entered: std::sync::mpsc::Sender<()>,
+        release: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl IdleWakes for Stalling {
+        fn evaluate(&self) -> bool {
+            let release = self.release.lock().unwrap().take();
+            if let Some(release) = release {
+                self.entered.send(()).unwrap();
+                release.recv().unwrap();
+            }
+            false
+        }
+        fn next_span(&self) -> Option<i64> {
+            None
+        }
+        fn fire_due(&self) {}
+    }
+
+    /// A decision asked for while another is evaluating wakes (from
+    /// another thread) is not lost: the running decider decides again
+    /// before it lets go, and evaluates the wake that came in meanwhile.
+    #[test]
+    fn a_decision_asked_for_during_another_is_made() {
+        let turnstile = Turnstile::new(7);
+        turnstile.enroll("a/0");
+        turnstile.enroll("a/1");
+        {
+            let mut state = turnstile.lock();
+            state.runnable.clear();
+            state.holder = Some("a/1".to_string());
+        }
+        let ready = Arc::new(AtomicBool::new(false));
+        turnstile.park_idle("a/0", Arc::new(Flagged(ready.clone())));
+        let (entered, on_entered) = std::sync::mpsc::channel();
+        let (let_go, release) = std::sync::mpsc::channel();
+        let deciding = {
+            let turnstile = turnstile.clone();
+            std::thread::spawn(move || {
+                turnstile.park_idle(
+                    "a/1",
+                    Arc::new(Stalling {
+                        entered,
+                        release: Mutex::new(Some(release)),
+                    }),
+                )
+            })
+        };
+        // The decision has evaluated a/0 (not ready) and is inside a/1's.
+        on_entered.recv().unwrap();
+        ready.store(true, Ordering::SeqCst);
+        turnstile.wake_mailbox("a/0");
+        assert_eq!(turnstile.lock().holder, None, "asked for, not yet made");
+        let_go.send(()).unwrap();
+        deciding.join().unwrap();
+        assert_eq!(turnstile.lock().holder.as_deref(), Some("a/0"));
+    }
+
     #[test]
     fn a_lone_mailbox_park_is_idle_not_a_deadlock() {
         let turnstile = Turnstile::new(7);
