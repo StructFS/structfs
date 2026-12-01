@@ -217,6 +217,13 @@ export const PARITY_OPS: readonly ParityOp[] = [
   read("iso/time/never"),
   read("iso/console/tty/rows"),
   read("iso/env/UNSET"),
+  // Request cancellation (spec 13): no request holds these tokens, so
+  // each reads finished; a non-canonical token is malformed. No last
+  // error is recorded.
+  read("iso/server/cancelled/0"),
+  read("iso/server/cancelled/01"),
+  read("iso/server/cancelled/x"),
+  read("iso/self/last_error"),
 ];
 
 /// Run `ops` against a fresh seeded surface behind this host's boundary

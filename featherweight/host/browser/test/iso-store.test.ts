@@ -63,6 +63,33 @@ test("log levels are debug, info, warn, error; nothing else is writable", () => 
   assert.deepEqual(logged, ["debug", "info", "warn", "error"]);
 });
 
+test("server/cancelled is false while a request is in flight, as natively", () => {
+  const iso = new IsoStore();
+  const id = iso.enqueue("read", "a");
+  // Queued and delivered: in flight.
+  assert.equal(iso.read(`iso/server/cancelled/${id}`), false);
+  const request = iso.read("iso/server/requests") as Record<string, unknown>;
+  assert.equal(request["respond_to"], `iso/server/responses/${id}`);
+  assert.equal(iso.read(`iso/server/cancelled/${id}`), false);
+  // Answered, or never a request: finished.
+  iso.write(`iso/server/responses/${id}`, { result: "ok" });
+  assert.equal(iso.read(`iso/server/cancelled/${id}`), true);
+  assert.equal(iso.read("iso/server/cancelled/99"), true);
+  // Only the canonical token names one.
+  assert.throws(
+    () => iso.read("iso/server/cancelled/01"),
+    refused(status.INVALID_ARGUMENT, "bad response token '01'"),
+  );
+  // A request from a custom mailbox is in flight once delivered.
+  const mailbox = [{ op: "read", path: "b", respond_to: "iso/server/responses/7" }];
+  const custom = new IsoStore({ mailbox: () => mailbox.shift() ?? null });
+  assert.equal(custom.read("iso/server/cancelled/7"), true);
+  custom.read("iso/server/requests");
+  assert.equal(custom.read("iso/server/cancelled/7"), false);
+  // Served, and absent: this host records no last error.
+  assert.equal(iso.read("iso/self/last_error"), undefined);
+});
+
 test("non-iso paths are unwired; unserved iso sections are no_route", () => {
   const iso = new IsoStore();
   const message = "path is not wired into this namespace: secrets";

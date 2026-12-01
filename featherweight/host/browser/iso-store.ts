@@ -152,10 +152,13 @@ const descriptor = (
 
 /// This host's `iso/meta`: the paths it serves, described as the native
 /// runtime describes its own. A subset of the native lens — this host has
-/// no mailbox timers, no request cancellation
-/// (`server/cancelled/{token}`), no recorded `self/last_error`, and no
-/// `proc` — so the two differ by exactly those entries.
+/// no mailbox timers (`timers`, `timers/{id}`: an arm is refused as not
+/// writable) and never grants `proc` — so the two differ by exactly those
+/// entries.
 const META = {
+  "server/cancelled/{token}": descriptor(true, false, false, false),
+  // Served, and absent: this host records no last error.
+  "self/last_error": descriptor(true, false, false, false),
   "server/requests": descriptor(true, false, true, true),
   "stdio/stdin": descriptor(true, false, true, true),
   "time/after/{ms}": descriptor(true, false, true, false),
@@ -455,6 +458,8 @@ export class IsoStore implements HostStore {
   private readonly sources: SeededSources | undefined;
   private readonly queue: ServerEnvelope[] = [];
   private nextResponse = 0;
+  /// Request tokens in flight: queued or delivered, not yet answered.
+  private readonly inFlight = new Set<number>();
   private readonly watches = new Map<number, ArmedWatch>();
   private nextWatch = 0;
   /// A pending drain took the shutdown: the next parked read answers it.
@@ -495,6 +500,7 @@ export class IsoStore implements HostStore {
     };
     if (data !== null) envelope.data = data;
     this.queue.push(envelope);
+    this.inFlight.add(id);
     return id;
   }
 
@@ -759,8 +765,20 @@ export class IsoStore implements HostStore {
         if (fired !== undefined) events.push(fired);
         continue;
       }
-      events.push(event);
+      events.push(this.delivered(event));
     }
+  }
+
+  /// A request on its way to the guest: its token is in flight until a
+  /// response is written for it (`iso/server/cancelled/{token}`).
+  private delivered(event: unknown): unknown {
+    if (event !== null && typeof event === "object") {
+      const to = (event as Record<string, unknown>)["respond_to"];
+      const token = typeof to === "string" ? to.match(/^iso\/server\/responses\/([^/]+)$/) : null;
+      const id = token === null ? undefined : idOf(token[1] ?? "");
+      if (id !== undefined) this.inFlight.add(id);
+    }
+    return event;
   }
 
   private nextEvent(): unknown {
@@ -787,11 +805,11 @@ export class IsoStore implements HostStore {
           if (ready !== undefined) return ready;
           continue;
         }
-        if (event !== undefined) return event;
+        if (event !== undefined) return this.delivered(event);
         continue;
       }
       const queued = this.queue.shift();
-      if (queued !== undefined) return queued;
+      if (queued !== undefined) return this.delivered(queued);
       if (due === undefined) return null;
       sleepSync(Math.ceil(wait ?? 0));
     }
@@ -876,6 +894,20 @@ export class IsoStore implements HostStore {
       if (armed === undefined) return undefined;
       const node = { path: armed.path, tag: armed.tag } as Record<string, unknown>;
       return (watch[2] === undefined ? node : node[watch[2]]) as StoreValue;
+    }
+    const cancelled = path.match(/^iso\/server\/cancelled\/([^/]+)$/);
+    if (cancelled !== null) {
+      // As natively: false while the request is in flight, true once it
+      // is answered and for a token no request holds. Only the canonical
+      // token names a request (`1`, never `01`).
+      const id = idOf(cancelled[1] ?? "");
+      if (id === undefined) {
+        throw new StoreError(
+          status.INVALID_ARGUMENT,
+          `bad response token '${cancelled[1] ?? ""}'`,
+        );
+      }
+      return !this.inFlight.has(id);
     }
     // Numeric arguments are arguments: a non-numeric one is malformed
     // regardless of state (the native surface's invalid_argument).
@@ -1055,6 +1087,7 @@ export class IsoStore implements HostStore {
           `bad response token '${response[1] ?? ""}'`,
         );
       }
+      this.inFlight.delete(id);
       this.responses.set(id, value);
       this.onResponse?.(id, value);
       return path;

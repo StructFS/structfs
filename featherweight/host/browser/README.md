@@ -82,10 +82,12 @@ as natively (`operations(lines)` expands a transcript).
   (`config` and `services/network` when given, `[]` without);
   `execution/budget` is `{"scope":"instance"}` (no call/event/reply
   budgets, no fuel metering); and `meta` describes only the paths this
-  host serves — the native lens minus
-  `server/cancelled/{token}`, `self/last_error`, `timers`, `timers/{id}`
-  and `proc`, which this host does not have (`timers` reads as an empty
-  listing; arming one is refused as not writable).
+  host serves — the native lens minus `timers`, `timers/{id}` and
+  `proc`, which this host does not have (`timers` reads as an empty
+  listing; arming one is refused as not writable). `server/cancelled/{token}`
+  answers as natively (false while the request is queued or delivered and
+  unanswered, true otherwise); `self/last_error` is served and absent, as
+  this host records no last error.
 - `iso/server/requests/pending` drains the mailbox without parking, as
   natively: ready watches and whatever requests have arrived, never the
   shutdown (a null it takes is the next parked read's answer).

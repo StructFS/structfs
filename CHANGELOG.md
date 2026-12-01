@@ -272,6 +272,12 @@ marks changes that need caller edits or change observable behaviour.
   encoding the surface's answer, so a transcript records that read as
   `found` with the bytes, which had read as the runtime contradicting the
   spec.
+- browser host: `iso/server/cancelled/{token}` is served as natively
+  (false while the request is queued or delivered and unanswered, true
+  otherwise; a non-canonical token is `InvalidArgument`), and
+  `self/last_error` is served and absent. Both were `no_route` under the
+  `iso` routing rule (and absent before it), so a guest's cancellation
+  checks depended on the host. The iso parity fixture covers both.
 
 ### Fixed
 

@@ -175,3 +175,7 @@
 {"answer":{"failed":{"kind":"no_route","message":"","path":"iso/time/never"}},"op":"read","path":"iso/time/never"}
 {"answer":"absent","op":"read","path":"iso/console/tty/rows"}
 {"answer":"absent","op":"read","path":"iso/env/UNSET"}
+{"answer":{"found":{"parsed":true}},"op":"read","path":"iso/server/cancelled/0"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"bad response token '01'"}},"op":"read","path":"iso/server/cancelled/01"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"bad response token 'x'"}},"op":"read","path":"iso/server/cancelled/x"}
+{"answer":"absent","op":"read","path":"iso/self/last_error"}
