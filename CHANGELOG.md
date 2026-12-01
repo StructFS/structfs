@@ -26,13 +26,18 @@ marks changes that need caller edits or change observable behaviour.
   Draft, nothing implemented). It proposes an optional core-binding
   `turn(budget)` export with a declared unit, never-parking turns and a
   wake set at `iso/turn/wake`. Simulation admits watches and timers for
-  turn-driven Blocks. Checkpoints become values in the management store
-  (`instances/<i>/checkpoints`), with memory in a content-addressed page
-  store and restores into fresh instances. Inspection reads a paused fork's
-  `served` tree as class `observation`. Transcripts gain `turn` lines,
-  block-supplied `stamp`s for seeking by unit, and a manifest
-  `replay_key` checked before replay. Specs 08, 11, 12 and 13 cross-reference
-  it, and spec 13's "Resumable execution and inspection" points to it.
+  turn-driven Blocks. Counted holds make an instance quiescent, and serve
+  turns keep peer calls from wedging. Checkpoints become values in the
+  management store. They carry the time base and entropy state, and
+  reference memory pages and the definition and artifacts by content hash,
+  so a checkpoint restores in a new process. Restores always create fresh
+  instances. Inspection uses a dedicated `iso/server/observe` path served
+  in unrecorded observation turns, rolled back on a held instance. Live
+  views use the same path, and write-only telemetry sinks never block a
+  checkpoint. Transcripts gain `turn` and `turned` lines, block-supplied
+  `stamp`s for seeking by unit, and a manifest `replay_key` checked before
+  replay. Specs 08, 11, 12 and 13 cross-reference it, and spec 13's
+  "Resumable execution and inspection" points to it.
 
 ### Added
 

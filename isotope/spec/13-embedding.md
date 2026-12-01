@@ -178,7 +178,8 @@ interpreter-internal queues remain separately bounded by their owners.
 
 **Status:** [spec 16](16-turns-and-checkpoints.md) (draft) proposes this
 interface: an optional `turn` export, checkpoints as values in the
-management store, and inspection through paused forks. Until it is
+management store, and inspection on a dedicated observation path, rolled
+back on a held instance. Until it is
 accepted and built, the paragraphs below describe this release.
 
 This release defines no resumable-execution or checkpoint interface. An

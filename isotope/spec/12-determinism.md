@@ -765,7 +765,7 @@ What a checkpoint must capture beyond memory — and what it may safely
 drop, such as caches whose contents the Block cannot distinguish from
 their absence — is a contract between the runtime and its stores, out of
 scope here. Spec 16 (`16-turns-and-checkpoints.md`, draft) proposes turns,
-checkpoints as management-store values, and inspection through forks.
+checkpoints as management-store values, and an observation request path.
 
 ## Runtime Obligations
 
