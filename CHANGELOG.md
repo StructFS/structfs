@@ -319,7 +319,10 @@ marks changes that need caller edits or change observable behaviour.
   once. Before, timers due after it were delivered and reads parked.
   `server/cancelled/{token}` takes any u64 token, as natively (it
   refused 10^15 and above), and a timer span past u64::MAX is refused.
-  A routed watch's firing held behind an earlier timer is withdrawn by a
+  A timed watch past its deadline has fired, so it leaves the
+  `iso/watches` listing and its `watches/{id}` read, as natively; a cancel
+  still withdraws its event. A routed watch's firing held behind an
+  earlier timer is withdrawn by a
   cancel too. The iso parity op list gains set-up ops covering this
   order: `enqueue` sends a request, and `settle` waits until the armed
   timers have fired. Waiting for that state, not for a span of wall
