@@ -84,8 +84,11 @@ read of the returned handle, and kill(2) is a Null write to it.
 
 `fw --help` lists the orthogonal run flags, accepted before or after the
 subcommand: `--record DIR [--record-effects]`, `--replay DIR`, `--seek DIR
-[--at SEQ]` (transcripts; `--record-effects` keeps effect payloads for
-inspection), `--seed N` or `--sim N` (determinism), and `--session FILE`
+[--at SEQ | --at BLOCK@N [--pause]]` (transcripts; `--record-effects`
+keeps effect payloads for inspection; `BLOCK@N` seeks a turn-driven
+block, by its transcript key, to stamp N of its own unit, and `--pause`
+holds it there until the run is stopped), `--seed N` or `--sim N`
+(determinism), and `--session FILE`
 (the forensic session log), plus the grants below and `--memory-limit
 BYTES` (each wasm block's linear-memory limit; `512M`, `4G` accepted). A
 block that declares nothing gets the limit; a block whose manifest declares

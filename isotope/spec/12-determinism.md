@@ -434,7 +434,11 @@ kept (see *Classes Declared by Stores*); it is for inspection, and a
 replaying reader ignores it. A line whose `op` is `"class"` is a class
 record, not an operation: a host that classifies nothing skips it. A line
 whose `op` is `"repeat"` is a repeat line (see *Repeated Operations*): it
-stands for operations, and every reader expands it.
+stands for operations, and every reader expands it. A turn-driven Block's
+transcript (spec 16) also holds `"turn"` and `"turned"` lines, which are
+operations, an optional `"stamp"` on entries, turned lines and repeat
+lines, and a leading `"compat"` record, which is not an operation; a
+reader that predates them refuses the transcript or diverges at the line.
 
 The answer is one of four shapes, mirroring the four things a boundary
 can say:

@@ -271,28 +271,60 @@ impl CoreWasmEngine {
         // A memory that cannot start under the ceiling is refused before
         // anything runs.
         initial.check(self.memory.ceiling())?;
-        let (manifest, started) = self.inspect(&module, &initial)?;
+        let (manifest, started, exports_turn) = self.inspect(&module, &initial)?;
         // A need above the ceiling, or an initial memory above what the
         // block is admitted, is refused here, before any block of the
         // assembly starts.
         let declared_memory = adapter::declared_memory(&manifest)?;
         adapter::admit_initial(started, self.memory.admit(declared_memory)?)?;
+        let turn = Self::turn_declaration(&manifest, exports_turn)?;
         Ok(CoreWasmBlock {
             engine: self.clone(),
             module,
             manifest,
             declared_memory,
             initial,
+            turn,
             session: None,
         })
     }
 
+    /// A turn-driven module's declaration (spec 16, *The manifest*): a
+    /// module that exports `turn` must declare `turn.unit`, and a manifest
+    /// that declares `turn` must belong to a module that exports it — each
+    /// mismatch is refused at load (`invalid_argument`). A malformed
+    /// `replay_key` is refused too.
+    fn turn_declaration(
+        manifest: &[u8],
+        exports_turn: bool,
+    ) -> Result<Option<crate::turn::TurnSpec>> {
+        let invalid = |message: String| {
+            RuntimeError::Store(StoreError::invalid_argument(format!("manifest: {message}")))
+        };
+        crate::turn::manifest_replay_key(manifest).map_err(invalid)?;
+        match (
+            crate::turn::manifest_turn(manifest).map_err(invalid)?,
+            exports_turn,
+        ) {
+            (Some(turn), true) => Ok(Some(turn)),
+            (None, false) => Ok(None),
+            (None, true) => Err(invalid(
+                "the module exports `turn` but the manifest declares no `turn.unit`".into(),
+            )),
+            (Some(_), false) => Err(invalid(
+                "the manifest declares `turn` but the module does not export it".into(),
+            )),
+        }
+    }
+
     /// Instantiate once over a no-op store and call the guest's `manifest`
-    /// export (spec 01), fuel-bounded. Also checks the `run` export exists.
+    /// export (spec 01), fuel-bounded. Also checks the module exports `run`
+    /// or `turn` (spec 16).
     /// What the block declares is not known until its manifest is read, so
     /// the instance gets the module's initial memory plus the undeclared
     /// grant as headroom ([`adapter::MemoryBudget::inspection`]). Returns
-    /// the manifest and the bytes the memory started with, as measured.
+    /// the manifest, the bytes the memory started with, as measured, and
+    /// whether the module exports `turn`.
     /// A failure keeps its cause (`{e:#}`): a limiter's refusal names the
     /// numbers.
     ///
@@ -303,7 +335,7 @@ impl CoreWasmEngine {
         &self,
         module: &Module,
         initial: &adapter::InitialMemory,
-    ) -> Result<(Vec<u8>, usize)> {
+    ) -> Result<(Vec<u8>, usize, bool)> {
         let cause = |operation: &'static str| {
             move |e: wasmtime::Error| RuntimeError::wasm(operation, format!("{e:#}"))
         };
@@ -325,9 +357,19 @@ impl CoreWasmEngine {
             .instantiate(&mut store, module)
             .map_err(cause("instantiate"))?;
         let started = store.data().limits.memory_used();
-        instance
-            .get_typed_func::<(), i32>(&mut store, "run")
-            .map_err(|e| RuntimeError::wasm("run export", e))?;
+        // A turn-driven module (spec 16) may export `turn` beside, or
+        // instead of, `run`; either export has its own signature.
+        let exports_turn = instance.get_func(&mut store, "turn").is_some();
+        if exports_turn {
+            instance
+                .get_typed_func::<i64, i32>(&mut store, "turn")
+                .map_err(|e| RuntimeError::wasm("turn export", e))?;
+        }
+        if instance.get_func(&mut store, "run").is_some() || !exports_turn {
+            instance
+                .get_typed_func::<(), i32>(&mut store, "run")
+                .map_err(|e| RuntimeError::wasm("run export", e))?;
+        }
         let alloc = instance
             .get_typed_func::<i32, i32>(&mut store, "block_alloc")
             .map_err(|e| RuntimeError::wasm("block_alloc", e))?;
@@ -366,7 +408,7 @@ impl CoreWasmEngine {
         let manifest = memory.data(&store)[range].to_vec();
         serde_json::from_slice::<serde_json::Value>(&manifest)
             .map_err(|e| RuntimeError::Manifest(e.to_string()))?;
-        Ok((manifest, started))
+        Ok((manifest, started, exports_turn))
     }
 }
 
@@ -389,6 +431,8 @@ pub struct CoreWasmBlock {
     declared_memory: Option<usize>,
     /// What the module's memory needs to instantiate.
     initial: adapter::InitialMemory,
+    /// A turn-driven module's declared unit and quantum (spec 16).
+    turn: Option<crate::turn::TurnSpec>,
     session: Option<Arc<CoreWasmSession>>,
 }
 
@@ -411,6 +455,9 @@ pub(crate) struct HostRun<S, C> {
     /// Samples land here during the run, so an instance meter shows live
     /// usage; it is finished when the run ends.
     pub(crate) meter: ExecutionMeter,
+    /// Where the guest's `turn_stamp` is kept at each import (a Block's
+    /// namespace stamps its transcript entries from it).
+    pub(crate) stamp: Option<Arc<crate::turn::StampSlot>>,
 }
 
 impl CoreWasmBlock {
@@ -437,6 +484,12 @@ impl CoreWasmBlock {
     /// (`memory.max`, spec 11), if any.
     pub fn declared_memory(&self) -> Option<usize> {
         self.declared_memory
+    }
+
+    /// The unit a turn-driven block (one exporting `turn`, spec 16)
+    /// declares for its budget; `None` for a run-driven block.
+    pub fn turn_unit(&self) -> Option<&str> {
+        self.turn.as_ref().map(|turn| turn.unit.as_str())
     }
 
     /// The run's linear-memory limit. The engine's budget decides: a
@@ -504,6 +557,7 @@ impl CoreWasmBlock {
             policy,
             cancel,
             meter,
+            stamp,
         } = run;
         meter.configure_wasm(policy.fuel, Some(memory));
         let limits = self.engine.store_limits(memory, policy.growth_failure);
@@ -511,7 +565,8 @@ impl CoreWasmBlock {
         let state = CoreState {
             imports: CoreImports::new(host, codec, format)
                 .metered(meter.clone(), fuel)
-                .governed(policy, cancel),
+                .governed(policy, cancel)
+                .stamped(stamp),
             limits,
             memory: None,
         };
@@ -558,7 +613,13 @@ impl CoreWasmBlock {
                 .meter
                 .as_ref()
                 .map_or(u64::MAX, |(_, fuel)| *fuel);
-            let fuel = initial.saturating_sub(store.get_fuel().unwrap_or(0));
+            // Fuel earlier grants used (a turn-driven run refuels per
+            // turn, `CoreImports::refueled`), plus the current grant's.
+            let fuel = store
+                .data()
+                .imports
+                .fuel_spent
+                .saturating_add(initial.saturating_sub(store.get_fuel().unwrap_or(0)));
             match store.data().memory {
                 Some(memory) => meter.sample_wasm(fuel, memory.data_size(&store)),
                 None => meter.sample_fuel(fuel),
@@ -602,6 +663,9 @@ impl CoreWasmBlock {
         S: Reader + Writer + Send + 'static,
         C: Codec + Send + Sync + 'static,
     {
+        if self.turn.is_some() {
+            return Some(Self::refused(run.host, turn_driven_elsewhere(), run.meter));
+        }
         let (permit, memory) = match self.admit(&run.policy, &run.cancel).await {
             Ok(admitted) => admitted,
             Err(error) => return Some(Self::refused(run.host, error, run.meter)),
@@ -667,41 +731,30 @@ impl CoreWasmBlock {
         S: AsyncReader + AsyncWriter + Send + 'static,
         C: Codec + Send + Sync + 'static,
     {
+        if self.turn.is_some() {
+            return Self::refused(run.host, turn_driven_elsewhere(), run.meter);
+        }
         let (_permit, memory) = match self.admit(&run.policy, &run.cancel).await {
             Ok(admitted) => admitted,
             Err(error) => return Self::refused(run.host, error, run.meter),
         };
         let (mut store, meter) = self.new_store(memory, run);
-        let result = {
-            let work = async {
-                Self::arm(&mut store, true)?;
-                let linker = async_linker::<S, C>(&self.engine.engine)?;
-                let instance = linker
-                    .instantiate_async(&mut store, &self.module)
-                    .await
-                    .map_err(|e| RuntimeError::wasm("instantiate", format!("{e:#}")))?;
-                store.data_mut().memory = instance.get_memory(&mut store, "memory");
-                instance
-                    .get_typed_func::<(), i32>(&mut store, "run")
-                    .map_err(|e| RuntimeError::wasm("run", e))?
-                    .call_async(&mut store, ())
-                    .await
-                    .map_err(|e| RuntimeError::wasm("run", format!("{e:#}")))
-            };
-            // Host panics are caught per poll, so the store (and the host
-            // inside it) outlives them.
-            let mut work = std::pin::pin!(work);
-            std::future::poll_fn(|cx| {
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    std::future::Future::poll(work.as_mut(), cx)
-                })) {
-                    Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
-                    Ok(std::task::Poll::Ready(result)) => std::task::Poll::Ready(Ok(result)),
-                    Err(panic) => std::task::Poll::Ready(Err(panic)),
-                }
-            })
-            .await
-        };
+        let result = catching(async {
+            Self::arm(&mut store, true)?;
+            let linker = async_linker::<S, C>(&self.engine.engine)?;
+            let instance = linker
+                .instantiate_async(&mut store, &self.module)
+                .await
+                .map_err(|e| RuntimeError::wasm("instantiate", format!("{e:#}")))?;
+            store.data_mut().memory = instance.get_memory(&mut store, "memory");
+            instance
+                .get_typed_func::<(), i32>(&mut store, "run")
+                .map_err(|e| RuntimeError::wasm("run", e))?
+                .call_async(&mut store, ())
+                .await
+                .map_err(|e| RuntimeError::wasm("run", format!("{e:#}")))
+        })
+        .await;
         let panicked = result.is_err();
         Self::finish(
             store,
@@ -711,6 +764,35 @@ impl CoreWasmBlock {
         )
     }
 }
+
+/// Run `work`, catching host panics per poll, so the store (and the host
+/// inside it) outlives them.
+async fn catching<T>(
+    work: impl std::future::Future<Output = T>,
+) -> std::result::Result<T, Box<dyn std::any::Any + Send>> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(|cx| {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::future::Future::poll(work.as_mut(), cx)
+        })) {
+            Ok(std::task::Poll::Pending) => std::task::Poll::Pending,
+            Ok(std::task::Poll::Ready(result)) => std::task::Poll::Ready(Ok(result)),
+            Err(panic) => std::task::Poll::Ready(Err(panic)),
+        }
+    })
+    .await
+}
+
+/// A turn-driven module (spec 16) runs only where the runtime drives it,
+/// over a Block's namespace: an owned execution calls `run`, which such a
+/// module is never called through.
+fn turn_driven_elsewhere() -> RuntimeError {
+    RuntimeError::Store(StoreError::conflict(
+        "a turn-driven block (it exports `turn`) runs only in a runtime's assembly",
+    ))
+}
+
+mod turns;
 
 #[cfg(test)]
 mod tests;

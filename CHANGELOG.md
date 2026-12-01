@@ -17,6 +17,56 @@ marks changes that need caller edits or change observable behaviour.
 - featherweight-runtime: `ConsoleOutput::write_parked`, an async write that
   waits its turn on the caller's task instead of parking a thread; a write
   dropped before its turn gives the turn up.
+- featherweight-runtime: turn-driven Blocks (spec 16, *Turns*). A core
+  module that exports `turn(budget)` is driven in bounded turns with the
+  manifest's `turn.quantum` (`turn.unit` is required, and checked against
+  the export at load). Inside a turn no declared-blocking read waits (the
+  `/iso` waits answer absent; a host store's blocking path is polled once
+  and answers its descriptor's new `expired` answer; a peer's is not
+  sent). An idle Block (`1`) waits on the wake set it wrote to
+  `iso/turn/wake` — watches checked as `iso/watches` arms, a deadline on
+  its monotonic clock (completed at once by advancing the virtual clock
+  under `Seeded`), its mailbox and a shutdown request — and reads why at
+  `iso/turn/woke`. `turn_stamp` is reported as the `stamp` driver counter
+  in the declared unit, beside `turns`, and a run's fuel limit is a
+  per-turn backstop. `WasmBlockDriver::turn_unit` (default `None`) and
+  `CoreWasmBlock::turn_unit` say whether a block is turn-driven. Holds,
+  stepping and the Simulation admissions are later stages: a `stopped`
+  Block waits for its shutdown, and a turn-driven Block is refused under
+  `Determinism::Simulation`.
+- featherweight-runtime: turn lines and stamps on transcripts (spec 16,
+  *Transcript Additions*). A transcribed turn-driven Block records a
+  `{"op": "turn", "budget", "woke"}` line before each turn and a
+  `{"op": "turned", "result", "stamp"?}` line after it; both are
+  operations, witnessed in the session log as `turn` and `turned:<result>`.
+  A replay calls each turn with its recorded budget, answers
+  `iso/turn/woke` from the turn line (it is never an entry), evaluates no
+  wake, and diverges at a turned line whose result differs. Every entry of
+  a Block that exports `turn_stamp` carries the stamp it called the import
+  at (`TranscriptEntry::stamp`), compared on replay. Stamps are left out of
+  repeat-line identity: a repeat line holds them as `"stamp": {"first",
+  "step"}` and is extended only while they fit, so expanded it is exactly
+  the lines it replaced.
+- featherweight-runtime: the replay key (spec 16, *The replay key*). A
+  manifest may declare `replay_key` (a string of at most 256 bytes, any
+  Block); a recording then opens with a `{"op": "compat", "replay_key"}`
+  record (not an operation; `transcript::is_compat_record`), and a replay
+  or seek whose transcript's key differs from the artifact's — a key on
+  one side only included — fails before the Block starts with the new
+  `RuntimeError::ReplayKeyMismatch` ("conflict: replay key mismatch:
+  recorded `<a>`, artifact declares `<b>`"), answering no operation.
+- featherweight-runtime, featherweight: seek to a unit (spec 16, *Seek to
+  a unit*). `TranscriptMode::SeekStamp` replays a turn-driven block turn
+  by turn until its `turn_stamp` first reads the stamp, splitting the
+  turn that crosses it (called with just the budget that reaches it), and
+  hands off there — the prefix checked and seeded sources fast-forwarded
+  at the landing; a run that never reaches the stamp, or a block with no
+  `turn_stamp`, refuses the seek (`conflict`). Other blocks seek to the
+  operation counts it is given; `transcript::unit_horizon` counts the
+  target's operations before its landing, which `fw --seek DIR --at
+  BLOCK@N` turns into every other block's horizon through the session
+  log. `--pause` (with `pause: true`) holds the target at the landing
+  point; holds are not built yet, so its shutdown releases it.
 
 #### Isotope spec: turns, checkpoints and inspection (draft)
 

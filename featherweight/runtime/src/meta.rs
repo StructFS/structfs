@@ -74,9 +74,45 @@ pub(crate) struct Descriptor {
     pub(crate) blocking: Option<bool>,
     pub(crate) consuming: Option<bool>,
     pub(crate) class: Option<Class>,
+    /// What a read of a `blocking` path answers inside a turn when it would
+    /// wait (spec 16, *A turn never waits on a declared wait*); `None` is
+    /// the default, absent. Not pinned: a replay performs no read.
+    pub(crate) expired: Option<Expired>,
+}
+
+/// A descriptor's `expired` field (spec 16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Expired {
+    /// The read answers absent.
+    Absent,
+    /// The read fails `deadline_exceeded`.
+    DeadlineExceeded,
+}
+
+impl Expired {
+    fn parse(text: &str) -> Option<Expired> {
+        match text {
+            "absent" => Some(Expired::Absent),
+            "deadline_exceeded" => Some(Expired::DeadlineExceeded),
+            _ => None,
+        }
+    }
 }
 
 impl Descriptor {
+    /// The answer of a read of `at` that would wait inside a turn.
+    pub(crate) fn expired_answer(
+        &self,
+        at: &Path,
+    ) -> Result<Option<structfs_core_store::Record>, Error> {
+        match self.expired {
+            Some(Expired::DeadlineExceeded) => Err(Error::deadline_exceeded(format!(
+                "{at}: a turn never waits on a declared wait"
+            ))),
+            Some(Expired::Absent) | None => Ok(None),
+        }
+    }
+
     /// The descriptor `value` declares, and the template it names (if it
     /// names one); `None` when `value` is not a descriptor map.
     pub(crate) fn from_value(value: &Value) -> Option<(Descriptor, Option<String>)> {
@@ -96,6 +132,7 @@ impl Descriptor {
                 blocking: flag("blocking"),
                 consuming: flag("consuming"),
                 class: text("class").and_then(Class::parse),
+                expired: text("expired").and_then(Expired::parse),
             },
             text("template").map(str::to_string),
         ))
@@ -251,6 +288,7 @@ impl Pin {
                 blocking,
                 consuming,
                 class,
+                expired: None,
             },
             host: value.get(&path!("host")) != Some(&Value::Bool(false)),
         })
@@ -491,6 +529,7 @@ impl MetaLens {
                 blocking: None,
                 consuming: None,
                 class: None,
+                expired: None,
             },
             host,
         });
@@ -686,6 +725,7 @@ mod tests {
             blocking,
             consuming,
             class: None,
+            expired: None,
         };
         // What a record keeps reproduces the class and the exact reason a
         // watch would be refused.
@@ -770,6 +810,7 @@ mod tests {
             blocking: None,
             consuming: None,
             class: Some(Class::Input),
+            expired: None,
         }
     }
 
@@ -874,5 +915,28 @@ mod tests {
         ] {
             assert_eq!(iso_class(&Path::parse(input).unwrap()), None, "{input}");
         }
+    }
+
+    /// Spec 16: a descriptor may say what an expired wait answers inside a
+    /// turn; anything but `deadline_exceeded` answers absent.
+    #[test]
+    fn descriptors_declare_what_an_expired_wait_answers() {
+        let at = path!("jobs/1/wait");
+        let expired = |spelled: Value| {
+            let value = map(&[("blocking", Value::Bool(true)), ("expired", spelled)]);
+            Descriptor::from_value(&value).unwrap().0
+        };
+        let deadline = expired(Value::from("deadline_exceeded"));
+        assert_eq!(deadline.expired, Some(Expired::DeadlineExceeded));
+        assert!(matches!(
+            deadline.expired_answer(&at),
+            Err(Error::DeadlineExceeded { .. })
+        ));
+        let absent = expired(Value::from("absent"));
+        assert_eq!(absent.expired, Some(Expired::Absent));
+        assert!(absent.expired_answer(&at).unwrap().is_none());
+        let unknown = expired(Value::from("later"));
+        assert_eq!(unknown.expired, None);
+        assert!(unknown.expired_answer(&at).unwrap().is_none());
     }
 }

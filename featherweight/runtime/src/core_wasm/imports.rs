@@ -48,6 +48,9 @@ pub struct CoreImports<S, C> {
     /// Checked at every import: a cancelled or expired run dispatches
     /// nothing further.
     pub(super) execution: Option<(ExecutionPolicy, CancelToken)>,
+    /// Where the guest's `turn_stamp` global is kept, read at every import
+    /// (spec 16, *The stamp*).
+    pub(super) stamp: Option<std::sync::Arc<crate::turn::StampSlot>>,
 }
 
 impl<S, C> CoreImports<S, C> {
@@ -62,7 +65,15 @@ impl<S, C> CoreImports<S, C> {
             meter: None,
             fuel_spent: 0,
             execution: None,
+            stamp: None,
         }
+    }
+
+    /// Read the guest's exported `turn_stamp` into `slot` at every import,
+    /// before the operation is dispatched.
+    pub(crate) fn stamped(mut self, slot: Option<std::sync::Arc<crate::turn::StampSlot>>) -> Self {
+        self.stamp = slot;
+        self
     }
 
     /// Sample the guest's consumed fuel and linear-memory size into
@@ -211,6 +222,34 @@ fn sample_caller<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) -> wasm
     Ok(())
 }
 
+/// The guest's `turn_stamp` global, if it exports one as an `i64` (a
+/// negative value, which the stamp's contract rules out, reads as none).
+pub(super) fn stamp_of(
+    global: Option<wasmtime::Global>,
+    store: impl wasmtime::AsContextMut,
+) -> Option<u64> {
+    let mut store = store;
+    match global?.get(&mut store) {
+        wasmtime::Val::I64(stamp) => u64::try_from(stamp).ok(),
+        _ => None,
+    }
+}
+
+/// Keep the guest's current `turn_stamp` where the namespace stamps the
+/// operation about to be dispatched.
+fn record_stamp<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) {
+    if get(caller.data_mut()).stamp.is_none() {
+        return;
+    }
+    let global = caller
+        .get_export("turn_stamp")
+        .and_then(Extern::into_global);
+    let stamp = stamp_of(global, &mut *caller);
+    if let Some(slot) = &get(caller.data_mut()).stamp {
+        slot.set(stamp);
+    }
+}
+
 pub(super) fn checked_range(
     ptr: usize,
     len: usize,
@@ -313,6 +352,7 @@ macro_rules! read_import {
      $read:ident, $call:ident $(, $aw:ident)?) => {{
         sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
+        record_stamp(&mut $caller, $get);
         let reply = match guest_path(&mut $caller, $path_ptr, $path_len)? {
             Err(message) => Reply::invalid_path(message),
             Ok(path) => {
@@ -331,6 +371,7 @@ macro_rules! write_import {
      $data_len:ident, $ret_ptr:ident, $write:ident, $call:ident $(, $aw:ident)?) => {{
         sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
+        record_stamp(&mut $caller, $get);
         let reply = match guest_path(&mut $caller, $path_ptr, $path_len)? {
             Err(message) => Reply::invalid_path(message),
             Ok(path) => {

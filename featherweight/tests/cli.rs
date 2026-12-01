@@ -149,6 +149,77 @@ fn cli_rejects_invalid_flags_and_files_with_nonzero_exit() {
         Some(1)
     );
 }
+/// Spec 16, *Seek to a unit*: `--at BLOCK@N` seeks a turn-driven block to
+/// stamp N of its own unit; a stamp its recording never reaches, a block
+/// with no such transcript, and `--pause` with a session `seq` are usage
+/// errors.
+#[test]
+fn seeks_land_at_a_unit() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter.wat"),
+        dir.path().join("counter.wasm"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("counter.json"),
+        r#"{"assembly":"counted","blocks":{"c":{"artifact":"counter.wasm","args":["3000"]}},"public":"c"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("recording")).unwrap();
+    success(run(
+        dir.path(),
+        &[
+            "run",
+            "counter.json",
+            "--seed",
+            "3",
+            "--record",
+            "recording",
+        ],
+    ));
+    for at in [
+        "counted/c@0",
+        "counted/c@1500",
+        "counted/c@2000",
+        "counted/c@3000",
+    ] {
+        success(run(
+            dir.path(),
+            &[
+                "run",
+                "counter.json",
+                "--seed",
+                "3",
+                "--seek",
+                "recording",
+                "--at",
+                at,
+            ],
+        ));
+    }
+    for at in ["counted/c@3001", "nobody/c@10", "counted/c@x"] {
+        let output = run(
+            dir.path(),
+            &["run", "counter.json", "--seek", "recording", "--at", at],
+        );
+        assert_eq!(output.status.code(), Some(2), "{at}: {output:?}");
+    }
+    let output = run(
+        dir.path(),
+        &[
+            "run",
+            "counter.json",
+            "--seek",
+            "recording",
+            "--at",
+            "3",
+            "--pause",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
 #[test]
 fn flags_are_position_free_and_documented() {
     let dir = tempfile::tempdir().unwrap();

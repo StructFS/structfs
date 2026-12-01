@@ -555,6 +555,18 @@ fn route_context(ctx: &RtCtx) -> structfs_service::CallContext {
     context
 }
 
+/// Where a turn-driven Block's next turn comes from.
+pub(crate) enum NextTurn {
+    /// Live: the host chooses the budget, and `woke` follows from the
+    /// Block's scheduling state.
+    Live,
+    /// Replayed: the recorded turn line's budget and `woke`.
+    Recorded { budget: u64, woke: Value },
+    /// The replayed transcript ends here, at a boundary: so did the
+    /// recorded run.
+    Ended,
+}
+
 /// A block's namespace. Async operations suspend without owning a thread.
 ///
 /// A write may carry a raw record (`Record::raw(bytes, format)`): the
@@ -585,6 +597,12 @@ pub struct Namespace {
     /// A seek's prefix: the timers and watches it leaves armed, re-armed
     /// live at the handoff.
     prefix_arms: Option<crate::iso::PrefixArms>,
+    /// A turn-driven Block's turn state (spec 16), shared with its `/iso`
+    /// surface and its driver.
+    turns: Option<Arc<crate::turn::Turns>>,
+    /// The Block's `turn_stamp` at its latest import, set by the core
+    /// binding (spec 16, *The stamp*).
+    stamp: Arc<crate::turn::StampSlot>,
 }
 
 impl Namespace {
@@ -631,6 +649,7 @@ impl Namespace {
             .as_ref()
             .is_some_and(BlockTranscript::hands_off)
             .then(crate::iso::PrefixArms::default);
+        let turns = iso.turns().cloned();
         Self {
             ctx,
             iso,
@@ -641,6 +660,147 @@ impl Namespace {
             transcript,
             session,
             prefix_arms,
+            turns,
+            stamp: Arc::default(),
+        }
+    }
+
+    /// The Block's turn state, when it is turn-driven.
+    pub(crate) fn turns(&self) -> Option<Arc<crate::turn::Turns>> {
+        self.turns.clone()
+    }
+
+    /// Where the core binding keeps the Block's `turn_stamp`.
+    pub(crate) fn stamp_slot(&self) -> Arc<crate::turn::StampSlot> {
+        self.stamp.clone()
+    }
+
+    /// The owning Block's cell.
+    pub(crate) fn block_cell(&self) -> Arc<BlockCell> {
+        self.cell.clone()
+    }
+
+    /// Where the next turn's budget and `woke` come from (spec 16,
+    /// *Budgets are inputs*).
+    pub(crate) async fn next_turn(&mut self) -> Result<NextTurn, Error> {
+        // A seek whose prefix ended at this boundary goes live here.
+        self.hand_off_if_ready().await;
+        let hands_off = self
+            .transcript
+            .as_ref()
+            .is_some_and(BlockTranscript::hands_off);
+        let Some(transcript) = self.transcript.as_mut().filter(|t| t.is_replaying()) else {
+            return Ok(NextTurn::Live);
+        };
+        for pin in transcript.take_pins() {
+            self.meta.adopt(pin);
+        }
+        transcript.set_shutting_down(self.cell.shutdown_requested());
+        let unit = transcript.stamp_horizon().is_some();
+        match transcript.replay_turn()? {
+            Some((budget, woke)) => Ok(NextTurn::Recorded { budget, woke }),
+            // A seek to a unit that runs out has not landed: the driver
+            // refuses it.
+            None if hands_off && !unit => {
+                self.hand_off().await;
+                Ok(NextTurn::Live)
+            }
+            None => Ok(NextTurn::Ended),
+        }
+    }
+
+    /// A turn is about to be called with `budget`, for the reason `woke`
+    /// says: its turn line, recorded (a replay consumed it already) and
+    /// witnessed.
+    pub(crate) async fn begin_turn(&mut self, budget: u64, woke: &Value) -> Result<(), Error> {
+        let entry = match &mut self.transcript {
+            Some(transcript) if transcript.is_replaying() => transcript.last_line(),
+            Some(transcript) => transcript.record_turn(budget, woke).await?,
+            None => None,
+        };
+        self.witness("turn", &path!("iso/turn"), "turn".to_string(), entry)
+            .await;
+        Ok(())
+    }
+
+    /// The turn returned `result`, at `stamp`: its turned line, recorded,
+    /// or checked against the transcript (a different result diverges),
+    /// and witnessed.
+    pub(crate) async fn end_turn(&mut self, result: i32, stamp: Option<u64>) -> Result<(), Error> {
+        // A seek's prefix that ends inside a turn went live at its last
+        // operation; one that ends just before this line goes live here.
+        self.hand_off_if_ready().await;
+        let entry = match &mut self.transcript {
+            Some(transcript) if transcript.is_replaying() => {
+                transcript.set_shutting_down(self.cell.shutdown_requested());
+                transcript.replay_turned(result, stamp)?;
+                transcript.last_line()
+            }
+            Some(transcript) => transcript.record_turned(result, stamp).await?,
+            None => None,
+        };
+        self.witness(
+            "turned",
+            &path!("iso/turn"),
+            format!("turned:{result}"),
+            entry,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// The stamp a seek to a unit lands this Block at, until it lands.
+    pub(crate) fn stamp_horizon(&self) -> Option<u64> {
+        self.transcript
+            .as_ref()
+            .and_then(BlockTranscript::stamp_horizon)
+    }
+
+    /// A seek to a unit reached its landing point (spec 16, *Seek to a
+    /// unit*): the replayed prefix ends here. As a seek by operation count
+    /// does before the Block starts, a prefix that wrote to a wired peer
+    /// (other than through a resumable mount) is refused, seeded sources
+    /// are fast-forwarded past it, and the Block hands off to live
+    /// execution.
+    pub(crate) async fn land(&mut self) -> Result<(), Error> {
+        let Some(transcript) = &mut self.transcript else {
+            return Ok(());
+        };
+        let wiring = self.wiring.clone();
+        let pause = transcript.pauses();
+        let profile = transcript.land(|at| wiring.resumable(at).is_some());
+        if let Some((index, at)) = profile.peer_write {
+            return Err(Error::conflict(format!(
+                "cannot land the seek past entry {index}: the prefix writes to '{at}', an \
+                 effect the live world will not hold"
+            )));
+        }
+        self.iso
+            .fast_forward(profile.entropy_words, profile.clock_ticks);
+        if pause {
+            // Held at the landing point. Holds are a later stage: until
+            // then the Block's shutdown, which releases every hold, is the
+            // release, and the Block hands off live then.
+            tracing::info!(block = %self.cell.name, "seek landed; held until shutdown");
+            self.cell.wait_shutdown_requested().await;
+        }
+        self.hand_off().await;
+        Ok(())
+    }
+
+    /// Whether turns are answered from a transcript, so no wake is
+    /// evaluated and no hold waited on.
+    pub(crate) fn replays_turns(&self) -> bool {
+        self.transcript
+            .as_ref()
+            .is_some_and(BlockTranscript::is_replaying)
+    }
+
+    /// An idle turn-driven Block's wait for its wake set (spec 16).
+    pub(crate) async fn idle_wait(&self) -> Result<crate::turn::IdleExit, Error> {
+        match &self.turns {
+            Some(turns) => self.iso.idle_wait(turns).await,
+            None => Err(Error::conflict("not a turn-driven block")),
         }
     }
 
@@ -688,14 +848,49 @@ impl Namespace {
         if from.is_empty() {
             return Ok(Some(Record::parsed(self.root_listing())));
         }
+        let in_turn = self.turns.as_ref().is_some_and(|turns| turns.in_turn());
         if &from[0] == "iso" {
             let rel = from.slice(1, from.len());
+            if in_turn && self.iso.declares_blocking(&rel) {
+                return self.iso.read_without_waiting(&rel).await;
+            }
             return self.iso.read(&rel).await;
+        }
+        if in_turn {
+            if let Some(answer) = self.read_in_turn(from).await {
+                return answer;
+            }
         }
         self.routed
             .with_context(self.route_context())
             .read(from)
             .await
+    }
+
+    /// A read of a wired path inside a turn (spec 16, *A turn never waits
+    /// on a declared wait*), when its descriptor declares it `blocking`:
+    /// another Block's is not sent and answers its expired answer at once
+    /// (the Block waits for it through its wake set instead); a host
+    /// store's is tried once. `None` — an ordinary call, awaited — for
+    /// every other path, and for a host store with no meta lens.
+    async fn read_in_turn(&mut self, from: &Path) -> Option<Result<Option<Record>, Error>> {
+        let crate::meta::Described::Found { descriptor, .. } = self.meta.describe(from).await
+        else {
+            return None;
+        };
+        if descriptor.blocking != Some(true) {
+            return None;
+        }
+        let peer = self
+            .wiring
+            .lens_route(from)
+            .is_some_and(|route| !route.to_host());
+        if peer {
+            return Some(descriptor.expired_answer(from));
+        }
+        let client = self.routed.with_context(self.route_context());
+        let read = client.read(from);
+        Some(crate::turn::poll_once(read).unwrap_or_else(|| descriptor.expired_answer(from)))
     }
 
     async fn write_live(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
@@ -778,6 +973,8 @@ impl Namespace {
             for pin in transcript.take_pins() {
                 self.meta.adopt(pin);
             }
+            // The stamp the operation is recorded, or checked, with.
+            transcript.set_stamp(self.stamp.get());
         }
         if let Some(known) = self.known_class(at) {
             return known;
@@ -833,6 +1030,13 @@ impl Namespace {
             .as_ref()
             .is_some_and(BlockTranscript::handoff_ready)
         {
+            self.hand_off().await;
+        }
+    }
+
+    /// Hand a seek off to live execution now.
+    async fn hand_off(&mut self) {
+        {
             self.transcript = Some(BlockTranscript::HandedOff);
             // Live from here: watches read descriptors live again (the
             // prefix's pins stay, and re-armed watches are judged by them).
@@ -869,6 +1073,13 @@ impl Namespace {
 #[async_trait::async_trait]
 impl structfs_core_store::AsyncReader for Namespace {
     async fn read_async(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        // `iso/turn/woke` is not an operation (spec 16): its answer is the
+        // turn line's, so it is served from the turn state in every mode —
+        // recorded nowhere, replayed from nothing, witnessed by no one.
+        let parts: Vec<&str> = from.iter().take(3).collect();
+        if self.turns.is_some() && parts == ["iso", "turn", "woke"] {
+            return self.iso.read(&from.slice(1, from.len())).await;
+        }
         if self.prepare(from).await == Some(Class::Observation) {
             // Outside the recording: served live, recorded or replayed.
             self.flush_pins().await?;

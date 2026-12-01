@@ -98,6 +98,7 @@ pub mod session;
 pub mod spawn;
 pub mod stdio;
 pub mod transcript;
+pub(crate) mod turn;
 pub(crate) mod turnstile;
 pub use turnstile::blocking;
 

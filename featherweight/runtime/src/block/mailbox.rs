@@ -365,6 +365,23 @@ impl BlockCell {
             .map_err(|c| c.into_error("block shutdown (immediate)"))
     }
 
+    /// Whether an event waits in the mailbox (nothing is taken).
+    pub(crate) fn has_events(&self) -> bool {
+        !self.lock().queue.is_empty()
+    }
+
+    /// Park until an event waits in the mailbox or a shutdown is
+    /// requested: a turn-driven Block's implicit wakes (spec 16). Nothing
+    /// is taken.
+    pub(crate) async fn wait_mailbox_or_shutdown(&self) {
+        self.gate
+            .wait_until(|| {
+                let cell = self.lock();
+                (!cell.queue.is_empty() || cell.shutdown.requested).then_some(())
+            })
+            .await
+    }
+
     /// Drain all pending mailbox events without blocking.
     pub(crate) fn pending_events(&self) -> Vec<BlockEvent> {
         let mut cell = self.lock();

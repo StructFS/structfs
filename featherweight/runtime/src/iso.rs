@@ -26,6 +26,7 @@ use crate::console::{Console, ConsoleOutput, TtyMode, CONSOLE_BUFFER, MAX_CONSOL
 use crate::meta::{Described, Descriptor, MetaLens};
 use crate::spawn::ProcStore;
 use crate::stdio::Stdio;
+use crate::turn::{IdleExit, Turns, WakeSet, Wakes};
 
 /// Where `iso/log/{level}` writes go.
 pub trait LogSink: Send + Sync {
@@ -91,6 +92,9 @@ pub(crate) struct IsoConfig {
     pub calls: Arc<crate::CallBudget>,
     /// The instance execution scope, if the runtime has one.
     pub execution: Option<crate::ExecutionScope>,
+    /// A turn-driven Block's turn state (spec 16): `iso/turn` is served
+    /// only when present.
+    pub turns: Option<Arc<Turns>>,
 }
 
 /// The per-block `/iso/` surface. Paths are relative to the `iso` mount.
@@ -141,6 +145,7 @@ pub struct IsoSurface {
     capabilities: Vec<String>,
     calls: Arc<crate::CallBudget>,
     execution: Option<crate::ExecutionScope>,
+    turns: Option<Arc<Turns>>,
 }
 
 impl Drop for IsoSurface {
@@ -568,7 +573,13 @@ impl IsoSurface {
             capabilities: config.capabilities,
             calls: config.calls,
             execution: config.execution,
+            turns: config.turns,
         }
+    }
+
+    /// The Block's turn state, when it is turn-driven.
+    pub(crate) fn turns(&self) -> Option<&Arc<Turns>> {
+        self.turns.as_ref()
     }
 
     /// The instance budget view (spec 13): call, event, and reply budgets
@@ -612,6 +623,13 @@ impl IsoSurface {
                 Value::from("Console: rx/{max}, ready, tx, err, tty"),
             );
         }
+        // A turn-driven Block's own section (spec 16).
+        if self.turns.is_some() {
+            map.insert(
+                "turn".to_string(),
+                Value::from("Turns: unit, wake (the wake set), woke (why this turn began)"),
+            );
+        }
         Value::Map(map)
     }
 
@@ -634,6 +652,12 @@ impl IsoSurface {
                     "spawn capability not granted to this block",
                 ))
             }
+            // Turn-driven Blocks only (spec 16): a run-driven Block must
+            // not mistake "no turn" for "no wake set".
+            "turn" if self.turns.is_none() => {
+                return Err(Error::not_found(path!("iso").join(rel)));
+            }
+            "turn" => self.spells(rel),
             // Children named by data: absent is a name they do not hold.
             _ if OPEN_SECTIONS.contains(&section) => true,
             // Served to every block, listed only where one is attached.
@@ -899,6 +923,8 @@ impl IsoSurface {
                 blocking: Some(blocking),
                 consuming: Some(consuming),
                 class: crate::meta::iso_class(rel),
+                // The `/iso` surface answers every expired wait absent.
+                expired: None,
             })
     }
 
@@ -970,6 +996,15 @@ impl IsoSurface {
                 // later read would have seen. So it is watchable: the
                 // watch fires when the child answers.
                 ("proc/outstanding/{id}/store", true, true, true, false),
+            ]);
+        }
+        if self.turns.is_some() {
+            // Spec 16: none parks. `turn/woke` is recorded on the turn
+            // line, not as an entry.
+            entries.extend([
+                ("turn/unit", true, false, false, false),
+                ("turn/wake", true, true, false, false),
+                ("turn/woke", true, false, false, false),
             ]);
         }
         entries
@@ -1173,6 +1208,11 @@ impl IsoSurface {
                     "a seek's terminal mode was not re-established");
             }
         }
+        // The wake set the prefix left in force (spec 16): armed when the
+        // Block next goes idle, judged then as a live wake set is.
+        if let (Some(wake), Some(turns)) = (arms.wake, &self.turns) {
+            turns.set_wake(wake.and_then(|wake| WakeSet::parse(&wake).ok()));
+        }
         self.next_timer.fetch_max(arms.next_timer, Ordering::SeqCst);
         self.next_watch.fetch_max(arms.next_watch, Ordering::SeqCst);
         if self.cell.simulated() && !(arms.timers.is_empty() && arms.watches.is_empty()) {
@@ -1215,6 +1255,139 @@ impl IsoSurface {
                 }
             }
         }
+    }
+}
+
+// === Turns (spec 16) ===
+impl IsoSurface {
+    /// `write iso/turn/wake`: replace the wake set, or clear it with Null.
+    /// Each watch is checked as an `iso/watches` arm is, in order, with the
+    /// arm's refusals; a refused wake set leaves the previous one in place.
+    async fn set_wake(&self, turns: &Turns, value: Value) -> Result<(), Error> {
+        if value.is_null() {
+            turns.set_wake(None);
+            return Ok(());
+        }
+        let wake = WakeSet::parse(&value)?;
+        for (at, _) in &wake.watches {
+            self.check_watchable(at).await?;
+            self.watch_target(at)?;
+        }
+        turns.set_wake(Some(wake));
+        Ok(())
+    }
+
+    /// Fast-forward seeded sources past a replayed prefix (a seek to a
+    /// unit, once it lands).
+    pub(crate) fn fast_forward(&self, words: u64, ticks: u64) {
+        self.sources.fast_forward(words, ticks);
+    }
+
+    /// Whether `rel` (beneath `iso/`) is a path this surface serves and
+    /// declares `blocking`.
+    pub(crate) fn declares_blocking(&self, rel: &Path) -> bool {
+        self.route(rel).is_ok()
+            && self
+                .describe(rel)
+                .is_some_and(|descriptor| descriptor.blocking == Some(true))
+    }
+
+    /// A declared-blocking read inside a turn (spec 16, *A turn never
+    /// waits on a declared wait*): tried once, and absent — its wait timed
+    /// out at once — unless it would answer at once. A host stdin line
+    /// cannot be tried without taking it, so without a console it is
+    /// absent (nothing yet).
+    pub(crate) async fn read_without_waiting(&self, rel: &Path) -> Result<Option<Record>, Error> {
+        let parts: Vec<&str> = rel.iter().collect();
+        if parts == ["stdio", "stdin"] && !self.console_attached {
+            return Ok(None);
+        }
+        crate::turn::poll_once(self.read(rel)).unwrap_or(Ok(None))
+    }
+
+    /// An idle turn-driven Block's wait (spec 16, *The wake set*): until a
+    /// mailbox event, a shutdown request, a watch of its wake set, or its
+    /// deadline. The watches wait as `iso/watches` watches do, without a
+    /// mailbox event; under the virtual clock the deadline completes at
+    /// once, the clock advanced to it. Every wake found ready is listed in
+    /// the `woke` it answers. Immediate shutdown ends the wait `cancelled`.
+    pub(crate) async fn idle_wait(&self, turns: &Turns) -> Result<IdleExit, Error> {
+        type Wait = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+        let wake = turns.wake();
+        let watches = wake.as_ref().map(|w| w.watches.clone()).unwrap_or_default();
+        let deadline = wake.as_ref().and_then(|w| w.deadline);
+        let mut waits: Vec<Option<Wait>> = watches
+            .iter()
+            .map(|(at, _)| -> Option<Wait> {
+                Some(match self.watch_target(at) {
+                    Ok(target) => {
+                        let at = at.clone();
+                        let execution = self.execution.clone();
+                        Box::pin(async move {
+                            // Ready or refused, the watch wakes the Block.
+                            let _ = wait_for(target, at, execution).await;
+                        })
+                    }
+                    Err(_) => Box::pin(std::future::ready(())),
+                })
+            })
+            .collect();
+        let mut fired = vec![false; waits.len()];
+        let virtual_deadline = deadline.is_some_and(|ns| self.sources.advance_monotonic_to(ns));
+        let live_deadline = deadline.filter(|_| !virtual_deadline).map(|ns| {
+            let left = ns.saturating_sub(self.cell.monotonic_nanos()).max(0);
+            tokio::time::Instant::now() + std::time::Duration::from_nanos(left as u64)
+        });
+        if !virtual_deadline {
+            let any_watch = std::future::poll_fn(|cx| {
+                for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {
+                    if let Some(future) = wait {
+                        if future.as_mut().poll(cx).is_ready() {
+                            *wait = None;
+                            *fired = true;
+                            return std::task::Poll::Ready(());
+                        }
+                    }
+                }
+                std::task::Poll::Pending
+            });
+            let sleep = async {
+                match live_deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = self.cell.cancel.cancelled() => {
+                    return Err(Error::cancelled("idle wait interrupted by shutdown"));
+                }
+                () = self.cell.wait_mailbox_or_shutdown() => {}
+                () = any_watch => {}
+                () = sleep => {}
+            }
+        }
+        // Every watch ready now is listed, not only the one that fired.
+        for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {
+            if let Some(future) = wait {
+                if crate::turn::poll_once(future.as_mut()).is_some() {
+                    *fired = true;
+                }
+            }
+        }
+        let wakes = Wakes {
+            mailbox: self.cell.has_events(),
+            shutdown: self.cell.shutdown_requested(),
+            deadline: virtual_deadline
+                || live_deadline.is_some_and(|at| tokio::time::Instant::now() >= at),
+            watches: watches
+                .into_iter()
+                .zip(fired)
+                .filter(|(_, fired)| *fired)
+                .map(|((_, tag), _)| tag)
+                .collect(),
+        };
+        Ok(IdleExit::Woke(wakes.to_value()))
     }
 }
 
@@ -1269,6 +1442,9 @@ pub(crate) struct PrefixArms {
     next_timer: u64,
     next_watch: u64,
     console_mode: Option<TtyMode>,
+    /// The last acknowledged `iso/turn/wake` write (`None` inside: a
+    /// clear): the wake set in force at the handoff.
+    wake: Option<Option<Value>>,
 }
 
 impl PrefixArms {
@@ -1374,6 +1550,11 @@ impl PrefixArms {
                     self.console_mode = Some(mode);
                 }
             }
+            ["iso", "turn", "wake"] => {
+                if let Some(wake) = value() {
+                    self.wake = Some((!wake.is_null()).then_some(wake));
+                }
+            }
             _ => {}
         }
     }
@@ -1408,6 +1589,11 @@ impl IsoSurface {
         if &path[0] == "console" {
             let rest: Vec<&str> = path.iter().skip(1).collect();
             return Ok(self.read_console(&rest).await?.map(Record::parsed));
+        }
+        // `route` refused `turn` to a run-driven Block.
+        if let (Some("turn"), Some(turns)) = (path.iter().next(), &self.turns) {
+            let rest = path.slice(1, path.len());
+            return Ok(turns.node().get(&rest).cloned().map(Record::parsed));
         }
         let value = match (path.len(), &path[0]) {
             // === meta lens ===
@@ -1823,6 +2009,13 @@ impl IsoSurface {
                 Ok(path.clone())
             }
             ["watches"] => self.arm_watch(value).await,
+            ["turn", "wake"] => match &self.turns {
+                Some(turns) => {
+                    self.set_wake(turns, value).await?;
+                    Ok(path.clone())
+                }
+                None => Err(Error::not_found(path!("iso").join(path))),
+            },
             ["watches", id] => {
                 // Null-write cancels a watch (idempotent) and refunds its
                 // reservation. Cancel wins: an armed watch never fires,
@@ -1879,6 +2072,7 @@ mod tests {
             capabilities: vec!["services/kv".to_string()],
             calls: crate::CallBudget::shared(Default::default()),
             execution: None,
+            turns: None,
         });
         (cell, iso)
     }
@@ -2118,6 +2312,7 @@ mod tests {
             capabilities: Vec::new(),
             calls: crate::CallBudget::shared(Default::default()),
             execution: None,
+            turns: None,
         });
         let mut rendered = Vec::new();
         // The callers of requests the op list sends (kept, so each stays
@@ -2202,6 +2397,7 @@ mod tests {
                 answer,
                 wrote,
                 payload: None,
+                stamp: None,
             };
             rendered.push(
                 serde_json::to_string(&structfs_serde_store::to_value(&entry).unwrap()).unwrap(),
@@ -2266,6 +2462,7 @@ mod tests {
             capabilities: Vec::new(),
             calls: crate::CallBudget::shared(Default::default()),
             execution: None,
+            turns: None,
         });
         let value = Value::Map(BTreeMap::from([("ms".into(), Value::Integer(1))]));
         let err = iso.write(&path!("timers"), value).await.unwrap_err();
@@ -3168,6 +3365,7 @@ mod tests {
             capabilities: Vec::new(),
             calls: crate::CallBudget::shared(Default::default()),
             execution: None,
+            turns: None,
         });
         let err = iso
             .write(&path!("watches"), watch("iso/time/after/1", "t"))

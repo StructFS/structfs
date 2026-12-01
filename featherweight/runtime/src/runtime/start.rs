@@ -78,6 +78,18 @@ impl RtCtx {
             TranscriptMode::Seek { provider, to } => provider(key)
                 .map(|store| TranscriptSource::Seek(store, to(key)))
                 .map_err(|e| format!("seek transcript for block '{key}': {e}")),
+            TranscriptMode::SeekStamp {
+                provider,
+                target,
+                stamp,
+                pause,
+                to,
+            } => provider(key)
+                .map(|store| match key == target {
+                    true => TranscriptSource::SeekStamp(store, *stamp, *pause),
+                    false => TranscriptSource::Seek(store, to(key)),
+                })
+                .map_err(|e| format!("seek transcript for block '{key}': {e}")),
         };
         opened.map(Some).map_err(RuntimeError::Assembly)
     }
@@ -134,6 +146,12 @@ impl RtCtx {
             capabilities: block.wiring.prefixes().map(Path::to_string).collect(),
             calls: self.call_budget.clone(),
             execution: self.execution_scope(),
+            turns: match &block.driver {
+                Driver::Wasm(driver, _) => driver
+                    .turn_unit()
+                    .map(|unit| Arc::new(crate::turn::Turns::new(unit))),
+                Driver::Native(_) => None,
+            },
         };
 
         let sim_key = block.transcript_key.clone();
@@ -174,6 +192,8 @@ enum TranscriptSource {
     Record(HostStore),
     Replay(HostStore),
     Seek(HostStore, Option<u64>),
+    /// A seek to a unit's target: its stamp, and whether it pauses there.
+    SeekStamp(HostStore, u64, bool),
 }
 
 impl TranscriptSource {
@@ -211,6 +231,14 @@ impl TranscriptSource {
                 }
                 sources.fast_forward(profile.entropy_words, profile.clock_ticks);
                 Ok(transcript)
+            }
+            // Where the prefix ends is found online: the same soundness
+            // check and fast-forward happen at the landing
+            // (`Namespace::land`).
+            TranscriptSource::SeekStamp(store, stamp, pause) => {
+                BlockTranscript::seeking_stamp(store, stamp, pause)
+                    .await
+                    .map_err(|e| format!("seek transcript for block '{key}': {e}"))
             }
         }
     }
@@ -250,7 +278,19 @@ async fn drive(
     transcript: Option<TranscriptSource>,
     session: Option<SessionWitness>,
 ) -> std::result::Result<(), String> {
-    let transcript = match transcript {
+    // Spec 16's Simulation admissions (wakes evaluated at scheduling
+    // points, virtual time advanced instance-wide) are not built yet: a
+    // turn-driven Block is refused under the deterministic scheduler
+    // rather than left to wait on wakes no turn governs.
+    if iso.turns.is_some() && ctx.turnstile.is_some() {
+        return Err(structfs_core_store::Error::conflict(format!(
+            "block '{}' is turn-driven, and turn-driven blocks are not yet supported \
+             under deterministic simulation",
+            block.transcript_key
+        ))
+        .to_string());
+    }
+    let mut transcript = match transcript {
         Some(source) => Some(
             source
                 .open(
@@ -263,6 +303,16 @@ async fn drive(
         ),
         None => None,
     };
+    if let Some(transcript) = &mut transcript {
+        check_replay_key(block, transcript).await?;
+        if let (Some(stamp), None) = (transcript.stamp_horizon(), &iso.turns) {
+            return Err(structfs_core_store::Error::conflict(format!(
+                "cannot seek block '{}' to stamp {stamp}: it is not turn-driven",
+                block.transcript_key
+            ))
+            .to_string());
+        }
+    }
     let unconsumed = transcript.as_ref().and_then(BlockTranscript::unconsumed);
     let divergence = transcript.as_ref().and_then(BlockTranscript::divergence);
     let tail = transcript.as_ref().and_then(BlockTranscript::tail);
@@ -307,6 +357,36 @@ async fn drive(
         }
         (outcome, _) => outcome,
     }
+}
+
+/// The replay key (spec 16, *The replay key*), before the Block starts: a
+/// recording opens with the compat record of the key its artifact's
+/// manifest declares; a replay or seek whose transcript's key differs from
+/// the artifact's — a key on one side only included — is refused
+/// ([`RuntimeError::ReplayKeyMismatch`]), so no operation is answered.
+async fn check_replay_key(
+    block: &BlockRuntime,
+    transcript: &mut BlockTranscript,
+) -> std::result::Result<(), String> {
+    let declared = match &block.driver {
+        Driver::Wasm(driver, _) => driver
+            .manifest()
+            .map_err(|e| e.to_string())
+            .and_then(|manifest| crate::turn::manifest_replay_key(&manifest))?,
+        Driver::Native(_) => None,
+    };
+    if transcript.is_replaying() {
+        let recorded = transcript.replay_key().map(str::to_string);
+        if recorded != declared {
+            return Err(RuntimeError::ReplayKeyMismatch { recorded, declared }.to_string());
+        }
+    } else if let Some(key) = &declared {
+        transcript
+            .record_compat(key)
+            .await
+            .map_err(|e| format!("transcript for block '{}': {e}", block.transcript_key))?;
+    }
+    Ok(())
 }
 
 /// Build the block's namespace over `transcript` and drive its code.

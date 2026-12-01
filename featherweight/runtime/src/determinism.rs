@@ -154,6 +154,27 @@ impl IsoSources {
         true
     }
 
+    /// A turn-driven Block's wake-set deadline under the virtual clock
+    /// (spec 16, *Turns Under Determinism*): the deadline completes at
+    /// once, the clock advanced (without the tick an ordinary read
+    /// takes) to at least `monotonic_ns` on the Block's
+    /// `iso/time/monotonic` scale. Answers false when time is live and
+    /// the caller should really wait.
+    pub(crate) fn advance_monotonic_to(&self, monotonic_ns: i64) -> bool {
+        let Some(clock) = &self.clock else {
+            return false;
+        };
+        let now = clock
+            .tick_ns
+            .saturating_mul(clock.ticks.load(Ordering::SeqCst));
+        if monotonic_ns > now {
+            let span = i128::from(monotonic_ns) - i128::from(now);
+            let ticks = (span + i128::from(clock.tick_ns) - 1) / i128::from(clock.tick_ns);
+            clock.advance(i64::try_from(ticks).unwrap_or(i64::MAX));
+        }
+        true
+    }
+
     /// Fast-forward past a replayed prefix (spec 12 seek): advance the
     /// entropy stream by `words` draws and the virtual clock by `ticks`
     /// reads, so a seeded run that hands off continues exactly where a
@@ -256,6 +277,18 @@ mod tests {
             Some(i64::MAX - 946_684_800_000_000_000)
         );
         assert_eq!(MAX_AFTER_MS, 9_223_372_036_854);
+    }
+
+    #[test]
+    fn a_virtual_deadline_advances_the_clock_to_it() {
+        let sources = Determinism::Seeded { seed: 7 }.sources_for("api");
+        assert!(sources.advance_monotonic_to(10_500_000));
+        // Rounded up to whole ticks, then the read itself ticks once.
+        assert_eq!(sources.monotonic_ns(), Some(11_000_000));
+        // A deadline already passed leaves the clock alone.
+        assert!(sources.advance_monotonic_to(0));
+        assert_eq!(sources.monotonic_ns(), Some(12_000_000));
+        assert!(!Determinism::Live.sources_for("api").advance_monotonic_to(1));
     }
 
     #[test]
