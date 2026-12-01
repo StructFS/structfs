@@ -61,6 +61,11 @@ fn cli_loads_prepared_code_and_records_replays_and_seeks() {
         ],
     ));
     assert!(dir.path().join("recording/session.jsonl").exists());
+    // Observation turns are witnessed apart (spec 16): none ran here.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("recording/observation.jsonl")).unwrap_or_default(),
+        ""
+    );
     // Keeping effect payloads changes nothing a replay reads.
     std::fs::create_dir(dir.path().join("with-effects")).unwrap();
     success(run(
@@ -764,6 +769,88 @@ fn checkpoints_round_trip_between_fw_processes() {
     success(second);
     let missing = run(elsewhere.path(), &["restore", "saved", "7"]);
     assert!(!missing.status.success());
+}
+
+/// The runtime's `turn-counter` fixture (Isotope spec 16), which also
+/// checkpoints its own instance in its first turn (through the management
+/// store it is wired at `services/manage`).
+fn self_checkpointing_counter() -> String {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("runtime/tests/fixtures/turn-counter.wat");
+    let wat = std::fs::read_to_string(fixture).unwrap();
+    let data = r#"(data (i32.const 1840) "services/peer/count")"#;
+    let init = "  (func $init\n";
+    assert!(wat.contains(data) && wat.contains(init));
+    wat.replace(
+        data,
+        &format!(
+            "{data}\n  (data (i32.const 1880) \"services/manage/instances/self/checkpoints\")\n  \
+             (data (i32.const 1928) \"{{}}\")"
+        ),
+    )
+    .replace(
+        init,
+        &format!(
+            "{init}    (drop (call $wr (i32.const 1880) (i32.const 42) (i32.const 1928) \
+             (i32.const 2)))\n"
+        ),
+    )
+}
+
+/// Isotope spec 16, *Inspecting the past: forks*, through `fw`: `fw
+/// restore DIR ID --observe [BLOCK=]PATH` restores the checkpoint held,
+/// reads each path on the block's observation path in order, prints one
+/// JSON line per read, releases the fork and exits 0 — nothing runs.
+#[test]
+fn fw_restore_observes_a_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("counter.wasm"),
+        wat::parse_str(self_checkpointing_counter()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("counter.json"),
+        r#"{"assembly":"counted","blocks":{"c":{"artifact":"counter.wasm","args":["2000"]}},
+            "public":"c","imports":{"manage":"the management store"},
+            "wiring":["c:/services/manage -> $manage"]}"#,
+    )
+    .unwrap();
+    success(run(
+        dir.path(),
+        &["run", "counter.json", "--checkpoints", "saved"],
+    ));
+    let observed = run(
+        dir.path(),
+        &[
+            "restore",
+            "saved",
+            "0",
+            "--observe",
+            "count",
+            "--observe",
+            "c=pages",
+            "--observe",
+            "nothing",
+            "--observe",
+            "x=count",
+        ],
+    );
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&observed.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines[..3],
+        [
+            serde_json::json!({"path": "count", "value": 1000}),
+            serde_json::json!({"path": "c=pages", "value": [1000, 992, 768, 0]}),
+            serde_json::json!({"path": "nothing", "value": null}),
+        ]
+    );
+    assert!(lines[3].get("error").is_some(), "{:?}", lines[3]);
+    // One read failed (no block `x`): exit 1.
+    assert_eq!(observed.status.code(), Some(1));
 }
 
 /// `saver.json` and its artifact in `dir`, and one `fw run --checkpoints

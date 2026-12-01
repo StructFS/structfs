@@ -209,6 +209,15 @@ enum Command {
         /// Repeatable.
         #[arg(long, value_name = "MOUNT")]
         accept: Vec<String>,
+        /// Inspect the checkpoint instead of running it (spec 16,
+        /// *Inspecting the past: forks*): restore it held, read PATH on
+        /// BLOCK's observation path (`observe/PATH`, an unrecorded
+        /// observation turn, rolled back), print one JSON line per read —
+        /// `{"path", "value"}`, `value` null when absent, or `{"path",
+        /// "error"}` — and release it. BLOCK (a path from the top assembly)
+        /// defaults to the public block. Repeatable; reads run in order.
+        #[arg(long, value_name = "[BLOCK=]PATH")]
+        observe: Vec<String>,
     },
 }
 
@@ -913,6 +922,10 @@ async fn managed(
     if let Some(dir) = &cli.checkpoints {
         continue_ids(&mgmt, dir);
     }
+    let observing = match &cli.command {
+        Command::Restore { observe, .. } => observe.clone(),
+        _ => Vec::new(),
+    };
     let request = match &cli.command {
         Command::Restore { accept, .. } => {
             let id = restored.expect("a restore imported its checkpoint");
@@ -924,6 +937,10 @@ async fn managed(
                 "accept".to_string(),
                 Value::Array(accept.iter().map(|m| Value::from(m.as_str())).collect()),
             );
+            // Inspected, a fork acts on nothing: held until released.
+            if !observing.is_empty() {
+                request.insert("start".to_string(), Value::from("held"));
+            }
             Value::Map(request)
         }
         _ => def.to_value(),
@@ -938,6 +955,14 @@ async fn managed(
     let assembly = mgmt
         .instance(&handle)
         .unwrap_or_else(|| failure(format!("the management store answered {handle}")));
+    if !observing.is_empty() {
+        let failed = inspect(&mut mgmt, &handle, def, &observing).await;
+        assembly.shutdown(UNSIGNALLED_SHUTDOWN).await;
+        let _ = mgmt
+            .write_detached(&handle, Record::parsed(Value::Null))
+            .await;
+        std::process::exit(i32::from(failed));
+    }
     let ended = run_until_stopped(&assembly, &mut stop).await;
     if let Some(dir) = &cli.checkpoints {
         let held = dir_lock.expect("the checkpoint directory's lock is taken at start-up");
@@ -962,6 +987,83 @@ async fn managed(
         .write_detached(&handle, Record::parsed(Value::Null))
         .await;
     (assembly, ended)
+}
+
+/// `fw restore --observe`: read each `[BLOCK=]PATH` on the held fork
+/// `handle` names, at `<handle>/blocks/<b>/observe/PATH` (spec 16), and
+/// print one JSON line per read. Whether any read failed.
+async fn inspect(
+    mgmt: &mut featherweight_runtime::ManagementStore,
+    handle: &structfs_core_store::Path,
+    def: &AssemblyDef,
+    reads: &[String],
+) -> bool {
+    use structfs_core_store::{DetachedReader, Path, PathComponent, Value};
+    // The fork's Blocks by transcript key, without any `#n` instance count.
+    let listing = mgmt
+        .read_detached(&handle.join(&Path::parse("blocks").expect("valid")))
+        .await;
+    let names: Vec<String> = match listing {
+        Ok(Some(record)) => match record.as_value() {
+            Some(Value::Map(map)) => map.keys().cloned().collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    let named = |block: &str| {
+        let key = format!("{}/{block}", def.name);
+        names.iter().find(|name| {
+            PathComponent::key_of(name).is_some_and(|found| {
+                let found = found.as_ref();
+                found == key
+                    || found
+                        .strip_prefix(&key)
+                        .and_then(|rest| rest.strip_prefix('#'))
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+    };
+    let mut failed = false;
+    for read in reads {
+        let (block, path) = match read.split_once('=') {
+            Some((block, path)) => (block, path),
+            None => (def.public.as_str(), read.as_str()),
+        };
+        let line = match (named(block), Path::parse(path)) {
+            (None, _) => Err(format!("the checkpoint holds no block '{block}'")),
+            (_, Err(e)) => Err(format!("bad path '{path}': {e}")),
+            (Some(name), Ok(at)) => {
+                let observed = handle
+                    .join(&Path::from_components(vec![
+                        "blocks".to_string(),
+                        name.clone(),
+                        "observe".to_string(),
+                    ]))
+                    .join(&at);
+                match mgmt.read_detached(&observed).await {
+                    Ok(found) => found
+                        .map(|record| {
+                            record
+                                .into_value(&structfs_serde_store::MultiCodec::standard())
+                                .and_then(structfs_serde_store::value_to_json)
+                                .map_err(|e| e.to_string())
+                        })
+                        .transpose()
+                        .map(|value| value.unwrap_or(serde_json::Value::Null)),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        let line = match line {
+            Ok(value) => serde_json::json!({"path": read, "value": value}),
+            Err(error) => {
+                failed = true;
+                serde_json::json!({"path": read, "error": error})
+            }
+        };
+        println!("{line}");
+    }
+    failed
 }
 
 /// How a run ended: its shutdown's report, the stop that was forced (if
@@ -1176,6 +1278,18 @@ fn main() {
         match LogStore::open(JsonlFileBacking::new(&file)) {
             Ok(log) => config = config.with_session_log(host_store(log)),
             Err(e) => failure(format!("cannot open session log {}: {e}", file.display())),
+        }
+    }
+    // Observation turns are witnessed apart (spec 16): DIR/observation.jsonl.
+    if let Some(dir) = &modes.record {
+        let file = dir.join("observation.jsonl");
+        let _ = std::fs::remove_file(&file);
+        match LogStore::open(JsonlFileBacking::new(&file)) {
+            Ok(log) => config = config.with_observation_log(host_store(log)),
+            Err(e) => failure(format!(
+                "cannot open observation log {}: {e}",
+                file.display()
+            )),
         }
     }
     register_builtins(&mut config);
