@@ -42,7 +42,7 @@ marks changes that need caller edits or change observable behaviour.
   scheduler, and the operations inside it do not yield. An idle Block parks
   with the scheduler, which evaluates its wakes at every scheduling point,
   in ascending transcript-key order before the draw: its mailbox, a
-  shutdown request, its wake set's watches (tried once) and deadline, and
+  shutdown request, its wake set's watches (polled) and deadline, and
   its armed `iso/watches`. Such a Block is admitted `iso/timers` and
   `iso/watches` (a run-driven Block is still refused them, `conflict`),
   fired by the scheduler rather than by background tasks; a wait on a
@@ -54,9 +54,11 @@ marks changes that need caller edits or change observable behaviour.
   follows the last with its next grant. A held Block (a `stopped` return,
   a paused seek) gives up the grant while held, so the others run on. A
   wait on a target keeps one pending read, polled with a waker that asks
-  the scheduler for a scheduling point, so live input (the console, a host
-  socket) wakes an idle Block even when nothing else runs, and a timer
-  that came due while its Block was busy fires as the Block goes idle.
+  the scheduler for a scheduling point (decided on the runtime, never on
+  the waking thread, and merged while one is pending), so live input (the
+  console, a host socket) wakes an idle Block even when nothing else runs,
+  and a timer that came due while its Block was busy fires as the Block
+  goes idle.
   Every simulated instance of a runtime shares one virtual time.
 - featherweight-runtime: clock records on transcripts (spec 16, *Clock
   records*). Under `Determinism::Simulation`, a transcribed Block's

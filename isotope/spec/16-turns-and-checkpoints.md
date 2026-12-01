@@ -609,7 +609,10 @@ arrive relative to the schedule is the host's, not the seed's. They are
 never lost. A target's pending read is polled with a waker that asks the
 scheduler for a scheduling point, so input that arrives while no Block
 can run revives the schedule, and the Block's wake is found by the
-evaluation that point makes.
+evaluation that point makes. That scheduling point is made on the
+runtime, never on the thread that woke the waker (which may be any
+thread, with no runtime of its own), and requests made while one is
+pending are merged into it.
 
 Under `Live` and `Seeded`, wake-set watches are armed as background waits
 (the reference reuses the watch machinery without the mailbox event). The

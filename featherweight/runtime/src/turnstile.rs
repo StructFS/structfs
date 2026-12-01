@@ -193,11 +193,30 @@ pub(crate) struct Turnstile {
     /// and the decider decides once more before it lets go.
     deciding: Mutex<()>,
     again: AtomicBool,
+    /// The runtime decisions a [`Self::poke`] asks for run on: never on
+    /// the waking thread, which may have no Tokio context (a stdin pump)
+    /// or be any thread a store's future woke from. `None` only for a
+    /// scheduler made outside a runtime (unit tests), which decides inline.
+    handle: Option<tokio::runtime::Handle>,
+    /// A poked decision is spawned and not yet begun: later pokes merge
+    /// into it.
+    poke_pending: AtomicBool,
 }
 
 impl Turnstile {
+    /// A scheduler for `seed`, deciding poked scheduling points on the
+    /// current Tokio runtime, if there is one.
+    #[cfg(test)]
     pub(crate) fn new(seed: u64) -> Arc<Self> {
+        Self::with_handle(seed, tokio::runtime::Handle::try_current().ok())
+    }
+
+    /// A scheduler for `seed` whose poked scheduling points are decided on
+    /// `handle`.
+    pub(crate) fn with_handle(seed: u64, handle: Option<tokio::runtime::Handle>) -> Arc<Self> {
         Arc::new(Self {
+            handle,
+            poke_pending: AtomicBool::new(false),
             state: Mutex::new(TurnState {
                 // A stream of its own, apart from any block's entropy.
                 rng: seed ^ 0x7375_6c61_7469_6f6e, // "sulation"
@@ -265,6 +284,13 @@ impl Turnstile {
                 Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
                 // The decider holding it sees `again` before it lets go.
                 Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            // A decision asked for from a thread with no Tokio context (a
+            // host thread delivering a mailbox event) evaluates waits,
+            // whose store reads need one: it runs inside the runtime's.
+            let _context = match tokio::runtime::Handle::try_current() {
+                Ok(_) => None,
+                Err(_) => self.handle.as_ref().map(|handle| handle.enter()),
             };
             let mut wedged = false;
             while self.again.swap(false, Ordering::SeqCst) {
@@ -390,8 +416,26 @@ impl Turnstile {
     /// ready. Readiness is still sampled only by the decision's evaluation,
     /// so a run that takes no live input is unchanged; live input only
     /// revives a quiet schedule (it is outside the determinism claim).
-    pub(crate) fn poke(&self) {
-        self.decide();
+    ///
+    /// The decision is spawned onto the runtime, never made on the waking
+    /// thread: that thread may have no Tokio context (evaluation polls
+    /// store reads, which need one), and a wait that wakes itself on every
+    /// poll then costs one yielding task per poll instead of a synchronous
+    /// loop in whoever decides. Pokes that arrive while a spawned decision
+    /// has not begun merge into it.
+    pub(crate) fn poke(self: &Arc<Self>) {
+        let Some(handle) = &self.handle else {
+            self.decide();
+            return;
+        };
+        if self.poke_pending.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let turnstile = self.clone();
+        handle.spawn(async move {
+            turnstile.poke_pending.store(false, Ordering::SeqCst);
+            turnstile.decide();
+        });
     }
 
     /// A waker that [`Self::poke`]s this scheduler: what an idle block's
@@ -751,6 +795,101 @@ mod tests {
         let_go.send(()).unwrap();
         deciding.join().unwrap();
         assert_eq!(turnstile.lock().holder.as_deref(), Some("a/0"));
+    }
+
+    /// Wakes that need a Tokio context to be evaluated (as a store read
+    /// does), satisfied once their flag is set.
+    struct NeedsRuntime(Arc<AtomicBool>);
+
+    impl IdleWakes for NeedsRuntime {
+        fn evaluate(&self) -> bool {
+            // Panics on a thread with no Tokio context.
+            let _ = tokio::runtime::Handle::current();
+            self.0.load(Ordering::SeqCst)
+        }
+        fn next_span(&self) -> Option<i64> {
+            None
+        }
+        fn fire_due(&self) {}
+    }
+
+    /// The scheduler's waker is woken from a plain thread with no runtime
+    /// entered (as the stdin pump is): the decision it asks for runs on
+    /// the runtime, not on that thread, and grants the woken block.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_poke_from_a_thread_without_a_runtime_decides_on_the_runtime() {
+        let turnstile = Turnstile::new(7);
+        turnstile.enroll("a/0");
+        turnstile.lock().runnable.clear();
+        let ready = Arc::new(AtomicBool::new(false));
+        turnstile.park_idle("a/0", Arc::new(NeedsRuntime(ready.clone())));
+        assert_eq!(turnstile.lock().holder, None);
+        let waker = turnstile.waker();
+        std::thread::spawn(move || {
+            ready.store(true, Ordering::SeqCst);
+            waker.wake();
+        })
+        .join()
+        .expect("the waking thread made no decision of its own");
+        for _ in 0..500 {
+            if turnstile.lock().holder.is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        assert_eq!(turnstile.lock().holder.as_deref(), Some("a/0"));
+    }
+
+    /// Wakes whose evaluation wakes the scheduler's waker every time, for
+    /// its first `LIMIT` evaluations, and is never satisfied.
+    struct SelfWaking {
+        waker: Mutex<Option<std::task::Waker>>,
+        evaluations: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SelfWaking {
+        const LIMIT: usize = 50;
+    }
+
+    impl IdleWakes for SelfWaking {
+        fn evaluate(&self) -> bool {
+            let n = self.evaluations.fetch_add(1, Ordering::SeqCst) + 1;
+            if n < Self::LIMIT {
+                if let Some(waker) = &*self.waker.lock().unwrap() {
+                    waker.wake_by_ref();
+                }
+            }
+            false
+        }
+        fn next_span(&self) -> Option<i64> {
+            None
+        }
+        fn fire_due(&self) {}
+    }
+
+    /// A wait that wakes itself on every poll does not spin the decider in
+    /// a synchronous loop: each wake is a spawned decision that yields, so
+    /// the decision that parked the block returns after one evaluation.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_self_waking_wait_yields_instead_of_spinning_the_decider() {
+        let turnstile = Turnstile::new(7);
+        turnstile.enroll("a/0");
+        turnstile.lock().runnable.clear();
+        let wakes = Arc::new(SelfWaking {
+            waker: Mutex::new(Some(turnstile.waker())),
+            evaluations: Default::default(),
+        });
+        turnstile.park_idle("a/0", wakes.clone());
+        assert_eq!(wakes.evaluations.load(Ordering::SeqCst), 1);
+        // The poked decisions run as tasks, one at a time, yielding.
+        for _ in 0..10 * SelfWaking::LIMIT {
+            if wakes.evaluations.load(Ordering::SeqCst) >= SelfWaking::LIMIT {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(wakes.evaluations.load(Ordering::SeqCst), SelfWaking::LIMIT);
+        assert_eq!(turnstile.lock().holder, None);
     }
 
     #[test]
