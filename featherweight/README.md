@@ -83,6 +83,26 @@ inspection), `--seed N` or `--sim N` (determinism), and `--session FILE`
 BYTES` (each wasm block's linear-memory ceiling, 64 MiB by default; `512M`,
 `4G` accepted).
 
+### Stopping
+
+SIGTERM, SIGINT (Ctrl-C at a cooked terminal) and SIGHUP stop the
+assembly gracefully, as `docker stop` does: every block reads
+`iso/shutdown/requested` true (spec 05), and `fw` exits with the public
+block's code — the one it writes to `iso/shutdown/complete`. Repeating the
+signal never escalates (a supervisor resending SIGTERM does not turn the
+stop into a kill); it only logs how long the stop has left. The deadline
+does: `--stop-timeout SECS` (10 by default) after the first signal, the
+assembly is stopped forcibly and `fw` dies of that signal, so shells,
+`make` and `timeout` see it killed. SIGQUIT (`Ctrl-\`) ends `fw` at once,
+the escape hatch for a block that ignores the request — the demo shell
+does while it waits for a line. Every way out flushes the blocks' output
+and cooks the terminal first; a signal `fw` was started ignoring
+(`nohup`, a shell's `&`) stays ignored.
+
+```console
+$ fw run app.yaml --stop-timeout 30   # give the blocks 30 s to clean up
+```
+
 ### The network
 
 An assembly that imports `$net` gets the network
@@ -285,11 +305,8 @@ waits on it). Raw is `cfmakeraw` (Enter reads `\r`, Ctrl-C `0x03`, and
 output needs `\r\n`). Blocks sharing the terminal each hold it raw; it is
 cooked again when the last hold ends — with the block's run at the
 latest — and `fw` restores it on every exit, on a panic that ends the
-process, and on SIGHUP, SIGINT, SIGQUIT or SIGTERM (unix): output is
-flushed (for at most a second), the terminal cooked, and `fw` then dies
-of the signal as it would have, so shells, `make` and `timeout` see it
-killed. A signal it was started ignoring (`nohup`) stays ignored;
-SIGKILL cannot be caught. A terminal's Ctrl-D is a
+process, and on a signal (unix). A signal it was started ignoring
+(`nohup`) stays ignored; SIGKILL cannot be caught. A terminal's Ctrl-D is a
 one-shot EOF; a pipe's end is final. Other blocks read a console at EOF
 with no terminal.
 Blocks declare their transport in

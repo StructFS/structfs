@@ -167,6 +167,7 @@ fn flags_are_position_free_and_documented() {
         "--seed",
         "--sim",
         "--session",
+        "--stop-timeout",
     ] {
         assert!(text.contains(flag), "{flag} missing from:\n{text}");
     }

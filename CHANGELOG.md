@@ -42,6 +42,23 @@
   its leaf values through the new cascade at its path; writing a whole map
   would be opaque and hide the defaults beneath it.
 
+#### featherweight (`fw`): signals stop the assembly gracefully
+
+- SIGTERM, SIGINT and SIGHUP now request a graceful assembly shutdown:
+  every block reads `iso/shutdown/requested` true, and `fw` exits with the
+  public block's exit code (what it wrote to `iso/shutdown/complete`).
+  Before, `fw` flushed, cooked the terminal and died of the signal without
+  asking the assembly to stop, so a guest never saw the request. Repeated
+  signals do not escalate — a supervisor resending SIGTERM no longer risks
+  a kill — and only log how long the stop has left. The new
+  `--stop-timeout SECS` (default 10, as for `docker stop`) is the only
+  escalation: past it the assembly is shut down immediately and `fw` dies
+  of the signal. SIGQUIT still ends `fw` at once. Output is flushed and
+  the terminal cooked on every path; signals ignored at startup stay
+  ignored. A block that never looks at the request (the demo shell
+  waiting for a line) now ends on SIGTERM/SIGINT after the stop timeout
+  rather than at once.
+
 ## Unreleased (0.5.0)
 
 0.5 is a breaking release guided by the
