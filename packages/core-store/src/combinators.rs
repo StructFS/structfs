@@ -798,6 +798,7 @@ fn meet<'a, L: Reader + ?Sized>(
     }
 }
 
+#[cfg(test)]
 fn has_link(value: &Value) -> bool {
     match value {
         Value::Map(map) => !mergeable(map) || map.values().any(has_link),
@@ -825,7 +826,8 @@ enum Links {
     All,
 }
 
-/// Inline the links beneath `value`, the lower store's value at `at`.
+/// Inline the links beneath `value`, the lower store's value at `at`, in
+/// one pass over its containers (scalars are skipped without a call).
 fn inline_beneath<L: Reader + ?Sized>(
     lower: &mut L,
     layer: &Layer,
@@ -836,7 +838,7 @@ fn inline_beneath<L: Reader + ?Sized>(
     match value {
         Value::Map(map) if mergeable(map) => {
             for (key, child) in map.iter_mut() {
-                if has_link(child) {
+                if matches!(child, Value::Map(_) | Value::Array(_)) {
                     let child_at = at.child(PathComponent::encode(key));
                     inline_at(lower, layer, child, &child_at, links)?;
                 }
@@ -844,7 +846,7 @@ fn inline_beneath<L: Reader + ?Sized>(
         }
         Value::Array(items) => {
             for (index, child) in items.iter_mut().enumerate() {
-                if has_link(child) {
+                if matches!(child, Value::Map(_) | Value::Array(_)) {
                     inline_at(lower, layer, child, &at.child(index), links)?;
                 }
             }
@@ -908,7 +910,7 @@ fn merge<L: Reader + ?Sized>(
         _ => Entries::new(),
     };
     for (key, value) in entries.iter_mut() {
-        if !children.contains_key(key) && has_link(value) {
+        if !children.contains_key(key) && matches!(value, Value::Map(_) | Value::Array(_)) {
             let child_at = at.child(PathComponent::encode(key));
             inline_at(lower, layer, value, &child_at, Links::Touched)?;
         }
