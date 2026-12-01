@@ -28,6 +28,9 @@ export interface Descriptor {
   blocking?: boolean;
   consuming?: boolean;
   class?: Class;
+  /// Whether the path reads back. A write-only (`readable: false`)
+  /// `observation` path is a checkpoint-safe sink (spec 16, *Sinks*).
+  readable?: boolean;
   /// What a read of a `blocking` path answers inside a turn when it would
   /// wait (spec 16): absent by default. Not pinned (a replay reads none).
   expired?: "absent" | "deadline_exceeded";
@@ -41,7 +44,15 @@ export interface ClassRecord {
   class?: Class;
   watch?: true | "consuming" | "non-consuming";
   host?: false;
+  /// A sink says so (spec 16, *Sinks*), so a run that learned it from the
+  /// record knows it is one.
+  readable?: false;
 }
+
+/// Whether a descriptor describes a checkpoint-safe sink (spec 16,
+/// *Sinks*): a write-only `observation` path.
+export const isSink = (descriptor: Descriptor): boolean =>
+  descriptor.class === "observation" && descriptor.readable === false;
 
 export type Described =
   | { kind: "unrouted" }
@@ -54,6 +65,12 @@ export type Described =
 export interface Mount {
   prefix: string;
   store: HostStore;
+  /// A resumable mount (the network): a checkpoint holds its state, and
+  /// writes through it are no effects (spec 16, *What a checkpoint holds*).
+  resumable?: boolean;
+  /// Writes the mount itself says are sink writes (a management store's,
+  /// on the writer's own instance; spec 16, *Sinks*), `rest` beneath it.
+  sinkWrites?: (rest: string) => boolean;
 }
 
 /// The most templates one mount pins (the native `MAX_TEMPLATES`).
@@ -81,6 +98,7 @@ function descriptorOf(value: StoreValue): { descriptor: Descriptor; template?: s
   if (cls === "input" || cls === "effect" || cls === "observation") descriptor.class = cls;
   const expired = map["expired"];
   if (expired === "absent" || expired === "deadline_exceeded") descriptor.expired = expired;
+  if (typeof map["readable"] === "boolean") descriptor.readable = map["readable"];
   const out: { descriptor: Descriptor; template?: string } = { descriptor };
   if (typeof map["template"] === "string") out.template = map["template"];
   return out;
@@ -102,6 +120,7 @@ function record(prefix: string, template: string, descriptor: Descriptor): Class
     out.watch =
       descriptor.consuming === false ? true : descriptor.consuming === true ? "consuming" : "non-consuming";
   }
+  if (isSink(descriptor)) out.readable = false;
   return out;
 }
 
@@ -118,6 +137,7 @@ function adopted(line: ClassRecord): { template?: string; descriptor: Descriptor
     descriptor.blocking = true;
   }
   if (line.class !== undefined) descriptor.class = line.class;
+  if (line.readable === false) descriptor.readable = false;
   return line.template === undefined ? { descriptor } : { template: line.template, descriptor };
 }
 

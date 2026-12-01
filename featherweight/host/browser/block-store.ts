@@ -94,6 +94,13 @@ export interface BlockStoreConfig {
   /// turn by turn to the first boundary at `stamp`, then hand off (after
   /// holding there, with `pause`, until released). Not with `seek`.
   seekStamp?: { stamp: bigint; pause?: boolean };
+  /// Host stores wired into the namespace at their prefixes (spec 03; an
+  /// instance's imports, instance.ts).
+  mounts?: Mount[];
+  /// With `replay`: a restore that continues in replay from a checkpoint's
+  /// cursor (spec 16, *Restoring*): the first `from` operations are passed
+  /// over.
+  replayFrom?: number;
 }
 
 /// The stream an output write's path is, if it is one.
@@ -148,7 +155,7 @@ export interface BlockStore {
   /// The live /iso surface.
   iso: IsoStore;
   /// The block's live namespace (what a seek hands off to).
-  namespace: HostStore;
+  namespace: Namespace;
   /// The namespace's meta lens.
   lens: MetaLens;
   /// The store the guest is instantiated over.
@@ -197,7 +204,11 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   const network = config.network;
   const mounts: Mount[] = [];
   if (config.config !== undefined) mounts.push({ prefix: CONFIG_MOUNT, store: new ConfigStore(config.config) });
-  if (network !== undefined) mounts.push({ prefix: NETWORK_MOUNT, store: network.store });
+  if (network !== undefined) {
+    mounts.push({ prefix: NETWORK_MOUNT, store: network.store, resumable: network.resume !== undefined });
+  }
+  // Host stores wired into the namespace (an instance's imports).
+  for (const mount of config.mounts ?? []) mounts.push(mount);
   const lens = new MetaLens(mounts, entries === undefined && record === true ? "recording" : "live");
   if (mounts.length > 0) options.capabilities = mounts.map((mount) => mount.prefix);
   if (network !== undefined) {
@@ -227,6 +238,7 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   if (sources !== undefined) built.sources = sources;
   if (entries !== undefined) {
     const replayOptions: ReplayOptions = { lens };
+    if (config.replayFrom !== undefined) replayOptions.from = config.replayFrom;
     if (config.stamp !== undefined) replayOptions.stamp = config.stamp;
     if (config.shuttingDown !== undefined) replayOptions.shuttingDown = config.shuttingDown;
     const replayedOutput = config.onReplayedOutput;

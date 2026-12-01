@@ -498,6 +498,9 @@ export class RecordingStore implements HostStore {
   private readonly encoder = new RunEncoder();
   private last: number | undefined;
   private readonly stamp: (() => bigint | undefined) | undefined;
+  /// The operations recorded (every one a repeat line stands for): a
+  /// checkpoint's `cursor` (spec 16).
+  operations = 0;
 
   constructor(inner: HostStore, options: RecordingOptions = {}) {
     this.inner = inner;
@@ -556,6 +559,7 @@ export class RecordingStore implements HostStore {
 
   /// Record one operation's line, or count it into a repeat line.
   private push(entry: Operation): void {
+    this.operations += 1;
     // The clock advance since the last line, if any, rides on this one
     // (part of its identity), as natively.
     const advance = this.advance?.() ?? 0n;
@@ -783,6 +787,10 @@ export interface ReplayOptions {
   /// transcript is kept whole until the turn driver lands at the first
   /// boundary at `stamp` (`land`), then hands off. Not with `until`.
   unit?: { stamp: bigint; pause?: boolean };
+  /// A restore that continues in replay (spec 16, *Restoring*): the first
+  /// `from` operations are the checkpoint's state, passed over (their
+  /// class records kept); the replay answers from the next one.
+  from?: number;
 }
 
 /// Answer every operation from the transcript. The inner store does
@@ -856,6 +864,7 @@ export class ReplayingStore implements HostStore {
       );
     }
     for (const { before, pin } of pins) if (before < until) options.lens?.adopt(pin);
+    if (options.from !== undefined) this.passOver(options.from);
     this.live = options.live;
     this.witness = options.witness;
     this.onHandoff = options.onHandoff;
@@ -876,6 +885,32 @@ export class ReplayingStore implements HostStore {
             `'${write.path}', an effect the live world ` +
             `will not hold — seek before it, or replay the whole run`,
         );
+      }
+    }
+  }
+
+  /// Pass over the first `count` operations, unanswered: a restored
+  /// Block's checkpoint holds the state they made. A transcript holding
+  /// fewer is `conflict`.
+  private passOver(count: number): void {
+    if (count > this.total) {
+      throw new StoreError(
+        status.CONFLICT,
+        `cannot continue the transcript from operation ${count}: it holds only ${this.total} operations`,
+        { kind: "conflict" },
+      );
+    }
+    let left = count;
+    while (left > 0) {
+      const segment = this.segments[this.segment] as Segment;
+      const take = Math.min(left, segment.count - this.within);
+      left -= take;
+      this.consumed += take;
+      this.within += take;
+      this.lastConsumed = segment.line;
+      if (this.within >= segment.count) {
+        this.segment += 1;
+        this.within = 0;
       }
     }
   }
@@ -1003,7 +1038,7 @@ export class ReplayingStore implements HostStore {
   }
 
   /// Whether no operation is left to answer.
-  private exhausted(): boolean {
+  exhausted(): boolean {
     return this.segment >= this.segments.length;
   }
 

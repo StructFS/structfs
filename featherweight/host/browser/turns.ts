@@ -17,10 +17,10 @@
 // | `2` finished | the run ends, as `run` returning would |
 // | `3` stopped | the Block's stop hold: no ordinary turn until it is released |
 //
-// Holds, checkpoints and observation are later stages: here a stop hold
-// (and a pausing seek's landing) is released only by the Block's
-// shutdown, as natively in stage 1. The driver takes a `release` hook for
-// that wait, the seam those stages plug into.
+// `driveTurns` releases a stop hold (and a pausing seek's landing) only by
+// the Block's shutdown, through its `release` hook; an instance
+// (instance.ts) drives the same `TurnDriver` a turn at a time and takes
+// holds between turns. Observation is a later stage.
 
 import { canonicalText, parsePath, status, StoreError, type StoreValue } from "./structfs-host.ts";
 import type { PreambleProfile, RecordingStore, ReplayingStore } from "./transcript.ts";
@@ -230,10 +230,27 @@ export class Turns {
   readonly unit: string;
   inTurn = false;
   woke: unknown = woke("start");
-  wake: WakeSet | undefined;
+  private wakeSet: WakeSet | undefined;
+  /// The instants of the wake set's `iso/time/after/{ms}` watches on the
+  /// virtual clock, fixed at the idle return that armed it (`undefined`
+  /// for any other watch): a checkpoint's `wake_after` (spec 16). Fixed
+  /// only under seeded sources, as natively; cleared whenever the wake set
+  /// is armed afresh.
+  afters: (bigint | undefined)[] | undefined;
 
   constructor(unit: string) {
     this.unit = unit;
+  }
+
+  /// The wake set in force.
+  get wake(): WakeSet | undefined {
+    return this.wakeSet;
+  }
+
+  /// Replace (or clear) the wake set: its time wakes are fixed afresh.
+  set wake(wake: WakeSet | undefined) {
+    this.wakeSet = wake;
+    this.afters = undefined;
   }
 
   /// A turn begins, for the reason `why` says.
@@ -294,11 +311,17 @@ export interface DriveOptions {
   /// After every turn: the turns counted, and the stamp (the driver
   /// counters, spec 16 *Declared metering*).
   meter?: (turns: number, stamp: bigint | undefined) => void;
+  /// A turn returned `1`: its wake set's time wakes are measured from
+  /// this idle return (`IsoStore.fixWake`).
+  idleReturned?: () => void;
 }
 
-type Status =
+/// The scheduling state (spec 16, *Ordinary and interleaved turns*): the
+/// last ordinary result, and for an idle Block the wakes found once its
+/// wake set was evaluated.
+export type Status =
   | { kind: "start" }
-  | { kind: "running"; remainder?: bigint }
+  | { kind: "running"; remainder?: bigint; restored?: true }
   | { kind: "idle"; woke?: unknown }
   | { kind: "stopped"; held: boolean };
 
@@ -309,6 +332,8 @@ function nextWoke(state: Status): unknown {
     case "start":
       return woke("start");
     case "running":
+      // A Block restored running continues with a `restore` turn (spec 16).
+      return woke(state.restored === true ? "restore" : "budget");
     case "stopped":
       return woke("budget");
     case "idle":
@@ -333,25 +358,81 @@ const unexported = (target: bigint): StoreError =>
 /// exit code (`0`: the code the Block declared at `iso/shutdown/complete`
 /// stands).
 export function driveTurns(options: DriveOptions): number {
-  const { guest, spec, turns, recording, replaying } = options;
+  const driver = new TurnDriver(options);
   const release = options.release ?? (() => {});
-  const witness = options.witness ?? (() => {});
-  let state: Status = { kind: "start" };
-  let count = 0;
-  const replays = (): boolean => replaying !== undefined && !replaying.handedOff();
-  const land = (): void => {
+  for (;;) {
+    switch (driver.gate()) {
+      case "end":
+        return 0;
+      case "wait":
+        // A live idle Block waits for its wake set.
+        driver.woken(options.idleWait());
+        continue;
+      case "release":
+        // Its stop hold, released.
+        release();
+        driver.released();
+        continue;
+      case "turn":
+        if (driver.turn() === FINISHED) return 0;
+    }
+  }
+}
+
+/// What must happen before a turn-driven Block's next ordinary turn
+/// (`TurnDriver.gate`): nothing (`turn`), its run ended (`end`), a live idle
+/// Block's wait for its wake set (`wait`, then `woken`), or a live stop hold
+/// to see released (`release`, then `released`).
+export type Gate = "turn" | "end" | "wait" | "release";
+
+/// A turn-driven Block's driver, one turn at a time (spec 16, *Driving*):
+/// the turn line recorded (or replayed) before each turn and the turned
+/// line after it, a seek to a unit split and landed, the scheduling state
+/// kept. Where the Block waits — an idle wait, a stop hold — is the
+/// caller's: `driveTurns` waits synchronously; an instance (instance.ts)
+/// waits between turns, taking holds meanwhile.
+export class TurnDriver {
+  private readonly options: DriveOptions;
+  /// The scheduling state.
+  state: Status = { kind: "start" };
+  /// Turns run (the driver counter).
+  count = 0;
+
+  constructor(options: DriveOptions) {
+    this.options = options;
+  }
+
+  private replays(): boolean {
+    const replaying = this.options.replaying;
+    return replaying !== undefined && !replaying.handedOff();
+  }
+
+  /// Whether the Block is replaying its transcript (its budgets come from
+  /// there).
+  replayingNow(): boolean {
+    return this.replays();
+  }
+
+  private land(): void {
+    const replaying = this.options.replaying;
     if (replaying === undefined) return;
     const pause = replaying.pauses();
     // Landed whether or not anyone is told (an optional call would skip
     // evaluating its argument).
     const profile = replaying.land();
-    options.landed?.(profile);
+    this.options.landed?.(profile);
     // Held at the landing point until released.
-    if (pause) release();
+    if (pause) (this.options.release ?? (() => {}))();
     replaying.handOff();
-  };
-  for (;;) {
-    if (options.cancelled?.() === true) {
+  }
+
+  /// Before the next ordinary turn: immediate shutdown, a seek to a unit
+  /// landing at this boundary, the end of a whole-run replay, a seek's
+  /// handoff, and the live waits the caller owes (`wait`, `release`).
+  /// Consumes nothing of the transcript.
+  gate(): Gate {
+    const { guest, replaying, cancelled } = this.options;
+    if (cancelled?.() === true) {
       throw new StoreError(status.CANCELLED, "block shutdown (immediate)", { kind: "cancelled" });
     }
     const horizon = replaying?.stampHorizon();
@@ -359,13 +440,50 @@ export function driveTurns(options: DriveOptions): number {
       const now = guest.stamp();
       if (now === undefined) throw unexported(horizon);
       if (now > horizon) throw unitRefused(horizon, now);
-      if (now === horizon) land();
+      if (now === horizon) this.land();
     }
+    if (this.replays()) {
+      const replay = replaying as ReplayingStore;
+      if (!replay.exhausted()) return "turn";
+      // A whole-run replay whose transcript ends at a boundary: the
+      // recorded run ended there.
+      if (!replay.handsOff()) return "end";
+      // A seek to a unit that ran out has not landed.
+      const target = replay.stampHorizon();
+      if (target !== undefined) throw unitRefused(target, guest.stamp() ?? 0n);
+    }
+    // Live (a seek's prefix ending at this boundary goes live here).
+    if (replaying !== undefined && replaying.handsOff()) replaying.handOff();
+    const state = this.state;
+    // A seek that handed off at an idle boundary waits for its wake set
+    // now: its prefix evaluated none.
+    if (state.kind === "idle" && state.woke === undefined) return "wait";
+    // One that handed off at a replayed stop keeps the stop hold.
+    if (state.kind === "stopped" && state.held) return "release";
+    return "turn";
+  }
+
+  /// A live idle Block's wake set fired: `woke` begins its next turn.
+  woken(woke: unknown): void {
+    if (this.state.kind === "idle") this.state = { kind: "idle", woke };
+  }
+
+  /// A live stop hold was released.
+  released(): void {
+    if (this.state.kind === "stopped") this.state = { kind: "stopped", held: false };
+  }
+
+  /// Run one ordinary turn (after `gate` said `turn`), or a management
+  /// step of `step` units (reason `step`, whatever the scheduling state):
+  /// its result. A step is never taken while the Block replays.
+  turn(step?: bigint): number {
+    const { guest, spec, turns, recording, replaying } = this.options;
+    const witness = this.options.witness ?? (() => {});
     let short: bigint | undefined;
     let budget: bigint;
     let why: unknown;
     let line: number | undefined;
-    const recorded = replays() ? (replaying as ReplayingStore).replayTurn() : undefined;
+    const recorded = step === undefined && this.replays() ? (replaying as ReplayingStore).replayTurn() : undefined;
     if (recorded !== undefined) {
       ({ budget, woke: why, line } = recorded);
       const target = replaying?.stampHorizon();
@@ -373,29 +491,17 @@ export function driveTurns(options: DriveOptions): number {
         const now = guest.stamp() ?? 0n;
         if (now + budget > target) short = target - now;
       }
-    } else if (replays() && !(replaying as ReplayingStore).handsOff()) {
-      // A whole-run replay whose transcript ends at a boundary: the
-      // recorded run ended there.
-      return 0;
-    } else if (replays() && replaying?.stampHorizon() !== undefined) {
-      // A seek to a unit that ran out has not landed.
-      throw unitRefused(replaying.stampHorizon() as bigint, guest.stamp() ?? 0n);
     } else {
-      // Live (a seek's prefix ending at this boundary goes live here).
-      if (replaying !== undefined && replaying.handsOff()) replaying.handOff();
-      if (state.kind === "idle" && state.woke === undefined) {
-        // A seek that handed off at an idle boundary waits for its wake
-        // set now: its prefix evaluated none.
-        state = { kind: "idle", woke: options.idleWait() };
-      } else if (state.kind === "stopped" && state.held) {
-        // One that handed off at a replayed stop keeps the stop hold.
-        release();
-        state = { kind: "stopped", held: false };
-      }
+      const state = this.state;
       const remainder = state.kind === "running" ? state.remainder : undefined;
-      if (state.kind === "running") state = { kind: "running" };
-      budget = remainder ?? spec.quantum;
-      why = nextWoke(state);
+      if (step !== undefined) {
+        budget = step;
+        why = woke("step");
+      } else {
+        budget = remainder ?? spec.quantum;
+        why = nextWoke(state);
+      }
+      if (state.kind === "running") this.state = { kind: "running" };
       line = recording?.recordTurn(budget, why);
     }
     // Linked to the line recorded or consumed; a live turn of a seek that
@@ -413,8 +519,8 @@ export function driveTurns(options: DriveOptions): number {
       turns.end();
     }
     const stamped = guest.stamp();
-    count += 1;
-    options.meter?.(count, stamped);
+    this.count += 1;
+    this.options.meter?.(this.count, stamped);
     if (short !== undefined && result === RUNNING) {
       // The split turn spent its short budget: it lands at the stamp. The
       // recorded turned line belongs to the whole turn; the rest of it is
@@ -422,18 +528,18 @@ export function driveTurns(options: DriveOptions): number {
       const target = replaying?.stampHorizon() ?? 0n;
       if (stamped !== target) throw unitRefused(target, stamped ?? 0n);
       replaying?.checkSplit(target);
-      land();
-      state = { kind: "running", remainder: budget - short };
-      continue;
+      this.land();
+      this.state = { kind: "running", remainder: budget - short };
+      return result;
     }
     let turned: number | undefined;
     // Whether the turned line was replayed: then no wake is evaluated and
     // no hold waited on here, even when it was the prefix's last line — a
-    // seek hands off at the top of the next iteration first, so its
-    // re-armed wake set, watches and resumed mounts are in place before
-    // the Block idles or holds (as natively, where the transcript is still
-    // replaying until `next_turn` hands off).
-    const replayedEnd = replays();
+    // seek hands off at the next gate first, so its re-armed wake set,
+    // watches and resumed mounts are in place before the Block idles or
+    // holds (as natively, where the transcript is still replaying until
+    // `next_turn` hands off).
+    const replayedEnd = recorded !== undefined && this.replays();
     if (replayedEnd) turned = (replaying as ReplayingStore).replayTurned(result, stamped);
     else {
       if (replaying !== undefined && replaying.handsOff()) replaying.handOff();
@@ -448,28 +554,29 @@ export function driveTurns(options: DriveOptions): number {
     if (target !== undefined && (result === FINISHED || result === STOPPED)) {
       const now = stamped ?? 0n;
       if (now < target) throw unitRefused(target, now);
-      if (result === FINISHED) land();
+      if (result === FINISHED) this.land();
     }
     switch (result) {
       case RUNNING:
-        state = { kind: "running" };
+        this.state = { kind: "running" };
         break;
       case IDLE:
-        // Under replay no wake is evaluated: the next recorded turn is
-        // called at once.
-        state = replayedEnd ? { kind: "idle" } : { kind: "idle", woke: options.idleWait() };
+        // Its time wakes are measured from this idle return. The wake set
+        // is evaluated at the next gate, live; under replay no wake is
+        // evaluated: the next recorded turn is called at once.
+        this.options.idleReturned?.();
+        this.state = { kind: "idle" };
         break;
       case FINISHED:
-        return 0;
-      case STOPPED: {
-        // The stop hold. Replayed, it holds until the seek (if any) goes
-        // live.
-        if (!replayedEnd) release();
-        state = { kind: "stopped", held: replayedEnd };
         break;
-      }
+      case STOPPED:
+        // The stop hold: live, the next gate asks for its release;
+        // replayed, it holds until the seek (if any) goes live.
+        this.state = { kind: "stopped", held: true };
+        break;
       default:
         throw new Error(`turn returned ${result}, not 0, 1, 2 or 3`);
     }
+    return result;
   }
 }

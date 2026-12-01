@@ -124,6 +124,19 @@ export interface WatchRoute {
   ready?(at: string): boolean;
 }
 
+/// An idle turn-driven Block's wait, begun (`IsoStore.beginIdle`).
+export interface IdleWait {
+  /// The `woke` of the turn a wake begins, once one fired (then the wait
+  /// has ended); `undefined` while none has.
+  poll(): unknown;
+  /// Milliseconds until something falls due (a deadline, a time wake, a
+  /// timer); `undefined` when nothing will without an input.
+  waitMs(): number | undefined;
+  /// Disarm the wait without ending it (a hold): the clock stays where it
+  /// stood.
+  cancel(): void;
+}
+
 /// Park the calling thread for `ms` milliseconds. The /iso surface runs
 /// synchronously inside the guest's import call, so a live
 /// `time/after` really blocks: Atomics.wait in a worker or under Node;
@@ -277,6 +290,33 @@ export interface RearmedArms {
   /// clear), the wake set in force at the handoff (spec 16).
   wake?: unknown;
 }
+
+/// A timer or watch event delivered but not read, as a checkpoint holds
+/// it (`entry`: `{timer, tag}` or `{watch, path, tag, error?}`) and as the
+/// mailbox delivers it again (`event`).
+interface Unread {
+  event: Record<string, unknown>;
+  entry: Record<string, unknown>;
+}
+
+/// What a restore re-arms when the Block goes live (`IsoStore.restore`).
+export interface RestoredArms extends RearmedArms {
+  unread: Unread[];
+  ttyMode?: TtyMode;
+}
+
+/// An integer value (a number, a bigint, or RawJson's digits).
+const integerValue = (value: unknown): bigint | undefined => {
+  if (typeof value === "number") return Number.isSafeInteger(value) ? BigInt(value) : undefined;
+  if (typeof value === "bigint") return value;
+  if (value instanceof RawJson && /^-?(0|[1-9]\d*)$/.test(value.text)) return BigInt(value.text);
+  return undefined;
+};
+
+/// An integer as a store value: a number while it is exact, RawJson past
+/// that (a bigint renders nowhere).
+export const exactInteger = (n: bigint): number | RawJson =>
+  n >= BigInt(Number.MIN_SAFE_INTEGER) && n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : new RawJson(n.toString());
 
 /// What `iso/timers` lists for a pending timer, and `timers/{id}` reads.
 const ARMED_TIMER = "armed: write Null to cancel";
@@ -648,6 +688,14 @@ export class IsoStore implements HostStore {
   private wakeWatching = false;
 
   private readonly shuttingDown: (() => boolean) | undefined;
+  /// The live clock (spec 16): its offset (a restore continues it), and
+  /// when it stopped, while held (on both clocks).
+  private clockOffsetNs = 0n;
+  private frozenAt: number | undefined;
+  private frozenShared = 0;
+  /// Events a restore posts again (a checkpoint's `unread`), delivered
+  /// ahead of anything else, in order.
+  private readonly reposted: Unread[] = [];
 
   constructor(options: IsoStoreOptions = {}) {
     this.turns = options.turns;
@@ -1064,6 +1112,9 @@ export class IsoStore implements HostStore {
   /// of it (natively it was queued when it fell due). Without parking;
   /// `undefined` when there is none yet. A held shutdown is not taken.
   private nextInOrder(): { event: unknown; shutdown: boolean } | undefined {
+    // A restore's unread events come first, in their order (spec 16).
+    const reposted = this.reposted.shift();
+    if (reposted !== undefined) return { event: reposted.event, shutdown: false };
     const ready = this.consoleDue();
     if (ready !== undefined) return { event: ready, shutdown: false };
     const due = this.nextDue();
@@ -1208,6 +1259,195 @@ export class IsoStore implements HostStore {
 
   // === Turns (spec 16) ===
 
+  /// The live `iso/time/monotonic` reading, in nanoseconds: this host's
+  /// monotonic clock, offset to continue a restored Block's (spec 16,
+  /// *Restoring*), and standing still while the Block is held.
+  liveMonotonicNs(): bigint {
+    const now = this.frozenAt ?? performance.now();
+    return BigInt(Math.round(now * 1e6)) + this.clockOffsetNs;
+  }
+
+  /// Continue the live clock from `ns` (a restore), now.
+  continueMonotonicFrom(ns: bigint): void {
+    this.clockOffsetNs += ns - this.liveMonotonicNs();
+  }
+
+  /// The Block's instance is held (spec 16, *Time stands still while
+  /// held*): its live clock stops, and its timers and timed watches keep
+  /// their remaining spans until `thaw`.
+  freeze(): void {
+    if (this.frozenAt !== undefined) return;
+    this.frozenAt = performance.now();
+    this.frozenShared = sharedClock();
+  }
+
+  /// The last hold was released: the clock moves again from where it
+  /// stood, and every timer and timed watch not yet due is due as far
+  /// ahead as it was when the hold came.
+  thaw(): void {
+    if (this.frozenAt === undefined) return;
+    const stood = performance.now() - this.frozenAt;
+    const shared = sharedClock() - this.frozenShared;
+    this.clockOffsetNs -= BigInt(Math.round(stood * 1e6));
+    this.frozenAt = undefined;
+    for (const timer of this.timers.values()) {
+      if (timer.deadline >= this.frozenShared) timer.deadline += shared;
+    }
+    for (const watch of this.watches.values()) {
+      if (watch.deadline !== undefined && watch.deadline >= this.frozenShared) watch.deadline += shared;
+    }
+  }
+
+  /// What a checkpoint holds of this surface (spec 16, *What a checkpoint
+  /// holds*, `iso`), read at a boundary; nothing changes. Pending timers
+  /// by their remaining spans, armed watches, the timer and watch events
+  /// delivered but not read (in mailbox order), the next ids, the terminal
+  /// mode, the declared interface, the clock, and the seeded sources. The
+  /// guest-chosen fields are as the guest chose them (checkpoint.ts holds
+  /// them).
+  capture(): Record<string, unknown> {
+    const now = this.frozenAt !== undefined ? this.frozenShared : sharedClock();
+    const timers: Record<string, unknown> = {};
+    const unread: { at: number; entry: Record<string, unknown> }[] = [];
+    for (const [id, timer] of this.timers) {
+      if (timer.deadline >= now) {
+        timers[String(id)] = { remaining_ms: Math.ceil(timer.deadline - now), tag: timer.tag };
+      } else {
+        unread.push({ at: timer.deadline, entry: { timer: id, tag: timer.tag } });
+      }
+    }
+    const watches: Record<string, unknown> = {};
+    for (const [id, watch] of this.watches) {
+      if (watch.deadline !== undefined && watch.deadline < now) {
+        unread.push({ at: watch.deadline, entry: { watch: id, path: watch.path, tag: watch.tag } });
+      } else {
+        watches[String(id)] = { path: watch.path, tag: watch.tag };
+      }
+    }
+    unread.sort((a, b) => a.at - b.at);
+    const events: Record<string, unknown>[] = this.reposted.map(({ entry }) => entry);
+    // A routed watch's firing taken from the mailbox, not yet read.
+    if (this.held?.watch !== undefined) {
+      const event = this.held.event as Record<string, unknown>;
+      const entry: Record<string, unknown> = { watch: this.held.watch, path: event["path"], tag: event["tag"] };
+      if (event["error"] !== undefined) entry["error"] = event["error"];
+      events.push(entry);
+    }
+    events.push(...unread.map(({ entry }) => entry));
+    return {
+      timers,
+      watches,
+      unread: events,
+      next_timer: this.nextTimer,
+      next_watch: this.nextWatch,
+      tty_mode: this.console.mode(),
+      interface: this.interface ?? null,
+      clock: { monotonic_ns: exactInteger(this.sources?.peekMonotonicNs() ?? this.liveMonotonicNs()) },
+      sources:
+        this.sources === undefined
+          ? null
+          : Object.fromEntries(Object.entries(this.sources.export()).map(([key, n]) => [key, exactInteger(n)])),
+    };
+  }
+
+  /// A restored Block continues from captured `/iso` state (spec 16,
+  /// *Restoring*, 3): its sources, clock and interface now; its timers,
+  /// watches, ids, unread events and terminal mode when it goes live
+  /// (`goLive` with what this answers).
+  restore(iso: Record<string, unknown>): RestoredArms {
+    const sources = iso["sources"];
+    if (this.sources === undefined) {
+      if (sources !== undefined && sources !== null) {
+        throw new StoreError(status.CONFLICT, "the checkpoint's sources are seeded, and this host's are live");
+      }
+    } else {
+      if (sources === null || typeof sources !== "object") {
+        throw new StoreError(status.CONFLICT, "the checkpoint's sources are live, and this host's are seeded");
+      }
+      const field = (key: string): bigint => {
+        const value = (sources as Record<string, unknown>)[key];
+        const n = integerValue(value);
+        if (n === undefined && key === "advance_ns" && value === undefined) return 0n;
+        if (n === undefined || n < 0n) {
+          throw new StoreError(status.INVALID_ARGUMENT, `a checkpoint's sources.${key} is a non-negative integer`);
+        }
+        return n;
+      };
+      this.sources.import({
+        entropy: field("entropy"),
+        clockTicks: field("clock_ticks"),
+        advanceNs: field("advance_ns"),
+      });
+    }
+    const clock = iso["clock"];
+    const monotonic =
+      clock !== null && typeof clock === "object" ? integerValue((clock as Record<string, unknown>)["monotonic_ns"]) : undefined;
+    // Live time continues from the captured instant (virtual time from the
+    // captured tick count).
+    if (monotonic !== undefined && this.sources === undefined) this.continueMonotonicFrom(monotonic);
+    const declared = iso["interface"];
+    if (declared !== undefined && declared !== null) this.interface = declared;
+    const arms: RestoredArms = { watches: new Map(), timers: new Map(), unread: [] };
+    const timers = iso["timers"];
+    if (timers !== null && typeof timers === "object") {
+      for (const [key, timer] of Object.entries(timers as Record<string, unknown>)) {
+        const id = idOf(key);
+        const ms = integerValue((timer as Record<string, unknown> | null)?.["remaining_ms"]);
+        if (id === undefined || ms === undefined || ms < 0n) continue;
+        (arms.timers as Map<number, { ms: bigint; tag: unknown }>).set(id, {
+          ms,
+          tag: (timer as Record<string, unknown>)["tag"] ?? null,
+        });
+      }
+    }
+    const watches = iso["watches"];
+    if (watches !== null && typeof watches === "object") {
+      for (const [key, watch] of Object.entries(watches as Record<string, unknown>)) {
+        const id = idOf(key);
+        const path = (watch as Record<string, unknown> | null)?.["path"];
+        if (id === undefined || typeof path !== "string") continue;
+        (arms.watches as Map<number, { path: string; tag: unknown }>).set(id, {
+          path,
+          tag: (watch as Record<string, unknown>)["tag"] ?? null,
+        });
+      }
+    }
+    const unread = iso["unread"];
+    if (Array.isArray(unread)) {
+      for (const entry of unread as unknown[]) {
+        const map = (entry ?? {}) as Record<string, unknown>;
+        const tag = map["tag"] ?? null;
+        if (integerValue(map["timer"]) !== undefined) {
+          arms.unread.push({ event: { op: "timer", tag }, entry: map });
+        } else if (integerValue(map["watch"]) !== undefined && typeof map["path"] === "string") {
+          const event: Record<string, unknown> = { op: "ready", path: map["path"], tag };
+          if (map["error"] !== undefined) event["error"] = map["error"];
+          arms.unread.push({ event, entry: map });
+        } else {
+          throw new StoreError(status.INVALID_ARGUMENT, `an unread event: ${canonicalText(entry)}`);
+        }
+      }
+    }
+    const next = (key: string): number => {
+      const n = integerValue(iso[key]);
+      return n === undefined || n < 0n ? 0 : Number(n);
+    };
+    arms.nextTimer = next("next_timer");
+    arms.nextWatch = next("next_watch");
+    if (iso["tty_mode"] === "raw") arms.ttyMode = "raw";
+    return arms;
+  }
+
+  /// A restored Block goes live (spec 16, *Restoring*, 4): its unread
+  /// events are posted again, in order, ahead of anything else; then its
+  /// timers and watches are armed with their remaining spans, and its
+  /// terminal mode set.
+  goLive(arms: RestoredArms): void {
+    this.reposted.push(...arms.unread);
+    if (arms.ttyMode !== undefined) this.setTtyMode(arms.ttyMode);
+    this.rearm(arms);
+  }
+
   /// Request the shutdown of a turn-driven Block (spec 05): it wakes an
   /// idle Block, and `iso/shutdown/requested` reads true. (A worker's
   /// mailbox null is the request too.)
@@ -1312,6 +1552,7 @@ export class IsoStore implements HostStore {
   /// Whether the mailbox holds an event now (a request, a fired timer or
   /// timed watch, a ready console watch), taking nothing.
   private hasEvents(): boolean {
+    if (this.reposted.length > 0) return true;
     const held = this.peek(0);
     if (held !== undefined && held.event !== null) return true;
     const now = sharedClock();
@@ -1347,11 +1588,58 @@ export class IsoStore implements HostStore {
   /// Every wake found ready is listed in the `woke` it answers, as
   /// natively.
   idleWait(): unknown {
+    const wait = this.beginIdle();
+    try {
+      for (;;) {
+        const woke = wait.poll();
+        if (woke !== undefined) return woke;
+        const ms = wait.waitMs();
+        if (this.mailbox !== undefined) {
+          this.peek(ms);
+        } else if (ms === undefined) {
+          // Batch mode: the drained mailbox is the shutdown, as for a
+          // run-driven Block.
+          this.shutdownAsked = true;
+        } else {
+          sleepSync(ms);
+        }
+      }
+    } finally {
+      wait.cancel();
+    }
+  }
+
+  /// The idle return's time wakes fixed (spec 16, *What a checkpoint
+  /// holds*, `wake_after`): under seeded sources, each `time/after/{ms}`
+  /// watch of the wake set is due `ms` after the virtual now, as natively
+  /// (`fix_wake`). Nothing live.
+  fixWake(): void {
+    const turns = this.turns;
+    const now = this.sources?.peekMonotonicNs();
+    if (turns === undefined || now === undefined) return;
+    turns.afters = (turns.wake?.watches ?? []).map(({ path }) => {
+      try {
+        const target = this.watchTarget(path);
+        return target.kind === "after" ? now + target.ms * 1_000_000n : undefined;
+      } catch {
+        return undefined;
+      }
+    });
+  }
+
+  /// An idle turn-driven Block's wait, begun: polled without waiting
+  /// (`poll` answers the `woke` once a wake fired), and how long until
+  /// something falls due (`waitMs`; undefined: nothing will without an
+  /// input). `cancel` disarms what is left — a hold disarms a wait so,
+  /// leaving the virtual clock where it stood. `idleWait` is the blocking
+  /// loop over it; an instance (instance.ts) polls it between its own
+  /// work.
+  beginIdle(): IdleWait {
     const turns = this.turns;
     if (turns === undefined) throw new StoreError(status.CONFLICT, "not a turn-driven block");
     const wake = turns.wake;
     const watches = wake?.watches ?? [];
-    const start = sharedClock();
+    const start = this.liveMonotonicNs();
     const generation = (this.wakeGeneration += 1);
     this.wakeFired.clear();
     // Each watch's target, judged now: one refused counts as fired.
@@ -1374,10 +1662,15 @@ export class IsoStore implements HostStore {
     // The virtual now, under seeded sources (undefined when live). Then
     // the deadline and each `time/after/{ms}` watch (`ms` past now) are
     // time wakes on the virtual clock, kept here rather than waited on as
-    // sleeps (spec 16, *Turns Under Determinism*, Under `Seeded`).
+    // sleeps (spec 16, *Turns Under Determinism*, Under `Seeded`) — at the
+    // instants fixed at the idle return, when they are (a hold between
+    // left them where they were).
     const virtualStart = this.sources?.peekMonotonicNs();
-    const afters = targets.map((target) =>
-      virtualStart !== undefined && target.kind === "after" ? virtualStart + target.ms * 1_000_000n : undefined,
+    const fixed = turns.afters;
+    const afters = targets.map((target, i) =>
+      virtualStart === undefined || target.kind !== "after"
+        ? undefined
+        : (fixed?.[i] ?? virtualStart + target.ms * 1_000_000n),
     );
     const timeWakes = [...afters, deadline].filter((at): at is bigint => at !== undefined);
     const earliest =
@@ -1397,8 +1690,9 @@ export class IsoStore implements HostStore {
         case "console":
           return this.consoleReady(target.target);
         case "after":
-          // Live: a wall-clock wait from the idle return.
-          return sharedClock() >= start + Number(target.ms);
+          // Live: a wait from the idle return, on the Block's live clock
+          // (which stands still while it is held).
+          return this.liveMonotonicNs() >= start + target.ms * 1_000_000n;
       }
     };
     const inputReady = (): boolean =>
@@ -1418,38 +1712,28 @@ export class IsoStore implements HostStore {
       span !== undefined
         ? startWait + Number(span > 0n ? span : 0n) / 1e6
         : virtualStart === undefined && deadline !== undefined
-          ? startWait + Number(deadline - BigInt(Math.round(waitedFrom * 1e6))) / 1e6
+          ? startWait + Number(deadline - this.liveMonotonicNs()) / 1e6
           : undefined;
     let timedOut = span !== undefined && span <= 0n;
     this.wakeWatching = targets.some((target) => target.kind === "console");
     if (this.wakeWatching) this.syncWatching();
-    try {
-      while (!ready && !timedOut) {
-        if (inputReady()) break;
-        if (wallDeadline !== undefined && sharedClock() >= wallDeadline) {
-          timedOut = true;
-          break;
-        }
-        // Park no longer than the next instant something falls due.
-        const instants: number[] = [];
-        if (wallDeadline !== undefined) instants.push(wallDeadline);
-        targets.forEach((target, i) => {
-          if (target.kind === "after" && afters[i] === undefined) instants.push(start + Number(target.ms));
-        });
-        for (const timer of this.timers.values()) instants.push(timer.deadline);
-        for (const watch of this.watches.values()) if (watch.deadline !== undefined) instants.push(watch.deadline);
-        const next = instants.length === 0 ? undefined : Math.min(...instants);
-        const wait = next === undefined ? undefined : Math.max(1, Math.ceil(next - sharedClock()));
-        if (this.mailbox !== undefined) {
-          this.peek(wait);
-        } else if (wait === undefined) {
-          // Batch mode: the drained mailbox is the shutdown, as for a
-          // run-driven Block.
-          this.shutdownAsked = true;
-        } else {
-          sleepSync(wait);
-        }
+    let done = false;
+    const cancel = (): void => {
+      if (done) return;
+      done = true;
+      // The rest are disarmed.
+      targets.forEach((target, i) => {
+        if (target.kind === "routed") this.watchRoute?.cancel(wakeWatchId(generation, i));
+      });
+      this.wakeFired.clear();
+      if (this.wakeWatching) {
+        this.wakeWatching = false;
+        this.syncWatching();
       }
+    };
+    /// The wakes found, once one fired: the virtual clock moved by the
+    /// wait, and the rest disarmed.
+    const finish = (): unknown => {
       // The virtual clock moves by the wait (spec 16, *Clock advances*);
       // the advance rides on the next operation line.
       if (virtualStart !== undefined && earliest !== undefined) {
@@ -1473,18 +1757,35 @@ export class IsoStore implements HostStore {
             : wallDeadline !== undefined && sharedClock() >= wallDeadline,
         watches: watches.filter((_, i) => fired(i)).map(({ tag }) => tag),
       };
+      cancel();
       return wakesValue(wakes);
-    } finally {
-      // The rest are disarmed.
-      targets.forEach((target, i) => {
-        if (target.kind === "routed") this.watchRoute?.cancel(wakeWatchId(generation, i));
-      });
-      this.wakeFired.clear();
-      if (this.wakeWatching) {
-        this.wakeWatching = false;
-        this.syncWatching();
-      }
-    }
+    };
+    return {
+      poll: (): unknown => {
+        if (done) throw new StoreError(status.CONFLICT, "the idle wait has ended");
+        if (!ready && !timedOut && !inputReady()) {
+          if (wallDeadline === undefined || sharedClock() < wallDeadline) return undefined;
+          timedOut = true;
+        }
+        return finish();
+      },
+      waitMs: (): number | undefined => {
+        // No longer than the next instant something falls due.
+        const instants: number[] = [];
+        if (wallDeadline !== undefined) instants.push(wallDeadline);
+        const now = this.liveMonotonicNs();
+        targets.forEach((target, i) => {
+          if (target.kind === "after" && afters[i] === undefined) {
+            instants.push(sharedClock() + Number(start + target.ms * 1_000_000n - now) / 1e6);
+          }
+        });
+        for (const timer of this.timers.values()) instants.push(timer.deadline);
+        for (const watch of this.watches.values()) if (watch.deadline !== undefined) instants.push(watch.deadline);
+        const next = instants.length === 0 ? undefined : Math.min(...instants);
+        return next === undefined ? undefined : Math.max(1, Math.ceil(next - sharedClock()));
+      },
+      cancel,
+    };
   }
 
   read(path: string): StoreValue | undefined {
@@ -1682,10 +1983,11 @@ export class IsoStore implements HostStore {
           this.sources?.nowUnixNs() ??
           new RawJson((BigInt(Date.now()) * 1000000n).toString())
         );
-      case "iso/time/monotonic":
-        return (
-          this.sources?.monotonicNs() ?? Math.round(performance.now() * 1e6)
-        );
+      case "iso/time/monotonic": {
+        if (this.sources !== undefined) return this.sources.monotonicNs();
+        const ns = this.liveMonotonicNs();
+        return ns <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(ns) : new RawJson(ns.toString());
+      }
       case "iso/time/zone":
         return "UTC";
       case "iso/random/uuid":

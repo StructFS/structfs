@@ -143,6 +143,23 @@ export class SeededSources {
     return ns;
   }
 
+  /// What a checkpoint holds of these sources (spec 16, *What a checkpoint
+  /// holds*): `{entropy, clock_ticks, advance_ns}` — the splitmix64 state,
+  /// the virtual clock's tick count, and the advance no transcript line
+  /// carries yet — as natively. Nothing is taken: the Block cannot tell.
+  export(): Record<string, bigint> {
+    return { entropy: this.entropy.value, clock_ticks: this.ticks, advance_ns: this.unrecorded * TICK_NS };
+  }
+
+  /// Continue from what [`export`] captured: the entropy stream, the tick
+  /// count, and the advance the Block's next recorded operation line
+  /// carries.
+  import(state: { entropy: bigint; clockTicks: bigint; advanceNs: bigint }): void {
+    this.entropy.value = BigInt.asUintN(64, state.entropy);
+    this.ticks = saturate(state.clockTicks);
+    this.unrecorded = state.advanceNs / TICK_NS;
+  }
+
   /// Fast-forward past a replayed prefix (spec 12 seek): `words`
   /// entropy draws (a jump, modulo 2^64 as natively) and `ticks` clock
   /// reads (saturating).
