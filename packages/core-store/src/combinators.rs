@@ -193,11 +193,13 @@ impl<S: Reader> Writer for ReadOnly<S> {
 ///   listing that abbreviates its child `p/k` with a link `{path: q}`
 ///   asserts `read(p/k) == read(q)` (a [`Reference`]'s path is relative to
 ///   the root of the store that minted it, taken here to be the lower
-///   store). Once the layer has a node at, above or beneath `q`, that no
-///   longer holds in the merged view, so the merged listing carries the
-///   lower value of `p/k` in the link's place, the way copy-up breaks a hard
-///   link. The check is a lookup in the layer; the lower value is read only
-///   when it hits. Links are not followed: `read(p/k)` still reads the lower
+///   store). Once the layer has a node at, above or beneath `q`, or a
+///   transparent map above `q` cuts the lower store off (it stands over a
+///   lower non-map), that no longer holds in the merged view, so the merged
+///   listing carries the lower value of `p/k` in the link's place, the way
+///   copy-up breaks a hard link. The check is a walk of the layer (probing
+///   the lower store's kind only where a cut is possible); the lower value
+///   is read only when it hits. Links are not followed: `read(p/k)` still reads the lower
 ///   store at `p/k`.
 /// - **Whiteouts are unconditional.** A `Null` write records a `Delete`
 ///   without asking the lower store whether it has anything there, or
@@ -620,25 +622,6 @@ impl Layer {
         }
     }
 
-    /// Whether the layer has a node at, above (other than a transparent
-    /// map) or beneath `target`, so the cascade's read of `target` may
-    /// differ from the lower store's.
-    fn touches(&self, target: &Path) -> bool {
-        let Some(mut node) = self.root.as_ref() else {
-            return false;
-        };
-        for component in target.iter() {
-            let Some(children) = node.transparent_children() else {
-                return true;
-            };
-            match PathComponent::key_of(component).and_then(|key| children.get(key.as_ref())) {
-                Some(child) => node = child,
-                None => return false,
-            }
-        }
-        true
-    }
-
     /// Install `node` at `at`. Missing intermediates of a `Delete` become
     /// `Whiteouts`; those of anything else become transparent maps, and
     /// `Whiteouts` it passes through turn transparent. Planned edits only
@@ -807,6 +790,16 @@ fn has_link(value: &Value) -> bool {
     }
 }
 
+/// Whether the cascade's read of `target` may differ from the lower
+/// store's: the layer has a node at it, beneath it, or above it answering
+/// alone, or a transparent map above it cuts the lower store off.
+fn touched<L: Reader + ?Sized>(lower: &mut L, layer: &Layer, target: &Path) -> Result<bool, Error> {
+    match meet(layer, lower, target)? {
+        (Meet::Below(_), cuts) => cuts.any(lower, target),
+        _ => Ok(true),
+    }
+}
+
 /// Which lower links to inline.
 #[derive(Clone, Copy, PartialEq)]
 enum Links {
@@ -855,10 +848,15 @@ fn inline_at<L: Reader + ?Sized>(
     links: Links,
 ) -> Result<(), Error> {
     if is_link(value) {
-        let inline = links == Links::All
-            || Reference::from_value(value)
-                .and_then(|link| Path::parse(&link.path).ok())
-                .is_some_and(|target| layer.touches(&target));
+        let inline = match links {
+            Links::All => true,
+            Links::Touched => {
+                match Reference::from_value(value).and_then(|link| Path::parse(&link.path).ok()) {
+                    Some(target) => touched(lower, layer, &target)?,
+                    None => false,
+                }
+            }
+        };
         if !inline {
             return Ok(());
         }
@@ -2780,6 +2778,44 @@ mod tests {
         assert_eq!(
             read_at(&mut cascade, "list"),
             Some(Value::Array(vec![data, Value::from("edited")]))
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    /// A lower store whose root lists `ref` as a link to `a/0`, which `ref`
+    /// reads as.
+    struct AliasA0(MapStore);
+
+    impl Reader for AliasA0 {
+        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+            if from.iter().next() == Some("ref") {
+                return self.0.read(&path!("a/0").join(&from.slice(1, from.len())));
+            }
+            let has_target = self.0.read(&path!("a/0"))?.is_some();
+            let mut value = parsed(self.0.read(from)?)?;
+            if let (true, true, Some(Value::Map(map))) = (from.is_empty(), has_target, &mut value) {
+                map.insert("ref".into(), Reference::new("a/0").to_value());
+            }
+            Ok(value.map(Record::parsed))
+        }
+    }
+
+    #[test]
+    fn cascade_inlines_a_link_into_a_node_the_layer_cuts_off() {
+        let mut cascade = Cascade::new(AliasA0(mem(&[("a/k", Value::from(1i64))])));
+        put(&mut cascade, "a/m", 2i64); // transparent map at `a`
+        put(&mut cascade.lower_mut().0, "a", Value::from(vec!["x"]));
+        crate::conformance::check_read_consistency(cascade.lower_mut(), &path!(""), 6);
+        // The layer's map now hides the lower array: `a/0` reads absent...
+        assert_eq!(
+            read_at(&mut cascade, "a"),
+            Some(map_of(&[("m", Value::from(2i64))]))
+        );
+        assert_eq!(read_at(&mut cascade, "a/0"), None);
+        // ...so the root lists `ref` by value, not as a link to it.
+        assert_eq!(
+            read_at(&mut cascade, "").unwrap().get(&path!("ref")),
+            Some(&Value::from("x"))
         );
         crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
     }
