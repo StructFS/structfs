@@ -67,7 +67,9 @@ cannot wire paths under `/iso/`.
 ├── watches             # Mailbox watches: one-shot `ready` events (see 09)
 ├── meta                # Path descriptors {readable, writable, blocking,
 │                       #   consuming} (see 09)
-└── proc/               # Spawn/wait/kill, if granted (POSIX closure, see 09)
+├── proc/               # Spawn/wait/kill, if granted (POSIX closure, see 09)
+└── turn/               # A turn-driven Block's turns (see 16): unit, wake,
+                        #   woke; `not_found` to a run-driven Block
 ```
 
 The POSIX closure (`09-posix-closure.md`) specifies `env`, `self/args`,

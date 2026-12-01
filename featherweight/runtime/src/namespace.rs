@@ -555,6 +555,13 @@ fn route_context(ctx: &RtCtx) -> structfs_service::CallContext {
     context
 }
 
+/// Where a turn-driven Block's next turn comes from.
+pub(crate) enum NextTurn {
+    /// Live: the host chooses the budget, and `woke` follows from the
+    /// Block's scheduling state.
+    Live,
+}
+
 /// A block's namespace. Async operations suspend without owning a thread.
 ///
 /// A write may carry a raw record (`Record::raw(bytes, format)`): the
@@ -585,6 +592,12 @@ pub struct Namespace {
     /// A seek's prefix: the timers and watches it leaves armed, re-armed
     /// live at the handoff.
     prefix_arms: Option<crate::iso::PrefixArms>,
+    /// A turn-driven Block's turn state (spec 16), shared with its `/iso`
+    /// surface and its driver.
+    turns: Option<Arc<crate::turn::Turns>>,
+    /// The Block's `turn_stamp` at its latest import, set by the core
+    /// binding (spec 16, *The stamp*).
+    stamp: Arc<crate::turn::StampSlot>,
 }
 
 impl Namespace {
@@ -631,6 +644,7 @@ impl Namespace {
             .as_ref()
             .is_some_and(BlockTranscript::hands_off)
             .then(crate::iso::PrefixArms::default);
+        let turns = iso.turns().cloned();
         Self {
             ctx,
             iso,
@@ -641,6 +655,58 @@ impl Namespace {
             transcript,
             session,
             prefix_arms,
+            turns,
+            stamp: Arc::default(),
+        }
+    }
+
+    /// The Block's turn state, when it is turn-driven.
+    pub(crate) fn turns(&self) -> Option<Arc<crate::turn::Turns>> {
+        self.turns.clone()
+    }
+
+    /// Where the core binding keeps the Block's `turn_stamp`.
+    pub(crate) fn stamp_slot(&self) -> Arc<crate::turn::StampSlot> {
+        self.stamp.clone()
+    }
+
+    /// The owning Block's cell.
+    pub(crate) fn block_cell(&self) -> Arc<BlockCell> {
+        self.cell.clone()
+    }
+
+    /// Where the next turn's budget and `woke` come from (spec 16,
+    /// *Budgets are inputs*).
+    pub(crate) async fn next_turn(&mut self) -> Result<NextTurn, Error> {
+        Ok(NextTurn::Live)
+    }
+
+    /// A turn is about to be called with `budget`, for the reason `woke`
+    /// says: its turn line.
+    pub(crate) async fn begin_turn(&mut self, _budget: u64, _woke: &Value) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// The turn returned `result`, at `stamp`: its turned line.
+    pub(crate) async fn end_turn(
+        &mut self,
+        _result: i32,
+        _stamp: Option<u64>,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
+
+    /// Whether turns are answered from a transcript, so no wake is
+    /// evaluated and no hold waited on.
+    pub(crate) fn replays_turns(&self) -> bool {
+        false
+    }
+
+    /// An idle turn-driven Block's wait for its wake set (spec 16).
+    pub(crate) async fn idle_wait(&self) -> Result<crate::turn::IdleExit, Error> {
+        match &self.turns {
+            Some(turns) => self.iso.idle_wait(turns).await,
+            None => Err(Error::conflict("not a turn-driven block")),
         }
     }
 
@@ -688,14 +754,49 @@ impl Namespace {
         if from.is_empty() {
             return Ok(Some(Record::parsed(self.root_listing())));
         }
+        let in_turn = self.turns.as_ref().is_some_and(|turns| turns.in_turn());
         if &from[0] == "iso" {
             let rel = from.slice(1, from.len());
+            if in_turn && self.iso.declares_blocking(&rel) {
+                return self.iso.read_without_waiting(&rel).await;
+            }
             return self.iso.read(&rel).await;
+        }
+        if in_turn {
+            if let Some(answer) = self.read_in_turn(from).await {
+                return answer;
+            }
         }
         self.routed
             .with_context(self.route_context())
             .read(from)
             .await
+    }
+
+    /// A read of a wired path inside a turn (spec 16, *A turn never waits
+    /// on a declared wait*), when its descriptor declares it `blocking`:
+    /// another Block's is not sent and answers its expired answer at once
+    /// (the Block waits for it through its wake set instead); a host
+    /// store's is tried once. `None` — an ordinary call, awaited — for
+    /// every other path, and for a host store with no meta lens.
+    async fn read_in_turn(&mut self, from: &Path) -> Option<Result<Option<Record>, Error>> {
+        let crate::meta::Described::Found { descriptor, .. } = self.meta.describe(from).await
+        else {
+            return None;
+        };
+        if descriptor.blocking != Some(true) {
+            return None;
+        }
+        let peer = self
+            .wiring
+            .lens_route(from)
+            .is_some_and(|route| !route.to_host());
+        if peer {
+            return Some(descriptor.expired_answer(from));
+        }
+        let client = self.routed.with_context(self.route_context());
+        let read = client.read(from);
+        Some(crate::turn::poll_once(read).unwrap_or_else(|| descriptor.expired_answer(from)))
     }
 
     async fn write_live(&mut self, to: &Path, data: Record) -> Result<Path, Error> {

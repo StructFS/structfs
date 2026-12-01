@@ -134,6 +134,12 @@ impl RtCtx {
             capabilities: block.wiring.prefixes().map(Path::to_string).collect(),
             calls: self.call_budget.clone(),
             execution: self.execution_scope(),
+            turns: match &block.driver {
+                Driver::Wasm(driver, _) => driver
+                    .turn_unit()
+                    .map(|unit| Arc::new(crate::turn::Turns::new(unit))),
+                Driver::Native(_) => None,
+            },
         };
 
         let sim_key = block.transcript_key.clone();
@@ -250,6 +256,18 @@ async fn drive(
     transcript: Option<TranscriptSource>,
     session: Option<SessionWitness>,
 ) -> std::result::Result<(), String> {
+    // Spec 16's Simulation admissions (wakes evaluated at scheduling
+    // points, virtual time advanced instance-wide) are not built yet: a
+    // turn-driven Block is refused under the deterministic scheduler
+    // rather than left to wait on wakes no turn governs.
+    if iso.turns.is_some() && ctx.turnstile.is_some() {
+        return Err(structfs_core_store::Error::conflict(format!(
+            "block '{}' is turn-driven, and turn-driven blocks are not yet supported \
+             under deterministic simulation",
+            block.transcript_key
+        ))
+        .to_string());
+    }
     let transcript = match transcript {
         Some(source) => Some(
             source

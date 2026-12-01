@@ -147,6 +147,27 @@ delivery, typed status codes, and (when `metered`/`governed`) meter samples
 and the cancellation/deadline check at every import. Like the other hooks,
 it names Wasmtime types.
 
+### Turn-driven blocks
+
+A core module may export `turn(budget: i64) -> i32` beside or instead of
+`run` ([spec 16](https://github.com/StructFS/structfs/blob/main/isotope/spec/16-turns-and-checkpoints.md));
+its manifest must then declare `turn.unit` (and a manifest that declares
+`turn` must belong to a module that exports it — either mismatch is
+`invalid_argument` at preparation). The runtime calls `turn` in a loop,
+each budget the manifest's `turn.quantum` (default 1,000,000): `0`
+continues, `1` waits on the wake set the block wrote to `iso/turn/wake`
+(watches, a deadline, and always its mailbox and a shutdown request), `2`
+ends the run, and `3` holds the block until a shutdown releases it. Inside
+a turn no declared-blocking read waits: `/iso` waits answer absent, a host
+store's blocking path is polled once (its descriptor's `expired` says what
+it answers otherwise), and a blocking read of a peer is not sent. The
+module's exported `turn_stamp` global is reported as the `stamp` driver
+counter, in the declared unit, beside `turns`; the run's fuel limit, when
+it has one, is a per-turn backstop. `iso/turn` (`unit`, `wake`, `woke`) is
+served only to turn-driven blocks. Turn-driven blocks run only in a
+runtime's assemblies (an owned execution refuses them), and not yet under
+`Determinism::Simulation`. Adapters drive no turns.
+
 ### How adapters block
 
 A driver whose guest makes synchronous namespace calls must run that work

@@ -17,6 +17,23 @@ marks changes that need caller edits or change observable behaviour.
 - featherweight-runtime: `ConsoleOutput::write_parked`, an async write that
   waits its turn on the caller's task instead of parking a thread; a write
   dropped before its turn gives the turn up.
+- featherweight-runtime: turn-driven Blocks (spec 16, *Turns*). A core
+  module that exports `turn(budget)` is driven in bounded turns with the
+  manifest's `turn.quantum` (`turn.unit` is required, and checked against
+  the export at load). Inside a turn no declared-blocking read waits (the
+  `/iso` waits answer absent; a host store's blocking path is polled once
+  and answers its descriptor's new `expired` answer; a peer's is not
+  sent). An idle Block (`1`) waits on the wake set it wrote to
+  `iso/turn/wake` — watches checked as `iso/watches` arms, a deadline on
+  its monotonic clock (completed at once by advancing the virtual clock
+  under `Seeded`), its mailbox and a shutdown request — and reads why at
+  `iso/turn/woke`. `turn_stamp` is reported as the `stamp` driver counter
+  in the declared unit, beside `turns`, and a run's fuel limit is a
+  per-turn backstop. `WasmBlockDriver::turn_unit` (default `None`) and
+  `CoreWasmBlock::turn_unit` say whether a block is turn-driven. Holds,
+  stepping and the Simulation admissions are later stages: a `stopped`
+  Block waits for its shutdown, and a turn-driven Block is refused under
+  `Determinism::Simulation`.
 
 ### Added
 

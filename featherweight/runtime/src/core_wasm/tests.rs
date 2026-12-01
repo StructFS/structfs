@@ -129,6 +129,7 @@ fn run<S, C>(
         policy,
         cancel,
         meter: ExecutionMeter::default(),
+        stamp: None,
     }
 }
 
@@ -197,6 +198,7 @@ async fn every_transport_crosses_the_boundary_on_both_linkers() {
                     policy: host.policy,
                     cancel: host.cancel,
                     meter: host.meter,
+                    stamp: None,
                 };
                 block.run_host_async(host).await.result
             } else {

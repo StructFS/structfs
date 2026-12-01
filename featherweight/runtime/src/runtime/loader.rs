@@ -29,6 +29,13 @@ pub trait WasmBlockDriver: Send + Sync + 'static {
 
     /// The block's JSON manifest, retrieved before wiring.
     fn manifest(&self) -> Result<Vec<u8>>;
+
+    /// The unit of a turn-driven block's budget (spec 16), when this
+    /// driver drives the block in turns: its namespace then serves
+    /// `iso/turn`. Adapters drive no turns (the default, `None`).
+    fn turn_unit(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Recognizes and loads wasm artifacts for one binding of the Block ABI.
@@ -79,14 +86,16 @@ impl WasmBlockDriver for CoreWasmDriver {
                 fuel: context.metering.fuel,
                 ..Default::default()
             };
+            let stamp = Some(context.namespace.stamp_slot());
             self.0
-                .run_host_async(HostRun {
+                .run_namespace(HostRun {
                     host: context.namespace,
                     codec: MultiCodec::standard(),
                     format: context.format,
                     policy,
                     cancel: context.cancel,
                     meter: context.usage,
+                    stamp,
                 })
                 .await
                 .result
@@ -95,6 +104,10 @@ impl WasmBlockDriver for CoreWasmDriver {
 
     fn manifest(&self) -> Result<Vec<u8>> {
         Ok(self.0.manifest().to_vec())
+    }
+
+    fn turn_unit(&self) -> Option<String> {
+        self.0.turn_unit().map(str::to_string)
     }
 }
 

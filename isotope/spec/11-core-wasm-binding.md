@@ -132,7 +132,9 @@ them.)
    protocol, because reads are effectful (a mailbox read pops an
    event).
 3. **Blocking is real.** `read` may park the calling (block) thread per
-   the store's contract; `/iso/meta` declares which paths do.
+   the store's contract; `/iso/meta` declares which paths do. The one
+   exception is a turn (spec 16): inside a call of a turn-driven Block's
+   `turn` export, a declared-blocking read never waits.
 4. **Reentrancy is limited to `block_alloc`.** During a host call, the
    host may invoke only `block_alloc`; it MUST NOT call other guest
    exports.

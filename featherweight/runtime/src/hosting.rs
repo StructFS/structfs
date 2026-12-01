@@ -264,6 +264,7 @@ impl CoreWasmBlock {
                     policy,
                     cancel,
                     meter: ExecutionMeter::default(),
+                    stamp: None,
                 })
                 .await
         })
@@ -294,6 +295,7 @@ impl CoreWasmBlock {
                         policy,
                         cancel,
                         meter: ExecutionMeter::default(),
+                        stamp: None,
                     })
                     .await,
             )

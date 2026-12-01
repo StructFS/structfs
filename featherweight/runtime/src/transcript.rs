@@ -1600,6 +1600,7 @@ mod tests {
                 blocking: None,
                 consuming: None,
                 class: None,
+                expired: None,
             },
             host: true,
         };
@@ -1626,6 +1627,7 @@ mod tests {
                 blocking: None,
                 consuming: None,
                 class: Some(Class::Effect),
+                expired: None,
             },
             host: true,
         };
@@ -1901,6 +1903,7 @@ mod tests {
                 blocking: None,
                 consuming: None,
                 class: None,
+                expired: None,
             },
             host: true,
         };
@@ -2078,6 +2081,7 @@ mod tests {
                 blocking: None,
                 consuming: None,
                 class: None,
+                expired: None,
             },
             host: true,
         };
