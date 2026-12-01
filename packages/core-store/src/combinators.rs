@@ -3092,6 +3092,151 @@ mod tests {
     }
 
     #[test]
+    fn cascade_handles_keys_that_need_encoding() {
+        let at = |keys: &[&str]| {
+            keys.iter()
+                .fold(path!(""), |at, key| at.child(PathComponent::encode(key)))
+        };
+        let mut lower = MapStore::new();
+        put(&mut lower, &at(&["a b"]).to_string(), 1i64);
+        put(&mut lower, &at(&["x/y", "w v"]).to_string(), 2i64);
+        put(&mut lower, &at(&["x/y", "keep"]).to_string(), 5i64);
+        let mut model = snapshot(&lower);
+        let mut cascade = Cascade::new(lower);
+        for (to, value) in [
+            (at(&["x/y", "w v"]), Value::from(3i64)),
+            (at(&["x/y", "new key"]), Value::from(4i64)),
+            (at(&["a b"]), Value::Null),
+            (at(&["q r", "s t"]), Value::Null),
+        ] {
+            model.write(&to, Record::parsed(value.clone())).unwrap();
+            cascade.write(&to, Record::parsed(value)).unwrap();
+        }
+        for probe in [at(&[]), at(&["x/y"]), at(&["x/y", "w v"]), at(&["a b"])] {
+            assert_eq!(value_of(&mut cascade, &probe), value_of(&mut model, &probe));
+            assert_eq!(
+                cascade.read_children(&probe).unwrap(),
+                model.read_children(&probe).unwrap(),
+                "{probe}"
+            );
+        }
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+        let shown = value_of(&mut cascade, &path!(""));
+        let mut base = snapshot(cascade.lower());
+        assert_eq!(cascade.layer().apply(base.root().cloned()), shown);
+        cascade.layer().write_to(&mut base).unwrap();
+        assert_eq!(value_of(&mut base, &path!("")), shown);
+        assert!(cascade.revert(&at(&["x/y", "w v"])).unwrap());
+        assert_eq!(
+            value_of(&mut cascade, &at(&["x/y", "w v"])),
+            Some(Value::from(2i64))
+        );
+    }
+
+    /// A lower store that fails every read at or beneath `broken`.
+    struct Failing(MapStore);
+
+    impl Failing {
+        fn check(from: &Path) -> Result<(), Error> {
+            match from.iter().next() {
+                Some("broken") => Err(Error::store("failing", "read", "broken")),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl Reader for Failing {
+        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+            Self::check(from)?;
+            self.0.read(from)
+        }
+        fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
+            Self::check(from)?;
+            self.0.read_children(from)
+        }
+    }
+
+    #[test]
+    fn cascade_propagates_lower_errors_only_where_it_reads_the_lower_store() {
+        let mut cascade = Cascade::new(Failing(mem(&[
+            ("broken/x", Value::from(1i64)),
+            ("fine", Value::from(1i64)),
+        ])));
+        put(&mut cascade, "fine", 2i64);
+        fn failed<T>(result: Result<T, Error>) -> bool {
+            matches!(result, Err(Error::Store { .. }))
+        }
+        assert!(failed(cascade.read(&path!("broken"))));
+        assert!(failed(cascade.read_children(&path!("broken/x"))));
+        assert!(failed(
+            cascade.write(&path!("broken/x/y"), Record::parsed(Value::from(1i64)))
+        ));
+        assert!(cascade.layer().root().is_some_and(|root| {
+            root.transparent_children()
+                .is_some_and(|children| !children.contains_key("broken"))
+        }));
+        // A write at `broken` itself needs nothing from the lower store, and
+        // the layer then answers there alone.
+        put(&mut cascade, "broken", map_of(&[("y", Value::from(2i64))]));
+        assert_eq!(
+            read_at(&mut cascade, "broken"),
+            Some(map_of(&[("y", Value::from(2i64))]))
+        );
+        assert_eq!(read_at(&mut cascade, "broken/x"), None);
+        assert_eq!(
+            cascade.read_children(&path!("broken")).unwrap(),
+            Some(vec!["y".to_string()])
+        );
+        assert_eq!(read_at(&mut cascade, "fine"), Some(Value::from(2i64)));
+    }
+
+    #[test]
+    fn cascade_stacks_with_arrays_and_kind_changes_in_the_middle_tier() {
+        let system = mem(&[
+            ("items", Value::from(vec!["a", "b", "c"])),
+            ("cfg/theme", Value::from("dark")),
+        ]);
+        let mut user = Cascade::new(Cascade::new(system));
+        put(user.lower_mut(), "items/1", "B"); // org copies `items` up
+        put(&mut user, "items/2", "C"); // user copies org's view up
+        put(&mut user, "cfg/font", "mono"); // transparent map at `cfg`
+        assert_eq!(
+            read_at(&mut user, "items"),
+            Some(Value::from(vec!["a", "B", "C"]))
+        );
+        // System changes no longer reach either copy.
+        put(
+            user.lower_mut().lower_mut(),
+            "items",
+            Value::from(vec!["z"]),
+        );
+        assert_eq!(
+            read_at(&mut user, "items"),
+            Some(Value::from(vec!["a", "B", "C"]))
+        );
+        assert_eq!(
+            read_at(user.lower_mut(), "items"),
+            Some(Value::from(vec!["a", "B", "c"]))
+        );
+        // Org turns `cfg` into an array: the user tier shows its own
+        // children there, and nothing of the array beneath.
+        put(user.lower_mut(), "cfg", Value::from(vec!["x"]));
+        assert_eq!(
+            read_at(&mut user, "cfg"),
+            Some(map_of(&[("font", Value::from("mono"))]))
+        );
+        assert_eq!(read_at(&mut user, "cfg/0"), None);
+        assert_eq!(
+            user.read_children(&path!("cfg")).unwrap(),
+            Some(vec!["font".to_string()])
+        );
+        crate::conformance::check_read_consistency(&mut user, &path!(""), 4);
+        // Reverting the user tier shows org's array again.
+        assert!(user.revert(&path!("cfg")).unwrap());
+        assert_eq!(read_at(&mut user, "cfg/0"), Some(Value::from("x")));
+    }
+
+    #[test]
     fn cascade_merges_raw_records_only_where_untouched() {
         use crate::test_support::RawMapStore;
         let raw = || Record::raw(bytes::Bytes::from_static(b"{}"), crate::Format::JSON);
