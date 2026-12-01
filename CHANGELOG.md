@@ -402,24 +402,23 @@ marks changes that need caller edits or change observable behaviour.
 
 #### Featherweight (declared memory)
 
-- **Breaking — a block declares its linear memory; engines hold a
-  ceiling.** A manifest may declare `"memory": {"max": BYTES}` (spec 11,
-  *Declared memory*). Both bindings admit it against the engine's
-  ceiling at preparation — a need above it refuses instantiation with a
-  typed `resource_limit` error naming both numbers — and cap the block's
-  memories at it; a block declaring nothing keeps 64 MiB. The ceiling
-  defaults to 4 GiB (`adapter::DEFAULT_MEMORY_CEILING`), so a block whose
-  initial memory exceeds 64 MiB (a container) starts under `fw`'s
-  defaults once it declares its need, beside small blocks that keep
-  64 MiB. `CoreWasmEngine::with_limits` and `ComponentEngine::with_limits`
-  now take that ceiling, and `fw --memory-limit` sets it: an undeclared
-  block no longer gets the raised limit, so a block that relied on
-  `--memory-limit` alone declares `memory.max` instead.
+- **A block declares its linear memory.** A manifest may declare
+  `"memory": {"max": BYTES}` (spec 11, *Declared memory*). Both bindings
+  admit it at preparation — a need above the ceiling refuses
+  instantiation with a typed `resource_limit` error naming both numbers —
+  and cap the block's memories at it. Without an explicit limit
+  (`CoreWasmEngine::new`, `ComponentEngine::new`, bare `fw`) a declared
+  need is admitted up to 4 GiB and an undeclared block keeps 64 MiB, so a
+  block whose initial memory exceeds 64 MiB (a container) starts under
+  `fw`'s defaults once it declares its need, beside small blocks that keep
+  64 MiB. An explicit limit (`with_limits`, `fw --memory-limit`) keeps its
+  0.5 meaning — every undeclared block's limit — and is also the ceiling
+  for declared needs, so every 0.5 command line runs as before.
   `ExecutionPolicy::with_memory_bytes` still grants an undeclared block its
   limit, and is the run's ceiling for a declared one.
   `CoreWasmBlock::declared_memory` reports the declaration;
-  `adapter::declared_memory` and `adapter::admit_memory` are the shared
-  rule for adapters.
+  `adapter::declared_memory` and `adapter::MemoryBudget` (`default`,
+  `explicit`, `admit`) are the shared rule for adapters.
 
 ## 0.5.0 — published
 

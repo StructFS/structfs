@@ -10,8 +10,9 @@
 //!
 //! An assembly that imports `$net` gets the network
 //! (`featherweight::network`); `-p/--publish` and `--allow-connect` say
-//! what it may reach on the host, and `--memory-limit` sets the ceiling a
-//! wasm block's declared linear memory is admitted against.
+//! what it may reach on the host, and `--memory-limit` sets the wasm
+//! linear-memory limit (an undeclared block's grant, a declared one's
+//! ceiling).
 //!
 //! SIGTERM, SIGINT and SIGHUP stop the assembly gracefully, forcibly only
 //! once `--stop-timeout` has passed; SIGQUIT exits at once
@@ -119,10 +120,11 @@ struct Grants {
     )]
     allow_connect: Vec<ConnectRule>,
 
-    /// The most linear memory a wasm block's manifest may declare
-    /// (`memory.max`; default 4G): BYTES, or with a K, M or G suffix
-    /// (powers of 1024). A block declaring more is refused; a block
-    /// declaring nothing gets 64 MiB (or this, when lower).
+    /// Each wasm block's linear-memory limit: BYTES, or with a K, M or G
+    /// suffix (powers of 1024). A block declaring nothing gets this limit;
+    /// a block declaring `memory.max` gets its need when within it, and is
+    /// refused otherwise. Without the flag: 64 MiB undeclared, declared
+    /// needs up to 4 GiB.
     #[arg(long, value_name = "BYTES", value_parser = network::parse_bytes, global = true)]
     memory_limit: Option<usize>,
 }

@@ -218,8 +218,11 @@ most linear memory it needs (`"memory": {"max": BYTES}`, spec 11 *Declared
 memory*): preparation refuses a need above the ceiling with a
 `resource_limit` error naming both numbers, and each store is capped at the
 declared need — or at 64 MiB when the block declares none.
-`ExecutionPolicy::with_memory_bytes` tightens the ceiling per run.
-`with_limits` configures the store count and the ceiling. Prepared stores
+`with_limits` configures the store count and an explicit memory limit,
+which is both the ceiling for declared needs and the grant for undeclared
+blocks (as the single limit was in 0.5; `adapter::MemoryBudget`).
+`ExecutionPolicy::with_memory_bytes` tightens the ceiling per run (and is
+an undeclared block's limit for that run). Prepared stores
 also allow one memory, one table (up to 100,000 elements), and one instance.
 These are host policy defaults, not new binding requirements. Manifest
 inspection runs under the ceiling. Hosts must budget aggregate memory
@@ -237,7 +240,8 @@ through all its sessions: its ticker, compilations and synchronous runs use it.
 which shares one engine (and one ticker) across every artifact a runtime
 loads. That engine has the `CoreWasmEngine::new` defaults: at most 10,000
 concurrent core-wasm runs per runtime, each with its declared memory (64 MiB
-when undeclared) up to the 4 GiB ceiling. A block
+when undeclared) up to the 4 GiB ceiling (`fw --memory-limit` passes an
+engine with an explicit limit instead). A block
 that starts while every slot is taken waits — cancellably, within its
 execution scope — until a run ends; `CoreWasmEngine::available_sessions`
 shows the headroom. Pass `RuntimeConfig::with_core_engine` to choose other

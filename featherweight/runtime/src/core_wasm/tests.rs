@@ -539,6 +539,34 @@ async fn a_declared_need_above_64_mib_starts() {
     assert!(matches!(err, RuntimeError::Wasm { .. }), "{err}");
 }
 
+/// An explicit limit is the ceiling for a declared need and the grant for
+/// an undeclared block (0.5's single limit): both 81 MiB modules start
+/// under a 128 MiB limit, each capped at what the limit gives it.
+#[tokio::test]
+async fn an_explicit_limit_grants_undeclared_blocks_and_caps_declared_ones() {
+    let engine = CoreWasmEngine::with_limits(1, 10, 128 << 20).unwrap();
+    for (manifest, limit) in [
+        (r#"{"serialization":"application/json"}"#, 128 << 20),
+        (
+            r#"{"serialization":"application/json","memory":{"max":100663296}}"#,
+            96 << 20,
+        ),
+    ] {
+        let block = Arc::new(engine.prepare(large_guest(manifest)).await.unwrap());
+        let outcome = block
+            .run_host_async(run(
+                NoOpStore,
+                JsonCodec,
+                Format::JSON,
+                ExecutionPolicy::default(),
+                CancelToken::new(),
+            ))
+            .await;
+        assert_eq!(outcome.result.unwrap(), 0, "{manifest}");
+        assert_eq!(outcome.usage.linear_memory_limit_bytes, Some(limit));
+    }
+}
+
 /// A declared need above the engine's ceiling is refused at preparation
 /// with a typed `resource_limit` error naming both numbers; one above a
 /// run policy's tighter ceiling is refused at that run.

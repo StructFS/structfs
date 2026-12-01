@@ -87,10 +87,11 @@ subcommand: `--record DIR [--record-effects]`, `--replay DIR`, `--seek DIR
 [--at SEQ]` (transcripts; `--record-effects` keeps effect payloads for
 inspection), `--seed N` or `--sim N` (determinism), and `--session FILE`
 (the forensic session log), plus the grants below and `--memory-limit
-BYTES` (the most linear memory a wasm block's manifest may declare with
-`"memory": {"max": BYTES}`, 4 GiB by default; `512M`, `4G` accepted). A
-block declaring more is refused with a `resource_limit` error; a block
-declaring nothing gets 64 MiB.
+BYTES` (each wasm block's linear-memory limit; `512M`, `4G` accepted). A
+block that declares nothing gets the limit; a block whose manifest declares
+`"memory": {"max": BYTES}` gets its need when within the limit, and is
+refused with a `resource_limit` error otherwise. Without the flag an
+undeclared block gets 64 MiB and a declared need is admitted up to 4 GiB.
 
 ### Stopping
 

@@ -353,10 +353,10 @@ fn the_public_blocks_exit_code_is_the_process_exit_code() {
     );
 }
 
-/// A block that grows its memory past the 64 MiB default (to 80 MiB)
-/// runs under `fw`'s defaults when its manifest declares the need, and is
-/// refused when the need exceeds `--memory-limit`, the operator's
-/// ceiling. Undeclared, it gets 64 MiB whatever the ceiling.
+/// A block that grows its memory past the 64 MiB default (to 80 MiB),
+/// in all four combinations: declared, it runs under `fw`'s defaults and
+/// is refused when the need exceeds `--memory-limit`; undeclared, it gets
+/// 64 MiB without the flag and the flag's limit with it (0.5's meaning).
 #[test]
 fn a_declared_memory_need_is_admitted_against_memory_limit() {
     let dir = tempfile::tempdir().unwrap();
@@ -399,21 +399,25 @@ fn a_declared_memory_need_is_admitted_against_memory_limit() {
         r#"{"assembly":"declares","blocks":{"main":"declared.wasm"},"public":"main"}"#,
     )
     .unwrap();
-    for args in [
-        &["run", "grow.json"][..],
+    // Undeclared, no flag: 64 MiB, and the binding traps growth past it.
+    let refused = run(dir.path(), &["run", "grow.json"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("'grows' failed"));
+    // Undeclared, with the flag: the limit is its grant, as in 0.5.
+    success(run(
+        dir.path(),
         &["run", "grow.json", "--memory-limit", "128M"],
-    ] {
-        // Undeclared: 64 MiB, and the binding traps growth past it.
-        let refused = run(dir.path(), args);
-        assert_eq!(refused.status.code(), Some(1), "{args:?}");
-        assert!(String::from_utf8_lossy(&refused.stderr).contains("'grows' failed"));
-    }
+    ));
+    let short = run(dir.path(), &["run", "grow.json", "--memory-limit", "72M"]);
+    assert_eq!(short.status.code(), Some(1));
+    // Declared, no flag: admitted under the 4 GiB default ceiling.
     success(run(dir.path(), &["run", "declared.json"]));
+    // Declared, with the flag: admitted when it fits the limit ...
     success(run(
         dir.path(),
         &["run", "declared.json", "--memory-limit", "128M"],
     ));
-    // A need above the ceiling refuses instantiation, naming both numbers.
+    // ... and a need above it refuses instantiation, naming both numbers.
     let short = run(
         dir.path(),
         &["run", "declared.json", "--memory-limit", "72M"],
