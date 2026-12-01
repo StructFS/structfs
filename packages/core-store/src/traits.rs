@@ -62,9 +62,9 @@ pub trait Reader: Send + Sync {
     /// A store that routes by prefix (`OverlayStore`, `MountStore`) returns
     /// `Err(Error::NoRoute)` for a path no mounted store covers, and
     /// `Ok(None)` only when the routed store itself reports the path absent.
-    /// Layering combinators treat every error as terminal: `Cascade` does
-    /// not consult its fallback on `NoRoute`, so mount a catch-all store at
-    /// the root when fall-through is wanted.
+    /// Layering combinators treat every error as terminal: a `Cascade` over
+    /// a routing store propagates its `NoRoute`, so mount a catch-all store
+    /// at the root when every path should be readable and writable.
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error>;
 
     /// Enumerate one names-only page. Override for bounded large-directory

@@ -1,5 +1,47 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+#### core-store
+
+- **Breaking — `Cascade` is an overlay mount.** `Cascade<A, B>` (a writable
+  primary over a fallback, with an in-memory set of hidden fallback paths)
+  is replaced by `Cascade<L>`: a live lower `Reader` that is never written,
+  under a copy-on-write `Layer` the cascade holds. The layer is a tree of
+  `LayerNode`s (`Set` for atomic values, `Delete` whiteouts, and opaque or
+  transparent `Map`s) and is serde-serialisable, so overrides *and* deletes
+  survive a restart: in 0.5.0 the hidden set was never persisted, and a
+  deleted default came back when the cascade was rebuilt. A whole-map write
+  is opaque (keys the lower store gains beneath it later stay hidden), a
+  deep write is transparent (they show), and a write through an atomic
+  lower value (an array element) copies that value into the layer first.
+  Lower links whose target the layer touches are inlined in merged
+  listings. `Layer::apply` squashes a layer onto a snapshot,
+  `Layer::write_to` commits it into a store, and `Cascade::revert` drops
+  the layer's edits beneath a path. The detached impls over a
+  `DetachedShared` fallback are gone; wrap the cascade in `Shared` for
+  detached access (`DetachedShared` itself stays).
+
+  ```rust
+  // 0.5.0: writes went to a primary store; deletes lived in memory only.
+  let mut config = Cascade::new(MemoryStore::new(), defaults);
+  config.write(&path!("font"), Record::parsed(Value::Null))?;
+  let (overrides, defaults) = config.into_inner();
+
+  // Now: the layer holds sets and deletes, and persists.
+  let mut config = Cascade::new(defaults);
+  config.write(&path!("font"), Record::parsed(Value::Null))?;
+  let saved = serde_json::to_string(config.layer())?;
+  let (_layer, defaults) = config.into_parts();
+  let config = Cascade::with_layer(defaults, serde_json::from_str(&saved)?);
+  ```
+
+  A primary store holding existing overrides migrates by writing each of
+  its leaf values through the new cascade at its path; writing a whole map
+  would be opaque and hide the defaults beneath it.
+
 ## Unreleased (0.5.0)
 
 0.5 is a breaking release guided by the
@@ -773,17 +815,6 @@ change observable behaviour.
   trie shared with detached operations; the fallback is assumed immutable.
   The sync `Writer` impl for `Cascade<A, B>` requires `A: Store` and
   `B: Reader` (was `A: Writer`, `B: Send + Sync`).
-- **Breaking — `Cascade` merges maps.** Where both layers hold a map at the
-  read path, the read is the fallback's map (less hidden paths) overlaid
-  key by key by the primary's, recursively, and `read_children` /
-  `read_children_page` list the merged names, so a deep write no longer
-  drops the fallback's siblings from their parent's listing. Elsewhere
-  (scalars, arrays, links, a primary map over a fallback array) the primary
-  still wins whole. Detached writes now probe the fallback and record a
-  tombstone only where it has data, so the `DetachedWriter` impl requires
-  `Cascade<A, DetachedShared<B>>` with `B: DetachedReader` (was any
-  `B: Send`); a tombstone also absorbs the array-element tombstones beneath
-  a deleted array tail.
 - **Breaking —** `Reference::from_value` accepts only the canonical link
   shape (a map of exactly `path` and an optional well-formed `type`); data
   that merely carries a `path` field is no longer a Reference. `Reference`

@@ -5,7 +5,8 @@ use std::sync::{
 };
 use structfs_core_store::{
     path, Cascade, CodecErrorKind, DetachedFuture, DetachedReader, DetachedShared, DetachedWriter,
-    Error, Format, Masked, Path, PathPattern, ReadOnly, Record, Rooted, Value,
+    Error, Format, Masked, MemoryStore, Path, PathPattern, ReadOnly, Reader, Record, Rooted,
+    Shared, Value, Writer,
 };
 use structfs_serde_store::{DetachedTypedReader, DetachedTypedWriter, JsonCodec};
 
@@ -104,23 +105,63 @@ fn probe(result: Result<Option<Record>, Error>) -> Probe {
         escape: false,
     }
 }
+/// A sync lower store counting its reads, which fail when `fail` is set.
+struct Counted {
+    reads: Arc<AtomicUsize>,
+    inner: MemoryStore,
+    fail: bool,
+}
+impl Reader for Counted {
+    fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail {
+            return Err(Error::permission_denied("lower"));
+        }
+        self.inner.read(from)
+    }
+}
+
 #[tokio::test]
-async fn cascade_only_constructs_fallback_after_primary_miss() {
-    for primary_result in [
-        Ok(None),
-        Ok(Some(Record::parsed(Value::Null))),
-        Err(Error::permission_denied("primary")),
+async fn detached_cascade_reads_its_lower_store_only_when_polled_and_uncovered() {
+    // (the lower store holds `key`, its reads fail, the layer covers `key`)
+    for (holds, fail, covered) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
     ] {
-        let fallback = probe(Ok(Some(Record::parsed(Value::from(42i64)))));
-        let count = fallback.reads.clone();
-        let miss = matches!(&primary_result, Ok(None));
-        let failure = primary_result.is_err();
-        let mut cascade = Cascade::new(probe(primary_result), DetachedShared::new(fallback));
-        let operation = cascade.read_detached(&path!("key"));
-        assert_eq!(count.load(Ordering::SeqCst), 0);
-        drop(cascade);
-        assert_eq!(operation.await.is_err(), failure);
-        assert_eq!(count.load(Ordering::SeqCst), usize::from(miss));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut inner = MemoryStore::new();
+        if holds {
+            inner
+                .write(&path!("key"), Record::parsed(Value::from(42i64)))
+                .unwrap();
+        }
+        let mut cascade = Cascade::new(Counted {
+            reads: reads.clone(),
+            inner,
+            fail,
+        });
+        let failure = fail;
+        if covered {
+            cascade
+                .write(&path!("key"), Record::parsed(Value::from(7i64)))
+                .unwrap();
+        }
+        reads.store(0, Ordering::SeqCst);
+        // A cascade is detached through `Shared`: constructing the read
+        // starts nothing, and the future keeps the cascade alive.
+        let mut shared = Shared::new(cascade);
+        let operation = shared.read_detached(&path!("key"));
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        drop(shared);
+        let read = operation.await;
+        assert_eq!(read.is_err(), failure);
+        // The layer answers a covered path without asking the lower store.
+        assert_eq!(reads.load(Ordering::SeqCst), usize::from(!covered));
+        if covered {
+            assert_eq!(read.unwrap().unwrap().as_value(), Some(&Value::from(7i64)));
+        }
     }
 }
 #[tokio::test]

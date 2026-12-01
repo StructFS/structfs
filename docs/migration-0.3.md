@@ -40,6 +40,12 @@ second.await?;
 # }
 ```
 
+This example uses the 0.3 API and no longer compiles: `Cascade` is now an
+overlay mount, `Cascade::new(lower)` over a never-written lower store with a
+persistable layer of edits, and is made detached with
+`Shared::new(cascade)` (see the CHANGELOG's *Unreleased* section). The
+paragraph below describes the 0.3 behaviour.
+
 `DetachedShared` locks only while constructing an operation. A Cascade starts
 its fallback only after a primary `Ok(None)`; errors propagate and hits do not
 consult fallback. Sharing retains the same fallback after the wrapper is dropped.

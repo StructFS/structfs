@@ -257,14 +257,6 @@ name whose address would be `meta` or `search`);
   an element of the shown array other than the last is `Conflict`. The sync
   `Writer` impl needs `Cascade<A, B>` with `A: Store` and `B: Reader` (0.4:
   `A: Writer`, `B: Send + Sync`).
-- `Cascade` merges maps: where both layers hold a map at `p`, `read(p)` is
-  the fallback's map (less hidden paths) overlaid per key by the primary's,
-  recursively, and listings agree; in 0.4 the primary's map won whole, so a
-  deep write hid the fallback's sibling keys. Code that wanted the old
-  replacement should write the whole map. The `DetachedWriter` impl needs a
-  `DetachedShared` fallback (`Cascade<A, DetachedShared<B>>`,
-  `B: DetachedReader`), which it probes after the write so tombstones are
-  recorded only where the fallback has data.
 - `Reference::from_value` returns `None` for maps with entries beside `path`
   and `type` (they are data).
 - `conformance::check_conventions` now also runs

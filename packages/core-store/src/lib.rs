@@ -64,8 +64,9 @@
 //!   redirects) and [`mount_store::MountStore`] (config-driven mounts
 //!   managed through `ctx/mounts`).
 //! - Combinators: [`ReadOnly`] (reject writes), [`Rooted`] (confine to a
-//!   subtree), [`Cascade`] (layer a primary over a fallback, merging maps
-//!   both hold; writes hide the fallback beneath them), [`Masked`] (redact every read that reaches a
+//!   subtree), [`Cascade`] (an overlay mount: a live, never-written lower
+//!   store under a copy-on-write, serialisable [`Layer`] of edits),
+//!   [`Masked`] (redact every read that reaches a
 //!   path matching a [`PathPattern`]), and [`Shared`] (a cloneable
 //!   `Arc<Mutex<_>>` handle). With the `async` feature, `DetachedShared`
 //!   and `SyncToAsync` do the same for detached and async stores.
@@ -111,7 +112,7 @@ pub use bridge::{protocol as bridge_protocol, CoreToLL};
 pub use children::{ChildNames, ChildPage};
 #[cfg(feature = "async")]
 pub use combinators::DetachedShared;
-pub use combinators::{Cascade, Masked, ReadOnly, Rooted, Shared};
+pub use combinators::{Cascade, Layer, LayerNode, Masked, ReadOnly, Rooted, Shared};
 pub use error::{CodecDiagnostic, CodecErrorKind, CodecOperation, Error};
 pub use format::Format;
 pub use lazy_record::LazyRecord;

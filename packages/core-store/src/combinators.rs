@@ -1,9 +1,12 @@
 //! Composable store wrappers: capability restriction, layering, sharing,
 //! path confinement, and redaction.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use crate::{Error, Path, PathPattern, Reader, Record, Store, Value, Writer};
+use crate::{
+    Error, Path, PathComponent, PathPattern, Reader, Record, Reference, Store, Value, Writer,
+};
 
 /// A read-only view of a store: reads pass through, writes are rejected
 /// with a `PermissionDenied` error.
@@ -51,256 +54,182 @@ impl<S: Reader> Writer for ReadOnly<S> {
     }
 }
 
-/// A layered store: reads try the primary first, then fall back to the
-/// secondary; writes always go to the primary.
+/// An overlay mount: a live, never-written lower store under a
+/// copy-on-write [`Layer`] of edits, modelled on overlayfs
+/// (<https://docs.kernel.org/filesystems/overlayfs.html>).
 ///
-/// Where both layers hold a map at `p`, `read(p)` merges them: the
-/// fallback's map (less what writes have hidden) overlaid key by key by the
-/// primary's, recursively wherever both hold a map at a key, so a deep write
-/// such as `cfg/font` leaves the fallback's other `cfg` children listed.
-/// `read_children` and `read_children_page` list the same merged names.
-/// Anywhere else the primary's value wins whole: a scalar, an array, a
-/// link (a `Reference`-shaped map), or a map over a fallback that is not a
-/// map (a primary map over a fallback array included). The fallback is read
-/// beside a primary hit only when the primary's value is a map (listings
-/// probe the fallback's names first); otherwise only on a primary miss.
+/// # The model
 ///
-/// # Writes hide the fallback beneath them
+/// | overlayfs | `Cascade` |
+/// |---|---|
+/// | lowerdir (read-only, live) | `lower: L`, any [`Reader`]; never written |
+/// | upperdir | the [`Layer`], a tree of [`LayerNode`]s the cascade holds |
+/// | a file in the upper layer | [`LayerNode::Set`]: an atomic value (a scalar, an array or a link) |
+/// | whiteout | [`LayerNode::Delete`] |
+/// | a directory in the upper layer, opaque or not | [`LayerNode::Map`] `{ opaque, children }` |
+/// | copy-up | an edit beneath an atomic value the lower store holds (an array element, say) first copies that value into the layer as `Set` |
+/// | several lowerdirs | stacking: a `Cascade`'s lower store can be another `Cascade` |
+/// | a hard link broken by copy-up | a lower link whose target the layer touches is inlined (see *Rules*) |
 ///
-/// After a successful write at `p` (of any value, `Null` included), the
-/// fallback is never consulted at or beneath `p` again: `p`'s subtree is
-/// whatever the primary holds. So writing `Null` deletes — a key the
-/// fallback also has does not reappear — and writing a map replaces the
-/// subtree rather than letting fallback-only children show through. A fallback
-/// read of a parent leaves hidden descendants out of the listing. Because
-/// every write hides its path, `Cascade` is for stores that follow the store
-/// conventions, not action stores whose writes mean something else (an HTTP
-/// broker's request write).
+/// **Reads** walk the layer along the path. A `Delete` at or above it reads
+/// absent; a `Set` at or above it answers with the held value (the rest of
+/// the path navigated with [`Value::get`]); an opaque map at or above it
+/// answers from the layer alone. Otherwise the lower store is read at the
+/// path and the layer's transparent map there, if any, merged in key by key:
+/// its children win, a `Delete` child removes its key, and a transparent
+/// child merges the same way with the lower value of its key. A transparent
+/// map over anything but a map (a scalar, an array, a link, nothing) shows
+/// its own children only. `read_children` and `read_children_page` list the
+/// same names, and pass straight to the lower store where the layer has
+/// nothing.
 ///
-/// The array rule holds for the array the cascade *shows*: a `Null` write to
-/// an element of it other than the last is `Conflict`; deleting the last
-/// hides that element and every later index of the fallback's array.
-/// Writing a *value* at an index of an array only the fallback has goes to
-/// the primary like any write: the primary then holds a map with that
-/// numeric key, and since a primary map over a fallback array wins whole,
-/// that map replaces the fallback's array in reads (rewrite the whole array
-/// to edit it in place).
+/// **Writes** edit the layer and nothing else, with [`MemoryStore`]'s
+/// conventions:
 ///
-/// The fallback is assumed **immutable** for the cascade's lifetime (the
-/// defaults it layers over). Tombstones are recorded only where the fallback
-/// has data at write time, so a path that gains data in a live fallback
-/// later may show through where an earlier write meant to hide it.
+/// - `Null` records a `Delete` at the path, whether or not the lower store
+///   has anything there (beneath an opaque map it removes the child). Like
+///   any delete, one beneath something absent changes nothing.
+/// - A map (not a link) becomes an opaque map: it replaces the subtree, and
+///   keys the lower store gains beneath it later stay hidden. Any other
+///   value becomes a `Set`.
+/// - Missing intermediates become transparent maps, so keys the lower store
+///   has or gains beside a deep write show through. An intermediate that was
+///   deleted becomes an opaque map, so the deleted subtree does not come
+///   back.
+/// - A write that passes through an atomic value (a scalar, an array or a
+///   link at or above the path) copies the value the cascade shows into the
+///   layer as `Set` and edits the copy with the same [`Value`] path methods
+///   `MemoryStore` uses, so the array rule holds (a `Null` on an element
+///   other than the last is `Conflict`). The copy no longer follows the
+///   lower store. A `Set` already in the layer is edited the same way.
 ///
-/// The hidden set ("tombstones") lives in memory for the `Cascade`'s lifetime
-/// (shared by its detached operations) and is not persisted. It is a trie, so
-/// every check costs the path's depth; a write records a tombstone only when
-/// the fallback has something at or beneath the path and no tombstone above
-/// already hides it, and a new tombstone absorbs the ones beneath it, so the
-/// set never holds more entries than the fallback has distinct nodes that
-/// writes hid. Detached writes cannot probe the fallback before they start:
-/// once the primary write succeeds they read the fallback at the written
-/// path (a whole read, since detached stores have no names-only verb) and
-/// record a tombstone for exactly that path if it has something, without
-/// the array `Conflict` check (a detached `Null` at an inner fallback array
-/// element truncates the listed array there; later elements stay readable at
-/// their own paths but are not listed).
+/// The lower store is read only to decide those cases, before the layer
+/// changes; the edit itself cannot fail. A transparent map asserts its own
+/// presence: it reads as a map (possibly empty) even where the lower store
+/// has nothing. Edits that leave a transparent map empty remove it.
 ///
-/// With the `async` feature, detached reads and writes require a
-/// `DetachedShared` fallback: `Cascade::new(primary, DetachedShared::new(fallback))`.
-/// This retains access to the same fallback until a primary miss (or a
-/// primary map to merge, or a finished write), without starting it
-/// speculatively.
-/// Errors from the primary propagate without consulting the fallback.
+/// # Uses
 ///
-/// This is layering (like an overlay filesystem), distinct from
-/// `OverlayStore`, which *routes* by path prefix. Typical use: runtime
-/// overrides cascading over immutable defaults.
-pub struct Cascade<A, B> {
-    primary: A,
-    fallback: B,
-    hidden: Tombstones,
+/// 1. **Defaults under overrides.** A live defaults store (system config, a
+///    shipped catalogue) sits under the user's overrides. A change to the
+///    defaults shows through wherever the user has not overridden, and the
+///    overrides *and deletes* survive a restart: persist [`layer`](Self::layer)
+///    (it is serde-serialisable) and restore it with
+///    [`with_layer`](Self::with_layer).
+/// 2. **Sandbox / fork.** Many copy-on-write views over one shared base (a
+///    [`Shared`] handle, say). A view's edits never touch the base; drop the
+///    view to throw it away, or commit it with [`Layer::write_to`].
+/// 3. **Tiers.** system < org < user, built by stacking:
+///    `Cascade::new(Cascade::new(system))` is org over system, and the user
+///    tier is a third `Cascade` over that. The middle tier is edited through
+///    [`lower_mut`](Self::lower_mut).
+///
+/// ```
+/// use structfs_core_store::{path, Cascade, Layer, MemoryStore, Reader, Record, Value, Writer};
+///
+/// let mut defaults = MemoryStore::new();
+/// defaults.write(&path!("theme"), Record::parsed(Value::from("dark")))?;
+/// defaults.write(&path!("font"), Record::parsed(Value::from("mono")))?;
+///
+/// let mut config = Cascade::new(defaults);
+/// config.write(&path!("theme"), Record::parsed(Value::from("light")))?;
+/// config.write(&path!("font"), Record::parsed(Value::Null))?;
+///
+/// // Persist the layer anywhere serde reaches, then restore it.
+/// let saved = serde_json::to_string(config.layer()).unwrap();
+/// let (_, defaults) = config.into_parts();
+/// let layer: Layer = serde_json::from_str(&saved).unwrap();
+/// let mut config = Cascade::with_layer(defaults, layer);
+///
+/// let read = |c: &mut Cascade<MemoryStore>, p| c.read(&p).unwrap().map(|r| r.as_value().unwrap().clone());
+/// assert_eq!(read(&mut config, path!("theme")), Some(Value::from("light")));
+/// assert_eq!(read(&mut config, path!("font")), None); // the delete persisted
+///
+/// // The defaults are live: new keys show through.
+/// config.lower_mut().write(&path!("size"), Record::parsed(Value::from(12i64)))?;
+/// assert_eq!(read(&mut config, path!("size")), Some(Value::from(12i64)));
+/// # Ok::<(), structfs_core_store::Error>(())
+/// ```
+///
+/// # API
+///
+/// [`new`](Self::new) starts with an empty layer, [`with_layer`](Self::with_layer)
+/// restores one; [`layer`](Self::layer), [`lower`](Self::lower),
+/// [`lower_mut`](Self::lower_mut) and [`into_parts`](Self::into_parts)
+/// expose the parts; [`revert`](Self::revert) drops the layer's edits at and
+/// beneath a path. On the layer, [`Layer::apply`] squashes it onto a
+/// snapshot of the lower store's root and [`Layer::write_to`] commits it into
+/// a store. For detached (async) access, wrap the cascade in [`Shared`]:
+/// `Shared::new(cascade)` implements `DetachedReader`/`DetachedWriter`.
+///
+/// # Rules
+///
+/// - **Data, not actions.** A cascade layers data. Its lower store is never
+///   written, so an action path beneath it (an HTTP broker's request write,
+///   `sys/fs/open`) silently records its write in the layer instead of
+///   acting. Put action stores beside a cascade (an `OverlayStore` mount),
+///   not under it.
+/// - **Links are inlined where the layer touches their target.** A lower
+///   listing that abbreviates its child `p/k` with a link `{path: q}`
+///   asserts `read(p/k) == read(q)` (a [`Reference`]'s path is relative to
+///   the root of the store that minted it, taken here to be the lower
+///   store). Once the layer has a node at, above or beneath `q`, that no
+///   longer holds in the merged view, so the merged listing carries the
+///   lower value of `p/k` in the link's place, the way copy-up breaks a hard
+///   link. The check is a lookup in the layer; the lower value is read only
+///   when it hits. Links are not followed: `read(p/k)` still reads the lower
+///   store at `p/k`.
+/// - **Whiteouts are unconditional.** A `Null` write records a `Delete`
+///   without asking the lower store whether it has anything there, so "the
+///   user deleted this" keeps holding when the lower store gains the path
+///   later.
+/// - Errors from the lower store propagate, `NoRoute` included. A raw
+///   record the layer must merge into or edit is `UnsupportedFormat`; one it
+///   does not touch passes through unchanged (its links are not inlined).
+/// - If the lower store turns a node the layer merges into (a transparent
+///   map) into something other than a map, the cascade shows the layer's
+///   children there and nothing of the lower store beneath it.
+pub struct Cascade<L> {
+    lower: L,
+    layer: Layer,
 }
 
-/// What a [`Cascade`] hides of its fallback at one node.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Hidden {
-    /// The node and everything beneath it.
-    all: bool,
-    /// The node is an array whose elements from this index on are hidden
-    /// (its last elements were deleted).
-    from_index: Option<usize>,
+/// The copy-on-write upper layer of a [`Cascade`]: its sets, deletes and
+/// opaque or transparent maps, keyed by raw map keys (not encoded path
+/// components).
+///
+/// An empty layer reads as its lower store. A layer is plain data:
+/// `Clone`, comparable, and serde-serialisable, so a caller can persist it
+/// anywhere (`write_typed` into a `BackedStore`, a JSON file) and restore it
+/// with [`Cascade::with_layer`].
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Layer {
+    root: Option<LayerNode>,
 }
 
-/// One hidden part of a fallback subtree, relative to the read path.
-enum Hide {
-    /// A node (never the read path itself).
-    Node(Path),
-    /// The elements of the array at the path from this index on.
-    From(Path, usize),
+/// One node of a [`Layer`].
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerNode {
+    /// An atomic value (a scalar, an array or a link, never a mergeable
+    /// map): the path reads as this value, and beneath it as its parts.
+    Set(Value),
+    /// A whiteout: absent at and beneath the path, whatever the lower store
+    /// holds.
+    Delete,
+    /// A map. An opaque map answers alone, from its children (the result of
+    /// writing a whole map); a transparent one merges its children over the
+    /// lower store's map at its path (the result of deeper writes).
+    Map {
+        /// Whether the lower store is hidden beneath this map.
+        opaque: bool,
+        /// The children, keyed by raw map key.
+        children: BTreeMap<String, LayerNode>,
+    },
 }
 
-/// The parts of a [`Cascade`]'s fallback it no longer reads, in a trie so
-/// every check costs the path's depth. A tombstone subsumes the ones beneath
-/// it, and is recorded only where the fallback has something to hide.
-#[derive(Clone, Default)]
-struct Tombstones(Arc<Mutex<crate::PathTrie<Hidden>>>);
-
-impl Tombstones {
-    fn lock(&self) -> std::sync::MutexGuard<'_, crate::PathTrie<Hidden>> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    /// Hide the fallback at and beneath `path`.
-    fn hide(&self, path: &Path) {
-        if self.covers(path) {
-            return;
-        }
-        let mut trie = self.lock();
-        trie.remove_subtree(path);
-        trie.insert(
-            path,
-            Hidden {
-                all: true,
-                from_index: None,
-            },
-        );
-    }
-
-    /// Hide the elements of the array at `array` from `index` on.
-    fn hide_from(&self, array: &Path, index: usize) {
-        if self.covers(&array.child(index)) {
-            return;
-        }
-        let mut trie = self.lock();
-        let from = match trie.get_mut(array) {
-            Some(hidden) => {
-                let from = hidden.from_index.map_or(index, |n| n.min(index));
-                hidden.from_index = Some(from);
-                from
-            }
-            None => {
-                trie.insert(
-                    array,
-                    Hidden {
-                        all: false,
-                        from_index: Some(index),
-                    },
-                );
-                index
-            }
-        };
-        // Tombstones on the elements it now hides are redundant.
-        let covered: Vec<usize> = trie
-            .get_subtrie(array)
-            .into_iter()
-            .flat_map(|node| node.children())
-            .filter_map(|(name, _)| crate::PathComponent::index_of(name))
-            .filter(|&i| i >= from)
-            .collect();
-        for i in covered {
-            trie.remove_subtree(&array.child(i));
-        }
-    }
-
-    /// Whether `path` is hidden: at or beneath a hidden node, or at or
-    /// beneath a hidden array element.
-    fn covers(&self, path: &Path) -> bool {
-        let trie = self.lock();
-        let mut node = &*trie;
-        for k in 0..=path.len() {
-            if let Some(hidden) = node.value() {
-                if hidden.all {
-                    return true;
-                }
-                let element = (k < path.len())
-                    .then(|| crate::PathComponent::index_of(&path[k]))
-                    .flatten();
-                if let (Some(from), Some(i)) = (hidden.from_index, element) {
-                    if i >= from {
-                        return true;
-                    }
-                }
-            }
-            if k == path.len() {
-                break;
-            }
-            match node.child(&path[k]) {
-                Some(child) => node = child,
-                None => return false,
-            }
-        }
-        false
-    }
-
-    /// The hidden parts at and strictly beneath `path`, relative to it.
-    fn below(&self, path: &Path) -> Vec<Hide> {
-        let trie = self.lock();
-        let Some(node) = trie.get_subtrie(path) else {
-            return Vec::new();
-        };
-        let mut hides = Vec::new();
-        for (relative, hidden) in node.iter() {
-            if hidden.all && !relative.is_empty() {
-                hides.push(Hide::Node(relative.clone()));
-            }
-            if let Some(from) = hidden.from_index {
-                hides.push(Hide::From(relative, from));
-            }
-        }
-        hides
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.lock().len()
-    }
-}
-
-/// `record` (a fallback read at some path) with the `hidden` parts removed.
-/// A raw record with hidden parts cannot be edited, so it is
-/// `UnsupportedFormat`.
-fn without_hidden(record: Option<Record>, hidden: &[Hide]) -> Result<Option<Record>, Error> {
-    if hidden.is_empty() {
-        return Ok(record);
-    }
-    let Some(record) = record else {
-        return Ok(None);
-    };
-    let mut value = match record {
-        Record::Parsed(value) => value,
-        raw => return Err(Error::UnsupportedFormat(raw.format())),
-    };
-    for hide in hidden {
-        match hide {
-            Hide::Node(path) => {
-                let n = path.len() - 1;
-                match value.get_mut(&path.slice(0, n)) {
-                    Some(Value::Map(map)) => {
-                        if let Some(key) = crate::PathComponent::key_of(&path[n]) {
-                            map.remove(key.as_ref());
-                        }
-                    }
-                    Some(Value::Array(items)) => {
-                        if let Some(index) = crate::PathComponent::index_of(&path[n]) {
-                            items.truncate(index);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Hide::From(path, from) => {
-                if let Some(Value::Array(items)) = value.get_mut(path) {
-                    items.truncate(*from);
-                }
-            }
-        }
-    }
-    Ok(Some(Record::Parsed(value)))
-}
-
-type Entries = std::collections::BTreeMap<String, Value>;
+type Entries = BTreeMap<String, Value>;
+type Children = BTreeMap<String, LayerNode>;
 
 /// Whether `map` is a map a [`Cascade`] merges: data, not a link (a map of
 /// only a string `path` and optional `type`, read as a whole).
@@ -309,98 +238,609 @@ fn mergeable(map: &Entries) -> bool {
         && map.keys().all(|k| k == "path" || k == "type"))
 }
 
-/// Whether a primary read at a path may merge with the fallback's.
-fn merges(record: &Record) -> bool {
-    matches!(record, Record::Parsed(Value::Map(map)) if mergeable(map))
+/// Whether `value` is a link-shaped map.
+fn is_link(value: &Value) -> bool {
+    matches!(value, Value::Map(map) if !mergeable(map))
 }
 
-/// The fallback's entries overlaid by the primary's, key by key; where both
-/// hold a mergeable map at a key the two merge the same way, and otherwise
-/// the primary's value wins whole.
-fn overlay(mut under: Entries, over: Entries) -> Entries {
-    for (key, value) in over {
-        let merged = match (under.remove(&key), value) {
-            (Some(Value::Map(u)), Value::Map(o)) if mergeable(&u) && mergeable(&o) => {
-                Value::Map(overlay(u, o))
+/// Whether `component` could name a child of something other than a map:
+/// an array element (an index) or a link's field (`path`, `type`).
+fn may_address_non_map(component: &str) -> bool {
+    PathComponent::index_of(component).is_some() || component == "path" || component == "type"
+}
+
+fn not_a_key(component: &str) -> Error {
+    Error::invalid_argument(format!(
+        "'{component}' is not the PathComponent::encode spelling of any key"
+    ))
+}
+
+/// A read's value, or `UnsupportedFormat` for a raw record.
+fn parsed(record: Option<Record>) -> Result<Option<Value>, Error> {
+    match record {
+        None => Ok(None),
+        Some(Record::Parsed(value)) => Ok(Some(value)),
+        Some(raw) => Err(Error::UnsupportedFormat(raw.format())),
+    }
+}
+
+/// What a store holds at a path, as far as a layer edit cares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Missing,
+    /// A mergeable map.
+    Map,
+    /// A scalar, an array or a link.
+    Atomic,
+}
+
+/// What `store` holds at `at`. A listing with a name that only a map can
+/// have settles it without reading the value. A `Null` root counts as
+/// missing, as `MemoryStore` treats it for writes beneath it.
+fn kind_of<R: Reader + ?Sized>(store: &mut R, at: &Path) -> Result<Kind, Error> {
+    let Some(names) = store.read_children(at)? else {
+        return Ok(Kind::Missing);
+    };
+    if names.iter().any(|name| !may_address_non_map(name)) {
+        return Ok(Kind::Map);
+    }
+    Ok(match parsed(store.read(at)?)? {
+        None => Kind::Missing,
+        Some(Value::Map(map)) if mergeable(&map) => Kind::Map,
+        Some(Value::Null) if at.is_empty() => Kind::Missing,
+        Some(_) => Kind::Atomic,
+    })
+}
+
+impl LayerNode {
+    fn transparent() -> Self {
+        LayerNode::Map {
+            opaque: false,
+            children: Children::new(),
+        }
+    }
+
+    /// The node a written value becomes: an opaque map for a mergeable map,
+    /// a `Set` for anything else.
+    fn from_value(value: Value) -> Self {
+        match value {
+            Value::Map(map) if mergeable(&map) => LayerNode::Map {
+                opaque: true,
+                children: map
+                    .into_iter()
+                    .map(|(key, value)| (key, LayerNode::from_value(value)))
+                    .collect(),
+            },
+            value => LayerNode::Set(value),
+        }
+    }
+
+    /// The value this node shows on its own, with nothing beneath it.
+    fn materialize(&self) -> Option<Value> {
+        match self {
+            LayerNode::Set(value) => Some(value.clone()),
+            LayerNode::Delete => None,
+            LayerNode::Map { children, .. } => Some(Value::Map(
+                children
+                    .iter()
+                    .filter_map(|(key, child)| Some((key.clone(), child.materialize()?)))
+                    .collect(),
+            )),
+        }
+    }
+
+    /// `rest` beneath a node that answers alone.
+    fn get_alone(&self, rest: &Path) -> Option<Value> {
+        let mut node = self;
+        for (depth, component) in rest.iter().enumerate() {
+            match node {
+                LayerNode::Set(value) => return value.get(&rest.slice(depth, rest.len())).cloned(),
+                LayerNode::Delete => return None,
+                LayerNode::Map { children, .. } => {
+                    node = children.get(PathComponent::key_of(component)?.as_ref())?
+                }
             }
-            (_, value) => value,
+        }
+        node.materialize()
+    }
+
+    /// This node squashed onto `lower`, the lower store's value at its path.
+    fn apply(&self, lower: Option<Value>) -> Option<Value> {
+        let LayerNode::Map {
+            opaque: false,
+            children,
+        } = self
+        else {
+            return self.materialize();
         };
-        under.insert(key, merged);
-    }
-    under
-}
-
-/// A primary read `over` layered on the (already filtered) fallback read
-/// `under` at the same path.
-fn layer(under: Option<Record>, over: Record) -> Record {
-    match (under, over) {
-        (Some(Record::Parsed(Value::Map(u))), Record::Parsed(Value::Map(o)))
-            if mergeable(&u) && mergeable(&o) =>
-        {
-            Record::Parsed(Value::Map(overlay(u, o)))
-        }
-        (_, over) => over,
-    }
-}
-
-impl<A, B> Cascade<A, B> {
-    /// Layer `primary` over `fallback`.
-    pub fn new(primary: A, fallback: B) -> Self {
-        Self {
-            primary,
-            fallback,
-            hidden: Tombstones::default(),
-        }
-    }
-
-    /// Unwrap, returning `(primary, fallback)`. The record of which fallback
-    /// paths writes have hidden is dropped.
-    pub fn into_inner(self) -> (A, B) {
-        (self.primary, self.fallback)
-    }
-}
-
-impl<A: Reader, B: Reader> Reader for Cascade<A, B> {
-    fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        if let Some(record) = self.primary.read(from)? {
-            if !merges(&record) || self.hidden.covers(from) {
-                return Ok(Some(record));
+        let mut entries = match lower {
+            Some(Value::Map(map)) if mergeable(&map) => map,
+            _ => Entries::new(),
+        };
+        for (key, child) in children {
+            let under = entries.remove(key);
+            if let Some(shown) = child.apply(under) {
+                entries.insert(key.clone(), shown);
             }
-            let hidden = self.hidden.below(from);
-            let under = without_hidden(self.fallback.read(from)?, &hidden)?;
-            return Ok(Some(layer(under, record)));
         }
-        if self.hidden.covers(from) {
-            return Ok(None);
+        Some(Value::Map(entries))
+    }
+
+    fn write_to<W: Store + ?Sized>(&self, store: &mut W, at: &Path) -> Result<(), Error> {
+        match self {
+            LayerNode::Map {
+                opaque: false,
+                children,
+            } if kind_of(store, at)? == Kind::Map => {
+                for (key, child) in children {
+                    child.write_to(store, &at.child(PathComponent::encode(key)))?;
+                }
+            }
+            node => {
+                let value = node.materialize().unwrap_or(Value::Null);
+                store.write(at, Record::parsed(value))?;
+            }
         }
-        let hidden = self.hidden.below(from);
-        without_hidden(self.fallback.read(from)?, &hidden)
+        Ok(())
+    }
+
+    fn is_empty_transparent(&self) -> bool {
+        matches!(self, LayerNode::Map { opaque: false, children } if children.is_empty())
+    }
+}
+
+impl Layer {
+    /// An empty layer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether the layer holds no edits (its cascade reads as its lower
+    /// store).
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
+    /// The node at the root, if the layer holds edits.
+    pub fn root(&self) -> Option<&LayerNode> {
+        self.root.as_ref()
+    }
+
+    /// The layer squashed onto `lower`, a snapshot of the lower store's
+    /// root: what the cascade's root reads as over a lower store holding
+    /// that snapshot. Links in the snapshot are data here.
+    pub fn apply(&self, lower: Option<Value>) -> Option<Value> {
+        match &self.root {
+            None => lower,
+            Some(node) => node.apply(lower),
+        }
+    }
+
+    /// Commit the layer into `store`, so that `store` reads as a cascade of
+    /// this layer over it did: a `Set` is written, a `Delete` writes `Null`,
+    /// an opaque map writes the map it shows, and a transparent map recurses
+    /// into its children where `store` holds a map (elsewhere it writes the
+    /// map it shows, as the cascade reads it). `store` is read only to
+    /// decide that. Stops at the first failed write, leaving the earlier
+    /// ones in place.
+    pub fn write_to<W: Store + ?Sized>(&self, store: &mut W) -> Result<(), Error> {
+        match &self.root {
+            None => Ok(()),
+            Some(node) => node.write_to(store, &crate::path!("")),
+        }
+    }
+
+    /// Whether the layer has a node at, above (other than a transparent
+    /// map) or beneath `target`, so the cascade's read of `target` may
+    /// differ from the lower store's.
+    fn touches(&self, target: &Path) -> bool {
+        let Some(mut node) = self.root.as_ref() else {
+            return false;
+        };
+        for component in target.iter() {
+            let LayerNode::Map {
+                opaque: false,
+                children,
+            } = node
+            else {
+                return true;
+            };
+            match PathComponent::key_of(component).and_then(|key| children.get(key.as_ref())) {
+                Some(child) => node = child,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// Install `node` at `at`, creating transparent maps for missing
+    /// intermediates. Planned edits only pass through maps.
+    fn put(&mut self, at: &Path, node: LayerNode) {
+        if at.is_empty() {
+            self.root = Some(node);
+            return;
+        }
+        let root = self.root.get_or_insert_with(LayerNode::transparent);
+        put_beneath(root, at, 0, node);
+    }
+
+    /// Remove the node at `at` and any transparent maps that leaves empty.
+    /// Descends only through maps.
+    fn remove(&mut self, at: &Path) -> bool {
+        if at.is_empty() {
+            return self.root.take().is_some();
+        }
+        let Some(root) = self.root.as_mut() else {
+            return false;
+        };
+        let removed = remove_beneath(root, at, 0);
+        if root.is_empty_transparent() {
+            self.root = None;
+        }
+        removed
+    }
+}
+
+fn put_beneath(parent: &mut LayerNode, at: &Path, depth: usize, node: LayerNode) {
+    if !matches!(parent, LayerNode::Map { .. }) {
+        *parent = LayerNode::transparent();
+    }
+    let LayerNode::Map { children, .. } = parent else {
+        return;
+    };
+    let component = &at[depth];
+    let key = PathComponent::key_of(component)
+        .map_or_else(|| component.to_string(), std::borrow::Cow::into_owned);
+    if depth + 1 == at.len() {
+        children.insert(key, node);
+        return;
+    }
+    let child = children.entry(key).or_insert_with(LayerNode::transparent);
+    put_beneath(child, at, depth + 1, node);
+}
+
+fn remove_beneath(parent: &mut LayerNode, at: &Path, depth: usize) -> bool {
+    let LayerNode::Map { children, .. } = parent else {
+        return false;
+    };
+    let Some(key) = PathComponent::key_of(&at[depth]) else {
+        return false;
+    };
+    if depth + 1 == at.len() {
+        return children.remove(key.as_ref()).is_some();
+    }
+    let Some(child) = children.get_mut(key.as_ref()) else {
+        return false;
+    };
+    let removed = remove_beneath(child, at, depth + 1);
+    if child.is_empty_transparent() {
+        children.remove(key.as_ref());
+    }
+    removed
+}
+
+/// Where a path meets a [`Layer`].
+enum Meet<'a> {
+    /// A node that answers alone (a `Set`, a `Delete` or an opaque map) at
+    /// this depth, at or above the path.
+    Alone(usize, &'a LayerNode),
+    /// A transparent map at the path itself.
+    Merge(&'a Children),
+    /// No node at this depth (at or above the path); every node above it is
+    /// a transparent map.
+    Below(usize),
+}
+
+/// Walk `layer` along `path`. The flag is set when a transparent map on the
+/// way stands over a lower node that is not a map, while the path goes on
+/// through a name such a node could have (an index, `path`, `type`): the
+/// lower store then shows nothing beneath it.
+fn meet<'a, L: Reader + ?Sized>(
+    layer: &'a Layer,
+    lower: &mut L,
+    path: &Path,
+) -> Result<(Meet<'a>, bool), Error> {
+    let mut cut = false;
+    let Some(mut node) = layer.root.as_ref() else {
+        return Ok((Meet::Below(0), cut));
+    };
+    let mut depth = 0;
+    loop {
+        let LayerNode::Map {
+            opaque: false,
+            children,
+        } = node
+        else {
+            return Ok((Meet::Alone(depth, node), cut));
+        };
+        if depth == path.len() {
+            return Ok((Meet::Merge(children), cut));
+        }
+        let component = &path[depth];
+        if !cut
+            && may_address_non_map(component)
+            && kind_of(lower, &path.slice(0, depth))? != Kind::Map
+        {
+            cut = true;
+        }
+        match PathComponent::key_of(component).and_then(|key| children.get(key.as_ref())) {
+            Some(child) => node = child,
+            None => return Ok((Meet::Below(depth + 1), cut)),
+        }
+        depth += 1;
+    }
+}
+
+fn has_link(value: &Value) -> bool {
+    match value {
+        Value::Map(map) => !mergeable(map) || map.values().any(has_link),
+        Value::Array(items) => items.iter().any(has_link),
+        _ => false,
+    }
+}
+
+/// Inline the links beneath `value`, the lower store's value at `at`, whose
+/// targets the layer touches.
+fn inline_beneath<L: Reader + ?Sized>(
+    lower: &mut L,
+    layer: &Layer,
+    value: &mut Value,
+    at: &Path,
+) -> Result<(), Error> {
+    match value {
+        Value::Map(map) if mergeable(map) => {
+            for (key, child) in map.iter_mut() {
+                if has_link(child) {
+                    inline_at(lower, layer, child, &at.child(PathComponent::encode(key)))?;
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter_mut().enumerate() {
+                if has_link(child) {
+                    inline_at(lower, layer, child, &at.child(index))?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// `value`, the lower store's listing of its child at `at`: a link whose
+/// target the layer touches becomes the lower store's own read of `at`.
+fn inline_at<L: Reader + ?Sized>(
+    lower: &mut L,
+    layer: &Layer,
+    value: &mut Value,
+    at: &Path,
+) -> Result<(), Error> {
+    if is_link(value) {
+        let touched = Reference::from_value(value)
+            .and_then(|link| Path::parse(&link.path).ok())
+            .is_some_and(|target| layer.touches(&target));
+        if !touched {
+            return Ok(());
+        }
+        match parsed(lower.read(at)?)? {
+            Some(served) if !is_link(&served) => *value = served,
+            _ => return Ok(()),
+        }
+    }
+    inline_beneath(lower, layer, value, at)
+}
+
+/// The layer's transparent map `children` at `at`, merged over `under`, the
+/// lower store's value there.
+fn merge<L: Reader + ?Sized>(
+    lower: &mut L,
+    layer: &Layer,
+    children: &Children,
+    under: Option<Value>,
+    at: &Path,
+) -> Result<Value, Error> {
+    let mut entries = match under {
+        Some(Value::Map(map)) if mergeable(&map) => map,
+        _ => Entries::new(),
+    };
+    for (key, value) in entries.iter_mut() {
+        if !children.contains_key(key) && has_link(value) {
+            inline_at(lower, layer, value, &at.child(PathComponent::encode(key)))?;
+        }
+    }
+    for (key, child) in children {
+        let under = entries.remove(key);
+        let shown = match child {
+            LayerNode::Map {
+                opaque: false,
+                children: beneath,
+            } => {
+                let child_at = at.child(PathComponent::encode(key));
+                // A listing's link abbreviates the child: merge into the
+                // child itself.
+                let under = match under {
+                    Some(link) if is_link(&link) => parsed(lower.read(&child_at)?)?,
+                    under => under,
+                };
+                Some(merge(lower, layer, beneath, under, &child_at)?)
+            }
+            alone => alone.materialize(),
+        };
+        if let Some(shown) = shown {
+            entries.insert(key.clone(), shown);
+        }
+    }
+    Ok(Value::Map(entries))
+}
+
+/// A planned layer edit; applying one cannot fail.
+enum Edit {
+    Keep,
+    Put(Path, LayerNode),
+    Remove(Path),
+}
+
+/// The write of `value` at `to`, where the layer's node (or the lack of
+/// one) at `to` is what the write replaces.
+fn land(to: &Path, value: Value) -> Edit {
+    if value.is_null() {
+        Edit::Put(to.clone(), LayerNode::Delete)
+    } else {
+        Edit::Put(to.clone(), LayerNode::from_value(value))
+    }
+}
+
+/// The write of `value` at `to` beneath an absent node at `depth`.
+fn fill(to: &Path, depth: usize, value: Value) -> Result<Edit, Error> {
+    if value.is_null() {
+        return Ok(Edit::Keep);
+    }
+    let mut fresh = Value::map();
+    fresh.set(&to.slice(depth, to.len()), value)?;
+    Ok(Edit::Put(to.slice(0, depth), LayerNode::from_value(fresh)))
+}
+
+/// The write of `value` at `to` beneath `held`, the atomic value at
+/// `depth`, edited with `MemoryStore`'s `Value` methods.
+fn edit_held(mut held: Value, to: &Path, depth: usize, value: Value) -> Result<Edit, Error> {
+    let rest = to.slice(depth, to.len());
+    if value.is_null() {
+        if held.remove(&rest)?.is_none() {
+            return Ok(Edit::Keep);
+        }
+    } else {
+        held.set(&rest, value)?;
+    }
+    Ok(Edit::Put(to.slice(0, depth), LayerNode::from_value(held)))
+}
+
+/// The write of `value` at `to` beneath an opaque map whose `children` sit
+/// at `depth`.
+fn edit_alone(
+    mut children: &Children,
+    to: &Path,
+    mut depth: usize,
+    value: Value,
+) -> Result<Edit, Error> {
+    loop {
+        let component = &to[depth];
+        let Some(key) = PathComponent::key_of(component) else {
+            return if value.is_null() {
+                Ok(Edit::Keep)
+            } else {
+                Err(not_a_key(component))
+            };
+        };
+        let child = children.get(key.as_ref());
+        let at = to.slice(0, depth + 1);
+        if depth + 1 == to.len() {
+            return Ok(match child {
+                _ if !value.is_null() => Edit::Put(at, LayerNode::from_value(value)),
+                None | Some(LayerNode::Delete) => Edit::Keep,
+                Some(_) => Edit::Remove(at),
+            });
+        }
+        match child {
+            Some(LayerNode::Map {
+                children: beneath, ..
+            }) => {
+                children = beneath;
+                depth += 1;
+            }
+            Some(LayerNode::Set(held)) => return edit_held(held.clone(), to, depth + 1, value),
+            None | Some(LayerNode::Delete) => return fill(to, depth + 1, value),
+        }
+    }
+}
+
+impl<L> Cascade<L> {
+    /// A cascade over `lower` with an empty layer.
+    pub fn new(lower: L) -> Self {
+        Self::with_layer(lower, Layer::default())
+    }
+
+    /// A cascade over `lower` with `layer` (a persisted layer, restored).
+    pub fn with_layer(lower: L, layer: Layer) -> Self {
+        Self { lower, layer }
+    }
+
+    /// The layer of edits.
+    pub fn layer(&self) -> &Layer {
+        &self.layer
+    }
+
+    /// The lower store.
+    pub fn lower(&self) -> &L {
+        &self.lower
+    }
+
+    /// The lower store, to change it: it is live, and the change shows
+    /// through wherever the layer does not cover it.
+    pub fn lower_mut(&mut self) -> &mut L {
+        &mut self.lower
+    }
+
+    /// Unwrap, returning `(layer, lower)`.
+    pub fn into_parts(self) -> (Layer, L) {
+        (self.layer, self.lower)
+    }
+
+    /// Drop the layer's edits at and beneath `path`, so it reads as the
+    /// lower store again (beneath an opaque map, which the layer alone
+    /// answers, it then reads absent). Edits above `path` stay: inside a
+    /// `Set` or beneath a `Delete` there is nothing to revert. Returns
+    /// whether anything changed.
+    pub fn revert(&mut self, path: &Path) -> bool {
+        self.layer.remove(path)
+    }
+}
+
+/// `read_children` projected from `read`, as the trait's default does.
+fn names_of_read<R: Reader + ?Sized>(
+    store: &mut R,
+    from: &Path,
+) -> Result<Option<Vec<String>>, Error> {
+    let Some(record) = store.read(from)? else {
+        return Ok(None);
+    };
+    match record.as_value() {
+        Some(value) => Ok(Some(crate::children::names_of_value(value))),
+        None => Err(Error::UnsupportedFormat(record.format())),
+    }
+}
+
+impl<L: Reader> Reader for Cascade<L> {
+    fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        let (found, cut) = meet(&self.layer, &mut self.lower, from)?;
+        let value = match found {
+            Meet::Alone(depth, node) => node.get_alone(&from.slice(depth, from.len())),
+            Meet::Merge(children) => {
+                let under = if cut {
+                    None
+                } else {
+                    parsed(self.lower.read(from)?)?
+                };
+                Some(merge(&mut self.lower, &self.layer, children, under, from)?)
+            }
+            Meet::Below(_) if cut => None,
+            Meet::Below(_) => {
+                return match self.lower.read(from)? {
+                    Some(Record::Parsed(mut value)) if !self.layer.is_empty() => {
+                        inline_beneath(&mut self.lower, &self.layer, &mut value, from)?;
+                        Ok(Some(Record::Parsed(value)))
+                    }
+                    record => Ok(record),
+                };
+            }
+        };
+        Ok(value.map(Record::parsed))
     }
 
     fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
-        if let Some(children) = self.primary.read_children(from)? {
-            if !self.fallback_shows_beneath(from)? {
-                return Ok(Some(children));
-            }
-            // Both layers have children: project from the merged read.
-            return Ok(Some(match self.read(from)? {
-                Some(Record::Parsed(value)) => crate::children::names_of_value(&value),
-                _ => children,
-            }));
-        }
-        if self.hidden.covers(from) {
-            return Ok(None);
-        }
-        if self.hidden.below(from).is_empty() {
-            return self.fallback.read_children(from);
-        }
-        // Project from the filtered read so the names match the listing.
-        match self.read(from)? {
-            None => Ok(None),
-            Some(record) => match record.as_value() {
-                Some(value) => Ok(Some(crate::children::names_of_value(value))),
-                None => Err(Error::UnsupportedFormat(record.format())),
-            },
+        match meet(&self.layer, &mut self.lower, from)? {
+            (Meet::Below(_), false) => self.lower.read_children(from),
+            (Meet::Below(_), true) => Ok(None),
+            _ => names_of_read(self, from),
         }
     }
 
@@ -410,94 +850,118 @@ impl<A: Reader, B: Reader> Reader for Cascade<A, B> {
         offset: usize,
         limit: usize,
     ) -> Result<Option<crate::ChildPage>, Error> {
-        match self.primary.read_children_page(from, offset, limit)? {
-            Some(children) if !self.fallback_shows_beneath(from)? => return Ok(Some(children)),
-            Some(_) => {}
-            None => {
-                if self.hidden.covers(from) {
-                    return Ok(None);
-                }
-                if self.hidden.below(from).is_empty() {
-                    return self.fallback.read_children_page(from, offset, limit);
-                }
-            }
-        }
         crate::children::check_page_limit(limit)?;
+        if let (Meet::Below(_), false) = meet(&self.layer, &mut self.lower, from)? {
+            return self.lower.read_children_page(from, offset, limit);
+        }
         self.read_children(from)?
             .map(|names| crate::children::page_names(names, offset, limit))
             .transpose()
     }
 }
 
-impl<A, B: Reader> Cascade<A, B> {
-    /// Whether the fallback has children at `from` that are not hidden
-    /// wholesale, so a primary listing there may need merging.
-    fn fallback_shows_beneath(&mut self, from: &Path) -> Result<bool, Error> {
-        if self.hidden.covers(from) {
-            return Ok(false);
+impl<L: Reader> Cascade<L> {
+    /// Decide the layer edit for writing `value` at `to`, reading the lower
+    /// store as needed. Nothing changes yet.
+    fn plan(&mut self, to: &Path, value: Value) -> Result<Edit, Error> {
+        let n = to.len();
+        let (found, cut) = meet(&self.layer, &mut self.lower, to)?;
+        match found {
+            Meet::Merge(_) => Ok(land(to, value)),
+            Meet::Alone(depth, _) if depth == n => Ok(land(to, value)),
+            Meet::Alone(depth, LayerNode::Delete) => fill(to, depth, value),
+            Meet::Alone(depth, LayerNode::Set(held)) => edit_held(held.clone(), to, depth, value),
+            Meet::Alone(depth, LayerNode::Map { children, .. }) => {
+                edit_alone(children, to, depth, value)
+            }
+            Meet::Below(0) if n == 0 => Ok(land(to, value)),
+            Meet::Below(depth) if depth == n => match PathComponent::key_of(&to[n - 1]) {
+                Some(_) => Ok(land(to, value)),
+                None if value.is_null() => Ok(Edit::Keep),
+                None => Err(not_a_key(&to[n - 1])),
+            },
+            Meet::Below(depth) => self.plan_below(to, depth, cut, value),
         }
-        Ok(matches!(self.fallback.read_children(from)?, Some(names) if !names.is_empty()))
     }
-}
 
-impl<A: Store, B: Reader> Cascade<A, B> {
-    /// What a write at `to` must hide of the fallback once it succeeds,
-    /// checking the array rule against the array the cascade shows: a `Null`
-    /// write to an element other than the last is `Conflict`.
-    fn hiding_for(&mut self, to: &Path, data: &Record) -> Result<Option<Hiding>, Error> {
-        let mut hiding = Hiding::Node;
-        if let (Some(Value::Null), Some((last, parent))) = (
-            data.as_value(),
-            to.len().checked_sub(1).map(|n| (&to[n], to.slice(0, n))),
-        ) {
-            if let Some(index) = crate::PathComponent::index_of(last) {
-                if let Some(Value::Array(items)) =
-                    self.read(&parent)?.and_then(|r| r.as_value().cloned())
-                {
-                    if index + 1 < items.len() {
-                        return Err(Error::conflict(format!(
-                            "cannot delete element {index} of an array of {}: later \
-                             elements would change address; write the whole array \
-                             without it instead",
-                            items.len()
-                        )));
-                    }
-                    if index < items.len() {
-                        hiding = Hiding::From(parent, index);
+    /// [`plan`](Self::plan) where the layer has nothing from depth `top` on
+    /// (above `to`): the lower store decides whether the write passes
+    /// through an atomic value (copy-up), lands on an existing parent, or
+    /// creates intermediates.
+    fn plan_below(
+        &mut self,
+        to: &Path,
+        top: usize,
+        cut: bool,
+        value: Value,
+    ) -> Result<Edit, Error> {
+        let null = value.is_null();
+        // The deepest node above `to` the lower store has.
+        let mut deepest = None;
+        if !cut {
+            for depth in (top..to.len()).rev() {
+                match kind_of(&mut self.lower, &to.slice(0, depth))? {
+                    // Deleting beneath something absent changes nothing.
+                    Kind::Missing if null => return Ok(Edit::Keep),
+                    Kind::Missing => {}
+                    kind => {
+                        deepest = Some((depth, kind));
+                        break;
                     }
                 }
             }
         }
-        if self.hidden.covers(to) {
-            return Ok(None);
+        if null && deepest.is_none() {
+            return Ok(Edit::Keep);
         }
-        // Only hide what the fallback has; a fallback that cannot say is
-        // assumed to have something.
-        if matches!(self.fallback.read_children(to), Ok(None)) {
-            return Ok(None);
+        // The highest atomic value above `to`: above the deepest node only
+        // an array (through an index) or a link (through `path`/`type`)
+        // can be one.
+        let mut atomic = None;
+        if let Some((bottom, kind)) = deepest {
+            for depth in top..bottom {
+                if may_address_non_map(&to[depth])
+                    && kind_of(&mut self.lower, &to.slice(0, depth))? == Kind::Atomic
+                {
+                    atomic = Some(depth);
+                    break;
+                }
+            }
+            if atomic.is_none() && kind == Kind::Atomic {
+                atomic = Some(bottom);
+            }
         }
-        Ok(Some(hiding))
+        if let Some(depth) = atomic {
+            let held = parsed(self.read(&to.slice(0, depth))?)?
+                .ok_or_else(|| Error::conflict("the lower store changed during the write"))?;
+            return edit_held(held, to, depth, value);
+        }
+        if let Some(component) = to
+            .iter()
+            .skip(top)
+            .find(|component| PathComponent::key_of(component).is_none())
+        {
+            return if null {
+                Ok(Edit::Keep)
+            } else {
+                Err(not_a_key(component))
+            };
+        }
+        Ok(land(to, value))
     }
 }
 
-/// How a successful write hides the fallback.
-enum Hiding {
-    /// The written path and everything beneath it.
-    Node,
-    /// The array's elements from the index on (the last was deleted).
-    From(Path, usize),
-}
-
-impl<A: Store, B: Reader> Writer for Cascade<A, B> {
+impl<L: Reader> Writer for Cascade<L> {
     fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
-        let hiding = self.hiding_for(to, &data)?;
-        let written = self.primary.write(to, data)?;
-        match hiding {
-            Some(Hiding::Node) => self.hidden.hide(to),
-            Some(Hiding::From(array, index)) => self.hidden.hide_from(&array, index),
-            None => {}
+        let value = data.into_value(&crate::NoCodec)?;
+        match self.plan(to, value)? {
+            Edit::Keep => {}
+            Edit::Put(at, node) => self.layer.put(&at, node),
+            Edit::Remove(at) => {
+                self.layer.remove(&at);
+            }
         }
-        Ok(written)
+        Ok(to.clone())
     }
 }
 
@@ -898,45 +1362,6 @@ mod tests {
     }
 
     #[test]
-    fn cascade_layers_reads_and_writes_to_primary() {
-        let mut fallback = MapStore::new();
-        fallback
-            .write(&path!("base"), Record::parsed(Value::from("default")))
-            .unwrap();
-        fallback
-            .write(&path!("both"), Record::parsed(Value::from("under")))
-            .unwrap();
-
-        let mut primary = MapStore::new();
-        primary
-            .write(&path!("both"), Record::parsed(Value::from("over")))
-            .unwrap();
-
-        let mut cascade = Cascade::new(primary, fallback);
-
-        // Fallback shows through where primary has nothing
-        assert_eq!(
-            cascade.read(&path!("base")).unwrap().unwrap().as_value(),
-            Some(&Value::from("default"))
-        );
-        // Primary wins where both exist
-        assert_eq!(
-            cascade.read(&path!("both")).unwrap().unwrap().as_value(),
-            Some(&Value::from("over"))
-        );
-        // Missing everywhere
-        assert!(cascade.read(&path!("missing")).unwrap().is_none());
-
-        // Writes land in primary only
-        cascade
-            .write(&path!("new"), Record::parsed(Value::from("x")))
-            .unwrap();
-        let (mut primary, mut fallback) = cascade.into_inner();
-        assert!(primary.read(&path!("new")).unwrap().is_some());
-        assert!(fallback.read(&path!("new")).unwrap().is_none());
-    }
-
-    #[test]
     fn shared_clones_access_same_store() {
         let shared = Shared::new(MapStore::new());
         let mut a = shared.clone();
@@ -1273,107 +1698,6 @@ mod tests {
         ));
     }
 
-    fn layered() -> Cascade<MapStore, MapStore> {
-        let mut fallback = MapStore::new();
-        for (p, v) in [
-            ("k", "fallback k"),
-            ("cfg/theme", "dark"),
-            ("cfg/font", "mono"),
-            ("conformance_del/accounts/personal/from_fallback", "stale"),
-            ("conformance_replace/cfg/from_fallback", "stale"),
-            // Merges into the conventions' own deep writes.
-            ("conformance_tree/users/carol", "from fallback"),
-        ] {
-            fallback
-                .write(&Path::parse(p).unwrap(), Record::parsed(Value::from(v)))
-                .unwrap();
-        }
-        Cascade::new(MapStore::new(), fallback)
-    }
-
-    #[test]
-    fn cascade_null_write_deletes_instead_of_revealing_the_fallback() {
-        let mut cascade = layered();
-        cascade
-            .write(&path!("k"), Record::parsed(Value::from("primary k")))
-            .unwrap();
-        cascade
-            .write(&path!("k"), Record::parsed(Value::Null))
-            .unwrap();
-        assert_eq!(value_of(&mut cascade, &path!("k")), None);
-        // Deleting a key only the fallback has hides it too.
-        cascade
-            .write(&path!("cfg/font"), Record::parsed(Value::Null))
-            .unwrap();
-        assert_eq!(value_of(&mut cascade, &path!("cfg/font")), None);
-        // ...and a fallback-served parent no longer lists it.
-        assert_eq!(
-            value_of(&mut cascade, &path!("cfg")),
-            Some(Value::Map(
-                [("theme".to_string(), Value::from("dark"))].into()
-            ))
-        );
-        assert_eq!(
-            cascade.read_children(&path!("cfg")).unwrap(),
-            Some(vec!["theme".to_string()])
-        );
-        assert_eq!(
-            cascade
-                .read_children_page(&path!("cfg"), 0, 1)
-                .unwrap()
-                .unwrap()
-                .names,
-            vec!["theme".to_string()]
-        );
-        crate::conformance::check_read_consistency(&mut cascade, &path!("cfg"), 4);
-        // A later write shows again, from the primary.
-        cascade
-            .write(&path!("cfg/font"), Record::parsed(Value::from("serif")))
-            .unwrap();
-        assert_eq!(
-            value_of(&mut cascade, &path!("cfg/font")),
-            Some(Value::from("serif"))
-        );
-        // Writing a map replaces the subtree: no fallback child shows through.
-        cascade
-            .write(&path!("cfg"), Record::parsed(Value::map()))
-            .unwrap();
-        cascade
-            .write(&path!("cfg"), Record::parsed(Value::Null))
-            .unwrap();
-        assert_eq!(value_of(&mut cascade, &path!("cfg/theme")), None);
-        assert_eq!(cascade.read_children(&path!("cfg")).unwrap(), None);
-    }
-
-    #[test]
-    fn cascade_hidden_array_elements_truncate_the_fallback_listing() {
-        let mut fallback = MapStore::new();
-        fallback
-            .write(
-                &path!("items"),
-                Record::parsed(Value::from(vec!["a", "b", "c"])),
-            )
-            .unwrap();
-        let mut cascade = Cascade::new(MapStore::new(), fallback);
-        // Deleting the fallback's last elements (the primary has no `items`)
-        // hides them and every later index, so no index shifts.
-        for last in ["items/2", "items/1"] {
-            cascade
-                .write(&Path::parse(last).unwrap(), Record::parsed(Value::Null))
-                .unwrap();
-        }
-        assert_eq!(
-            value_of(&mut cascade, &path!("items")),
-            Some(Value::from(vec!["a"]))
-        );
-        crate::conformance::check_read_consistency(&mut cascade, &path!("items"), 2);
-    }
-
-    #[test]
-    fn cascade_passes_the_conventions_over_a_populated_fallback() {
-        crate::conformance::check_conventions(&mut layered());
-    }
-
     fn mem(entries: &[(&str, Value)]) -> MapStore {
         let mut store = MapStore::new();
         for (p, v) in entries {
@@ -1384,109 +1708,789 @@ mod tests {
         store
     }
 
-    #[test]
-    fn cascade_inner_fallback_array_delete_follows_the_array_rule() {
-        let fallback = || mem(&[("items", Value::from(vec!["a", "b", "c"]))]);
-        let mut cascade = Cascade::new(MapStore::new(), fallback());
-        for inner in ["items/0", "items/1"] {
-            let result = cascade.write(&Path::parse(inner).unwrap(), Record::parsed(Value::Null));
-            assert!(
-                matches!(result, Err(Error::Conflict { .. })),
-                "{inner}: {result:?}"
-            );
-        }
-        assert_eq!(
-            value_of(&mut cascade, &path!("items")),
-            Some(Value::from(vec!["a", "b", "c"]))
-        );
-        // Deleting from the end works, and deleted elements stay deleted.
-        cascade
-            .write(&path!("items/2"), Record::parsed(Value::Null))
-            .unwrap();
-        cascade
-            .write(&path!("items/1"), Record::parsed(Value::Null))
-            .unwrap();
-        assert_eq!(
-            value_of(&mut cascade, &path!("items")),
-            Some(Value::from(vec!["a"]))
-        );
-        assert_eq!(value_of(&mut cascade, &path!("items/1")), None);
-        assert_eq!(value_of(&mut cascade, &path!("items/2")), None);
-        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 4);
-        // The conventions hold over a fallback with an array of its own.
-        crate::conformance::check_conventions(&mut Cascade::new(
-            MapStore::new(),
-            mem(&[(
-                "conformance_array/items",
-                Value::from(vec!["x", "y", "z", "w"]),
-            )]),
-        ));
+    fn read_at(store: &mut impl Reader, at: &str) -> Option<Value> {
+        value_of(store, &Path::parse(at).unwrap())
     }
 
-    #[test]
-    fn cascade_write_delete_rewrite_deep_and_map_replace() {
-        let fallback = mem(&[
+    fn put(store: &mut impl Writer, at: &str, value: impl Into<Value>) {
+        store
+            .write(&Path::parse(at).unwrap(), Record::parsed(value.into()))
+            .unwrap();
+    }
+
+    fn map_of(entries: &[(&str, Value)]) -> Value {
+        Value::Map(
+            entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+        )
+    }
+
+    fn defaults() -> MapStore {
+        mem(&[
             ("cfg/theme", Value::from("dark")),
             ("cfg/font", Value::from("mono")),
             ("cfg/deep/x", Value::from(1i64)),
-        ]);
-        let mut cascade = Cascade::new(MapStore::new(), fallback);
-        let write = |c: &mut Cascade<MapStore, MapStore>, p: &str, v: Value| {
-            c.write(&Path::parse(p).unwrap(), Record::parsed(v))
-                .unwrap();
-        };
-        write(&mut cascade, "cfg/font", Value::from("serif"));
-        write(&mut cascade, "cfg/font", Value::Null);
-        assert_eq!(value_of(&mut cascade, &path!("cfg/font")), None);
-        write(&mut cascade, "cfg/font", Value::from("sans"));
-        assert_eq!(
-            value_of(&mut cascade, &path!("cfg/font")),
-            Some(Value::from("sans"))
+            ("items", Value::from(vec!["a", "b", "c"])),
+            ("k", Value::from("default k")),
+        ])
+    }
+
+    fn round_trip(layer: &Layer) -> Layer {
+        serde_json::from_str(&serde_json::to_string(layer).unwrap()).unwrap()
+    }
+
+    /// The paths the deterministic laws compare at.
+    const PROBES: [&str; 17] = [
+        "",
+        "cfg",
+        "cfg/theme",
+        "cfg/font",
+        "cfg/size",
+        "cfg/deep",
+        "cfg/deep/x",
+        "cfg/deep/y",
+        "items",
+        "items/0",
+        "items/1",
+        "items/2",
+        "items/3",
+        "k",
+        "new",
+        "new/x",
+        "new/x/y",
+    ];
+
+    #[test]
+    fn cascade_restart_reads_the_same_and_keeps_deletes() {
+        let mut cascade = Cascade::new(defaults());
+        put(&mut cascade, "cfg/theme", "light");
+        put(&mut cascade, "cfg/font", Value::Null);
+        put(
+            &mut cascade,
+            "cfg/deep",
+            map_of(&[("y", Value::from(2i64))]),
         );
-        write(&mut cascade, "cfg", Value::Null);
-        write(&mut cascade, "cfg/deep/y", Value::from(2i64));
-        assert_eq!(value_of(&mut cascade, &path!("cfg/deep/x")), None);
-        assert_eq!(value_of(&mut cascade, &path!("cfg/theme")), None);
-        write(&mut cascade, "cfg", Value::map());
-        assert_eq!(value_of(&mut cascade, &path!("cfg/deep")), None);
-        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
-        // `cfg` absorbed the narrower tombstone at `cfg/font`.
-        assert_eq!(cascade.hidden.len(), 1);
+        put(&mut cascade, "items/3", "d");
+        put(&mut cascade, "new/x", 1i64);
+        put(&mut cascade, "k", Value::Null);
+        let mut restarted = Cascade::with_layer(defaults(), round_trip(cascade.layer()));
+        assert_eq!(restarted.layer(), cascade.layer());
+        for p in PROBES {
+            assert_eq!(read_at(&mut restarted, p), read_at(&mut cascade, p), "{p}");
+        }
+        // The deleted defaults stay deleted.
+        assert_eq!(read_at(&mut restarted, "cfg/font"), None);
+        assert_eq!(read_at(&mut restarted, "k"), None);
+        assert_eq!(
+            read_at(&mut restarted, "cfg"),
+            Some(map_of(&[
+                ("deep", map_of(&[("y", Value::from(2i64))])),
+                ("theme", Value::from("light")),
+            ]))
+        );
     }
 
     #[test]
-    fn cascade_tombstones_are_recorded_only_where_the_fallback_has_data() {
-        // An empty fallback: nothing to hide, however many writes.
-        let mut cascade = Cascade::new(MapStore::new(), MapStore::new());
-        for i in 0..20_000usize {
-            cascade
-                .write(&path!("log").child(i), Record::parsed(Value::from(1i64)))
-                .unwrap();
-        }
-        assert_eq!(cascade.hidden.len(), 0);
-        // A populated fallback: one tombstone per hidden fallback node, and
-        // writes beneath a hidden node add none.
-        let mut cascade = Cascade::new(
-            MapStore::new(),
-            mem(&[("a/x", Value::from(1i64)), ("b", Value::from(2i64))]),
+    fn cascade_shows_lower_changes_wherever_the_layer_does_not_cover() {
+        let mut cascade = Cascade::new(defaults());
+        put(&mut cascade, "cfg/theme", "light");
+        put(&mut cascade, "k", Value::Null);
+        put(&mut cascade, "new/x", 1i64);
+        let lower = cascade.lower_mut();
+        put(lower, "cfg/size", 12i64); // added
+        put(lower, "cfg/font", "serif"); // changed
+        put(lower, "cfg/deep", Value::Null); // removed
+        put(lower, "cfg/theme", "solar"); // changed beneath an override
+        put(lower, "k", "new default k"); // changed beneath a delete
+        put(lower, "new/y", 2i64); // added beside a deep write
+        assert_eq!(
+            read_at(&mut cascade, "cfg"),
+            Some(map_of(&[
+                ("font", Value::from("serif")),
+                ("size", Value::from(12i64)),
+                ("theme", Value::from("light")),
+            ]))
         );
-        cascade
-            .write(&path!("a"), Record::parsed(Value::map()))
-            .unwrap();
-        for i in 0..1_000usize {
+        assert_eq!(read_at(&mut cascade, "cfg/deep"), None);
+        assert_eq!(read_at(&mut cascade, "k"), None);
+        assert_eq!(
+            read_at(&mut cascade, "new"),
+            Some(map_of(&[
+                ("x", Value::from(1i64)),
+                ("y", Value::from(2i64))
+            ]))
+        );
+        assert_eq!(
+            cascade.read_children(&path!("cfg")).unwrap(),
+            Some(["font", "size", "theme"].map(String::from).to_vec())
+        );
+        assert_eq!(
             cascade
-                .write(&path!("a").child(i), Record::parsed(Value::from(1i64)))
-                .unwrap();
-            cascade
-                .write(&path!("c").child(i), Record::parsed(Value::from(1i64)))
-                .unwrap();
+                .read_children_page(&path!("cfg"), 1, 1)
+                .unwrap()
+                .unwrap()
+                .names,
+            vec!["size".to_string()]
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    #[test]
+    fn cascade_whole_map_writes_are_opaque_and_deep_writes_transparent() {
+        // A whole-map write hides keys the lower store gains beneath it.
+        let mut cascade = Cascade::new(defaults());
+        put(
+            &mut cascade,
+            "cfg",
+            map_of(&[("theme", Value::from("light"))]),
+        );
+        put(cascade.lower_mut(), "cfg/size", 12i64);
+        assert_eq!(
+            read_at(&mut cascade, "cfg"),
+            Some(map_of(&[("theme", Value::from("light"))]))
+        );
+        assert_eq!(read_at(&mut cascade, "cfg/size"), None);
+        // A deep write shows them.
+        let mut cascade = Cascade::new(defaults());
+        put(&mut cascade, "cfg/theme", "light");
+        put(cascade.lower_mut(), "cfg/size", 12i64);
+        assert_eq!(read_at(&mut cascade, "cfg/size"), Some(Value::from(12i64)));
+        assert_eq!(read_at(&mut cascade, "cfg/font"), Some(Value::from("mono")));
+        // So does a deep write where the lower store has nothing yet.
+        put(&mut cascade, "fresh/x", 1i64);
+        put(cascade.lower_mut(), "fresh/y", 2i64);
+        assert_eq!(
+            read_at(&mut cascade, "fresh"),
+            Some(map_of(&[
+                ("x", Value::from(1i64)),
+                ("y", Value::from(2i64))
+            ]))
+        );
+        // A deep write beneath a delete is opaque: the deleted subtree does
+        // not come back.
+        put(&mut cascade, "cfg", Value::Null);
+        put(&mut cascade, "cfg/theme", "light");
+        put(cascade.lower_mut(), "cfg/other", 1i64);
+        assert_eq!(
+            read_at(&mut cascade, "cfg"),
+            Some(map_of(&[("theme", Value::from("light"))]))
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    #[test]
+    fn cascade_revert_reads_the_lower_value_again() {
+        let mut cascade = Cascade::new(defaults());
+        put(&mut cascade, "cfg/theme", "light");
+        put(&mut cascade, "k", Value::Null);
+        assert!(cascade.revert(&path!("cfg/theme")));
+        assert_eq!(
+            read_at(&mut cascade, "cfg/theme"),
+            Some(Value::from("dark"))
+        );
+        assert!(cascade.revert(&path!("k")));
+        assert_eq!(read_at(&mut cascade, "k"), Some(Value::from("default k")));
+        // Emptied transparent maps go with them.
+        assert!(cascade.layer().is_empty());
+        assert!(!cascade.revert(&path!("cfg")));
+        // Inside an opaque map the layer alone answers: reverted, it is gone.
+        put(
+            &mut cascade,
+            "cfg",
+            map_of(&[
+                ("theme", Value::from("light")),
+                ("font", Value::from("serif")),
+            ]),
+        );
+        assert!(cascade.revert(&path!("cfg/theme")));
+        assert_eq!(read_at(&mut cascade, "cfg/theme"), None);
+        assert_eq!(
+            read_at(&mut cascade, "cfg"),
+            Some(map_of(&[("font", Value::from("serif"))]))
+        );
+        // Inside a `Set` there is nothing to revert; the `Set` itself is.
+        put(&mut cascade, "items/3", "d");
+        assert!(!cascade.revert(&path!("items/0")));
+        assert!(cascade.revert(&path!("items")));
+        assert_eq!(
+            read_at(&mut cascade, "items"),
+            Some(Value::from(vec!["a", "b", "c"]))
+        );
+        assert!(cascade.revert(&path!("")));
+        assert!(cascade.layer().is_empty());
+        assert_eq!(
+            read_at(&mut cascade, "cfg/theme"),
+            Some(Value::from("dark"))
+        );
+    }
+
+    #[test]
+    fn cascade_copy_up_freezes_a_lower_array() {
+        let mut cascade = Cascade::new(defaults());
+        put(&mut cascade, "items/1", "B");
+        assert_eq!(
+            read_at(&mut cascade, "items"),
+            Some(Value::from(vec!["a", "B", "c"]))
+        );
+        put(cascade.lower_mut(), "items", Value::from(vec!["x"]));
+        assert_eq!(
+            read_at(&mut cascade, "items"),
+            Some(Value::from(vec!["a", "B", "c"]))
+        );
+        // The array conventions hold on the copy.
+        let inner = cascade.write(&path!("items/0"), Record::parsed(Value::Null));
+        assert!(matches!(inner, Err(Error::Conflict { .. })), "{inner:?}");
+        put(&mut cascade, "items/2", Value::Null);
+        assert_eq!(read_at(&mut cascade, "items/2"), None);
+        put(&mut cascade, "items/2", "z");
+        let gap = cascade.write(&path!("items/5"), Record::parsed(Value::from("q")));
+        assert!(matches!(gap, Err(Error::Conflict { .. })), "{gap:?}");
+        assert_eq!(
+            read_at(&mut cascade, "items"),
+            Some(Value::from(vec!["a", "B", "z"]))
+        );
+        // Deleting a lower array's last element copies it up too, and the
+        // array rule holds against the array the cascade shows.
+        put(cascade.lower_mut(), "list", Value::from(vec![1i64, 2, 3]));
+        let inner = cascade.write(&path!("list/1"), Record::parsed(Value::Null));
+        assert!(matches!(inner, Err(Error::Conflict { .. })), "{inner:?}");
+        put(&mut cascade, "list/2", Value::Null);
+        assert_eq!(
+            read_at(&mut cascade, "list"),
+            Some(Value::from(vec![1i64, 2]))
+        );
+        assert_eq!(
+            read_at(cascade.lower_mut(), "list"),
+            Some(Value::from(vec![1i64, 2, 3]))
+        );
+        // A delete that removes nothing copies nothing up.
+        put(cascade.lower_mut(), "other", Value::from(vec![1i64]));
+        put(&mut cascade, "other/5", Value::Null);
+        put(cascade.lower_mut(), "other", Value::from(vec![2i64]));
+        assert_eq!(
+            read_at(&mut cascade, "other"),
+            Some(Value::from(vec![2i64]))
+        );
+        // Writing beneath a lower scalar is a Conflict, as in MemoryStore.
+        let through = cascade.write(&path!("k/x"), Record::parsed(Value::from(1i64)));
+        assert!(
+            matches!(through, Err(Error::Conflict { .. })),
+            "{through:?}"
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    #[test]
+    fn cascade_stacks_into_tiers() {
+        let system = mem(&[
+            ("theme", Value::from("dark")),
+            ("font", Value::from("mono")),
+            ("size", Value::from(10i64)),
+        ]);
+        let mut user = Cascade::new(Cascade::new(system));
+        put(user.lower_mut(), "font", Value::Null); // org deletes a system key
+        put(user.lower_mut(), "size", 11i64); // org overrides
+        put(&mut user, "size", 12i64); // user overrides
+        assert_eq!(
+            read_at(&mut user, ""),
+            Some(map_of(&[
+                ("size", Value::from(12i64)),
+                ("theme", Value::from("dark")),
+            ]))
+        );
+        // Bottom-tier changes show wherever nothing covers them.
+        let system = user.lower_mut().lower_mut();
+        put(system, "theme", "solar");
+        put(system, "font", "serif");
+        put(system, "lang", "en");
+        assert_eq!(
+            read_at(&mut user, ""),
+            Some(map_of(&[
+                ("lang", Value::from("en")),
+                ("size", Value::from(12i64)),
+                ("theme", Value::from("solar")),
+            ]))
+        );
+        assert!(user.revert(&path!("size")));
+        assert_eq!(read_at(&mut user, "size"), Some(Value::from(11i64)));
+        crate::conformance::check_read_consistency(&mut user, &path!(""), 4);
+    }
+
+    #[test]
+    fn cascade_layer_commits_into_a_base() {
+        // Two sandboxes over one shared base.
+        let base = Shared::new(defaults());
+        let mut view = Cascade::new(base.clone());
+        let mut other = Cascade::new(base.clone());
+        put(&mut view, "cfg/theme", "light");
+        put(&mut view, "cfg/font", Value::Null);
+        put(&mut view, "cfg/deep", map_of(&[("y", Value::from(2i64))]));
+        put(&mut view, "items/1", "B");
+        put(&mut view, "k", Value::Null);
+        put(&mut view, "new/x", 1i64);
+        let before = read_at(&mut defaults(), "");
+        assert_eq!(read_at(&mut base.clone(), ""), before);
+        assert_eq!(read_at(&mut other, ""), before);
+        let expected = read_at(&mut view, "");
+        assert_eq!(view.layer().apply(before), expected);
+        view.layer().write_to(&mut base.clone()).unwrap();
+        assert_eq!(read_at(&mut base.clone(), ""), expected);
+        // The other view now sees the committed base.
+        assert_eq!(read_at(&mut other, ""), expected);
+        // A transparent map the base lacks is committed whole: the view
+        // showed it, emptied, as `{}`.
+        let mut cascade = Cascade::new(MapStore::new());
+        put(&mut cascade, "a/b", 1i64);
+        put(&mut cascade, "a/b", Value::Null);
+        assert_eq!(read_at(&mut cascade, "a"), Some(Value::map()));
+        let mut base = MapStore::new();
+        cascade.layer().write_to(&mut base).unwrap();
+        assert_eq!(read_at(&mut base, "a"), Some(Value::map()));
+    }
+
+    /// A lower store that refuses every write by panicking.
+    struct PanicsOnWrite(MapStore);
+
+    impl Reader for PanicsOnWrite {
+        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+            self.0.read(from)
         }
-        assert_eq!(cascade.hidden.len(), 1);
-        cascade
-            .write(&path!("b"), Record::parsed(Value::Null))
+        fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
+            self.0.read_children(from)
+        }
+    }
+
+    impl Writer for PanicsOnWrite {
+        fn write(&mut self, to: &Path, _data: Record) -> Result<Path, Error> {
+            panic!("the lower store was written at {to}")
+        }
+    }
+
+    #[test]
+    fn cascade_never_writes_its_lower_store() {
+        let mut cascade = Cascade::new(PanicsOnWrite(defaults()));
+        put(&mut cascade, "", map_of(&[("x", Value::from(1i64))]));
+        put(&mut cascade, "", Value::Null);
+        put(&mut cascade, "cfg/theme", "light");
+        put(&mut cascade, "cfg", Value::Null);
+        put(&mut cascade, "items/1", "B");
+        put(&mut cascade, "k", Value::Null);
+        assert!(cascade.revert(&path!("")));
+        put(&mut cascade, "items/2", Value::Null);
+        crate::conformance::check_conventions(&mut cascade);
+        // A lower store that errors on write passes the conventions too.
+        crate::conformance::check_conventions(&mut Cascade::new(ReadOnly::new(defaults())));
+    }
+
+    #[test]
+    fn cascade_passes_the_conventions_over_a_populated_lower() {
+        let lower = mem(&[
+            ("k", Value::from("default k")),
+            ("cfg/theme", Value::from("dark")),
+            (
+                "conformance_del/accounts/personal/from_lower",
+                Value::from("stale"),
+            ),
+            ("conformance_replace/cfg/from_lower", Value::from("stale")),
+            // Merges into the conventions' own deep writes.
+            ("conformance_tree/users/carol", Value::from("from lower")),
+            ("conformance_deep/a/sibling", Value::from(1i64)),
+            (
+                "conformance_array/items",
+                Value::from(vec!["x", "y", "z", "w"]),
+            ),
+            ("conformance_leaf/value", Value::from(vec![1i64])),
+        ]);
+        let mut cascade = Cascade::new(lower);
+        crate::conformance::check_conventions(&mut cascade);
+        assert_eq!(
+            read_at(&mut cascade, "conformance_tree/users/carol"),
+            Some(Value::from("from lower"))
+        );
+        assert_eq!(
+            read_at(&mut cascade, "conformance_del/accounts/personal"),
+            None
+        );
+    }
+
+    /// A lower store that abbreviates: every map-valued child in a listing
+    /// is a link to where it lives, and the root lists `alias` as a link to
+    /// `data`, which `alias` reads as.
+    struct Abbreviating(MapStore);
+
+    impl Reader for Abbreviating {
+        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+            let target = match from.iter().next() {
+                Some("alias") => path!("data").join(&from.slice(1, from.len())),
+                _ => from.clone(),
+            };
+            let Some(mut value) = parsed(self.0.read(&target)?)? else {
+                return Ok(None);
+            };
+            if let Value::Map(map) = &mut value {
+                for (key, child) in map.iter_mut() {
+                    if child.is_map() {
+                        let at = target.child(PathComponent::encode(key));
+                        *child = Reference::new(at.to_string()).to_value();
+                    }
+                }
+                if from.is_empty() && map.contains_key("data") {
+                    map.insert("alias".into(), Reference::new("data").to_value());
+                }
+            }
+            Ok(Some(Record::parsed(value)))
+        }
+    }
+
+    #[test]
+    fn cascade_inlines_lower_links_whose_target_the_layer_touches() {
+        let data = || {
+            Abbreviating(mem(&[
+                ("data/key", Value::from("v")),
+                ("data/sub/x", Value::from(1i64)),
+                ("cfg/theme", Value::from("dark")),
+            ]))
+        };
+        crate::conformance::check_read_consistency(&mut data(), &path!(""), 6);
+        let mut cascade = Cascade::new(data());
+        // Nothing touches `data` yet: the alias stays a link.
+        put(&mut cascade, "cfg/theme", "light");
+        assert_eq!(
+            read_at(&mut cascade, "")
+                .unwrap()
+                .get(&path!("alias"))
+                .cloned(),
+            Some(Reference::new("data").to_value())
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+        // An edit at the target breaks the link, as copy-up breaks a hard
+        // link: the alias keeps the lower value, listed in full.
+        put(&mut cascade, "data/key", "edited");
+        put(&mut cascade, "data/sub/x", Value::Null);
+        let root = read_at(&mut cascade, "").unwrap();
+        let alias = root.get(&path!("alias")).unwrap();
+        assert!(!is_link(alias), "{alias:?}");
+        assert_eq!(alias.get(&path!("key")), Some(&Value::from("v")));
+        assert_eq!(read_at(&mut cascade, "alias/key"), Some(Value::from("v")));
+        assert_eq!(
+            read_at(&mut cascade, "data/key"),
+            Some(Value::from("edited"))
+        );
+        assert_eq!(read_at(&mut cascade, "data/sub"), Some(Value::map()));
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+        // A delete above the target breaks it too.
+        put(&mut cascade, "data", Value::Null);
+        assert_eq!(read_at(&mut cascade, "data"), None);
+        assert_eq!(read_at(&mut cascade, "alias/key"), Some(Value::from("v")));
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+
+        // An overlay's mount listings are links too.
+        use crate::overlay_store::{OverlayStore, RedirectMode};
+        let mut overlay = OverlayStore::new();
+        overlay
+            .mount(
+                path!("data"),
+                mem(&[("key", Value::from("v")), ("sub/x", Value::from(1i64))]),
+            )
             .unwrap();
-        assert_eq!(cascade.hidden.len(), 2);
-        assert_eq!(value_of(&mut cascade, &path!("b")), None);
+        overlay
+            .mount(path!("other"), mem(&[("y", Value::from(2i64))]))
+            .unwrap();
+        overlay
+            .add_redirect(path!("alias"), path!("data"), RedirectMode::ReadOnly, None)
+            .unwrap();
+        let mut cascade = Cascade::new(overlay);
+        put(&mut cascade, "data/key", "edited");
+        put(&mut cascade, "data/sub/x", Value::Null);
+        put(&mut cascade, "other/z", 3i64);
+        assert_eq!(
+            read_at(&mut cascade, "other"),
+            Some(map_of(&[
+                ("y", Value::from(2i64)),
+                ("z", Value::from(3i64))
+            ]))
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    #[test]
+    fn cascade_merges_raw_records_only_where_untouched() {
+        use crate::test_support::RawMapStore;
+        let raw = || Record::raw(bytes::Bytes::from_static(b"{}"), crate::Format::JSON);
+        let mut cascade = Cascade::new(RawMapStore::new());
+        put(&mut cascade, "merged/x", 1i64);
+        cascade
+            .lower_mut()
+            .write(&path!("untouched"), raw())
+            .unwrap();
+        cascade.lower_mut().write(&path!("merged"), raw()).unwrap();
+        // Untouched, a raw record passes through.
+        assert!(cascade.read(&path!("untouched")).unwrap().unwrap().is_raw());
+        // Merging into one, or editing beneath one, is refused rather than
+        // guessed.
+        assert!(matches!(
+            cascade.read(&path!("merged")),
+            Err(Error::UnsupportedFormat(_))
+        ));
+        assert!(matches!(
+            cascade.write(&path!("untouched/y"), Record::parsed(Value::from(1i64))),
+            Err(Error::UnsupportedFormat(_))
+        ));
+        // A raw write is refused like `MemoryStore` refuses it.
+        assert!(matches!(
+            cascade.write(
+                &path!("w"),
+                Record::raw(bytes::Bytes::from_static(b"1"), crate::Format::JSON)
+            ),
+            Err(Error::UnsupportedFormat(_))
+        ));
+    }
+
+    /// A seeded xorshift generator for the random-history laws.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// A small key alphabet: map keys, array indices, and a link's `path`.
+    const KEYS: [&str; 5] = ["a", "b", "path", "0", "1"];
+
+    fn random_path(rng: &mut Rng) -> Path {
+        let depth = [0, 1, 1, 2, 2, 2, 3, 3][rng.below(8)];
+        let mut at = path!("");
+        for _ in 0..depth {
+            at = at.child(PathComponent::try_new(KEYS[rng.below(KEYS.len())]).unwrap());
+        }
+        at
+    }
+
+    fn random_value(rng: &mut Rng, depth: usize) -> Value {
+        match rng.below(if depth == 0 { 3 } else { 6 }) {
+            0 => Value::from(rng.below(3) as i64),
+            1 => Value::from(["x", "y"][rng.below(2)]),
+            2 => Value::from(rng.below(2) == 0),
+            3 => Value::Array(
+                (0..rng.below(3))
+                    .map(|_| random_value(rng, depth - 1))
+                    .collect(),
+            ),
+            _ => Value::Map(
+                (0..rng.below(3))
+                    .map(|_| {
+                        let key = KEYS[rng.below(KEYS.len())].to_string();
+                        (key, random_value(rng, depth - 1))
+                    })
+                    .collect(),
+            ),
+        }
+    }
+
+    fn random_write(rng: &mut Rng) -> (Path, Value) {
+        let at = random_path(rng);
+        let value = if rng.below(10) < 3 {
+            Value::Null
+        } else {
+            random_value(rng, 2)
+        };
+        (at, value)
+    }
+
+    fn random_lower(rng: &mut Rng) -> MapStore {
+        let mut store = MapStore::new();
+        for _ in 0..rng.below(8) {
+            let (at, value) = random_write(rng);
+            let _ = store.write(&at, Record::parsed(value));
+        }
+        store
+    }
+
+    fn snapshot(store: &MapStore) -> MapStore {
+        store
+            .root()
+            .cloned()
+            .map_or_else(MapStore::new, MapStore::with_root)
+    }
+
+    /// Every path over `KEYS`, three levels deep.
+    fn random_probes() -> Vec<Path> {
+        let mut probes = vec![path!("")];
+        let mut level = vec![path!("")];
+        for _ in 0..3 {
+            level = level
+                .iter()
+                .flat_map(|at| {
+                    KEYS.iter()
+                        .map(|key| at.child(PathComponent::try_new(*key).unwrap()))
+                })
+                .collect();
+            probes.extend(level.iter().cloned());
+        }
+        probes
+    }
+
+    /// Restart and commit (laws 1 and 7) against the cascade as it is now.
+    fn check_restart_and_commit(cascade: &mut Cascade<MapStore>, probes: &[Path], case: &str) {
+        let shown = value_of(cascade, &path!(""));
+        let mut restarted =
+            Cascade::with_layer(snapshot(cascade.lower()), round_trip(cascade.layer()));
+        for at in probes {
+            assert_eq!(
+                value_of(&mut restarted, at),
+                value_of(cascade, at),
+                "restart at {at}: {case}"
+            );
+        }
+        let mut base = snapshot(cascade.lower());
+        assert_eq!(
+            cascade.layer().apply(base.root().cloned()),
+            shown,
+            "apply: {case}"
+        );
+        cascade.layer().write_to(&mut base).unwrap();
+        assert_eq!(value_of(&mut base, &path!("")), shown, "commit: {case}");
+    }
+
+    #[test]
+    fn cascade_laws_hold_for_random_histories() {
+        let probes = random_probes();
+        let mut rng = Rng(0x5eed_cafe_f00d_1234);
+        let mut kinds = [0usize; 4];
+        let discriminant = |result: &Result<Path, Error>| {
+            result.as_ref().map(|_| ()).map_err(std::mem::discriminant)
+        };
+        for case in 0..2_000 {
+            let lower = random_lower(&mut rng);
+            let mut model = snapshot(&lower);
+            let mut cascade = Cascade::new(lower);
+            let mut history = vec![format!("lower {:?}", model.root())];
+            // Writes follow `MemoryStore` over a snapshot of the lower store.
+            for _ in 0..rng.below(10) {
+                let (at, value) = random_write(&mut rng);
+                history.push(format!("write {at} = {value:?}"));
+                let expected = model.write(&at, Record::parsed(value.clone()));
+                let got = cascade.write(&at, Record::parsed(value));
+                assert_eq!(
+                    discriminant(&got),
+                    discriminant(&expected),
+                    "case {case}: {history:#?}: {got:?} vs {expected:?}"
+                );
+            }
+            let case = format!("case {case}: {history:#?}");
+            for at in &probes {
+                assert_eq!(
+                    value_of(&mut cascade, at),
+                    value_of(&mut model, at),
+                    "model at {at}: {case}"
+                );
+            }
+            check_restart_and_commit(&mut cascade, &probes, &case);
+            if let Some(root) = cascade.layer().root() {
+                count_nodes(root, &mut kinds);
+            }
+            // Law 2: the lower store is live.
+            let mut changes = Vec::new();
+            for _ in 0..rng.below(5) {
+                let (at, value) = random_write(&mut rng);
+                changes.push(format!("lower {at} = {value:?}"));
+                let _ = cascade.lower_mut().write(&at, Record::parsed(value));
+            }
+            let case = format!("{case}, then {changes:#?}");
+            let squashed = cascade.layer().apply(cascade.lower().root().cloned());
+            for at in &probes {
+                assert_eq!(
+                    value_of(&mut cascade, at),
+                    squashed.as_ref().and_then(|v| v.get(at)).cloned(),
+                    "live at {at}: {case}"
+                );
+            }
+            check_restart_and_commit(&mut cascade, &probes, &case);
+            // (A link the generator stored would dangle, as in MemoryStore.)
+            if squashed.as_ref().is_some_and(|shown| !has_link(shown)) {
+                crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+            }
+        }
+        // The histories reached every kind of node.
+        assert!(kinds.iter().all(|&n| n > 100), "{kinds:?}");
+    }
+
+    /// Counts of `Set`, `Delete`, opaque and transparent map nodes.
+    fn count_nodes(node: &LayerNode, kinds: &mut [usize; 4]) {
+        match node {
+            LayerNode::Set(_) => kinds[0] += 1,
+            LayerNode::Delete => kinds[1] += 1,
+            LayerNode::Map { opaque, children } => {
+                kinds[if *opaque { 2 } else { 3 }] += 1;
+                children
+                    .values()
+                    .for_each(|child| count_nodes(child, kinds));
+            }
+        }
+    }
+
+    #[test]
+    fn cascade_opacity_holds_for_random_lowers() {
+        let mut rng = Rng(0x0bad_5eed_1357_9bdf);
+        for case in 0..1_000 {
+            // A whole-map write hides what the lower store gains beneath it.
+            let mut cascade = Cascade::new(random_lower(&mut rng));
+            let at = random_path(&mut rng);
+            let written = Value::Map(
+                [
+                    ("seed".to_string(), Value::from(1i64)),
+                    ("a".to_string(), random_value(&mut rng, 1)),
+                ]
+                .into(),
+            );
+            if cascade.write(&at, Record::parsed(written.clone())).is_ok() {
+                let (beneath, value) = random_write(&mut rng);
+                let _ = cascade
+                    .lower_mut()
+                    .write(&at.join(&beneath), Record::parsed(value));
+                assert_eq!(value_of(&mut cascade, &at), Some(written), "case {case}");
+            }
+            // A deep write shows what the lower store gains beside it (where
+            // it passes through maps only: through an array it copies up).
+            let mut cascade = Cascade::new(random_lower(&mut rng));
+            let at = random_path(&mut rng);
+            let seed = Record::parsed(Value::Map([("seed".to_string(), Value::from(1i64))].into()));
+            if at.iter().any(|c| c != "a" && c != "b")
+                || cascade.lower_mut().write(&at, seed).is_err()
+            {
+                continue;
+            }
+            let (x, y) = if rng.below(2) == 0 {
+                ("a", "b")
+            } else {
+                ("b", "a")
+            };
+            let deep = random_value(&mut rng, 1);
+            put(
+                &mut cascade,
+                &at.child(PathComponent::try_new(x).unwrap()).to_string(),
+                deep.clone(),
+            );
+            let gained = random_value(&mut rng, 1);
+            let beside = at.child(PathComponent::try_new(y).unwrap());
+            cascade
+                .lower_mut()
+                .write(&beside, Record::parsed(gained.clone()))
+                .unwrap();
+            assert_eq!(value_of(&mut cascade, &beside), Some(gained), "case {case}");
+        }
     }
 
     #[test]
@@ -1535,293 +2539,6 @@ mod tests {
             let shown = format!("{:?}", value_of(&mut overlay, &Path::parse(at).unwrap()));
             assert!(!shown.contains("s3cret"), "{at}: {shown}");
         }
-    }
-
-    /// A detached cascade over in-memory layers, read synchronously through
-    /// its detached reads (whose futures are ready at once).
-    #[cfg(feature = "async")]
-    struct Now<S>(S);
-
-    #[cfg(feature = "async")]
-    impl<S: crate::DetachedReader + Sync> Reader for Now<S> {
-        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-            let mut operation = self.0.read_detached(from);
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            match operation.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(result) => result,
-                std::task::Poll::Pending => panic!("in-memory read parked"),
-            }
-        }
-    }
-
-    #[cfg(feature = "async")]
-    type DetachedCascade = Cascade<Shared<MapStore>, crate::DetachedShared<Shared<MapStore>>>;
-
-    #[cfg(feature = "async")]
-    fn detached_over(fallback: MapStore) -> Now<DetachedCascade> {
-        Now(Cascade::new(
-            Shared::new(MapStore::new()),
-            crate::DetachedShared::new(Shared::new(fallback)),
-        ))
-    }
-
-    #[cfg(feature = "async")]
-    #[tokio::test]
-    async fn cascade_detached_null_on_a_numeric_map_key_hides_only_that_key() {
-        use crate::DetachedWriter;
-        let fallback = mem(&[
-            ("log/3", Value::from("three")),
-            ("log/4", Value::from("four")),
-            ("log/10", Value::from("ten")),
-        ]);
-        let mut cascade = detached_over(fallback);
-        cascade
-            .0
-            .write_detached(&path!("log/3"), Record::parsed(Value::Null))
-            .await
-            .unwrap();
-        assert_eq!(value_of(&mut cascade, &path!("log/3")), None);
-        assert_eq!(
-            value_of(&mut cascade, &path!("log/4")),
-            Some(Value::from("four"))
-        );
-        assert_eq!(
-            cascade.read_children(&path!("log")).unwrap(),
-            Some(vec!["10".to_string(), "4".to_string()])
-        );
-        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
-    }
-
-    #[cfg(feature = "async")]
-    #[tokio::test]
-    async fn cascade_detached_array_delete_lists_consistently() {
-        use crate::DetachedWriter;
-        let fallback = mem(&[("items", Value::from(vec!["a", "b", "c"]))]);
-        let mut cascade = detached_over(fallback);
-        cascade
-            .0
-            .write_detached(&path!("items/0"), Record::parsed(Value::Null))
-            .await
-            .unwrap();
-        // The listed array is cut at the hidden element.
-        assert_eq!(
-            value_of(&mut cascade, &path!("items")),
-            Some(Value::Array(vec![]))
-        );
-        assert_eq!(
-            cascade.read_children(&path!("items")).unwrap(),
-            Some(vec![])
-        );
-        assert_eq!(
-            cascade
-                .read_children_page(&path!("items"), 0, 10)
-                .unwrap()
-                .map(|page| page.names),
-            Some(vec![])
-        );
-        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 4);
-    }
-
-    #[cfg(feature = "async")]
-    #[tokio::test]
-    async fn cascade_detached_reads_merge_and_writes_compact_their_tombstones() {
-        use crate::DetachedWriter;
-        let write = |c: &mut Now<DetachedCascade>, p: &Path, v: Value| {
-            c.0.write_detached(p, Record::parsed(v))
-        };
-        // Nothing in the fallback: no tombstone, however many writes.
-        let mut cascade = detached_over(MapStore::new());
-        for i in 0..20_000usize {
-            write(&mut cascade, &path!("log").child(i), Value::from(1i64))
-                .await
-                .unwrap();
-        }
-        assert_eq!(cascade.0.hidden.len(), 0);
-        // One tombstone per hidden fallback node; an ancestor absorbs them,
-        // and writes beneath it add none.
-        let mut cascade = detached_over(mem(&[
-            ("cfg/theme", Value::from("dark")),
-            ("cfg/font", Value::from("mono")),
-            (
-                "b",
-                Value::from((0..100i64).map(Value::from).collect::<Vec<_>>()),
-            ),
-        ]));
-        write(&mut cascade, &path!("cfg/font"), Value::from("serif"))
-            .await
-            .unwrap();
-        write(&mut cascade, &path!("cfg/size"), Value::from(12i64))
-            .await
-            .unwrap();
-        assert_eq!(cascade.0.hidden.len(), 1);
-        assert_eq!(
-            value_of(&mut cascade, &path!("cfg")),
-            Some(Value::Map(
-                [
-                    ("font".to_string(), Value::from("serif")),
-                    ("size".to_string(), Value::from(12i64)),
-                    ("theme".to_string(), Value::from("dark")),
-                ]
-                .into()
-            ))
-        );
-        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 4);
-        for i in 0..100usize {
-            write(&mut cascade, &path!("b").child(i), Value::from(0i64))
-                .await
-                .unwrap();
-        }
-        assert_eq!(cascade.0.hidden.len(), 101);
-        write(&mut cascade, &path!("b"), Value::map())
-            .await
-            .unwrap();
-        for i in 0..1_000usize {
-            write(&mut cascade, &path!("b").child(i), Value::from(1i64))
-                .await
-                .unwrap();
-        }
-        assert_eq!(cascade.0.hidden.len(), 2);
-        assert_eq!(
-            cascade.read_children(&path!("b")).unwrap().unwrap().len(),
-            1_000
-        );
-    }
-
-    #[test]
-    fn cascade_deep_writes_merge_with_the_fallback_map() {
-        let fallback = mem(&[
-            ("cfg/theme", Value::from("dark")),
-            ("cfg/font", Value::from("mono")),
-            ("cfg/deep/x", Value::from(1i64)),
-            ("cfg/link/a", Value::from(1i64)),
-            ("items", Value::from(vec!["a", "b"])),
-        ]);
-        let mut cascade = Cascade::new(MapStore::new(), fallback);
-        let write = |c: &mut Cascade<MapStore, MapStore>, p: &str, v: Value| {
-            c.write(&Path::parse(p).unwrap(), Record::parsed(v))
-                .unwrap();
-        };
-        write(&mut cascade, "cfg/font", Value::from("serif"));
-        write(&mut cascade, "cfg/deep/y", Value::from(2i64));
-        let deep = Value::Map(
-            [
-                ("x".to_string(), Value::from(1i64)),
-                ("y".to_string(), Value::from(2i64)),
-            ]
-            .into(),
-        );
-        assert_eq!(
-            value_of(&mut cascade, &path!("cfg/deep")),
-            Some(deep.clone())
-        );
-        let cfg = value_of(&mut cascade, &path!("cfg")).unwrap();
-        assert_eq!(cfg.get(&path!("theme")), Some(&Value::from("dark")));
-        assert_eq!(cfg.get(&path!("font")), Some(&Value::from("serif")));
-        assert_eq!(cfg.get(&path!("deep")), Some(&deep));
-        let names = ["deep", "font", "link", "theme"].map(String::from).to_vec();
-        assert_eq!(cascade.read_children(&path!("cfg")).unwrap(), Some(names));
-        assert_eq!(
-            cascade
-                .read_children_page(&path!("cfg"), 1, 2)
-                .unwrap()
-                .unwrap()
-                .names,
-            vec!["font".to_string(), "link".to_string()]
-        );
-        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
-        // A link the primary holds is read whole, not merged into.
-        write(&mut cascade, "cfg/link/path", Value::from("cfg/theme"));
-        assert_eq!(
-            value_of(&mut cascade, &path!("cfg/link")),
-            Some(Value::Map(
-                [("path".to_string(), Value::from("cfg/theme"))].into()
-            ))
-        );
-        assert_eq!(
-            cascade.read_children(&path!("cfg/link")).unwrap(),
-            Some(vec!["path".to_string()])
-        );
-        // A primary map over a fallback array still wins whole.
-        write(&mut cascade, "items/5", Value::from("z"));
-        assert_eq!(
-            cascade.read_children(&path!("items")).unwrap(),
-            Some(vec!["5".to_string()])
-        );
-        // A map write still replaces the subtree.
-        write(&mut cascade, "cfg", Value::map());
-        assert_eq!(cascade.read_children(&path!("cfg")).unwrap(), Some(vec![]));
-        assert_eq!(
-            cascade
-                .read_children_page(&path!("cfg"), 0, 5)
-                .unwrap()
-                .unwrap()
-                .names,
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn cascade_tombstones_compact_beneath_a_covering_one() {
-        let items = (0..3i64)
-            .map(|x| Value::Map([("x".to_string(), Value::from(x))].into()))
-            .collect::<Vec<_>>();
-        let mut cascade = Cascade::new(MapStore::new(), mem(&[("items", Value::Array(items))]));
-        let null = || Record::parsed(Value::Null);
-        for i in 0..3usize {
-            cascade
-                .write(&path!("items").child(i).join(&path!("x")), null())
-                .unwrap();
-        }
-        assert_eq!(cascade.hidden.len(), 3);
-        // Deleting the last element hides it and absorbs its tombstone.
-        cascade.write(&path!("items/2"), null()).unwrap();
-        assert_eq!(cascade.hidden.len(), 3);
-        cascade.write(&path!("items/1"), null()).unwrap();
-        assert_eq!(cascade.hidden.len(), 2);
-        // Hiding the array absorbs everything beneath it.
-        cascade.write(&path!("items"), null()).unwrap();
-        assert_eq!(cascade.hidden.len(), 1);
-        assert_eq!(value_of(&mut cascade, &path!("items")), None);
-    }
-
-    #[test]
-    fn cascade_null_on_a_numeric_map_key_is_a_map_delete() {
-        let fallback = mem(&[("m/1", Value::from(1i64)), ("m/2", Value::from(2i64))]);
-        let mut cascade = Cascade::new(MapStore::new(), fallback);
-        cascade
-            .write(&path!("m/1"), Record::parsed(Value::Null))
-            .unwrap();
-        assert_eq!(value_of(&mut cascade, &path!("m/1")), None);
-        assert_eq!(
-            value_of(&mut cascade, &path!("m/2")),
-            Some(Value::from(2i64))
-        );
-        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
-    }
-
-    #[test]
-    fn cascade_index_write_over_a_fallback_array_replaces_it_with_a_map() {
-        let fallback = mem(&[("items", Value::from(vec!["a", "b", "c"]))]);
-        let mut cascade = Cascade::new(MapStore::new(), fallback);
-        cascade
-            .write(&path!("items/2"), Record::parsed(Value::Null))
-            .unwrap();
-        cascade
-            .write(&path!("items/1"), Record::parsed(Value::Null))
-            .unwrap();
-        assert_eq!(
-            value_of(&mut cascade, &path!("items")),
-            Some(Value::from(vec!["a"]))
-        );
-        // The documented consequence of "the primary wins whole".
-        cascade
-            .write(&path!("items/1"), Record::parsed(Value::from("z")))
-            .unwrap();
-        assert_eq!(
-            value_of(&mut cascade, &path!("items")),
-            Some(Value::Map([("1".to_string(), Value::from("z"))].into()))
-        );
-        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
     }
 
     #[cfg(feature = "async")]
@@ -1993,56 +2710,6 @@ mod detached {
     impl<S: DetachedWriter> DetachedWriter for Masked<S> {
         fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
             self.inner.write_detached(to, data)
-        }
-    }
-    // The shared fallback is intentional: after awaiting a primary miss we
-    // must still access the SAME fallback, without borrowing the Cascade or
-    // speculatively constructing an effectful fallback operation.
-    impl<A: DetachedReader, B: DetachedReader + 'static> DetachedReader
-        for Cascade<A, DetachedShared<B>>
-    {
-        fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
-            let primary = self.primary.read_detached(from);
-            let mut fallback = self.fallback.clone();
-            let hidden = self.hidden.clone();
-            let path = from.clone();
-            Box::pin(async move {
-                if let Some(record) = primary.await? {
-                    if !merges(&record) || hidden.covers(&path) {
-                        return Ok(Some(record));
-                    }
-                    let below = hidden.below(&path);
-                    let under = without_hidden(fallback.read_detached(&path).await?, &below)?;
-                    return Ok(Some(layer(under, record)));
-                }
-                if hidden.covers(&path) {
-                    return Ok(None);
-                }
-                let below = hidden.below(&path);
-                without_hidden(fallback.read_detached(&path).await?, &below)
-            })
-        }
-    }
-    impl<A: DetachedWriter, B: DetachedReader + 'static> DetachedWriter
-        for Cascade<A, DetachedShared<B>>
-    {
-        fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
-            // A detached write cannot consult the fallback before it starts,
-            // so once the primary write succeeds it probes the fallback and
-            // hides exactly the written path if the fallback has something
-            // there (or cannot say). (Reads truncate a fallback array at a
-            // hidden element, so its listing never shows a shifted index.)
-            let operation = self.primary.write_detached(to, data);
-            let mut fallback = self.fallback.clone();
-            let hidden = self.hidden.clone();
-            let to = to.clone();
-            Box::pin(async move {
-                let written = operation.await?;
-                if !hidden.covers(&to) && !matches!(fallback.read_detached(&to).await, Ok(None)) {
-                    hidden.hide(&to);
-                }
-                Ok(written)
-            })
         }
     }
 }

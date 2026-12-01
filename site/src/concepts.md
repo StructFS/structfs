@@ -156,7 +156,7 @@ Because every store has the same shape, stores can wrap stores. A small set of c
 ::: concept-tree
 ReadOnly(store) <span class="tree-label">← writes become PermissionDenied</span><br>
 Rooted(store, prefix) <span class="tree-label">← confine to a subtree; nothing outside is addressable</span><br>
-Cascade([a, b, c]) <span class="tree-label">← layered reads: first hit wins</span><br>
+Cascade(Cascade(system)) <span class="tree-label">← overlay mounts: user over org over a live, never-written system tier</span><br>
 Masked(store, patterns) <span class="tree-label">← component-wise redaction of reads</span><br>
 Shared(store) <span class="tree-label">← one store, many owners</span>
 :::

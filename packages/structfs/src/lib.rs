@@ -24,8 +24,8 @@
 //! - **The root** holds the core vocabulary of `structfs-core-store`: the
 //!   [`Reader`]/[`Writer`]/[`Store`] traits, [`Path`], [`PathComponent`],
 //!   [`path!`], [`Value`], [`Record`], [`Format`], [`Error`], [`MemoryStore`],
-//!   the combinators ([`ReadOnly`], [`Cascade`], [`Shared`], [`Rooted`],
-//!   [`Masked`]), mounting ([`MountStore`], [`OverlayStore`]) and the
+//!   the combinators ([`ReadOnly`], [`Cascade`] with its [`Layer`],
+//!   [`Shared`], [`Rooted`], [`Masked`]), mounting ([`MountStore`], [`OverlayStore`]) and the
 //!   [`conformance`] checks. With the `async` feature the root also holds the
 //!   async and detached trait families (`AsyncReader`, `DetachedReader`,
 //!   `SharedReader`, …). [`Bytes`] is the `bytes` crate's type, re-exported
@@ -64,6 +64,41 @@
 //! # Ok::<(), Error>(())
 //! ```
 //!
+//! ## Persisting a cascade's layer
+//!
+//! A [`Cascade`] keeps its overrides and deletes in a serde-serialisable
+//! [`Layer`], so with `persist` they can live in a [`persist::BackedStore`]
+//! beside anything else and come back after a restart:
+//!
+//! ```rust
+//! # #[cfg(feature = "persist")] {
+//! use structfs::persist::{BackedStore, JsonFileBacking};
+//! use structfs::typed::{TypedReader, TypedWriter};
+//! use structfs::{path, Cascade, Layer, MemoryStore, Reader, Record, Value, Writer};
+//!
+//! let file = std::env::temp_dir().join(format!("structfs-layer-{}.json", std::process::id()));
+//! let defaults = || {
+//!     let mut store = MemoryStore::new();
+//!     store.write(&path!("font"), Record::parsed(Value::from("mono"))).unwrap();
+//!     store
+//! };
+//!
+//! let mut config = Cascade::new(defaults());
+//! config.write(&path!("font"), Record::parsed(Value::Null))?;
+//! let mut saved = BackedStore::open(JsonFileBacking::new(&file))?;
+//! saved.write_typed(&path!("layers/config"), config.layer())?;
+//! drop((saved, config));
+//!
+//! // After a restart: the delete still holds.
+//! let mut saved = BackedStore::open(JsonFileBacking::new(&file))?;
+//! let layer: Layer = saved.read_typed(&path!("layers/config"))?.unwrap();
+//! let mut config = Cascade::with_layer(defaults(), layer);
+//! assert!(config.read(&path!("font"))?.is_none());
+//! # std::fs::remove_file(&file).ok();
+//! # }
+//! # Ok::<(), structfs::Error>(())
+//! ```
+//!
 //! ## Features
 //!
 //! Default features expose only the core interface. Everything else is opt-in:
@@ -94,9 +129,9 @@
 
 pub use structfs_core_store::{
     Bytes, Cascade, ChildNames, ChildPage, Codec, CodecDiagnostic, CodecErrorKind, CodecOperation,
-    Error, Format, LazyRecord, Masked, MemoryStore, NoCodec, Path, PathComponent, PathError,
-    ReadOnly, Reader, Record, Reference, Rooted, Shared, Store, TypeDescriptor, TypeInfo, Value,
-    Writer,
+    Error, Format, Layer, LayerNode, LazyRecord, Masked, MemoryStore, NoCodec, Path, PathComponent,
+    PathError, ReadOnly, Reader, Record, Reference, Rooted, Shared, Store, TypeDescriptor,
+    TypeInfo, Value, Writer,
 };
 
 pub use structfs_core_store::mount_store::{MountStore, StoreFactory};
