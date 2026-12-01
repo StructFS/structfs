@@ -245,7 +245,13 @@ scheduler fires them at scheduling points, in virtual time (spec 16,
 *Turns Under Determinism*). A
 seeded run without the scheduler runs them live; a watch on
 `iso/time/after/{ms}`, like a timer, waits wall-clock time and never
-advances the virtual clock.
+advances the virtual clock. Their events arrive in the mailbox from
+background waits whenever they fire, so no turn boundary pins how much
+virtual time each one stands for, and the event read is recorded as an
+answer like any other. A turn-driven Block's *wake set* differs: its
+`deadline` and `iso/time/after/{ms}` watches are time wakes the idle wait
+keeps itself, waited in wall time and recorded as a clock advance on the
+next turn line (spec 16, *Turns Under Determinism*, *Clock advances*).
 
 A Response is an `effect`: its payload leaves the Block for the caller,
 and its acknowledgement is recorded like any write's. On replay the
@@ -457,8 +463,12 @@ since its previous line that no operation accounts for (spec 16, *Clock
 advances*); a replaying reader ignores it, and a seek adds it to the
 clock. Any Block's transcript opens with a `"compat"` record, which is not
 an operation, when its manifest declares a `replay_key` (spec 16, *The
-replay key*). A reader that predates these refuses the transcript or
-diverges at the line.
+replay key*). A reader that predates these lines refuses the transcript
+or diverges at the line. A reader that predates `advance_ns` ignores the
+field, as it ignores any unknown field of a line it knows, so it replays
+such a transcript correctly but a seek through it lands with the clock
+behind. The field is new in the reference hosts' 0.6, and only 0.6
+writes it, so no reader released before it meets one.
 
 The answer is one of four shapes, mirroring the four things a boundary
 can say:
