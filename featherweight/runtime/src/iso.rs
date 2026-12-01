@@ -710,6 +710,8 @@ impl IsoSurface {
                 ),
                 (
                     "ready".to_string(),
+                    // After a shutdown request this answers
+                    // `{readable: 0, eof: true}` for good (spec 09).
                     Value::from("read: park until rx would answer (blocking; watchable)"),
                 ),
                 ("tx".to_string(), Value::from(CONSOLE_TX)),
@@ -766,6 +768,11 @@ impl IsoSurface {
                         ready = self.console.ready() => ready,
                         () = self.cell.wait_shutdown_requested() => self.console.readiness(),
                     };
+                    // An immediate shutdown can land after the biased
+                    // check: it still fails the wait, never latches EOF.
+                    if self.cell.cancel.is_cancelled() {
+                        return Err(Error::cancelled("console wait interrupted by shutdown"));
+                    }
                     match ready {
                         // Asked to stop, with nothing left: the end.
                         (0, _) if self.cell.shutdown_requested() => {
