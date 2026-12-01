@@ -60,7 +60,10 @@ marks changes that need caller edits or change observable behaviour.
   recorded `<a>`, artifact declares `<b>`"), answering no operation. A
   host matches on the variant through the new `BlockView::last_failure`,
   which also carries a wasm driver's typed error (a trap, an exhausted
-  backstop, a refused seek); `last_error` stays its message.
+  backstop, a refused seek) and a replay's divergence, whichever block
+  diverged, as a typed `conflict`; `last_error` stays its message, so a
+  divergence now reads `store error: conflict: replay diverged …` for
+  every block.
 - featherweight-runtime, featherweight: seek to a unit (spec 16, *Seek to
   a unit*). `TranscriptMode::SeekStamp` replays a turn-driven block turn
   by turn until its `turn_stamp` first reads the stamp, splitting the

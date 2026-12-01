@@ -345,11 +345,11 @@ impl RuntimeInner {
 
     /// A seek to a unit names its target by transcript key
     /// ([`crate::TranscriptMode::SeekStamp`]). A target inside the
-    /// assembly tree just prepared (its key begins with `scope`) that no
-    /// block of it claimed names no Block: refused (`invalid_argument`)
-    /// before anything starts, rather than seeking every block by count.
-    /// A target in another tree (one a block may spawn later) is not
-    /// judged here.
+    /// assembly tree just prepared (its key begins with `scope`) whose
+    /// block path no block of it claimed names no Block: refused
+    /// (`invalid_argument`) before anything starts, rather than seeking
+    /// every block by count. The `#n` instance count is not judged (a
+    /// later instance may be spawned), nor is a target in another tree.
     fn check_seek_target(&self, scope: &str) -> Result<()> {
         let crate::TranscriptMode::SeekStamp { target, .. } = &self.ctx.transcript_mode else {
             return Ok(());
@@ -357,17 +357,18 @@ impl RuntimeInner {
         if target.split('/').next() != Some(scope) {
             return Ok(());
         }
-        let (base, n) = match target.rsplit_once('#') {
-            Some((base, n)) => (base, n.parse::<u64>().unwrap_or(0)),
-            None => (target.as_str(), 1),
-        };
+        // Only the block path is judged, never the `#n` count: `…/c#2` is
+        // the second instance of `…/c`, which a later instantiation (a
+        // spawner's next spawn) may make.
+        let base = target
+            .rsplit_once('#')
+            .map_or(target.as_str(), |(base, _)| base);
         let claimed = self
             .ctx
             .transcript_keys
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(base)
-            .is_some_and(|uses| n >= 1 && *uses >= n);
+            .contains_key(base);
         if claimed {
             return Ok(());
         }

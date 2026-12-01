@@ -245,6 +245,22 @@ async fn a_tolerant_block_cannot_finish_a_diverged_replay() {
     assert_eq!(cell.state(), BlockState::Failed);
     let error = cell.last_error().unwrap_or_default();
     assert!(error.contains("replay diverged at entry 0"), "{error}");
+    // The run fails with the divergence typed — a `conflict`, rendered as
+    // a turn-driven block's driver renders it.
+    assert!(
+        error.starts_with("store error: conflict: replay diverged"),
+        "{error}"
+    );
+    assert!(
+        matches!(
+            cell.last_failure().as_deref(),
+            Some(featherweight_runtime::RuntimeError::Store(
+                Error::Conflict { .. }
+            ))
+        ),
+        "{:?}",
+        cell.last_failure()
+    );
     let tolerant = tolerant.lock().unwrap().clone();
     assert_eq!(tolerant.len(), 2);
     assert!(

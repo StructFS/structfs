@@ -341,7 +341,12 @@ async fn drive(
             if matches!(&outcome, Err(failed) if failed.contains(&message)) {
                 return outcome;
             }
-            return Err(message);
+            // Otherwise — a block that swallowed the divergence, a native
+            // block — the run fails with it typed, as a turn-driven
+            // block's driver fails: the same `conflict`, the same message.
+            return Err(block.cell.note_failure(RuntimeError::Store(
+                structfs_core_store::Error::conflict(message),
+            )));
         }
     }
     // A replay that ends on its own short of its transcript did not

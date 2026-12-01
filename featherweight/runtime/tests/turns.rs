@@ -737,6 +737,11 @@ async fn a_changed_stamp_diverges() {
         error.contains(&format!("diverged at entry {draw}")),
         "{error}"
     );
+    // Rendered as a run-driven block's divergence is.
+    assert!(
+        error.starts_with("store error: conflict: replay diverged"),
+        "{error}"
+    );
     assert!(
         error.contains("stamp 1000") && error.contains("stamp 1001"),
         "{error}"
@@ -1803,32 +1808,51 @@ async fn a_split_that_skips_a_recorded_operation_diverges() {
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
 }
 
-/// A seek to a unit whose target names no block of the assembly it is in
-/// is refused at instantiation, before anything runs.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_seek_target_that_names_no_block_is_refused() {
-    let dir = tempfile::tempdir().unwrap();
+/// A runtime seeking `target` to stamp 10, and the definition of a
+/// one-counter assembly named `assembly` (its block `c`), in `dir`.
+fn seeking(target: &str, assembly: &str, dir: &std::path::Path) -> (Runtime, AssemblyDef) {
     let (_transcripts, provider) = shared_transcripts();
     let seek = runtime_with(
         config().with_transcripts(TranscriptMode::SeekStamp {
             provider,
-            target: "turns/nobody".into(),
+            target: target.into(),
             stamp: 10,
             pause: false,
             to: Arc::new(|_: &str| None),
         }),
         ScriptedStdio::interactive(),
     );
-    std::fs::write(
-        dir.path().join("c.wasm"),
-        wat::parse_str(counter_wat()).unwrap(),
-    )
-    .unwrap();
-    let def = AssemblyDef::from_str(
-        r#"{"assembly": "turns", "blocks": {"c": {"artifact": "c.wasm", "args": ["10"]}},
-            "public": "c"}"#,
-    )
-    .unwrap();
+    std::fs::write(dir.join("c.wasm"), wat::parse_str(counter_wat()).unwrap()).unwrap();
+    let def = serde_json::json!({
+        "assembly": assembly,
+        "blocks": {"c": {"artifact": "c.wasm", "args": ["10"]}},
+        "public": "c",
+    });
+    (seek, AssemblyDef::from_str(&def.to_string()).unwrap())
+}
+
+/// A seek's target may name a later instance of a block (`…/c#2`, the
+/// definition instantiated again, as a spawner's next spawn does): the
+/// instantiations before it are not refused, whatever the count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_target_may_name_a_later_instance() {
+    for (target, assembly, instances) in [("turns/c#2", "turns", 2), ("worker/c#3", "worker", 3)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (seek, def) = seeking(target, assembly, dir.path());
+        for n in 1..=instances {
+            let instance = seek.instantiate(&def, HashMap::new(), dir.path());
+            assert!(instance.is_ok(), "{target}: instance {n} was refused");
+            instance.unwrap().shutdown(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+/// A seek to a unit whose target names no block of the assembly it is in
+/// is refused at instantiation, before anything runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_target_that_names_no_block_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (seek, def) = seeking("turns/nobody#2", "turns", dir.path());
     let Err(error) = seek.instantiate(&def, HashMap::new(), dir.path()) else {
         panic!("a seek naming no block was not refused");
     };
