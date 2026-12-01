@@ -9,6 +9,7 @@
 //! [`network`] it provides as the `$net` import, and the process setup
 //! the CLI does for it ([`raise_open_file_limit`]).
 
+pub mod checkpoints;
 pub mod network;
 
 /// The most open files a macOS process may ask for (`OPEN_MAX`), where the

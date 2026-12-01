@@ -496,6 +496,16 @@ impl AssemblyDef {
         Self::from_value(&value)
     }
 
+    /// This definition as the Value [`Self::from_value`] reads back (what
+    /// `instances` in a management store takes). Extension (`x-`) fields
+    /// are not kept.
+    pub fn to_value(&self) -> Value {
+        self.to_value_with(&|_, block| match &block.inline {
+            Some(inline) => inline.to_value(),
+            None => Value::from(block.artifact.as_str()),
+        })
+    }
+
     /// This definition as a Value that [`Self::from_value`] reads back,
     /// each block's artifact as `artifact` names it (a nested assembly's
     /// may be its definition inline). Extension (`x-`) fields are not kept.
@@ -727,6 +737,26 @@ mod validation_regressions {
                 .to_string();
             assert!(error.contains(&format!("blocks.a.{field}")), "{error}");
         }
+    }
+
+    /// A definition's Value reads back as the same definition, a nested
+    /// assembly given inline included (a checkpoint's resolved form).
+    #[test]
+    fn a_definition_reads_back_from_its_value() {
+        let def = AssemblyDef::from_str(
+            r#"{"assembly":"a","version":"1","public":"c",
+                "blocks":{"c":{"artifact":"c.wasm","args":["1"],"env":{"K":"v"},
+                               "stdio":"host","spawn":true,"network":{"expose":[80]}},
+                          "n":{"artifact":{"assembly":"inner","blocks":{"k":"k.wasm"},
+                                           "public":"k","imports":{"log":"a log"}}}},
+                "imports":{"log":"a log"},
+                "wiring":["c:/svc -> n","n:/log -> $log"],
+                "config":{"c":{"x":1}},"failure":{"c":"isolate"}}"#,
+        )
+        .unwrap();
+        assert!(def.blocks["n"].inline.is_some());
+        let again = AssemblyDef::from_value(&def.to_value()).unwrap();
+        assert_eq!(again, def);
     }
 
     /// YAML is a surface syntax only: anchors, flow collections, quoted

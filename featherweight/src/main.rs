@@ -87,6 +87,13 @@ struct Cli {
     /// reach means no deadline.
     #[arg(long, value_name = "SECS", default_value_t = 10, global = true)]
     stop_timeout: u64,
+    /// Run the assembly through a management store (Isotope spec 16): an
+    /// assembly that imports `$manage` is wired to it, so its blocks can
+    /// checkpoint their own instance (`instances/self/checkpoints`). When
+    /// the run ends, every checkpoint taken is written to DIR with its
+    /// pages and blobs, for `fw restore` to read in another process.
+    #[arg(long, value_name = "DIR", global = true)]
+    checkpoints: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -138,6 +145,22 @@ enum Command {
     Run {
         /// The assembly definition file.
         assembly: PathBuf,
+    },
+    /// Restore a checkpoint `fw run --checkpoints DIR` wrote (Isotope spec
+    /// 16) as a fresh instance, run it until its public block ends, and
+    /// exit with its code. Needs nothing but DIR: the definition and the
+    /// artifacts travel with the checkpoint. With --checkpoints, the
+    /// checkpoints the restored run takes are written there too.
+    Restore {
+        /// The directory the checkpoint was written to.
+        dir: PathBuf,
+        /// The checkpoint's id there.
+        checkpoint: u64,
+        /// Accept an effect the checkpoint lists (a mount its blocks wrote
+        /// through); a checkpoint listing one is refused without it.
+        /// Repeatable.
+        #[arg(long, value_name = "MOUNT")]
+        accept: Vec<String>,
     },
 }
 
@@ -761,6 +784,97 @@ fn transcript_mode(modes: &Modes) -> TranscriptMode {
     TranscriptMode::Off
 }
 
+/// The import name a definition declares to be wired to the management
+/// store `fw` runs it through.
+const MANAGE_IMPORT: &str = "manage";
+
+/// Run `def` (or, for `fw restore`, the checkpoint) through a management
+/// store until its public block ends, export the checkpoints taken to
+/// `--checkpoints` when given, and answer the exit code.
+async fn managed(
+    runtime: &Runtime,
+    cli: &Cli,
+    def: &AssemblyDef,
+    mut imports: HashMap<String, featherweight_runtime::HostStore>,
+    base_dir: &std::path::Path,
+    mut stop: tokio::sync::watch::Receiver<Option<Stopping>>,
+) -> i32 {
+    use structfs_core_store::{DetachedReader, DetachedWriter, Path, Record, Value};
+    let mgmt = runtime.management_store(base_dir);
+    if def.imports.contains_key(MANAGE_IMPORT) {
+        imports.insert(MANAGE_IMPORT.to_string(), mgmt.host_store());
+    }
+    let mut mgmt = mgmt.with_imports(imports);
+    let request = match &cli.command {
+        Command::Restore {
+            dir,
+            checkpoint,
+            accept,
+        } => {
+            let id = featherweight::checkpoints::import(&mut mgmt, dir, *checkpoint)
+                .await
+                .unwrap_or_else(|e| failure(format!("cannot restore: {e}")));
+            let mut request = std::collections::BTreeMap::from([(
+                "from".to_string(),
+                structfs_core_store::Reference::new(format!("checkpoints/{id}")).to_value(),
+            )]);
+            request.insert(
+                "accept".to_string(),
+                Value::Array(accept.iter().map(|m| Value::from(m.as_str())).collect()),
+            );
+            Value::Map(request)
+        }
+        _ => def.to_value(),
+    };
+    let handle = mgmt
+        .write_detached(
+            &Path::parse("instances").expect("valid"),
+            Record::parsed(request),
+        )
+        .await
+        .unwrap_or_else(|e| failure(e));
+    let wait = mgmt.read_detached(&handle.join(&Path::parse("wait").expect("valid")));
+    let status = tokio::select! {
+        status = wait => status,
+        _ = stop.wait_for(Option::is_some) => {
+            // A stop releases the instance: its shutdown, then its status.
+            let _ = mgmt.write_detached(&handle, Record::parsed(Value::Null)).await;
+            Ok(None)
+        }
+    };
+    let status = status
+        .ok()
+        .flatten()
+        .and_then(|record| record.as_value().cloned());
+    if let Some(dir) = &cli.checkpoints {
+        match featherweight::checkpoints::export(&mut mgmt, dir).await {
+            Ok(ids) if !ids.is_empty() => log(format_args!(
+                "fw: {} checkpoint(s) written to {}",
+                ids.len(),
+                dir.display()
+            )),
+            Ok(_) => {}
+            Err(e) => failure(format!("cannot write the checkpoints: {e}")),
+        }
+    }
+    let _ = mgmt
+        .write_detached(&handle, Record::parsed(Value::Null))
+        .await;
+    let field = |key: &str| {
+        status
+            .as_ref()
+            .and_then(|s| s.get(&Path::parse(key).ok()?).cloned())
+    };
+    if field("state") == Some(Value::from("failed")) {
+        failure(format!("assembly '{}' failed", def.name));
+    }
+    match field("code") {
+        Some(Value::Integer(code)) => u8::try_from(code).map(i32::from).unwrap_or(1),
+        Some(Value::Unsigned(code)) => u8::try_from(code).map(i32::from).unwrap_or(1),
+        _ => 0,
+    }
+}
+
 fn main() {
     // A panic that ends the process reports into a cooked terminal; one a
     // block's run catches is left to that run, which restores its own.
@@ -789,8 +903,11 @@ fn main() {
         .clone()
         .or_else(|| modes.record.as_ref().map(|dir| dir.join("session.jsonl")));
 
-    let (source, base_dir) = match &cli.command {
-        Command::Shell => (DEMO_ASSEMBLY.to_string(), PathBuf::from(".")),
+    let (def, base_dir) = match &cli.command {
+        Command::Shell => (
+            AssemblyDef::from_str(DEMO_ASSEMBLY).unwrap_or_else(|e| failure(e)),
+            PathBuf::from("."),
+        ),
         Command::Run { assembly } => {
             let source = std::fs::read_to_string(assembly)
                 .unwrap_or_else(|e| failure(format!("cannot read {}: {e}", assembly.display())));
@@ -798,14 +915,21 @@ fn main() {
                 .parent()
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
-            (source, base)
+            let mut def = AssemblyDef::from_str(&source).unwrap_or_else(|e| failure(e));
+            // The block being run prints to the terminal unless it says
+            // not to.
+            featherweight::default_public_stdio(&mut def, &source);
+            (def, base)
         }
+        // The definition the checkpoint holds, with its artifacts by blob.
+        Command::Restore {
+            dir, checkpoint, ..
+        } => (
+            featherweight::checkpoints::definition(dir, *checkpoint)
+                .unwrap_or_else(|e| failure(format!("cannot restore: {e}"))),
+            dir.clone(),
+        ),
     };
-    let mut def = AssemblyDef::from_str(&source).unwrap_or_else(|e| failure(e));
-    if let Command::Run { .. } = &cli.command {
-        // The block being run prints to the terminal unless it says not to.
-        featherweight::default_public_stdio(&mut def, &source);
-    }
     let grant = NetworkGrant::new(cli.grants.publish.clone(), cli.grants.allow_connect.clone());
     grant
         .check(&def, &base_dir)
@@ -865,6 +989,12 @@ fn main() {
     // From here a stopping signal stops the assembly gracefully, even one
     // that arrives while it is being instantiated.
     let mut stop = arm_graceful_stop(Duration::from_secs(cli.stop_timeout));
+    // Through a management store: checkpoints taken, exported, restored.
+    if cli.checkpoints.is_some() || matches!(cli.command, Command::Restore { .. }) {
+        let code = rt.block_on(managed(&runtime, &cli, &def, imports, &base_dir, stop));
+        RUN_FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
+        exit(code);
+    }
     let (assembly, report, forced, waited) = rt.block_on(async {
         let assembly = runtime
             .instantiate_async(&def, imports, &base_dir)

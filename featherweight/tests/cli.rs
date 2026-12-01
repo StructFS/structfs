@@ -691,3 +691,68 @@ fn demo_shell_exits_cleanly() {
     child.stdin.take().unwrap().write_all(b"exit\n").unwrap();
     success(child.wait_with_output().unwrap());
 }
+
+/// A turn-driven guest wired its own management store: its first turn
+/// checkpoints its instance and prints `A`, its second prints `B` and
+/// finishes. Its globals are exported, so it is checkpointable.
+const SAVER: &str = r#"(module
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $n (export "n") (mut i32) (i32.const 0))
+  (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22steps\22}}")
+  (data (i32.const 1100) "services/manage/instances/self/checkpoints")
+  (data (i32.const 1200) "{}")
+  (data (i32.const 1300) "iso/stdio/stdout")
+  (data (i32.const 1400) "\22A\22")
+  (data (i32.const 1500) "\22B\22")
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 65536))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+    (i32.const 0))
+  (func (export "turn") (param i64) (result i32)
+    (if (i32.eqz (global.get $n)) (then
+      (drop (call $write (i32.const 1100) (i32.const 42) (i32.const 1200) (i32.const 2) (i32.const 24)))
+      (drop (call $write (i32.const 1300) (i32.const 16) (i32.const 1400) (i32.const 3) (i32.const 24)))
+      (global.set $n (i32.const 1))
+      (return (i32.const 0))))
+    (drop (call $write (i32.const 1300) (i32.const 16) (i32.const 1500) (i32.const 3) (i32.const 24)))
+    (i32.const 2)))"#;
+
+/// Isotope spec 16 test 9 across processes: one `fw` run checkpoints its
+/// instance and writes the checkpoint, its pages and blobs to a directory;
+/// a second `fw` process restores it from nothing but that directory and
+/// continues where the first was (it prints only `B`).
+#[test]
+fn checkpoints_round_trip_between_fw_processes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("c.wasm"), wat::parse_str(SAVER).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("saver.json"),
+        r#"{"assembly":"saver","blocks":{"c":"c.wasm"},"public":"c",
+            "imports":{"manage":"the management store"},
+            "wiring":["c:/services/manage -> $manage"]}"#,
+    )
+    .unwrap();
+    let first = run(dir.path(), &["run", "saver.json", "--checkpoints", "saved"]);
+    assert_eq!(String::from_utf8_lossy(&first.stdout), "AB");
+    success(first);
+    let saved = dir.path().join("saved");
+    assert!(saved.join("checkpoints/0.json").exists());
+
+    // Elsewhere, with neither the definition nor the artifact.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let copied = elsewhere.path().join("saved");
+    for sub in ["checkpoints", "pages", "blobs"] {
+        std::fs::create_dir_all(copied.join(sub)).unwrap();
+        for file in std::fs::read_dir(saved.join(sub)).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(file.path(), copied.join(sub).join(file.file_name())).unwrap();
+        }
+    }
+    let second = run(elsewhere.path(), &["restore", "saved", "0"]);
+    assert_eq!(String::from_utf8_lossy(&second.stdout), "B");
+    success(second);
+    let missing = run(elsewhere.path(), &["restore", "saved", "7"]);
+    assert!(!missing.status.success());
+}
