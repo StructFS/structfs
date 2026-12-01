@@ -43,8 +43,10 @@ use crate::ExecutionOutcome;
 enum Status {
     /// No turn yet.
     Start,
-    /// The last turn returned `0`.
-    Running,
+    /// The last turn returned `0`. After a seek's split landing, the
+    /// remainder of the recorded turn's budget, `b − (N − s)`: the next
+    /// turn's budget, so the continuation keeps the recorded boundaries.
+    Running { remainder: Option<u64> },
     /// The last turn returned `1`; the wake that ended its wait, once one
     /// did (a replay takes `woke` from the transcript instead).
     Idle(Option<structfs_core_store::Value>),
@@ -60,7 +62,7 @@ impl Status {
             Status::Start => turn::woke("start"),
             // A continuation, however the Block got here: after `running`,
             // and after a stop hold is released.
-            Status::Running | Status::Stopped => turn::woke("budget"),
+            Status::Running { .. } | Status::Stopped => turn::woke("budget"),
             Status::Idle(Some(woke)) => woke.clone(),
             // Only a replay idles without a wake, and it takes `woke` from
             // its transcript.
@@ -196,7 +198,12 @@ impl CoreWasmBlock {
                             IdleExit::Interleaved(never) => match never {},
                         };
                     }
-                    (spec.quantum, status.woke())
+                    // The remainder of a split turn, then the quantum.
+                    let budget = match &mut status {
+                        Status::Running { remainder } => remainder.take(),
+                        _ => None,
+                    };
+                    (budget.unwrap_or(spec.quantum), status.woke())
                 }
                 // A replay whose transcript ends at a boundary: the
                 // recorded run ended there — short of a seek's stamp, the
@@ -248,7 +255,10 @@ impl CoreWasmBlock {
                     return Err(unit_refused(target, stamped.unwrap_or_default()));
                 }
                 namespace(store).land().await?;
-                status = Status::Running;
+                // The rest of the recorded turn's budget: b − (N − s).
+                status = Status::Running {
+                    remainder: short.map(|short| budget - short),
+                };
                 continue;
             }
             namespace(store).end_turn(result, stamped).await?;
@@ -266,7 +276,7 @@ impl CoreWasmBlock {
                 }
             }
             status = match result {
-                turn::RUNNING => Status::Running,
+                turn::RUNNING => Status::Running { remainder: None },
                 turn::IDLE => {
                     if namespace(store).replays_turns() {
                         // Under replay no wake is evaluated: the next

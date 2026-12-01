@@ -970,3 +970,137 @@ async fn fuel_is_a_per_turn_backstop() {
     let error = cell.last_error().unwrap();
     assert!(error.contains("the turn exceeded its backstop"), "{error}");
 }
+
+// === Seeks that continue ===
+
+/// The counter with its manifest's quantum set to `quantum` (four digits,
+/// so the manifest keeps its length).
+fn counter_with_quantum(quantum: u64) -> String {
+    assert!((1000..=9999).contains(&quantum));
+    counter_wat().replace("quantum\\22:1000", &format!("quantum\\22:{quantum}"))
+}
+
+/// A small deterministic generator for the randomized cases.
+struct Lcg(u64);
+
+impl Lcg {
+    fn next(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (self.0 >> 33) % n
+    }
+}
+
+/// A seeded recording of the counter: its transcript lines and session
+/// log.
+async fn record_seeded(
+    dir: &std::path::Path,
+    quantum: u64,
+    seed: u64,
+    limit: u64,
+) -> (Vec<Value>, Vec<Value>, Arc<TranscriptProvider>) {
+    let (transcripts, provider) = shared_transcripts();
+    let session = memory_log();
+    let record = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed })
+            .with_transcripts(TranscriptMode::Record(provider.clone()))
+            .with_session_log(session.clone()),
+        ScriptedStdio::interactive(),
+    );
+    let wat = counter_with_quantum(quantum);
+    let cell = finish(instantiate(&record, dir, &wat, &[&limit.to_string()])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    (
+        lines_of(&transcripts).await,
+        read_log(&session).await.unwrap(),
+        provider,
+    )
+}
+
+/// A session log's witnesses as `(op, path, outcome)`, turn witnesses
+/// included or not.
+fn projection(entries: &[Value], turns: bool) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| turns || field(e, "path") != Some(Value::from("iso/turn")))
+        .map(|e| {
+            format!(
+                "{:?} {:?} {:?}",
+                field(e, "op"),
+                field(e, "path"),
+                field(e, "outcome")
+            )
+        })
+        .collect()
+}
+
+/// Spec 16, *Seek to a unit*: seek to random stamps without pausing and
+/// run on. The replayed prefix is exactly `unit_horizon` operations, the
+/// operations equal the recording's, and the remainder of a split turn
+/// keeps `b − (N − s)` as its budget, so every turn boundary after the
+/// landing is the recording's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_landing_keeps_the_recorded_turn_boundaries() {
+    let mut rng = Lcg(0xfeed);
+    for round in 0..3 {
+        let quantum = 1000 + rng.next(9000);
+        let seed = rng.next(1 << 20);
+        let limit = 6000 + rng.next(9000);
+        let dir = tempfile::tempdir().unwrap();
+        let (lines, recorded, provider) = record_seeded(dir.path(), quantum, seed, limit).await;
+        for _ in 0..5 {
+            let stamp = rng.next(limit + 1);
+            let session = memory_log();
+            let seek = runtime_with(
+                config()
+                    .with_determinism(Determinism::Seeded { seed })
+                    .with_transcripts(TranscriptMode::SeekStamp {
+                        provider: provider.clone(),
+                        target: "turns/c".into(),
+                        stamp,
+                        pause: false,
+                        to: Arc::new(|_: &str| None),
+                    })
+                    .with_session_log(session.clone()),
+                ScriptedStdio::interactive(),
+            );
+            let wat = counter_with_quantum(quantum);
+            let cell = finish(instantiate(&seek, dir.path(), &wat, &[&limit.to_string()])).await;
+            let case = format!("round {round}, quantum {quantum}, stamp {stamp}");
+            assert_eq!(
+                cell.state(),
+                BlockState::Stopped,
+                "{case}: {:?}",
+                cell.last_error()
+            );
+            assert_eq!(cell.usage().counters["stamp"].value, limit, "{case}");
+            let seeked = read_log(&session).await.unwrap();
+            let replayed = seeked
+                .iter()
+                .filter(|e| field(e, "entry").is_some())
+                .count() as u64;
+            let horizon = featherweight_runtime::transcript::unit_horizon(&lines, stamp).unwrap();
+            assert_eq!(replayed, horizon, "{case}");
+            assert_eq!(
+                projection(&recorded, false),
+                projection(&seeked, false),
+                "{case}"
+            );
+            // After the landing: the recording's turns, but for the turn
+            // line the live remainder of a split turn begins with.
+            let h = horizon as usize;
+            let mut after = projection(&seeked[h..], true);
+            let recorded_after = projection(&recorded[h..], true);
+            if after.len() == recorded_after.len() + 1 {
+                after.remove(0);
+            }
+            assert_eq!(
+                after, recorded_after,
+                "{case}: turn boundaries after the landing"
+            );
+        }
+    }
+}
