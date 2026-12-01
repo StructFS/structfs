@@ -266,6 +266,7 @@ impl CoreWasmBlock {
                 if stamped != Some(target) {
                     return Err(unit_refused(target, stamped.unwrap_or_default()));
                 }
+                namespace(store).check_split(target)?;
                 namespace(store).land().await?;
                 // The rest of the recorded turn's budget: b − (N − s).
                 status = Status::Running {

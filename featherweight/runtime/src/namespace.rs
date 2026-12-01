@@ -788,6 +788,16 @@ impl Namespace {
         Ok(())
     }
 
+    /// A split turn returned at the seek's `stamp`: check that it made
+    /// every recorded operation stamped at or before it
+    /// (`BlockTranscript::check_split`).
+    pub(crate) fn check_split(&mut self, stamp: u64) -> Result<(), Error> {
+        match &mut self.transcript {
+            Some(transcript) => transcript.check_split(stamp),
+            None => Ok(()),
+        }
+    }
+
     /// Whether turns are answered from a transcript, so no wake is
     /// evaluated and no hold waited on.
     pub(crate) fn replays_turns(&self) -> bool {

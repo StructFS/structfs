@@ -336,6 +336,11 @@ async fn drive(
     // finished must not pass for a reproduction (spec 12).
     if let Some(diverged) = divergence {
         if let Some(message) = diverged.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            // A run that already failed with the divergence (typed, from
+            // its driver) keeps that failure.
+            if matches!(&outcome, Err(failed) if failed.contains(&message)) {
+                return outcome;
+            }
             return Err(message);
         }
     }

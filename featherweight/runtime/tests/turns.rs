@@ -1704,3 +1704,97 @@ async fn a_landing_fast_forwards_seeded_sources() {
         assert_eq!(live, draws[stamp as usize..], "stamp {stamp}");
     }
 }
+
+/// A counter that breaks split invariance: it drains its mailbox every
+/// 100th tick only in turns of a budget of 1000 or more, so a short turn
+/// skips operations a whole turn makes at the same ticks.
+fn unsplittable_counter() -> String {
+    let honest = "(if (i64.eqz (i64.rem_u (global.get $ticks) (i64.const 100)))\n        \
+                  (then (call $drain)))";
+    let wat = counter_wat();
+    assert!(wat.contains(honest), "the fixture's drain moved");
+    wat.replace(
+        honest,
+        "(if (i64.eqz (i64.rem_u (global.get $ticks) (i64.const 100)))\n        \
+         (then (if (i64.ge_u (local.get $budget) (i64.const 1000)) (then (call $drain)))))",
+    )
+}
+
+/// Spec 16, *Seek to a unit*: a split turn that returns at the stamp must
+/// have made every recorded operation stamped at or before it. A Block
+/// whose short turn skips one breaks split invariance: the seek diverges
+/// at that entry, typed, instead of landing with recorded operations
+/// unaccounted for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_that_skips_a_recorded_operation_diverges() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(
+        &record,
+        dir.path(),
+        &unsplittable_counter(),
+        &["3000"],
+    ))
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let lines = lines_of(&transcripts).await;
+    // The drain the short turn will skip: stamped 1100.
+    let drain = lines
+        .iter()
+        .position(|line| {
+            field(line, "path") == Some(Value::from("iso/server/requests/pending"))
+                && field(line, "stamp") == Some(Value::Integer(1100))
+        })
+        .unwrap();
+
+    let seek = |stamp: u64| {
+        runtime_with(
+            config().with_transcripts(TranscriptMode::SeekStamp {
+                provider: provider.clone(),
+                target: "turns/c".into(),
+                stamp,
+                pause: false,
+                to: Arc::new(|_: &str| None),
+            }),
+            ScriptedStdio::interactive(),
+        )
+    };
+    // 1150 splits the second turn (1000..2000) with a budget of 150.
+    let cell = finish(instantiate(
+        &seek(1150),
+        dir.path(),
+        &unsplittable_counter(),
+        &["3000"],
+    ))
+    .await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let error = cell.last_error().unwrap();
+    assert!(
+        error.contains(&format!("diverged at entry {drain}")),
+        "{error}"
+    );
+    assert!(error.contains("broke split invariance"), "{error}");
+    assert!(
+        matches!(
+            cell.last_failure().as_deref(),
+            Some(featherweight_runtime::RuntimeError::Store(
+                Error::Conflict { .. }
+            ))
+        ),
+        "{:?}",
+        cell.last_failure()
+    );
+    // At 1050 the short turn skips nothing recorded: it lands.
+    let cell = finish(instantiate(
+        &seek(1050),
+        dir.path(),
+        &unsplittable_counter(),
+        &["3000"],
+    ))
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+}

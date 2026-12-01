@@ -1365,6 +1365,45 @@ impl BlockTranscript {
         )
     }
 
+    /// A split turn returned `0` at the seek's `stamp` (spec 16, *Seek to
+    /// a unit*): by split invariance it made every recorded operation of
+    /// the turn stamped at or before `stamp`, so the next recorded line
+    /// must be stamped after it. One stamped at or before it is an
+    /// operation the short turn skipped: the Block broke split invariance,
+    /// and the seek diverges at that entry rather than land with recorded
+    /// operations unaccounted for (other Blocks' horizons assume they ran).
+    pub(crate) fn check_split(&mut self, stamp: u64) -> Result<(), Error> {
+        let BlockTranscript::Replaying { entries, .. } = self else {
+            return Ok(());
+        };
+        let next = entries.iter().find_map(|line| match line {
+            Line::Op(index, recorded) => Some((*index, recorded.clone())),
+            Line::Repeat {
+                line,
+                cycle,
+                at,
+                stamps,
+                ..
+            } => Some((*line, Recorded::repeated(cycle, *at, *stamps))),
+            Line::Class(_) => None,
+        });
+        match next {
+            Some((index, recorded))
+                if !matches!(*recorded, Recorded::Turned { .. })
+                    && recorded.stamp().is_some_and(|at| at <= stamp) =>
+            {
+                let skipped = recorded.describe();
+                let at = recorded.stamp().unwrap_or_default();
+                Err(self.diverge(format!(
+                    "replay diverged at entry {index}: the turn split at stamp {stamp} \
+                     returned without {skipped}, recorded at stamp {at} — the block broke \
+                     split invariance"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// A seek to a unit reached its landing point: drop the rest of the
     /// transcript, so the next operation hands off, and answer what the
     /// prefix consumed and touched (as [`Self::preamble_profile`] does
