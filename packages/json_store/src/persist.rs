@@ -688,6 +688,84 @@ mod tests {
         assert!(reopened.read(&path!("other")).unwrap().is_some());
     }
 
+    /// A backing whose save reaches "disk" and then, while `fail`, errors
+    /// (an fsync failing after the rename).
+    #[derive(Clone, Default)]
+    struct SavesThenFails {
+        disk: std::sync::Arc<std::sync::Mutex<Option<Value>>>,
+        fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Backing for SavesThenFails {
+        fn load(&mut self) -> Result<Option<Value>, Error> {
+            Ok(self.disk.lock().unwrap().clone())
+        }
+        fn save(&mut self, root: &Value) -> Result<(), Error> {
+            *self.disk.lock().unwrap() = Some(root.clone());
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(Error::Io(std::io::Error::other("fsync failed")));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_persisted_cascade_reconciles_after_an_ambiguous_save() {
+        use structfs_core_store::Cascade;
+        let backing = SavesThenFails::default();
+        let defaults = || {
+            let mut store = MemoryStore::new();
+            store
+                .write(&path!("font"), Record::parsed(Value::from("mono")))
+                .unwrap();
+            store
+        };
+        let font = |cascade: &mut Cascade<MemoryStore>| {
+            cascade
+                .read(&path!("font"))
+                .unwrap()
+                .map(|record| record.as_value().unwrap().clone())
+        };
+        let at = path!("layers/config");
+        let open = || BackedStore::open(backing.clone()).unwrap();
+        let mut config = Cascade::persisted(defaults(), open(), at.clone()).unwrap();
+        backing
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(config
+            .write(&path!("font"), Record::parsed(Value::Null))
+            .is_err());
+        // The cascade reads as before, but the delete reached the disk and
+        // the fenced store refuses further writes.
+        assert_eq!(font(&mut config), Some(Value::from("mono")));
+        backing
+            .fail
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let fenced = config.write(&path!("lang"), Record::parsed(Value::from("fr")));
+        assert!(matches!(fenced, Err(Error::Conflict { .. })), "{fenced:?}");
+        // Reading the store alone cannot tell: it serves the acknowledged
+        // layer until recovered.
+        config.reload().unwrap();
+        assert_eq!(font(&mut config), Some(Value::from("mono")));
+
+        // Reconcile: recover the store, then adopt what it holds.
+        assert!(config.store_mut::<MemoryStore>().is_none());
+        let store = config.store_mut::<BackedStore<SavesThenFails>>().unwrap();
+        assert!(store.needs_recovery());
+        store.recover().unwrap();
+        config.reload().unwrap();
+        assert_eq!(font(&mut config), None);
+        config
+            .write(&path!("lang"), Record::parsed(Value::from("fr")))
+            .unwrap();
+        let layer = config.layer().clone();
+        drop(config);
+        // A restart agrees with the cascade.
+        let mut restarted = Cascade::persisted(defaults(), open(), at).unwrap();
+        assert_eq!(restarted.layer(), &layer);
+        assert_eq!(font(&mut restarted), None);
+    }
+
     #[test]
     fn null_delete_is_persisted() {
         let dir = tempfile::tempdir().unwrap();

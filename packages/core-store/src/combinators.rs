@@ -178,8 +178,10 @@ impl<S: Reader> Writer for ReadOnly<S> {
 /// beneath a path. Persisted, a write or revert that changes the layer
 /// builds the new layer, writes its [`Layer::to_value`] to the store, and
 /// only then adopts it: if that write fails the call returns its error and
-/// the cascade reads exactly as before. Otherwise the layer is edited in
-/// place. On the layer, [`Layer::apply`] squashes it onto a
+/// the cascade reads exactly as before, though the store may have taken the
+/// change ([`persisted`](Self::persisted) says how to reconcile, with
+/// [`store_mut`](Self::store_mut) and [`reload`](Self::reload)). Otherwise
+/// the layer is edited in place. On the layer, [`Layer::apply`] squashes it onto a
 /// snapshot of the lower store's root and [`Layer::write_to`] commits it into
 /// a store. For detached (async) access, wrap the cascade in [`Shared`]:
 /// `Shared::new(cascade)` implements `DetachedReader`/`DetachedWriter`.
@@ -226,7 +228,31 @@ pub struct Cascade<L> {
     lower: L,
     layer: Layer,
     /// Where [`persisted`](Self::persisted) keeps the layer.
-    persist: Option<(Box<dyn Store>, Path)>,
+    persist: Option<(Box<dyn PersistStore>, Path)>,
+}
+
+/// A persisted cascade's store, kept so the caller can reach it by type
+/// ([`Cascade::store_mut`]).
+trait PersistStore: Store {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+    fn as_store_mut(&mut self) -> &mut dyn Store;
+}
+
+impl<S: Store + 'static> PersistStore for S {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn as_store_mut(&mut self) -> &mut dyn Store {
+        self
+    }
+}
+
+/// The layer `store` holds at `at` (empty if nothing).
+fn load_layer<S: Store + ?Sized>(store: &mut S, at: &Path) -> Result<Layer, Error> {
+    match parsed(store.read(at)?)? {
+        None => Ok(Layer::new()),
+        Some(value) => Layer::from_value(&value),
+    }
 }
 
 /// The copy-on-write upper layer of a [`Cascade`]: its sets, deletes and
@@ -1135,24 +1161,49 @@ impl<L> Cascade<L> {
     /// from `store.read(at)` ([`Layer::from_value`]; nothing there, or
     /// `Null`, is an empty layer), and written back there
     /// ([`Layer::to_value`]) by every write or revert that changes it,
-    /// before the cascade adopts it. If that write fails, the cascade's
-    /// write or revert returns its error and nothing changes. An empty
-    /// layer writes `Null`, deleting the value at `at`. Durability is the
-    /// store's: a `structfs-json-store` `BackedStore` with
-    /// `Durability::Synced`, say.
+    /// before the cascade adopts it. An empty layer writes `Null`, deleting
+    /// the value at `at`. Durability is the store's: a `structfs-json-store`
+    /// `BackedStore` with `Durability::Synced`, say. Each change writes the
+    /// whole layer, so it suits configuration-sized layers.
+    ///
+    /// **When the store write fails**, the cascade's write or revert returns
+    /// the error and the cascade keeps its layer, but the store may still
+    /// have taken the new one: a `BackedStore` whose save failed after the
+    /// file was replaced has the refused layer on disk, and refuses further
+    /// writes until `recover`. Its reads still serve the old layer, so the
+    /// cascade cannot tell by reading. To reconcile, reach the store with
+    /// [`store_mut`](Self::store_mut) (`recover` it, for a `BackedStore`),
+    /// then [`reload`](Self::reload) to adopt the layer the store holds.
     ///
     /// Errors: the store's read error; `UnsupportedFormat` for a raw record
     /// at `at`; `InvalidArgument` for a value that is not a layer.
     pub fn persisted<S: Store + 'static>(lower: L, mut store: S, at: Path) -> Result<Self, Error> {
-        let layer = match parsed(store.read(&at)?)? {
-            None => Layer::new(),
-            Some(value) => Layer::from_value(&value)?,
-        };
+        let layer = load_layer(&mut store, &at)?;
         Ok(Self {
             lower,
             layer,
             persist: Some((Box::new(store), at)),
         })
+    }
+
+    /// The store a [`persisted`](Self::persisted) cascade keeps its layer
+    /// in, if it is one and the store is an `S`: to recover it after a
+    /// failed write, say. Writing the layer's path through it directly
+    /// leaves the cascade stale until [`reload`](Self::reload).
+    pub fn store_mut<S: Store + 'static>(&mut self) -> Option<&mut S> {
+        let (store, _) = self.persist.as_mut()?;
+        (**store).as_any_mut().downcast_mut()
+    }
+
+    /// Adopt the layer a [`persisted`](Self::persisted) cascade's store
+    /// holds now (an empty layer if it holds nothing), as `persisted` reads
+    /// it. A cascade that is not persisted is unchanged. On an error the
+    /// cascade keeps its layer.
+    pub fn reload(&mut self) -> Result<(), Error> {
+        if let Some((store, at)) = self.persist.as_mut() {
+            self.layer = load_layer((**store).as_store_mut(), at)?;
+        }
+        Ok(())
     }
 
     /// Apply `edit`: in place when not persisted; otherwise on a copy that
