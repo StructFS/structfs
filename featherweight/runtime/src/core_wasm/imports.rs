@@ -1,7 +1,8 @@
 //! The `structfs` import module of the core-wasm binding: per-instance
 //! host state, guest-memory transfer, reply delivery, and the `read` /
-//! `write` import bodies, written once and instantiated for the
-//! synchronous and the asynchronous linker.
+//! `write` import bodies, written once and added to a synchronous or an
+//! asynchronous linker — the runtime's own, or an adapter's
+//! ([`add_to_linker`], [`add_to_linker_async`]).
 
 use structfs_core_store::{
     AsyncReader, AsyncWriter, Codec, Error as StoreError, Format, Path, Reader, Record, Writer,
@@ -28,19 +29,80 @@ fn host_diagnostic(error: &StoreError) -> String {
 /// Host transfer budget, independent of the guest's linear-memory size.
 const MAX_TRANSFER_BYTES: usize = 64 * 1024 * 1024;
 
-/// Per-instance host state: the block's namespace plus its codec.
-pub(super) struct CoreState<S, C> {
+/// What one guest instance's `structfs.read` / `structfs.write` imports
+/// act on: the block's namespace (or any store), the codec and format
+/// that turn the bytes crossing the boundary into the values stores take,
+/// and, optionally, the meter sampled and the execution checked at every
+/// import.
+///
+/// Keep it in the Wasmtime store's data and hand [`add_to_linker`] (or
+/// [`add_to_linker_async`]) a function that finds it there.
+pub struct CoreImports<S, C> {
     pub(super) store: S,
     pub(super) codec: C,
     pub(super) format: Format,
-    pub(super) limits: wasmtime::StoreLimits,
     /// The run's meter and its initial fuel, for samples at imports.
     pub(super) meter: Option<(ExecutionMeter, u64)>,
-    pub(super) memory: Option<wasmtime::Memory>,
     /// Checked at every import: a cancelled or expired run dispatches
     /// nothing further.
     pub(super) execution: Option<(ExecutionPolicy, CancelToken)>,
 }
+
+impl<S, C> CoreImports<S, C> {
+    /// Imports over `store`, decoding written bytes and encoding read
+    /// values with `codec` in `format` (the block's declared
+    /// serialization). Unmetered and ungoverned until configured.
+    pub fn new(store: S, codec: C, format: Format) -> Self {
+        Self {
+            store,
+            codec,
+            format,
+            meter: None,
+            execution: None,
+        }
+    }
+
+    /// Sample the guest's consumed fuel and linear-memory size into
+    /// `meter` at every import. `initial_fuel` is the fuel the Wasmtime
+    /// store started with (consumed = initial - remaining).
+    pub fn metered(mut self, meter: ExecutionMeter, initial_fuel: u64) -> Self {
+        self.meter = Some((meter, initial_fuel));
+        self
+    }
+
+    /// Check `policy`'s deadline and `cancel` at every import: once
+    /// either has passed, the import traps instead of dispatching.
+    pub fn governed(mut self, policy: ExecutionPolicy, cancel: CancelToken) -> Self {
+        self.execution = Some((policy, cancel));
+        self
+    }
+
+    /// The store the imports act on.
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    /// The store the imports act on, mutably (between guest calls).
+    pub fn store_mut(&mut self) -> &mut S {
+        &mut self.store
+    }
+
+    /// Give the store back.
+    pub fn into_store(self) -> S {
+        self.store
+    }
+}
+
+/// Per-instance host state of the runtime's own runs: the imports plus
+/// the store's limiter and the instance's memory, for final accounting.
+pub(super) struct CoreState<S, C> {
+    pub(super) imports: CoreImports<S, C>,
+    pub(super) limits: wasmtime::StoreLimits,
+    pub(super) memory: Option<wasmtime::Memory>,
+}
+
+/// Finds the imports' state in a Wasmtime store's data.
+type Get<T, S, C> = fn(&mut T) -> &mut CoreImports<S, C>;
 
 /// What an import answers: a status and the payload for the ret record
 /// (`None` zeroes it).
@@ -98,8 +160,8 @@ impl Reply {
     }
 }
 
-fn check_host<S, C>(caller: &Caller<'_, CoreState<S, C>>) -> wasmtime::Result<()> {
-    if let Some((policy, cancel)) = &caller.data().execution {
+fn check_host<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) -> wasmtime::Result<()> {
+    if let Some((policy, cancel)) = &get(caller.data_mut()).execution {
         policy
             .ensure_active(cancel)
             .map_err(|e| wasmtime::Error::msg(e.to_string()))?;
@@ -107,8 +169,8 @@ fn check_host<S, C>(caller: &Caller<'_, CoreState<S, C>>) -> wasmtime::Result<()
     Ok(())
 }
 
-fn sample_caller<S, C>(caller: &mut Caller<'_, CoreState<S, C>>) {
-    if let Some((meter, initial)) = caller.data().meter.clone() {
+fn sample_caller<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) {
+    if let Some((meter, initial)) = get(caller.data_mut()).meter.clone() {
         if let Some(memory) = caller.get_export("memory").and_then(|e| e.into_memory()) {
             meter.sample_wasm(
                 initial.saturating_sub(caller.get_fuel().unwrap_or(initial)),
@@ -133,18 +195,14 @@ pub(super) fn checked_range(
     Ok(ptr..end)
 }
 
-fn guest_memory<S, C>(
-    caller: &mut Caller<'_, CoreState<S, C>>,
-) -> wasmtime::Result<wasmtime::Memory> {
+fn guest_memory<T>(caller: &mut Caller<'_, T>) -> wasmtime::Result<wasmtime::Memory> {
     caller
         .get_export("memory")
         .and_then(Extern::into_memory)
         .ok_or_else(|| wasmtime::Error::msg("guest exports no memory"))
 }
 
-fn guest_alloc<S, C>(
-    caller: &mut Caller<'_, CoreState<S, C>>,
-) -> wasmtime::Result<TypedFunc<i32, i32>> {
+fn guest_alloc<T>(caller: &mut Caller<'_, T>) -> wasmtime::Result<TypedFunc<i32, i32>> {
     caller
         .get_export("block_alloc")
         .and_then(Extern::into_func)
@@ -153,11 +211,7 @@ fn guest_alloc<S, C>(
 }
 
 /// Read guest memory into a Vec.
-fn read_guest<S, C>(
-    caller: &mut Caller<'_, CoreState<S, C>>,
-    ptr: i32,
-    len: i32,
-) -> wasmtime::Result<Vec<u8>> {
+fn read_guest<T>(caller: &mut Caller<'_, T>, ptr: i32, len: i32) -> wasmtime::Result<Vec<u8>> {
     let memory = guest_memory(caller)?;
     let range = checked_range(
         ptr as u32 as usize,
@@ -169,8 +223,8 @@ fn read_guest<S, C>(
 
 /// The path argument of an import: a guest-contract violation traps; an
 /// invalid path is an answer (status -7).
-fn guest_path<S, C>(
-    caller: &mut Caller<'_, CoreState<S, C>>,
+fn guest_path<T>(
+    caller: &mut Caller<'_, T>,
     ptr: i32,
     len: i32,
 ) -> wasmtime::Result<std::result::Result<Path, String>> {
@@ -216,15 +270,15 @@ macro_rules! deliver {
 
 /// The body of the `structfs.read` import, shared by both linkers.
 macro_rules! read_import {
-    ($caller:ident, $path_ptr:ident, $path_len:ident, $ret_ptr:ident,
+    ($caller:ident, $get:ident, $path_ptr:ident, $path_len:ident, $ret_ptr:ident,
      $read:ident, $call:ident $(, $aw:ident)?) => {{
-        sample_caller(&mut $caller);
-        check_host(&$caller)?;
+        sample_caller(&mut $caller, $get);
+        check_host(&mut $caller, $get)?;
         let reply = match guest_path(&mut $caller, $path_ptr, $path_len)? {
             Err(message) => Reply::invalid_path(message),
             Ok(path) => {
-                let result = $caller.data_mut().store.$read(&path)$(.$aw)?;
-                let state = $caller.data();
+                let result = $get($caller.data_mut()).store.$read(&path)$(.$aw)?;
+                let state = $get($caller.data_mut());
                 Reply::read(&state.codec, &state.format, result)
             }
         };
@@ -234,15 +288,15 @@ macro_rules! read_import {
 
 /// The body of the `structfs.write` import, shared by both linkers.
 macro_rules! write_import {
-    ($caller:ident, $path_ptr:ident, $path_len:ident, $data_ptr:ident, $data_len:ident,
-     $ret_ptr:ident, $write:ident, $call:ident $(, $aw:ident)?) => {{
-        sample_caller(&mut $caller);
-        check_host(&$caller)?;
+    ($caller:ident, $get:ident, $path_ptr:ident, $path_len:ident, $data_ptr:ident,
+     $data_len:ident, $ret_ptr:ident, $write:ident, $call:ident $(, $aw:ident)?) => {{
+        sample_caller(&mut $caller, $get);
+        check_host(&mut $caller, $get)?;
         let reply = match guest_path(&mut $caller, $path_ptr, $path_len)? {
             Err(message) => Reply::invalid_path(message),
             Ok(path) => {
                 let data = read_guest(&mut $caller, $data_ptr, $data_len)?;
-                let state = $caller.data_mut();
+                let state = $get($caller.data_mut());
                 // Stores receive Values; the boundary carries bytes.
                 match state.codec.decode(&bytes::Bytes::from(data), &state.format) {
                     Err(error) => Reply::error(&error),
@@ -256,22 +310,94 @@ macro_rules! write_import {
     }};
 }
 
-pub(super) fn sync_linker<S, C>(engine: &Engine) -> Result<Linker<CoreState<S, C>>>
+/// Add the core binding's `structfs.read` and `structfs.write` imports
+/// (spec 11) to `linker`, over a synchronous store. `get` finds the
+/// [`CoreImports`] in the Wasmtime store's data.
+///
+/// This is the binding the runtime's own runs use, with every check they
+/// make: guest ranges are validated before copying, a transfer is capped
+/// at 64 MiB either way, replies are delivered through the guest's
+/// `block_alloc`, errors cross as the typed status codes, and — when the
+/// imports are [`metered`](CoreImports::metered) or
+/// [`governed`](CoreImports::governed) — every import samples the meter
+/// and refuses to dispatch once the run is cancelled or past its
+/// deadline. An adapter that wants this binding with its own run loop
+/// (turns instead of one `run()` call, say) adds it to its own linker and
+/// keeps only the loop.
+///
+/// The linker is the re-exported [`crate::adapter::wasmtime`]'s, so this
+/// follows that engine release, outside the crate's semver contract as
+/// the other [`crate::adapter`] hooks are. Configure its engine with
+/// [`crate::adapter::configure_engine`] (fuel and epochs are on, so arm
+/// every store). Use [`add_to_linker_async`] for an asynchronous store —
+/// a block's [`crate::Namespace`] in a driver.
+///
+/// ```
+/// use featherweight_runtime::adapter::{self, wasmtime};
+/// use featherweight_runtime::core_wasm::{self, CoreImports};
+/// use structfs_core_store::{path, Format, MemoryStore, Reader, Value};
+/// use structfs_serde_store::JsonCodec;
+///
+/// // The driver's own store data, holding the imports' state.
+/// struct Turns {
+///     imports: CoreImports<MemoryStore, JsonCodec>,
+/// }
+///
+/// // A guest driven in turns: each `turn` writes the JSON text `7`
+/// // to `ticks`, and the reply (the written path) lands in memory
+/// // `block_alloc` hands out.
+/// const GUEST: &str = r#"(module
+///   (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+///   (memory (export "memory") 1)
+///   (global $bump (mut i32) (i32.const 4096))
+///   (func (export "block_alloc") (param $len i32) (result i32)
+///     (global.get $bump)
+///     (global.set $bump (i32.add (global.get $bump) (local.get $len))))
+///   (data (i32.const 1024) "ticks")
+///   (data (i32.const 1040) "7")
+///   (func (export "turn") (result i32)
+///     (call $write (i32.const 1024) (i32.const 5) (i32.const 1040) (i32.const 1)
+///                  (i32.const 1056))))"#;
+///
+/// let mut config = wasmtime::Config::new();
+/// adapter::configure_engine(&mut config);
+/// let engine = wasmtime::Engine::new(&config).unwrap();
+/// let mut linker = wasmtime::Linker::<Turns>::new(&engine);
+/// core_wasm::add_to_linker(&mut linker, |turns| &mut turns.imports).unwrap();
+///
+/// let imports = CoreImports::new(MemoryStore::new(), JsonCodec, Format::JSON);
+/// let mut store = wasmtime::Store::new(&engine, Turns { imports });
+/// adapter::arm_store(&mut store, Some(1_000_000), false, || Ok(())).unwrap();
+/// let module = wasmtime::Module::new(&engine, GUEST).unwrap();
+/// let instance = linker.instantiate(&mut store, &module).unwrap();
+/// let turn = instance.get_typed_func::<(), i32>(&mut store, "turn").unwrap();
+///
+/// // The driver's loop: three turns, each answered status 0.
+/// for _ in 0..3 {
+///     assert_eq!(turn.call(&mut store, ()).unwrap(), 0);
+/// }
+/// let ticks = store.data_mut().imports.store_mut().read(&path!("ticks")).unwrap();
+/// assert_eq!(ticks.unwrap().as_value(), Some(&Value::Integer(7)));
+/// ```
+pub fn add_to_linker<T, S, C>(
+    linker: &mut Linker<T>,
+    get: fn(&mut T) -> &mut CoreImports<S, C>,
+) -> Result<()>
 where
+    T: Send + 'static,
     S: Reader + Writer + Send + 'static,
     C: Codec + Send + Sync + 'static,
 {
-    let mut linker: Linker<CoreState<S, C>> = Linker::new(engine);
     linker
         .func_wrap(
             "structfs",
             "read",
-            |mut caller: Caller<'_, CoreState<S, C>>,
-             path_ptr: i32,
-             path_len: i32,
-             ret_ptr: i32|
-             -> wasmtime::Result<i32> {
-                read_import!(caller, path_ptr, path_len, ret_ptr, read, call)
+            move |mut caller: Caller<'_, T>,
+                  path_ptr: i32,
+                  path_len: i32,
+                  ret_ptr: i32|
+                  -> wasmtime::Result<i32> {
+                read_import!(caller, get, path_ptr, path_len, ret_ptr, read, call)
             },
         )
         .map_err(|e| RuntimeError::wasm("linker", e))?;
@@ -279,17 +405,72 @@ where
         .func_wrap(
             "structfs",
             "write",
-            |mut caller: Caller<'_, CoreState<S, C>>,
-             path_ptr: i32,
-             path_len: i32,
-             data_ptr: i32,
-             data_len: i32,
-             ret_ptr: i32|
-             -> wasmtime::Result<i32> {
-                write_import!(caller, path_ptr, path_len, data_ptr, data_len, ret_ptr, write, call)
+            move |mut caller: Caller<'_, T>,
+                  path_ptr: i32,
+                  path_len: i32,
+                  data_ptr: i32,
+                  data_len: i32,
+                  ret_ptr: i32|
+                  -> wasmtime::Result<i32> {
+                write_import!(
+                    caller, get, path_ptr, path_len, data_ptr, data_len, ret_ptr, write, call
+                )
             },
         )
         .map_err(|e| RuntimeError::wasm("linker", e))?;
+    Ok(())
+}
+
+/// [`add_to_linker`] over an asynchronous store: an import that parks
+/// suspends the Wasmtime fiber, so a parked guest owns no thread. Call
+/// the guest with `call_async`.
+pub fn add_to_linker_async<T, S, C>(
+    linker: &mut Linker<T>,
+    get: fn(&mut T) -> &mut CoreImports<S, C>,
+) -> Result<()>
+where
+    T: Send + 'static,
+    S: AsyncReader + AsyncWriter + Send + 'static,
+    C: Codec + Send + Sync + 'static,
+{
+    linker
+        .func_wrap_async(
+            "structfs",
+            "read",
+            move |mut caller: Caller<'_, T>, (path_ptr, path_len, ret_ptr): (i32, i32, i32)| {
+                Box::new(async move {
+                    read_import!(
+                        caller, get, path_ptr, path_len, ret_ptr, read_async, call_async, await
+                    )
+                })
+            },
+        )
+        .map_err(|e| RuntimeError::wasm("linker", e))?;
+    linker
+        .func_wrap_async(
+            "structfs",
+            "write",
+            move |mut caller: Caller<'_, T>,
+                  (path_ptr, path_len, data_ptr, data_len, ret_ptr): (i32, i32, i32, i32, i32)| {
+                Box::new(async move {
+                    write_import!(
+                        caller, get, path_ptr, path_len, data_ptr, data_len, ret_ptr,
+                        write_async, call_async, await
+                    )
+                })
+            },
+        )
+        .map_err(|e| RuntimeError::wasm("linker", e))?;
+    Ok(())
+}
+
+pub(super) fn sync_linker<S, C>(engine: &Engine) -> Result<Linker<CoreState<S, C>>>
+where
+    S: Reader + Writer + Send + 'static,
+    C: Codec + Send + Sync + 'static,
+{
+    let mut linker = Linker::<CoreState<S, C>>::new(engine);
+    add_to_linker(&mut linker, |state| &mut state.imports)?;
     Ok(linker)
 }
 
@@ -298,34 +479,8 @@ where
     S: AsyncReader + AsyncWriter + Send + 'static,
     C: Codec + Send + Sync + 'static,
 {
-    let mut linker: Linker<CoreState<S, C>> = Linker::new(engine);
-    linker
-        .func_wrap_async(
-            "structfs",
-            "read",
-            |mut caller: Caller<'_, CoreState<S, C>>,
-             (path_ptr, path_len, ret_ptr): (i32, i32, i32)| {
-                Box::new(async move {
-                    read_import!(caller, path_ptr, path_len, ret_ptr, read_async, call_async, await)
-                })
-            },
-        )
-        .map_err(|e| RuntimeError::wasm("linker", e))?;
-    linker
-        .func_wrap_async(
-            "structfs",
-            "write",
-            |mut caller: Caller<'_, CoreState<S, C>>,
-             (path_ptr, path_len, data_ptr, data_len, ret_ptr): (i32, i32, i32, i32, i32)| {
-                Box::new(async move {
-                    write_import!(
-                        caller, path_ptr, path_len, data_ptr, data_len, ret_ptr, write_async,
-                        call_async, await
-                    )
-                })
-            },
-        )
-        .map_err(|e| RuntimeError::wasm("linker", e))?;
+    let mut linker = Linker::<CoreState<S, C>>::new(engine);
+    add_to_linker_async(&mut linker, |state| &mut state.imports)?;
     Ok(linker)
 }
 

@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+#### Featherweight
+
+- **The core binding's imports are public.**
+  `core_wasm::add_to_linker` / `add_to_linker_async` add the
+  `structfs.read`/`structfs.write` imports (spec 11) to an adapter's own
+  Wasmtime linker, over a `core_wasm::CoreImports` (store, codec, format;
+  optionally `metered` and `governed`) found in the store data by a
+  function the adapter passes. A `WasmBlockDriver` that runs the core
+  binding with its own loop (turns rather than one `run()` call) keeps the
+  runtime's range checks, 64 MiB transfer cap, `block_alloc` delivery,
+  typed status codes, meter samples and cancellation check instead of
+  rewriting them. Like the `adapter` hooks, the API names the re-exported
+  Wasmtime's types.
+
 ### Changed
 
 #### core-store

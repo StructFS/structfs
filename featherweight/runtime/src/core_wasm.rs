@@ -16,7 +16,9 @@
 //! an artifact once ([`CoreWasmEngine::prepare`]), and every run of the
 //! resulting [`CoreWasmBlock`] gets a fresh Wasmtime store. The import
 //! bodies are written once (in `imports`) and instantiated for the
-//! synchronous and the asynchronous linker.
+//! synchronous and the asynchronous linker. They are public
+//! ([`add_to_linker`], [`add_to_linker_async`], over [`CoreImports`]), so
+//! an adapter's driver can run this binding with its own run loop.
 
 use std::sync::Arc;
 
@@ -34,6 +36,7 @@ use crate::{ExecutionMeter, ExecutionOutcome, ExecutionPolicy, GrowthFailure};
 
 mod imports;
 
+pub use imports::{add_to_linker, add_to_linker_async, CoreImports};
 use imports::{async_linker, checked_range, sync_linker, CoreState};
 
 /// A no-op store for use during manifest retrieval.
@@ -231,13 +234,9 @@ impl CoreWasmEngine {
         let mut store = Store::new(
             &self.engine,
             CoreState {
-                store: NoOpStore,
-                codec: NoCodec,
-                format: Format::OCTET_STREAM,
+                imports: CoreImports::new(NoOpStore, NoCodec, Format::OCTET_STREAM),
                 limits: self.store_limits(self.memory_limit, GrowthFailure::Trap),
-                meter: None,
                 memory: None,
-                execution: None,
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -397,14 +396,13 @@ impl CoreWasmBlock {
         } = run;
         meter.configure_wasm(policy.fuel, Some(memory));
         let limits = self.engine.store_limits(memory, policy.growth_failure);
+        let fuel = policy.fuel.unwrap_or(u64::MAX);
         let state = CoreState {
-            store: host,
-            codec,
-            format,
+            imports: CoreImports::new(host, codec, format)
+                .metered(meter.clone(), fuel)
+                .governed(policy, cancel),
             limits,
-            meter: Some((meter.clone(), policy.fuel.unwrap_or(u64::MAX))),
             memory: None,
-            execution: Some((policy, cancel)),
         };
         (Store::new(&self.engine.engine, state), meter)
     }
@@ -416,6 +414,7 @@ impl CoreWasmBlock {
         store.limiter(|state| &mut state.limits);
         let (policy, cancel) = store
             .data()
+            .imports
             .execution
             .clone()
             .ok_or_else(|| RuntimeError::Policy("store has no execution policy".into()))?;
@@ -435,7 +434,7 @@ impl CoreWasmBlock {
         meter: ExecutionMeter,
     ) -> ExecutionOutcome<S> {
         let accounted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some((policy, cancel)) = &store.data().execution {
+            if let Some((policy, cancel)) = &store.data().imports.execution {
                 if !host_panicked {
                     if let Err(error) = policy.ensure_active(cancel) {
                         result = Err(error);
@@ -444,6 +443,7 @@ impl CoreWasmBlock {
             }
             let initial = store
                 .data()
+                .imports
                 .meter
                 .as_ref()
                 .map_or(u64::MAX, |(_, fuel)| *fuel);
@@ -454,7 +454,7 @@ impl CoreWasmBlock {
             }
         }));
         let _ = &mut store;
-        let host = store.into_data().store;
+        let host = store.into_data().imports.into_store();
         meter.finish();
         ExecutionOutcome {
             result,

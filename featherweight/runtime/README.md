@@ -137,6 +137,16 @@ on this crate's `component-model` feature rather than depending on Wasmtime
 itself — so it always links the runtime's exact Wasmtime release. WASI is a
 shim above the Block ABI (`featherweight-wasi`), never a runtime dependency.
 
+A driver that wants the core binding with its own run loop (turns instead
+of one `run()` call) does not rewrite the imports:
+`core_wasm::add_to_linker` (or `add_to_linker_async`, for a block's
+`Namespace`) adds `structfs.read`/`structfs.write` to the driver's linker
+over a `core_wasm::CoreImports` kept in its store data, with the runtime's
+own checks — range validation, the 64 MiB transfer cap, `block_alloc`
+delivery, typed status codes, and (when `metered`/`governed`) meter samples
+and the cancellation/deadline check at every import. Like the other hooks,
+it names Wasmtime types.
+
 ### How adapters block
 
 A driver whose guest makes synchronous namespace calls must run that work
