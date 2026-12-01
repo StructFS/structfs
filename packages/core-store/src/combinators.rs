@@ -91,11 +91,13 @@ impl<S: Reader> Writer for ReadOnly<S> {
 /// conventions:
 ///
 /// - `Null` records a `Delete` at the path, whether or not the lower store
-///   has anything there (beneath an opaque map it removes the child). That
-///   includes a delete beneath a parent the cascade shows nothing at: it
-///   reads as `MemoryStore`'s would (nothing changes, no parent appears),
-///   but the `Delete` is recorded under [`LayerNode::Whiteouts`]
-///   intermediates, so it holds if the lower store gains the path later.
+///   has anything there (beneath an opaque map it removes the child). Any
+///   intermediates it needs are [`LayerNode::Whiteouts`], since a delete
+///   creates no parent: whatever the lower store holds at a parent, now or
+///   later, shows as it is, less the deleted key. That includes a delete
+///   beneath a parent the cascade shows nothing at: it reads as
+///   `MemoryStore`'s would (nothing changes, no parent appears), and holds
+///   if the lower store gains the path later.
 /// - A map (not a link) becomes an opaque map: it replaces the subtree, and
 ///   keys the lower store gains beneath it later stay hidden. Any other
 ///   value becomes a `Set`.
@@ -209,9 +211,9 @@ impl<S: Reader> Writer for ReadOnly<S> {
 ///   without asking the lower store whether it has anything there, or
 ///   whether its parent exists, so "the user deleted this" keeps holding
 ///   when the lower store gains the path later. A whiteout removes a map
-///   key: if the lower store later puts something other than a map at a
-///   parent the cascade showed nothing at (an array, say), that value shows
-///   through whole. Deletes inside an atomic value the lower store holds
+///   key: if the lower store later puts something other than a map at its
+///   parent (`"disabled"`, an array), that value shows through whole, and
+///   if it removes the parent, the parent reads absent. Deletes inside an atomic value the lower store holds
 ///   follow the copy-up rule instead (a delete that removes nothing there
 ///   records nothing).
 /// - Errors from the lower store propagate, `NoRoute` included. A raw
@@ -312,7 +314,7 @@ pub enum LayerNode {
         children: BTreeMap<String, LayerNode>,
     },
     /// A transparent map created only to hold whiteouts: the intermediates
-    /// of a delete beneath a path the cascade showed nothing at. It holds
+    /// a delete creates (a delete creates no parent). It holds
     /// only `Delete`s and further `Whiteouts`, and shows nothing of its own:
     /// where the lower store holds a map it merges like a transparent map
     /// (its whiteouts remove their keys), and anywhere else (nothing, a
@@ -858,62 +860,107 @@ enum Meet<'a> {
     Alone(usize, &'a LayerNode),
     /// A transparent map or `Whiteouts` at the path itself.
     Merge(&'a LayerNode),
-    /// No node at this depth (at or above the path), or `Whiteouts` over a
-    /// lower value that is not a map (inert, so read through); every node
-    /// above it is a transparent map or `Whiteouts`.
+    /// No node at this depth (at or above the path); every node above it
+    /// is a transparent map or `Whiteouts`.
     Below(usize),
 }
 
-/// Where a walk may be cut: the depths at which a transparent map stands
-/// while the path goes on through a name a non-map could have (an index,
-/// `path`, `type`). If the lower node at such a depth is not a map, the
-/// lower store shows nothing beneath it. [`Cuts::any`] decides, reading the
-/// lower store only when asked: a node that answers alone, or a lower read
-/// that finds nothing, never needs it.
-struct Cuts(Vec<usize>);
+/// What the lower store's kind at a depth on the way decides.
+#[derive(Clone, Copy, PartialEq)]
+enum Probe {
+    /// A transparent map stands there while the path goes on through a
+    /// name a non-map could have (an index, `path`, `type`): if the lower
+    /// node is not a map, the lower store shows nothing beneath it.
+    Cut,
+    /// `Whiteouts` stand there: if the lower node is atomic (a scalar, an
+    /// array, a link) they are inert, and the lower store shows through.
+    Whiteouts,
+}
 
-impl Cuts {
-    fn any<L: Reader + ?Sized>(&self, lower: &mut L, path: &Path) -> Result<bool, Error> {
-        for &depth in &self.0 {
-            if kind_of(lower, &path.slice(0, depth))? != Kind::Map {
-                return Ok(true);
+/// The depths on a walk where the lower store's kind may change the
+/// answer, each with whether the path goes on through a name a non-map
+/// could have. [`Probes::settle`] decides, reading the lower store only when
+/// asked: a node that answers alone (with no `Whiteouts` above it), or a
+/// lower read that finds nothing, never needs it.
+struct Probes(Vec<(usize, Probe, bool)>);
+
+/// What [`Probes::settle`] found.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Settled {
+    /// The layer answers as walked.
+    Layer,
+    /// A transparent map at this depth cuts the lower store off beneath it.
+    Hidden(usize),
+    /// `Whiteouts` at this depth stand over an atomic lower value: from
+    /// here down the path reads as the lower store does.
+    Through(usize),
+}
+
+impl Probes {
+    /// Whether the walk can only end as the layer answers it.
+    fn none(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether any `Whiteouts` stand on the walk.
+    fn whiteouts(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(_, probe, _)| *probe == Probe::Whiteouts)
+    }
+
+    /// Settle the walk: the shallowest probe that decides wins.
+    ///
+    /// For a read that found something in the lower store at `path` (its
+    /// `found` is true), only probes where the path goes on through an
+    /// index, `path` or `type` can decide: an atomic lower node has children
+    /// by no other name, so beneath one reached by another name the lower
+    /// store holds nothing. A write settles every probe.
+    fn settle<L: Reader + ?Sized>(
+        &self,
+        lower: &mut L,
+        path: &Path,
+        found: bool,
+    ) -> Result<Settled, Error> {
+        for &(depth, probe, non_map_name) in &self.0 {
+            if found && !non_map_name {
+                continue;
+            }
+            let kind = kind_of(lower, &path.slice(0, depth))?;
+            match probe {
+                Probe::Cut if kind != Kind::Map => return Ok(Settled::Hidden(depth)),
+                Probe::Whiteouts if kind == Kind::Atomic => return Ok(Settled::Through(depth)),
+                _ => {}
             }
         }
-        Ok(false)
+        Ok(Settled::Layer)
     }
 }
 
-/// Walk `layer` along `path`. `Whiteouts` over a lower node that is not a
-/// map stop the walk there: they show the lower store.
-fn meet<'a, L: Reader + ?Sized>(
-    layer: &'a Layer,
-    lower: &mut L,
-    path: &Path,
-) -> Result<(Meet<'a>, Cuts), Error> {
-    let mut cuts = Cuts(Vec::new());
+/// Walk `layer` along `path`, noting the [`Probes`] on the way.
+fn meet<'a>(layer: &'a Layer, path: &Path) -> (Meet<'a>, Probes) {
+    let mut probes = Probes(Vec::new());
     let Some(mut node) = layer.root.as_ref() else {
-        return Ok((Meet::Below(0), cuts));
+        return (Meet::Below(0), probes);
     };
     let mut depth = 0;
     loop {
         let Some(children) = node.transparent_children() else {
-            return Ok((Meet::Alone(depth, node), cuts));
+            return (Meet::Alone(depth, node), probes);
         };
         if depth == path.len() {
-            return Ok((Meet::Merge(node), cuts));
-        }
-        if matches!(node, LayerNode::Whiteouts(_))
-            && kind_of(lower, &path.slice(0, depth))? == Kind::Atomic
-        {
-            return Ok((Meet::Below(depth), cuts));
+            return (Meet::Merge(node), probes);
         }
         let component = &path[depth];
-        if may_address_non_map(component) {
-            cuts.0.push(depth);
+        let non_map_name = may_address_non_map(component);
+        if matches!(node, LayerNode::Whiteouts(_)) {
+            probes.0.push((depth, Probe::Whiteouts, non_map_name));
+        } else if non_map_name {
+            probes.0.push((depth, Probe::Cut, true));
         }
         match PathComponent::key_of(component).and_then(|key| children.get(key.as_ref())) {
             Some(child) => node = child,
-            None => return Ok((Meet::Below(depth + 1), cuts)),
+            None => return (Meet::Below(depth + 1), probes),
         }
         depth += 1;
     }
@@ -930,12 +977,15 @@ fn has_link(value: &Value) -> bool {
 
 /// Whether the cascade's read of `target` may differ from the lower
 /// store's: the layer has a node at it, beneath it, or above it answering
-/// alone, or a transparent map above it cuts the lower store off.
+/// alone, or a transparent map above it cuts the lower store off (and no
+/// inert `Whiteouts` above that let the lower store through).
 fn touched<L: Reader + ?Sized>(lower: &mut L, layer: &Layer, target: &Path) -> Result<bool, Error> {
-    match meet(layer, lower, target)? {
-        (Meet::Below(_), cuts) => cuts.any(lower, target),
-        _ => Ok(true),
-    }
+    let (found, probes) = meet(layer, target);
+    Ok(match probes.settle(lower, target, true)? {
+        Settled::Hidden(_) => true,
+        Settled::Through(_) => false,
+        Settled::Layer => !matches!(found, Meet::Below(_)),
+    })
 }
 
 /// Which lower links to inline.
@@ -1272,28 +1322,36 @@ fn names_of_read<R: Reader + ?Sized>(
 
 impl<L: Reader> Reader for Cascade<L> {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        let (found, cuts) = meet(&self.layer, &mut self.lower, from)?;
+        let lower = &mut self.lower;
+        let layer = &self.layer;
+        let (found, probes) = meet(layer, from);
         let value = match found {
-            Meet::Alone(depth, node) => node.get_alone(&from.slice(depth, from.len())),
+            Meet::Alone(depth, node) if !probes.whiteouts() => {
+                node.get_alone(&from.slice(depth, from.len()))
+            }
+            Meet::Alone(depth, node) => match lower.read(from)? {
+                Some(record) if settle_found(lower, &probes, from)?.is_through() => {
+                    return through(lower, layer, record, from);
+                }
+                _ => node.get_alone(&from.slice(depth, from.len())),
+            },
             Meet::Merge(node) => {
-                let under = match self.lower.read(from)? {
-                    Some(_) if cuts.any(&mut self.lower, from)? => None,
-                    record => parsed(record)?,
+                let under = match lower.read(from)? {
+                    Some(record) => match settle_found(lower, &probes, from)? {
+                        Settled::Through(_) => return through(lower, layer, record, from),
+                        Settled::Hidden(_) => None,
+                        Settled::Layer => parsed(Some(record))?,
+                    },
+                    None => None,
                 };
-                merge(&mut self.lower, &self.layer, node, under, from)?
+                merge(lower, layer, node, under, from)?
             }
             Meet::Below(_) => {
-                let record = match self.lower.read(from)? {
-                    Some(_) if cuts.any(&mut self.lower, from)? => None,
-                    record => record,
-                };
-                return match record {
-                    Some(Record::Parsed(mut value)) if !self.layer.is_empty() => {
-                        let links = Links::Touched;
-                        inline_beneath(&mut self.lower, &self.layer, &mut value, from, links)?;
-                        Ok(Some(Record::Parsed(value)))
+                return match lower.read(from)? {
+                    Some(record) if !settle_found(lower, &probes, from)?.is_hidden() => {
+                        through(lower, layer, record, from)
                     }
-                    record => Ok(record),
+                    _ => Ok(None),
                 };
             }
         };
@@ -1301,15 +1359,14 @@ impl<L: Reader> Reader for Cascade<L> {
     }
 
     fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
-        match meet(&self.layer, &mut self.lower, from)? {
-            (Meet::Below(_), cuts) => match self.lower.read_children(from)? {
-                Some(_) if cuts.any(&mut self.lower, from)? => Ok(None),
+        let lower = &mut self.lower;
+        match meet(&self.layer, from) {
+            (Meet::Below(_), probes) => match lower.read_children(from)? {
+                Some(_) if settle_found(lower, &probes, from)?.is_hidden() => Ok(None),
                 names => Ok(names),
             },
-            (Meet::Alone(depth, node), _) => Ok(node
-                .get_alone(&from.slice(depth, from.len()))
-                .map(|value| crate::children::names_of_value(&value))),
-            (Meet::Merge(node), cuts) => merged_names(&mut self.lower, node, cuts, from),
+            (Meet::Alone(depth, node), probes) => alone_names(lower, node, depth, &probes, from),
+            (Meet::Merge(node), probes) => merged_names(lower, node, &probes, from),
         }
     }
 
@@ -1320,22 +1377,82 @@ impl<L: Reader> Reader for Cascade<L> {
         limit: usize,
     ) -> Result<Option<crate::ChildPage>, Error> {
         crate::children::check_page_limit(limit)?;
-        let names = match meet(&self.layer, &mut self.lower, from)? {
-            (Meet::Below(_), cuts) => {
-                return match self.lower.read_children_page(from, offset, limit)? {
-                    Some(_) if cuts.any(&mut self.lower, from)? => Ok(None),
+        let lower = &mut self.lower;
+        let names = match meet(&self.layer, from) {
+            (Meet::Below(_), probes) => {
+                return match lower.read_children_page(from, offset, limit)? {
+                    Some(_) if settle_found(lower, &probes, from)?.is_hidden() => Ok(None),
                     page => Ok(page),
                 };
             }
-            (Meet::Alone(depth, node), _) => node
-                .get_alone(&from.slice(depth, from.len()))
-                .map(|value| crate::children::names_of_value(&value)),
-            (Meet::Merge(node), cuts) => merged_names(&mut self.lower, node, cuts, from)?,
+            (Meet::Alone(depth, node), probes) => alone_names(lower, node, depth, &probes, from)?,
+            (Meet::Merge(node), probes) => merged_names(lower, node, &probes, from)?,
         };
         names
             .map(|names| crate::children::page_names(names, offset, limit))
             .transpose()
     }
+}
+
+impl Settled {
+    fn is_hidden(self) -> bool {
+        matches!(self, Settled::Hidden(_))
+    }
+
+    fn is_through(self) -> bool {
+        matches!(self, Settled::Through(_))
+    }
+}
+
+/// Settle `probes` for a read that found something in the lower store at
+/// `from` (none to settle: the layer answers).
+fn settle_found<L: Reader + ?Sized>(
+    lower: &mut L,
+    probes: &Probes,
+    from: &Path,
+) -> Result<Settled, Error> {
+    if probes.none() {
+        return Ok(Settled::Layer);
+    }
+    probes.settle(lower, from, true)
+}
+
+/// The lower store's `record` at `from`, a path the layer does not change,
+/// with the links whose targets the layer touches inlined.
+fn through<L: Reader + ?Sized>(
+    lower: &mut L,
+    layer: &Layer,
+    record: Record,
+    from: &Path,
+) -> Result<Option<Record>, Error> {
+    match record {
+        Record::Parsed(mut value) if !layer.is_empty() => {
+            inline_beneath(lower, layer, &mut value, from, Links::Touched)?;
+            Ok(Some(Record::Parsed(value)))
+        }
+        record => Ok(Some(record)),
+    }
+}
+
+/// The names at `from` beneath `node`, which answers alone at `depth`,
+/// unless inert `Whiteouts` above it let the lower store through.
+fn alone_names<L: Reader + ?Sized>(
+    lower: &mut L,
+    node: &LayerNode,
+    depth: usize,
+    probes: &Probes,
+    from: &Path,
+) -> Result<Option<Vec<String>>, Error> {
+    if probes.whiteouts() {
+        if let Some(listed) = lower.read_children(from)? {
+            if settle_found(lower, probes, from)?.is_through() {
+                return Ok(Some(listed));
+            }
+        }
+    }
+    Ok(node
+        .get_alone(&from.slice(depth, from.len()))
+        .map(|value| crate::children::names_of_value(&value)))
 }
 
 /// The names a read of `at` lists where the layer's `node` (a transparent
@@ -1346,7 +1463,7 @@ impl<L: Reader> Reader for Cascade<L> {
 fn merged_names<L: Reader + ?Sized>(
     lower: &mut L,
     node: &LayerNode,
-    cuts: Cuts,
+    probes: &Probes,
     at: &Path,
 ) -> Result<Option<Vec<String>>, Error> {
     let Some(children) = node.transparent_children() else {
@@ -1354,9 +1471,14 @@ fn merged_names<L: Reader + ?Sized>(
     };
     let weak = matches!(node, LayerNode::Whiteouts(_));
     let listed = lower.read_children(at)?;
-    let kind = match listed {
-        Some(_) if cuts.any(lower, at)? => Kind::Missing,
-        _ => kind_listed(lower, at, listed.as_deref())?,
+    let settled = match listed {
+        Some(_) if !probes.none() => probes.settle(lower, at, true)?,
+        _ => Settled::Layer,
+    };
+    let kind = match settled {
+        Settled::Through(_) => return Ok(listed),
+        Settled::Hidden(_) => Kind::Missing,
+        Settled::Layer => kind_listed(lower, at, listed.as_deref())?,
     };
     // Raw key -> listed name, in key order as `names_of_value` lists.
     let mut names = BTreeMap::new();
@@ -1395,7 +1517,19 @@ impl<L: Reader> Cascade<L> {
     /// store as needed. Nothing changes yet.
     fn plan(&mut self, to: &Path, value: Value) -> Result<Edit, Error> {
         let n = to.len();
-        let (found, cuts) = meet(&self.layer, &mut self.lower, to)?;
+        let (found, probes) = meet(&self.layer, to);
+        // Writes settle every probe on the way when `Whiteouts` stand there
+        // (inert ones over an atomic lower value let it through, so the
+        // write edits that value as `MemoryStore` would), and the cuts for
+        // a write that passes below the layer.
+        let settled = if probes.whiteouts() || matches!(found, Meet::Below(depth) if depth < n) {
+            probes.settle(&mut self.lower, to, false)?
+        } else {
+            Settled::Layer
+        };
+        if let Settled::Through(depth) = settled {
+            return self.plan_below(to, depth, false, value);
+        }
         match found {
             Meet::Merge(_) => Ok(land(to, value)),
             Meet::Alone(depth, _) if depth == n => Ok(land(to, value)),
@@ -1411,10 +1545,7 @@ impl<L: Reader> Cascade<L> {
                 None if value.is_null() => Ok(Edit::Keep),
                 None => Err(not_a_key(&to[n - 1])),
             },
-            Meet::Below(depth) => {
-                let cut = cuts.any(&mut self.lower, to)?;
-                self.plan_below(to, depth, cut, value)
-            }
+            Meet::Below(depth) => self.plan_below(to, depth, settled.is_hidden(), value),
         }
     }
 
@@ -1422,10 +1553,9 @@ impl<L: Reader> Cascade<L> {
     /// (above `to`), or only inert `Whiteouts` at `top`: the lower store
     /// decides whether the write passes through an atomic value (copy-up),
     /// lands on an existing parent, or creates intermediates. A delete
-    /// beneath something absent still lands, its missing intermediates
-    /// where the cascade shows nothing becoming `Whiteouts`, so it holds if
-    /// the lower store gains the path later; above them (over lower maps)
-    /// they are transparent maps, as for any edit.
+    /// lands even beneath something absent, so it holds if the lower store
+    /// gains the path later; every intermediate it creates is `Whiteouts`,
+    /// since a delete creates no parent.
     fn plan_below(
         &mut self,
         to: &Path,
@@ -1492,14 +1622,9 @@ impl<L: Reader> Cascade<L> {
             parsed(self.lower.read(&to.slice(0, bottom))?)?;
         }
         if null {
-            // Intermediates over the lower map at `bottom` and above show
-            // something, so they are transparent maps; beneath it the
-            // cascade shows nothing, so they are `Whiteouts`.
-            let from = match deepest {
-                Some((bottom, _)) => bottom + 1,
-                None => top,
-            };
-            return Ok(Edit::Whiteout(to.clone(), from));
+            // A delete creates no parent: every intermediate it needs is
+            // `Whiteouts`, which show the lower store as it is now and later.
+            return Ok(Edit::Whiteout(to.clone(), top));
         }
         Ok(land(to, value))
     }
@@ -3236,14 +3361,81 @@ mod tests {
     }
 
     #[test]
+    fn cascade_delete_means_the_same_whether_its_parent_was_present() {
+        let shown = |present: bool, later: Value| {
+            let lower = if present {
+                mem(&[
+                    ("plugins/foo", Value::from("on")),
+                    ("plugins/bar", Value::from("on")),
+                ])
+            } else {
+                MapStore::new()
+            };
+            let mut cascade = Cascade::new(lower);
+            put(&mut cascade, "plugins/foo", Value::Null);
+            put(cascade.lower_mut(), "plugins", later);
+            (
+                read_at(&mut cascade, "plugins"),
+                cascade.read_children(&path!("plugins")).unwrap(),
+            )
+        };
+        for later in [Value::Null, Value::from("disabled")] {
+            assert_eq!(
+                shown(true, later.clone()),
+                shown(false, later.clone()),
+                "after the lower store sets plugins = {later:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cascade_a_lower_scalar_replacing_a_map_shows_through_a_delete() {
+        let mut cascade = Cascade::new(mem(&[
+            ("plugins/foo", Value::from("on")),
+            ("plugins/bar", Value::from("on")),
+        ]));
+        put(&mut cascade, "plugins/foo", Value::Null);
+        assert_eq!(
+            read_at(&mut cascade, "plugins"),
+            Some(map_of(&[("bar", Value::from("on"))]))
+        );
+        put(cascade.lower_mut(), "plugins", "disabled");
+        assert_eq!(
+            read_at(&mut cascade, "plugins"),
+            Some(Value::from("disabled")),
+            "layer: {:?}",
+            cascade.layer()
+        );
+        assert_eq!(read_at(&mut cascade, "plugins/foo"), None);
+        // Writing beneath it now is beneath a scalar, as in MemoryStore.
+        let beneath = cascade.write(&path!("plugins/x"), Record::parsed(Value::from(1i64)));
+        assert!(
+            matches!(beneath, Err(Error::Conflict { .. })),
+            "{beneath:?}"
+        );
+        // Through an array, the inert whiteouts let the elements show.
+        put(cascade.lower_mut(), "plugins", Value::from(vec!["a", "b"]));
+        assert_eq!(read_at(&mut cascade, "plugins/1"), Some(Value::from("b")));
+        assert_eq!(
+            cascade.read_children(&path!("plugins")).unwrap(),
+            Some(vec!["0".to_string(), "1".to_string()])
+        );
+        crate::conformance::check_read_consistency(&mut cascade, &path!(""), 4);
+        // The lower store removing `plugins` leaves it absent, not `{}`.
+        put(cascade.lower_mut(), "plugins", Value::Null);
+        assert_eq!(read_at(&mut cascade, "plugins"), None);
+    }
+
+    #[test]
     fn cascade_deleting_a_present_key_costs_what_an_override_does() {
         for ids in [1..=1000, 0..=999] {
             let mut over = counting("", ids.clone());
             put(&mut over, "conns/5", "edited"); // transparent map
             let mut gone = counting("", ids);
             put(&mut gone, "conns/5", Value::Null);
-            // No `Whiteouts`: the cascade showed `conns`.
-            assert!(!format!("{:?}", gone.layer()).contains("Whiteouts"));
+            // A delete creates no parent: its intermediates are
+            // `Whiteouts`, whose probes run only when a read needs them.
+            assert!(matches!(gone.layer().root(), Some(LayerNode::Whiteouts(_))));
             for cascade in [&mut over, &mut gone] {
                 take_reads(cascade);
                 read_at(cascade, "conns/7");
