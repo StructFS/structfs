@@ -15,7 +15,9 @@
 //! │       └── blocks/<b>/
 //! │           ├── turn             {status, held, unit | run_driven, stamp?, turns, wake?,
 //! │           │                     checkpointable, reason?, step?}
-//! │           └── step             write {"budget": n}: one turn
+//! │           ├── step             write {"budget": n}: one turn
+//! │           ├── endpoints        {observe: <path>}: unlisted paths, as strings
+//! │           └── observe/…        observation reads (not listed)
 //! ├── checkpoints/<c>              checkpoint values (`crate::archive`)
 //! ├── pages/sha256_<hex>           memory pages
 //! ├── blobs/sha256_<hex>           definitions and artifacts
@@ -27,8 +29,11 @@
 //! so they stay valid wherever it is mounted. Writing `{"from": …}` to
 //! `instances` restores a checkpoint as a fresh instance.
 //!
-//! Observation (`blocks/<b>/observe`) is a later stage: it is not routed
-//! yet.
+//! A read of `blocks/<b>/observe/<path>` is an observation Request to the
+//! Block (spec 16, *Observation*), answered in an unrecorded observation
+//! turn: rolled back on a held instance, a live view on a running one.
+//! Its reads have effects, so it is reachable only through the `endpoints`
+//! string, never a listed Reference.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
@@ -570,6 +575,13 @@ pub(crate) fn read_handle(
             let key = PathComponent::key_of(name)?.into_owned();
             let turn = holds.turn_value(&key)?;
             let at = format!("outstanding/{id}/blocks/{name}");
+            // `observe` reads run observation turns: named as a string,
+            // never listed as a Reference (spec 16, *No side-effecting
+            // References*).
+            let endpoints = Value::Map(BTreeMap::from([(
+                "observe".to_string(),
+                Value::String(format!("{INSTANCES}/{at}/observe")),
+            )]));
             Some(match rest {
                 [] => Some(Value::Map(BTreeMap::from([
                     (
@@ -580,9 +592,11 @@ pub(crate) fn read_handle(
                         "step".to_string(),
                         Reference::new(format!("{at}/step")).to_value(),
                     ),
+                    ("endpoints".to_string(), endpoints),
                 ]))),
                 ["turn", rest @ ..] => navigate(turn, rest),
                 ["step", rest @ ..] => navigate(step_schema(), rest),
+                ["endpoints", rest @ ..] => navigate(endpoints, rest),
                 _ => None,
             })
         }
@@ -621,6 +635,17 @@ pub(crate) async fn write_handle(
             holds.accept(accepted.into_iter().collect());
             sub.clone()
         }),
+        // Observation is read-only (spec 16): whatever a write did would be
+        // rolled back on a held instance, and must change nothing on a
+        // running one.
+        ["blocks", name, "observe", ..] => {
+            match PathComponent::key_of(name).and_then(|key| holds.turn_value(&key)) {
+                None => Err(Error::not_found(sub.clone())),
+                Some(_) => Err(Error::permission_denied(
+                    "observation is read-only: a write to observe/... is refused",
+                )),
+            }
+        }
         ["blocks", name, verb @ ("turn" | "step")] => {
             let Some(key) = PathComponent::key_of(name).map(|key| key.into_owned()) else {
                 return Some(Err(Error::invalid_argument(format!(
@@ -712,6 +737,12 @@ const fn node(
 }
 
 const OBSERVATION: Option<&str> = Some("observation");
+
+/// What `blocks/{name}/observe/…` does (spec 16, *Observation*).
+const OBSERVE: &str = "Observation: a read of observe/<path> is an observation Request for \
+     <path> to the Block, answered in an unrecorded observation turn at its next boundary \
+     (rolled back on a held instance; a live view on a running one); writes are refused \
+     permission_denied";
 
 const TEMPLATES: &[Template] = &[
     Template {
@@ -805,7 +836,22 @@ const TEMPLATES: &[Template] = &[
     node(
         "instances/outstanding/{id}/blocks/{name}",
         OBSERVATION,
-        "One Block: {turn, step}",
+        "One Block: {turn, step, endpoints}",
+    ),
+    node(
+        "instances/outstanding/{id}/blocks/{name}/endpoints",
+        OBSERVATION,
+        "Paths whose reads have effects, as strings: {observe}",
+    ),
+    node(
+        "instances/outstanding/{id}/blocks/{name}/observe",
+        OBSERVATION,
+        OBSERVE,
+    ),
+    node(
+        "instances/outstanding/{id}/blocks/{name}/observe/{path}",
+        OBSERVATION,
+        OBSERVE,
     ),
     Template {
         writable: true,
@@ -940,12 +986,18 @@ impl Template {
     }
 }
 
-/// Whether `parts` match the template `path`.
+/// Whether `parts` match the template `path`. A last `{path}` matches one
+/// component or more (an observed path).
 fn matches(path: &str, parts: &[&str]) -> bool {
     if path.is_empty() {
         return parts.is_empty();
     }
-    let template: Vec<&str> = path.split('/').collect();
+    let mut template: Vec<&str> = path.split('/').collect();
+    if template.last() == Some(&"{path}") {
+        template.pop();
+        return parts.len() > template.len()
+            && matches(&template.join("/"), &parts[..template.len()]);
+    }
     template.len() == parts.len()
         && template.iter().zip(parts).all(|(t, p)| match *t {
             "{id}" => PathComponent::id_of(p).is_some(),

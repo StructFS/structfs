@@ -592,6 +592,99 @@ async fn simulate(
     (lines, read_log(&session).await.unwrap())
 }
 
+/// [`simulate`], spawned through a management store, with — when `viewed` —
+/// a live viewer pulling `observe/count` of both counters at random
+/// wall-clock times throughout (spec 16 test 4). Every block's transcript
+/// lines by name, the session log, and how many observations the viewer
+/// had answered.
+async fn simulate_viewed(
+    seed: u64,
+    blocks: &[(&str, String, &[&str])],
+    viewed: bool,
+) -> (BTreeMap<String, Vec<Value>>, Vec<Value>, usize) {
+    let (transcripts, provider) = shared_transcripts();
+    let session = memory_log();
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Simulation { seed })
+            .with_transcripts(TranscriptMode::Record(provider))
+            .with_session_log(session.clone()),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let mut defs = serde_json::Map::new();
+    for (name, wat, args) in blocks {
+        let file = format!("{name}.wasm");
+        std::fs::write(dir.path().join(&file), wat::parse_str(wat).unwrap()).unwrap();
+        defs.insert(
+            name.to_string(),
+            serde_json::json!({"artifact": file, "args": args}),
+        );
+    }
+    let def = serde_json::json!({
+        "assembly": "sim", "blocks": defs, "public": blocks[0].0,
+        "wiring": ["p:/services/peer -> a"],
+    });
+    let handle = put(&mut mgmt, "instances", def).await.unwrap();
+    let instance = mgmt.instance(&handle).expect("the instance");
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let viewer = viewed.then(|| {
+        let (mut mgmt, done) = (mgmt.clone(), done.clone());
+        tokio::spawn(async move {
+            let mut rng = seed;
+            let mut answered = 0;
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                rng = rng
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let key = ["sim/a", "sim/b"][(rng >> 33) as usize % 2];
+                let read = mgmt.read_detached(&at(&block_at(key, "observe/count")));
+                if let Ok(Ok(Some(_))) = tokio::time::timeout(Duration::from_secs(10), read).await {
+                    answered += 1;
+                }
+                tokio::time::sleep(Duration::from_micros((rng >> 40) % 500)).await;
+            }
+            answered
+        })
+    });
+    for (name, _, _) in blocks {
+        let cell = instance.cell(name).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), cell.wait_terminal())
+            .await
+            .unwrap_or_else(|_| panic!("{name} did not finish"));
+        assert_eq!(
+            cell.state(),
+            BlockState::Stopped,
+            "{name}: {:?}",
+            cell.last_error()
+        );
+    }
+    done.store(true, std::sync::atomic::Ordering::SeqCst);
+    let answered = match viewer {
+        Some(viewer) => viewer.await.unwrap(),
+        None => 0,
+    };
+    put(
+        &mut mgmt,
+        "instances/outstanding/0",
+        serde_json::Value::Null,
+    )
+    .await
+    .unwrap();
+    let logs: Vec<(String, HostStore)> = transcripts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(key, log)| (key.clone(), log.clone()))
+        .collect();
+    let mut lines = BTreeMap::new();
+    for (key, log) in logs {
+        lines.insert(key, read_log(&log).await.unwrap());
+    }
+    (lines, read_log(&session).await.unwrap(), answered)
+}
+
 /// The recorded answer of `block`'s first operation `op` on `at`.
 fn answer_of(lines: &BTreeMap<String, Vec<Value>>, block: &str, op: &str, at: &str) -> Value {
     lines[&format!("sim/{block}")]
@@ -653,8 +746,9 @@ fn interleaves_running_turns(session: &[Value]) -> bool {
 /// the same assembly is still refused `iso/watches` and `iso/timers`
 /// (`conflict`), a wake watch on a peer-served path is refused `conflict`,
 /// a turn's `iso/time/after/5` answers absent, and a turn-driven Block is
-/// admitted timers and watches, fired in virtual time. (The live
-/// observation viewer the spec adds to this test is a later stage.)
+/// admitted timers and watches, fired in virtual time. Repeated with a
+/// live viewer pulling `observe/count` at random wall-clock times, the
+/// transcripts and session logs are still byte-identical.
 #[tokio::test(flavor = "multi_thread")]
 async fn simulation_admits_turn_wakes_deterministically() {
     let blocks = |_: u64| -> Vec<(&str, String, &[&str])> {
@@ -670,6 +764,21 @@ async fn simulation_admits_turn_wakes_deterministically() {
     let (again, session_again) = simulate(11, &blocks(11)).await;
     assert_eq!(lines, again, "one seed, one set of transcripts");
     assert_eq!(session, session_again, "one seed, one session log");
+
+    // A live viewer changes nothing: through a management store, viewed or
+    // not, one seed gives one set of transcripts and one session log.
+    let (unviewed, unviewed_session, _) = simulate_viewed(11, &blocks(11), false).await;
+    let mut answered = 0;
+    for _ in 0..3 {
+        let (viewed, viewed_session, seen) = simulate_viewed(11, &blocks(11), true).await;
+        assert_eq!(viewed, unviewed, "a viewer changed the transcripts");
+        assert_eq!(
+            viewed_session, unviewed_session,
+            "a viewer changed the session log"
+        );
+        answered += seen;
+    }
+    assert!(answered > 0, "the viewer never saw a counter");
 
     // The run-driven Block is still refused timers and watches.
     assert!(refused(
@@ -1962,10 +2071,10 @@ fn seek_runtime(provider: &Arc<TranscriptProvider>, stamp: u64, pause: bool) -> 
 /// the stamp split). Released, it runs on live (seeded sources
 /// fast-forwarded) to the recorded end.
 ///
-/// Holds and observation are later stages, so the held state is read
-/// from the driver's counters (`stamp`, `turns`) rather than from memory;
-/// split invariance (test 1) is what makes the split turn's state the
-/// straight run's.
+/// These seeks run outside a management store, so the held state is read
+/// from the driver's counters (`stamp`, `turns`) rather than observed in
+/// memory; split invariance (test 1) is what makes the split turn's state
+/// the straight run's.
 #[tokio::test(flavor = "multi_thread")]
 async fn seek_to_a_unit_lands_exactly() {
     let (_transcripts, provider) = shared_transcripts();
@@ -3614,7 +3723,9 @@ fn eager_import() -> HashMap<String, HostStore> {
 /// keeps running, and its next ordinary turn's `woke` is `budget`; an idle
 /// one keeps its wake set through a serve turn and wakes with `wake`. A
 /// serve turn's turned line records the actual result, and replay applies
-/// it by the same table. The observe-turn half is stage 2b's.
+/// it by the same table. An observe turn — the counter returns `2` from
+/// one — leaves a running or an idle Block's scheduling state, wake set
+/// and turn count alone, does not end its run, and is on no transcript.
 #[tokio::test(flavor = "multi_thread")]
 async fn interleaved_turns_keep_the_scheduling_state() {
     // Running: stepped to 100, then served (returning 1) while held.
@@ -3644,6 +3755,13 @@ async fn interleaved_turns_keep_the_scheduling_state() {
     // start, the serve at 500, the step, the serve at 1000.
     let p = turn_when(&mut mgmt, "held/p", |t| turns_of(t) == 4).await;
     assert_eq!(field(&p, "status"), Some(Value::from("running")));
+    // An observe turn (which the counter answers with `2`) changes nothing
+    // of its scheduling state, and is not counted.
+    assert_eq!(
+        observe(&mut mgmt, "held/p", "count").await,
+        Some(Value::Integer(100))
+    );
+    assert_eq!(get(&mut mgmt, &block_at("held/p", "turn")).await, Some(p));
     for key in ["held/p", "held/c"] {
         put(
             &mut mgmt,
@@ -3734,6 +3852,16 @@ async fn interleaved_turns_keep_the_scheduling_state() {
     let after = turn_when(&mut mgmt, "held/p", |t| turns_of(t) == 4).await;
     assert_eq!(field(&after, "status"), Some(Value::from("idle")));
     assert_eq!(field(&after, "wake"), field(&before, "wake"));
+    // And through an observe turn returning `2`: still idle, its wake set
+    // in force, the run not ended.
+    assert_eq!(
+        observe(&mut mgmt, "held/p", "count").await,
+        Some(Value::Integer(5000))
+    );
+    assert_eq!(
+        get(&mut mgmt, &block_at("held/p", "turn")).await,
+        Some(after)
+    );
     for key in ["held/p", "held/c"] {
         put(
             &mut mgmt,
@@ -3764,14 +3892,30 @@ async fn interleaved_turns_keep_the_scheduling_state() {
         "{:?}",
         ops[next]
     );
+    // Observe turns are on no transcript.
+    assert!(!ops
+        .iter()
+        .any(|l| reason_of(l) == Some(Value::from("observe"))));
+}
+
+/// Read `observe/<path>` of Block `key` of instance 0, answered or not.
+async fn observe(mgmt: &mut ManagementStore, key: &str, path: &str) -> Option<Value> {
+    let read = mgmt.read_detached(&at(&block_at(key, &format!("observe/{path}"))));
+    tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .unwrap_or_else(|_| panic!("observing {key} wedged"))
+        .unwrap()
+        .map(|record| record.as_value().unwrap().clone())
 }
 
 /// Spec 16 test 25: a Block wired its own instance's management store
 /// writes `paused true` and a `step` from inside a turn. Each write answers
 /// at once; `paused` reads `"pending"` and the turn's `step` reads
 /// `"pending"` until the caller's turn returns, and each then takes effect
-/// at the next boundary. No call reaches a deadline. The checkpoint half
-/// (`{"pending": true}`, `effects`, restoring while pending) is stage 2b's.
+/// at the next boundary. No call reaches a deadline. Its read of its own
+/// `observe/…` is refused `permission_denied` at once: observation is the
+/// management side's, and no turn waits on one. (The checkpoint half is
+/// `an_instance_checkpoints_itself_from_inside_a_turn`.)
 #[tokio::test(flavor = "multi_thread")]
 async fn an_instance_never_holds_itself_from_inside_a_turn() {
     let dir = tempfile::tempdir().unwrap();
@@ -3791,6 +3935,10 @@ async fn an_instance_never_holds_itself_from_inside_a_turn() {
     let paused = format!("{me}/paused");
     let step = format!("{me}/blocks/{}/step", PathComponent::encode("held/c"));
     let step_pending = format!("{me}/blocks/{}/turn/step", PathComponent::encode("held/c"));
+    let observe = format!(
+        "{me}/blocks/{}/observe/count",
+        PathComponent::encode("held/c")
+    );
     let wat = prober(&[
         (&[Step::Write(&paused, "true"), Step::Print(&paused)], 0),
         (
@@ -3800,7 +3948,9 @@ async fn an_instance_never_holds_itself_from_inside_a_turn() {
             ],
             0,
         ),
-        (&[], 2),
+        // Observation is the management side's alone: never awaited from
+        // inside a turn (spec 16).
+        (&[Step::Read(&observe)], 2),
     ]);
     let started = std::time::Instant::now();
     spawn(
@@ -3848,8 +3998,9 @@ async fn an_instance_never_holds_itself_from_inside_a_turn() {
         Some(Value::from("stopped"))
     );
     assert!(started.elapsed() < Duration::from_secs(10));
-    // Both writes answered `ok` (`K`) at once and read back `pending`.
-    assert_eq!(stdio.output(), "pendingpendingKK");
+    // Both writes answered `ok` (`K`) at once and read back `pending`; the
+    // observation of itself was refused `permission_denied` (`I`) at once.
+    assert_eq!(stdio.output(), "pendingpendingKKI");
     release(&mut mgmt).await;
     drop(mgmt);
     drop(runtime);

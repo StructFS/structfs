@@ -231,6 +231,9 @@ pub(crate) struct Tracker {
     last: Option<Image>,
     dirty: BTreeSet<u32>,
     staged: Option<(Arc<CaptureJob>, Image)>,
+    /// The rollback base of in-place observations at this boundary (spec
+    /// 16): reused by every observation until the Block runs again.
+    pub(crate) base: Option<RollbackBase>,
 }
 
 impl Tracker {
@@ -263,6 +266,114 @@ impl Tracker {
                 self.dirty.clear();
             }
         }
+    }
+}
+
+// === In-place observation (spec 16, *Inspecting a held instance in place*) ===
+
+/// The image an in-place observation rolls back to: an incremental
+/// capture at the boundary, internal and unminted — the last committed
+/// capture's image plus every page of the dirty union, written to the page
+/// store with provisional references, held until the Block runs again. A
+/// Block never captured gets a full capture; a fork's first is its
+/// checkpoint's image plus what changed since.
+pub(crate) struct RollbackBase {
+    job: Arc<CaptureJob>,
+    image: Image,
+}
+
+impl RollbackBase {
+    /// Take the base of `data` (`hint`: what `written_pages` reported now;
+    /// `host`: the pages replies were written into since the last capture).
+    /// The dirty union is kept: the base commits nothing.
+    pub(crate) fn take(
+        data: &[u8],
+        tracker: &mut Tracker,
+        hint: Option<BTreeSet<u32>>,
+        host: BTreeSet<u32>,
+        archive: &Arc<Archive>,
+    ) -> Result<Self, Error> {
+        let job = CaptureJob::new(archive);
+        capture_pages(data, tracker, hint, host, &job)?;
+        let image = tracker
+            .staged
+            .as_ref()
+            .map(|(_, image)| image.clone())
+            .unwrap_or_default();
+        Ok(Self { job, image })
+    }
+
+    /// Page `page`'s bytes in the base; `None` for a zero page.
+    fn page(&self, page: u32) -> Result<Option<Arc<[u8]>>, Error> {
+        match self.image.pages.get(&page) {
+            None => Ok(None),
+            Some(name) => self
+                .job
+                .archive()
+                .get(Kind::Page, name)
+                .map(Some)
+                .ok_or_else(|| {
+                    Error::conflict(format!("the rollback base lost page {page} ({name})"))
+                }),
+        }
+    }
+
+    /// Whether `data`'s page `page` differs from the base.
+    fn differs(&self, data: &[u8], page: u32) -> Result<bool, Error> {
+        let at = page as usize * PAGE_SIZE;
+        let now = &data[at..at + PAGE_SIZE];
+        Ok(match self.page(page)? {
+            Some(bytes) => *now != *bytes,
+            None => now.iter().any(|b| *b != 0),
+        })
+    }
+
+    /// Every page of `data` that differs from the base (O(memory)).
+    pub(crate) fn differing(&self, data: &[u8]) -> Result<BTreeSet<u32>, Error> {
+        let mut pages = BTreeSet::new();
+        for page in 0..(data.len() / PAGE_SIZE) as u32 {
+            if page >= self.image.size || self.differs(data, page)? {
+                pages.insert(page);
+            }
+        }
+        Ok(pages)
+    }
+
+    /// Whether every byte of page `page` that differs from the base lies in
+    /// one of `wrote` (the host's own writes, which no hint reports).
+    pub(crate) fn only_host_wrote(
+        &self,
+        data: &[u8],
+        page: u32,
+        wrote: &[std::ops::Range<usize>],
+    ) -> Result<bool, Error> {
+        let at = page as usize * PAGE_SIZE;
+        let base = self.page(page)?;
+        for offset in 0..PAGE_SIZE {
+            let then = base.as_ref().map_or(0, |bytes| bytes[offset]);
+            if data[at + offset] != then && !wrote.iter().any(|r| r.contains(&(at + offset))) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Put `pages` of `data` back as the base holds them.
+    pub(crate) fn restore(&self, data: &mut [u8], pages: &BTreeSet<u32>) -> Result<(), Error> {
+        for page in pages {
+            if *page >= self.image.size {
+                continue;
+            }
+            let at = *page as usize * PAGE_SIZE;
+            let Some(slice) = data.get_mut(at..at + PAGE_SIZE) else {
+                continue;
+            };
+            match self.page(*page)? {
+                Some(bytes) => slice.copy_from_slice(&bytes),
+                None => slice.fill(0),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -429,6 +540,39 @@ fn global_of(value: &Value) -> Option<wasmtime::Val> {
         },
         _ => return None,
     })
+}
+
+/// Every mutable global the instance exports and its value now: what an
+/// observation turn puts back (spec 16, *Globals are restored, always*).
+pub(crate) fn saved_globals<T>(
+    store: &mut wasmtime::Store<T>,
+    instance: &wasmtime::Instance,
+) -> Vec<(wasmtime::Global, wasmtime::Val)> {
+    let globals: Vec<wasmtime::Global> = instance
+        .exports(&mut *store)
+        .filter_map(|export| export.into_global())
+        .collect();
+    let mut saved = Vec::new();
+    for global in globals {
+        if global.ty(&*store).mutability() == wasmtime::Mutability::Var {
+            let value = global.get(&mut *store);
+            saved.push((global, value));
+        }
+    }
+    saved
+}
+
+/// Put [`saved_globals`] back.
+pub(crate) fn restore_globals<T>(
+    store: &mut wasmtime::Store<T>,
+    saved: Vec<(wasmtime::Global, wasmtime::Val)>,
+) -> Result<(), Error> {
+    for (global, value) in saved {
+        global
+            .set(&mut *store, value)
+            .map_err(|e| Error::conflict(format!("cannot restore a global: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Every mutable global the instance exports, by name, type-tagged.

@@ -63,6 +63,8 @@ pub(crate) struct RtCtx {
     /// The session log (spec 12): the assembly-wide forensic witness,
     /// when one is attached.
     session: Option<Arc<SessionLog>>,
+    /// The observation log (spec 16): observation turns' operations.
+    observations: Option<Arc<SessionLog>>,
     /// The deterministic scheduler, when Determinism::Simulation is on.
     turnstile: Option<Arc<Turnstile>>,
     /// Ordered, so every walk of the registry (deadlock handling included)
@@ -206,6 +208,7 @@ impl Runtime {
             effect_payloads,
             determinism,
             session,
+            observations,
             core_engine,
             builtins,
             mut loaders,
@@ -260,6 +263,7 @@ impl Runtime {
                     effect_payloads,
                     determinism,
                     session: session.map(SessionLog::new),
+                    observations: observations.map(SessionLog::new),
                     turnstile,
                     blocks: Mutex::new(BTreeMap::new()),
                     transcript_keys: Mutex::new(HashMap::new()),

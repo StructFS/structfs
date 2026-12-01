@@ -284,6 +284,8 @@ impl CoreWasmEngine {
             Some(_) => checkpointable::decide(bytes),
             None => Err("it is run-driven".to_string()),
         };
+        // Checked by `turn_declaration`.
+        let arena = crate::turn::manifest_arena(&manifest).ok().flatten();
         Ok(CoreWasmBlock {
             engine: self.clone(),
             module,
@@ -291,6 +293,7 @@ impl CoreWasmEngine {
             declared_memory,
             initial,
             turn,
+            arena,
             checkpointable,
             bytes: Arc::from(bytes),
             session: None,
@@ -310,6 +313,7 @@ impl CoreWasmEngine {
             RuntimeError::Store(StoreError::invalid_argument(format!("manifest: {message}")))
         };
         crate::turn::manifest_replay_key(manifest).map_err(invalid)?;
+        crate::turn::manifest_arena(manifest).map_err(invalid)?;
         match (
             crate::turn::manifest_turn(manifest).map_err(invalid)?,
             exports_turn,
@@ -441,6 +445,8 @@ pub struct CoreWasmBlock {
     initial: adapter::InitialMemory,
     /// A turn-driven module's declared unit and quantum (spec 16).
     turn: Option<crate::turn::TurnSpec>,
+    /// Its declared observation arena, as a byte range (spec 16).
+    arena: Option<std::ops::Range<usize>>,
     /// Whether its checkpoints can be taken, and if not, why (spec 16,
     /// *Checkpointable modules*).
     checkpointable: std::result::Result<(), String>,

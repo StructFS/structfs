@@ -99,6 +99,14 @@ enum Kind {
 /// The instance's holds and this Block's key in them.
 type Held = Option<(Arc<Holds>, String)>;
 
+/// The guest being driven: its instance, its `turn` export and each
+/// turn's fuel backstop.
+struct Guest<'a> {
+    instance: &'a wasmtime::Instance,
+    turn: wasmtime::TypedFunc<i64, i32>,
+    backstop: Option<u64>,
+}
+
 /// Counts a live ordinary turn down when it returns, however it returns,
 /// and lets hold-taking writes it made from inside take effect.
 struct Returned<'a> {
@@ -202,6 +210,11 @@ impl CoreWasmBlock {
         meter: &crate::ExecutionMeter,
     ) -> Result<i32> {
         let spec = self.turn.clone().expect("a turn-driven block");
+        let guest = Guest {
+            instance,
+            turn,
+            backstop,
+        };
         let turns = namespace(store)
             .turns()
             .ok_or_else(|| RuntimeError::Policy("the namespace serves no iso/turn".into()))?;
@@ -260,6 +273,12 @@ impl CoreWasmBlock {
             if let Some((holds, key)) = &hold {
                 holds.set_replaying(key, namespace(store).replays_turns());
             }
+            // Observation Requests are served at every boundary, in every
+            // mode (spec 16): between two turns, replayed ones included.
+            if cell.observations_pending() && !finished {
+                self.observe(store, &guest, &mut tracker, &hold).await?;
+                continue;
+            }
             // A seek to a unit lands at the first boundary at its stamp.
             if let Some(target) = namespace(store).stamp_horizon() {
                 let now = stamp_of(stamp, &mut *store).ok_or_else(|| unexported(target))?;
@@ -267,7 +286,7 @@ impl CoreWasmBlock {
                     return Err(unit_refused(target, now));
                 }
                 if now == target {
-                    self.landed(store, instance, &mut tracker, &status, count, &hold, None)
+                    self.landed(store, &guest, &mut tracker, &status, count, &hold, None)
                         .await?;
                 }
             }
@@ -302,7 +321,7 @@ impl CoreWasmBlock {
                         holds.set_replaying(key, false);
                     }
                     if finished {
-                        self.until_released(store, instance, &mut tracker, &status, count, &hold)
+                        self.until_released(store, &guest, &mut tracker, &status, count, &hold)
                             .await?;
                         return Ok(0);
                     }
@@ -325,6 +344,12 @@ impl CoreWasmBlock {
                                 .capture_part(store, instance, &mut tracker, &status, count, &order)
                                 .await;
                             order.answer(part);
+                            continue;
+                        }
+                        // An observation turn, interleaved: the Block's
+                        // scheduling state is unchanged.
+                        Gate::Observe => {
+                            self.observe(store, &guest, &mut tracker, &hold).await?;
                             continue;
                         }
                         Gate::Step(order) => (order.budget, turn::woke("step"), Kind::Step(order)),
@@ -370,7 +395,9 @@ impl CoreWasmBlock {
                 store.data_mut().imports.refueled(remaining, fuel);
             }
             turns.begin(woke);
-            let call = turn.call_async(
+            // The Block runs: an in-place observation's base is stale.
+            tracker.base = None;
+            let call = guest.turn.call_async(
                 &mut *store,
                 i64::try_from(short.unwrap_or(budget)).unwrap_or(i64::MAX),
             );
@@ -429,7 +456,7 @@ impl CoreWasmBlock {
                 status = Status::Running {
                     remainder: short.map(|short| budget - short),
                 };
-                self.landed(store, instance, &mut tracker, &status, count, &hold, None)
+                self.landed(store, &guest, &mut tracker, &status, count, &hold, None)
                     .await?;
                 namespace(store).end_grant().await;
                 continue;
@@ -447,7 +474,7 @@ impl CoreWasmBlock {
                 if result == turn::FINISHED {
                     self.landed(
                         store,
-                        instance,
+                        &guest,
                         &mut tracker,
                         &status,
                         count,
@@ -550,7 +577,7 @@ impl CoreWasmBlock {
     async fn until_released(
         &self,
         store: &mut TurnStore,
-        instance: &wasmtime::Instance,
+        guest: &Guest<'_>,
         tracker: &mut crate::checkpoint::Tracker,
         status: &Status,
         count: u64,
@@ -568,7 +595,7 @@ impl CoreWasmBlock {
             let (c, h) = (cell.clone(), holds.clone());
             self.park(
                 store,
-                instance,
+                guest,
                 tracker,
                 status,
                 count,
@@ -587,7 +614,7 @@ impl CoreWasmBlock {
     async fn landed(
         &self,
         store: &mut TurnStore,
-        instance: &wasmtime::Instance,
+        guest: &Guest<'_>,
         tracker: &mut crate::checkpoint::Tracker,
         status: &Status,
         count: u64,
@@ -602,7 +629,7 @@ impl CoreWasmBlock {
             let held = holds.clone();
             self.park(
                 store,
-                instance,
+                guest,
                 tracker,
                 status,
                 count,
@@ -618,13 +645,13 @@ impl CoreWasmBlock {
 
     /// Wait, held, until `go_on` holds, answering every capture ordered of
     /// this Block meanwhile (spec 16: a capture is answered wherever a held
-    /// Block waits) — or refusing it with `refuse`, when the Block has
-    /// nothing to capture.
+    /// Block waits), and every observation (in place) — or refusing them
+    /// with `refuse`, when the Block has nothing to capture.
     #[allow(clippy::too_many_arguments)]
     async fn park(
         &self,
         store: &mut TurnStore,
-        instance: &wasmtime::Instance,
+        guest: &Guest<'_>,
         tracker: &mut crate::checkpoint::Tracker,
         status: &Status,
         count: u64,
@@ -635,6 +662,7 @@ impl CoreWasmBlock {
         let Some((holds, key)) = hold else {
             return Ok(());
         };
+        let cell = namespace(store).block_cell();
         loop {
             if let Some(order) = holds.take_capture(key) {
                 let part = match refuse {
@@ -642,19 +670,30 @@ impl CoreWasmBlock {
                         "cannot checkpoint: block '{key}': {why}"
                     ))),
                     None => {
-                        self.capture_part(store, instance, tracker, status, count, &order)
+                        self.capture_part(store, guest.instance, tracker, status, count, &order)
                             .await
                     }
                 };
                 order.answer(part);
                 continue;
             }
+            if cell.observations_pending() {
+                match refuse {
+                    Some(why) => cell.fail_observations(&StoreError::conflict(format!(
+                        "cannot observe block '{key}': {why}"
+                    ))),
+                    None => self.observe(store, guest, tracker, hold).await?,
+                }
+                continue;
+            }
             if go_on() {
                 return Ok(());
             }
-            let (held, key, go_on) = (holds.clone(), key.clone(), go_on.clone());
+            let (held, key, go_on, c) = (holds.clone(), key.clone(), go_on.clone(), cell.clone());
             namespace(store)
-                .wait_hold(Arc::new(move || go_on() || held.capture_ready(&key)))
+                .wait_hold(Arc::new(move || {
+                    go_on() || held.capture_ready(&key) || c.observations_pending()
+                }))
                 .await?;
         }
     }
@@ -677,12 +716,28 @@ impl CoreWasmBlock {
             if std::mem::take(needs_grant) {
                 namespace(store).end_grant().await;
             }
-            if let Status::Idle(None) = status {
-                *status = Status::Idle(Some(Self::idle(namespace(store).idle_wait().await?)));
+            loop {
+                // An observation turn ends an idle wait without waking the
+                // Block (spec 16); it idles again after.
+                if cell.observations_pending() {
+                    return Ok(Gate::Observe);
+                }
+                let Status::Idle(None) = status else {
+                    return Ok(Gate::Run);
+                };
+                let c = cell.clone();
+                let woke = namespace(store)
+                    .idle_wait_or_held(Arc::new(move || c.observations_pending()))
+                    .await?;
+                if let Some(woke) = woke {
+                    *status = Status::Idle(Some(Self::idle(woke)));
+                }
             }
-            return Ok(Gate::Run);
         };
         loop {
+            if cell.observations_pending() {
+                return Ok(Gate::Observe);
+            }
             // A restored Block goes live (spec 16, *Restoring*, 4): one
             // restored running unless its management hold is taken, a fork
             // restored held once its last hold is released. Its mounts
@@ -710,13 +765,22 @@ impl CoreWasmBlock {
             }
             if let (Status::Idle(None), false) = (&status, holds.held()) {
                 // The wake set is armed; the instance becoming held disarms
-                // it again (re-armed at the release).
-                let held = holds.clone();
+                // it again (re-armed at the release). An observation ends
+                // the wait too, without waking the Block.
+                let (held, c) = (holds.clone(), cell.clone());
                 let woke = namespace(store)
-                    .idle_wait_or_held(Arc::new(move || held.held()))
+                    .idle_wait_or_held(Arc::new(move || held.held() || c.observations_pending()))
                     .await?;
-                if let Some(woke) = woke {
-                    *status = Status::Idle(Some(Self::idle(woke)));
+                match woke {
+                    Some(woke) => *status = Status::Idle(Some(Self::idle(woke))),
+                    // Time stands still while held: the wait begins afresh
+                    // at the release. (One an observation broke resumes.)
+                    None if holds.held() => {
+                        if let Some(turns) = namespace(store).turns() {
+                            turns.idle_ended();
+                        }
+                    }
+                    None => {}
                 }
                 continue;
             }
@@ -734,11 +798,293 @@ impl CoreWasmBlock {
                                 || !holds.blocked(&key)
                                 || holds.step_ready(&key)
                                 || (holds.blocked(&key) && cell.owes_serve())
+                                || cell.observations_pending()
                         }))
                         .await?;
                 }
                 other => return Ok(other),
             }
+        }
+    }
+
+    /// One observation turn (spec 16, *Observation*): `turn(0)` with `woke`
+    /// `observe`, interleaved at this boundary, offered the observation
+    /// Requests pending now. Unrecorded; memory pinned at its size; every
+    /// import's ret record and answer confined to the arena; the mutable
+    /// globals, the arena and `woke` put back after it; its result
+    /// ignored. On a held instance every page it wrote is rolled back
+    /// ([`Self::observed_in_place`]). On a running one it is a live view:
+    /// a trap fails the Block, and verification fails the Block if a page
+    /// outside the arena changed.
+    async fn observe(
+        &self,
+        store: &mut TurnStore,
+        guest: &Guest<'_>,
+        tracker: &mut crate::checkpoint::Tracker,
+        hold: &Held,
+    ) -> Result<()> {
+        let cell = namespace(store).block_cell();
+        let turns = namespace(store)
+            .turns()
+            .ok_or_else(|| RuntimeError::Policy("the namespace serves no iso/turn".into()))?;
+        let held = hold.as_ref().is_some_and(|(holds, _)| holds.held());
+        let archive = hold
+            .as_ref()
+            .and_then(|(holds, _)| holds.archive().cloned());
+        let verify = archive.as_ref().is_some_and(|archive| archive.verifies());
+        let refuse = |error: StoreError| {
+            cell.begin_observing();
+            cell.end_observing(Some(&error));
+        };
+        let Some(memory) = store.data().memory else {
+            refuse(StoreError::conflict("the block exports no memory"));
+            return Ok(());
+        };
+        if held {
+            // In place: rolled back by the means a checkpoint uses.
+            if let Err(reason) = &self.checkpointable {
+                refuse(StoreError::conflict(format!(
+                    "cannot observe in place: the block is not checkpointable: {reason}"
+                )));
+                return Ok(());
+            }
+            let Some(archive) = &archive else {
+                refuse(StoreError::conflict(
+                    "cannot observe in place: the instance has no page store",
+                ));
+                return Ok(());
+            };
+            if tracker.base.is_none() {
+                match self.rollback_base(store, guest, tracker, archive).await {
+                    Ok(base) => tracker.base = Some(base),
+                    Err(error) => {
+                        refuse(error);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        let arena = self.arena.clone().unwrap_or(0..0);
+        let size = memory.data_size(&*store);
+        let saved_arena = memory.data(&*store).get(arena.clone()).map(<[u8]>::to_vec);
+        let saved_globals = crate::checkpoint::saved_globals(store, guest.instance);
+        let saved_woke = turns.woke();
+        // Live verification: every page outside the arena, before.
+        let before = (!held && verify).then(|| outside_arena(memory.data(&*store), &arena));
+        cell.begin_observing();
+        store.data_mut().imports.observing = Some(super::imports::Observing::new(arena.clone()));
+        store.data_mut().limits.pin_memory(true);
+        if let Some(fuel) = guest.backstop {
+            let remaining = store.get_fuel().unwrap_or(0);
+            store
+                .set_fuel(fuel)
+                .map_err(|e| RuntimeError::wasm("fuel", e))?;
+            store.data_mut().imports.refueled(remaining, fuel);
+        }
+        turns.begin(turn::woke("observe"));
+        let called = guest.turn.call_async(&mut *store, 0).await;
+        turns.end();
+        turns.set_woke(saved_woke);
+        store.data_mut().limits.pin_memory(false);
+        let observing = store.data_mut().imports.observing.take();
+        // A trap fails the Requests (`other`, carrying its message).
+        let trapped = called.err().map(|error| {
+            StoreError::store(
+                "observe",
+                "turn",
+                format!("the observation turn trapped: {error:#}"),
+            )
+        });
+        if held {
+            let wrote = observing.map(|o| o.wrote).unwrap_or_default();
+            let checked = self
+                .observed_in_place(
+                    store,
+                    guest,
+                    tracker,
+                    &memory,
+                    wrote,
+                    trapped.is_some(),
+                    verify,
+                )
+                .await;
+            crate::checkpoint::restore_globals(store, saved_globals)?;
+            cell.end_observing(trapped.as_ref().or(checked.as_ref().err()));
+            return Ok(());
+        }
+        if let Some(saved) = saved_arena {
+            memory.data_mut(&mut *store)[arena.clone()].copy_from_slice(&saved);
+        }
+        crate::checkpoint::restore_globals(store, saved_globals)?;
+        // A running instance: nothing vouches for the Block's state after
+        // a trap, or a write outside its arena.
+        let failed = match (trapped, before) {
+            (Some(trap), _) => Some(trap),
+            (None, Some(before)) if before != outside_arena(memory.data(&*store), &arena) => Some(
+                StoreError::conflict("observation turn wrote outside its arena"),
+            ),
+            _ => None,
+        };
+        debug_assert_eq!(memory.data_size(&*store), size, "memory grew while pinned");
+        cell.end_observing(failed.as_ref());
+        match failed {
+            Some(error) => Err(error.into()),
+            None => Ok(()),
+        }
+    }
+
+    /// The rollback base at this boundary: the pages `written_pages`
+    /// reports now (when the module exports it) and those replies were
+    /// written into since the last capture, with the last committed image.
+    async fn rollback_base(
+        &self,
+        store: &mut TurnStore,
+        guest: &Guest<'_>,
+        tracker: &mut crate::checkpoint::Tracker,
+        archive: &Arc<crate::archive::Archive>,
+    ) -> std::result::Result<crate::checkpoint::RollbackBase, StoreError> {
+        let memory = store
+            .data()
+            .memory
+            .ok_or_else(|| StoreError::conflict("the block exports no memory"))?;
+        let hint = self.written_pages(store, guest, tracker).await?;
+        let host = store
+            .data_mut()
+            .imports
+            .host_written
+            .replace(Default::default())
+            .unwrap_or_default();
+        crate::checkpoint::RollbackBase::take(memory.data(&*store), tracker, hint, host, archive)
+    }
+
+    /// Ask the module which pages it wrote since the last call (`None`: it
+    /// exports no `written_pages`). A bitmap that cannot be read has reset
+    /// the guest's tracking all the same: the tracker forgets its image.
+    async fn written_pages(
+        &self,
+        store: &mut TurnStore,
+        guest: &Guest<'_>,
+        tracker: &mut crate::checkpoint::Tracker,
+    ) -> std::result::Result<Option<std::collections::BTreeSet<u32>>, StoreError> {
+        let Some(memory) = store.data().memory else {
+            return Ok(None);
+        };
+        let Ok(written) = guest
+            .instance
+            .get_typed_func::<(), i32>(&mut *store, "written_pages")
+        else {
+            return Ok(None);
+        };
+        let ptr = written
+            .call_async(&mut *store, ())
+            .await
+            .map_err(|e| StoreError::conflict(format!("written_pages trapped: {e:#}")));
+        let ptr = match ptr {
+            Ok(ptr) => ptr,
+            Err(error) => {
+                tracker.forget();
+                return Err(error);
+            }
+        };
+        let pages = memory.size(&*store) as usize;
+        let range = match super::imports::checked_range(
+            ptr as u32 as usize,
+            pages.div_ceil(8),
+            memory.data_size(&*store),
+        ) {
+            Ok(range) => range,
+            Err(e) => {
+                tracker.forget();
+                return Err(StoreError::conflict(format!("written_pages: {e}")));
+            }
+        };
+        let bitmap = &memory.data(&*store)[range];
+        Ok(Some(
+            (0..pages)
+                .filter(|page| bitmap[page / 8] & (1 << (page % 8)) != 0)
+                .map(|page| page as u32)
+                .collect(),
+        ))
+    }
+
+    /// After an observation turn on a held instance (spec 16, *Inspecting
+    /// a held instance in place*): find the pages it wrote — those
+    /// `written_pages` reports, the arena, and those the host wrote into;
+    /// every page that differs from the base without the hint, after a
+    /// trap, or when the hint cannot be read — and put them back from the
+    /// base. Under verification every page is compared, and a page that
+    /// changed which neither the hint nor the host's own writes account for
+    /// fails the observation `conflict` (it is put back all the same).
+    #[allow(clippy::too_many_arguments)]
+    async fn observed_in_place(
+        &self,
+        store: &mut TurnStore,
+        guest: &Guest<'_>,
+        tracker: &mut crate::checkpoint::Tracker,
+        memory: &wasmtime::Memory,
+        wrote: Vec<std::ops::Range<usize>>,
+        trapped: bool,
+        verify: bool,
+    ) -> std::result::Result<(), StoreError> {
+        // The hint resets the guest's tracking; the rollback restores the
+        // tracking as the base holds it, so nothing is added to the dirty
+        // union. (A bitmap that cannot be read compares every page.)
+        let hint = match trapped {
+            true => None,
+            false => self
+                .written_pages(store, guest, tracker)
+                .await
+                .ok()
+                .flatten(),
+        };
+        let Some(base) = tracker.base.take() else {
+            return Err(StoreError::conflict("the rollback base is gone"));
+        };
+        let result = (|| {
+            let data = memory.data(&*store);
+            let page = crate::archive::PAGE_SIZE;
+            let mut pages: std::collections::BTreeSet<u32> = wrote
+                .iter()
+                .filter(|range| !range.is_empty())
+                .flat_map(|range| (range.start / page) as u32..=((range.end - 1) / page) as u32)
+                .collect();
+            if let Some(arena) = &self.arena {
+                pages.extend((arena.start / page) as u32..(arena.end / page) as u32);
+            }
+            let mut under = None;
+            match &hint {
+                Some(hint) if !verify => pages.extend(hint),
+                Some(hint) => {
+                    pages.extend(hint);
+                    for changed in base.differing(data)? {
+                        if !hint.contains(&changed)
+                            && under.is_none()
+                            && !base.only_host_wrote(data, changed, &wrote)?
+                        {
+                            under = Some(changed);
+                        }
+                        pages.insert(changed);
+                    }
+                }
+                None => pages.extend(base.differing(data)?),
+            }
+            Ok::<_, StoreError>((pages, under))
+        })();
+        let (pages, under) = match result {
+            Ok(found) => found,
+            Err(error) => {
+                tracker.base = Some(base);
+                return Err(error);
+            }
+        };
+        let restored = base.restore(memory.data_mut(&mut *store), &pages);
+        tracker.base = Some(base);
+        restored?;
+        match under {
+            Some(page) => Err(StoreError::conflict(format!(
+                "written_pages under-reported page {page}"
+            ))),
+            None => Ok(()),
         }
     }
 
@@ -874,9 +1220,21 @@ impl CoreWasmBlock {
     fn idle(exit: IdleExit) -> structfs_core_store::Value {
         match exit {
             IdleExit::Woke(woke) => woke,
-            IdleExit::Interleaved(never) => match never {},
         }
     }
+}
+
+/// The SHA-256 of every page of `data` outside `arena`: what verification
+/// compares across a live observation turn (spec 16, *The obligation*).
+fn outside_arena(data: &[u8], arena: &std::ops::Range<usize>) -> Vec<String> {
+    data.chunks(crate::archive::PAGE_SIZE)
+        .enumerate()
+        .filter(|(page, _)| {
+            let at = page * crate::archive::PAGE_SIZE;
+            !(at >= arena.start && at < arena.end)
+        })
+        .map(|(_, bytes)| crate::archive::name_of(bytes))
+        .collect()
 }
 
 /// The `/iso` state with its guest-chosen fields (timers' and watches'

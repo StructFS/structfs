@@ -253,6 +253,9 @@ pub(crate) struct Holds {
     /// which the scheduler's passages of time skip while a hold is
     /// established.
     clocks: Mutex<Vec<Weak<crate::determinism::VirtualClock>>>,
+    /// The page store of the management store the instance was spawned
+    /// through: where an in-place observation's rollback base is kept.
+    archive: std::sync::OnceLock<Arc<crate::archive::Archive>>,
 }
 
 /// What a Block's gate allows next.
@@ -266,6 +269,10 @@ pub(crate) enum Gate {
     Capture(CaptureOrder),
     /// Held: one serve turn for these inside Requests.
     Serve(Vec<u64>),
+    /// Observation Requests are pending: one observation turn (spec 16),
+    /// held or not. Never answered by [`Holds::gate`]; the driver checks
+    /// its Block's observations at its gate.
+    Observe,
     /// Held, and nothing to do here: wait for a change.
     Wait,
 }
@@ -297,7 +304,18 @@ impl Holds {
             stopping: structfs_service::handles::CancelToken::new(),
             restored_held: std::sync::atomic::AtomicBool::new(false),
             clocks: Mutex::new(Vec::new()),
+            archive: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The management store's page store (set once, by its spawner).
+    pub(crate) fn set_archive(&self, archive: Arc<crate::archive::Archive>) {
+        let _ = self.archive.set(archive);
+    }
+
+    /// Where an in-place observation keeps its rollback base.
+    pub(crate) fn archive(&self) -> Option<&Arc<crate::archive::Archive>> {
+        self.archive.get()
     }
 
     /// A restore with `start: held`: its Blocks go live (their mounts
@@ -1128,6 +1146,85 @@ impl Holds {
         match state.shutdown {
             true => None,
             false => state.unaccepted.iter().next().cloned(),
+        }
+    }
+}
+
+// === Observation (spec 16) ===
+impl Holds {
+    /// `read <inst>/blocks/<b>/observe/<path>`: an observation Request for
+    /// `path` to Block `key`, answered in an observation turn at its next
+    /// boundary. On a held instance it is an action of its own: it takes a
+    /// hold (so the instance cannot resume under it), runs among the
+    /// instance's actions in arrival order once its hold is established,
+    /// and needs the Block checkpointable (its turn is rolled back). A
+    /// run-driven Block has no observation turns (`conflict`), nor has one
+    /// that has not started or has ended.
+    pub(crate) async fn observe(
+        self: &Arc<Self>,
+        key: &str,
+        path: Path,
+        cancel: &structfs_service::handles::CancelToken,
+    ) -> Result<Option<Value>, Error> {
+        // Reachable only from the management side, never from a guest
+        // namespace (spec 16): a Block wired the management store is
+        // refused, so no turn ever waits on an observation (of itself, or
+        // of a held instance whose hold it keeps from being established).
+        if caller().is_some() {
+            return Err(Error::permission_denied(
+                "observation is reachable only from the management side, not from a block",
+            ));
+        }
+        let refused = |why: &str| {
+            Err(Error::conflict(format!(
+                "cannot observe block '{key}': {why}"
+            )))
+        };
+        let cell = {
+            let state = self.lock();
+            let Some(info) = state.blocks.get(key) else {
+                return Err(no_block(key));
+            };
+            if info.loaded.unit.is_none() {
+                return refused("it is run-driven: it has no observation turns");
+            }
+            match info.cell.upgrade() {
+                Some(cell) => cell,
+                None => return refused("its run is over"),
+            }
+        };
+        if cell.state() == crate::block::BlockState::Created {
+            return refused("it has not started");
+        }
+        if !self.held() {
+            // A live view (spec 16, *Live views*): at the next boundary.
+            return cell.post_observation(path)?.answer().await;
+        }
+        self.observable_in_place(key)?;
+        self.change(|state| state.actions += 1);
+        let _release = Release(self);
+        let _serial = self.actions.lock().await;
+        self.wait_established(cancel).await?;
+        let call = cell.post_observation(path)?;
+        tokio::select! {
+            answer = call.answer() => answer,
+            () = cancel.cancelled() => Err(Error::cancelled("the instance's handle was released")),
+        }
+    }
+
+    /// Why `key` cannot be observed in place, if it cannot: its observation
+    /// turn is rolled back by the means a checkpoint uses (spec 16).
+    fn observable_in_place(&self, key: &str) -> Result<(), Error> {
+        let state = self.lock();
+        match state
+            .blocks
+            .get(key)
+            .and_then(|info| info.loaded.uncheckpointable.clone())
+        {
+            Some(reason) => Err(Error::conflict(format!(
+                "cannot observe block '{key}' in place: it is not checkpointable: {reason}"
+            ))),
+            None => Ok(()),
         }
     }
 }

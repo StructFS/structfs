@@ -268,6 +268,9 @@ pub struct BlockLimiter {
     /// The total the last refused growth would have reached.
     refused: Option<usize>,
     trap: bool,
+    /// Memory is held at its current size: growth answers -1 (spec 16, an
+    /// observation turn), whatever `trap` says.
+    pinned: bool,
     instances: usize,
     memories: usize,
     tables: usize,
@@ -275,6 +278,12 @@ pub struct BlockLimiter {
 }
 
 impl BlockLimiter {
+    /// Hold memory at its current size (`memory.grow` returns -1, never
+    /// traps) while `pinned`: an observation turn's limit (spec 16).
+    pub(crate) fn pin_memory(&mut self, pinned: bool) {
+        self.pinned = pinned;
+    }
+
     /// A limiter bounding all the store's memories together at
     /// `memory_bytes`.
     pub fn new(memory_bytes: usize, trap_on_grow_failure: bool) -> Self {
@@ -284,6 +293,7 @@ impl BlockLimiter {
             pending: 0,
             refused: None,
             trap: trap_on_grow_failure,
+            pinned: false,
             instances: 1_000,
             memories: 100,
             tables: 1_000,
@@ -360,6 +370,9 @@ impl wasmtime::ResourceLimiter for BlockLimiter {
         maximum: Option<usize>,
     ) -> wasmtime::Result<bool> {
         self.pending = 0;
+        if self.pinned && desired > current {
+            return Ok(false);
+        }
         let delta = desired.saturating_sub(current);
         let total = self.used.saturating_add(delta);
         if maximum.is_some_and(|max| desired > max) {
