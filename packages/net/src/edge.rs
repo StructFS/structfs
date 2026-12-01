@@ -1115,6 +1115,25 @@ struct SocketState {
     /// The writer holds a chunk it has not finished writing.
     in_flight: AtomicBool,
     runtime: Handle,
+    /// The socket's local address, and whether its drain was cut off: the
+    /// state goes when the socket's last descriptor has, so its drop
+    /// records the cut (`CUT_DRAINS`).
+    #[cfg(test)]
+    local: Option<SocketAddr>,
+    #[cfg(test)]
+    cut: AtomicBool,
+}
+
+#[cfg(test)]
+impl Drop for SocketState {
+    fn drop(&mut self) {
+        if let (true, Some(local)) = (self.cut.load(Ordering::SeqCst), self.local) {
+            CUT_DRAINS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(local);
+        }
+    }
 }
 
 impl SocketState {
@@ -1143,6 +1162,11 @@ static OFF_WORKER_DROPS: AtomicUsize = AtomicUsize::new(0);
 static ABORTIVE_CLOSES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static LINGER_TURNED_OFF: AtomicUsize = AtomicUsize::new(0);
+/// The local addresses of host sockets whose drain was cut off, recorded
+/// once the socket's last descriptor went (so a test waits for exactly
+/// its own socket, whatever else runs).
+#[cfg(test)]
+static CUT_DRAINS: Mutex<Vec<SocketAddr>> = Mutex::new(Vec::new());
 
 /// Drop `held` — a descriptor of a host socket — where a lingering close
 /// cannot block a runtime worker: on a blocking thread once the guest
@@ -1291,6 +1315,10 @@ fn terminate(
         pipe: Arc::downgrade(&host),
         in_flight: AtomicBool::new(false),
         runtime: Handle::current(),
+        #[cfg(test)]
+        local: local.parse().ok(),
+        #[cfg(test)]
+        cut: AtomicBool::new(false),
     });
 
     // Socket → guest. Parks on the guest's room (backpressure), stops when
@@ -1375,6 +1403,8 @@ fn terminate(
             // write half's shutdown (its FIN), closing with the read half.
             let _ = socket2::SockRef::from(tx.as_ref()).set_linger(Some(Duration::ZERO));
             shared.lingering.store(false, Ordering::SeqCst);
+            #[cfg(test)]
+            shared.cut.store(true, Ordering::SeqCst);
             tx.forget();
         } else {
             drop_socket(tx, &shared);
@@ -1723,6 +1753,8 @@ mod tests {
                 pipe: Weak::new(),
                 in_flight: AtomicBool::new(false),
                 runtime: runtime.handle().clone(),
+                local: None,
+                cut: AtomicBool::new(false),
             }),
         };
         let host = socket2::SockRef::from(&socket);
@@ -1975,9 +2007,20 @@ mod tests {
     /// for a complete one).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_close_drains_for_a_bounded_time() {
+        // The guest's stream holds far more than the host's socket buffers
+        // can (a few hundred KiB here, a few MiB at most where autotuned),
+        // so filling it leaves bytes unsent at the close however fast the
+        // host takes what it can.
+        const CAPACITY: usize = 32 << 20;
         let mut edge = Edge::with_config(
             Handle::current(),
-            EdgeConfig::default().with_close_drain(Duration::from_millis(100)),
+            EdgeConfig::default()
+                .with_close_drain(Duration::from_millis(100))
+                .with_limits(
+                    Limits::default()
+                        .with_stream_capacity(CAPACITY)
+                        .with_buffer_bytes(4 * CAPACITY),
+                ),
         );
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = server.local_addr().unwrap().port();
@@ -2002,12 +2045,12 @@ mod tests {
         read(&mut edge, &format!("{conn}/ready/write"))
             .await
             .unwrap();
-        // Fill the guest's buffer and the host's socket buffers: the peer
-        // never reads.
-        let chunk = vec![7u8; 16 * 1024];
-        let start = std::time::Instant::now();
+        // Fill the guest's stream until it refuses more: the peer never
+        // reads, so the host socket's buffers fill too, and what the guest
+        // holds beyond them stays unsent.
+        let chunk = vec![7u8; 1 << 20];
         let mut sent = 0usize;
-        while start.elapsed() < Duration::from_millis(500) && sent < (16 << 20) {
+        loop {
             match write(
                 &mut edge,
                 &format!("{conn}/tx"),
@@ -2016,20 +2059,42 @@ mod tests {
             .await
             {
                 Ok(_) => sent += chunk.len(),
-                Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                Err(Error::Overloaded { .. }) => break,
+                Err(e) => panic!("tx: {e}"),
             }
+            assert!(sent <= 2 * CAPACITY, "the stream never filled");
         }
+        let host = peer.peer_addr().unwrap();
         write(&mut edge, &conn.to_string(), Value::Null)
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        // The writer gave up: the peer reads at most what was flushed, then
-        // a reset.
+        // The writer gives up once the drain ends, with bytes unsent: the
+        // host socket is closed abortively (linger 0, no FIN). Wait for
+        // exactly that, not for a time.
+        let cut = async {
+            while !CUT_DRAINS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&host)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(10), cut)
+            .await
+            .expect("the drain was cut off with bytes unsent");
+        // The reset the close sent may not reach the peer: with its window
+        // shut, a RST past its next expected byte (after a window probe) is
+        // out of window and dropped, and nothing resends it. Any segment the
+        // peer sends now draws a fresh reset that is in window — so a byte
+        // from the peer makes its reset certain. (When the first reset did
+        // arrive, the write itself fails: broken pipe.)
         let mut peer = peer;
+        let _ = peer.write_all(b"x").await;
         let mut drained = Vec::new();
         let ended = tokio::time::timeout(Duration::from_secs(10), peer.read_to_end(&mut drained))
             .await
-            .expect("the host socket was dropped after the drain");
+            .expect("the peer is reset");
         assert!(ended.is_err(), "a reset, not EOF: {ended:?}");
         // Without the bound, reading would unblock the writer and every
         // accepted byte would arrive.

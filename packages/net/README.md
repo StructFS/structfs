@@ -30,11 +30,18 @@ freely. Every provider is a `DetachedStore`, and `ready` reads hold no lock
 while parked. The aggregate lenses `tcp/ready` and `udp/ready` are the
 `epoll_wait` of the profile: one read lists every handle with something to
 do, and one park on (or runtime watch of) `tcp/ready/wait` serves them all.
-An EOF is listed until the caller reads it, then the connection lists only
-for its write side. A read of a path outside the profile is
-`InvalidArgument`, never absent: `meta` describes every path (with whether
-it parks) before a caller waits on one. A connection is a consuming byte stream (`docs/patterns/duplex-stream.md`) in
-its non-parking form: no offsets, and `rx` answers absent rather than
+An EOF is listed until the caller reads it; after that the connection is
+listed only if its `interest` asks for writing, so with the default `read`
+interest it leaves the lens.
+
+A read or write of a path outside the profile (a misspelled `ready` path,
+say) is `InvalidArgument`, not absent. `meta` lists every template, with
+whether it parks, so a caller can check a path before it waits on it; a
+path beneath a node that no template covers (`tcp/conns/3/state`) reads
+inside the node's value.
+
+A connection is a consuming byte stream (`docs/patterns/duplex-stream.md`)
+in its non-parking form: no offsets, and `rx` answers absent rather than
 parking.
 
 ## Providers

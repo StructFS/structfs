@@ -631,6 +631,9 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
     }
 
     async fn write(self, path: Path, value: Value) -> Result<Path, Error> {
+        if let Some(refused) = unserved(&path) {
+            return Err(refused);
+        }
         let parts: Vec<&str> = path.iter().collect();
         let opens = match parts.as_slice() {
             ["tcp", "listen"] => Some(Kind::Listener),
@@ -1217,10 +1220,11 @@ mod tests {
             read(&mut resume, "udp/sockets/0/state").await.unwrap(),
             Some(Value::from("lost"))
         );
-        assert!(read(&mut resume, "udp/sockets/0/published")
-            .await
-            .unwrap()
-            .is_none());
+        // A socket has no `published` field, lost or not.
+        assert!(matches!(
+            read(&mut resume, "udp/sockets/0/published").await,
+            Err(Error::InvalidArgument { .. })
+        ));
         assert!(matches!(
             read(&mut resume, "udp/sockets/0/recv").await,
             Err(Error::Conflict { .. })
@@ -1238,14 +1242,19 @@ mod tests {
             read(&mut resume, "udp/ready/sockets/0").await.unwrap(),
             Some(map([("pending", Value::Integer(0))]))
         );
+        // A socket has no `interest` (nor `nothing`): outside the profile.
         assert!(matches!(
             write(&mut resume, "udp/sockets/0/interest", Value::from("none")).await,
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            read(&mut resume, "udp/sockets/0/nothing").await,
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            write(&mut resume, "udp/sockets/0/send", Value::Null).await,
             Err(Error::Conflict { .. })
         ));
-        assert!(read(&mut resume, "udp/sockets/0/nothing")
-            .await
-            .unwrap()
-            .is_none());
         assert!(matches!(
             write(&mut resume, "udp/sockets/0/send", Value::Null).await,
             Err(Error::Conflict { .. })

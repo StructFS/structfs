@@ -58,19 +58,31 @@ for a free port (in-process networks count ephemeral ports up from
 completes, and `reason` appears only on a `failed` connection.
 
 **Absent only where served.** Absent ("nothing yet") is an answer only on
-a path the table serves. A read of any other path is `invalid_argument`
-on every provider: a path below the root, `tcp`, `udp`, a handle
-collection or a connection's `options` that no template shapes
-(`tcp/wait`, `tcp/conns/3/options/ttl`), one beneath a parking or
-consuming path (`tcp/ready/wait/100`, `tcp/listeners/3/accept/x`), and
-one that starts a template without completing it (`tcp/conns/3/rx`,
-`tcp/conns/3/ready`). Beneath any other node a read navigates the node's
+a path the profile serves. A read or a write of any other path is
+`invalid_argument` on every provider:
+
+- a child of a node of a fixed shape that is neither a template nor one
+  of the node's fields — the root, `tcp`, `udp` and the handle
+  collections (templates only), a connection's `options` (the option
+  names), `tcp/ready` (`conns`, `listeners`), `udp/ready` (`sockets`), a
+  connection, a listener and a socket (their node's fields), and
+  `resolve/{name}` (`addrs`): `tcp/wait`, `tcp/ready/waits`,
+  `tcp/listeners/3/accpet`, `tcp/conns/3/options/ttl`;
+- anything beneath a parking or consuming path (`tcp/ready/wait/100`,
+  `tcp/listeners/3/accept/x`);
+- a path that starts a template without completing it (`tcp/conns/3/rx`,
+  `tcp/conns/3/ready`).
+
+Beneath a field, and beneath every other node (`interfaces`, `policy`,
+`docs`, `meta`, an action's descriptor), a read navigates the node's
 value (`tcp/conns/3/state`, `tcp/ready/conns/3`), absent where the value
-has nothing, and an id fills `{id}` whatever its spelling (a
-non-canonical one names nothing). So a Block that waits on a path the
-profile does not have learns so at once, instead of reading "nothing
-ready" forever. `meta` says which paths park before a Block waits on
-one (*Descriptors*, below).
+has nothing; an id fills `{id}` whatever its spelling (a non-canonical
+one names nothing); and a write there is `forbidden` (read-only). So a
+Block that waits on a misspelled readiness path learns so at once,
+instead of reading "nothing ready" forever. `meta` lists every
+template, and says which park before a Block waits on one
+(*Descriptors*, below); a path beneath a node that no template covers
+reads inside the node's value.
 
 A connection is a **consuming byte stream** (`docs/patterns/duplex-stream.md`),
 not a seekable one (`docs/patterns/bytestream.md`): `rx/{max}` takes
@@ -231,12 +243,12 @@ handle's node is the connection's state, and Null closes gracefully.
 
 | Error | When |
 |---|---|
-| `invalid_argument` | a malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; an oversized datagram; a read of a path outside the profile |
+| `invalid_argument` | a malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; an oversized datagram; a read or write of a path outside the profile |
 | `conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection, or on a lost handle; overwriting a live handle |
 | `forbidden` (`PermissionDenied`) | refused by policy (no handle is opened); writing a read-only path |
 | `resource_limit` | a handle, connecting, accepted, lookup or buffer budget is exhausted |
 | `unavailable` (`Overloaded`) | a full buffer: `tx` beyond `room` (or while connecting), a `send` that would block |
-| `not_found` | a write beneath an unknown handle, or outside the profile |
+| `not_found` | a write beneath an unknown handle |
 
 A Block without the grant has no `services/network`: every operation
 there is `forbidden` at namespace routing, like any unwired path, and so
@@ -259,7 +271,10 @@ Every provider and combinator describes every template of the profile,
 each as the profile does: `meta` is the same on all of them. It is how a
 client checks a path before it waits on it — whether it parks
 (`blocking`), takes something away (`consuming`), and what it records as
-(`class`); a path `meta` does not describe is not served (above).
+(`class`). `meta` describes templates, not every path: a path beneath
+a node that no template covers (`tcp/conns/3/state`) reads inside the
+node's value, and `meta/` of it reads inside the node's descriptor
+(above), not a descriptor of its own.
 
 - `blocking`: exactly the per-handle `ready` paths,
   `resolve/{name}/ready`, `tcp/ready/wait` and `udp/ready/wait` (the
@@ -408,7 +423,7 @@ watch armed on it), a connect or a datagram to a name.
 A conformance suite (`structfs_net::conformance::check_network`)
 certifies any provider: store conventions and read consistency,
 self-description (`meta` describes every template as the profile does,
-and a read outside the profile is `invalid_argument`), `policy`
+and a read or write outside the profile is `invalid_argument`), `policy`
 (read-only, a non-blocking `input`), nothing parking outside readiness
 and a connect answering at once, the aggregate lenses and interest, the
 connect state machine, EOF and half-close, the error taxonomy, budgets,

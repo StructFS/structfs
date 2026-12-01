@@ -16,9 +16,11 @@
 //!   paths read as their descriptor; `ready` paths blocking and not
 //!   consuming; `accept`, `rx`, `recv` consuming and not blocking);
 //! - self-description ([`check_self_description`]): `meta` describes every
-//!   template of [`TEMPLATES`] exactly as the profile does, by key and by
-//!   concrete path, and a read of a path outside the profile is
-//!   `InvalidArgument` rather than absent;
+//!   template of [`TEMPLATES`], by key and by concrete path, with the
+//!   `blocking`, `consuming` and `class` spec 15 declares; and a read or
+//!   write of a path outside the profile ([`outside_paths`]) is
+//!   `InvalidArgument` rather than absent (`meta` lists templates; a path
+//!   beneath a node no template covers reads inside the node's value);
 //! - store conventions: listings are maps of canonical decimal id →
 //!   Reference, a null write closes a handle and is a no-op on an unknown
 //!   one, a live handle is not overwritten, a non-canonical id names
@@ -49,7 +51,7 @@ use structfs_core_store::{
     Record, Reference, Value,
 };
 
-use crate::schema::{map, Endpoint, TEMPLATES};
+use crate::schema::{map, Endpoint, FIXED_NODES, TEMPLATES};
 use crate::util::{block_on, poll_once};
 
 /// How a run reaches the provider under test.
@@ -394,23 +396,128 @@ fn instance(template: &str) -> String {
         .replace("{key}", "nodelay")
 }
 
-/// Self-description: `meta` describes every template of the profile
-/// exactly as the profile does (its `blocking`, `consuming` and `class`
-/// above all, so a client can check a path before it waits on it), by
-/// template key and by concrete path; a read of a path no template covers
-/// is `InvalidArgument`, never absent (absent reads as "nothing yet", and a
-/// client waiting on a misspelled `ready` path would spin); and absent
-/// stays the answer on served paths.
+/// What spec 15's *Descriptors* section declares, pinned here rather than
+/// taken from [`TEMPLATES`], so a wrong row there fails the suite: the
+/// paths that park, ...
+const BLOCKING: [&str; 9] = [
+    "resolve/{name}/ready",
+    "tcp/ready/wait",
+    "tcp/listeners/{id}/ready",
+    "tcp/conns/{id}/ready/read",
+    "tcp/conns/{id}/ready/write",
+    "tcp/conns/{id}/ready/both",
+    "udp/ready/wait",
+    "udp/sockets/{id}/ready/read",
+    "udp/sockets/{id}/ready/write",
+];
+/// ... the paths that take something away, ...
+const CONSUMING: [&str; 3] = [
+    "tcp/listeners/{id}/accept",
+    "tcp/conns/{id}/rx/{max}",
+    "udp/sockets/{id}/recv",
+];
+/// ... and the `effect` paths (every other is an `input`).
+const EFFECTS: [&str; 6] = [
+    "tcp/listen",
+    "tcp/connect",
+    "tcp/conns/{id}/tx",
+    "tcp/conns/{id}/shutdown",
+    "udp/bind",
+    "udp/sockets/{id}/send",
+];
+
+/// Paths outside the profile, derived from it: beneath each parking or
+/// consuming path, a child of each fixed-shape node that is neither a
+/// template nor a field ([`FIXED_NODES`]), and each part of a template
+/// that is not one itself; and some misspellings.
+pub fn outside_paths() -> Vec<String> {
+    let mut paths = vec!["nope".to_string()];
+    for template in TEMPLATES {
+        if template.blocking || template.consuming {
+            paths.push(format!("{}/x", instance(template.path)));
+        }
+        let components: Vec<&str> = template.path.split('/').collect();
+        for n in 1..components.len() {
+            let prefix = components[..n].join("/");
+            if !TEMPLATES.iter().any(|t| t.path == prefix) {
+                paths.push(instance(&prefix));
+            }
+        }
+    }
+    for (node, _) in FIXED_NODES {
+        // Beneath a collection any child is an id (`nope` names nothing).
+        let collection = format!("{node}/{{id}}");
+        if !TEMPLATES.iter().any(|t| t.path == collection) {
+            paths.push(format!("{}/nope", instance(node)));
+        }
+    }
+    for typo in [
+        "tcp/ready/waits",
+        "udp/ready/wiat",
+        "tcp/conns/0/redy/read",
+        "tcp/listeners/0/accpet",
+        "udp/sockets/0/recieve",
+        "resolve/example/raedy",
+    ] {
+        paths.push(typo.to_string());
+    }
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+/// Self-description: `meta` describes every template of the profile, by
+/// template key and by concrete path, with the `blocking`, `consuming`
+/// and `class` spec 15 declares (so a client can check a path before it
+/// waits on it); a read or a write of a path outside the profile
+/// ([`outside_paths`]) is `InvalidArgument`, never absent (absent reads
+/// as "nothing yet", and a client waiting on a misspelled `ready` path
+/// would spin); absent stays the answer on served paths; and a write
+/// beneath an unknown handle is `NotFound`. `meta` lists templates only:
+/// a path beneath a node that no template covers reads inside the node's
+/// value.
 pub async fn check_self_description<S: DetachedStore>(s: &mut S) {
     let Some(Value::Map(meta)) = read(s, "meta").await else {
         panic!("meta must read as a map")
     };
+    assert_eq!(
+        meta.len(),
+        TEMPLATES.len(),
+        "meta describes exactly the templates"
+    );
+    for listed in BLOCKING.iter().chain(&CONSUMING).chain(&EFFECTS) {
+        assert!(meta.contains_key(*listed), "meta must describe {listed}");
+    }
     for template in TEMPLATES {
         let want = template.descriptor();
         assert_eq!(
             meta.get(template.path),
             Some(&want),
             "meta must describe {} as the profile does",
+            template.path
+        );
+        let flag = |name: &str| want.get(&at(name)) == Some(&Value::Bool(true));
+        assert_eq!(
+            flag("blocking"),
+            BLOCKING.contains(&template.path),
+            "{}: blocking as spec 15 declares",
+            template.path
+        );
+        assert_eq!(
+            flag("consuming"),
+            CONSUMING.contains(&template.path),
+            "{}: consuming as spec 15 declares",
+            template.path
+        );
+        let class = if EFFECTS.contains(&template.path) {
+            "effect"
+        } else {
+            "input"
+        };
+        assert_eq!(
+            want.get(&at("class")),
+            Some(&Value::from(class)),
+            "{}: class as spec 15 declares",
             template.path
         );
         let key = PathComponent::encode(template.path);
@@ -428,30 +535,16 @@ pub async fn check_self_description<S: DetachedStore>(s: &mut S) {
             template.path
         );
     }
-    for outside in [
-        "nope",
-        "tcp/nope",
-        "udp/nope",
-        "tcp/wait",
-        "tcp/ready/wait/100",
-        "udp/ready/wait/100",
-        "tcp/conns/0/rx",
-        "tcp/conns/0/ready",
-        "tcp/conns/0/ready/sideways",
-        "tcp/conns/0/ready/read/x",
-        "tcp/conns/0/rx/1/x",
-        "tcp/conns/0/options/nope",
-        "tcp/listeners/0/accept/x",
-        "tcp/listeners/0/ready/x",
-        "udp/sockets/0/recv/x",
-        "udp/sockets/0/ready",
-        "udp/sockets/0/ready/both",
-        "resolve/example/ready/x",
-    ] {
+    for outside in outside_paths() {
         assert_err(
-            try_read(s, outside).await,
+            try_read(s, &outside).await,
             "InvalidArgument",
             &format!("a read of {outside}, outside the profile,"),
+        );
+        assert_err(
+            write(s, &outside, Value::Null).await,
+            "InvalidArgument",
+            &format!("a write to {outside}, outside the profile,"),
         );
     }
     for absent in [
@@ -459,7 +552,7 @@ pub async fn check_self_description<S: DetachedStore>(s: &mut S) {
         "tcp/conns/4000000000/state",
         "tcp/listeners/4000000000/accept",
         "tcp/ready/conns/4000000000",
-        "tcp/ready/nope",
+        "tcp/ready/conns/nope",
         "docs/nope",
         "meta/nope",
     ] {
@@ -469,6 +562,16 @@ pub async fn check_self_description<S: DetachedStore>(s: &mut S) {
             "{absent} is served: absent, not refused"
         );
     }
+    assert_err(
+        write(s, "tcp/conns/4000000000/tx", Value::from("x")).await,
+        "NotFound",
+        "a write beneath an unknown handle",
+    );
+    assert_err(
+        write(s, "tcp/conns/4000000000/state", Value::from("x")).await,
+        "NotFound",
+        "a write beneath an unknown handle",
+    );
 }
 
 /// `policy`: the guest's effective policy reads as a map (whatever it
@@ -783,7 +886,7 @@ where
     );
     assert_err(
         write(&mut c, "tcp/nowhere", Value::Null).await,
-        "NotFound",
+        "InvalidArgument",
         "writing outside the profile",
     );
 

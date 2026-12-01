@@ -789,10 +789,12 @@ impl Conn {
             .map_err(|_| Error::conflict("connection reset"))?;
         if let Some(bytes) = &read {
             self.traffic.received(bytes.len());
-            if bytes.is_empty() && !std::mem::replace(&mut lock(&self.state).eof_read, true) {
+            if bytes.is_empty() {
                 // The guest has seen EOF: the lens stops listing it for
-                // reading once it examines it again.
-                self.observer.notify();
+                // reading. No mark is needed: listed for its EOF, it is
+                // still a candidate, which the next lens read examines and
+                // prunes (and the read itself marked it).
+                lock(&self.state).eof_read = true;
             }
         }
         Ok(read)

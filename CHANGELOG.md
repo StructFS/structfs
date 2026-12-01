@@ -73,26 +73,38 @@ marks changes that need caller edits or change observable behaviour.
   certifies that a guest that read EOF and waits on `tcp/ready/wait`
   parks. Spec 15 and the parity fixtures are updated.
 
-#### net: reads outside the profile are refused
+#### net: reads and writes outside the profile are refused
 
-- **Breaking — a read of a path the `structfs.network` profile does not
-  serve is `InvalidArgument`, not absent**, on every provider
+- **Breaking — a read or write of a path the `structfs.network` profile
+  does not serve is `InvalidArgument`**, on every provider
   (`MemoryNetwork`, `Switch` endpoints, `Edge`, `Policy`, `Union`,
-  `Resume`) and the browser host's ports. A guest that read
-  `tcp/ready/wait/{ms}` (not a template) got absent from every provider,
-  read it as "nothing ready", and spun. Refused now: a path below the
-  root, `tcp`, `udp`, a handle collection or a connection's `options`
-  that no template shapes; anything beneath a parking or consuming path
-  (`tcp/ready/wait/100`, `tcp/listeners/3/accept/x`,
-  `udp/sockets/3/recv/from`); and a path that starts a template without
-  completing it (`tcp/conns/3/rx`, `tcp/conns/3/ready`). Absent stays the
-  answer on served paths, beneath any other node (`tcp/ready/conns/9`,
-  `tcp/conns/3/nope`) and for unknown or non-canonical ids.
-  `structfs_net::unserved` is the rule. `conformance::check_network` now
-  certifies self-description too (`check_self_description`): `meta`
-  describes every template of `TEMPLATES` exactly as the profile does, by
-  key and by concrete path, and reads outside the profile are refused.
-  Spec 15 states the rule and points clients to `meta` before they wait.
+  `Resume`) and the browser host's ports. Reads were absent and writes
+  `NotFound`. A guest that read `tcp/ready/wait/{ms}` (not a template)
+  got absent from every provider, read it as "nothing ready", and spun.
+  Refused now:
+  - a child of a node of a fixed shape (`structfs_net::FIXED_NODES`: the
+    root, `tcp`, `udp`, the handle collections, a connection's `options`,
+    `tcp/ready`, `udp/ready`, a connection, listener or socket, and
+    `resolve/{name}`) that is neither a template nor one of the node's
+    fields, which catches misspellings (`tcp/ready/waits`,
+    `tcp/listeners/3/accpet`);
+  - anything beneath a parking or consuming path (`tcp/ready/wait/100`,
+    `tcp/listeners/3/accept/x`, `udp/sockets/3/recv/from`);
+  - a path that starts a template without completing it
+    (`tcp/conns/3/rx`, `tcp/conns/3/ready`).
+
+  Absent stays the answer on served paths: beneath a field, beneath any
+  other node (`tcp/ready/conns/9`, `tcp/conns/3/state`, `interfaces/x`),
+  and for unknown or non-canonical ids. A write there is
+  `PermissionDenied` (read-only), and `NotFound` is kept only for a write
+  beneath an unknown handle. `structfs_net::unserved` is the rule.
+  `meta` lists every template, not every path. `conformance::check_network`
+  now certifies self-description (`check_self_description`): `meta`
+  describes every template by key and by concrete path, with the
+  `blocking`, `consuming` and `class` spec 15 declares (pinned in the
+  suite), and reads and writes of paths derived as outside the profile
+  (`conformance::outside_paths`) are refused. A unit test holds
+  `TEMPLATES` to spec 15's path table.
 
 #### core-store
 

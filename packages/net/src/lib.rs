@@ -88,12 +88,12 @@
 //!
 //! | Error | When |
 //! | --- | --- |
-//! | `InvalidArgument` | malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; a datagram over [`MAX_DATAGRAM`]; a read of a path outside the profile ([`unserved`]) |
+//! | `InvalidArgument` | malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; a datagram over [`MAX_DATAGRAM`]; a read or write of a path outside the profile ([`unserved`]) |
 //! | `Conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection, or a lost handle; overwriting a live handle |
 //! | `PermissionDenied` | refused by policy; writing a read-only path |
 //! | `ResourceLimit` | a handle, connecting, accepted, lookup or buffer budget ([`Limits`]) is exhausted |
 //! | `Overloaded` | a full buffer: `tx` larger than `room` (or while connecting), a `send` that would block |
-//! | `NotFound` | a write beneath an unknown handle, or outside the profile |
+//! | `NotFound` | a write beneath an unknown handle |
 //!
 //! ## Decisions
 //!
@@ -128,15 +128,19 @@
 //!   say so (`blocking`, not `consuming`), not because of their name.
 //!   Every provider describes every template, the same way.
 //! - **Absent only where served.** Absent ("nothing yet") is an answer only
-//!   on a path the profile serves. A read no template shapes — below the
-//!   root, `tcp`, `udp`, a handle collection or a connection's `options`,
-//!   beneath a parking or consuming path (`tcp/ready/wait/100`), or part
-//!   of a template (`tcp/conns/3/rx`) — is `InvalidArgument`
-//!   ([`unserved`]), on every provider, so a guest that misspells a
-//!   `ready` path learns so instead of reading "nothing ready" forever.
-//!   Beneath any other node a read navigates the node's value
-//!   (`tcp/ready/conns/3`, `tcp/conns/3/state`). A client checks a path
-//!   against `meta` before it waits on it.
+//!   on a path the profile serves. A read or write outside it — a child
+//!   of a fixed-shape node ([`FIXED_NODES`]: the root, `tcp`, `udp`, the
+//!   collections, a connection's `options`, the lenses, the handles,
+//!   `resolve/{name}`) that is neither a template nor a field of the node
+//!   (`tcp/ready/waits`, `tcp/listeners/3/accpet`), anything beneath a
+//!   parking or consuming path (`tcp/ready/wait/100`), or part of a
+//!   template (`tcp/conns/3/rx`) — is `InvalidArgument` ([`unserved`]),
+//!   on every provider, so a guest that misspells a `ready` path learns so
+//!   instead of reading "nothing ready" forever. Beneath a field, and any
+//!   other node, a read navigates the node's value (`tcp/ready/conns/3`,
+//!   `tcp/conns/3/state`) and a write is read-only (`PermissionDenied`).
+//!   `meta` lists every template, so a client checks a template before it
+//!   waits on it; it describes templates, not every path.
 //! - **Listener nodes carry `state`** (`listening`, or `lost` — produced only
 //!   by [`Resume`], for a listener or socket that could not be re-bound
 //!   after a seek). `published` is a boolean: whether the listener is
@@ -205,8 +209,9 @@
 //!   applies all of them to the host socket (the host may round buffer
 //!   sizes; a value it refuses fails the write).
 //! - **Writing a read-only path** of the profile is `PermissionDenied`; a
-//!   write outside the profile or beneath an unknown handle is `NotFound`;
-//!   a null write to an unknown handle is a no-op.
+//!   write outside the profile is `InvalidArgument`, as a read is; a write
+//!   beneath an unknown handle is `NotFound`; a null write to an unknown
+//!   handle is a no-op.
 //! - **Addresses** print as `host:port`, IPv6 hosts bracketed. A host is not
 //!   a path component in general, so `resolve/{name}` is addressed by
 //!   `PathComponent::encode(name)` (plain names like `web` pass through).
@@ -398,8 +403,8 @@ pub use policy::Policy;
 pub use resume::Resume;
 pub use schema::{
     is_local_host, parse_ip, read_meta, template_of, unserved, AddressClass, BindRequest, Class,
-    ConnectRequest, Endpoint, ListenRequest, SendRequest, Template, MAX_DATAGRAM, MAX_LINGER,
-    MAX_SOCKET_BUFFER, OPTIONS, TEMPLATES,
+    ConnectRequest, Endpoint, ListenRequest, SendRequest, Template, FIXED_NODES, MAX_DATAGRAM,
+    MAX_LINGER, MAX_SOCKET_BUFFER, OPTIONS, TEMPLATES,
 };
 pub use union::Union;
 pub use util::{block_on, poll_once};

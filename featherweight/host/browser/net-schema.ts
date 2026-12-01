@@ -517,13 +517,89 @@ export const DESCRIPTOR_FIELDS: readonly string[] = [
   "writable"
 ];
 
+/// The nodes of a fixed shape and their value fields
+/// (`structfs_net::FIXED_NODES`).
+export const FIXED_NODES: readonly (readonly [string, readonly string[]])[] = [
+  [
+    "tcp",
+    []
+  ],
+  [
+    "udp",
+    []
+  ],
+  [
+    "tcp/listeners",
+    []
+  ],
+  [
+    "tcp/conns",
+    []
+  ],
+  [
+    "udp/sockets",
+    []
+  ],
+  [
+    "tcp/conns/{id}/options",
+    []
+  ],
+  [
+    "tcp/ready",
+    [
+      "conns",
+      "listeners"
+    ]
+  ],
+  [
+    "udp/ready",
+    [
+      "sockets"
+    ]
+  ],
+  [
+    "tcp/conns/{id}",
+    [
+      "state",
+      "local",
+      "remote",
+      "readable",
+      "room",
+      "reason"
+    ]
+  ],
+  [
+    "tcp/listeners/{id}",
+    [
+      "state",
+      "local",
+      "published",
+      "pending"
+    ]
+  ],
+  [
+    "udp/sockets/{id}",
+    [
+      "state",
+      "local",
+      "pending"
+    ]
+  ],
+  [
+    "resolve/{name}",
+    [
+      "addrs"
+    ]
+  ]
+];
+
 /// The `docs` node.
 export const DOCS: Record<string, unknown> = {
   "description": "TCP and UDP as paths. Writes to listen, connect and bind return handle paths; nothing parks except ready paths, so a single-threaded caller multiplexes by parking on (or watching) ready and then reading without parking. tcp/ready and udp/ready list every handle with something to do, so one park on (or watch of) tcp/ready/wait or udp/ready/wait serves them all.",
   "errors": {
     "Conflict": "port taken; write after close or shutdown; I/O on a failed or reset connection, or a lost handle; overwriting a live handle",
-    "InvalidArgument": "malformed address, request, option key or value; a zero or non-canonical read size; port 0 for connect or send; an oversized datagram; a read of a path outside the profile (meta describes every path)",
-    "NotFound": "a write below an unknown handle, or outside the profile",
+    "InvalidArgument": "malformed address, request, option key or value; a zero or non-canonical read size; port 0 for connect or send; an oversized datagram; a read or write of a path outside the profile (meta lists every template)",
+    "NotFound": "a write below an unknown handle",
     "Overloaded": "full buffer: tx larger than room (or while connecting), send would block",
     "PermissionDenied": "refused by policy; writing a read-only path",
     "ResourceLimit": "a handle, connecting, accepted, lookup or buffer budget exhausted"

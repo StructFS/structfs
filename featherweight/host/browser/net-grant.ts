@@ -274,6 +274,8 @@ export class GrantedView implements NetView {
 
   write(path: string, value: StoreValue): string {
     const parts = path === "" ? [] : path.split("/");
+    const refused = unserved(parts);
+    if (refused !== undefined) throw refused;
     if (parts.length === 2 && parts[0] === "tcp" && parts[1] === "listen") {
       // The switch opens first (its refusals come first); then, for a
       // port the page reaches, the host binding — refused, and the switch

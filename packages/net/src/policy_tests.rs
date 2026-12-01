@@ -960,7 +960,8 @@ async fn held_connections_read_and_write_like_any() {
         ("interest", Value::from("bogus"), "invalid"),
         ("options/ttl", Value::from(1i64), "invalid"),
         ("rx/4", Value::Null, "denied"),
-        ("nope", Value::Null, "missing"),
+        ("nope", Value::Null, "invalid"),
+        ("state", Value::Null, "denied"),
     ] {
         let at = if path.is_empty() {
             pending.to_string()

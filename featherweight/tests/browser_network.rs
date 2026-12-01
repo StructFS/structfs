@@ -143,6 +143,10 @@ fn schema_ts() -> String {
          /// The keys a descriptor may hold.\n\
          export const DESCRIPTOR_FIELDS: readonly string[] = {};\n\
          \n\
+         /// The nodes of a fixed shape and their value fields\n\
+         /// (`structfs_net::FIXED_NODES`).\n\
+         export const FIXED_NODES: readonly (readonly [string, readonly string[]])[] = {};\n\
+         \n\
          /// The `docs` node.\n\
          export const DOCS: Record<string, unknown> = {};\n\
          \n\
@@ -155,6 +159,7 @@ fn schema_ts() -> String {
         pretty(&serde_json::Value::from(templates)),
         pretty(&serde_json::to_value(options).unwrap()),
         pretty(&serde_json::to_value(fields).unwrap()),
+        pretty(&serde_json::to_value(structfs_net::FIXED_NODES).unwrap()),
         pretty(&json_of(&docs)),
         pretty(&serde_json::to_value(Limits::default()).unwrap()),
         pretty(&serde_json::to_value(network::block_limits()).unwrap()),
@@ -255,6 +260,13 @@ const OPS: &[Op] = &[
     r("web", "tcp/listeners/0/accept/x"),
     r("web", "udp/sockets/0/recv/from"),
     r("web", "udp/sockets/0/ready/both"),
+    r("web", "tcp/ready/waits"),
+    r("web", "tcp/conns/0/redy/read"),
+    r("web", "tcp/listeners/0/accpet"),
+    r("web", "resolve/db/raedy"),
+    w("web", "tcp/ready/wait/x", "null"),
+    w("web", "tcp/conns/0/redy", "1"),
+    w("web", "tcp/conns/0/state", "1"),
     r("web", "tcp/conns/0/state"),
     r("web", "interfaces"),
     r("web", "interfaces/switch/addrs/0"),
@@ -914,6 +926,9 @@ const STEPS: &[Step] = &[
     Do(r("api", "nope")),
     Do(r("api", "tcp/conns/0/ready")),
     Do(r("api", "resolve/example/ready/x")),
+    Do(r("api", "tcp/ready/waits")),
+    Do(w("api", "tcp/ready/wait/100", "null")),
+    Do(w("api", "tcp/conns/0/redy", "1")),
     // The host reaches the published port; the block accepts.
     HostConnect("h1", "api", "80"),
     HostConnect("h2", "api", "81"),
