@@ -182,6 +182,27 @@ block's clock at once, only when no block can run. There is no host
 setting for the ordinary-turn budget yet: it is always the manifest's
 quantum. Adapters drive no turns.
 
+### Checkpoints
+
+`Runtime::management_store` serves `instances`, `checkpoints`, `pages` and
+`blobs` (spec 16). `write instances/outstanding/<i>/checkpoints {}` holds
+the instance and captures every turn-driven block at a common boundary:
+its memory as content-addressed pages (`pages/sha256_<hex>`, all-zero
+pages never stored), mutable globals, `/iso` state (timers, watches,
+clock, seeded sources and the clock advance not yet on its transcript),
+turns, transcript cursor and resumable mounts' state; the resolved
+definition and the artifacts are `blobs`. A module that exports
+`written_pages` makes captures incremental (`ManagementStore::
+with_verification` checks the hint), and `CoreWasmBlock::checkpointable`
+says, at load, whether its checkpoints can be taken at all. `write
+instances {"from": {"path": "checkpoints/<c>"}}` restores a fresh
+instance — `"start": "held"` for a fork that runs nothing until released,
+`"accept"` for the effects it lists, `"replay"` for blocks to continue from
+their transcripts (`ManagementStore::with_transcripts`). Checkpoints,
+pages and blobs read and write as plain values, so a checkpoint moves to
+another store or process. A resumable mount carries its state across
+through `SeekResume::export` and `import`.
+
 ### How adapters block
 
 A driver whose guest makes synchronous namespace calls must run that work

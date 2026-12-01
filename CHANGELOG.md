@@ -10,6 +10,50 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-runtime: checkpoints (spec 16 stage 2b, *Checkpoints*).
+  The management store serves `checkpoints`, `pages` and `blobs` beside
+  `instances`: pages and blobs are content-addressed (`sha256_<hex>`),
+  write-once and counted by the checkpoints (and captures, imports and
+  restores in progress) that name them, and only an unreferenced item can
+  be deleted; `ManagementStore::with_archive_quota` and
+  `with_max_checkpoints` bound the store. `write <inst>/checkpoints {}`
+  holds the instance and captures every turn-driven Block at a common
+  boundary — memory as pages, mutable globals, `/iso` state (timers with
+  their remaining spans, watches, clock, seeded sources and the clock
+  advance not yet on the transcript), status, stamp, turns, wake set,
+  transcript cursor, resumable mounts' state (`SeekResume::export`, with
+  `import` to take it back; both default to keeping nothing) and the
+  mounts written through as `effects` (sinks — write-only `observation`
+  paths — and a Block's writes on its own instance excepted); the
+  resolved definition and the artifacts are blobs. From a turn of the
+  instance itself the write answers at once with a pending checkpoint. A
+  module exporting `written_pages` makes captures incremental (the pages
+  replies were written into count too, and a failed capture loses no
+  report); `ManagementStore::with_verification` checks the hint.
+  Checkpointability is decided at load (`turn` reads `checkpointable` and
+  `reason`; `CoreWasmBlock::checkpointable`), and a run-driven,
+  uncheckpointable, replaying or finished Block, or a live `iso/proc`
+  child, refuses a checkpoint with `conflict`. `write instances {"from":
+  …, "start"?, "accept"?, "replay"?}` restores a fresh instance (its
+  artifacts from their blobs, memory zeroed then filled, time, entropy and
+  the scheduler's draws continued); a running restore of a checkpoint
+  listing `effects` needs them in `accept`, and a fork restored held
+  releases only once they are accepted (`<inst>/accept`); Blocks named in
+  `replay` continue from their cursor through transcripts the host names
+  (`ManagementStore::with_transcripts`). A checkpoint value, its pages and
+  its blobs read and write as plain values, so it moves between stores and
+  processes. `AssemblyDef::to_value` gives a definition's Value, and a
+  block's `artifact` may be a nested definition inline (`BlockDef::inline`).
+  `WasmBlockDriver::checkpointable` and `artifact_bytes` (defaulted) say
+  what a binding takes. The `turn-counter` fixture exports `written_pages`.
+- structfs-net: `Resume::export` and `Resume::import` carry a view's
+  handles (with the requests that opened them) across a checkpoint; a
+  restore's `resume` reconciles them as a seek's handoff does.
+- featherweight (fw): `fw run --checkpoints DIR` runs an assembly through a
+  management store (wired to a definition importing `$manage`) and writes
+  the checkpoints taken, with their pages and blobs, to DIR when the run
+  ends; `fw restore DIR ID [--accept MOUNT]` restores one in a fresh
+  process; `--verify-pages` turns on capture verification.
 - featherweight-runtime: holds, steps and the management store (spec 16
   stage 2a: *Holds*, *The Management Store*, *Controlling turns*).
   **Breaking:** `Runtime::management_store` answers a `ManagementStore`

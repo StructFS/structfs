@@ -336,7 +336,9 @@ impl Runtime {
     /// `instances/outstanding/{id}`; reading the handle returns status;
     /// reading `…/wait` parks until terminal; a Null write shuts the
     /// assembly down. Each handle also serves the instance's holds and
-    /// turns: `paused`, and `blocks/<b>/{turn, step}`.
+    /// turns: `paused`, and `blocks/<b>/{turn, step}`; its `checkpoints`
+    /// takes checkpoints, which the store's `checkpoints`, `pages` and
+    /// `blobs` hold, and writing `{"from": …}` to `instances` restores one.
     pub fn management_store(&self, base_dir: &std::path::Path) -> crate::ManagementStore {
         let archive = crate::archive::Archive::new();
         let instances = SpawnProtocol::store(

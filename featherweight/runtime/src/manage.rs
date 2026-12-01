@@ -9,20 +9,26 @@
 //! │       ├── store/…              the public Block's store (not listed)
 //! │       ├── wait                 park until terminal (not listed)
 //! │       ├── paused               bool, or "pending": the management hold
+//! │       ├── accept               mounts whose effects a fork accepts
+//! │       ├── checkpoints          write {} → take one; read: id → Reference
 //! │       ├── endpoints            {store: <path>}: unlisted paths, as strings
 //! │       └── blocks/<b>/
-//! │           ├── turn             {status, held, unit | run_driven, stamp?, turns, wake?, step?}
+//! │           ├── turn             {status, held, unit | run_driven, stamp?, turns, wake?,
+//! │           │                     checkpointable, reason?, step?}
 //! │           └── step             write {"budget": n}: one turn
+//! ├── checkpoints/<c>              checkpoint values (`crate::archive`)
+//! ├── pages/sha256_<hex>           memory pages
+//! ├── blobs/sha256_<hex>           definitions and artifacts
 //! └── meta                         path descriptors
 //! ```
 //!
 //! `<b>` is the Block's transcript key as one component
 //! (`PathComponent::encode`). References are relative to the store's root,
-//! so they stay valid wherever it is mounted.
+//! so they stay valid wherever it is mounted. Writing `{"from": …}` to
+//! `instances` restores a checkpoint as a fresh instance.
 //!
-//! Checkpoints, pages, blobs, restore (`write instances {"from": …}`),
-//! `accept`, `checkpointable` and observation (`blocks/<b>/observe`) are
-//! later stages: those paths are not routed yet.
+//! Observation (`blocks/<b>/observe`) is a later stage: it is not routed
+//! yet.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};

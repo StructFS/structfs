@@ -97,6 +97,18 @@ block that declares nothing gets the limit; a block whose manifest declares
 refused with a `resource_limit` error otherwise. Without the flag an
 undeclared block gets 64 MiB and a declared need is admitted up to 4 GiB.
 
+Checkpoints (Isotope spec 16) cross processes as files. `fw run ASSEMBLY
+--checkpoints DIR` runs the assembly through a management store, wired to
+an assembly that imports `$manage`, so its turn-driven blocks can
+checkpoint their own instance (`write
+services/manage/instances/self/checkpoints {}`); when the run ends every
+checkpoint is written to `DIR/checkpoints/<c>.json`, with its pages and
+blobs under `DIR/pages` and `DIR/blobs`. `fw restore DIR ID [--accept
+MOUNT]` restores checkpoint `ID` in a fresh process from nothing but that
+directory (the definition and artifacts travel with it) and exits with the
+public block's code. `--verify-pages` checks each block's `written_pages`
+hint at every capture.
+
 ### Stopping
 
 SIGTERM, SIGINT (Ctrl-C at a cooked terminal) and SIGHUP stop the

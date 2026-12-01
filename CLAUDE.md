@@ -229,13 +229,26 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   component artifacts (the core has no WIT knowledge); WASI is a shim
   above the ABI (`featherweight-wasi`), never a runtime dep
 - **Holds and the management store** (featherweight-runtime `hold.rs`,
-  `manage.rs`; spec 16 stage 2a): `Runtime::management_store` is a
-  `ManagementStore` (`instances` spawns; handles serve `paused` and
+  `manage.rs`; spec 16 stages 2a and 2b): `Runtime::management_store` is a
+  `ManagementStore` (`instances` spawns or, given `{"from": …}`, restores;
+  handles serve `paused`, `accept`, `checkpoints` and
   `blocks/<b>/{turn, step}`). Holds are counted per instance (management,
-  stop holds, steps); while held no ordinary turn starts, and a Block
-  called by its own instance's turn gets one serve turn (`turn(0)`), its
-  unanswered Request failing `conflict`. Writes from inside the instance
-  answer at once (`"pending"`)
+  stop holds, steps, captures); while held no ordinary turn starts, and a
+  Block called by its own instance's turn gets one serve turn (`turn(0)`),
+  its unanswered Request failing `conflict`. Writes from inside the
+  instance answer at once (`"pending"`)
+- **Checkpoints** (`checkpoint.rs`, `archive.rs`, spec 16 stage 2b):
+  `write <inst>/checkpoints {}` captures every Block at its gate once the
+  hold is established (memory as `pages/sha256_<hex>`, globals, `/iso`
+  state with the pending clock advance, cursor, providers via
+  `SeekResume::export`, effects); the definition and artifacts are
+  `blobs`. Incremental with the `written_pages` hint (and the pages
+  replies were written into); `with_verification` checks it.
+  Checkpointability is decided at load (`core_wasm/checkpointable.rs`). A
+  restore is always a fresh instance (artifacts from blobs; `start: held`
+  forks release only with their `effects` accepted). `fw run --checkpoints
+  DIR` / `fw restore DIR ID` carry them between processes
+  (`featherweight::checkpoints`). Observation is the next stage
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus
   `DetachedReader`/`DetachedWriter` (futures that don't borrow the store,
   for concurrent in-flight operations) and the erased `SharedReader`/
