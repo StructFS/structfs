@@ -320,9 +320,14 @@ Live, the bytes come from the same CSPRNG as `random/int`; seeded runs
 use the deterministic stream. `n` is capped at 1 MiB (1048576): a larger
 `n` — however many digits it has — is a `resource_limit` error, and a
 non-numeric `n` is `invalid_argument`. The answer is a byte string, which
-plain JSON cannot carry: a Block declaring `application/json` gets a codec
-error (`unsupported_value`) and should declare a format with bytes (CBOR,
-FlexBuffers, or the tagged Value JSON).
+plain JSON cannot carry. A Block declaring `application/json` gets a codec
+error (`unsupported_value`; core-wasm status `-9` with the spec 11 codec
+diagnostic envelope) and should declare a format with bytes (CBOR,
+FlexBuffers, or the tagged Value JSON). The surface answers the read; the
+error comes from the binding, when it encodes that answer in the Block's
+format. A transcript (spec 12) records the surface's answer, so the read
+appears there as `found` with the bytes, and a replay fails the Block's
+read with the same codec error.
 
 `time/after/{ms}` likewise refuses a non-numeric `ms` as
 `invalid_argument` (`time/after: bad duration`), and a span past

@@ -2538,3 +2538,30 @@ async fn an_unserved_iso_section_is_refused_not_absent() {
         Some(&Value::from("iso/net/events"))
     );
 }
+
+/// Spec 04: `iso/random/bytes/{n}` answers a byte string, which plain JSON
+/// cannot carry, so a block declaring `application/json` gets a codec
+/// error (`unsupported_value`, status -9) — raised by the binding as it
+/// encodes the answer in the block's format. The transcript records the
+/// surface's answer, before that encoding (`found`, the bytes), and a
+/// replay of it fails the guest's read the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_json_block_reading_random_bytes_gets_a_codec_error() {
+    let at = "iso/random/bytes/32";
+    let (cell, read, provider) = record_json_reader(at).await;
+    assert_eq!(cell.exit_code(), 9, "{:?}", cell.last_error());
+    let diagnostic = cell.interface().expect("the codec diagnostic envelope");
+    assert_eq!(
+        diagnostic.get(&path!("codec/kind")),
+        Some(&Value::from("unsupported_value")),
+        "{diagnostic:?}"
+    );
+    assert!(
+        read.get(&path!("answer/found")).is_some(),
+        "the surface's answer is transcribed: {read:?}"
+    );
+    // Replayed, the guest sees the same status (its interface write is
+    // answered from the transcript, not applied).
+    let replayed = run_json_reader(at, TranscriptMode::Replay(provider)).await;
+    assert_eq!(replayed.exit_code(), 9, "{:?}", replayed.last_error());
+}

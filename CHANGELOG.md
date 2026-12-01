@@ -54,6 +54,14 @@
   absent keeps its meaning (`iso/env/UNSET`). The browser host's `/iso`
   surface answers the same, and the shared parity fixture pins it (spec
   04, *Routing*).
+- **Spec 04 says where a JSON Block's `random/bytes` codec error arises.**
+  A Block declaring `application/json` that reads `iso/random/bytes/{n}`
+  gets the codec error (`unsupported_value`, status -9) spec 04 names; this
+  is unchanged, and a new end-to-end test holds the runtime to it, recorded
+  and replayed. The binding raises the error while it encodes the
+  surface's answer, so a transcript records that read as `found` with the
+  bytes. Spec 04 now says so: the `found` line had read as the runtime
+  contradicting the spec.
 
 ## Unreleased (0.5.0)
 
