@@ -79,7 +79,17 @@ test("non-iso paths are unwired; unserved iso sections are no_route", () => {
     error.code === status.NOT_FOUND &&
     error.detail.kind === "no_route" &&
     error.detail.path === path;
-  for (const path of ["iso/nonexistent", "iso/net/events"]) {
+  // Paths off a fixed-shape section's templates too (`console/stderr`
+  // after the rename to `err`).
+  for (const path of [
+    "iso/nonexistent",
+    "iso/net/events",
+    "iso/console/stderr",
+    "iso/console/tty/size/bogus",
+    "iso/time/never",
+    "iso/self/bogus",
+    "iso/capabilities/0",
+  ]) {
     assert.throws(() => iso.read(path), noRoute(path));
     assert.throws(() => iso.write(path, 1), noRoute(path));
     assert.throws(() => iso.write("iso/watches", { path, tag: "t" }), noRoute(path));
@@ -88,9 +98,12 @@ test("non-iso paths are unwired; unserved iso sections are no_route", () => {
   const ungranted = "spawn capability not granted to this block";
   assert.throws(() => iso.read("iso/proc"), refused(status.PERMISSION_DENIED, ungranted));
   assert.throws(() => iso.write("iso/proc", {}), refused(status.PERMISSION_DENIED, ungranted));
-  // Beneath a served section, absent keeps its meaning.
-  assert.equal(iso.read("iso/time/never"), undefined);
+  // On a served path, absent keeps its meaning: a name an open section
+  // does not hold, or a lens field that is not there.
   assert.equal(iso.read("iso/env/UNSET"), undefined);
+  assert.equal(iso.read("iso/watches/7"), undefined);
+  assert.equal(iso.read("iso/console/tty/rows"), undefined);
+  assert.equal(iso.read("iso/console/tty/tty"), false);
 });
 
 test("a time/after watch fires once, in deadline order, from the batch mailbox", () => {
@@ -172,7 +185,7 @@ test("watch refusals match the native surface", () => {
   assert.throws(() => iso.write("iso/watches", { tag: 1 }), invalid("watches: missing path"));
   // Watchability is the descriptor's: each refusal names its reason.
   for (const [path, reason] of [
-    ["iso/time/after/1/x", "the target declares no meta"],
+    ["iso/time/after", "the target declares no meta"],
     ["iso/stdio/stdin", "its meta declares it consuming"],
     ["iso/time/now", "its meta does not declare it blocking"],
     ["", "the target declares no meta"],

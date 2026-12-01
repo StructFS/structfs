@@ -88,9 +88,27 @@ input waiting), so a Block probing for a capability can tell "not here"
 from "quiet". `proc` where it is not granted is refused the way an
 ungranted wiring is, as `permission_denied` (`forbidden`). The sections
 served are the ones `read("/iso")` lists, plus `console`, which is served
-to every Block. Beneath a served section, a path the section does not
-define keeps the store convention: a read is absent (`/iso/env/UNSET`,
-`/iso/time/never`), and a write is `permission_denied`.
+to every Block.
+
+The same rule holds inside a section. Most sections have a fixed shape,
+which `read("/iso/meta")` spells as templates: `console`, `time`,
+`random`, `self`, `shutdown`, `server`, `stdio`, `log`, `execution`,
+`capabilities` and `meta`. A path in one of them that is not the section,
+a template, a node on the way to a template (`/iso/time/after`), or a
+field of the `console/tty` node or its `size`, is refused with
+`no_route` in the same way (`/iso/console/stderr`, `/iso/time/never`). A
+read of a renamed path therefore fails rather than reading as quiet. The
+open sections are `env`, `timers`, `watches` and a granted `proc`. Their
+children are named by data, so a name a section does not hold reads
+absent (`/iso/env/UNSET`, `/iso/watches/7`). A field of `console/tty`
+that is not there (`rows` with no terminal) also reads absent. A path the
+surface serves but does not accept writes to is `permission_denied`.
+
+A Block probing for a capability treats status `-1` as "not served".
+Transcripts label it `no_route`; the guest SDK names it `not_found`.
+Recordings made before this rule replay their recorded answers, absent
+included. The rule shows only in live operations, such as those past a
+seek's horizon (spec 12).
 
 Every section listed by `read("/iso")` is itself readable as a map — none
 reads absent. Where reading a child has no effect, the listing holds the

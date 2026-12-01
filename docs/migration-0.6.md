@@ -143,12 +143,22 @@ now see one replace the other; give them distinct names.
 | `server/responses/01`, `server/cancelled/01` addressed request 1 | `InvalidArgument`; use the canonical decimal `1` |
 | `iso/stdio/stdout`/`stderr` and log messages printed non-strings as Rust `Debug` (`Integer(5)`; the browser host `String(value)`) | Canonical JSON (`5`); strings print as themselves |
 | A path beneath an `iso/` section the runtime does not serve (`iso/net/events`) read as absent | `NoRoute` (`no_route`, status -1) for reads, writes and watches |
+| A path inside a fixed-shape `iso/` section that its `meta` templates do not spell (`iso/console/stderr`, `iso/time/never`) read as absent (a write was `PermissionDenied`) | `NoRoute` for reads, writes and watches; `env`, `timers`, `watches` and a granted `proc` still answer absent for a name they do not hold |
 | A read or watch of `iso/proc` without the `proc` grant was absent | `PermissionDenied`, as its writes already were |
 
 Guests that built grants or tokens by hand check their shape and spelling;
 anything parsing a block's stdout for the `Debug` form reads JSON instead.
-A guest that probed a capability by reading under `iso/` treats `no_route`
-as "not served" (absent now always means "nothing yet").
+A guest that probed a capability by reading under `iso/` treats status -1
+(`no_route` in transcripts, `not_found` in the guest SDK) as "not served";
+absent now always means "nothing yet". A guest that read a renamed path
+(`iso/console/stderr`, now `err`) gets status -1 instead of a silent
+absent; `read iso/meta` lists the paths the surface serves.
+
+Recordings made before this change replay unchanged: replay answers `iso/`
+operations from the transcript, so a recorded absent for an unserved path
+is replayed as absent. The new answer appears only live, which includes a
+`--seek` continuation past its horizon: a guest that polled an unserved
+path may behave differently from the handoff on.
 
 ## Featherweight: WASI
 

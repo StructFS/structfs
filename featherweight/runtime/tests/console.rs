@@ -725,6 +725,7 @@ const PROBE_HORIZON: u64 = 13;
 fn probe_ops() -> Vec<ProbeOp> {
     const OK: i32 = 0;
     const ABSENT: i32 = 1;
+    const NO_ROUTE: i32 = -1;
     const DENIED: i32 = -2;
     const OVERLOADED: i32 = -4;
     const INVALID: i32 = -10;
@@ -780,8 +781,10 @@ fn probe_ops() -> Vec<ProbeOp> {
         op("iso/console/rx/x", INVALID),
         op("iso/console/tty/size/changed/01", INVALID),
         op("iso/console/tty/mode", INVALID).write(Value::from("bogus")),
-        op("iso/console/bogus", DENIED).write(Value::from("x")),
-        op("iso/console/bogus", ABSENT),
+        // Off the console's templates: no route (spec 04, *Routing*).
+        op("iso/console/bogus", NO_ROUTE).write(Value::from("x")),
+        op("iso/console/bogus", NO_ROUTE),
+        op("iso/console/tx/room", DENIED).write(Value::from("x")),
         op("iso/console/tty/size/rows", OK).answers(int(30)),
         op("iso/console/tty/mode", OK).write(Value::from("cooked")),
         op("iso/console/tty/mode", OK).answers(Value::from("cooked")),

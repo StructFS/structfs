@@ -106,14 +106,16 @@
   (data (i32.const 138552) "iso/console/bogus")
   (data (i32.const 138584) "[\22structfs-value\22,1,[\22string\22,\22x\22]]")
   (data (i32.const 138632) "iso/console/bogus")
-  (data (i32.const 138664) "iso/console/tty/size/rows")
-  (data (i32.const 138704) "[\22structfs-value\22,1,[\22int\22,\2230\22]]")
-  (data (i32.const 138752) "iso/console/tty/mode")
-  (data (i32.const 138784) "[\22structfs-value\22,1,[\22string\22,\22cooked\22]]")
+  (data (i32.const 138664) "iso/console/tx/room")
+  (data (i32.const 138696) "[\22structfs-value\22,1,[\22string\22,\22x\22]]")
+  (data (i32.const 138744) "iso/console/tty/size/rows")
+  (data (i32.const 138784) "[\22structfs-value\22,1,[\22int\22,\2230\22]]")
   (data (i32.const 138832) "iso/console/tty/mode")
   (data (i32.const 138864) "[\22structfs-value\22,1,[\22string\22,\22cooked\22]]")
-  (data (i32.const 138912) "iso/shutdown/complete")
-  (data (i32.const 138944) "[\22structfs-value\22,1,[\22map\22,[]]]")
+  (data (i32.const 138912) "iso/console/tty/mode")
+  (data (i32.const 138944) "[\22structfs-value\22,1,[\22string\22,\22cooked\22]]")
+  (data (i32.const 138992) "iso/shutdown/complete")
+  (data (i32.const 139024) "[\22structfs-value\22,1,[\22map\22,[]]]")
   (func (export "run") (result i32)
     (local $s i32)
     (memory.fill (i32.const 7015) (i32.const 121) (i32.const 65536))
@@ -291,28 +293,32 @@
     ;; 39: write iso/console/bogus
     (i64.store (i32.const 1024) (i64.const 0))
     (local.set $s (call $write (i32.const 138552) (i32.const 17) (i32.const 138584) (i32.const 35) (i32.const 1024)))
-    (if (i32.ne (local.get $s) (i32.const -2)) (then (return (i32.const 39))))
+    (if (i32.ne (local.get $s) (i32.const -1)) (then (return (i32.const 39))))
     ;; 40: read iso/console/bogus
     (i64.store (i32.const 1024) (i64.const 0))
     (local.set $s (call $read (i32.const 138632) (i32.const 17) (i32.const 1024)))
-    (if (i32.ne (local.get $s) (i32.const 1)) (then (return (i32.const 40))))
-    ;; 41: read iso/console/tty/size/rows
+    (if (i32.ne (local.get $s) (i32.const -1)) (then (return (i32.const 40))))
+    ;; 41: write iso/console/tx/room
     (i64.store (i32.const 1024) (i64.const 0))
-    (local.set $s (call $read (i32.const 138664) (i32.const 25) (i32.const 1024)))
-    (if (i32.ne (local.get $s) (i32.const 0)) (then (return (i32.const 41))))
-    (if (i32.eqz (call $eq (i32.load (i32.const 1024)) (i32.load (i32.const 1028)) (i32.const 138704) (i32.const 33))) (then (return (i32.const 41))))
-    ;; 42: write iso/console/tty/mode
+    (local.set $s (call $write (i32.const 138664) (i32.const 19) (i32.const 138696) (i32.const 35) (i32.const 1024)))
+    (if (i32.ne (local.get $s) (i32.const -2)) (then (return (i32.const 41))))
+    ;; 42: read iso/console/tty/size/rows
     (i64.store (i32.const 1024) (i64.const 0))
-    (local.set $s (call $write (i32.const 138752) (i32.const 20) (i32.const 138784) (i32.const 40) (i32.const 1024)))
+    (local.set $s (call $read (i32.const 138744) (i32.const 25) (i32.const 1024)))
     (if (i32.ne (local.get $s) (i32.const 0)) (then (return (i32.const 42))))
-    ;; 43: read iso/console/tty/mode
+    (if (i32.eqz (call $eq (i32.load (i32.const 1024)) (i32.load (i32.const 1028)) (i32.const 138784) (i32.const 33))) (then (return (i32.const 42))))
+    ;; 43: write iso/console/tty/mode
     (i64.store (i32.const 1024) (i64.const 0))
-    (local.set $s (call $read (i32.const 138832) (i32.const 20) (i32.const 1024)))
+    (local.set $s (call $write (i32.const 138832) (i32.const 20) (i32.const 138864) (i32.const 40) (i32.const 1024)))
     (if (i32.ne (local.get $s) (i32.const 0)) (then (return (i32.const 43))))
-    (if (i32.eqz (call $eq (i32.load (i32.const 1024)) (i32.load (i32.const 1028)) (i32.const 138864) (i32.const 40))) (then (return (i32.const 43))))
-    ;; 44: write iso/shutdown/complete
+    ;; 44: read iso/console/tty/mode
     (i64.store (i32.const 1024) (i64.const 0))
-    (local.set $s (call $write (i32.const 138912) (i32.const 21) (i32.const 138944) (i32.const 31) (i32.const 1024)))
+    (local.set $s (call $read (i32.const 138912) (i32.const 20) (i32.const 1024)))
     (if (i32.ne (local.get $s) (i32.const 0)) (then (return (i32.const 44))))
+    (if (i32.eqz (call $eq (i32.load (i32.const 1024)) (i32.load (i32.const 1028)) (i32.const 138944) (i32.const 40))) (then (return (i32.const 44))))
+    ;; 45: write iso/shutdown/complete
+    (i64.store (i32.const 1024) (i64.const 0))
+    (local.set $s (call $write (i32.const 138992) (i32.const 21) (i32.const 139024) (i32.const 31) (i32.const 1024)))
+    (if (i32.ne (local.get $s) (i32.const 0)) (then (return (i32.const 45))))
     (i32.const 0))
 )

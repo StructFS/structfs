@@ -741,7 +741,7 @@ test("a diverged replay fails the run, whatever the guest returned", async (t) =
     host.finished(),
     (error: unknown) =>
       error instanceof DivergedRun &&
-      error.message.startsWith("replay diverged: the transcript ran out after entry 41"),
+      error.message.startsWith("replay diverged: the transcript ran out after entry 42"),
   );
-  assert.match(host.divergence() ?? "", /ran out after entry 41, at read iso\/console\/tty\/mode/);
+  assert.match(host.divergence() ?? "", /ran out after entry 42, at read iso\/console\/tty\/mode/);
 });

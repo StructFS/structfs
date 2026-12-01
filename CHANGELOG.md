@@ -250,6 +250,28 @@ marks changes that need caller edits or change observable behaviour.
   the IPv4 network it embeds, so `[::ffff:127.0.0.0/104]:*` and its other
   spellings are refused as loopback, like `127.0.0.0/8` (they were
   accepted and could admit nothing).
+- **Breaking —** featherweight-runtime: an `iso/` path the surface does
+  not serve is refused, not absent. A read, write or watch beneath a
+  section the runtime does not serve (`iso/net/events`), or inside a
+  fixed-shape section off its `meta` templates (`iso/console/stderr`,
+  `iso/time/never`), fails with `NoRoute` (`no_route`, status -1, carrying
+  the whole path); reads answered absent, so a guest probing for a
+  capability, or reading a renamed path, could not tell "unserved" from
+  "nothing yet". An ungranted `iso/proc` is `PermissionDenied` for reads
+  and watches, as its writes already were. The open sections (`env`,
+  `timers`, `watches`, a granted `proc`) still answer absent for a name
+  they do not hold. The browser host's `/iso` surface answers the same,
+  and the shared parity fixture pins it (spec 04, *Routing*). Recordings
+  made before this change replay unchanged, absent answers included; the
+  new answer appears only live, as past a `--seek` horizon.
+- featherweight-runtime docs: spec 04 says where a JSON Block's
+  `iso/random/bytes/{n}` codec error arises. A Block declaring
+  `application/json` gets the `unsupported_value` codec error (status -9)
+  spec 04 names; this is unchanged, and an end-to-end test holds the
+  runtime to it, recorded and replayed. The binding raises it while
+  encoding the surface's answer, so a transcript records that read as
+  `found` with the bytes, which had read as the runtime contradicting the
+  spec.
 
 ### Fixed
 
@@ -324,27 +346,6 @@ marks changes that need caller edits or change observable behaviour.
   endpoint registered, so a corrected grant for the same block failed with
   "the switch already has an endpoint"; reserved names are checked first
   and a refused link drops the endpoint.
-
-#### featherweight-runtime: `iso` routing
-
-- **Breaking — unserved `iso/` sections are refused, not absent.** A read, write or
-  watch of a path beneath `iso/` whose section the runtime does not serve
-  (`iso/net/events`) now fails with `NoRoute` (`no_route`, status -1,
-  carrying the whole path), where reads used to answer absent. A guest
-  probing for a capability could not tell "unserved" from "nothing yet",
-  and spun. An ungranted `iso/proc` is refused with `PermissionDenied` for
-  reads and watches, as its writes already were. Beneath a served section,
-  absent keeps its meaning (`iso/env/UNSET`). The browser host's `/iso`
-  surface answers the same, and the shared parity fixture pins it (spec
-  04, *Routing*).
-- **Spec 04 says where a JSON Block's `random/bytes` codec error arises.**
-  A Block declaring `application/json` that reads `iso/random/bytes/{n}`
-  gets the codec error (`unsupported_value`, status -9) spec 04 names; this
-  is unchanged, and a new end-to-end test holds the runtime to it, recorded
-  and replayed. The binding raises the error while it encodes the
-  surface's answer, so a transcript records that read as `found` with the
-  bytes. Spec 04 now says so: the `found` line had read as the runtime
-  contradicting the spec.
 
 #### featherweight (`fw`): signals stop the assembly gracefully
 

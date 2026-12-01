@@ -6,10 +6,12 @@
 //! Every block's namespace mounts this surface at `iso/`. It is Isotope's
 //! syscall interface: identity, lifecycle, time, randomness, logging,
 //! stdio, the console, timers, watches, process control (when granted), and the
-//! server-protocol mailbox — all served as reads and writes. A path whose
-//! section the surface does not serve (`iso/net/events`) is refused at
-//! routing (`NoRoute`; an ungranted `proc` is `PermissionDenied`), never
-//! answered absent: absent means "nothing yet" on a served path.
+//! server-protocol mailbox — all served as reads and writes. A path the
+//! surface does not serve — an unknown section (`iso/net/events`), or a
+//! path off a fixed-shape section's `meta` templates (`iso/console/stderr`)
+//! — is refused at routing (`NoRoute`; an ungranted `proc` is
+//! `PermissionDenied`), never answered absent: absent means "nothing yet"
+//! on a served path.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -358,6 +360,24 @@ const SECTIONS: [(&str, &str); 13] = [
     ),
 ];
 
+/// The sections whose children are named by data — environment
+/// variables, armed timer and watch ids, the granted `proc` handle store —
+/// so a name they do not hold reads absent. Every other section has a
+/// fixed shape its `meta` templates spell, and a path off it is refused.
+const OPEN_SECTIONS: [&str; 4] = ["env", "timers", "watches", "proc"];
+
+/// Readable lenses beneath a fixed node that `meta` describes only as the
+/// node: the fields of `console/tty` and of its `size` (absent with no
+/// terminal).
+const LENSES: [&str; 6] = [
+    "console/tty/tty",
+    "console/tty/rows",
+    "console/tty/cols",
+    "console/tty/size/rows",
+    "console/tty/size/cols",
+    "console/tty/size/rev",
+];
+
 /// One meta descriptor: `{readable, writable, blocking, consuming}`.
 /// `consuming` means a read takes something away — a later read cannot
 /// see what this one returned (the mailbox, stdin). A path that is
@@ -555,27 +575,61 @@ impl IsoSurface {
         Value::Map(map)
     }
 
-    /// Refuse, at routing, a path beneath `iso/` (`rel`) whose section this
-    /// surface does not serve this block, for reads, writes and watches
-    /// alike: absent is "nothing yet" on a served path, so an unserved one
-    /// must not answer it (spec 04). An unknown section is `NoRoute`
-    /// (`no_route`, status -1), as for a path no store is mounted at; an
-    /// ungranted `proc` is `PermissionDenied`, as an ungranted wiring is.
+    /// Refuse, at routing, a path beneath `iso/` (`rel`) this surface does
+    /// not serve this block, for reads, writes and watches alike: absent is
+    /// "nothing yet" on a served path, so an unserved one must not answer
+    /// it (spec 04, *Routing*). An unknown section, or a path inside a
+    /// fixed-shape section that its `meta` templates do not spell
+    /// (`console/stderr`), is `NoRoute`: no block is served such a path
+    /// (status -1, spec 11's "no route"); unlike an unwired path, it is not
+    /// a capability this block lacks. An ungranted `proc` is
+    /// `PermissionDenied`, as an ungranted wiring is.
     fn route(&self, rel: &Path) -> Result<(), Error> {
         let Some(section) = rel.iter().next() else {
             return Ok(());
         };
-        match section {
-            "proc" if self.proc.is_none() => Err(Error::permission_denied(
-                "spawn capability not granted to this block",
-            )),
+        let served = match section {
+            "proc" if self.proc.is_none() => {
+                return Err(Error::permission_denied(
+                    "spawn capability not granted to this block",
+                ))
+            }
+            // Children named by data: absent is a name they do not hold.
+            _ if OPEN_SECTIONS.contains(&section) => true,
             // Served to every block, listed only where one is attached.
-            "proc" | "console" => Ok(()),
-            _ if SECTIONS.iter().any(|(name, _)| *name == section) => Ok(()),
-            _ => Err(Error::NoRoute {
+            "console" => self.spells(rel),
+            _ if SECTIONS.iter().any(|(name, _)| *name == section) => self.spells(rel),
+            _ => false,
+        };
+        if served {
+            Ok(())
+        } else {
+            Err(Error::NoRoute {
                 path: path!("iso").join(rel),
-            }),
+            })
         }
+    }
+
+    /// Whether `rel`, in a fixed-shape section, is the section itself, a
+    /// `meta` template or a node on the way to one (`time/after`), or a
+    /// lens beneath a served node ([`LENSES`]).
+    fn spells(&self, rel: &Path) -> bool {
+        let parts: Vec<&str> = rel.iter().collect();
+        let leads_to = |template: &str| {
+            let spelled: Vec<&str> = template.split('/').collect();
+            spelled.len() >= parts.len()
+                && spelled
+                    .iter()
+                    .zip(&parts)
+                    .all(|(t, c)| crate::meta::placeholder(t) || t == c)
+        };
+        parts.len() == 1
+            || self
+                .meta_entries()
+                .iter()
+                .map(|(template, ..)| *template)
+                .chain(LENSES)
+                .any(leads_to)
     }
 
     /// `iso/console/tty`: `{tty, mode, rows?, cols?}` — the size only for a
@@ -909,9 +963,13 @@ impl IsoSurface {
                 self.console.clone(),
                 size_revision(rev)?,
             )),
+            // Both callers check first, through `route`, which refuses an
+            // ungranted `proc`; refused the same way here regardless.
             ["iso", "proc", ..] => match &self.proc {
                 Some(proc) => Ok(WatchTarget::Proc(proc.clone(), at.slice(2, at.len()))),
-                None => Err(not_watchable(at, "the target declares no meta")),
+                None => Err(Error::permission_denied(
+                    "spawn capability not granted to this block",
+                )),
             },
             ["iso", ..] => Err(not_watchable(at, "the target declares no meta")),
             _ => Ok(WatchTarget::Routed(self.routed(at)?.client())),
@@ -2481,7 +2539,7 @@ mod tests {
         for (at, reason) in [
             ("iso/stdio/stdin", "its meta declares it consuming"),
             ("iso/time/now", "its meta does not declare it blocking"),
-            ("iso/time/after/1/x", "the target declares no meta"),
+            ("iso/time/after", "the target declares no meta"),
             ("iso", "the target declares no meta"),
         ] {
             let err = iso
@@ -3009,12 +3067,20 @@ mod tests {
         }
         let size = read_value(&iso, &path!("console/tty/size")).await.unwrap();
         assert_eq!(size.get(&path!("rev")), Some(&Value::Integer(0)));
+        let Value::Map(fields) = &size else { panic!() };
+        for (key, value) in fields {
+            let beneath = at(&format!("console/tty/size/{key}"));
+            assert_eq!(read_value(&iso, &beneath).await.as_ref(), Some(value));
+        }
         assert_eq!(
             read_value(&iso, &path!("console/tty/size/cols")).await,
             Some(Value::Integer(80))
         );
-        assert_eq!(read_value(&iso, &path!("console/tty/bogus")).await, None);
-        assert_eq!(read_value(&iso, &path!("console/bogus")).await, None);
+        // Off the console's shape: no route (spec 04, *Routing*).
+        for bogus in ["console/tty/bogus", "console/bogus"] {
+            let err = iso.read(&at(bogus)).await.unwrap_err();
+            assert!(matches!(err, Error::NoRoute { .. }), "{bogus}: {err}");
+        }
 
         iso.write(&path!("console/tty/mode"), Value::from("raw"))
             .await
@@ -3315,7 +3381,25 @@ mod tests {
     #[tokio::test]
     async fn unserved_sections_are_no_route() {
         let (_cell, iso) = surface();
-        for at in ["net", "net/events", "nonexistent/a/b"] {
+        // Unknown sections, and paths off a fixed-shape section's `meta`
+        // templates (zaqaru read `console/stderr` after its rename to
+        // `err`, and saw absent).
+        for at in [
+            "net",
+            "net/events",
+            "nonexistent/a/b",
+            "console/stderr",
+            "console/rx/8/x",
+            "console/tty/size/bogus",
+            "time/nonexistent",
+            "random/bytes/4/x",
+            "self/bogus",
+            "server/requests/bogus",
+            "shutdown/bogus",
+            "stdio/stdbogus",
+            "meta/x",
+            "capabilities/0",
+        ] {
             let rel = Path::parse(at).unwrap();
             let full = path!("iso").join(&rel);
             match iso.read(&rel).await.unwrap_err() {
@@ -3335,10 +3419,24 @@ mod tests {
                 other => panic!("watch {at}: {other}"),
             }
         }
-        // Served sections keep their answers: absent is "nothing yet".
+        // Served paths keep their answers: absent is "nothing yet", or a
+        // name an open section does not hold, or a lens field not there.
         assert_eq!(read_value(&iso, &path!("env/UNSET")).await, None);
-        assert_eq!(read_value(&iso, &path!("time/nonexistent")).await, None);
+        assert_eq!(read_value(&iso, &path!("watches/7")).await, None);
+        assert_eq!(read_value(&iso, &path!("watches/7/tag")).await, None);
+        assert_eq!(read_value(&iso, &path!("timers/7")).await, None);
+        assert_eq!(read_value(&iso, &path!("console/tty/rows")).await, None);
+        assert_eq!(
+            read_value(&iso, &path!("console/tty/size/cols")).await,
+            None
+        );
+        assert_eq!(
+            read_value(&iso, &path!("console/tty/tty")).await,
+            Some(Value::Bool(false))
+        );
         assert_eq!(read_value(&iso, &at("console/rx/8")).await, bytes(""));
+        // A node on the way to a template is served (as it was).
+        assert_eq!(read_value(&iso, &path!("time/after")).await, None);
         let err = iso
             .write(&path!("time/now"), Value::from("x"))
             .await

@@ -117,7 +117,7 @@
 {"answer":{"failed":{"kind":"invalid_argument","message":"console/rx: read size 'x' is not a decimal in 1..=65536"}},"op":"read","path":"iso/console/rx/x"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"console/rx: read size '99999999999999999999999' is not a decimal in 1..=65536"}},"op":"read","path":"iso/console/rx/99999999999999999999999"}
 {"answer":"absent","op":"read","path":"iso/console/rx"}
-{"answer":"absent","op":"read","path":"iso/console/rx/1/2"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/console/rx/1/2"}},"op":"read","path":"iso/console/rx/1/2"}
 {"answer":{"found":{"parsed":{"eof":true,"readable":0}}},"op":"read","path":"iso/console/ready"}
 {"answer":{"found":{"parsed":"write: Bytes or a string to standard output (at most 65536 bytes), whole or unavailable (overloaded) beyond tx/room; tx/ready parks until it has room (watchable)"}},"op":"read","path":"iso/console/tx"}
 {"answer":{"found":{"parsed":65536}},"op":"read","path":"iso/console/tx/room"}
@@ -128,8 +128,8 @@
 {"answer":{"found":{"parsed":false}},"op":"read","path":"iso/console/tty/tty"}
 {"answer":"absent","op":"read","path":"iso/console/tty/size"}
 {"answer":"absent","op":"read","path":"iso/console/tty/size/rows"}
-{"answer":"absent","op":"read","path":"iso/console/tty/bogus"}
-{"answer":"absent","op":"read","path":"iso/console/bogus"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/console/tty/bogus"}},"op":"read","path":"iso/console/tty/bogus"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/console/bogus"}},"op":"read","path":"iso/console/bogus"}
 {"answer":{"failed":{"kind":"conflict","message":"console/tty/size/changed: not a terminal, so its size never changes"}},"op":"read","path":"iso/console/tty/size/changed/0"}
 {"answer":{"failed":{"kind":"conflict","message":"console/tty/size/changed: not a terminal, so its size never changes"}},"op":"read","path":"iso/console/tty/size/changed/18446744073709551615"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"console/tty/size/changed: bad revision '01'"}},"op":"read","path":"iso/console/tty/size/changed/01"}
@@ -150,7 +150,7 @@
 {"answer":{"failed":{"kind":"invalid_argument","message":"console/tx: a write is at most 65536 bytes (65537 given)"}},"op":"write","path":"iso/console/tx","wrote":"5e5d6a6b32e381e1"}
 {"answer":{"wrote":"iso/console/err"},"op":"write","path":"iso/console/err","wrote":"92a337913d030e9a"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"console/err expects Bytes (or a string)"}},"op":"write","path":"iso/console/err","wrote":"27b98270de1e7557"}
-{"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/console/bogus"}},"op":"write","path":"iso/console/bogus","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/console/bogus"}},"op":"write","path":"iso/console/bogus","wrote":"92a337913d030e9a"}
 {"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/console/"}},"op":"write","path":"iso/console","wrote":"92a337913d030e9a"}
 {"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/console/tx/room"}},"op":"write","path":"iso/console/tx/room","wrote":"92a337913d030e9a"}
 {"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/console/tty"}},"op":"write","path":"iso/console/tty","wrote":"92a337913d030e9a"}
@@ -170,3 +170,8 @@
 {"answer":{"failed":{"kind":"permission_denied","message":"spawn capability not granted to this block"}},"op":"read","path":"iso/proc"}
 {"answer":{"failed":{"kind":"permission_denied","message":"spawn capability not granted to this block"}},"op":"write","path":"iso/proc","wrote":"3c4db18e0ef437dc"}
 {"answer":{"failed":{"kind":"permission_denied","message":"spawn capability not granted to this block"}},"op":"write","path":"iso/watches","wrote":"b8eacbcef93811b3"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/console/stderr"}},"op":"read","path":"iso/console/stderr"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/console/stderr"}},"op":"write","path":"iso/console/stderr","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/time/never"}},"op":"read","path":"iso/time/never"}
+{"answer":"absent","op":"read","path":"iso/console/tty/rows"}
+{"answer":"absent","op":"read","path":"iso/env/UNSET"}

@@ -116,7 +116,7 @@ impl Descriptor {
 }
 
 /// Whether a template component is a placeholder (`{id}`).
-fn placeholder(component: &str) -> bool {
+pub(crate) fn placeholder(component: &str) -> bool {
     component.len() > 2 && component.starts_with('{') && component.ends_with('}')
 }
 
