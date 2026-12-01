@@ -99,7 +99,9 @@ marks changes that need caller edits or change observable behaviour.
   encoding, and serde). `Cascade::persisted(lower, store, at)` keeps it at
   a path in any store: restored from there, and written there by every
   write or `revert` that changes it before the cascade adopts it (a failed
-  store write fails the call and changes nothing), so overrides *and*
+  store write fails the call and leaves the cascade as it was; when the
+  store may have taken it anyway, `Cascade::store_mut` reaches the store
+  to `recover` it and `Cascade::reload` adopts what it holds), so overrides *and*
   deletes survive a restart, durably over a `BackedStore` with
   `Durability::Synced`. In 0.5.0 the hidden set was never persisted, and a
   deleted default came back when the cascade was rebuilt. A delete holds even beneath a parent the

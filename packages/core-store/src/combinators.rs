@@ -178,8 +178,10 @@ impl<S: Reader> Writer for ReadOnly<S> {
 /// beneath a path. Persisted, a write or revert that changes the layer
 /// builds the new layer, writes its [`Layer::to_value`] to the store, and
 /// only then adopts it: if that write fails the call returns its error and
-/// the cascade reads exactly as before. Otherwise the layer is edited in
-/// place. On the layer, [`Layer::apply`] squashes it onto a
+/// the cascade reads exactly as before, though the store may have taken the
+/// change ([`persisted`](Self::persisted) says how to reconcile, with
+/// [`store_mut`](Self::store_mut) and [`reload`](Self::reload)). Otherwise
+/// the layer is edited in place. On the layer, [`Layer::apply`] squashes it onto a
 /// snapshot of the lower store's root and [`Layer::write_to`] commits it into
 /// a store. For detached (async) access, wrap the cascade in [`Shared`]:
 /// `Shared::new(cascade)` implements `DetachedReader`/`DetachedWriter`.
@@ -226,7 +228,31 @@ pub struct Cascade<L> {
     lower: L,
     layer: Layer,
     /// Where [`persisted`](Self::persisted) keeps the layer.
-    persist: Option<(Box<dyn Store>, Path)>,
+    persist: Option<(Box<dyn PersistStore>, Path)>,
+}
+
+/// A persisted cascade's store, kept so the caller can reach it by type
+/// ([`Cascade::store_mut`]).
+trait PersistStore: Store {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+    fn as_store_mut(&mut self) -> &mut dyn Store;
+}
+
+impl<S: Store + 'static> PersistStore for S {
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+    fn as_store_mut(&mut self) -> &mut dyn Store {
+        self
+    }
+}
+
+/// The layer `store` holds at `at` (empty if nothing).
+fn load_layer<S: Store + ?Sized>(store: &mut S, at: &Path) -> Result<Layer, Error> {
+    match parsed(store.read(at)?)? {
+        None => Ok(Layer::new()),
+        Some(value) => Layer::from_value(&value),
+    }
 }
 
 /// The copy-on-write upper layer of a [`Cascade`]: its sets, deletes and
@@ -239,11 +265,34 @@ pub struct Cascade<L> {
 /// keep it at a path in a store with [`Cascade::persisted`]. As a value it
 /// has a stable encoding: [`Layer::to_value`].
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "LayerShape")]
 pub struct Layer {
     root: Option<LayerNode>,
 }
 
+/// [`Layer`]'s serde shape, checked on the way in.
+#[derive(serde::Deserialize)]
+struct LayerShape {
+    root: Option<LayerNode>,
+}
+
+impl TryFrom<LayerShape> for Layer {
+    type Error = Error;
+
+    fn try_from(shape: LayerShape) -> Result<Self, Error> {
+        let layer = Layer { root: shape.root };
+        layer.check()?;
+        Ok(layer)
+    }
+}
+
 /// One node of a [`Layer`].
+///
+/// A cascade only makes these shapes, and decoding a layer
+/// ([`Layer::from_value`] or serde) refuses others: a `Set` never holds a
+/// mergeable map (that is an opaque map), an opaque map holds no
+/// transparent map or `Whiteouts`, and `Whiteouts` hold only `Delete`s and
+/// `Whiteouts`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerNode {
@@ -468,6 +517,41 @@ impl LayerNode {
         }
     }
 
+    /// Refuse shapes no cascade makes; `at` is the keys walked so far.
+    fn check(&self, at: &mut Vec<String>) -> Result<(), Error> {
+        let refuse = |at: &[String], what: &str| {
+            Err(Error::invalid_argument(format!(
+                "not a Cascade layer: {what} at /{}",
+                at.join("/")
+            )))
+        };
+        let children = match self {
+            LayerNode::Set(Value::Map(map)) if mergeable(map) => {
+                return refuse(at, "a set holds a map");
+            }
+            LayerNode::Set(_) | LayerNode::Delete => return Ok(()),
+            LayerNode::Map { children, .. } | LayerNode::Whiteouts(children) => children,
+        };
+        for (key, child) in children {
+            at.push(key.clone());
+            match (self, child) {
+                (LayerNode::Whiteouts(_), LayerNode::Delete | LayerNode::Whiteouts(_)) => {}
+                (LayerNode::Whiteouts(_), _) => {
+                    return refuse(at, "whiteouts hold something other than deletes");
+                }
+                (LayerNode::Map { opaque: true, .. }, child)
+                    if child.transparent_children().is_some() =>
+                {
+                    return refuse(at, "an opaque map holds a transparent map or whiteouts");
+                }
+                _ => {}
+            }
+            child.check(at)?;
+            at.pop();
+        }
+        Ok(())
+    }
+
     /// The children of a node reads merge into the lower store (a
     /// transparent map or `Whiteouts`).
     fn transparent_children(&self) -> Option<&Children> {
@@ -602,14 +686,28 @@ impl Layer {
     }
 
     /// Decode [`to_value`](Self::to_value)'s encoding. `Null` is an empty
-    /// layer; anything that is not the encoding is `InvalidArgument`.
+    /// layer; anything that is not the encoding, or a node shape no cascade
+    /// makes (see [`LayerNode`]: a `Whiteouts` holding anything but
+    /// `Delete`s and `Whiteouts`, a `Set` holding a mergeable map, an
+    /// opaque map holding a transparent map or `Whiteouts`), is
+    /// `InvalidArgument`. Serde deserialisation checks the same shapes.
     pub fn from_value(value: &Value) -> Result<Self, Error> {
-        Ok(Self {
+        let layer = Self {
             root: match value {
                 Value::Null => None,
                 node => Some(LayerNode::decode(node, &mut Vec::new())?),
             },
-        })
+        };
+        layer.check()?;
+        Ok(layer)
+    }
+
+    /// Refuse node shapes no cascade makes.
+    fn check(&self) -> Result<(), Error> {
+        match &self.root {
+            None => Ok(()),
+            Some(root) => root.check(&mut Vec::new()),
+        }
     }
 
     /// The layer squashed onto `lower`, a snapshot of the lower store's
@@ -638,35 +736,41 @@ impl Layer {
         }
     }
 
-    /// Install `node` at `at`. Missing intermediates of a `Delete` become
-    /// `Whiteouts`; those of anything else become transparent maps, and
-    /// `Whiteouts` it passes through turn transparent. Planned edits only
-    /// pass through maps.
-    fn put(&mut self, at: &Path, node: LayerNode) {
+    /// Install `node` at `at`. Missing intermediates become transparent
+    /// maps, except those of a `Delete` at depths `whiteouts_from` and
+    /// beyond (where the cascade showed nothing), which become `Whiteouts`.
+    /// Anything but a `Delete` turns the `Whiteouts` it passes through
+    /// transparent. Planned edits only pass through maps.
+    fn put(&mut self, at: &Path, node: LayerNode, whiteouts_from: usize) {
         if at.is_empty() {
             self.root = Some(node);
             return;
         }
-        let whiteout = node == LayerNode::Delete;
-        let root = self
-            .root
-            .get_or_insert_with(|| LayerNode::intermediate(whiteout));
-        put_beneath(root, at, 0, node, whiteout);
+        let put = Put {
+            asserting: node != LayerNode::Delete,
+            whiteouts_from,
+        };
+        let root = self.root.get_or_insert_with(|| put.intermediate(0));
+        put_beneath(root, at, 0, node, put);
     }
 
-    /// Remove the node at `at` and any transparent maps that leaves empty.
-    /// Descends only through maps.
     fn edit(&mut self, edit: Edit) -> bool {
         match edit {
             Edit::Keep => false,
             Edit::Put(at, node) => {
-                self.put(&at, node);
+                self.put(&at, node, usize::MAX);
+                true
+            }
+            Edit::Whiteout(at, from) => {
+                self.put(&at, LayerNode::Delete, from);
                 true
             }
             Edit::Remove(at) => self.remove(&at),
         }
     }
 
+    /// Remove the node at `at` and any transparent maps that leaves empty.
+    /// Descends only through maps.
     fn remove(&mut self, at: &Path) -> bool {
         if at.is_empty() {
             return self.root.take().is_some();
@@ -682,17 +786,34 @@ impl Layer {
     }
 }
 
-fn put_beneath(parent: &mut LayerNode, at: &Path, depth: usize, node: LayerNode, whiteout: bool) {
+/// How [`Layer::put`] treats the intermediates on its way.
+#[derive(Clone, Copy)]
+struct Put {
+    /// Whether the node shows something (anything but a `Delete`).
+    asserting: bool,
+    /// The depth from which a `Delete`'s missing intermediates are
+    /// `Whiteouts`.
+    whiteouts_from: usize,
+}
+
+impl Put {
+    /// A missing intermediate at `depth`.
+    fn intermediate(self, depth: usize) -> LayerNode {
+        LayerNode::intermediate(!self.asserting && depth >= self.whiteouts_from)
+    }
+}
+
+fn put_beneath(parent: &mut LayerNode, at: &Path, depth: usize, node: LayerNode, put: Put) {
     match parent {
         LayerNode::Map { .. } => {}
-        LayerNode::Whiteouts(children) if !whiteout => {
+        LayerNode::Whiteouts(children) if put.asserting => {
             *parent = LayerNode::Map {
                 opaque: false,
                 children: std::mem::take(children),
             };
         }
         LayerNode::Whiteouts(_) => {}
-        _ => *parent = LayerNode::intermediate(whiteout),
+        _ => *parent = put.intermediate(depth),
     }
     let (LayerNode::Map { children, .. } | LayerNode::Whiteouts(children)) = parent else {
         return;
@@ -706,8 +827,8 @@ fn put_beneath(parent: &mut LayerNode, at: &Path, depth: usize, node: LayerNode,
     }
     let child = children
         .entry(key)
-        .or_insert_with(|| LayerNode::intermediate(whiteout));
-    put_beneath(child, at, depth + 1, node, whiteout);
+        .or_insert_with(|| put.intermediate(depth + 1));
+    put_beneath(child, at, depth + 1, node, put);
 }
 
 fn remove_beneath(parent: &mut LayerNode, at: &Path, depth: usize) -> bool {
@@ -940,6 +1061,9 @@ fn merge<L: Reader + ?Sized>(
 enum Edit {
     Keep,
     Put(Path, LayerNode),
+    /// A `Delete` whose missing intermediates from this depth on (where
+    /// the cascade shows nothing) become `Whiteouts`.
+    Whiteout(Path, usize),
     Remove(Path),
 }
 
@@ -1037,24 +1161,49 @@ impl<L> Cascade<L> {
     /// from `store.read(at)` ([`Layer::from_value`]; nothing there, or
     /// `Null`, is an empty layer), and written back there
     /// ([`Layer::to_value`]) by every write or revert that changes it,
-    /// before the cascade adopts it. If that write fails, the cascade's
-    /// write or revert returns its error and nothing changes. An empty
-    /// layer writes `Null`, deleting the value at `at`. Durability is the
-    /// store's: a `structfs-json-store` `BackedStore` with
-    /// `Durability::Synced`, say.
+    /// before the cascade adopts it. An empty layer writes `Null`, deleting
+    /// the value at `at`. Durability is the store's: a `structfs-json-store`
+    /// `BackedStore` with `Durability::Synced`, say. Each change writes the
+    /// whole layer, so it suits configuration-sized layers.
+    ///
+    /// **When the store write fails**, the cascade's write or revert returns
+    /// the error and the cascade keeps its layer, but the store may still
+    /// have taken the new one: a `BackedStore` whose save failed after the
+    /// file was replaced has the refused layer on disk, and refuses further
+    /// writes until `recover`. Its reads still serve the old layer, so the
+    /// cascade cannot tell by reading. To reconcile, reach the store with
+    /// [`store_mut`](Self::store_mut) (`recover` it, for a `BackedStore`),
+    /// then [`reload`](Self::reload) to adopt the layer the store holds.
     ///
     /// Errors: the store's read error; `UnsupportedFormat` for a raw record
     /// at `at`; `InvalidArgument` for a value that is not a layer.
     pub fn persisted<S: Store + 'static>(lower: L, mut store: S, at: Path) -> Result<Self, Error> {
-        let layer = match parsed(store.read(&at)?)? {
-            None => Layer::new(),
-            Some(value) => Layer::from_value(&value)?,
-        };
+        let layer = load_layer(&mut store, &at)?;
         Ok(Self {
             lower,
             layer,
             persist: Some((Box::new(store), at)),
         })
+    }
+
+    /// The store a [`persisted`](Self::persisted) cascade keeps its layer
+    /// in, if it is one and the store is an `S`: to recover it after a
+    /// failed write, say. Writing the layer's path through it directly
+    /// leaves the cascade stale until [`reload`](Self::reload).
+    pub fn store_mut<S: Store + 'static>(&mut self) -> Option<&mut S> {
+        let (store, _) = self.persist.as_mut()?;
+        (**store).as_any_mut().downcast_mut()
+    }
+
+    /// Adopt the layer a [`persisted`](Self::persisted) cascade's store
+    /// holds now (an empty layer if it holds nothing), as `persisted` reads
+    /// it. A cascade that is not persisted is unchanged. On an error the
+    /// cascade keeps its layer.
+    pub fn reload(&mut self) -> Result<(), Error> {
+        if let Some((store, at)) = self.persist.as_mut() {
+            self.layer = load_layer((**store).as_store_mut(), at)?;
+        }
+        Ok(())
     }
 
     /// Apply `edit`: in place when not persisted; otherwise on a copy that
@@ -1274,8 +1423,9 @@ impl<L: Reader> Cascade<L> {
     /// decides whether the write passes through an atomic value (copy-up),
     /// lands on an existing parent, or creates intermediates. A delete
     /// beneath something absent still lands, its missing intermediates
-    /// becoming `Whiteouts`, so it holds if the lower store gains the path
-    /// later.
+    /// where the cascade shows nothing becoming `Whiteouts`, so it holds if
+    /// the lower store gains the path later; above them (over lower maps)
+    /// they are transparent maps, as for any edit.
     fn plan_below(
         &mut self,
         to: &Path,
@@ -1340,6 +1490,16 @@ impl<L: Reader> Cascade<L> {
         // listing alone.
         if let Some((bottom, Kind::Map)) = deepest {
             parsed(self.lower.read(&to.slice(0, bottom))?)?;
+        }
+        if null {
+            // Intermediates over the lower map at `bottom` and above show
+            // something, so they are transparent maps; beneath it the
+            // cascade shows nothing, so they are `Whiteouts`.
+            let from = match deepest {
+                Some((bottom, _)) => bottom + 1,
+                None => top,
+            };
+            return Ok(Edit::Whiteout(to.clone(), from));
         }
         Ok(land(to, value))
     }
@@ -2604,6 +2764,56 @@ mod tests {
     }
 
     #[test]
+    fn decoded_layers_keep_the_node_invariants() {
+        let node = |tag: &str, body: Value| map_of(&[(tag, body)]);
+        let set = |value: Value| node("set", value);
+        let map = |opaque: bool, children: Value| {
+            node(
+                "map",
+                map_of(&[("opaque", Value::Bool(opaque)), ("children", children)]),
+            )
+        };
+        let bad = [
+            // Whiteouts holding something that shows.
+            node("whiteouts", map_of(&[("a", set(Value::from(1i64)))])),
+            node("whiteouts", map_of(&[("a", map(false, map_of(&[])))])),
+            // A set holding a mergeable map.
+            map(
+                false,
+                map_of(&[("a", set(map_of(&[("x", Value::from(1i64))])))]),
+            ),
+            // An opaque map holding a transparent map or whiteouts.
+            map(true, map_of(&[("a", map(false, map_of(&[])))])),
+            map(true, map_of(&[("a", node("whiteouts", map_of(&[])))])),
+        ];
+        for value in bad {
+            let decoded = Layer::from_value(&value);
+            assert!(
+                matches!(decoded, Err(Error::InvalidArgument { .. })),
+                "{value:?}: {decoded:?}"
+            );
+            // Serde refuses the same shapes, well-formed as they are.
+            let node = LayerNode::decode(&value, &mut Vec::new()).unwrap();
+            let json = serde_json::json!({ "root": node });
+            let deserialized = serde_json::from_value::<Layer>(json.clone());
+            let message = deserialized.unwrap_err().to_string();
+            assert!(message.contains("not a Cascade layer"), "{json}: {message}");
+        }
+        // The shapes a cascade makes pass both ways.
+        let good = [
+            node("whiteouts", map_of(&[("a", Value::from("delete"))])),
+            map(true, map_of(&[("a", set(Value::from(vec![1i64])))])),
+            map(false, map_of(&[("a", set(Reference::new("x").to_value()))])),
+        ];
+        for value in good {
+            let layer = Layer::from_value(&value).unwrap();
+            assert_eq!(round_trip(&layer), layer);
+            let json = serde_json::json!({ "root": layer.root() });
+            assert_eq!(serde_json::from_value::<Layer>(json).unwrap(), layer);
+        }
+    }
+
+    #[test]
     fn layer_value_encoding_is_stable_and_round_trips() {
         let mut cascade = Cascade::new(defaults());
         put(&mut cascade, "cfg/theme", "light");
@@ -2974,6 +3184,8 @@ mod tests {
     struct Counting {
         inner: MapStore,
         reads: Vec<(Path, usize)>,
+        /// The paths `read_children` was asked for.
+        lists: Vec<Path>,
     }
 
     fn nodes(value: &Value) -> usize {
@@ -2992,6 +3204,7 @@ mod tests {
             Ok(record)
         }
         fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
+            self.lists.push(from.clone());
             self.inner.read_children(from)
         }
         fn read_children_page(
@@ -3013,11 +3226,39 @@ mod tests {
         Cascade::new(Counting {
             inner,
             reads: Vec::new(),
+            lists: Vec::new(),
         })
     }
 
     fn take_reads(cascade: &mut Cascade<Counting>) -> Vec<(Path, usize)> {
+        cascade.lower_mut().lists.clear();
         std::mem::take(&mut cascade.lower_mut().reads)
+    }
+
+    #[test]
+    fn cascade_deleting_a_present_key_costs_what_an_override_does() {
+        for ids in [1..=1000, 0..=999] {
+            let mut over = counting("", ids.clone());
+            put(&mut over, "conns/5", "edited"); // transparent map
+            let mut gone = counting("", ids);
+            put(&mut gone, "conns/5", Value::Null);
+            // No `Whiteouts`: the cascade showed `conns`.
+            assert!(!format!("{:?}", gone.layer()).contains("Whiteouts"));
+            for cascade in [&mut over, &mut gone] {
+                take_reads(cascade);
+                read_at(cascade, "conns/7");
+                read_at(cascade, "conns/5000");
+            }
+            assert_eq!(over.lower().reads, gone.lower().reads);
+            assert_eq!(over.lower().lists, gone.lower().lists);
+        }
+        // A leaf read through the delete's parents lists nothing.
+        let mut cascade = counting("k", 0..10);
+        put(&mut cascade, "conns/k5", Value::Null);
+        take_reads(&mut cascade);
+        assert_eq!(read_at(&mut cascade, "conns/k7"), Some(Value::from(7i64)));
+        assert_eq!(cascade.lower().lists, Vec::<Path>::new());
+        assert_eq!(take_reads(&mut cascade), vec![(path!("conns/k7"), 1)]);
     }
 
     #[test]
@@ -3408,7 +3649,11 @@ mod tests {
         for case in 0..2_000 {
             let lower = random_lower(&mut rng);
             let mut model = snapshot(&lower);
-            let mut cascade = Cascade::new(lower);
+            // Persisted, so every edit also goes through `to_value` into a
+            // store, and restarts come back through `from_value`.
+            let saved = Shared::new(MapStore::new());
+            let at = path!("layers/config");
+            let mut cascade = Cascade::persisted(lower, saved.clone(), at.clone()).unwrap();
             let mut history = vec![format!("lower {:?}", model.root())];
             // Deletes beneath maps or nothing (in the cascade's view), not
             // rewritten since: they hold whatever the lower store gains.
@@ -3444,6 +3689,24 @@ mod tests {
                 );
             }
             check_restart_and_commit(&mut cascade, &probes, &case);
+            // The store holds the layer, and a restart from it reads the same.
+            let stored = value_of(&mut saved.clone(), &at);
+            let encoded = Some(cascade.layer().to_value()).filter(|v| !v.is_null());
+            assert_eq!(stored, encoded, "stored: {case}");
+            let lower = snapshot(cascade.lower());
+            let mut restarted = Cascade::persisted(lower, saved.clone(), at.clone()).unwrap();
+            assert_eq!(
+                restarted.layer(),
+                cascade.layer(),
+                "persisted restart: {case}"
+            );
+            for probe in &probes {
+                assert_eq!(
+                    value_of(&mut restarted, probe),
+                    value_of(&mut cascade, probe),
+                    "persisted restart at {probe}: {case}"
+                );
+            }
             if let Some(root) = cascade.layer().root() {
                 count_nodes(root, &mut kinds);
             }
@@ -3513,6 +3776,109 @@ mod tests {
         // The histories reached every kind of node, and tested whiteouts.
         assert!(kinds.iter().all(|&n| n > 100), "{kinds:?}");
         assert!(regained > 100, "{regained}");
+    }
+
+    /// A cascade over a random lower store after a random history, and the
+    /// history.
+    fn random_cascade(rng: &mut Rng) -> (Cascade<MapStore>, Vec<String>) {
+        let lower = random_lower(rng);
+        let mut history = vec![format!("lower {:?}", lower.root())];
+        let mut cascade = Cascade::new(lower);
+        for _ in 0..rng.below(10) {
+            let (at, value) = random_write(rng);
+            history.push(format!("write {at} = {value:?}"));
+            let _ = cascade.write(&at, Record::parsed(value));
+        }
+        (cascade, history)
+    }
+
+    #[test]
+    fn layer_to_value_round_trips_random_layers_through_a_store() {
+        let mut rng = Rng(0x7a1e_0bad_cafe_0001);
+        let mut kinds = [0usize; 5];
+        let at = path!("layers/x");
+        for case in 0..2_000 {
+            let (cascade, history) = random_cascade(&mut rng);
+            let layer = cascade.layer();
+            if let Some(root) = layer.root() {
+                count_nodes(root, &mut kinds);
+            }
+            let mut store = MapStore::new();
+            store.write(&at, Record::parsed(layer.to_value())).unwrap();
+            let back = match value_of(&mut store, &at) {
+                None => Layer::new(),
+                Some(value) => Layer::from_value(&value).unwrap(),
+            };
+            assert_eq!(&back, layer, "case {case}: {history:#?}");
+            assert_eq!(&round_trip(layer), layer, "serde, case {case}");
+        }
+        assert!(kinds.iter().all(|&n| n > 50), "{kinds:?}");
+    }
+
+    #[test]
+    fn cascade_revert_laws_hold_for_random_histories() {
+        let probes = random_probes();
+        let mut rng = Rng(0x0ebe_47a1_5eed_0002);
+        let mut reverted = 0;
+        let mut compared = 0;
+        for case in 0..2_000 {
+            let (mut cascade, mut history) = random_cascade(&mut rng);
+            for _ in 0..rng.below(4) {
+                let (at, value) = random_write(&mut rng);
+                history.push(format!("lower {at} = {value:?}"));
+                let _ = cascade.lower_mut().write(&at, Record::parsed(value));
+            }
+            let target = random_path(&mut rng);
+            history.push(format!("revert {target}"));
+            // Whether only merging nodes (transparent maps, `Whiteouts`)
+            // over lower maps stand above `target` in the layer.
+            let mut merging_above = true;
+            let mut lower = snapshot(cascade.lower());
+            let mut node = cascade.layer().root();
+            for depth in 0..target.len() {
+                let Some(here) = node else { break };
+                let over_map = matches!(
+                    value_of(&mut lower, &target.slice(0, depth)),
+                    Some(Value::Map(map)) if mergeable(&map)
+                );
+                let Some(children) = here.transparent_children().filter(|_| over_map) else {
+                    merging_above = false;
+                    break;
+                };
+                node = PathComponent::key_of(&target[depth])
+                    .and_then(|key| children.get(key.as_ref()));
+            }
+            if cascade.revert(&target).unwrap() {
+                reverted += 1;
+            }
+            let case = format!("case {case}: {history:#?}");
+            if merging_above {
+                compared += 1;
+                assert_eq!(
+                    value_of(&mut cascade, &target),
+                    value_of(cascade.lower_mut(), &target),
+                    "reverted {target}: {case}"
+                );
+            }
+            for at in &probes {
+                let names = value_of(&mut cascade, at)
+                    .as_ref()
+                    .map(crate::children::names_of_value);
+                assert_eq!(
+                    cascade.read_children(at).unwrap(),
+                    names,
+                    "names at {at}: {case}"
+                );
+            }
+            check_restart_and_commit(&mut cascade, &probes, &case);
+            // (A link the generator stored would dangle, as in MemoryStore.)
+            let shown = value_of(&mut cascade, &path!(""));
+            if shown.as_ref().is_some_and(|shown| !has_link(shown)) {
+                crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+            }
+        }
+        assert!(reverted > 200, "{reverted}");
+        assert!(compared > 200, "{compared}");
     }
 
     /// Counts of `Set`, `Delete`, opaque map, transparent map and
