@@ -7,7 +7,9 @@ stage 2a: *Holds*, step, *The Management Store* and the parts of
 taking, the page and blob stores, incremental capture, restoring,
 `accept`, `checkpointable`, checkpoints as values, through `fw` too).
 *Observation* (`observe`) is the next stage. The browser host has stage
-1 but *Turns Under Determinism*; the rest is later (*What Changes From Today*).
+1 but *Turns Under Determinism*, and holds, the management store and
+checkpoints (one turn-driven Block per instance); observation and the
+`Simulation` scheduler are later (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from

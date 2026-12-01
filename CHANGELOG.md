@@ -10,6 +10,29 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- Browser host: holds, the management store and checkpoints (spec 16,
+  stage 2 for the browser host). `ManagementStore` (`manage.ts`) serves
+  `instances` (spawn, restore, handles with `paused`, `accept`,
+  `checkpoints`, `blocks/<b>/{turn, step}`, `store`, `wait`, and
+  `instances/self` through a Block's `guestView`), `checkpoints`,
+  `pages`, `blobs` and `meta`, as natively. An instance (`instance.ts`)
+  is one turn-driven Block driven between turns, with counted holds,
+  steps and stop holds; its clock stands still and its wake set is
+  disarmed while held. Checkpoints (`archive.ts`, `checkpoint.ts`) name
+  pages and blobs by SubtleCrypto's SHA-256, capture incrementally with
+  the `written_pages` hint (and verification), and restore as a fresh
+  instance, continuing the clock, seeded sources, timers, watches,
+  unread events and, with `replay`, a transcript from the checkpoint's
+  cursor. A checkpoint taken here is byte-identical to the native one of
+  the same seeded run, and each host restores the other's
+  (`checkpoint-recorded.json`, `checkpoint-js.json`, from
+  featherweight-runtime's `tests/checkpoints_cross_host.rs` and the
+  browser host's `test/record-fixture.ts`). Spec tests 6, 7, 8, 9, 10,
+  18, 21, 22 and 29 are ported (`test/checkpoints.test.ts`). The turn
+  driver is also exposed a turn at a time (`TurnDriver`), the idle wait
+  as a poll (`IsoStore.beginIdle`), and class records mark sinks
+  `readable: false`, as natively.
+
 - featherweight-runtime: checkpoints (spec 16 stage 2b, *Checkpoints*).
   The management store serves `checkpoints`, `pages` and `blobs` beside
   `instances`: pages and blobs are content-addressed (`sha256_<hex>`),

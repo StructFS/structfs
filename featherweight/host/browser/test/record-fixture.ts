@@ -13,6 +13,9 @@
 //   turns-recorded.jsonl, and replayed natively.
 // - iso-parity-ops.json and iso-parity.jsonl: the shared /iso parity
 //   fixture (test/parity.ts), a seeded run of a fixed operation list.
+// - checkpoint-js.json: the seeded counter checkpointed idle and exported
+//   with its pages and blobs (test/checkpoint-export.ts, spec 16); the
+//   native runtime restores it.
 //   Both hosts run the committed op list against their own surface and
 //   boundary decoder and must reproduce the transcript byte for byte.
 //
@@ -30,6 +33,7 @@ import { WorkerHost } from "../worker-host.ts";
 import { instantiate } from "../structfs-host.ts";
 import { RecordingStore } from "../transcript.ts";
 import { prepareBlock } from "../run-block.ts";
+import { exportCounter } from "./checkpoint-export.ts";
 import { opsJson, PARITY_OPS, parityJsonl, recordParity } from "./parity.ts";
 
 /// A console nobody types into: never ready, never at EOF.
@@ -107,6 +111,11 @@ const waited = await prepareBlock(await readFile(new URL("./fixtures/turn-counte
 });
 if (waited.run() !== 0) throw new Error("the waiting turn counter failed on a live run");
 
+// The counter checkpointed idle and exported with its pages and blobs (spec
+// 16, *Checkpoints are values*), as featherweight-runtime's
+// tests/checkpoints_cross_host.rs exports it; the native tests restore it.
+const checkpoint = await exportCounter();
+
 // Written beside this host's tests and, byte-identically, beside the
 // native runtime's (the release gate compares the two directories).
 for (const [name, text] of [
@@ -117,6 +126,7 @@ for (const [name, text] of [
   ["turns-waited-js-recorded.jsonl", waited.built.recording?.jsonl() ?? ""],
   ["iso-parity.jsonl", parityJsonl(parity)],
   ["iso-parity-ops.json", opsJson(PARITY_OPS)],
+  ["checkpoint-js.json", checkpoint],
 ] as const) {
   for (const out of [
     new URL(`./fixtures/${name}`, import.meta.url),

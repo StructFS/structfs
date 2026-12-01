@@ -34,6 +34,11 @@ as natively (`operations(lines)` expands a transcript).
 | `determinism.ts` | Seeded time and entropy (spec 12), bit-identical to the native runtime — the committed seeded fixture holds both hosts to one derivation |
 | `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (plain spec 12 lines, or `fw --record`'s tagged lines); class records, repeat lines, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
 | `turns.ts` | Turn-driven Blocks (spec 16): the manifest's `turn` and `replay_key`, wake sets, the turn state `iso/turn` serves, and `driveTurns`, the native driving loop |
+| `manage.ts` | `ManagementStore` (spec 16, *The Management Store*): `instances` (spawn, restore, handles with `paused`, `accept`, `checkpoints`, `blocks/<b>/{turn, step}`, `store`, `wait`), `checkpoints`, `pages`, `blobs` and `meta`, every operation asynchronous; `guestView`, the store as a Block of an instance sees it (`instances/self`) |
+| `instance.ts` | `Instance`: one turn-driven Block driven between turns on its thread, with counted holds (management, stop, step, capture, unaccepted effects), steps, captures and restores |
+| `archive.ts` | The checkpoints, pages and blobs: SHA-256 names by SubtleCrypto, reference counts and provisional references, strict import, quota and bounds (a port of the native `archive.rs`) |
+| `checkpoint.ts` | Capture (incremental, with the `written_pages` hint and verification), mutable globals, guest-chosen values held encoded, and restore into a fresh instance |
+| `wasm-module.ts` | A module's shape read from its binary: its exported mutable globals and their types, and why it is not checkpointable |
 | `run-block.ts` | `prepareBlock`: instantiate, read the manifest, compose the boundary, check the replay key, and run — through `run`, or in turns |
 | `block-store.ts` | `createBlockStore`: composes a block's boundary — its namespace (`IsoStore`, granted mounts), meta lens, transcript wrapper, session tap — and fast-forwards seeded sources past a seek's replayed prefix |
 | `namespace.ts` | A block's namespace: `/iso` and its granted mounts; anything else unwired |
@@ -501,9 +506,10 @@ block.built.recording?.jsonl();           // turn lines, stamps, compat record
   line is recorded before each turn (budget and `woke`), the turned line
   after it (result and `turn_stamp`); `0` continues with `woke`
   `{"reason":"budget"}`, `1` waits on the wake set, `2` ends the run, `3`
-  takes the stop hold. Holds are a later stage: a stop hold, and a
-  pausing seek's landing, are released by the Block's shutdown (the
-  `release` hook; a worker parks until `shutdown()`).
+  takes the stop hold. Outside an instance (below), a stop hold and a
+  pausing seek's landing are released by the Block's shutdown (the
+  `release` hook; a worker parks until `shutdown()`). `TurnDriver` is the
+  same loop one turn at a time, for a caller that waits between turns.
 - **A turn never waits**: `iso/server/requests` (Null once shutdown is
   requested), `iso/stdio/stdin` (always, without a console),
   `iso/time/after/{ms}` (seeded: the virtual clock advances and it
@@ -567,7 +573,7 @@ block.built.recording?.jsonl();           // turn lines, stamps, compat record
   The `turn` export's `(i64) -> i32` signature is not checked at load (a
   browser cannot reflect it); a wrong one traps or misbehaves when
   called.
-- **Not here**: holds, the management store, checkpoints, observation,
+- **Not here**: observation (`observe`, the arena, in-place rollback),
   and `Determinism::Simulation` (this host has no seeded scheduler).
 
 `turn-counter.wat` (spec 16's fixture guest, mirrored from the native
@@ -580,6 +586,82 @@ recorded byte-identically, and this host's recordings
 (`turns-js-recorded.jsonl`, `turns-waited-js-recorded.jsonl`) replay
 natively. `turn-stopper.wat` (a guest that stops and finishes once its
 shutdown is requested) is published with them.
+
+## Instances, holds and checkpoints
+
+Spec 16's *Holds*, *The Management Store* and *Checkpoints*, through
+paths only, as natively:
+
+```ts
+import { ManagementStore } from "./manage.ts";
+
+const mgmt = new ManagementStore({ determinism: { mode: "seeded", seed: 7 } });
+const artifact = await mgmt.write("blobs", wasmBytes);       // blobs/sha256_…
+const inst = await mgmt.write("instances", {
+  assembly: "held", blocks: { c: { artifact, args: ["100000"] } }, public: "c",
+});                                                            // instances/outstanding/0
+await mgmt.write(`${inst}/paused`, true);
+const taken = await mgmt.write(`${inst}/checkpoints`, {});    // checkpoints/0
+const value = await mgmt.read(taken);                         // plain data, with its pages and blobs
+const fork = await mgmt.write("instances", { from: { path: taken }, start: "held" });
+```
+
+- **The instance model**: one turn-driven Block per instance, driven on
+  the thread that holds the store (a page's worker, or Node), yielding
+  between turns. The management side acts only between turns, so a hold
+  taken from outside is established at once, and no serve turn is ever
+  owed (no other Block of the instance can be mid-call). A definition
+  names exactly one Block, its artifact a blob already in `blobs` (a page
+  has no files); its wires reach the store's `imports` only
+  (`"c:/services/out -> $out"`), and `manageImport` names the store
+  itself. A run-driven Block, `spawn: true` and grants are refused.
+- **Holds** are counted: `paused`, the stop hold, each queued or running
+  step and capture, and a held fork's unaccepted effects. While held the
+  live `iso/time/monotonic` stands still, the wake set is disarmed (a
+  Seeded wait ends without moving the clock), and timers and timed
+  watches keep their remaining spans. A step is one ordinary turn
+  (`woke` `step`); `{"resume": true}` releases the stop hold. From the
+  Block's own turn (its `guestView`, `instances/self`), `paused true`, a
+  checkpoint and a step answer at once (`"pending"`, `{"pending": true}`,
+  `"step": "pending"`) and take effect when the turn returns; those
+  writes are sink writes, never `effects`.
+- **Checkpoints** are the native values, byte for byte: the resolved
+  definition (the native rendering) and the artifact as blobs, pages
+  named by SubtleCrypto's SHA-256, `globals` type-tagged, `iso` (pending
+  timers by remaining span, watches, unread events, next ids, terminal
+  mode, interface, clock, seeded sources), `wake`/`wake_after`,
+  `cursor` (with `record`), `effects` (mounts written through, but sinks:
+  write-only `observation` paths, judged by the mount's `meta`, and class
+  records now carry `readable: false` for them, as natively). Capture is
+  incremental with `written_pages` plus the pages this host wrote replies
+  into; `verify` hashes every page and checks the hint; a capture that
+  fails keeps its dirty pages. A restore is always a fresh instance:
+  memory grown and zeroed, pages copied, globals set, the live clock
+  continued from the captured instant (seeded sources imported), unread
+  events posted first, timers and watches re-armed when it goes live;
+  `start: "held"`, `accept` and `replay` (from the checkpoint's cursor,
+  through `transcripts`) as natively.
+- **Edges against native**: the checkpointability checks that need the
+  code decoded — a table-changing instruction, `data.drop`, a start
+  function that calls an import — are not made (`wasm-module.ts` reads the
+  module's structure only); an f32/f64 global's NaN payload is read
+  through JavaScript, so it is the canonical NaN, and a mutable v128
+  global refuses the capture (`conflict`); no resumable providers (the
+  network mount is not offered to instances, so `providers` is `{}`);
+  the guest view refuses what would wait (`store`, `wait`, spawning,
+  restoring, writing items: hashing is asynchronous here); `pages` and
+  `blobs` list whole (no paged child names); a released instance is shut
+  down at its next boundary.
+
+`checkpoint-recorded.json` (written by featherweight-runtime's
+`tests/checkpoints_cross_host.rs`) is a seeded counter checkpointed idle
+natively and exported as Value JSON with its pages, blobs and the answers
+a fork gives; it restores here (`test/checkpoints.test.ts`), and this
+host's export of the same run (`checkpoint-js.json`, by
+`test/record-fixture.ts`) is byte-identical to it and restores natively.
+The guests the checkpoint tests run (the counter's hint variants, a
+data-segment zeroer, an effects writer) are published as binaries by the
+same Rust test's ignored `regenerate_checkpoint_fixtures`.
 
 ## Run it
 
@@ -609,7 +691,9 @@ native probe recording are regenerated by
 and the console probe and its native recording by
 `cargo test -p featherweight-runtime --test console -- --ignored regenerate_console_probe`,
 and the turn counter's binary and native recording by
-`cargo test -p featherweight-runtime --test turns_cross_host -- --ignored regenerate_turns_fixture`
+`cargo test -p featherweight-runtime --test turns_cross_host -- --ignored regenerate_turns_fixture`,
+and the checkpoint guests and native export by
+`cargo test -p featherweight-runtime --test checkpoints_cross_host -- --ignored regenerate_checkpoint_fixtures`
 (run them before `record-fixture.ts`). Each writes
 both fixture directories, which must stay byte-identical
 (the native `the_cross_host_fixtures_are_mirrored` test checks). The error
