@@ -58,6 +58,27 @@
   its leaf values through the new cascade at its path; writing a whole map
   would be opaque and hide the defaults beneath it.
 
+#### Featherweight (declared memory)
+
+- **Breaking — a block declares its linear memory; engines hold a
+  ceiling.** A manifest may declare `"memory": {"max": BYTES}` (spec 11,
+  *Declared memory*). Both bindings admit it against the engine's
+  ceiling at preparation — a need above it refuses instantiation with a
+  typed `resource_limit` error naming both numbers — and cap the block's
+  memories at it; a block declaring nothing keeps 64 MiB. The ceiling
+  defaults to 4 GiB (`adapter::DEFAULT_MEMORY_CEILING`), so a block whose
+  initial memory exceeds 64 MiB (a container) starts under `fw`'s
+  defaults once it declares its need, beside small blocks that keep
+  64 MiB. `CoreWasmEngine::with_limits` and `ComponentEngine::with_limits`
+  now take that ceiling, and `fw --memory-limit` sets it: an undeclared
+  block no longer gets the raised limit, so a block that relied on
+  `--memory-limit` alone declares `memory.max` instead.
+  `ExecutionPolicy::with_memory_bytes` still grants an undeclared block its
+  limit, and is the run's ceiling for a declared one.
+  `CoreWasmBlock::declared_memory` reports the declaration;
+  `adapter::declared_memory` and `adapter::admit_memory` are the shared
+  rule for adapters.
+
 ## Unreleased (0.5.0)
 
 0.5 is a breaking release guided by the

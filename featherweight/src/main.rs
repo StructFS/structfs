@@ -10,8 +10,8 @@
 //!
 //! An assembly that imports `$net` gets the network
 //! (`featherweight::network`); `-p/--publish` and `--allow-connect` say
-//! what it may reach on the host, and `--memory-limit` raises the wasm
-//! linear-memory ceiling.
+//! what it may reach on the host, and `--memory-limit` sets the ceiling a
+//! wasm block's declared linear memory is admitted against.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -107,8 +107,10 @@ struct Grants {
     )]
     allow_connect: Vec<ConnectRule>,
 
-    /// Each wasm block's linear-memory ceiling (default 64 MiB): BYTES, or
-    /// with a K, M or G suffix (powers of 1024).
+    /// The most linear memory a wasm block's manifest may declare
+    /// (`memory.max`; default 4G): BYTES, or with a K, M or G suffix
+    /// (powers of 1024). A block declaring more is refused; a block
+    /// declaring nothing gets 64 MiB (or this, when lower).
     #[arg(long, value_name = "BYTES", value_parser = network::parse_bytes, global = true)]
     memory_limit: Option<usize>,
 }

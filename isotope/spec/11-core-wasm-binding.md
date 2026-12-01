@@ -117,6 +117,33 @@ them.)
    revisions use a new import module name; the two-function surface is
    expected to be stable.
 
+## Declared memory
+
+A block's manifest (spec 01) may declare the most linear memory it needs,
+in bytes:
+
+```json
+{ "serialization": "application/json", "memory": { "max": 134217728 } }
+```
+
+`memory` is an object; its `max` is a positive integer number of bytes.
+Hosts admit the declared need against the instance's budget — the
+runtime's configured ceiling (in `fw`, `--memory-limit`; 4 GiB, the whole
+wasm32 address space, by default), or a per-run policy's tighter one:
+
+- a need within the budget caps each of the block's linear memories at
+  that need (its initial size included: a module whose initial memory
+  exceeds it cannot instantiate, and growth past it fails);
+- a need above the budget refuses instantiation with a typed
+  `resource_limit` error (status `-8` where it crosses the boundary) whose
+  diagnostic names both numbers;
+- a block that declares nothing gets 64 MiB (or the budget, when lower).
+
+A malformed `memory` (not an object, or a `max` that is not a positive
+integer) is a manifest error. The declaration is the binding-neutral part
+of the manifest: the reference runtime applies it to the component
+binding too, to every core memory a component instantiates.
+
 ## Relation to the other bindings
 
 Identical semantics to the native trait binding and the component

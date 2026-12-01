@@ -213,11 +213,17 @@ interval) or `ComponentEngine::with_epoch_interval` in the adapter.
 
 `CoreWasmEngine::new(compile_parallelism)` creates a shared engine with one
 10 ms epoch ticker, bounded compilation concurrency, up to 10,000 active
-guest stores, and a 64 MiB linear-memory limit per store. `with_limits`
-configures the store count and memory limit. Prepared stores also allow one
-memory, one table (up to 100,000 elements), and one instance. These are host
-policy defaults, not new binding requirements. Memory limits also apply to
-manifest inspection. Hosts must budget aggregate memory separately.
+guest stores, and a 4 GiB memory ceiling. A block's manifest declares the
+most linear memory it needs (`"memory": {"max": BYTES}`, spec 11 *Declared
+memory*): preparation refuses a need above the ceiling with a
+`resource_limit` error naming both numbers, and each store is capped at the
+declared need — or at 64 MiB when the block declares none.
+`ExecutionPolicy::with_memory_bytes` tightens the ceiling per run.
+`with_limits` configures the store count and the ceiling. Prepared stores
+also allow one memory, one table (up to 100,000 elements), and one instance.
+These are host policy defaults, not new binding requirements. Manifest
+inspection runs under the ceiling. Hosts must budget aggregate memory
+separately.
 
 Call `engine.prepare(bytes).await` once for a verified artifact and retain the
 returned `CoreWasmBlock` in an `Arc`. Preparation compiles once and retrieves a
@@ -230,7 +236,8 @@ through all its sessions: its ticker, compilations and synchronous runs use it.
 `.wasm` files named in assembly definitions are loaded by the built-in loader,
 which shares one engine (and one ticker) across every artifact a runtime
 loads. That engine has the `CoreWasmEngine::new` defaults: at most 10,000
-concurrent core-wasm runs per runtime, 64 MiB of linear memory each. A block
+concurrent core-wasm runs per runtime, each with its declared memory (64 MiB
+when undeclared) up to the 4 GiB ceiling. A block
 that starts while every slot is taken waits — cancellably, within its
 execution scope — until a run ends; `CoreWasmEngine::available_sessions`
 shows the headroom. Pass `RuntimeConfig::with_core_engine` to choose other

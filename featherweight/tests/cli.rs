@@ -352,27 +352,40 @@ fn the_public_blocks_exit_code_is_the_process_exit_code() {
     );
 }
 
-/// `--memory-limit` raises the core-wasm ceiling: a block that grows its
-/// memory past the 64 MiB default (to 80 MiB) is refused without the flag
-/// and runs to completion with it.
+/// A block that grows its memory past the 64 MiB default (to 80 MiB)
+/// runs under `fw`'s defaults when its manifest declares the need, and is
+/// refused when the need exceeds `--memory-limit`, the operator's
+/// ceiling. Undeclared, it gets 64 MiB whatever the ceiling.
 #[test]
-fn memory_limit_lets_a_block_grow_past_the_default() {
+fn a_declared_memory_need_is_admitted_against_memory_limit() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("grow.wasm"),
-        r#"(module
+    let guest = |manifest: &str| {
+        format!(
+            r#"(module
       (memory (export "memory") 1)
-      (data (i32.const 0) "{\"serialization\":\"application/json\"}")
+      (data (i32.const 0) "{escaped}")
       (func (export "block_alloc") (param i32) (result i32) i32.const 4096)
       (func (export "manifest") (param $p i32) (result i32)
         local.get $p i32.const 0 i32.store
-        local.get $p i32.const 4 i32.add i32.const 36 i32.store i32.const 0)
+        local.get $p i32.const 4 i32.add i32.const {len} i32.store i32.const 0)
       (func (export "run") (result i32)
         ;; 1279 more 64 KiB pages: 80 MiB in all (exit 7 should growth
         ;; return -1 rather than trap).
         (if (result i32) (i32.eq (memory.grow (i32.const 1279)) (i32.const -1))
           (then i32.const 7)
           (else i32.const 0))))"#,
+            escaped = manifest.replace('"', "\\\""),
+            len = manifest.len()
+        )
+    };
+    std::fs::write(
+        dir.path().join("grow.wasm"),
+        guest(r#"{"serialization":"application/json"}"#),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("declared.wasm"),
+        guest(r#"{"serialization":"application/json","memory":{"max":83886080}}"#),
     )
     .unwrap();
     std::fs::write(
@@ -380,15 +393,36 @@ fn memory_limit_lets_a_block_grow_past_the_default() {
         r#"{"assembly":"grows","blocks":{"main":"grow.wasm"},"public":"main"}"#,
     )
     .unwrap();
-    let refused = run(dir.path(), &["run", "grow.json"]);
-    // The core binding traps growth past its ceiling: the block fails.
-    assert_eq!(refused.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("'grows' failed"));
-    let raised = run(dir.path(), &["run", "grow.json", "--memory-limit", "128M"]);
-    success(raised);
-    // Raised, but not far enough: still refused.
-    let short = run(dir.path(), &["run", "grow.json", "--memory-limit", "72M"]);
+    std::fs::write(
+        dir.path().join("declared.json"),
+        r#"{"assembly":"declares","blocks":{"main":"declared.wasm"},"public":"main"}"#,
+    )
+    .unwrap();
+    for args in [
+        &["run", "grow.json"][..],
+        &["run", "grow.json", "--memory-limit", "128M"],
+    ] {
+        // Undeclared: 64 MiB, and the binding traps growth past it.
+        let refused = run(dir.path(), args);
+        assert_eq!(refused.status.code(), Some(1), "{args:?}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("'grows' failed"));
+    }
+    success(run(dir.path(), &["run", "declared.json"]));
+    success(run(
+        dir.path(),
+        &["run", "declared.json", "--memory-limit", "128M"],
+    ));
+    // A need above the ceiling refuses instantiation, naming both numbers.
+    let short = run(
+        dir.path(),
+        &["run", "declared.json", "--memory-limit", "72M"],
+    );
     assert_ne!(short.status.code(), Some(0));
+    let stderr = String::from_utf8_lossy(&short.stderr);
+    assert!(
+        stderr.contains("83886080") && stderr.contains(&(72usize << 20).to_string()),
+        "{stderr}"
+    );
 }
 
 #[test]

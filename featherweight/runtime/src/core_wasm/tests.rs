@@ -470,6 +470,122 @@ async fn prepared_memory_limits_cover_instantiation_and_growth() {
     assert!(matches!(refused.result, Err(RuntimeError::Policy(_))));
 }
 
+/// A guest whose initial memory is 81 MiB (1296 pages, zaqaru's size),
+/// with `manifest` as its manifest; its `run` exits 0.
+fn large_guest(manifest: &str) -> Vec<u8> {
+    let escaped = manifest.replace('"', "\\\"");
+    format!(
+        r#"(module
+          (memory (export "memory") 1296)
+          (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+          (data (i32.const 1088) "{escaped}")
+          (func (export "manifest") (param $ret i32) (result i32)
+            (i32.store (local.get $ret) (i32.const 1088))
+            (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {len}))
+            (i32.const 0))
+          (func (export "run") (result i32) (i32.const 0)))"#,
+        len = manifest.len()
+    )
+    .into_bytes()
+}
+
+const DECLARES_128_MIB: &str = r#"{"serialization":"application/json","memory":{"max":134217728}}"#;
+
+fn resource_limit(error: &RuntimeError) -> bool {
+    matches!(error, RuntimeError::Store(e) if crate::ErrorKind::of(e) == crate::ErrorKind::ResourceLimit)
+}
+
+/// A block whose initial memory is above the 64 MiB default starts when
+/// its manifest declares the need, under the default ceiling; the same
+/// module undeclared gets 64 MiB and cannot instantiate.
+#[tokio::test]
+async fn a_declared_need_above_64_mib_starts() {
+    let engine = CoreWasmEngine::new(1).unwrap();
+    let block = Arc::new(engine.prepare(large_guest(DECLARES_128_MIB)).await.unwrap());
+    assert_eq!(block.declared_memory(), Some(128 << 20));
+    let outcome = block
+        .run_host_async(run(
+            NoOpStore,
+            JsonCodec,
+            Format::JSON,
+            ExecutionPolicy::default(),
+            CancelToken::new(),
+        ))
+        .await;
+    assert_eq!(outcome.result.unwrap(), 0);
+    assert_eq!(outcome.usage.linear_memory_limit_bytes, Some(128 << 20));
+
+    let undeclared = Arc::new(
+        engine
+            .prepare(large_guest(r#"{"serialization":"application/json"}"#))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(undeclared.declared_memory(), None);
+    let outcome = undeclared
+        .run_host_async(run(
+            NoOpStore,
+            JsonCodec,
+            Format::JSON,
+            ExecutionPolicy::default(),
+            CancelToken::new(),
+        ))
+        .await;
+    assert_eq!(
+        outcome.usage.linear_memory_limit_bytes,
+        Some(adapter::DEFAULT_MEMORY_LIMIT)
+    );
+    let err = outcome.result.unwrap_err();
+    assert!(matches!(err, RuntimeError::Wasm { .. }), "{err}");
+}
+
+/// A declared need above the engine's ceiling is refused at preparation
+/// with a typed `resource_limit` error naming both numbers; one above a
+/// run policy's tighter ceiling is refused at that run.
+#[tokio::test]
+async fn a_declared_need_above_the_ceiling_is_refused() {
+    let ceiling = 96 << 20;
+    let engine = CoreWasmEngine::with_limits(1, 1, ceiling).unwrap();
+    let err = engine
+        .prepare(large_guest(DECLARES_128_MIB))
+        .await
+        .unwrap_err();
+    assert!(resource_limit(&err), "{err}");
+    let message = err.to_string();
+    assert!(message.contains("134217728"), "{message}");
+    assert!(message.contains(&ceiling.to_string()), "{message}");
+
+    let block = Arc::new(
+        CoreWasmEngine::new(1)
+            .unwrap()
+            .prepare(large_guest(DECLARES_128_MIB))
+            .await
+            .unwrap(),
+    );
+    let outcome = block
+        .run_host_async(run(
+            NoOpStore,
+            JsonCodec,
+            Format::JSON,
+            ExecutionPolicy::default().with_memory_bytes(100 << 20),
+            CancelToken::new(),
+        ))
+        .await;
+    let err = outcome.result.unwrap_err();
+    assert!(resource_limit(&err), "{err}");
+}
+
+/// A malformed declaration is a manifest error at preparation.
+#[tokio::test]
+async fn a_malformed_memory_declaration_is_a_manifest_error() {
+    let err = CoreWasmEngine::new(1)
+        .unwrap()
+        .prepare(large_guest(r#"{"memory":{"max":"lots"}}"#))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RuntimeError::Manifest(_)), "{err}");
+}
+
 /// A worker that never starts (its executor shut down) is not a panic:
 /// the run returns an outcome carrying the untouched host.
 #[test]
