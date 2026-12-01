@@ -378,6 +378,9 @@ const LENSES: [&str; 6] = [
     "console/tty/size/rev",
 ];
 
+/// What `iso/timers` lists for a pending timer, and `timers/{id}` reads.
+const ARMED_TIMER: &str = "armed: write Null to cancel";
+
 /// The templates whose value is a container that reads take nothing from
 /// and never park: lens nodes. A path beneath one is served — the node is
 /// built, then the rest of the path is `Value::get` in it — so each key
@@ -885,7 +888,7 @@ impl IsoSurface {
             ("time/zone", true, false, false, false),
             ("random/int", true, false, false, false),
             ("random/bytes/{n}", true, false, false, false),
-            ("timers/{id}", false, true, false, false),
+            ("timers/{id}", true, true, false, false),
             ("watches/{id}", true, true, false, false),
             ("execution/budget", true, false, false, false),
             ("capabilities", true, false, false, false),
@@ -1501,10 +1504,22 @@ impl IsoSurface {
                 Some(Value::Map(
                     timers
                         .keys()
-                        .map(|id| (id.to_string(), Value::from("armed: write Null to cancel")))
+                        .map(|id| (id.to_string(), Value::from(ARMED_TIMER)))
                         .collect(),
                 ))
             }
+            // A pending timer reads as its listing value (read
+            // consistency); a fired, cancelled or unknown one is absent.
+            // Only the canonical id names one.
+            (2, "timers") => structfs_core_store::PathComponent::id_of(&path[1])
+                .filter(|id| {
+                    self.timers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(id)
+                        .is_some_and(|task| !task.is_finished())
+                })
+                .map(|_| Value::from(ARMED_TIMER)),
             // === watches ===
             // Armed watches by value: each entry reads back beneath it.
             (1, "watches") => {
@@ -1807,6 +1822,11 @@ mod tests {
         iso.write(&path!("watches"), watch("iso/time/after/60000", "w"))
             .await
             .unwrap();
+        for tag in ["a", "b"] {
+            iso.write(&path!("timers"), timer(60000, tag))
+                .await
+                .unwrap();
+        }
         for root in [
             "self",
             "capabilities",
@@ -1815,6 +1835,7 @@ mod tests {
             "shutdown",
             "env",
             "watches",
+            "timers",
             "console/tty",
         ] {
             structfs_core_store::conformance::check_read_consistency(
@@ -2126,7 +2147,15 @@ mod tests {
         iso.write(&padded, Value::Null).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(cell.events.usage().calls, 1, "a padded id cancelled");
+        // A pending timer reads as its listing value; only at its
+        // canonical id, and not once cancelled.
+        assert_eq!(
+            read_value(&iso, &timer).await,
+            Some(Value::from(ARMED_TIMER))
+        );
+        assert_eq!(read_value(&iso, &padded).await, None);
         iso.write(&timer, Value::Null).await.unwrap();
+        assert_eq!(read_value(&iso, &timer).await, None);
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while cell.events.usage().calls != 0 {
                 tokio::task::yield_now().await;
@@ -2833,7 +2862,11 @@ mod tests {
         let listing = read_value(&iso, &path!("watches")).await.unwrap();
         assert_eq!(listing.get(&path!("2/tag")), Some(&Value::from("twin")));
         assert_eq!(listing.get(&path!("4/tag")), Some(&Value::from("kept")));
-        assert!(read_value(&iso, &path!("timers/1")).await.is_none());
+        assert_eq!(
+            read_value(&iso, &path!("timers/1")).await,
+            Some(Value::from(ARMED_TIMER))
+        );
+        assert!(read_value(&iso, &path!("timers/2")).await.is_none());
         assert!(read_value(&iso, &path!("timers"))
             .await
             .unwrap()

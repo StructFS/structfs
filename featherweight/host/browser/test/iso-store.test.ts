@@ -159,7 +159,10 @@ test("value lenses pass the read-consistency walk, as natively", () => {
   const iso = new IsoStore({ args: ["a", "b"], env: { HOME: "/h" }, capabilities: ["services/kv"] });
   iso.write("iso/self/interface", { x: 1, paths: ["a/b", null], "a b": true });
   iso.write("iso/watches", { path: "iso/time/after/60000", tag: "w" });
+  iso.write("iso/timers", { ms: 60000, tag: "a" });
+  iso.write("iso/timers", { ms: 60000, tag: "b" });
   for (const root of [
+    "iso/timers",
     "iso/self",
     "iso/capabilities",
     "iso/execution/budget",
@@ -354,7 +357,12 @@ test("a cancelled timer never fires; only the canonical id cancels", () => {
   const timer = iso.write("iso/timers", { ms: 60000, tag: "tick" });
   assert.equal(iso.write("iso/timers/00", null), "iso/timers/00");
   assert.ok(Object.hasOwn(iso.read("iso/timers") as object, "0"), "a padded id cancelled");
+  // A pending timer reads as its listing value; only at its canonical id,
+  // and not once cancelled.
+  assert.equal(iso.read(timer), "armed: write Null to cancel");
+  assert.equal(iso.read("iso/timers/00"), undefined);
   assert.equal(iso.write(timer, null), timer);
+  assert.equal(iso.read(timer), undefined);
   assert.deepEqual(iso.read("iso/timers"), {});
   // Idempotent, and an id that never was is a no-op.
   iso.write(timer, null);
@@ -374,7 +382,7 @@ test("timer refusals match the native surface", () => {
     assert.throws(() => iso.write("iso/timers", { ms }), invalid("timers: missing ms"));
   }
   assert.throws(() => iso.write("iso/timers/0", 1), invalid("timers accept only Null (cancel)"));
-  // A timer id is not readable; one never armed reads absent.
+  // A timer id never armed reads absent.
   assert.equal(iso.read("iso/timers/0"), undefined);
   // Exact past 2^53, as natively (a u64 span).
   assert.equal(iso.write("iso/timers", { ms: new RawJson("18446744073709551615") }), "iso/timers/0");
