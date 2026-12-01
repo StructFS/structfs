@@ -717,6 +717,66 @@ async fn simulation_admits_turn_wakes_deterministically() {
     assert!(schedules.len() > 1, "eight seeds, one schedule");
 }
 
+/// A turn-driven Block whose first turn returns `3` (stopped) and whose
+/// next, once a shutdown releases its stop hold, finishes.
+fn sim_stopper() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[],
+        r#"(func (export "turn") (param i64) (result i32)
+             (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+             (select (i32.const 3) (i32.const 2) (i32.eq (global.get $turns) (i32.const 1))))"#,
+    )
+}
+
+/// Spec 16, *Turns Under Determinism*, 5: a hold never creates a deadlock.
+/// Under `Simulation` a stopped Block releases the scheduler's grant while
+/// it waits for its stop hold's release, so a turn-counter beside it runs
+/// to its end on every seed; the shutdown then releases the stopper, which
+/// finishes too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_block_does_not_freeze_a_simulation() {
+    for seed in 0..6 {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(
+            config().with_determinism(Determinism::Simulation { seed }),
+            ScriptedStdio::interactive(),
+        );
+        for (name, wat) in [("c", counter_wat()), ("s", sim_stopper())] {
+            std::fs::write(
+                dir.path().join(format!("{name}.wasm")),
+                wat::parse_str(&wat).unwrap(),
+            )
+            .unwrap();
+        }
+        let def = serde_json::json!({
+            "assembly": "stop",
+            "blocks": {
+                "c": {"artifact": "c.wasm", "args": ["6000", "10"]},
+                "s": {"artifact": "s.wasm"},
+            },
+            "public": "c",
+        });
+        let def = AssemblyDef::from_str(&def.to_string()).unwrap();
+        let assembly = runtime
+            .instantiate(&def, HashMap::new(), dir.path())
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), assembly.wait_public_terminal())
+            .await
+            .unwrap_or_else(|_| panic!("seed {seed}: the stopped block froze the counter"));
+        let counter = assembly.public_cell();
+        assert_eq!(counter.usage().counters["stamp"].value, 6000, "seed {seed}");
+        assembly.shutdown(Duration::from_secs(5)).await;
+        let stopper = assembly.cell("s").unwrap();
+        assert_eq!(
+            stopper.state(),
+            BlockState::Stopped,
+            "seed {seed}: {:?}",
+            stopper.last_error()
+        );
+    }
+}
+
 /// Under `Simulation`, a run-driven Block is refused `iso/timers` and
 /// `iso/watches` (`conflict`) exactly as before turn-driven Blocks were
 /// admitted them (spec 09; spec 16, *Turns Under Determinism*).

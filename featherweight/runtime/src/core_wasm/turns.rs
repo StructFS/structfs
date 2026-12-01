@@ -207,7 +207,7 @@ impl CoreWasmBlock {
                         // stop hold: the Block gets no ordinary turn until
                         // it is released (in this stage, by its shutdown).
                         Status::Stopped { held } if *held => {
-                            cell.wait_shutdown_requested().await;
+                            namespace(store).wait_hold_release().await;
                             *held = false;
                         }
                         _ => {}
@@ -318,7 +318,7 @@ impl CoreWasmBlock {
                     // Replayed, it holds until the seek (if any) goes live.
                     let replayed = namespace(store).replays_turns();
                     if !replayed {
-                        cell.wait_shutdown_requested().await;
+                        namespace(store).wait_hold_release().await;
                     }
                     Status::Stopped { held: replayed }
                 }

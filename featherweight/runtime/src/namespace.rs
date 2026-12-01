@@ -555,6 +555,22 @@ fn route_context(ctx: &RtCtx) -> structfs_service::CallContext {
     context
 }
 
+/// A held Block's one wake under `Simulation`: a shutdown request (which
+/// releases every hold). It has no instant, so time never advances for it.
+struct ShutdownWake(Arc<BlockCell>);
+
+impl crate::turnstile::IdleWakes for ShutdownWake {
+    fn evaluate(&self) -> bool {
+        self.0.shutdown_requested()
+    }
+
+    fn next_span(&self) -> Option<i64> {
+        None
+    }
+
+    fn fire_due(&self) {}
+}
+
 /// Where a turn-driven Block's next turn comes from.
 pub(crate) enum NextTurn {
     /// Live: the host chooses the budget, and `woke` follows from the
@@ -782,7 +798,7 @@ impl Namespace {
             // then the Block's shutdown, which releases every hold, is the
             // release, and the Block hands off live then.
             tracing::info!(block = %self.cell.name, "seek landed; held until shutdown");
-            self.cell.wait_shutdown_requested().await;
+            self.wait_hold_release().await;
         }
         self.hand_off().await;
         Ok(())
@@ -824,6 +840,25 @@ impl Namespace {
             .take_woke()
             .map(crate::turn::IdleExit::Woke)
             .ok_or_else(|| Error::cancelled("idle wait ended: the block left the schedule"))
+    }
+
+    /// Wait until a hold on this Block is released: a stop hold, or a
+    /// seek paused at its landing. Holds are a later stage, so in this one
+    /// only a shutdown request releases them. Under `Simulation` the
+    /// scheduler grant is released first, parked on a wake only the
+    /// shutdown satisfies, so the other Blocks keep running (spec 16, *Turns
+    /// Under Determinism*, 5: a hold never creates a deadlock), and taken
+    /// again before the Block goes on.
+    pub(crate) async fn wait_hold_release(&self) {
+        let Some((key, turnstile)) = self.cell.sim() else {
+            self.cell.wait_shutdown_requested().await;
+            return;
+        };
+        if self.cell.shutdown_requested() {
+            return;
+        }
+        turnstile.park_idle(key, Arc::new(ShutdownWake(self.cell.clone())));
+        turnstile.wait_turn(key).await;
     }
 
     /// Between two ordinary turns under `Simulation`: the grant ends, and
