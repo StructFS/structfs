@@ -2673,3 +2673,168 @@ async fn viewers_leave_recordings_and_replays_alone() {
     );
     release(&mut mgmt, inst).await;
 }
+
+/// A turn-driven guest with 1 GiB of memory (spec 16, *Acceptance
+/// Criteria*, the cost gate). Its first turn writes every page (each one
+/// distinct) and stops; every later turn writes 16 pages and stops. It
+/// tracks the pages it writes (`written_pages`, page 0 and its arena
+/// always reported), and in a zero-budget turn — it is given no other —
+/// answers every observation Request `7` from its arena, page 1.
+const GIB_GUEST: &str = r#"(module
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 16384)
+  (global $n (export "n") (mut i32) (i32.const 0))
+  (global $arena (export "arena") (mut i32) (i32.const 0))
+  (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22turns\22},\22memory\22:{\22max\22:1073741824},\22observation_arena\22:{\22first\22:1,\22pages\22:1}}")
+  (data (i32.const 1200) "iso/server/observe/pending")
+  (data (i32.const 1240) "\22respond_to\22:\22")
+  (data (i32.const 1260) "{\22present\22:true,\22result\22:\22ok\22,\22value\22:7}")
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 95))
+    (i32.const 0))
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    ;; Outside an observation turn only the manifest's ret record.
+    (if (i32.eqz (global.get $arena)) (then (return (i32.const 512))))
+    (local.set $p (global.get $arena))
+    (global.set $arena (i32.and (i32.add (i32.add (local.get $p) (local.get $len)) (i32.const 7))
+                                (i32.const -8)))
+    (local.get $p))
+  ;; Tracking: a bitmap of 16384 pages at 8192, reported at 16384.
+  (func $mark (param $page i32)
+    (i32.store8 (i32.add (i32.const 8192) (i32.shr_u (local.get $page) (i32.const 3)))
+      (i32.or (i32.load8_u (i32.add (i32.const 8192) (i32.shr_u (local.get $page) (i32.const 3))))
+              (i32.shl (i32.const 1) (i32.and (local.get $page) (i32.const 7))))))
+  (func (export "written_pages") (result i32)
+    (memory.copy (i32.const 16384) (i32.const 8192) (i32.const 2048))
+    (i32.store8 (i32.const 16384) (i32.or (i32.load8_u (i32.const 16384)) (i32.const 3)))
+    (memory.fill (i32.const 8192) (i32.const 0) (i32.const 2048))
+    (i32.const 16384))
+  (func $observe
+    (local $p i32) (local $end i32) (local $tok i32) (local $tn i32)
+    (global.set $arena (i32.const 66560))
+    (if (call $read (i32.const 1200) (i32.const 26) (i32.const 65536)) (then (return)))
+    (local.set $p (i32.load (i32.const 65536)))
+    (local.set $end (i32.add (local.get $p) (i32.load (i32.const 65540))))
+    (block $done
+      (loop $scan
+        (br_if $done (i32.ge_u (i32.add (local.get $p) (i32.const 14)) (local.get $end)))
+        (if (i32.and
+              (i64.eq (i64.load (local.get $p)) (i64.load (i32.const 1240)))
+              (i32.eq (i32.load (i32.add (local.get $p) (i32.const 8)))
+                      (i32.load (i32.const 1248))))
+          (then
+            (local.set $tok (i32.add (local.get $p) (i32.const 14)))
+            (local.set $tn (i32.const 0))
+            (block $q (loop $c
+              (br_if $q (i32.eq (i32.load8_u (i32.add (local.get $tok) (local.get $tn)))
+                                (i32.const 34)))
+              (local.set $tn (i32.add (local.get $tn) (i32.const 1)))
+              (br $c)))
+            (drop (call $write (local.get $tok) (local.get $tn) (i32.const 1260) (i32.const 40)
+              (i32.const 65544)))))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br $scan))))
+  (func (export "turn") (param $budget i64) (result i32)
+    (local $page i32)
+    (if (i64.eqz (local.get $budget)) (then (call $observe) (return (i32.const 1))))
+    (if (i32.eqz (global.get $n))
+      (then
+        ;; Every page from 2 on: distinct, and written.
+        (memory.fill (i32.const 131072) (i32.const 90) (i32.const 1073610752))
+        (local.set $page (i32.const 2))
+        (loop $each
+          (i32.store (i32.mul (local.get $page) (i32.const 65536)) (local.get $page))
+          (local.set $page (i32.add (local.get $page) (i32.const 1)))
+          (br_if $each (i32.lt_u (local.get $page) (i32.const 16384))))
+        (memory.fill (i32.const 8192) (i32.const 255) (i32.const 2048)))
+      (else
+        (local.set $page (i32.const 0))
+        (loop $each
+          (i32.store (i32.mul (i32.add (local.get $page) (i32.const 100)) (i32.const 65536))
+            (global.get $n))
+          (call $mark (i32.add (local.get $page) (i32.const 100)))
+          (local.set $page (i32.add (local.get $page) (i32.const 1)))
+          (br_if $each (i32.lt_u (local.get $page) (i32.const 16))))))
+    (call $mark (i32.const 0))
+    (global.set $n (i32.add (global.get $n) (i32.const 1)))
+    (i32.const 3)))"#;
+
+/// Spec 16's cost gate (*Acceptance Criteria*), measured: in-place
+/// observation of a held 1 GiB instance that wrote 16 pages since its last
+/// capture, with the hint on and verification off (target: under 50 ms),
+/// and a fork of a 1 GiB checkpoint ready to observe (target: under 2 s).
+/// Prints both; run it in release:
+/// `cargo test --release -p featherweight-runtime --test checkpoints --
+/// --ignored observation_cost_at_one_gib --nocapture`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a benchmark: needs several GiB of memory; run by hand in release"]
+async fn observation_cost_at_one_gib() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "gib",
+        &[("c", GIB_GUEST, &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "gib/c", |t| {
+        status_is("stopped")(t) && field(t, "turns") == Some(Value::Unsigned(1))
+    })
+    .await;
+    let started = std::time::Instant::now();
+    checkpoint(&mut mgmt, inst).await.unwrap();
+    println!("full capture of 1 GiB: {:?}", started.elapsed());
+    let step = block_at(inst, "gib/c", "step");
+    let mut in_place = Vec::new();
+    for _ in 0..5 {
+        // 16 pages written since the last capture.
+        put(&mut mgmt, &step, serde_json::json!({"budget": 1}))
+            .await
+            .unwrap();
+        checkpoint(&mut mgmt, inst).await.unwrap();
+        put(&mut mgmt, &step, serde_json::json!({"budget": 1}))
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let seen = observe(&mut mgmt, inst, "gib/c", "x").await.unwrap();
+        in_place.push(started.elapsed());
+        assert_eq!(seen, Some(Value::Integer(7)));
+    }
+    let again = std::time::Instant::now();
+    observe(&mut mgmt, inst, "gib/c", "x").await.unwrap();
+    let reused = again.elapsed();
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let started = std::time::Instant::now();
+    let fork = restore(&mut mgmt, id, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let restored = started.elapsed();
+    let seen = observe(&mut mgmt, fork, "gib/c#2", "x").await.unwrap();
+    let ready = started.elapsed();
+    assert_eq!(seen, Some(Value::Integer(7)));
+    let best = in_place.iter().min().unwrap();
+    let worst = in_place.iter().max().unwrap();
+    println!(
+        "in-place observation of a held 1 GiB instance, 16 pages written since its last \
+         capture: best {best:?}, worst {worst:?} (target < 50 ms); at the same boundary \
+         again: {reused:?}"
+    );
+    println!(
+        "fork of a 1 GiB checkpoint: restored {restored:?}, ready to observe {ready:?} \
+         (target < 2 s)"
+    );
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, inst).await;
+    assert!(
+        *worst < Duration::from_millis(50),
+        "in-place observation took {worst:?}"
+    );
+    assert!(ready < Duration::from_secs(2), "the fork took {ready:?}");
+}
