@@ -4,7 +4,8 @@
 // Serves what a resident server block needs: the mailbox
 // (iso/server/requests), response paths (iso/server/responses/{n}),
 // identity (self, self/id, self/args, env), stdio, the console (spec 09:
-// the page's, console.ts, or none), logs, time, randomness, watches, and
+// the page's, console.ts, or none), logs, time, randomness, timers,
+// watches, and
 // shutdown/complete — answering as the native runtime's
 // /iso surface answers (featherweight/runtime/src/iso.rs), messages
 // included, so a recording made here is byte-identical to one made
@@ -30,9 +31,11 @@ import {
 } from "./console.ts";
 import { AFTER_TOO_LONG, MAX_AFTER_MS, SeededSources } from "./determinism.ts";
 import { MAX_TEMPLATES, unwatchable, type MetaLens } from "./meta-lens.ts";
+import { keyOf } from "./namecode.ts";
 import { watchError } from "./net-grant.ts";
 import {
   canonicalText,
+  JsonFloat,
   RawJson,
   status,
   StoreError,
@@ -82,6 +85,10 @@ export interface IsoStoreOptions {
   /// natively for a block with none attached — input at EOF, no terminal,
   /// `tx`/`err` to `onStdio`.
   console?: ConsoleSide;
+  /// Deterministic simulation (spec 12): mailbox timers and watches are
+  /// refused as `Conflict`, as natively — their delivery order would be
+  /// wall-clock, not seeded — and a seek re-arms none.
+  simulated?: boolean;
 }
 
 /// Watches on granted stores (spec 09): judged by the target's descriptor
@@ -151,11 +158,11 @@ const descriptor = (
 });
 
 /// This host's `iso/meta`: the paths it serves, described as the native
-/// runtime describes its own. A subset of the native lens — this host has
-/// no mailbox timers (`timers`, `timers/{id}`: an arm is refused as not
-/// writable) and never grants `proc` — so the two differ by exactly those
-/// entries.
+/// runtime describes its own: the native lens without `proc`, which this
+/// host never grants.
 const META = {
+  timers: descriptor(true, true, false, false),
+  "timers/{id}": descriptor(false, true, false, false),
   "server/cancelled/{token}": descriptor(true, false, false, false),
   // Served, and absent: this host records no last error.
   "self/last_error": descriptor(true, false, false, false),
@@ -213,6 +220,46 @@ interface ArmedWatch {
 }
 
 type ConsoleTarget = { kind: "ready" } | { kind: "tx" } | { kind: "resized"; rev: bigint };
+
+/// What a seek's replayed prefix left armed (`PrefixArms`), for
+/// [`IsoStore.rearm`]: the timers and watches by id, and the next ids.
+export interface RearmedArms {
+  watches: ReadonlyMap<number, { path: string; tag: unknown }>;
+  timers?: ReadonlyMap<number, { ms: bigint; tag: unknown }>;
+  nextWatch?: number;
+  nextTimer?: number;
+}
+
+/// An armed mailbox timer: its span, its tag, and when it fires.
+interface ArmedTimer {
+  ms: bigint;
+  tag: unknown;
+  deadline: number;
+}
+
+/// `{ms, tag}`, as `iso/timers` takes it (the native `timer_request`): a
+/// map whose `ms` is a non-negative integer (a float, even `1.0`, is not).
+const timerRequest = (value: StoreValue): { ms: bigint; tag: unknown } => {
+  if (value === null || typeof value !== "object" || Array.isArray(value) || value instanceof Uint8Array) {
+    throw new StoreError(status.INVALID_ARGUMENT, "timers: expected {ms, tag}");
+  }
+  const request = value as Record<string, unknown>;
+  const ms = request["ms"];
+  let span: bigint | undefined;
+  if (typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0) span = BigInt(ms);
+  else if (ms instanceof RawJson && /^\d+$/.test(ms.text)) span = BigInt(ms.text);
+  else if (typeof ms === "bigint" && ms >= 0n) span = ms;
+  if (span === undefined) throw new StoreError(status.INVALID_ARGUMENT, "timers: missing ms");
+  return { ms: span, tag: request["tag"] ?? null };
+};
+
+/// What a refused simulated arm says (the native messages, word for word).
+const SIMULATED_TIMERS =
+  "iso timers: mailbox timers are not supported under deterministic simulation: " +
+  "their delivery order would be wall-clock, not seeded";
+const SIMULATED_WATCHES =
+  "iso watches: watches are not supported under deterministic simulation: " +
+  "their delivery order would be wall-clock, not seeded";
 
 const U64_MAX = 2n ** 64n - 1n;
 
@@ -407,10 +454,56 @@ const LENSES = [
   "console/tty/size/rev",
 ];
 
+/// The templates whose value is a container that reads take nothing from
+/// and never park: lens nodes, as natively. A path beneath one is served
+/// — the node is built, then the rest of the path is looked up in it —
+/// so each key or index the node holds reads back beneath it (read
+/// consistency), and one it does not hold reads absent.
+const CONTAINERS = ["self/args", "self/interface", "capabilities", "execution/budget", "meta"];
+
+/// The lens node `rel` lies strictly beneath, as its component count.
+const containerOf = (rel: readonly string[]): number | undefined => {
+  for (const template of CONTAINERS) {
+    const spelled = template.split("/");
+    if (rel.length > spelled.length && spelled.every((part, i) => rel[i] === part)) {
+      return spelled.length;
+    }
+  }
+  return undefined;
+};
+
+/// `Value::get` of `rest` in `node`: a map's child by its key's one
+/// address (`keyOf`), an array's by its canonical index.
+const valueLens = (node: unknown, rest: readonly string[]): StoreValue | undefined => {
+  let at: unknown = node;
+  for (const component of rest) {
+    if (Array.isArray(at)) {
+      const index = idOf(component);
+      if (index === undefined || index >= at.length) return undefined;
+      at = at[index];
+    } else if (
+      at !== null &&
+      typeof at === "object" &&
+      !(at instanceof Uint8Array) &&
+      !(at instanceof RawJson) &&
+      !(at instanceof JsonFloat)
+    ) {
+      const key = keyOf(component);
+      if (key === undefined || !Object.hasOwn(at, key)) return undefined;
+      at = (at as Record<string, unknown>)[key];
+    } else {
+      return undefined;
+    }
+  }
+  return at as StoreValue;
+};
+
 /// Whether `rel`, in a fixed-shape section, is the section itself, a
-/// `META` template or a node on the way to one (`time/after`), or a lens.
+/// `META` template or a node on the way to one (`time/after`), a lens, or
+/// beneath a lens node.
 const spells = (rel: readonly string[]): boolean =>
   rel.length === 1 ||
+  containerOf(rel) !== undefined ||
   [...Object.keys(META), ...LENSES].some((template) => {
     const parts = template.split("/");
     return (
@@ -462,6 +555,12 @@ export class IsoStore implements HostStore {
   private readonly inFlight = new Set<number>();
   private readonly watches = new Map<number, ArmedWatch>();
   private nextWatch = 0;
+  /// Mailbox timers (`iso/timers`), by id. One whose deadline has passed
+  /// has fired (natively its event is queued then): it is no longer
+  /// listed or cancellable, and its event is delivered from here.
+  private readonly timers = new Map<number, ArmedTimer>();
+  private nextTimer = 0;
+  private readonly simulated: boolean;
   /// A pending drain took the shutdown: the next parked read answers it.
   private shutdownSeen = false;
   private readonly watchRoute: WatchRoute | undefined;
@@ -482,6 +581,7 @@ export class IsoStore implements HostStore {
     this.onStdio = options.onStdio;
     this.onLog = options.onLog;
     this.sources = options.sources;
+    this.simulated = options.simulated ?? false;
   }
 
   /// The block's identity, as iso/self/id answers it.
@@ -504,6 +604,47 @@ export class IsoStore implements HostStore {
     return id;
   }
 
+  /// `write iso/timers {ms, tag}` (spec 09): one `{"op": "timer", tag}`
+  /// mailbox event after `ms` milliseconds, as natively. Refused as
+  /// `Conflict` under simulation. No event budget is kept here, so an arm
+  /// is never `unavailable`.
+  private armTimer(value: StoreValue): string {
+    if (this.simulated) throw new StoreError(status.CONFLICT, SIMULATED_TIMERS);
+    const { ms, tag } = timerRequest(value);
+    const id = this.nextTimer++;
+    this.startTimer(id, ms, tag);
+    return `iso/timers/${id}`;
+  }
+
+  /// Arm timer `id` for its whole span from now.
+  private startTimer(id: number, ms: bigint, tag: unknown): void {
+    this.timers.set(id, { ms, tag, deadline: performance.now() + Number(ms) });
+  }
+
+  /// `write iso/timers/{id} null`: cancel a pending timer (idempotent).
+  /// Only the canonical id names one; a timer that has fired is gone (its
+  /// event is delivered regardless), as natively.
+  private cancelTimer(at: string, value: StoreValue): void {
+    if (value !== null) {
+      throw new StoreError(status.INVALID_ARGUMENT, "timers accept only Null (cancel)");
+    }
+    const id = idOf(at);
+    const timer = id === undefined ? undefined : this.timers.get(id);
+    if (id !== undefined && timer !== undefined && timer.deadline > performance.now()) {
+      this.timers.delete(id);
+    }
+  }
+
+  /// `iso/timers`: the pending timers by id.
+  private timerListing(): Record<string, string> {
+    const now = performance.now();
+    const listing: Record<string, string> = {};
+    for (const [id, timer] of this.timers) {
+      if (timer.deadline > now) listing[String(id)] = "armed: write Null to cancel";
+    }
+    return listing;
+  }
+
   /// `write iso/watches {path, tag}` (spec 09): validated as natively —
   /// a target is watchable when its descriptor (this host's `iso/meta`)
   /// says `blocking` and not `consuming`. This host wires no mounts, so
@@ -511,6 +652,7 @@ export class IsoStore implements HostStore {
   /// outside `iso/` is unwired (`permission_denied`, as the read would
   /// be). No event budget is kept here, so an arm is never `unavailable`.
   private armWatch(value: StoreValue): string {
+    if (this.simulated) throw new StoreError(status.CONFLICT, SIMULATED_WATCHES);
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
       throw new StoreError(status.INVALID_ARGUMENT, "watches: expected {path, tag}");
     }
@@ -586,12 +728,25 @@ export class IsoStore implements HostStore {
     return `iso/watches/${id}`;
   }
 
-  /// A seek's handoff: re-arm the watches its prefix left armed, under the
-  /// ids the block holds (spec 12, *Seek*) — a timer target for its full
-  /// span again, a granted store's judged by the pinned descriptors (one
-  /// no longer watchable is dropped). New ids count past them.
-  rearm(watches: ReadonlyMap<number, { path: string; tag: unknown }>): void {
-    for (const [id, { path, tag }] of watches) {
+  /// A seek's handoff: re-arm the timers and watches its prefix left
+  /// armed, under the ids the block holds (spec 12, *Seek*) — a timer, or
+  /// a watch on a time target, for its full span again (the transcript
+  /// holds no wall-clock times, so a timer never fires early), a granted
+  /// store's watch judged by the pinned descriptors (one no longer
+  /// watchable is dropped). New ids count past every id the prefix
+  /// minted. Under simulation none is re-armed, as natively.
+  rearm(arms: RearmedArms): void {
+    this.nextTimer = Math.max(this.nextTimer, arms.nextTimer ?? 0);
+    this.nextWatch = Math.max(this.nextWatch, arms.nextWatch ?? 0);
+    if (this.simulated && (arms.watches.size > 0 || (arms.timers?.size ?? 0) > 0)) {
+      this.log("warn", "a seek's armed timers and watches are not re-armed under deterministic simulation");
+      return;
+    }
+    for (const [id, { ms, tag }] of arms.timers ?? []) {
+      this.nextTimer = Math.max(this.nextTimer, id + 1);
+      this.startTimer(id, ms, tag);
+    }
+    for (const [id, { path, tag }] of arms.watches) {
       this.nextWatch = Math.max(this.nextWatch, id + 1);
       const parts = path.split("/");
       if (parts[0] === "iso" && parts[1] === "console") {
@@ -699,13 +854,28 @@ export class IsoStore implements HostStore {
     return undefined;
   }
 
-  /// The armed timed watch due first, if any.
-  private nextDue(): [number, ArmedWatch & { deadline: number }] | undefined {
-    let first: [number, ArmedWatch & { deadline: number }] | undefined;
+  /// The timed watch or mailbox timer due first, if any: its deadline,
+  /// and how to fire it (one-shot, so it leaves its table as its event is
+  /// made).
+  private nextDue(): { deadline: number; fire: () => unknown } | undefined {
+    let first: { deadline: number; fire: () => unknown } | undefined;
     for (const [id, watch] of this.watches) {
       const deadline = watch.deadline;
       if (deadline === undefined) continue;
-      if (first === undefined || deadline < first[1].deadline) first = [id, { ...watch, deadline }];
+      if (first === undefined || deadline < first.deadline) {
+        first = { deadline, fire: () => this.fire(id, watch) };
+      }
+    }
+    for (const [id, timer] of this.timers) {
+      if (first === undefined || timer.deadline < first.deadline) {
+        first = {
+          deadline: timer.deadline,
+          fire: () => {
+            this.timers.delete(id);
+            return { op: "timer", tag: timer.tag };
+          },
+        };
+      }
     }
     return first;
   }
@@ -745,8 +915,8 @@ export class IsoStore implements HostStore {
         continue;
       }
       const due = this.nextDue();
-      if (due !== undefined && due[1].deadline <= performance.now()) {
-        events.push(this.fire(due[0], due[1]));
+      if (due !== undefined && due.deadline <= performance.now()) {
+        events.push(due.fire());
         continue;
       }
       if (this.shutdownSeen) return events;
@@ -788,9 +958,9 @@ export class IsoStore implements HostStore {
       const ready = this.consoleDue();
       if (ready !== undefined) return ready;
       const due = this.nextDue();
-      const wait = due === undefined ? undefined : due[1].deadline - performance.now();
+      const wait = due === undefined ? undefined : due.deadline - performance.now();
       if (due !== undefined && wait !== undefined && wait <= 0) {
-        return this.fire(due[0], due[1]);
+        return due.fire();
       }
       // A shutdown a pending drain took is the parked read's answer.
       if (this.shutdownSeen) return null;
@@ -880,6 +1050,12 @@ export class IsoStore implements HostStore {
   read(path: string): StoreValue | undefined {
     if (!withinIso(path)) throw unwired(path);
     route(path);
+    // A lens node: build it, then the rest of the path in it.
+    const rel = path.split("/").slice(1);
+    const depth = containerOf(rel);
+    if (depth !== undefined) {
+      return valueLens(this.read(["iso", ...rel.slice(0, depth)].join("/")), rel.slice(depth));
+    }
     if (path === "iso/console" || path.startsWith("iso/console/")) {
       return this.readConsole(path.split("/").slice(2));
     }
@@ -993,8 +1169,8 @@ export class IsoStore implements HostStore {
       case "iso/stdio":
         return { ...STDIO };
       case "iso/timers":
-        // This host arms no mailbox timers.
-        return {};
+        // The pending timers' ids, each describing its cancel.
+        return this.timerListing();
       case "iso/watches": {
         // Armed watches by value: each entry reads back beneath it.
         const listing: Record<string, unknown> = {};
@@ -1117,6 +1293,11 @@ export class IsoStore implements HostStore {
       this.log(log[1], value);
       return path;
     }
+    const timer = path.match(/^iso\/timers\/([^/]+)$/);
+    if (timer !== null) {
+      this.cancelTimer(timer[1] ?? "", value);
+      return path;
+    }
     const cancel = path.match(/^iso\/watches\/([^/]+)$/);
     if (cancel !== null) {
       // Null cancels an armed watch (idempotent); only the canonical id
@@ -1139,6 +1320,8 @@ export class IsoStore implements HostStore {
     switch (path) {
       case "iso/watches":
         return this.armWatch(value);
+      case "iso/timers":
+        return this.armTimer(value);
       case "iso/self/interface":
         this.interface = value;
         return path;

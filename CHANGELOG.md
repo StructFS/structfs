@@ -283,6 +283,25 @@ marks changes that need caller edits or change observable behaviour.
   `self/last_error` is served and absent. Both were `no_route` under the
   `iso` routing rule (and absent before it), so a guest's cancellation
   checks depended on the host. The iso parity fixture covers both.
+- browser host: mailbox timers (`iso/timers`) are served as natively. A
+  `{ms, tag}` write arms one and answers `iso/timers/{id}`, and it fires
+  `{"op": "timer", tag}` into the mailbox after `ms`. `iso/timers` lists
+  the pending ones, a Null write to `timers/{id}` cancels (idempotent; a
+  canonical id only), and the refusals carry the native messages. Under
+  simulation (the new `IsoStoreOptions.simulated`), timers and watches are
+  refused as `Conflict`. A seek re-arms the timers its prefix left, as it
+  does watches. `PrefixArms` also reads `server/requests/pending` drains,
+  and ids continue past every id the prefix minted. Before this, an arm
+  was refused as not writable, so a guest that armed a timer behaved
+  differently on the two hosts.
+- featherweight-runtime and browser host: lens nodes. A path beneath
+  `self/args`, `self/interface`, `capabilities`, `execution/budget` or
+  `meta` reads that node's key or index (`iso/self/args/0`,
+  `iso/self/interface/x`); a key the node does not hold reads absent.
+  Under the `iso` routing rule these paths were `no_route`, though the
+  parent lists them, which broke read consistency. A path beneath a
+  scalar, parking or consuming template stays `no_route`. A test runs
+  core-store's `check_read_consistency` over the surface's value lenses.
 
 ### Fixed
 

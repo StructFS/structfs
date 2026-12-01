@@ -881,12 +881,17 @@ export type Replayed =
   | { op: "read"; path: string; found?: StoreValue }
   | { op: "write"; path: string; data: StoreValue; written?: string };
 
-/// The watches a seek's prefix left armed (the native `PrefixArms`):
-/// arms acknowledged, minus cancels, minus fired ready events (matched by
-/// path and tag) — and the terminal mode its last acknowledged
+/// The timers and watches a seek's prefix left armed (the native
+/// `PrefixArms`): arms acknowledged, minus cancels, minus fired events the
+/// block read (from `iso/server/requests` or its `pending` drain) — and
+/// the terminal mode its last acknowledged
 /// `iso/console/tty/mode` write set, which the handoff applies live.
 export class PrefixArms {
   readonly watches = new Map<number, { path: string; tag: unknown }>();
+  readonly timers = new Map<number, { ms: bigint; tag: unknown }>();
+  /// Past every id the prefix minted, so new ones never reuse one.
+  nextWatch = 0;
+  nextTimer = 0;
   consoleMode: "raw" | "cooked" | undefined;
 
   observe(replayed: Replayed): void {
@@ -900,26 +905,69 @@ export class PrefixArms {
         const id = /^iso\/watches\/(0|[1-9]\d*)$/.exec(replayed.written)?.[1];
         const data = replayed.data as Record<string, unknown> | null;
         if (id !== undefined && data !== null && typeof data === "object" && typeof data["path"] === "string") {
+          this.nextWatch = Math.max(this.nextWatch, Number(id) + 1);
           this.watches.set(Number(id), {
             path: data["path"].split("/").filter((p) => p !== "").join("/"),
             tag: data["tag"] ?? null,
           });
         }
+      } else if (replayed.path === "iso/timers") {
+        const id = /^iso\/timers\/(0|[1-9]\d*)$/.exec(replayed.written)?.[1];
+        const data = replayed.data as Record<string, unknown> | null;
+        const ms = data !== null && typeof data === "object" ? data["ms"] : undefined;
+        const span =
+          typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0
+            ? BigInt(ms)
+            : ms instanceof RawJson && /^\d+$/.test(ms.text)
+              ? BigInt(ms.text)
+              : typeof ms === "bigint" && ms >= 0n
+                ? ms
+                : undefined;
+        if (id !== undefined && span !== undefined) {
+          this.nextTimer = Math.max(this.nextTimer, Number(id) + 1);
+          this.timers.set(Number(id), { ms: span, tag: data?.["tag"] ?? null });
+        }
       } else if (replayed.data === null) {
-        const id = /^iso\/watches\/(0|[1-9]\d*)$/.exec(replayed.path)?.[1];
-        if (id !== undefined) this.watches.delete(Number(id));
+        const watch = /^iso\/watches\/(0|[1-9]\d*)$/.exec(replayed.path)?.[1];
+        if (watch !== undefined) this.watches.delete(Number(watch));
+        const timer = /^iso\/timers\/(0|[1-9]\d*)$/.exec(replayed.path)?.[1];
+        if (timer !== undefined) this.timers.delete(Number(timer));
       }
       return;
     }
-    if (replayed.path !== "iso/server/requests" || replayed.found === undefined) return;
-    const event = replayed.found as Record<string, unknown> | null;
-    if (event === null || typeof event !== "object" || event["op"] !== "ready") return;
+    if (replayed.found === undefined) return;
+    if (replayed.path === "iso/server/requests") this.observeEvent(replayed.found);
+    else if (replayed.path === "iso/server/requests/pending" && Array.isArray(replayed.found)) {
+      for (const event of replayed.found) this.observeEvent(event);
+    }
+  }
+
+  /// An event the block read from its mailbox: it removes an armed timer
+  /// or watch it could be, as natively — for a watch the oldest with the
+  /// same tag and path, for a timer the shortest with the same tag (so
+  /// what stays armed never fires early).
+  private observeEvent(found: unknown): void {
+    const event = found as Record<string, unknown> | null;
+    if (event === null || typeof event !== "object") return;
     const tag = canonicalText(event["tag"] ?? null);
+    if (event["op"] === "timer") {
+      let shortest: [number, bigint] | undefined;
+      for (const [id, armed] of this.timers) {
+        if (canonicalText(armed.tag) !== tag) continue;
+        if (shortest === undefined || armed.ms < shortest[1] || (armed.ms === shortest[1] && id < shortest[0])) {
+          shortest = [id, armed.ms];
+        }
+      }
+      if (shortest !== undefined) this.timers.delete(shortest[0]);
+      return;
+    }
+    if (event["op"] !== "ready") return;
+    let oldest: number | undefined;
     for (const [id, armed] of this.watches) {
-      if (armed.path === event["path"] && canonicalText(armed.tag) === tag) {
-        this.watches.delete(id);
-        return;
+      if (armed.path === event["path"] && canonicalText(armed.tag) === tag && (oldest === undefined || id < oldest)) {
+        oldest = id;
       }
     }
+    if (oldest !== undefined) this.watches.delete(oldest);
   }
 }

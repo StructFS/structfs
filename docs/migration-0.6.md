@@ -149,8 +149,13 @@ now see one replace the other; give them distinct names.
 Guests that built grants or tokens by hand check their shape and spelling;
 anything parsing a block's stdout for the `Debug` form reads JSON instead.
 A guest that probed a capability by reading under `iso/` treats status -1
-(`no_route` in transcripts, `not_found` in the guest SDK) as "not served";
-absent now always means "nothing yet". A guest that read a renamed path
+(`no_route` in transcripts, `not_found` in the guest SDK) as "not served".
+Absent never means "not served", but it does not always mean "nothing
+yet". On a served path it can also mean a name an open section does not
+hold (`iso/env/X`, a `{level}` beyond the four under `iso/log`), a key a
+lens node does not hold (`iso/self/interface/y`), an intermediate node
+(`iso/time/after`, `iso/console/rx`), or the read of a write-only path
+(`iso/stdio/stdout`). A guest that read a renamed path
 (`iso/console/stderr`, now `err`) gets status -1 instead of a silent
 absent; `read iso/meta` lists the paths the surface serves.
 
