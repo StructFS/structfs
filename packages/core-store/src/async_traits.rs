@@ -7,7 +7,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! structfs-core-store = { version = "0.5", features = ["async"] }
+//! structfs-core-store = { version = "0.6", features = ["async"] }
 //! ```
 
 use async_trait::async_trait;

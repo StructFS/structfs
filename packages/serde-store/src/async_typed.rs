@@ -10,7 +10,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! structfs-serde-store = { version = "0.5", features = ["async"] }
+//! structfs-serde-store = { version = "0.6", features = ["async"] }
 //! ```
 
 use std::sync::Arc;

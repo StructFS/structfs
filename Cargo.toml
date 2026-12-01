@@ -27,7 +27,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.96"
 license = "Apache-2.0"
@@ -35,23 +35,23 @@ repository = "https://github.com/StructFS/structfs"
 
 [workspace.dependencies]
 # Workspace crates - layered architecture
-structfs-ll-store = { version = "0.5.0", path = "packages/ll-store" }
-structfs-path-validation = { version = "0.5.0", path = "packages/path-validation" }
-structfs-path-macro = { version = "0.5.0", path = "packages/path-macro" }
-structfs-core-store = { version = "0.5.0", path = "packages/core-store" }
-structfs-serde-store = { version = "0.5.0", path = "packages/serde-store" }
+structfs-ll-store = { version = "0.6.0", path = "packages/ll-store" }
+structfs-path-validation = { version = "0.6.0", path = "packages/path-validation" }
+structfs-path-macro = { version = "0.6.0", path = "packages/path-macro" }
+structfs-core-store = { version = "0.6.0", path = "packages/core-store" }
+structfs-serde-store = { version = "0.6.0", path = "packages/serde-store" }
 namecode = { version = "0.2.0", path = "namecode" }
 
 # Workspace crates - store implementations
-structfs-json-store = { version = "0.5.0", path = "packages/json_store" }
+structfs-json-store = { version = "0.6.0", path = "packages/json_store" }
 # Portable by default here; members that route calls add features = ["runtime"].
-structfs-service = { version = "0.5.0", path = "packages/service", default-features = false }
-structfs-state = { version = "0.5.0", path = "packages/state", default-features = false }
-structfs-http = { version = "0.5.0", path = "packages/http", default-features = false }
-structfs-repl = { version = "0.5.0", path = "packages/repl" }
-structfs-sys = { version = "0.5.0", path = "packages/sys" }
+structfs-service = { version = "0.6.0", path = "packages/service", default-features = false }
+structfs-state = { version = "0.6.0", path = "packages/state", default-features = false }
+structfs-http = { version = "0.6.0", path = "packages/http", default-features = false }
+structfs-repl = { version = "0.6.0", path = "packages/repl" }
+structfs-sys = { version = "0.6.0", path = "packages/sys" }
 # Portable here; the facade's `network-edge` adds features = ["edge"].
-structfs-net = { version = "0.5.0", path = "packages/net" }
+structfs-net = { version = "0.6.0", path = "packages/net" }
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }

@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## Unreleased (0.6.0)
+
+In this checkout every workspace crate is versioned 0.6.0; none is published
+yet. `namecode` has no changes since 0.2.0 and stays at that version. The
+[migration guide](docs/migration-0.6.md) covers each breaking change below.
 
 ### Changed
 

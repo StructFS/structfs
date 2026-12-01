@@ -33,7 +33,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! structfs-ll-store = { version = "0.5", features = ["async"] }
+//! structfs-ll-store = { version = "0.6", features = ["async"] }
 //! ```
 //!
 //! Then use `AsyncLLReader`, `AsyncLLWriter`, and `AsyncLLStore`.

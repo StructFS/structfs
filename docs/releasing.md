@@ -3,9 +3,10 @@
 StructFS and Featherweight **0.5.0** are published, as is namecode 0.2.0
 (namecode is independently versioned); the registry confirmed every package on
 2026-11-30. 0.4.0 was paired with the Isotope 2026-09-14 specification
-snapshot. `structfs-handles` and `structfs-profiles` were merged
-into `structfs-service` and `structfs-state` and end at 0.4.0; they are no
-longer workspace members or release candidates. Never
+snapshot. This checkout is versioned **0.6.0** (not yet published); namecode
+has no changes since 0.2.0 and stays at that version. `structfs-handles` and
+`structfs-profiles` were merged into `structfs-service` and `structfs-state`
+and end at 0.4.0; they are no longer workspace members or release candidates. Never
 overwrite an existing publication. [Registry status](release-status.md) records
 exact-version availability; repeat verification immediately before publication.
 
@@ -14,11 +15,12 @@ on 2026-09-16. Historical validation
 records in [history/](history/) describe their dated workloads and do not certify
 this revision. See [0.4 implementation decisions](design/2026-09-14-coherent-contracts.md)
 and [migration](migration-0.4.md) for the 0.4 contracts; 0.5 work is guided by
-the [2026-09-17 code audit](code-audit-2026-09-17.md).
+the [2026-09-17 code audit](code-audit-2026-09-17.md), and the 0.6 changes are
+in the [0.6 migration guide](migration-0.6.md).
 
 ## Candidate verification
 
-For the 0.5 release, acceptance is local: the complete release dry-run, rebuilt
+For the 0.6 release, acceptance is local: the complete release dry-run, rebuilt
 browser-host tests, and review of the resulting artifacts. Remote CI status is not
 a prerequisite for this release. This does not claim validation on other hosts.
 

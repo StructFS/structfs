@@ -1,15 +1,16 @@
 # Platform and feature contracts
 
 The published 0.4.0 and 0.5.0 releases (0.5.0 verified against the registry
-on 2026-11-30) both keep
+on 2026-11-30) and 0.6.0 (this checkout; its crates carry version 0.6.0 but
+are not yet published) all keep
 portable schemas and cancellation independent of native executor features.
-The table's "Selection" column names the 0.5 crates and facade features; the
+The table's "Selection" column names the 0.5 and 0.6 crates and facade features; the
 "0.4.0 (published)" column gives what differs in the published release.
 Native support is checked on Linux and macOS in release CI. Browser
 compilation targets `wasm32-unknown-unknown`; a compile check does not claim
 browser support for OS I/O or native Wasmtime execution.
 
-| Surface | Native host | Browser-shared build | Selection (0.5.0) | 0.4.0 (published) |
+| Surface | Native host | Browser-shared build | Selection (0.5.0, 0.6.0) | 0.4.0 (published) |
 | --- | --- | --- | --- | --- |
 | Core paths, values, patterns, wrappers | Yes | Yes | `structfs-core-store`; `async` enables both async trait families | Same |
 | Typed Serde and codecs | Yes | Yes | `structfs-serde-store`; `async` adds borrowing and detached helpers | Same |
@@ -27,7 +28,9 @@ browser support for OS I/O or native Wasmtime execution.
 | Featherweight runtime and service cleanup example | Yes | No native-runtime support promised | `featherweight-runtime`; keep the selected Tokio runtime alive through engine ticking and retained cleanup | Same |
 
 Use target-specific dependencies for native host functionality in a shared
-crate. On 0.5.0 the split is reachable through the facade alone:
+crate. On 0.5.0 the split is reachable through the facade alone (0.6.0 keeps
+the same features; it is not yet published, so until it is, consume this
+checkout by `path` or `git`):
 
 ```toml
 [dependencies]

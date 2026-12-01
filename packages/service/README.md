@@ -133,7 +133,8 @@ response.
 
 ## Version and support
 
-This README describes 0.5.0, which supports Rust 1.96+. Read the
-[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
-before upgrading, and see the [platform matrix](../../docs/platforms.md) for
+This README describes 0.6.0, which supports Rust 1.96+. Read the
+[0.6 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.6.md)
+(or the [0.5 guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
+from 0.4) before upgrading, and see the [platform matrix](../../docs/platforms.md) for
 tested combinations.

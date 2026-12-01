@@ -494,5 +494,6 @@ core-Wasm embedding, `CoreWasmEngine::prepare` the code, then
 `start_sync`/`start_async` with an explicit `CleanupSupervisor`, and join the
 `ExecutionOwner` to recover host state. See docs/migration-0.4.md,
 docs/migration-0.5.md (the 0.5 breaking cleanup, including the
-`close`/`join` stop verbs and the facade feature renames) and
-docs/history/plans/02-coherent-contracts.md.
+`close`/`join` stop verbs and the facade feature renames),
+docs/migration-0.6.md (0.6's breaking changes, including the `Cascade`
+overlay rewrite) and docs/history/plans/02-coherent-contracts.md.

@@ -13,7 +13,9 @@ read/write interface.
 both were verified against the registry on 2026-11-30 (see
 [registry status](docs/release-status.md)). 0.5 is a breaking release guided
 by the [2026-09-17 code audit](docs/code-audit-2026-09-17.md); its breaking
-changes are in the [0.5 migration guide](docs/migration-0.5.md). See also the
+changes are in the [0.5 migration guide](docs/migration-0.5.md). This
+checkout is **0.6.0** (not yet published; namecode stays 0.2.0); its breaking
+changes are in the [0.6 migration guide](docs/migration-0.6.md). See also the
 [0.4 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md)
 and [platform matrix](https://github.com/StructFS/structfs/blob/main/docs/platforms.md).
 
@@ -22,6 +24,16 @@ The quickstart uses the published release:
 ```toml
 [dependencies]
 structfs = "0.5.0"
+```
+
+To use this checkout's 0.6.0, which is not on crates.io yet, depend on this
+repository with a `git` (or local `path`) dependency:
+
+```toml
+[dependencies]
+structfs = { git = "https://github.com/StructFS/structfs" }
+# or, from a local checkout:
+# structfs = { path = "../structfs/packages/structfs" }
 ```
 
 The 0.4.0 release used the older feature names:
@@ -42,7 +54,7 @@ fn main() -> Result<(), structfs::Error> {
 }
 ```
 
-Default features expose only the core contract. On this 0.5 line the facade's
+Default features expose only the core contract. Since 0.5 the facade's
 features are `async`, `typed`, `persist`, `net` (portable HTTP schema),
 `net-blocking`, `net-streaming`, `os`, `service` (portable handles and
 `Page`), `service-runtime` and `state` (which includes capability profiles);
@@ -59,7 +71,8 @@ Rust 1.96+ is supported. Higher-level consistency, persistence, observation and
 process guarantees belong to each store's documented contract.
 
 See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md),
-migration guides for [0.5](docs/migration-0.5.md),
+migration guides for [0.6](docs/migration-0.6.md) (unreleased),
+[0.5](docs/migration-0.5.md),
 [0.4](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md),
 [0.3](https://github.com/StructFS/structfs/blob/main/docs/migration-0.3.md) and
 [0.2](https://github.com/StructFS/structfs/blob/main/docs/migration-0.2.md),

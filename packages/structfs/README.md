@@ -8,15 +8,17 @@ read/write interface.
 
 ## Library quickstart
 
-This README describes **0.5.0**. Its feature names differ from 0.4's; the
+This README describes **0.6.0**. Its feature names differ from 0.4's; the
 [0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
-maps them. See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md),
+maps them, and the
+[0.6 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.6.md)
+covers upgrading from 0.5. See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md),
 [platform matrix](https://github.com/StructFS/structfs/blob/main/docs/platforms.md)
 and [registry status record](https://github.com/StructFS/structfs/blob/main/docs/release-status.md).
 
 ```toml
 [dependencies]
-structfs = { version = "0.5.0", features = ["persist"] }
+structfs = { version = "0.6.0", features = ["persist"] }
 ```
 
 The `path!` macro expands hygienically through the facade, so no direct
@@ -89,7 +91,7 @@ and `network-edge` need a native HTTP client, host sockets or Tokio scheduling. 
 observation and process guarantees belong to each store's documented contract.
 
 See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md),
-[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
-(the [0.4 guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md)
-covers upgrades to 0.4),
+[0.6 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.6.md)
+(the [0.5 guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
+covers upgrades to 0.5),
 and [release procedure](https://github.com/StructFS/structfs/blob/main/docs/releasing.md).

@@ -7,21 +7,21 @@ into assemblies with capability wiring.
 ## Install
 
 ```sh
-cargo install featherweight --version 0.5.0 --locked
+cargo install featherweight --version 0.6.0 --locked
 fw shell
 ```
 
 The [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md)
-lists what changed in 0.5.0, the
-[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
-how to upgrade from 0.4, and the
+lists what changed in 0.6.0, the
+[0.6 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.6.md)
+how to upgrade from 0.5, and the
 [registry status record](https://github.com/StructFS/structfs/blob/main/docs/release-status.md)
 which versions are available on crates.io.
 
 Rust 1.96+ is supported. Embedders depend on `featherweight-runtime`; core-Wasm
 guests depend on `featherweight-guest`. The component-model adapter and WASI shim
 are separate crates. See the
-[0.5 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.5.md)
+[0.6 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.6.md)
 and [specification matrix](https://github.com/StructFS/structfs/blob/main/isotope/RELEASE.md)
 for the release line’s compatibility and support boundaries.
 

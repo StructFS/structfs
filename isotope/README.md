@@ -54,7 +54,8 @@ Example usage patterns:
 
 The [2026-09-14 specification snapshot](RELEASE.md) maps the specification to
 StructFS/Featherweight 0.4.0 (0.5.0, carrying the specification edits made
-since the snapshot, is also published), Value v1, profiles v1 and executable conformance evidence. Isotope is released as a tagged specification rather than a Cargo crate.
+since the snapshot, is also published; this checkout carries the unpublished
+0.6.0), Value v1, profiles v1 and executable conformance evidence. Isotope is released as a tagged specification rather than a Cargo crate.
 
 This specification is a work in progress. Major open questions are noted in
 each document.

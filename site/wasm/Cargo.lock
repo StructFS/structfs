@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "structfs-core-store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "namecode",
@@ -210,14 +210,14 @@ dependencies = [
 
 [[package]]
 name = "structfs-ll-store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
 ]
 
 [[package]]
 name = "structfs-path-macro"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "quote",
  "structfs-path-validation",
@@ -226,14 +226,14 @@ dependencies = [
 
 [[package]]
 name = "structfs-path-validation"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "unicode-ident",
 ]
 
 [[package]]
 name = "structfs-serde-store"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
  "bytes",

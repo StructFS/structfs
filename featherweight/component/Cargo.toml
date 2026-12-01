@@ -14,7 +14,7 @@ categories = ["wasm", "virtualization"]
 # Wasmtime comes from the runtime's re-export (`adapter::wasmtime`), with the
 # component model switched on there: one engine release, one feature set, and
 # no default features beyond what the runtime enables.
-featherweight-runtime = { version = "0.5.0", path = "../runtime", features = ["component-model"] }
+featherweight-runtime = { version = "0.6.0", path = "../runtime", features = ["component-model"] }
 structfs-core-store = { workspace = true }
 structfs-ll-store = { workspace = true }
 structfs-serde-store = { workspace = true }

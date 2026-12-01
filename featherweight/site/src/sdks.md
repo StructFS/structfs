@@ -78,6 +78,7 @@ The Rust crates — `featherweight` (the `fw` CLI),
 `featherweight-runtime`, `featherweight-component`,
 `featherweight-wasi`, and `featherweight-guest` — are published on
 crates.io alongside the `structfs-*` stack; 0.5.0 is the current
-release.
+release. The [repository](https://github.com/StructFS/structfs) carries
+0.6.0, which is not yet published.
 
 </div>
