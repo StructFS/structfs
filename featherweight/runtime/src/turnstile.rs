@@ -254,10 +254,15 @@ impl Turnstile {
         *self.on_deadlock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(handler));
     }
 
-    /// The seeded draw state (tests pin it across management actions).
-    #[cfg(test)]
+    /// The seeded draw state: what a checkpoint holds of the scheduler
+    /// (spec 16, *What a checkpoint holds*).
     pub(crate) fn rng(&self) -> u64 {
         self.lock().rng
+    }
+
+    /// Continue from a checkpoint's draw state (spec 16, *Restoring*, 3).
+    pub(crate) fn set_rng(&self, rng: u64) {
+        self.lock().rng = rng;
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {

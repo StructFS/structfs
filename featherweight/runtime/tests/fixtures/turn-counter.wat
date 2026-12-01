@@ -27,7 +27,15 @@
 ;; mailbox and spends nothing: it reaches no breakpoint, and its result does
 ;; not count as the Block's last return.
 ;;
-;; Observation, `written_pages` and the hint variants are later stages.
+;; It tracks the pages it writes itself (page 0, its state, every turn;
+;; pages 2 to 5 as it ticks; page 7 when it reads `woke`) in a bitmap at
+;; 2700, and exports `written_pages` (spec 16, *Incremental capture and the
+;; trusted hint*): the bitmap, copied to 2704, then cleared. The pages
+;; replies land in (page 1, and the ret records in page 0) are the host's
+;; to count. Variants: `turn-counter-nohint.wat` exports no
+;; `written_pages`; `turn-counter-badhint.wat` never reports page 6.
+;;
+;; Observation is a later stage.
 (module
   (import "structfs" "read"
     (func $read (param i32 i32 i32) (result i32)))
@@ -67,6 +75,20 @@
   (data (i32.const 1424)
     "{\22serialization\22:\22application/json\22,\22turn\22:{\22unit\22:\22ticks\22,\22quantum\22:1000},\22replay_key\22:\22turn-counter/1\22}") ;; 105
   (data (i32.const 1536) "iso/self/args/2")               ;; 15
+
+  ;; Note that the page whose bit is $bit was written.
+  (func $mark (param $bit i32)
+    (i32.store8 (i32.const 2700)
+      (i32.or (i32.load8_u (i32.const 2700)) (local.get $bit))))
+
+  ;; The pages written since the last call: the bitmap, reported at 2704,
+  ;; and the tracking cleared. Page 0 is always reported: the report and
+  ;; the tracking live there, so this call writes it.
+  (func (export "written_pages") (result i32)
+    (i32.store8 (i32.const 2704)
+      (i32.or (i32.load8_u (i32.const 2700)) (i32.const 1)))
+    (i32.store8 (i32.const 2700) (i32.const 0))
+    (i32.const 2704))
 
   (func (export "manifest") (param $ret i32) (result i32)
     (i32.store (local.get $ret) (i32.const 1424))
@@ -286,7 +308,8 @@
           (then (if (i32.le_u (local.get $n) (i32.const 512))
             (then (memory.copy (i32.const 2048) (local.get $p) (local.get $n))
                   (i32.store (i32.const 2560) (local.get $n))))))
-        (memory.fill (local.get $p) (i32.const 0) (local.get $n))))
+        (memory.fill (local.get $p) (i32.const 0) (local.get $n))
+        (call $mark (i32.const 128))))
     (i64.store (i32.const 32) (i64.const 0))
     (i32.store (i32.const 544) (local.get $bump))
     (local.get $budget))
@@ -304,6 +327,8 @@
 
   (func (export "turn") (param $budget i64) (result i32)
     (local $result i32)
+    ;; Every turn writes its state in page 0.
+    (call $mark (i32.const 1))
     (local.set $result (call $ticking (local.get $budget)))
     ;; An interleaved (zero-budget) turn's result is not the Block's last
     ;; return: its scheduling state is unchanged.
@@ -331,12 +356,16 @@
         (then (return (i32.const 0))))
       (global.set $ticks (i64.add (global.get $ticks) (i64.const 1)))
       (i64.store (i32.const 131072) (global.get $ticks))
+      (call $mark (i32.const 4))
       (if (i64.eqz (i64.rem_u (global.get $ticks) (i64.const 16)))
-        (then (i64.store (i32.const 196608) (global.get $ticks))))
+        (then (i64.store (i32.const 196608) (global.get $ticks))
+              (call $mark (i32.const 8))))
       (if (i64.eqz (i64.rem_u (global.get $ticks) (i64.const 256)))
-        (then (i64.store (i32.const 262144) (global.get $ticks))))
+        (then (i64.store (i32.const 262144) (global.get $ticks))
+              (call $mark (i32.const 16))))
       (if (i64.eqz (i64.rem_u (global.get $ticks) (i64.const 4096)))
-        (then (i64.store (i32.const 327680) (global.get $ticks))))
+        (then (i64.store (i32.const 327680) (global.get $ticks))
+              (call $mark (i32.const 32))))
       (if (i64.eqz (i64.rem_u (global.get $ticks) (i64.const 1000)))
         (then (call $random)))
       (if (i64.eqz (i64.rem_u (global.get $ticks) (i64.const 100)))

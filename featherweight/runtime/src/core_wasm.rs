@@ -278,6 +278,12 @@ impl CoreWasmEngine {
         let declared_memory = adapter::declared_memory(&manifest)?;
         adapter::admit_initial(started, self.memory.admit(declared_memory)?)?;
         let turn = Self::turn_declaration(&manifest, exports_turn)?;
+        // Decided once, at load (spec 16, *Checkpointable modules*): only a
+        // turn-driven Block can be held, so only its checkpoints are asked.
+        let checkpointable = match &turn {
+            Some(_) => checkpointable::decide(bytes),
+            None => Err("it is run-driven".to_string()),
+        };
         Ok(CoreWasmBlock {
             engine: self.clone(),
             module,
@@ -285,6 +291,8 @@ impl CoreWasmEngine {
             declared_memory,
             initial,
             turn,
+            checkpointable,
+            bytes: Arc::from(bytes),
             session: None,
         })
     }
@@ -433,6 +441,11 @@ pub struct CoreWasmBlock {
     initial: adapter::InitialMemory,
     /// A turn-driven module's declared unit and quantum (spec 16).
     turn: Option<crate::turn::TurnSpec>,
+    /// Whether its checkpoints can be taken, and if not, why (spec 16,
+    /// *Checkpointable modules*).
+    checkpointable: std::result::Result<(), String>,
+    /// The artifact's bytes, as loaded: a checkpoint names them by blob.
+    bytes: Arc<[u8]>,
     session: Option<Arc<CoreWasmSession>>,
 }
 
@@ -490,6 +503,21 @@ impl CoreWasmBlock {
     /// declares for its budget; `None` for a run-driven block.
     pub fn turn_unit(&self) -> Option<&str> {
         self.turn.as_ref().map(|turn| turn.unit.as_str())
+    }
+
+    /// Whether checkpoints of this block can be taken (spec 16,
+    /// *Checkpointable modules*): `Err` says why not. A run-driven block
+    /// never is.
+    pub fn checkpointable(&self) -> std::result::Result<(), &str> {
+        self.checkpointable
+            .as_ref()
+            .map(|_| ())
+            .map_err(String::as_str)
+    }
+
+    /// The artifact's bytes, as loaded (a checkpoint names them by blob).
+    pub(crate) fn artifact_bytes(&self) -> Arc<[u8]> {
+        self.bytes.clone()
     }
 
     /// The run's linear-memory limit. The engine's budget decides: a
@@ -792,6 +820,7 @@ fn turn_driven_elsewhere() -> RuntimeError {
     ))
 }
 
+mod checkpointable;
 mod turns;
 
 #[cfg(test)]

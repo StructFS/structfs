@@ -37,6 +37,7 @@ mod start;
 pub use config::{RuntimeConfig, StdioProvider};
 pub use instance::AssemblyInstance;
 pub(crate) use instance::{register_spawned, SpawnedChildren};
+pub(crate) use instantiate::{determinism_value, Source};
 pub use loader::{ArtifactLoader, WasmBlockDriver};
 pub use request::AssemblyRequest;
 pub use shutdown::ShutdownReport;
@@ -126,6 +127,10 @@ impl RtCtx {
 
     pub(crate) fn turnstile(&self) -> Option<&Arc<Turnstile>> {
         self.turnstile.as_ref()
+    }
+
+    pub(crate) fn determinism(&self) -> &Determinism {
+        &self.determinism
     }
 
     /// Run cleanup work that must outlive its caller — joining a failed
@@ -333,19 +338,20 @@ impl Runtime {
     /// assembly down. Each handle also serves the instance's holds and
     /// turns: `paused`, and `blocks/<b>/{turn, step}`.
     pub fn management_store(&self, base_dir: &std::path::Path) -> crate::ManagementStore {
-        crate::ManagementStore::new(
-            SpawnProtocol::store(
-                Arc::downgrade(&self.inner),
-                base_dir.to_path_buf(),
-                self.inner.ctx.handle.clone(),
-                // The host has no block namespace; grants are a spawner
-                // concept.
-                None,
-                // The host owns these handles: no assembly's shutdown covers
-                // them — release (or shut down) each one.
-                None,
-            ),
-            crate::archive::Archive::new(),
-        )
+        let archive = crate::archive::Archive::new();
+        let instances = SpawnProtocol::store(
+            Arc::downgrade(&self.inner),
+            base_dir.to_path_buf(),
+            self.inner.ctx.handle.clone(),
+            // The host has no block namespace; grants are a spawner
+            // concept.
+            None,
+            // The host owns these handles: no assembly's shutdown covers
+            // them — release (or shut down) each one.
+            None,
+        );
+        // Restores read their checkpoints, pages and blobs from it.
+        instances.protocol().set_archive(archive.clone());
+        crate::ManagementStore::new(instances, archive)
     }
 }

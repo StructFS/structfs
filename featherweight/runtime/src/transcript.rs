@@ -1111,6 +1111,8 @@ pub(crate) enum BlockTranscript {
         /// The clock advance, in nanoseconds, the next operation line
         /// carries ([`Self::record_clock`]).
         advance_ns: u64,
+        /// Operations recorded so far ([`Self::cursor`]).
+        operations: u64,
     },
     Replaying {
         /// Operation entries and repeat lines, with the class records that
@@ -1172,6 +1174,25 @@ impl BlockTranscript {
             encoder: Arc::default(),
             stamp: None,
             advance_ns: 0,
+            operations: 0,
+        }
+    }
+
+    /// The operations recorded so far (spec 12's operation count, which a
+    /// checkpoint's `cursor` holds); `None` unless recording.
+    pub(crate) fn cursor(&self) -> Option<u64> {
+        match self {
+            BlockTranscript::Recording { operations, .. } => Some(*operations),
+            _ => None,
+        }
+    }
+
+    /// The clock advance the next recorded operation line carries, not
+    /// taken (a checkpoint holds it).
+    pub(crate) fn pending_advance(&self) -> u64 {
+        match self {
+            BlockTranscript::Recording { advance_ns, .. } => *advance_ns,
+            _ => 0,
         }
     }
 
@@ -1456,6 +1477,31 @@ impl BlockTranscript {
         Ok(loaded)
     }
 
+    /// Load a transcript for a restored Block (spec 16, *Restoring*,
+    /// `replay`): its first `cursor` operations are the checkpoint's state,
+    /// so they are passed over (their class records kept, for the rest);
+    /// the rest is replayed to the transcript's end. A cursor past the end
+    /// is `conflict`.
+    pub(crate) async fn replaying_from(log: HostStore, cursor: u64) -> Result<Self, Error> {
+        let mut loaded = Self::replaying(log).await?;
+        let BlockTranscript::Replaying { entries, left, .. } = &mut loaded else {
+            unreachable!("replaying() builds Replaying");
+        };
+        let skipped = skip_prefix(entries, cursor);
+        if skipped < cursor {
+            return Err(Error::conflict(format!(
+                "cannot replay from operation {cursor}: the transcript holds only {skipped} \
+                 operations"
+            )));
+        }
+        let rest = (left.load(Ordering::SeqCst) as u64).saturating_sub(skipped);
+        left.store(
+            usize::try_from(rest).unwrap_or(usize::MAX),
+            Ordering::SeqCst,
+        );
+        Ok(loaded)
+    }
+
     /// The stamp a seek to a unit lands at, until it has landed.
     pub(crate) fn stamp_horizon(&self) -> Option<u64> {
         match self {
@@ -1596,6 +1642,40 @@ fn next_boundary(entries: &VecDeque<Line>, horizon: u64) -> u64 {
         }
     }
     ops
+}
+
+/// Drop the first `n` operations of `entries` (inside a repeat line, by
+/// advancing it), keeping the class records among them at the front: the
+/// operations after the cut are still classified by them. Answers the
+/// operations dropped (fewer than `n` when the transcript holds fewer).
+fn skip_prefix(entries: &mut VecDeque<Line>, n: u64) -> u64 {
+    let mut skipped = 0u64;
+    let mut pins = Vec::new();
+    while skipped < n {
+        match entries.front_mut() {
+            None => break,
+            Some(Line::Repeat { count, at, .. }) => {
+                let take = (*count - *at).min(n - skipped);
+                *at += take;
+                skipped += take;
+                if *at == *count {
+                    entries.pop_front();
+                }
+            }
+            Some(Line::Op(..)) => {
+                entries.pop_front();
+                skipped += 1;
+            }
+            Some(Line::Clock(_)) => {
+                entries.pop_front();
+            }
+            Some(Line::Class(_)) => pins.extend(entries.pop_front()),
+        }
+    }
+    for pin in pins.into_iter().rev() {
+        entries.push_front(pin);
+    }
+    skipped
 }
 
 /// Cut `entries` just after their `horizon`-th operation — each a repeat
@@ -1875,11 +1955,13 @@ impl BlockTranscript {
             lines,
             encoder,
             advance_ns,
+            operations,
             ..
         } = self
         else {
             return Ok(None);
         };
+        *operations += 1;
         if *advance_ns > 0 {
             if let Value::Map(map) = &mut value {
                 map.insert(ADVANCE_FIELD.to_string(), Value::Unsigned(*advance_ns));
@@ -2511,6 +2593,7 @@ mod tests {
                 consuming: None,
                 class: None,
                 expired: None,
+                readable: None,
             },
             host: true,
         };
@@ -2538,6 +2621,7 @@ mod tests {
                 consuming: None,
                 class: Some(Class::Effect),
                 expired: None,
+                readable: None,
             },
             host: true,
         };
@@ -2815,6 +2899,7 @@ mod tests {
                 consuming: None,
                 class: None,
                 expired: None,
+                readable: None,
             },
             host: true,
         };
@@ -2995,6 +3080,7 @@ mod tests {
                 consuming: None,
                 class: None,
                 expired: None,
+                readable: None,
             },
             host: true,
         };

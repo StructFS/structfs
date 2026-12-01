@@ -842,6 +842,30 @@ where
             Ok(())
         })
     }
+
+    /// A checkpoint holds the handles the block's view holds (Isotope spec
+    /// 16, `providers`).
+    fn export(&self) -> DetachedFuture<Option<Value>> {
+        let export = self.0.export();
+        Box::pin(async move {
+            let state = export.await?;
+            Ok(Some(Value::Map(std::collections::BTreeMap::from([
+                ("profile".to_string(), Value::from("structfs.network")),
+                ("state".to_string(), state),
+            ]))))
+        })
+    }
+
+    /// A restored block's view takes its handles back; they reconcile when
+    /// it goes live.
+    fn import(&self, state: &Value) -> Result<(), structfs_core_store::Error> {
+        match state.get(&structfs_core_store::path!("state")) {
+            Some(state) => self.0.import(state),
+            None => Err(structfs_core_store::Error::invalid_argument(
+                "a network provider's checkpoint state is {profile, state}",
+            )),
+        }
+    }
 }
 
 /// Parse a byte count: digits, optionally with a `K`, `M` or `G` suffix

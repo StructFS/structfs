@@ -70,6 +70,9 @@ struct Ids {
     /// Inner id → guest id, for live handles.
     guest_of: BTreeMap<u64, u64>,
     next: u64,
+    /// The request that opened each listener and socket the guest holds
+    /// live, by guest id: what a checkpoint re-binds with ([`Resume::export`]).
+    requests: BTreeMap<u64, Value>,
 }
 
 impl Ids {
@@ -86,6 +89,7 @@ impl Ids {
     }
 
     fn release(&mut self, guest: u64) {
+        self.requests.remove(&guest);
         if let Some(Slot::Live(inner)) = self.slots.remove(&guest) {
             self.guest_of.remove(&inner);
         }
@@ -441,6 +445,9 @@ impl<N: DetachedStore + Clone + Sync + 'static> Resume<N> {
                         Some(inner) => {
                             ids.slots.insert(guest, Slot::Live(inner));
                             ids.guest_of.insert(inner, guest);
+                            if let Some(request) = request {
+                                ids.requests.insert(guest, request);
+                            }
                         }
                         None => {
                             let node = gone_node(kind, request.as_ref(), seen.as_ref());
@@ -451,6 +458,107 @@ impl<N: DetachedStore + Clone + Sync + 'static> Resume<N> {
             }
             touch(&this.table, &this.gate);
         }
+    }
+
+    /// What a checkpoint holds of this view (Isotope spec 16, *What a
+    /// checkpoint holds*, `providers`): every handle the guest holds, by
+    /// collection and guest id — the request that opened it (listeners and
+    /// sockets) and its node as the guest would read it now — and the next
+    /// id of each collection. [`Resume::import`] takes it back, and
+    /// [`Resume::resume`] then reconciles it as a seek's handoff does:
+    /// connections `reset`, listeners and sockets re-bound at the ports the
+    /// guest saw or `lost`, new ids past the held ones.
+    pub fn export(&self) -> impl Future<Output = Result<Value, Error>> + Send + 'static {
+        let this = self.clone();
+        async move {
+            let mut out = BTreeMap::new();
+            let mut next = BTreeMap::new();
+            for kind in [Kind::Listener, Kind::Conn, Kind::Socket] {
+                let (held, ids_next): (Vec<(u64, Slot, Option<Value>)>, u64) = {
+                    let mut table = this.lock();
+                    let ids = table.of(kind);
+                    (
+                        ids.slots
+                            .iter()
+                            .map(|(id, slot)| (*id, slot.clone(), ids.requests.get(id).cloned()))
+                            .collect(),
+                        ids.next,
+                    )
+                };
+                let mut section = BTreeMap::new();
+                for (guest, slot, request) in held {
+                    let (request, node) = match slot {
+                        Slot::Live(inner) => {
+                            let read = N::clone(&this.inner)
+                                .read_detached(&kind.path(inner))
+                                .await?;
+                            let node =
+                                read.map(|record| record.into_value(&NoCodec)).transpose()?;
+                            (request, node)
+                        }
+                        Slot::Prior { request, node } => (request, node),
+                        Slot::Gone(node) => (request, Some(node)),
+                    };
+                    let mut entry = BTreeMap::new();
+                    if let Some(request) = request {
+                        entry.insert("request".to_string(), request);
+                    }
+                    if let Some(node) = node {
+                        entry.insert("node".to_string(), node);
+                    }
+                    section.insert(guest.to_string(), Value::Map(entry));
+                }
+                out.insert(kind.section().to_string(), Value::Map(section));
+                next.insert(
+                    kind.section().to_string(),
+                    Value::Integer(i64::try_from(ids_next).unwrap_or(i64::MAX)),
+                );
+            }
+            out.insert("next".to_string(), Value::Map(next));
+            Ok(Value::Map(out))
+        }
+    }
+
+    /// Take back what [`Resume::export`] captured, as a seek's replayed
+    /// prefix would have shown it: every handle is held by the guest and
+    /// not yet by the live world, until [`Resume::resume`] reconciles.
+    /// `InvalidArgument` when `state` is not an export's shape.
+    pub fn import(&self, state: &Value) -> Result<(), Error> {
+        let Value::Map(state) = state else {
+            return Err(Error::invalid_argument("a network state is a map"));
+        };
+        let mut table = self.lock();
+        for kind in [Kind::Listener, Kind::Conn, Kind::Socket] {
+            let name = kind.section();
+            let ids = table.of(kind);
+            if let Some(Value::Map(section)) = state.get(name) {
+                for (id, entry) in section {
+                    let id = PathComponent::id_of(id).ok_or_else(|| {
+                        Error::invalid_argument(format!("'{id}' spells no {name} id"))
+                    })?;
+                    let field = |key: &str| match entry {
+                        Value::Map(entry) => entry.get(key).cloned(),
+                        _ => None,
+                    };
+                    ids.prior(id, field("request"));
+                    if let Some(Slot::Prior { node, .. }) = ids.slots.get_mut(&id) {
+                        *node = field("node");
+                    }
+                }
+            }
+            if let Some(next) = state.get("next").and_then(|next| match next {
+                Value::Map(next) => next.get(name),
+                _ => None,
+            }) {
+                let next = match next {
+                    Value::Integer(n) => u64::try_from(*n).unwrap_or(0),
+                    Value::Unsigned(n) => *n,
+                    _ => 0,
+                };
+                ids.next = ids.next.max(next);
+            }
+        }
+        Ok(())
     }
 
     fn view(&self) -> View<N> {
@@ -642,9 +750,15 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             _ => None,
         };
         if let Some(kind) = opens {
-            let written = self.inner.write(&path, value).await?;
+            let written = self.inner.write(&path, value.clone()).await?;
             return match kind.id_of_path(&written) {
-                Some(inner) => Ok(kind.path(self.lock().of(kind).guest(inner))),
+                Some(inner) => {
+                    let mut table = self.lock();
+                    let ids = table.of(kind);
+                    let guest = ids.guest(inner);
+                    ids.requests.insert(guest, value);
+                    Ok(kind.path(guest))
+                }
                 None => Ok(written),
             };
         }
@@ -991,6 +1105,54 @@ mod tests {
         // A release counts the reset connection it forgets, too.
         crate::Release::release(&resume);
         assert_eq!(gone_closed(&resume), 2);
+    }
+
+    /// Isotope spec 16, *Restoring*: a view's export, imported into a view
+    /// of another world, reconciles as a seek's handoff does — listeners
+    /// re-bound at the ports the guest saw, connections reset, new ids past
+    /// the held ones.
+    #[tokio::test]
+    async fn an_export_imports_and_reconciles_elsewhere() {
+        let mut live = Resume::new(MemoryNetwork::new());
+        write(&mut live, "tcp/listen", port(0)).await.unwrap();
+        let local = read(&mut live, "tcp/listeners/0/local")
+            .await
+            .unwrap()
+            .unwrap();
+        let Value::String(target) = &local else {
+            panic!("a local address: {local:?}")
+        };
+        write(&mut live, "tcp/connect", to(target)).await.unwrap();
+        write(&mut live, "udp/bind", port(53)).await.unwrap();
+        let state = live.export().await.unwrap();
+        assert!(state.get(&p("listeners/0/request")).is_some(), "{state:?}");
+        assert!(state.get(&p("conns/0/node")).is_some(), "{state:?}");
+
+        let mut fork = Resume::new(MemoryNetwork::new());
+        fork.import(&state).unwrap();
+        // Held, not yet reconciled: nothing reads.
+        assert!(read(&mut fork, "tcp/listeners/0").await.unwrap().is_none());
+        fork.resume().await;
+        assert_eq!(
+            read(&mut fork, "tcp/listeners/0/local").await.unwrap(),
+            Some(local)
+        );
+        assert_eq!(
+            read(&mut fork, "tcp/conns/0/state").await.unwrap(),
+            Some(Value::from("reset"))
+        );
+        assert_eq!(
+            read(&mut fork, "udp/sockets/0/local").await.unwrap(),
+            Some(Value::from("0.0.0.0:53"))
+        );
+        let next = write(&mut fork, "tcp/connect", to("127.0.0.1:9"))
+            .await
+            .unwrap();
+        assert_eq!(next, p("tcp/conns/1"));
+        // The fork exports what it holds now, requests included.
+        let again = fork.export().await.unwrap();
+        assert!(again.get(&p("listeners/0/request")).is_some(), "{again:?}");
+        assert!(fork.import(&Value::Null).is_err());
     }
 
     #[tokio::test]

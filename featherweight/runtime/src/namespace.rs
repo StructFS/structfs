@@ -44,14 +44,29 @@ pub struct HostStore {
     /// The host vouches that `meta` and `meta/{path}` are this store's
     /// descriptors.
     pub(crate) meta_lens: bool,
+    /// Which writes through it are not effects a checkpoint lists (spec
+    /// 16, *Sinks*): a management store's writes on the writer's own
+    /// instance. Asked with the path beneath the mount, from the writing
+    /// Block's task.
+    pub(crate) sink_writes: Option<SinkWrites>,
 }
+
+/// Whether a write to a path beneath a host mount is a sink write.
+pub(crate) type SinkWrites = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 impl HostStore {
     pub(crate) fn from_inner(inner: HostInner) -> Self {
         Self {
             inner,
             meta_lens: false,
+            sink_writes: None,
         }
+    }
+
+    /// The same store, whose writes `sink` picks are no effects.
+    pub(crate) fn with_sink_writes(mut self, sink: SinkWrites) -> Self {
+        self.sink_writes = Some(sink);
+        self
     }
 
     /// Declare that this store serves a meta lens: `meta` reads as a map of
@@ -149,6 +164,25 @@ pub trait SeekResume: Send + Sync {
     /// ends — live, replayed or sought — and only for an instance made for
     /// that block. A restarted block gets the same, emptied, store.
     fn stopped(&self) {}
+
+    /// What a checkpoint holds of this mount (spec 16, *What a checkpoint
+    /// holds*, `providers`), at a boundary of a held instance: a Value the
+    /// provider defines — `{"profile": …, "state": …}` by convention — or
+    /// `None` when it keeps nothing (the default).
+    fn export(&self) -> structfs_core_store::DetachedFuture<Option<Value>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    /// A restored Block's mount takes back what [`Self::export`] captured,
+    /// before the Block's first operation; [`Self::resume`] then reconciles
+    /// it with the live world when the restored instance goes live. A
+    /// provider that keeps nothing refuses (`conflict`), the default.
+    fn import(&self, state: &Value) -> Result<(), Error> {
+        let _ = state;
+        Err(Error::conflict(
+            "this resumable mount cannot take back a checkpoint's state",
+        ))
+    }
 }
 
 /// Mount a detached provider (as [`async_host_store`]) that resumes across
@@ -450,6 +484,23 @@ impl WiringTable {
         })
     }
 
+    /// Every resumable mount by the first prefix it is wired at, once each.
+    pub(crate) fn resumable_mounts(&self) -> Vec<(Path, Arc<dyn SeekResume>)> {
+        let mut found: Vec<(Path, Arc<dyn SeekResume>)> = Vec::new();
+        for (prefix, target) in self.entries.entries() {
+            if let Target::Store(HostStore {
+                inner: HostInner::Resumable(_, resume),
+                ..
+            }) = target
+            {
+                if !found.iter().any(|(_, seen)| Arc::ptr_eq(seen, resume)) {
+                    found.push((prefix.clone(), resume.clone()));
+                }
+            }
+        }
+        found
+    }
+
     /// Every resumable mount, once each.
     fn resumes(&self) -> Vec<Arc<dyn SeekResume>> {
         let mut found: Vec<Arc<dyn SeekResume>> = Vec::new();
@@ -657,6 +708,41 @@ pub struct Namespace {
     /// The Block's `turn_stamp` at its latest import, set by the core
     /// binding (spec 16, *The stamp*).
     stamp: Arc<crate::turn::StampSlot>,
+    /// The host mounts the Block has written through since its run began
+    /// that are not resumable: a checkpoint's `effects` (spec 16, *What a
+    /// checkpoint holds*), less those every write of which went to a sink.
+    /// `None`: an effect for certain; otherwise the paths written that may
+    /// be sinks, judged by their descriptors when a checkpoint is taken
+    /// (an untranscribed run reads no meta of its own).
+    written: std::collections::BTreeMap<Path, Option<std::collections::BTreeSet<Path>>>,
+    /// A restored Block's mounts, timers and watches, taken back when it
+    /// goes live ([`Self::go_live`]).
+    restored: Option<Restored>,
+    /// A restored Block's checkpoint state, until its driver applies it.
+    plan: Option<RestoreOf>,
+}
+
+/// A restore, and one Block's state in it.
+pub(crate) type RestoreOf = (
+    Arc<crate::checkpoint::RestorePlan>,
+    Arc<crate::checkpoint::BlockPlan>,
+);
+
+/// What a restored Block takes back when it goes live (spec 16,
+/// *Restoring*, 4).
+pub(crate) struct Restored {
+    /// Each resumable mount's captured state, by its prefix.
+    pub(crate) providers: Vec<(Path, Value)>,
+    /// Its timers, watches, ids and terminal mode.
+    pub(crate) arms: crate::iso::PrefixArms,
+}
+
+/// What a checkpoint holds of a Block beyond its memory and globals.
+pub(crate) struct NamespaceCapture {
+    pub(crate) iso: Value,
+    pub(crate) cursor: Option<u64>,
+    pub(crate) providers: std::collections::BTreeMap<String, Value>,
+    pub(crate) effects: Vec<String>,
 }
 
 impl Namespace {
@@ -716,7 +802,172 @@ impl Namespace {
             prefix_arms,
             turns,
             stamp: Arc::default(),
+            written: std::collections::BTreeMap::new(),
+            restored: None,
+            plan: None,
         }
+    }
+
+    /// This Block is restored from a checkpoint: its driver applies `plan`
+    /// before its first turn.
+    pub(crate) fn set_plan(&mut self, plan: RestoreOf) {
+        self.plan = Some(plan);
+    }
+
+    /// The checkpoint state this Block is restored from, once.
+    pub(crate) fn take_plan(&mut self) -> Option<RestoreOf> {
+        self.plan.take()
+    }
+
+    /// What a checkpoint holds of this Block's namespace and `/iso`
+    /// surface, read at a boundary of its held instance; nothing changes.
+    pub(crate) async fn capture(&mut self) -> Result<NamespaceCapture, Error> {
+        let pending = self
+            .transcript
+            .as_ref()
+            .map_or(0, BlockTranscript::pending_advance);
+        let iso = self.iso.capture(pending)?;
+        let mut providers = std::collections::BTreeMap::new();
+        for (prefix, resume) in self.wiring.resumable_mounts() {
+            if let Some(state) = resume.export().await? {
+                providers.insert(prefix.to_string(), state);
+            }
+        }
+        Ok(NamespaceCapture {
+            iso,
+            cursor: self.transcript.as_ref().and_then(BlockTranscript::cursor),
+            providers,
+            effects: self.effects().await,
+        })
+    }
+
+    /// A restored Block starts from its checkpoint (spec 16, *Restoring*):
+    /// its `/iso` state, the effects it had made, and its wake set now;
+    /// its mounts and arms when it goes live.
+    pub(crate) fn restore(&mut self, block: &crate::checkpoint::BlockPlan) -> Result<(), Error> {
+        let arms = self.iso.restore(&block.iso)?;
+        for effect in &block.effects {
+            if let Ok(at) = Path::parse(effect) {
+                self.written.insert(at, None);
+            }
+        }
+        if let (Some(turns), Some(wake)) = (&self.turns, &block.wake) {
+            turns.set_wake(crate::turn::WakeSet::parse(wake).ok());
+        }
+        // Each mount takes back its state now (its ids known before the
+        // Block's first operation); it reconciles when the Block goes live.
+        let mut providers = Vec::new();
+        for (prefix, state) in &block.providers {
+            let at = Path::parse(prefix)?;
+            match self.wiring.resumable(&at) {
+                Some((resume, rest, _)) if rest.is_empty() => {
+                    resume.import(state)?;
+                    providers.push((at, state.clone()));
+                }
+                _ => {
+                    return Err(Error::conflict(format!(
+                        "the checkpoint holds the state of the resumable mount '{prefix}', \
+                         which the restored namespace does not wire"
+                    )))
+                }
+            }
+        }
+        self.restored = Some(Restored { providers, arms });
+        Ok(())
+    }
+
+    /// A restored Block goes live (spec 16, *Restoring*, 4): its resumable
+    /// mounts reconcile, then its timers and watches are armed with their
+    /// remaining spans. Once; nothing for a Block that was not restored.
+    pub(crate) async fn go_live(&mut self) {
+        let Some(restored) = self.restored.take() else {
+            return;
+        };
+        for (prefix, _) in &restored.providers {
+            if let Some((resume, _, _)) = self.wiring.resumable(prefix) {
+                if let Err(error) = resume.resume().await {
+                    tracing::warn!(block = %self.cell.name, %error, "a restored mount failed to reconcile");
+                }
+            }
+        }
+        self.iso.rearm(restored.arms);
+    }
+
+    /// Note a live write through `to` that succeeded, of determinism class
+    /// `class`: a
+    /// host mount that is not resumable and not a sink is an effect a
+    /// checkpoint lists (spec 16, *Sinks*). A sink is a write-only
+    /// `observation` path, or a write the mount says is one (a management
+    /// store's on the writer's own instance). Writes to another Block are
+    /// inside the instance, and `/iso` is captured.
+    fn note_effect(&mut self, to: &Path, class: Option<Class>) {
+        if to.is_empty() || &to[0] == "iso" {
+            return;
+        }
+        let Some(route) = self.wiring.lens_route(to) else {
+            return;
+        };
+        let Target::Store(host) = &route.target else {
+            return;
+        };
+        if matches!(host.inner, HostInner::Resumable(..)) {
+            return;
+        }
+        if host
+            .sink_writes
+            .as_ref()
+            .is_some_and(|sink| sink(&route.rest))
+        {
+            return;
+        }
+        // A write a transcript classified other than `observation` is an
+        // effect; any other may be a sink's, which its descriptor decides
+        // when a checkpoint is taken. Past a bound, the mount is taken to
+        // have been written through.
+        const CANDIDATES: usize = 64;
+        let maybe_sink = matches!(class, None | Some(Class::Observation));
+        let entry = self
+            .written
+            .entry(route.prefix.clone())
+            .or_insert_with(|| Some(std::collections::BTreeSet::new()));
+        match entry {
+            Some(paths) if maybe_sink && (paths.len() < CANDIDATES || paths.contains(to)) => {
+                paths.insert(to.clone());
+            }
+            _ => *entry = None,
+        }
+    }
+
+    /// The mounts a checkpoint lists in `effects`: every mount written
+    /// through, but those whose every write went to a sink (a write-only
+    /// `observation` path, by its descriptor).
+    async fn effects(&self) -> Vec<String> {
+        let mut effects = Vec::new();
+        for (prefix, written) in &self.written {
+            let effect = match written {
+                None => true,
+                Some(paths) => {
+                    let mut any = false;
+                    for at in paths {
+                        let sink = matches!(
+                            self.meta.describe(at).await,
+                            crate::meta::Described::Found { descriptor, .. }
+                                if descriptor.class == Some(Class::Observation)
+                                    && descriptor.readable == Some(false)
+                        );
+                        if !sink {
+                            any = true;
+                            break;
+                        }
+                    }
+                    any
+                }
+            };
+            if effect {
+                effects.push(prefix.to_string());
+            }
+        }
+        effects
     }
 
     /// The Block's turn state, when it is turn-driven.
@@ -1353,6 +1604,9 @@ impl structfs_core_store::AsyncWriter for Namespace {
                 Some(scope) => scope.run(self.write_live(to, data)).await,
                 None => self.write_live(to, data).await,
             };
+            if result.is_ok() {
+                self.note_effect(to, class);
+            }
             self.witness_observation("write", to, crate::session::write_outcome(&result))
                 .await;
             self.sim_yield().await;
@@ -1402,6 +1656,10 @@ impl structfs_core_store::AsyncWriter for Namespace {
             Some(scope) => scope.run(self.write_live(to, data)).await,
             None => self.write_live(to, data).await,
         };
+        // A write the store refused changed nothing there: no effect.
+        if result.is_ok() {
+            self.note_effect(to, class);
+        }
         // Pins an arm's watchability check learned, too.
         self.flush_pins().await?;
         self.record_passage().await?;

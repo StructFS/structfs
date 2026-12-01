@@ -133,6 +133,10 @@ pub struct IsoSurface {
     /// event (both under the table's lock), so a cancel either finds it
     /// pending or withdraws its queued event.
     timers: Arc<Mutex<HashMap<u64, Arm<SimTimer>>>>,
+    /// A live timer's span, when it was armed, how long the instance had
+    /// stood still then, and its tag: what a checkpoint holds of it (its
+    /// remaining span; spec 16, *What a checkpoint holds*).
+    timer_spans: Mutex<HashMap<u64, TimerSpan>>,
     next_timer: AtomicU64,
     watches: Arc<Mutex<BTreeMap<u64, ArmedWatch>>>,
     next_watch: AtomicU64,
@@ -275,6 +279,15 @@ impl PollWait {
             }
         }
     }
+}
+
+/// A live `iso/timers` timer, as a checkpoint reads it.
+struct TimerSpan {
+    ms: u64,
+    armed: std::time::Instant,
+    /// How long the instance had stood still when it was armed.
+    stood: std::time::Duration,
+    tag: Value,
 }
 
 /// A simulated `iso/timers` timer: its virtual instant and its tag.
@@ -676,6 +689,7 @@ impl IsoSurface {
             proc: config.proc,
             handle: config.handle,
             timers: Arc::new(Mutex::new(HashMap::new())),
+            timer_spans: Mutex::new(HashMap::new()),
             next_timer: AtomicU64::new(0),
             watches: Arc::default(),
             next_watch: AtomicU64::new(0),
@@ -1036,6 +1050,7 @@ impl IsoSurface {
                 class: crate::meta::iso_class(rel),
                 // The `/iso` surface answers every expired wait absent.
                 expired: None,
+                readable: None,
             })
     }
 
@@ -1403,7 +1418,18 @@ impl IsoSurface {
     fn start_timer(&self, id: u64, ms: u64, tag: Value, charge: crate::admission::CallCharge) {
         let cell = self.cell.clone();
         let table = self.timers.clone();
+        let span = TimerSpan {
+            ms,
+            armed: std::time::Instant::now(),
+            stood: cell.stood_still(),
+            tag: tag.clone(),
+        };
         let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let mut spans = self.timer_spans.lock().unwrap_or_else(|e| e.into_inner());
+            spans.retain(|id, _| timers.contains_key(id));
+            spans.insert(id, span);
+        }
         let task = self.handle.spawn(async move {
             // The block's clock stands still while its instance is held
             // (spec 16): a timer keeps its remaining span across a hold —
@@ -1517,6 +1543,163 @@ impl IsoSurface {
                 }
             }
         }
+    }
+}
+
+// === Checkpoints (spec 16) ===
+impl IsoSurface {
+    /// The `/iso` state a checkpoint holds of this Block (spec 16, *What a
+    /// checkpoint holds*), read at a boundary of a held instance without
+    /// changing anything: armed timers by id (`{remaining_ms, tag}`) and
+    /// watches (`{path, tag}`), the next ids, the terminal mode, the
+    /// declared interface, the clock (`{monotonic_ns}`) and the seeded
+    /// sources (`pending` ns of clock advance still on the Block's
+    /// recording counted in). A live `iso/proc` child refuses the capture
+    /// (`conflict`): it is outside the instance.
+    pub(crate) fn capture(&self, pending: u64) -> Result<Value, Error> {
+        if let Some(proc) = &self.proc {
+            if let Some(id) = proc.handle_ids().first() {
+                return Err(Error::conflict(format!(
+                    "block '{}' holds the live iso/proc child proc/outstanding/{id}, which is \
+                     outside its instance",
+                    self.cell.name
+                )));
+            }
+        }
+        let now = self.sources.peek_monotonic();
+        let timers: BTreeMap<String, Value> = {
+            let table = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+            let spans = self.timer_spans.lock().unwrap_or_else(|e| e.into_inner());
+            let stood = self.cell.stood_still();
+            table
+                .iter()
+                .filter_map(|(id, arm)| {
+                    let (remaining, tag) = match arm {
+                        Arm::Simulated { what, .. } => {
+                            let left = what.at.saturating_sub(now.unwrap_or(0)).max(0);
+                            // Whole milliseconds, rounded up: never early.
+                            (((left + 999_999) / 1_000_000) as u64, what.tag.clone())
+                        }
+                        Arm::Task(task) if !task.is_finished() => {
+                            let span = spans.get(id)?;
+                            let held = stood.saturating_sub(span.stood);
+                            let ran = span.armed.elapsed().saturating_sub(held);
+                            let left =
+                                std::time::Duration::from_millis(span.ms).saturating_sub(ran);
+                            (left.as_nanos().div_ceil(1_000_000) as u64, span.tag.clone())
+                        }
+                        Arm::Task(_) => return None,
+                    };
+                    Some((
+                        id.to_string(),
+                        Value::Map(BTreeMap::from([
+                            ("remaining_ms".to_string(), Value::Unsigned(remaining)),
+                            ("tag".to_string(), tag),
+                        ])),
+                    ))
+                })
+                .collect()
+        };
+        let watches: BTreeMap<String, Value> = self
+            .watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(_, watch)| !watch.task.is_finished())
+            .map(|(id, watch)| (id.to_string(), watch.to_value()))
+            .collect();
+        let mode = match self.holding.load(Ordering::SeqCst) {
+            true => TtyMode::Raw,
+            false => TtyMode::Cooked,
+        };
+        let monotonic = now.unwrap_or_else(|| self.cell.monotonic_nanos());
+        Ok(Value::Map(BTreeMap::from([
+            ("timers".to_string(), Value::Map(timers)),
+            ("watches".to_string(), Value::Map(watches)),
+            (
+                "next_timer".to_string(),
+                Value::Unsigned(self.next_timer.load(Ordering::SeqCst)),
+            ),
+            (
+                "next_watch".to_string(),
+                Value::Unsigned(self.next_watch.load(Ordering::SeqCst)),
+            ),
+            ("tty_mode".to_string(), Value::from(mode.as_str())),
+            (
+                "interface".to_string(),
+                self.cell.interface().unwrap_or(Value::Null),
+            ),
+            (
+                "clock".to_string(),
+                Value::Map(BTreeMap::from([(
+                    "monotonic_ns".to_string(),
+                    Value::Integer(monotonic),
+                )])),
+            ),
+            (
+                "sources".to_string(),
+                self.sources.export(pending).unwrap_or(Value::Null),
+            ),
+        ])))
+    }
+
+    /// A restored Block continues from captured `/iso` state (spec 16,
+    /// *Restoring*, 3): its sources, clock and interface now; its timers,
+    /// watches, ids and terminal mode as the [`PrefixArms`] re-armed when
+    /// it goes live.
+    pub(crate) fn restore(&self, iso: &Value) -> Result<PrefixArms, Error> {
+        let field = |key: &str| match iso {
+            Value::Map(map) => map.get(key),
+            _ => None,
+        };
+        self.sources
+            .import(field("sources").filter(|v| !v.is_null()))?;
+        if let Some(Value::Map(clock)) = field("clock") {
+            if let Some(Value::Integer(ns)) = clock.get("monotonic_ns") {
+                // Live time continues from the captured instant (virtual
+                // time from the captured tick count).
+                if self.sources.peek_monotonic().is_none() {
+                    self.cell.continue_monotonic_from(*ns);
+                }
+            }
+        }
+        if let Some(interface) = field("interface").filter(|v| !v.is_null()) {
+            self.cell.set_interface(interface.clone());
+        }
+        let number = |value: Option<&Value>| match value {
+            Some(Value::Unsigned(n)) => Some(*n),
+            Some(Value::Integer(n)) if *n >= 0 => Some(*n as u64),
+            _ => None,
+        };
+        let mut arms = PrefixArms::default();
+        if let Some(Value::Map(timers)) = field("timers") {
+            for (id, timer) in timers {
+                let (Some(id), Some(ms)) = (
+                    structfs_core_store::PathComponent::id_of(id),
+                    number(timer.get(&path!("remaining_ms"))),
+                ) else {
+                    continue;
+                };
+                let tag = timer.get(&path!("tag")).cloned().unwrap_or(Value::Null);
+                arms.timers.insert(id, (ms, tag));
+            }
+        }
+        if let Some(Value::Map(watches)) = field("watches") {
+            for (id, watch) in watches {
+                let Some(id) = structfs_core_store::PathComponent::id_of(id) else {
+                    continue;
+                };
+                if let Ok(request) = watch_request(watch) {
+                    arms.watches.insert(id, request);
+                }
+            }
+        }
+        arms.next_timer = number(field("next_timer")).unwrap_or(0);
+        arms.next_watch = number(field("next_watch")).unwrap_or(0);
+        arms.console_mode = field("tty_mode")
+            .and_then(|mode| TtyMode::from_value(mode).ok())
+            .filter(|mode| *mode == TtyMode::Raw);
+        Ok(arms)
     }
 }
 

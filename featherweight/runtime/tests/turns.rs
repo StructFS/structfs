@@ -2423,9 +2423,9 @@ fn prober(turns: &[(&[Step], i32)]) -> String {
   (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
   (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 2)
-  (global $n (mut i32) (i32.const 0))
-  (global $k (mut i32) (i32.const 0))
-  (global $bump (mut i32) (i32.const 65536))
+  (global $n (export "n") (mut i32) (i32.const 0))
+  (global $k (export "k") (mut i32) (i32.const 0))
+  (global $bump (export "bump") (mut i32) (i32.const 65536))
   (data (i32.const 30000) "\22")
 {data}
   (func (export "block_alloc") (param $len i32) (result i32)
@@ -3865,6 +3865,71 @@ async fn an_instance_never_holds_itself_from_inside_a_turn() {
         wokes[2],
         (Some(Value::Integer(1)), Some(Value::from("step")))
     );
+}
+
+/// Spec 16 test 25 (the checkpoint half): a Block wired its own
+/// instance's management store writes `<inst>/checkpoints {}` from inside
+/// a turn. The write answers at once with a pending checkpoint, which a
+/// restore refuses (`conflict`) while it is pending; the checkpoint is
+/// taken at the next instance-wide boundary, when the caller's turn has
+/// returned, and its `effects` do not list the management mount.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_instance_checkpoints_itself_from_inside_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let stdio = ScriptedStdio::interactive();
+    let runtime = runtime_with(config(), stdio.clone());
+    let mgmt = runtime.management_store(dir.path());
+    let mut mgmt = mgmt
+        .clone()
+        .with_imports(HashMap::from([("manage".to_string(), mgmt.host_store())]));
+    let take = "services/manage/instances/self/checkpoints";
+    let wat = prober(&[
+        (
+            &[
+                Step::Write(take, "{}"),
+                Step::Write(
+                    "services/manage/instances",
+                    r#"{"from":{"path":"checkpoints/0"}}"#,
+                ),
+            ],
+            0,
+        ),
+        (&[], 2),
+    ]);
+    let started = std::time::Instant::now();
+    spawn(
+        &mut mgmt,
+        dir.path(),
+        &[("c", &wat, &[])],
+        &["c:/services/manage -> $manage"],
+        &["manage"],
+    )
+    .await;
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        mgmt.read_detached(&at("instances/outstanding/0/wait")),
+    )
+    .await
+    .expect("the block finished")
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        field(status.as_value().unwrap(), "state"),
+        Some(Value::from("stopped"))
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // The checkpoint answered `ok` at once (`K`); the restore of it, while
+    // it was pending, `conflict` (`H`).
+    assert_eq!(stdio.output(), "KH");
+    let value = get(&mut mgmt, "checkpoints/0").await.unwrap();
+    let Some(Value::Map(blocks)) = field(&value, "blocks") else {
+        panic!("not a checkpoint: {value:?}")
+    };
+    let entry = &blocks["held/c"];
+    assert_eq!(field(entry, "status"), Some(Value::from("running")));
+    assert_eq!(field(entry, "turns"), Some(Value::Unsigned(1)));
+    assert_eq!(field(entry, "effects"), Some(Value::Array(Vec::new())));
+    release(&mut mgmt).await;
 }
 
 /// A sync view of the management store, for the conformance walk.

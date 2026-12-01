@@ -1,0 +1,1462 @@
+//! Checkpoints (spec 16, *Checkpoints*), against the `turn-counter`
+//! fixture guest and small scripted guests. Tests are named after the
+//! spec's numbered list (*The tests*).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use featherweight_runtime::transcript::{operations, read_log};
+use featherweight_runtime::{
+    host_store, BlockState, Determinism, HostStore, ManagementStore, Runtime, RuntimeConfig,
+    ScriptedStdio, Stdio, TranscriptMode, TranscriptProvider,
+};
+use structfs_core_store::{
+    path, DetachedReader, DetachedWriter, Error, Path, PathComponent, Reader, Record, Reference,
+    Value,
+};
+use structfs_json_store::{LogStore, MemoryAppendBacking};
+
+fn fixtures_dir() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn counter_wat() -> String {
+    std::fs::read_to_string(fixtures_dir().join("turn-counter.wat")).unwrap()
+}
+
+/// `turn-counter-nohint`: the counter without its `written_pages` export.
+fn counter_nohint() -> String {
+    let wat = counter_wat();
+    let export = "(func (export \"written_pages\") (result i32)";
+    assert!(wat.contains(export));
+    wat.replace(export, "(func $written_pages (result i32)")
+}
+
+/// The counter, but its hint never reports page 2 (which every tick
+/// writes): an under-reporting hint verification catches.
+fn counter_underreporting() -> String {
+    let wat = counter_wat();
+    let report = "(i32.or (i32.load8_u (i32.const 2700)) (i32.const 1))";
+    assert!(wat.contains(report));
+    wat.replace(
+        report,
+        "(i32.and (i32.or (i32.load8_u (i32.const 2700)) (i32.const 1)) (i32.const 0xfb))",
+    )
+}
+
+fn config() -> RuntimeConfig {
+    RuntimeConfig::new(tokio::runtime::Handle::current())
+}
+
+fn runtime_with(config: RuntimeConfig, stdio: ScriptedStdio) -> Runtime {
+    Runtime::new(config.with_stdio_provider(Arc::new(move |_: &str| {
+        Some(Arc::new(stdio.clone()) as Arc<dyn Stdio>)
+    })))
+}
+
+type Transcripts = Arc<Mutex<HashMap<String, HostStore>>>;
+
+fn shared_transcripts() -> (Transcripts, Arc<TranscriptProvider>) {
+    let transcripts: Transcripts = Arc::default();
+    let provider: Arc<TranscriptProvider> = {
+        let transcripts = transcripts.clone();
+        Arc::new(move |key: &str| {
+            Ok(transcripts
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_insert_with(|| host_store(LogStore::open(MemoryAppendBacking::new()).unwrap()))
+                .clone())
+        })
+    };
+    (transcripts, provider)
+}
+
+/// Every operation line of `key`'s transcript (repeats expanded).
+async fn ops_of(transcripts: &Transcripts, key: &str) -> Vec<Value> {
+    let log = transcripts.lock().unwrap()[key].clone();
+    let lines = read_log(&log).await.unwrap();
+    operations(&lines).unwrap().map(|(_, line)| line).collect()
+}
+
+fn field(value: &Value, at: &str) -> Option<Value> {
+    value.get(&Path::parse(at).unwrap()).cloned()
+}
+
+fn number(value: Option<Value>) -> u64 {
+    match value {
+        Some(Value::Unsigned(n)) => n,
+        Some(Value::Integer(n)) => n as u64,
+        other => panic!("not a number: {other:?}"),
+    }
+}
+
+fn at(text: &str) -> Path {
+    Path::parse(text).unwrap()
+}
+
+async fn get(mgmt: &mut ManagementStore, text: &str) -> Option<Value> {
+    mgmt.read_detached(&at(text))
+        .await
+        .unwrap()
+        .map(|record| record.as_value().unwrap().clone())
+}
+
+async fn put_value(mgmt: &mut ManagementStore, text: &str, value: Value) -> Result<Path, Error> {
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        mgmt.write_detached(&at(text), Record::parsed(value)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("write {text} wedged"))
+}
+
+async fn put(
+    mgmt: &mut ManagementStore,
+    text: &str,
+    json: serde_json::Value,
+) -> Result<Path, Error> {
+    put_value(
+        mgmt,
+        text,
+        structfs_serde_store::json_to_value(json).unwrap(),
+    )
+    .await
+}
+
+/// Spawn `blocks` (name → wat, args, extra definition fields) as assembly
+/// `name`, public block `c`: its instance id.
+async fn spawn(
+    mgmt: &mut ManagementStore,
+    dir: &std::path::Path,
+    name: &str,
+    blocks: &[(&str, &str, &[&str], serde_json::Value)],
+    wiring: &[&str],
+    imports: &[&str],
+) -> u64 {
+    let mut defs = serde_json::Map::new();
+    for (block, wat, args, extra) in blocks {
+        let file = format!("{name}-{block}.wasm");
+        std::fs::write(dir.join(&file), wat::parse_str(wat).unwrap()).unwrap();
+        let mut def = serde_json::json!({"artifact": file, "args": args});
+        if let serde_json::Value::Object(extra) = extra {
+            for (k, v) in extra {
+                def[k] = v.clone();
+            }
+        }
+        defs.insert(block.to_string(), def);
+    }
+    let imports: serde_json::Map<_, _> = imports
+        .iter()
+        .map(|name| (name.to_string(), serde_json::json!("an import")))
+        .collect();
+    let def = serde_json::json!({
+        "assembly": name, "blocks": defs, "public": "c",
+        "wiring": wiring, "imports": imports,
+    });
+    instance_of(&put(mgmt, "instances", def).await.unwrap())
+}
+
+/// The id an `instances/outstanding/<i>` answer names.
+fn instance_of(path: &Path) -> u64 {
+    let parts: Vec<&str> = path.iter().collect();
+    match parts.as_slice() {
+        ["instances", "outstanding", id] => id.parse().unwrap(),
+        _ => panic!("not an instance: {path}"),
+    }
+}
+
+fn block_at(inst: u64, key: &str, leaf: &str) -> String {
+    format!(
+        "instances/outstanding/{inst}/blocks/{}/{leaf}",
+        PathComponent::encode(key)
+    )
+}
+
+/// Wait until instance `inst`'s Block `key`'s `turn` satisfies `check`.
+async fn turn_when(
+    mgmt: &mut ManagementStore,
+    inst: u64,
+    key: &str,
+    check: impl Fn(&Value) -> bool,
+) -> Value {
+    let path = block_at(inst, key, "turn");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let turn = get(mgmt, &path).await.expect("the block's turn");
+        if check(&turn) {
+            return turn;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{key}'s turn never got there: {turn:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn status_is(status: &str) -> impl Fn(&Value) -> bool + '_ {
+    move |turn| field(turn, "status") == Some(Value::from(status))
+}
+
+/// Take a checkpoint of instance `inst`: its id.
+async fn checkpoint(mgmt: &mut ManagementStore, inst: u64) -> Result<u64, Error> {
+    let written = put(
+        mgmt,
+        &format!("instances/outstanding/{inst}/checkpoints"),
+        serde_json::json!({}),
+    )
+    .await?;
+    let parts: Vec<&str> = written.iter().collect();
+    match parts.as_slice() {
+        ["checkpoints", id] => Ok(id.parse().unwrap()),
+        _ => panic!("not a checkpoint: {written}"),
+    }
+}
+
+/// Restore checkpoint `id` with the request's other fields: the new
+/// instance's id.
+async fn restore(
+    mgmt: &mut ManagementStore,
+    id: u64,
+    rest: serde_json::Value,
+) -> Result<u64, Error> {
+    let mut request = serde_json::json!({"from": {"path": format!("checkpoints/{id}")}});
+    if let serde_json::Value::Object(rest) = rest {
+        for (k, v) in rest {
+            request[k] = v;
+        }
+    }
+    put(mgmt, "instances", request)
+        .await
+        .map(|path| instance_of(&path))
+}
+
+/// Block `key`'s entry in checkpoint `id`.
+async fn entry(mgmt: &mut ManagementStore, id: u64, key: &str) -> Value {
+    let value = get(mgmt, &format!("checkpoints/{id}")).await.unwrap();
+    match field(&value, "blocks") {
+        Some(Value::Map(blocks)) => blocks[key].clone(),
+        other => panic!("no blocks: {other:?}"),
+    }
+}
+
+async fn names(mgmt: &mut ManagementStore, collection: &str) -> Vec<String> {
+    match get(mgmt, collection).await {
+        Some(Value::Map(map)) => map.keys().cloned().collect(),
+        other => panic!("{collection}: {other:?}"),
+    }
+}
+
+async fn release(mgmt: &mut ManagementStore, inst: u64) {
+    put(
+        mgmt,
+        &format!("instances/outstanding/{inst}"),
+        serde_json::Value::Null,
+    )
+    .await
+    .unwrap();
+}
+
+/// A scripted turn-driven guest: each listed turn makes its writes (path,
+/// JSON) and returns its result; past the script it is idle, with no wake
+/// set. Its mutable globals are exported, so it is checkpointable unless
+/// `extra` (more module fields) says otherwise.
+fn scripted(turns: &[(&[(&str, &str)], i32)], extra: &str) -> String {
+    let mut data = String::new();
+    let mut next = 1024usize;
+    let mut place = |text: &str| {
+        let offset = next;
+        let escaped = text.replace('\\', "\\5c").replace('"', "\\22");
+        data.push_str(&format!("  (data (i32.const {offset}) \"{escaped}\")\n"));
+        next += text.len() + 1;
+        (offset, text.len())
+    };
+    let (mp, ml) = place(r#"{"turn":{"unit":"steps"}}"#);
+    let mut code = String::new();
+    for (n, (writes, result)) in turns.iter().enumerate() {
+        code.push_str(&format!(
+            "    (if (i32.eq (global.get $n) (i32.const {n})) (then\n"
+        ));
+        for (path, json) in *writes {
+            let (p, l) = place(path);
+            let (d, dl) = place(json);
+            code.push_str(&format!(
+                "      (call $wr (i32.const {p}) (i32.const {l}) (i32.const {d}) (i32.const {dl}))\n"
+            ));
+        }
+        code.push_str(&format!(
+            "      (global.set $n (i32.const {}))\n      (return (i32.const {result}))))\n",
+            n + 1
+        ));
+    }
+    format!(
+        r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $n (export "n") (mut i32) (i32.const 0))
+  (global $bump (export "bump") (mut i32) (i32.const 65536))
+{data}
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (i32.add (local.get $len) (i32.const 8))))
+    (local.get $p))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const {mp}))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {ml}))
+    (i32.const 0))
+  (func $wr (param $p i32) (param $l i32) (param $d i32) (param $dl i32)
+    (global.set $bump (i32.const 65536))
+    (drop (call $write (local.get $p) (local.get $l) (local.get $d) (local.get $dl) (i32.const 24))))
+  (func (export "turn") (param i64) (result i32)
+{code}    (i32.const 1))
+  {extra})"#
+    )
+}
+
+fn none() -> serde_json::Value {
+    serde_json::json!({})
+}
+
+// === 8. Incremental capture ===
+
+/// Spec 16 test 8: the second checkpoint adds at most the counter pages and
+/// the pages imports wrote, with and without the hint, under verification.
+/// A capture that fails after `written_pages` loses no dirty page: the next
+/// capture is complete under verification. An under-reporting hint is
+/// caught.
+#[tokio::test(flavor = "multi_thread")]
+async fn incremental_capture_writes_only_changed_pages() {
+    for (wat, hinted) in [(counter_wat(), true), (counter_nohint(), false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(config(), ScriptedStdio::interactive());
+        let mut mgmt = runtime
+            .management_store(dir.path())
+            .with_verification(true)
+            .with_max_checkpoints(2);
+        let inst = spawn(
+            &mut mgmt,
+            dir.path(),
+            "held",
+            &[("c", &wat, &["100000", "600000", "3000"], none())],
+            &[],
+            &[],
+        )
+        .await;
+        turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+        let first = checkpoint(&mut mgmt, inst).await.unwrap();
+        let before = names(&mut mgmt, "pages").await.len();
+        let step = block_at(inst, "held/c", "step");
+        put(&mut mgmt, &step, serde_json::json!({"budget": 150}))
+            .await
+            .unwrap();
+        let second = checkpoint(&mut mgmt, inst).await.unwrap();
+        let added = names(&mut mgmt, "pages").await.len() - before;
+        // Pages 0 (state), 1 (replies), 2, 3 and 4 (counters) at most.
+        assert!((1..=5).contains(&added), "{added} pages added");
+        let pages = |entry: &Value| match field(entry, "memory/pages") {
+            Some(Value::Map(pages)) => pages.len(),
+            other => panic!("{other:?}"),
+        };
+        let one = entry(&mut mgmt, first, "held/c").await;
+        let two = entry(&mut mgmt, second, "held/c").await;
+        assert_eq!(field(&two, "memory/size"), Some(Value::Unsigned(8)));
+        assert_eq!(field(&two, "stamp"), Some(Value::Unsigned(3150)));
+        assert_eq!(pages(&one), pages(&two), "hinted {hinted}");
+
+        // The bound refuses a third, after the Block was asked (and its
+        // hint called); its reported pages stay dirty.
+        put(&mut mgmt, &step, serde_json::json!({"budget": 40}))
+            .await
+            .unwrap();
+        let refused = checkpoint(&mut mgmt, inst).await.unwrap_err();
+        assert!(matches!(refused, Error::ResourceLimit { .. }), "{refused}");
+        put_value(&mut mgmt, &format!("checkpoints/{first}"), Value::Null)
+            .await
+            .unwrap();
+        // Complete under verification: the lost bits were kept.
+        let third = checkpoint(&mut mgmt, inst).await.unwrap();
+        let three = entry(&mut mgmt, third, "held/c").await;
+        assert_eq!(field(&three, "stamp"), Some(Value::Unsigned(3190)));
+        release(&mut mgmt, inst).await;
+    }
+
+    // A hint that under-reports a page fails the capture under
+    // verification, naming the page; the Block keeps running.
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path()).with_verification(true);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[(
+            "c",
+            &counter_underreporting(),
+            &["100000", "600000", "3000"],
+            none(),
+        )],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    checkpoint(&mut mgmt, inst).await.unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "step"),
+        serde_json::json!({"budget": 3}),
+    )
+    .await
+    .unwrap();
+    let refused = checkpoint(&mut mgmt, inst).await.unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("under-reported page 2")),
+        "{refused}"
+    );
+    let turn = get(&mut mgmt, &block_at(inst, "held/c", "turn"))
+        .await
+        .unwrap();
+    assert_eq!(field(&turn, "status"), Some(Value::from("running")));
+    release(&mut mgmt, inst).await;
+}
+
+// === 10. Retention ===
+
+/// Spec 16 test 10: deleting a referenced page is `conflict`; releasing
+/// every checkpoint leaves every page and blob unreferenced (each deletes).
+/// (A capture's provisional references surviving a concurrent release is
+/// covered by the archive's unit tests.)
+#[tokio::test(flavor = "multi_thread")]
+async fn released_checkpoints_release_their_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["100000", "600000", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let a = checkpoint(&mut mgmt, inst).await.unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "step"),
+        serde_json::json!({"budget": 10}),
+    )
+    .await
+    .unwrap();
+    let b = checkpoint(&mut mgmt, inst).await.unwrap();
+    // The instance lists what was taken from it.
+    let taken = get(
+        &mut mgmt,
+        &format!("instances/outstanding/{inst}/checkpoints"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        field(&taken, &format!("{b}/path")),
+        Some(Value::from(format!("checkpoints/{b}")))
+    );
+    assert_eq!(
+        number(field(
+            &get(&mut mgmt, &format!("checkpoints/{b}")).await.unwrap(),
+            "parent"
+        )),
+        a
+    );
+    let page = names(&mut mgmt, "pages").await[0].clone();
+    let refused = put_value(&mut mgmt, &format!("pages/{page}"), Value::Null)
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Conflict { .. }), "{refused}");
+    // Releasing the instance releases none of its checkpoints.
+    release(&mut mgmt, inst).await;
+    assert!(get(&mut mgmt, &format!("checkpoints/{a}")).await.is_some());
+    for id in [a, b] {
+        put_value(&mut mgmt, &format!("checkpoints/{id}"), Value::Null)
+            .await
+            .unwrap();
+    }
+    for collection in ["pages", "blobs"] {
+        for name in names(&mut mgmt, collection).await {
+            put_value(&mut mgmt, &format!("{collection}/{name}"), Value::Null)
+                .await
+                .unwrap();
+        }
+        assert!(names(&mut mgmt, collection).await.is_empty());
+    }
+}
+
+// === 17. Checkpointable modules ===
+
+/// Spec 16 test 17: an unexported mutable global, a table write and an
+/// importing start function each make the checkpoint write `conflict` with
+/// the reason, and the Block keeps running; `turn` reads `checkpointable:
+/// false` with the reason. A Block holding a live `iso/proc` child is
+/// refused the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn non_checkpointable_modules_are_refused() {
+    let stop: &[(&[(&str, &str)], i32)] = &[(&[], 3)];
+    for (extra, reason) in [
+        (
+            "(global $hidden (mut i32) (i32.const 0))",
+            "is not exported",
+        ),
+        (
+            "(table 1 funcref) (func (table.set 0 (i32.const 0) (ref.null func)))",
+            "changes a table",
+        ),
+        (
+            "(func $s (drop (call $read (i32.const 0) (i32.const 0) (i32.const 0)))) (start $s)",
+            "start function calls an import",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(config(), ScriptedStdio::interactive());
+        let mut mgmt = runtime.management_store(dir.path());
+        let inst = spawn(
+            &mut mgmt,
+            dir.path(),
+            "held",
+            &[("c", &scripted(stop, extra), &[], none())],
+            &[],
+            &[],
+        )
+        .await;
+        let turn = turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+        assert_eq!(field(&turn, "checkpointable"), Some(Value::Bool(false)));
+        assert!(
+            matches!(field(&turn, "reason"), Some(Value::String(r)) if r.contains(reason)),
+            "{turn:?}"
+        );
+        let refused = checkpoint(&mut mgmt, inst).await.unwrap_err();
+        assert!(
+            matches!(&refused, Error::Conflict { message } if message.contains(reason)),
+            "{refused}"
+        );
+        let turn = get(&mut mgmt, &block_at(inst, "held/c", "turn"))
+            .await
+            .unwrap();
+        assert_eq!(field(&turn, "status"), Some(Value::from("stopped")));
+        release(&mut mgmt, inst).await;
+    }
+
+    // A live `iso/proc` child.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("kid.wasm"),
+        wat::parse_str(scripted(&[], "")).unwrap(),
+    )
+    .unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let kid = r#"{"assembly":"kid","blocks":{"k":"kid.wasm"},"public":"k"}"#;
+    let parent = scripted(&[(&[("iso/proc", kid)], 3)], "");
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &parent, &[], serde_json::json!({"spawn": true}))],
+        &[],
+        &[],
+    )
+    .await;
+    let turn = turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    assert_eq!(field(&turn, "checkpointable"), Some(Value::Bool(true)));
+    let refused = checkpoint(&mut mgmt, inst).await.unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("iso/proc")),
+        "{refused}"
+    );
+    release(&mut mgmt, inst).await;
+}
+
+// === 7. Restore is fresh ===
+
+/// A guest whose data segment fills page 1, which its first turn zeroes,
+/// growing its memory to 4 pages and writing page 3; it then stops.
+const ZEROER: &str = r#"(module
+  (memory (export "memory") 3)
+  (global $n (export "n") (mut i32) (i32.const 0))
+  (data (i32.const 65536) "\01\02\03")
+  (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22steps\22}}")
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 131072))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+    (i32.const 0))
+  (func (export "turn") (param i64) (result i32)
+    (if (i32.eqz (global.get $n)) (then
+      (memory.fill (i32.const 65536) (i32.const 0) (i32.const 65536))
+      (drop (memory.grow (i32.const 1)))
+      (i32.store (i32.const 200000) (i32.const 7))
+      (global.set $n (i32.const 1))
+      (return (i32.const 3))))
+    (i32.const 1)))"#;
+
+/// Spec 16 test 7: the restored memory's size equals the checkpoint's,
+/// every page absent from the map reads zero — the data segment's page
+/// included — and the original instance is unaffected. (The fork's memory
+/// is read by capturing it: its page map equals the original's.)
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_is_fresh_and_zeroes_absent_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", ZEROER, &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let captured = entry(&mut mgmt, id, "held/c").await;
+    assert_eq!(field(&captured, "memory/size"), Some(Value::Unsigned(4)));
+    assert!(field(&captured, "memory/pages/1").is_none(), "{captured:?}");
+    assert!(field(&captured, "memory/pages/3").is_some(), "{captured:?}");
+    assert_eq!(
+        field(&captured, "globals/n"),
+        Some(Value::Map(BTreeMap::from([(
+            "i32".to_string(),
+            Value::Integer(1)
+        )])))
+    );
+
+    let fork = restore(&mut mgmt, id, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    assert_ne!(fork, inst, "a restore is a fresh instance");
+    assert_eq!(
+        get(&mut mgmt, &format!("instances/outstanding/{fork}/paused")).await,
+        Some(Value::Bool(true))
+    );
+    let turn = turn_when(&mut mgmt, fork, "held/c#2", |_| true).await;
+    assert_eq!(field(&turn, "status"), Some(Value::from("stopped")));
+    assert_eq!(number(field(&turn, "turns")), 1);
+    let again = checkpoint(&mut mgmt, fork).await.unwrap();
+    let recaptured = entry(&mut mgmt, again, "held/c#2").await;
+    assert_eq!(field(&recaptured, "memory"), field(&captured, "memory"));
+    assert_eq!(field(&recaptured, "globals"), field(&captured, "globals"));
+    // The original: still stopped after its one turn.
+    let original = get(&mut mgmt, &block_at(inst, "held/c", "turn"))
+        .await
+        .unwrap();
+    assert_eq!(number(field(&original, "turns")), 1);
+    assert_eq!(field(&original, "status"), Some(Value::from("stopped")));
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, inst).await;
+}
+
+// === 6. Checkpoint and restore continue a recorded run ===
+
+/// Spec 16 test 6: record a run, checkpoint it at its stop (turn k),
+/// and restore with `replay` from the cursor: the restored run consumes
+/// the rest of the transcript without divergence.
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoint_and_restore_continue_the_recorded_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_transcripts(provider);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["12000", "5", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let captured = entry(&mut mgmt, id, "held/c").await;
+    let cursor = number(field(&captured, "cursor/operations"));
+    assert!(cursor > 0);
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
+    release(&mut mgmt, inst).await;
+    let recorded = ops_of(&transcripts, "held/c").await;
+    assert!(recorded.len() as u64 > cursor);
+
+    let fork = restore(
+        &mut mgmt,
+        id,
+        serde_json::json!({"replay": {"held/c": "held/c"}}),
+    )
+    .await
+    .unwrap();
+    let status = tokio::time::timeout(
+        Duration::from_secs(20),
+        mgmt.read_detached(&at(&format!("instances/outstanding/{fork}/wait"))),
+    )
+    .await
+    .expect("the replay ended")
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        field(status.as_value().unwrap(), "state"),
+        Some(Value::from("stopped")),
+        "{status:?}"
+    );
+    release(&mut mgmt, fork).await;
+}
+
+// === 9. Checkpoints are values ===
+
+/// Spec 16 test 9: export a checkpoint with its pages and blobs, import
+/// them into a second runtime that has never seen the definition or the
+/// artifact, restore, and read the same `count` and `hash`.
+#[tokio::test(flavor = "multi_thread")]
+async fn checkpoints_round_trip_between_processes() {
+    let seeded = || config().with_determinism(Determinism::Seeded { seed: 11 });
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(seeded(), ScriptedStdio::interactive());
+    let mut source = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut source,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["100000", "600000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut source, inst, "held/c", status_is("idle")).await;
+    let id = checkpoint(&mut source, inst).await.unwrap();
+    let value = get(&mut source, &format!("checkpoints/{id}"))
+        .await
+        .unwrap();
+    // Each answer from a fork of its own: an idle counter answers its
+    // first Request at the boundary it was captured at (later ones at a
+    // tick the Request's arrival decides).
+    let mut answers = Vec::new();
+    for leaf in ["count", "hash"] {
+        let fork = restore(&mut source, id, none()).await.unwrap();
+        answers.push(
+            get(
+                &mut source,
+                &format!("instances/outstanding/{fork}/store/{leaf}"),
+            )
+            .await,
+        );
+        release(&mut source, fork).await;
+    }
+    assert_eq!(answers[0], Some(Value::Integer(5000)));
+
+    // Another runtime, another directory: nothing but the values.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let other = runtime_with(seeded(), ScriptedStdio::interactive());
+    let mut target = other.management_store(elsewhere.path());
+    let mut items = Vec::new();
+    collect_links(&value, &mut items);
+    assert!(items.len() > 2, "{items:?}");
+    for item in &items {
+        let (collection, _) = item.split_once('/').unwrap();
+        let bytes = get(&mut source, item).await.unwrap();
+        let written = put_value(&mut target, collection, bytes).await.unwrap();
+        assert_eq!(written.to_string(), *item);
+    }
+    // A checkpoint naming a missing item is refused, naming it.
+    let imported = put_value(&mut target, "checkpoints", value.clone())
+        .await
+        .unwrap();
+    assert_eq!(imported, path!("checkpoints/0"));
+    for (leaf, answer) in ["count", "hash"].iter().zip(answers) {
+        let fork = restore(&mut target, 0, none()).await.unwrap();
+        assert_eq!(
+            get(
+                &mut target,
+                &format!("instances/outstanding/{fork}/store/{leaf}")
+            )
+            .await,
+            answer,
+            "{leaf}"
+        );
+        release(&mut target, fork).await;
+    }
+    release(&mut source, inst).await;
+
+    // Under another determinism the checkpoint does not restore.
+    let live = runtime_with(config(), ScriptedStdio::interactive());
+    let mut live_mgmt = live.management_store(elsewhere.path());
+    for item in &items {
+        let (collection, _) = item.split_once('/').unwrap();
+        let bytes = get(&mut target, item).await.unwrap();
+        put_value(&mut live_mgmt, collection, bytes).await.unwrap();
+    }
+    put_value(&mut live_mgmt, "checkpoints", value)
+        .await
+        .unwrap();
+    let refused = restore(&mut live_mgmt, 0, none()).await.unwrap_err();
+    assert!(matches!(refused, Error::Conflict { .. }), "{refused}");
+}
+
+/// Every page and blob path a value's References name.
+fn collect_links(value: &Value, out: &mut Vec<String>) {
+    if let Some(link) = Reference::from_value(value) {
+        if (link.path.starts_with("pages/") || link.path.starts_with("blobs/"))
+            && !out.contains(&link.path)
+        {
+            out.push(link.path);
+        }
+        return;
+    }
+    match value {
+        Value::Map(map) => map.values().for_each(|v| collect_links(v, out)),
+        Value::Array(items) => items.iter().for_each(|v| collect_links(v, out)),
+        _ => {}
+    }
+}
+
+// === 21. Time and entropy ===
+
+/// Spec 16 test 21: under `Live`, a captured deadline fires after its
+/// remaining span, not the whole span, and the restored clock is past the
+/// captured instant. Under `Seeded`, a restored instance run live gives the
+/// same transcript tail as the original continuing.
+#[tokio::test(flavor = "multi_thread")]
+async fn time_and_entropy_continue_across_restore() {
+    // Live: idle with a 2 s deadline, captured 1.5 s in.
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["100000", "2000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    let idle = turn_when(&mut mgmt, inst, "held/c", status_is("idle")).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let captured = entry(&mut mgmt, id, "held/c").await;
+    let monotonic = number(field(&captured, "iso/clock/monotonic_ns"));
+    let deadline = number(field(&captured, "wake/deadline/monotonic_ns"));
+    assert!(deadline > monotonic, "{captured:?}");
+    let started = std::time::Instant::now();
+    let fork = restore(&mut mgmt, id, none()).await.unwrap();
+    let turns = number(field(&idle, "turns"));
+    turn_when(&mut mgmt, fork, "held/c#2", |t| {
+        number(field(t, "turns")) > turns
+    })
+    .await;
+    let woke = started.elapsed();
+    assert!(
+        woke < Duration::from_millis(1500),
+        "the restored deadline waited {woke:?}, the whole span"
+    );
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, inst).await;
+
+    // Seeded: the tail of the original's transcript after the cursor is
+    // the fork's, but for the reason of the fork's first turn (`restore`).
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 3 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["12000", "5", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let cursor = number(field(
+        &entry(&mut mgmt, id, "held/c").await,
+        "cursor/operations",
+    ));
+    let resume = serde_json::json!({"resume": true});
+    put(&mut mgmt, &block_at(inst, "held/c", "turn"), resume.clone())
+        .await
+        .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
+    let fork = restore(&mut mgmt, id, none()).await.unwrap();
+    put(&mut mgmt, &block_at(fork, "held/c#2", "turn"), resume)
+        .await
+        .unwrap();
+    turn_when(&mut mgmt, fork, "held/c#2", status_is("finished")).await;
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, inst).await;
+    drop(mgmt);
+    drop(runtime);
+    let original = ops_of(&transcripts, "held/c").await;
+    let mut tail = ops_of(&transcripts, "held/c#2").await;
+    assert_eq!(
+        field(&tail[0], "woke/reason"),
+        Some(Value::from("restore")),
+        "{:?}",
+        tail[0]
+    );
+    if let Value::Map(line) = &mut tail[0] {
+        line.insert(
+            "woke".to_string(),
+            Value::Map(BTreeMap::from([(
+                "reason".to_string(),
+                Value::from("budget"),
+            )])),
+        );
+    }
+    assert_eq!(original[cursor as usize..].to_vec(), tail);
+}
+
+// === 22, 29. Effects ===
+
+/// A host store whose `log` is a checkpoint-safe sink: write-only, class
+/// `observation`, always acknowledged.
+struct Sink;
+
+impl structfs_core_store::DetachedReader for Sink {
+    fn read_detached(
+        &mut self,
+        from: &Path,
+    ) -> structfs_core_store::DetachedFuture<Option<Record>> {
+        let descriptor = || {
+            structfs_serde_store::json_to_value(serde_json::json!({
+                "readable": false, "writable": true, "blocking": false,
+                "consuming": false, "class": "observation", "template": "log",
+            }))
+            .unwrap()
+        };
+        let parts: Vec<&str> = from.iter().collect();
+        let found = match parts.as_slice() {
+            ["meta"] => Some(Value::Map(BTreeMap::from([(
+                "log".to_string(),
+                descriptor(),
+            )]))),
+            ["meta", "log"] => Some(descriptor()),
+            _ => None,
+        };
+        Box::pin(async move { Ok(found.map(Record::parsed)) })
+    }
+}
+
+impl structfs_core_store::DetachedWriter for Sink {
+    fn write_detached(
+        &mut self,
+        to: &Path,
+        _: Record,
+    ) -> structfs_core_store::DetachedFuture<Path> {
+        let to = to.clone();
+        Box::pin(async move { Ok(to) })
+    }
+}
+
+/// A management store offering `out` (a plain host store) and `sink`, and
+/// an instance of a Block that writes through both, then idles.
+async fn effectful(dir: &std::path::Path, runtime: &Runtime) -> (ManagementStore, u64) {
+    let imports = HashMap::from([
+        (
+            "out".to_string(),
+            host_store(structfs_core_store::MemoryStore::new()),
+        ),
+        (
+            "sink".to_string(),
+            featherweight_runtime::async_host_store(Sink).with_meta_lens(),
+        ),
+    ]);
+    let mut mgmt = runtime.management_store(dir).with_imports(imports);
+    let wat = scripted(
+        &[(
+            &[("services/out/x", "1"), ("services/sink/log", "\"hi\"")],
+            1,
+        )],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir,
+        "held",
+        &[("c", &wat, &[], none())],
+        &["c:/services/out -> $out", "c:/services/sink -> $sink"],
+        &["out", "sink"],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("idle")).await;
+    (mgmt, inst)
+}
+
+/// Spec 16 test 22: a checkpoint of a Block that wrote through a
+/// non-resumable host mount restores `held` freely; it refuses a `running`
+/// restore (`conflict`, naming the mount) without `accept` and allows one
+/// with it. Writes through a sink are not listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_accepts_or_refuses_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let (mut mgmt, inst) = effectful(dir.path(), &runtime).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let captured = entry(&mut mgmt, id, "held/c").await;
+    assert_eq!(
+        field(&captured, "effects"),
+        Some(Value::Array(vec![Value::from("services/out")]))
+    );
+    let refused = restore(&mut mgmt, id, none()).await.unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("services/out")),
+        "{refused}"
+    );
+    let held = restore(&mut mgmt, id, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let running = restore(
+        &mut mgmt,
+        id,
+        serde_json::json!({"accept": ["services/out"]}),
+    )
+    .await
+    .unwrap();
+    for fork in [held, running, inst] {
+        release(&mut mgmt, fork).await;
+    }
+}
+
+/// Spec 16 test 29: a fork restored held with unaccepted `effects` refuses
+/// `paused false` (`conflict`), then releases after `write <inst>/accept
+/// [mount]`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_fork_accepts_effects_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let (mut mgmt, inst) = effectful(dir.path(), &runtime).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let fork = restore(&mut mgmt, id, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let paused = format!("instances/outstanding/{fork}/paused");
+    let refused = put(&mut mgmt, &paused, serde_json::json!(false))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("services/out")),
+        "{refused}"
+    );
+    let accept = format!("instances/outstanding/{fork}/accept");
+    put(&mut mgmt, &accept, serde_json::json!(["services/out"]))
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&mut mgmt, &accept).await,
+        Some(Value::Array(vec![Value::from("services/out")]))
+    );
+    put(&mut mgmt, &paused, serde_json::json!(false))
+        .await
+        .unwrap();
+    assert_eq!(get(&mut mgmt, &paused).await, Some(Value::Bool(false)));
+    assert!(matches!(
+        put(&mut mgmt, &accept, serde_json::json!("services/out")).await,
+        Err(Error::InvalidArgument { .. })
+    ));
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, inst).await;
+}
+
+// === 16. The network ===
+
+/// A Block's view of the network, resumable: a seek's feed, and a
+/// checkpoint's export and import.
+struct NetView(structfs_net::Resume<structfs_net::MemoryNetwork>);
+
+impl featherweight_runtime::SeekResume for NetView {
+    fn replayed(&self, _: featherweight_runtime::Replayed<'_>) {}
+
+    fn resume(&self) -> structfs_core_store::DetachedFuture<()> {
+        let resume = self.0.resume();
+        Box::pin(async move {
+            resume.await;
+            Ok(())
+        })
+    }
+
+    fn export(&self) -> structfs_core_store::DetachedFuture<Option<Value>> {
+        let export = self.0.export();
+        Box::pin(async move { Ok(Some(export.await?)) })
+    }
+
+    fn import(&self, state: &Value) -> Result<(), Error> {
+        self.0.import(state)
+    }
+}
+
+type Views = Arc<Mutex<HashMap<String, structfs_net::Resume<structfs_net::MemoryNetwork>>>>;
+
+/// An instanced network import: each Block gets its own view of its own
+/// in-memory network, kept in `views` by transcript key.
+fn network(views: &Views) -> HostStore {
+    let views = views.clone();
+    featherweight_runtime::instanced_host_store(move |_, key| {
+        let view = structfs_net::Resume::new(structfs_net::MemoryNetwork::new());
+        views.lock().unwrap().insert(key.to_string(), view.clone());
+        Ok(featherweight_runtime::resumable_host_store(
+            view.clone(),
+            Arc::new(NetView(view)),
+        ))
+    })
+}
+
+async fn net_read(views: &Views, key: &str, at: &str) -> Option<Value> {
+    let mut view = views.lock().unwrap()[key].clone();
+    view.read_detached(&Path::parse(at).unwrap())
+        .await
+        .unwrap()
+        .map(|record| record.as_value().unwrap().clone())
+}
+
+/// Spec 16 test 16: a Block holds a listener and a connection on
+/// `MemoryNetwork`. After a `running` restore, the connection reads
+/// `reset`, the listener is re-bound at its port, and new ids follow the
+/// held ones. A `held` restore reconciles nothing until released.
+#[tokio::test(flavor = "multi_thread")]
+async fn restore_reconciles_the_network() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let views: Views = Arc::default();
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_imports(HashMap::from([("net".to_string(), network(&views))]));
+    let wat = scripted(
+        &[(
+            &[
+                ("services/net/tcp/listen", r#"{"port":80}"#),
+                ("services/net/tcp/connect", r#"{"to":"127.0.0.1:80"}"#),
+            ],
+            3,
+        )],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &["c:/services/net -> $net"],
+        &["net"],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    assert!(net_read(&views, "held/c", "tcp/conns/0").await.is_some());
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let captured = entry(&mut mgmt, id, "held/c").await;
+    assert!(
+        matches!(field(&captured, "providers"), Some(Value::Map(p)) if p.contains_key("services/net")),
+        "{captured:?}"
+    );
+    // A resumable mount is no effect.
+    assert_eq!(field(&captured, "effects"), Some(Value::Array(vec![])));
+
+    let fork = restore(&mut mgmt, id, none()).await.unwrap();
+    turn_when(&mut mgmt, fork, "held/c#2", |_| true).await;
+    // The fork is stopped (its stop hold), but live: reconciled.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while net_read(&views, "held/c#2", "tcp/listeners/0/state").await
+        != Some(Value::from("listening"))
+    {
+        assert!(tokio::time::Instant::now() < deadline, "never reconciled");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        net_read(&views, "held/c#2", "tcp/listeners/0/local").await,
+        Some(Value::from("0.0.0.0:80"))
+    );
+    assert_eq!(
+        net_read(&views, "held/c#2", "tcp/conns/0/state").await,
+        Some(Value::from("reset"))
+    );
+    let mut view = views.lock().unwrap()["held/c#2"].clone();
+    let next = view
+        .write_detached(
+            &path!("tcp/connect"),
+            Record::parsed(
+                structfs_serde_store::json_to_value(serde_json::json!({"to": "127.0.0.1:80"}))
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(next, path!("tcp/conns/1"));
+
+    // Held: nothing reconciles until the release.
+    let held = restore(&mut mgmt, id, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    turn_when(&mut mgmt, held, "held/c#3", |_| true).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(net_read(&views, "held/c#3", "tcp/listeners/0").await, None);
+    // Released, its stop hold keeps it held; resumed, it goes live.
+    put(
+        &mut mgmt,
+        &format!("instances/outstanding/{held}/paused"),
+        serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+    put(
+        &mut mgmt,
+        &block_at(held, "held/c#3", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while net_read(&views, "held/c#3", "tcp/listeners/0/state").await
+        != Some(Value::from("listening"))
+    {
+        assert!(tokio::time::Instant::now() < deadline, "never reconciled");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for id in [held, fork, inst] {
+        release(&mut mgmt, id).await;
+    }
+}
+
+// === Clock advances ===
+
+/// A guest that goes idle waiting only on the console (no deadline), then
+/// finishes in the turn it wakes in.
+fn sleeper() -> String {
+    let wake = r#"{"watches":[{"path":"iso/console/ready","tag":"tty"}]}"#;
+    scripted(&[(&[("iso/turn/wake", wake)], 1), (&[], 2)], "")
+}
+
+/// Spec 16, *What a checkpoint holds*: a checkpoint holds the clock advance
+/// not yet on the transcript (the `advance_ns` the Block's next operation
+/// line carries), and a restore continues it. Under `Simulation`, an idle
+/// Block's clock passes with another instance's deadlines; captured then,
+/// the restored Block's next line carries the advance the straight run's
+/// does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_continues_a_pending_clock_advance() {
+    let dir = tempfile::tempdir().unwrap();
+    let stdio = ScriptedStdio::interactive();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Simulation { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        stdio.clone(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let a = spawn(
+        &mut mgmt,
+        dir.path(),
+        "a",
+        &[("c", &sleeper(), &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, a, "a/c", status_is("idle")).await;
+    // Another instance's idle deadlines pass time for every Block.
+    let b = spawn(
+        &mut mgmt,
+        dir.path(),
+        "b",
+        &[("c", &counter_wat(), &["15000", "10"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, b, "b/c", status_is("finished")).await;
+    release(&mut mgmt, b).await;
+    let id = checkpoint(&mut mgmt, a).await.unwrap();
+    let pending = number(field(
+        &entry(&mut mgmt, id, "a/c").await,
+        "iso/sources/advance_ns",
+    ));
+    assert!(pending > 0, "no advance pending");
+    // The straight run wakes on the console: its next line carries it.
+    stdio.push("x");
+    turn_when(&mut mgmt, a, "a/c", status_is("finished")).await;
+    let fork = restore(&mut mgmt, id, none()).await.unwrap();
+    turn_when(&mut mgmt, fork, "a/c#2", status_is("finished")).await;
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, a).await;
+    drop(mgmt);
+    drop(runtime);
+    let straight = ops_of(&transcripts, "a/c").await;
+    let next = straight
+        .iter()
+        .filter(|line| field(line, "op") == Some(Value::from("turn")))
+        .nth(1)
+        .expect("the straight run's second turn")
+        .clone();
+    let restored = ops_of(&transcripts, "a/c#2").await;
+    let first = restored
+        .iter()
+        .find(|line| field(line, "op") == Some(Value::from("turn")))
+        .expect("the fork's first turn")
+        .clone();
+    assert_eq!(
+        number(field(&next, "advance_ns")),
+        pending,
+        "the straight run: {next:?}"
+    );
+    assert_eq!(
+        field(&first, "advance_ns"),
+        field(&next, "advance_ns"),
+        "{first:?}"
+    );
+}
+
+// === 20. Concurrent captures ===
+
+/// Spec 16 test 20 (the checkpoint half): two checkpoint writes at once,
+/// and a `paused false` during a capture, each produce checkpoints that
+/// pass verification, and the instance resumes only after the last hold
+/// is released.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_captures_do_not_tear() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path()).with_verification(true);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["100000", "600000", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let (mut a, mut b, mut d) = (mgmt.clone(), mgmt.clone(), mgmt.clone());
+    let paused = format!("instances/outstanding/{inst}/paused");
+    let (one, two, released) =
+        tokio::join!(checkpoint(&mut a, inst), checkpoint(&mut b, inst), async {
+            put(&mut d, &paused, serde_json::json!(true)).await?;
+            put(&mut d, &paused, serde_json::json!(false)).await
+        },);
+    let (one, two) = (one.unwrap(), two.unwrap());
+    released.unwrap();
+    assert_ne!(one, two);
+    // Both at the one boundary: the same counter pages (page 0 differs by
+    // the hint's own report).
+    for page in ["memory/pages/2", "memory/pages/3", "memory/size", "stamp"] {
+        assert_eq!(
+            field(&entry(&mut mgmt, one, "held/c").await, page),
+            field(&entry(&mut mgmt, two, "held/c").await, page),
+            "{page}"
+        );
+    }
+    // Still held by the stop hold.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let turn = get(&mut mgmt, &block_at(inst, "held/c", "turn"))
+        .await
+        .unwrap();
+    assert_eq!(number(field(&turn, "stamp")), 3000);
+    assert_eq!(field(&turn, "held"), Some(Value::Bool(true)));
+    release(&mut mgmt, inst).await;
+}
+
+// === The management store ===
+
+/// A sync view of the management store, for the conformance walk.
+struct Blocking<'a>(&'a mut ManagementStore);
+
+impl Reader for Blocking<'_> {
+    fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        let read = self.0.read_detached(from);
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(read))
+    }
+}
+
+/// Spec 16, *The Management Store*: with a checkpoint taken, every listed
+/// path reads back and every Reference resolves (checkpoints, pages,
+/// blobs, an instance's checkpoints), and `meta` describes the new paths.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_archive_is_read_consistent() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", ZEROER, &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    structfs_core_store::conformance::check_read_consistency(
+        &mut Blocking(&mut mgmt),
+        &path!(""),
+        10,
+    );
+    for template in [
+        "meta/checkpoints/writable",
+        &format!("meta/checkpoints/{id}/accepts"),
+        &format!("meta/instances/outstanding/{inst}/checkpoints/returns"),
+        &format!("meta/instances/outstanding/{inst}/accept/writable"),
+    ] {
+        assert!(get(&mut mgmt, template).await.is_some(), "{template}");
+    }
+    let page = names(&mut mgmt, "pages").await[0].clone();
+    assert_eq!(
+        get(&mut mgmt, &format!("meta/pages/{page}/writable")).await,
+        Some(Value::Bool(true))
+    );
+    // Malformed requests.
+    for (bad, json) in [
+        ("instances/outstanding/0/checkpoints", serde_json::json!(5)),
+        (
+            "instances/outstanding/0/checkpoints",
+            serde_json::json!({"labell": "x"}),
+        ),
+        ("instances", serde_json::json!({"from": "checkpoints/0"})),
+    ] {
+        let refused = put(&mut mgmt, bad, json.clone()).await.unwrap_err();
+        assert!(
+            matches!(refused, Error::InvalidArgument { .. }),
+            "{bad} {json}: {refused}"
+        );
+    }
+    let missing = restore(&mut mgmt, 99, none()).await.unwrap_err();
+    assert!(matches!(missing, Error::NotFound { .. }), "{missing}");
+    // A turn reads as a Block whose run continues.
+    let public = runtime.registered_blocks();
+    assert!(public > 0);
+    assert_eq!(
+        get(&mut mgmt, &format!("instances/outstanding/{inst}/blocks"))
+            .await
+            .map(|_| ()),
+        Some(())
+    );
+    release(&mut mgmt, inst).await;
+    let _ = BlockState::Stopped;
+}

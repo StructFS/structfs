@@ -186,6 +186,9 @@ pub(crate) struct BlockCell {
     gate: Gate,
     next_token: AtomicU64,
     started_at: Instant,
+    /// Added to the monotonic clock: a restored Block's continues from its
+    /// checkpoint's instant.
+    monotonic_base: std::sync::atomic::AtomicI64,
     /// Deterministic simulation (spec 12): the schedule this cell's
     /// wakes report to, under the cell's stable key. `None` outside
     /// simulation.
@@ -231,6 +234,7 @@ impl BlockCell {
             gate: Gate::new(),
             next_token: AtomicU64::new(0),
             started_at: Instant::now(),
+            monotonic_base: std::sync::atomic::AtomicI64::new(0),
             sim: None,
             holds: OnceLock::new(),
         }
@@ -423,9 +427,27 @@ impl BlockCell {
             .map_or(std::time::Duration::ZERO, |(holds, _)| {
                 holds.stopped_for_at(now)
             });
-        now.saturating_duration_since(self.started_at)
+        let elapsed = now
+            .saturating_duration_since(self.started_at)
             .saturating_sub(held)
-            .as_nanos() as i64
+            .as_nanos() as i64;
+        elapsed.saturating_add(
+            self.monotonic_base
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    /// A restored Block's monotonic clock continues from `ns`, the instant
+    /// its checkpoint captured (spec 16, *Time and entropy*): it reads at
+    /// least `ns` from now on.
+    pub(crate) fn continue_monotonic_from(&self, ns: i64) {
+        self.monotonic_base
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let now = self.monotonic_nanos();
+        self.monotonic_base.store(
+            ns.saturating_sub(now).max(0),
+            std::sync::atomic::Ordering::SeqCst,
+        );
     }
 
     // === Shutdown ===

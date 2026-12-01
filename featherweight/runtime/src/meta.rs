@@ -78,6 +78,10 @@ pub(crate) struct Descriptor {
     /// wait (spec 16, *A turn never waits on a declared wait*); `None` is
     /// the default, absent. Not pinned: a replay performs no read.
     pub(crate) expired: Option<Expired>,
+    /// Whether the path reads back. A write-only (`readable: false`)
+    /// `observation` path is a checkpoint-safe sink (spec 16, *Sinks*).
+    /// Not pinned: only the live world's checkpoints ask.
+    pub(crate) readable: Option<bool>,
 }
 
 /// A descriptor's `expired` field (spec 16).
@@ -133,6 +137,7 @@ impl Descriptor {
                 consuming: flag("consuming"),
                 class: text("class").and_then(Class::parse),
                 expired: text("expired").and_then(Expired::parse),
+                readable: flag("readable"),
             },
             text("template").map(str::to_string),
         ))
@@ -289,6 +294,7 @@ impl Pin {
                 consuming,
                 class,
                 expired: None,
+                readable: None,
             },
             host: value.get(&path!("host")) != Some(&Value::Bool(false)),
         })
@@ -530,6 +536,7 @@ impl MetaLens {
                 consuming: None,
                 class: None,
                 expired: None,
+                readable: None,
             },
             host,
         });
@@ -726,6 +733,7 @@ mod tests {
             consuming,
             class: None,
             expired: None,
+            readable: None,
         };
         // What a record keeps reproduces the class and the exact reason a
         // watch would be refused.
@@ -811,6 +819,7 @@ mod tests {
             consuming: None,
             class: Some(Class::Input),
             expired: None,
+            readable: None,
         }
     }
 

@@ -1,0 +1,767 @@
+//! Checkpoints of held instances, and restores from them
+//! ([spec 16](https://github.com/StructFS/structfs/blob/main/isotope/spec/16-turns-and-checkpoints.md),
+//! *Checkpoints*).
+//!
+//! A capture is an action on an instance's holds (`crate::hold`): once its
+//! hold is established, each Block with state answers its part at its gate
+//! — its memory as content-addressed pages, its mutable globals, its `/iso`
+//! state, turns and transcript cursor — and [`assemble`] adds the
+//! instance-wide fields and the definition and artifact blobs. Pages are
+//! written incrementally: with the Block's `written_pages` hint, only the
+//! pages it reports, the pages replies were written into, and pages past
+//! the last capture's size are hashed; the rest are the last committed
+//! capture's. Verification mode hashes every page and checks the hint.
+//!
+//! A restore ([`RestorePlan`]) instantiates the checkpoint's definition
+//! afresh; each Block with state grows its memory to the captured size,
+//! zeroes it, copies the captured pages in and sets its globals before its
+//! first turn.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+
+use structfs_core_store::{Error, Path, Reference, Value};
+
+use crate::archive::{name_of, Archive, Kind, Provisional, PAGE_SIZE};
+
+// === Capturing ===
+
+/// One capture in progress: the archive it writes to, the provisional
+/// references on everything it selected, and — once it ends — whether it
+/// committed (a Block's dirty pages are cleared only then).
+pub(crate) struct CaptureJob {
+    archive: Arc<Archive>,
+    guard: Mutex<Option<Provisional>>,
+    committed: Mutex<Option<bool>>,
+}
+
+impl CaptureJob {
+    pub(crate) fn new(archive: &Arc<Archive>) -> Arc<Self> {
+        Arc::new(Self {
+            archive: archive.clone(),
+            guard: Mutex::new(Some(Provisional::new(archive))),
+            committed: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn archive(&self) -> &Arc<Archive> {
+        &self.archive
+    }
+
+    fn with_guard<T>(&self, work: impl FnOnce(&mut Provisional) -> T) -> Result<T, Error> {
+        let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_mut() {
+            Some(guard) => Ok(work(guard)),
+            None => Err(Error::conflict("the capture has already ended")),
+        }
+    }
+
+    /// Commit the checkpoint `value` as `id`; its provisional references go
+    /// with it.
+    pub(crate) fn commit(&self, id: u64, value: Value) -> Result<(), Error> {
+        let guard = self
+            .guard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or_else(|| Error::conflict("the capture has already ended"))?;
+        let result = self.archive.commit(id, value, guard);
+        *self.committed.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.is_ok());
+        result
+    }
+
+    /// Whether it committed: `None` until it ended (and for one that
+    /// failed before its commit).
+    fn committed(&self) -> bool {
+        *self.committed.lock().unwrap_or_else(|e| e.into_inner()) == Some(true)
+    }
+}
+
+/// The canonical rendering of `value` (sorted keys, no whitespace), as a
+/// definition blob holds it.
+pub(crate) fn canonical(value: &Value) -> Result<Vec<u8>, Error> {
+    let json = structfs_serde_store::value_to_json(value.clone())?;
+    serde_json::to_vec(&json).map_err(|e| Error::invalid_argument(e.to_string()))
+}
+
+/// The whole checkpoint value: the instance-wide fields, the definition
+/// and artifact blobs (written now), and each Block's entry — its `part`
+/// when it was asked, `{status: created}` when it has no state yet.
+pub(crate) fn assemble(
+    job: &CaptureJob,
+    info: &crate::hold::InstanceInfo,
+    spec: &crate::hold::CaptureSpec,
+    parent: Option<u64>,
+    blocks: &[(String, crate::hold::Loaded, bool)],
+    mut parts: BTreeMap<String, Value>,
+) -> Result<Value, Error> {
+    let archive = job.archive();
+    let definition = canonical(&info.definition)?;
+    let definition =
+        job.with_guard(|guard| archive.put_selected(Kind::Blob, &definition, guard))??;
+    let mut entries = BTreeMap::new();
+    for (key, loaded, asked) in blocks {
+        let artifact = loaded.artifact.as_ref().ok_or_else(|| {
+            Error::conflict(format!(
+                "cannot checkpoint: block '{key}' was loaded without its artifact's bytes"
+            ))
+        })?;
+        let artifact =
+            job.with_guard(|guard| archive.put_selected(Kind::Blob, artifact, guard))??;
+        let mut entry = match (asked, parts.remove(key)) {
+            (true, Some(Value::Map(part))) => part,
+            _ => BTreeMap::from([("status".to_string(), Value::from("created"))]),
+        };
+        entry.insert("artifact".to_string(), Kind::Blob.link(&artifact));
+        if let Some(key) = &loaded.replay_key {
+            entry.insert("replay_key".to_string(), Value::from(key.as_str()));
+        }
+        if let Some(unit) = &loaded.unit {
+            entry.insert("unit".to_string(), Value::from(unit.as_str()));
+        }
+        entries.insert(key.clone(), Value::Map(entry));
+    }
+    let scheduler = match &info.turnstile {
+        Some(turnstile) => Value::Map(BTreeMap::from([(
+            "rng".to_string(),
+            Value::Unsigned(turnstile.rng()),
+        )])),
+        None => Value::Null,
+    };
+    let mut value = BTreeMap::from([
+        ("definition".to_string(), Kind::Blob.link(&definition)),
+        ("instance".to_string(), Value::Unsigned(spec.from)),
+        ("determinism".to_string(), info.determinism.clone()),
+        ("scheduler".to_string(), scheduler),
+        ("blocks".to_string(), Value::Map(entries)),
+    ]);
+    if let Some(label) = &spec.label {
+        value.insert("label".to_string(), Value::from(label.as_str()));
+    }
+    if let Some(parent) = parent {
+        value.insert("parent".to_string(), Value::Unsigned(parent));
+    }
+    Ok(Value::Map(value))
+}
+
+/// A memory image: its size in pages and its non-zero pages by name.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Image {
+    size: u32,
+    pages: BTreeMap<u32, String>,
+}
+
+/// A Block's capture state, kept by its driver across captures: the image
+/// of the last committed capture, the pages that may have changed since
+/// (every `written_pages` report and every page a reply was written into,
+/// kept until a capture commits), and the capture whose commit is not yet
+/// known.
+#[derive(Default)]
+pub(crate) struct Tracker {
+    last: Option<Image>,
+    dirty: BTreeSet<u32>,
+    staged: Option<(Arc<CaptureJob>, Image)>,
+}
+
+impl Tracker {
+    /// A restored Block's: the checkpoint's image is the last capture, and
+    /// nothing has changed since.
+    pub(crate) fn restored(plan: &BlockPlan) -> Self {
+        Self {
+            last: Some(Image {
+                size: plan.size,
+                pages: plan.pages.clone(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    /// Settle the previous capture: committed, its image is the last and
+    /// its dirty pages are clean; failed, they stay dirty.
+    fn settle(&mut self) {
+        if let Some((job, image)) = self.staged.take() {
+            if job.committed() {
+                self.last = Some(image);
+                self.dirty.clear();
+            }
+        }
+    }
+}
+
+/// Which pages of a memory of `size` pages a capture hashes: all of them
+/// on a first capture, without a hint, or under verification; otherwise
+/// those `dirty` names and those past the last capture's size.
+pub(crate) fn pages_to_hash(
+    size: u32,
+    last: Option<&Image>,
+    dirty: &BTreeSet<u32>,
+    hinted: bool,
+    verify: bool,
+) -> Vec<u32> {
+    match last {
+        Some(last) if hinted && !verify => (0..size)
+            .filter(|page| dirty.contains(page) || *page >= last.size)
+            .collect(),
+        _ => (0..size).collect(),
+    }
+}
+
+/// How a capture of one memory went: pages hashed and pages new to the
+/// store (tests read them).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageCounts {
+    pub(crate) hashed: u64,
+    pub(crate) stored: u64,
+}
+
+/// Capture `memory` as pages (spec 16, *Incremental capture and the
+/// trusted hint*). `hint` is what `written_pages` reported now (`None`
+/// without the export), `host_written` the pages replies were written
+/// into since the last capture. Answers `memory`'s value.
+pub(crate) fn capture_pages(
+    data: &[u8],
+    tracker: &mut Tracker,
+    hint: Option<BTreeSet<u32>>,
+    host_written: BTreeSet<u32>,
+    job: &Arc<CaptureJob>,
+) -> Result<(Value, PageCounts), Error> {
+    tracker.settle();
+    let size = (data.len() / PAGE_SIZE) as u32;
+    let hinted = hint.is_some();
+    // Lost bits are kept: everything reported since the last commit.
+    tracker.dirty.extend(hint.unwrap_or_default());
+    tracker.dirty.extend(host_written);
+    let verify = job.archive().verifies();
+    let hashed: BTreeSet<u32> =
+        pages_to_hash(size, tracker.last.as_ref(), &tracker.dirty, hinted, verify)
+            .into_iter()
+            .collect();
+    let mut counts = PageCounts::default();
+    let mut pages = BTreeMap::new();
+    let bytes = |page: u32| &data[page as usize * PAGE_SIZE..(page as usize + 1) * PAGE_SIZE];
+    let changed = |page: u32| match &tracker.last {
+        Some(last) => !(hinted && !tracker.dirty.contains(&page) && page < last.size),
+        None => true,
+    };
+    for page in 0..size {
+        let previous = tracker
+            .last
+            .as_ref()
+            .and_then(|last| last.pages.get(&page).cloned());
+        let name = if hashed.contains(&page) {
+            counts.hashed += 1;
+            let content = bytes(page);
+            let name = (!content.iter().all(|b| *b == 0)).then(|| name_of(content));
+            // Verification: a page the hint said was unchanged must be.
+            if !changed(page) && name != previous {
+                return Err(Error::conflict(format!(
+                    "written_pages under-reported page {page}"
+                )));
+            }
+            name
+        } else {
+            previous
+        };
+        let Some(name) = name else { continue };
+        let reused = !hashed.contains(&page)
+            && job.with_guard(|guard| job.archive().select(Kind::Page, &name, guard))?;
+        if !reused {
+            // New, or a reused page someone deleted since: stored again.
+            let content = bytes(page);
+            let name = match hashed.contains(&page) {
+                true => name.clone(),
+                false => {
+                    counts.hashed += 1;
+                    name_of(content)
+                }
+            };
+            if job.with_guard(|guard| job.archive().put_hashed_page(name, content, guard))?? {
+                counts.stored += 1;
+            }
+        }
+        pages.insert(page, name);
+    }
+    let value = Value::Map(BTreeMap::from([
+        ("page_size".to_string(), Value::Unsigned(PAGE_SIZE as u64)),
+        ("size".to_string(), Value::Unsigned(u64::from(size))),
+        (
+            "pages".to_string(),
+            Value::Map(
+                pages
+                    .iter()
+                    .map(|(page, name)| (page.to_string(), Kind::Page.link(name)))
+                    .collect(),
+            ),
+        ),
+    ]));
+    tracker.staged = Some((job.clone(), Image { size, pages }));
+    Ok((value, counts))
+}
+
+/// A global's value, type-tagged so it is exact (`f32`/`f64` as IEEE
+/// bits, `v128` as Bytes); `None` for a reference-typed global, which
+/// cannot be captured.
+pub(crate) fn global_value(value: &wasmtime::Val) -> Option<Value> {
+    let (tag, value) = match value {
+        wasmtime::Val::I32(n) => ("i32", Value::Integer(i64::from(*n))),
+        wasmtime::Val::I64(n) => ("i64", Value::Integer(*n)),
+        wasmtime::Val::F32(bits) => ("f32", Value::Unsigned(u64::from(*bits))),
+        wasmtime::Val::F64(bits) => ("f64", Value::Unsigned(*bits)),
+        wasmtime::Val::V128(v) => ("v128", Value::Bytes(v.as_u128().to_le_bytes().to_vec())),
+        _ => return None,
+    };
+    Some(Value::Map(BTreeMap::from([(tag.to_string(), value)])))
+}
+
+/// The wasm value a captured global's tagged value names.
+fn global_of(value: &Value) -> Option<wasmtime::Val> {
+    let Value::Map(map) = value else { return None };
+    let (tag, value) = map.iter().next()?;
+    let unsigned = || match value {
+        Value::Unsigned(n) => Some(*n),
+        Value::Integer(n) => u64::try_from(*n).ok(),
+        _ => None,
+    };
+    let signed = || match value {
+        Value::Integer(n) => Some(*n),
+        Value::Unsigned(n) => i64::try_from(*n).ok(),
+        _ => None,
+    };
+    Some(match tag.as_str() {
+        "i32" => wasmtime::Val::I32(i32::try_from(signed()?).ok()?),
+        "i64" => wasmtime::Val::I64(signed()?),
+        "f32" => wasmtime::Val::F32(u32::try_from(unsigned()?).ok()?),
+        "f64" => wasmtime::Val::F64(unsigned()?),
+        "v128" => match value {
+            Value::Bytes(bytes) => {
+                let bytes: [u8; 16] = bytes.as_slice().try_into().ok()?;
+                wasmtime::Val::V128(u128::from_le_bytes(bytes).into())
+            }
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// Every mutable global the instance exports, by name, type-tagged.
+pub(crate) fn capture_globals<T>(
+    store: &mut wasmtime::Store<T>,
+    instance: &wasmtime::Instance,
+) -> Result<Value, Error> {
+    let globals: Vec<(String, wasmtime::Global)> = instance
+        .exports(&mut *store)
+        .filter_map(|export| {
+            let name = export.name().to_string();
+            export.into_global().map(|global| (name, global))
+        })
+        .collect();
+    let mut map = BTreeMap::new();
+    for (name, global) in globals {
+        if global.ty(&*store).mutability() != wasmtime::Mutability::Var {
+            continue;
+        }
+        let value = global.get(&mut *store);
+        let value = global_value(&value).ok_or_else(|| {
+            Error::conflict(format!(
+                "cannot checkpoint: the mutable global '{name}' holds a reference"
+            ))
+        })?;
+        map.insert(name, value);
+    }
+    Ok(Value::Map(map))
+}
+
+// === Restoring ===
+
+/// One Block's state in a checkpoint, as a restore takes it.
+#[derive(Clone, Debug)]
+pub(crate) struct BlockPlan {
+    /// `running`, `idle` or `stopped`.
+    pub(crate) status: String,
+    pub(crate) size: u32,
+    pub(crate) pages: BTreeMap<u32, String>,
+    pub(crate) globals: BTreeMap<String, Value>,
+    pub(crate) iso: Value,
+    pub(crate) wake: Option<Value>,
+    pub(crate) stamp: Option<u64>,
+    pub(crate) turns: u64,
+    pub(crate) cursor: Option<u64>,
+    pub(crate) providers: Vec<(String, Value)>,
+    pub(crate) effects: Vec<String>,
+}
+
+/// What a restore takes from a checkpoint: each Block's state by its key
+/// with any `#n` instance count removed, the archive its pages come from,
+/// and the provisional references held on them until every Block has
+/// copied them in.
+pub(crate) struct RestorePlan {
+    pub(crate) blocks: BTreeMap<String, Arc<BlockPlan>>,
+    pub(crate) archive: Arc<Archive>,
+    pub(crate) guard: Mutex<Option<Provisional>>,
+    /// Blocks with state that have not yet copied their pages in.
+    remaining: std::sync::atomic::AtomicUsize,
+    /// Blocks named in a restore's `replay`: each continues in replay from
+    /// its cursor, through this transcript.
+    pub(crate) replay: BTreeMap<String, crate::namespace::HostStore>,
+}
+
+/// A transcript key without its `#n` instance count.
+pub(crate) fn base_key(key: &str) -> &str {
+    match key.rsplit_once('#') {
+        Some((base, n)) if n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() => base,
+        _ => key,
+    }
+}
+
+fn number(value: Option<&Value>) -> Option<u64> {
+    match value {
+        Some(Value::Unsigned(n)) => Some(*n),
+        Some(Value::Integer(n)) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+impl BlockPlan {
+    /// The state a checkpoint's block entry holds; `None` for one captured
+    /// `created` (it starts fresh).
+    pub(crate) fn from_entry(key: &str, entry: &Value) -> Result<Option<Self>, Error> {
+        let Value::Map(map) = entry else {
+            return Err(Error::invalid_argument(format!(
+                "the checkpoint's block '{key}' is not a map"
+            )));
+        };
+        let status = match map.get("status") {
+            Some(Value::String(status)) => status.clone(),
+            _ => {
+                return Err(Error::invalid_argument(format!(
+                    "the checkpoint's block '{key}' has no status"
+                )))
+            }
+        };
+        match status.as_str() {
+            "created" => return Ok(None),
+            "running" | "idle" | "stopped" => {}
+            other => {
+                return Err(Error::invalid_argument(format!(
+                    "the checkpoint's block '{key}' has the status '{other}'"
+                )))
+            }
+        }
+        let bad =
+            |what: &str| Error::invalid_argument(format!("the checkpoint's block '{key}': {what}"));
+        let memory = match map.get("memory") {
+            Some(Value::Map(memory)) => memory,
+            _ => return Err(bad("no memory")),
+        };
+        if number(memory.get("page_size")) != Some(PAGE_SIZE as u64) {
+            return Err(bad("memory.page_size is not 65536"));
+        }
+        let size = number(memory.get("size"))
+            .and_then(|size| u32::try_from(size).ok())
+            .ok_or_else(|| bad("memory.size is not a page count"))?;
+        let mut pages = BTreeMap::new();
+        if let Some(Value::Map(map)) = memory.get("pages") {
+            for (page, link) in map {
+                let index = structfs_core_store::PathComponent::id_of(page)
+                    .and_then(|page| u32::try_from(page).ok())
+                    .filter(|page| *page < size)
+                    .ok_or_else(|| bad("a memory page index is out of range"))?;
+                let name = Reference::from_value(link)
+                    .and_then(|link| crate::archive::item_of(&link.path))
+                    .filter(|(kind, _)| *kind == Kind::Page)
+                    .map(|(_, name)| name)
+                    .ok_or_else(|| bad("a memory page is not a page Reference"))?;
+                pages.insert(index, name);
+            }
+        }
+        let globals = match map.get("globals") {
+            Some(Value::Map(globals)) => globals.clone(),
+            None => BTreeMap::new(),
+            Some(_) => return Err(bad("globals is not a map")),
+        };
+        let providers = match map.get("providers") {
+            Some(Value::Map(providers)) => providers
+                .iter()
+                .map(|(prefix, state)| (prefix.clone(), state.clone()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let effects = match map.get("effects") {
+            Some(Value::Array(effects)) => effects
+                .iter()
+                .filter_map(|effect| match effect {
+                    Value::String(effect) => Some(effect.clone()),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        Ok(Some(Self {
+            status,
+            size,
+            pages,
+            globals: globals.into_iter().collect(),
+            iso: map.get("iso").cloned().unwrap_or(Value::Null),
+            wake: map.get("wake").cloned().filter(|wake| !wake.is_null()),
+            stamp: number(map.get("stamp")),
+            turns: number(map.get("turns")).unwrap_or(0),
+            cursor: number(
+                map.get("cursor")
+                    .and_then(|cursor| cursor.get(&structfs_core_store::path!("operations"))),
+            ),
+            providers,
+            effects,
+        }))
+    }
+}
+
+impl RestorePlan {
+    /// The plan of the checkpoint `value` (its items already selected on
+    /// `guard`).
+    pub(crate) fn new(
+        value: &Value,
+        archive: Arc<Archive>,
+        guard: Provisional,
+        replay: BTreeMap<String, crate::namespace::HostStore>,
+    ) -> Result<Self, Error> {
+        let mut blocks = BTreeMap::new();
+        if let Some(Value::Map(entries)) = value.get(&structfs_core_store::path!("blocks")) {
+            for (key, entry) in entries {
+                if let Some(plan) = BlockPlan::from_entry(key, entry)? {
+                    blocks.insert(base_key(key).to_string(), Arc::new(plan));
+                }
+            }
+        }
+        Ok(Self {
+            remaining: std::sync::atomic::AtomicUsize::new(blocks.len()),
+            blocks,
+            archive,
+            guard: Mutex::new(Some(guard)),
+            replay,
+        })
+    }
+
+    /// The state of the Block keyed `key`, if it has one.
+    pub(crate) fn block(&self, key: &str) -> Option<Arc<BlockPlan>> {
+        self.blocks.get(base_key(key)).cloned()
+    }
+
+    /// One Block with state has copied its pages in (or failed to): once
+    /// every one has, the provisional references go.
+    pub(crate) fn restored(&self) {
+        let left = self
+            .remaining
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if left <= 1 {
+            self.guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+        }
+    }
+}
+
+/// A restored Block's memory and globals (spec 16, *Restoring*, 2): grow
+/// to the captured size (`resource_limit` past the limit), zero every page
+/// not in the map — data-segment pages included — copy each page in, and
+/// set every mutable global.
+pub(crate) fn restore_into<T>(
+    store: &mut wasmtime::Store<T>,
+    instance: &wasmtime::Instance,
+    memory: &wasmtime::Memory,
+    plan: &BlockPlan,
+    archive: &Archive,
+) -> Result<(), Error> {
+    let have = memory.size(&*store);
+    let want = u64::from(plan.size);
+    if want < have {
+        return Err(Error::conflict(format!(
+            "the checkpoint's memory ({want} pages) is smaller than the module's initial \
+             memory ({have} pages)"
+        )));
+    }
+    if want > have {
+        memory.grow(&mut *store, want - have).map_err(|e| {
+            Error::resource_limit(format!(
+                "cannot grow the restored memory to {want} pages: {e}"
+            ))
+        })?;
+    }
+    let data = memory.data_mut(&mut *store);
+    data.fill(0);
+    for (page, name) in &plan.pages {
+        let bytes = archive.get(Kind::Page, name).ok_or_else(|| {
+            Error::not_found(Path::from_components(vec!["pages".into(), name.clone()]))
+        })?;
+        let at = *page as usize * PAGE_SIZE;
+        data[at..at + PAGE_SIZE].copy_from_slice(&bytes);
+    }
+    for (name, value) in &plan.globals {
+        let global = instance.get_global(&mut *store, name).ok_or_else(|| {
+            Error::conflict(format!("the restored module exports no global '{name}'"))
+        })?;
+        let value = global_of(value).ok_or_else(|| {
+            Error::invalid_argument(format!("the checkpoint's global '{name}' is malformed"))
+        })?;
+        global
+            .set(&mut *store, value)
+            .map_err(|e| Error::conflict(format!("cannot set the global '{name}': {e}")))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn memory(pages: &[(u32, u8)], size: u32) -> Vec<u8> {
+        let mut data = vec![0u8; size as usize * PAGE_SIZE];
+        // Each page its own content: its index, and `byte`.
+        for (page, byte) in pages {
+            let at = *page as usize * PAGE_SIZE;
+            data[at + 7] = *byte;
+            data[at..at + 4].copy_from_slice(&page.to_le_bytes());
+        }
+        data
+    }
+
+    fn page_count(value: &Value) -> usize {
+        match value.get(&structfs_core_store::path!("pages")) {
+            Some(Value::Map(pages)) => pages.len(),
+            _ => 0,
+        }
+    }
+
+    /// Spec 16's performance rule: with the hint, a capture after 16 pages
+    /// changed hashes and stores about 16 pages, not the whole memory.
+    #[test]
+    fn an_incremental_capture_hashes_only_the_pages_reported() {
+        let archive = Archive::new();
+        let mut tracker = Tracker::default();
+        let size = 1024;
+        let mut data = memory(&(0..size).map(|p| (p, 1)).collect::<Vec<_>>(), size);
+        let first = CaptureJob::new(&archive);
+        let (value, counts) = capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &first,
+        )
+        .unwrap();
+        assert_eq!(counts.hashed, u64::from(size), "a first capture hashes all");
+        assert_eq!(page_count(&value), size as usize);
+        let id = archive.reserve(None).unwrap();
+        first.commit(id, Value::Map(BTreeMap::new())).ok();
+        // Sixteen pages change.
+        let changed: BTreeSet<u32> = (100..116).collect();
+        for page in &changed {
+            data[*page as usize * PAGE_SIZE + 9] = 2;
+        }
+        let second = CaptureJob::new(&archive);
+        let (value, counts) =
+            capture_pages(&data, &mut tracker, Some(changed), BTreeSet::new(), &second).unwrap();
+        assert_eq!(counts.hashed, 16);
+        assert_eq!(counts.stored, 16);
+        assert_eq!(page_count(&value), size as usize);
+    }
+
+    #[test]
+    fn verification_catches_an_under_reporting_hint() {
+        let archive = Archive::new();
+        archive.set_verify(true);
+        let mut tracker = Tracker::default();
+        let mut data = memory(&[(0, 1), (1, 1)], 4);
+        let first = CaptureJob::new(&archive);
+        capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &first,
+        )
+        .unwrap();
+        let id = archive.reserve(None).unwrap();
+        first.commit(id, Value::Map(BTreeMap::new())).ok();
+        data[PAGE_SIZE + 3] = 9;
+        let second = CaptureJob::new(&archive);
+        let error = capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &second,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("under-reported page 1"),
+            "{error}"
+        );
+        // The host's own writes count without the hint's help.
+        let third = CaptureJob::new(&archive);
+        capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::from([1]),
+            &third,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_failed_capture_loses_no_dirty_page() {
+        let archive = Archive::new();
+        archive.set_verify(true);
+        let mut tracker = Tracker::default();
+        let mut data = memory(&[(0, 1)], 2);
+        let first = CaptureJob::new(&archive);
+        capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &first,
+        )
+        .unwrap();
+        let id = archive.reserve(None).unwrap();
+        first.commit(id, Value::Map(BTreeMap::new())).ok();
+        data[9] = 3;
+        // Reported, but the capture never commits.
+        let failed = CaptureJob::new(&archive);
+        capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::from([0])),
+            BTreeSet::new(),
+            &failed,
+        )
+        .unwrap();
+        drop(failed);
+        // The next hint is empty: the lost bit is kept, so verification passes.
+        let next = CaptureJob::new(&archive);
+        capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &next,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn globals_round_trip_exactly() {
+        for value in [
+            wasmtime::Val::I32(-5),
+            wasmtime::Val::I64(i64::MIN),
+            wasmtime::Val::F32(0x7fc0_0001),
+            wasmtime::Val::F64(0x7ff8_0000_0000_0001),
+            wasmtime::Val::V128(0x0102_0304_u128.into()),
+        ] {
+            let tagged = global_value(&value).unwrap();
+            let back = global_of(&tagged).unwrap();
+            assert_eq!(format!("{value:?}"), format!("{back:?}"));
+        }
+        assert_eq!(base_key("held/c#2"), "held/c");
+        assert_eq!(base_key("held/c"), "held/c");
+        assert_eq!(base_key("held/c#x"), "held/c#x");
+    }
+}

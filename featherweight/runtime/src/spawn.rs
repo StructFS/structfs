@@ -67,6 +67,12 @@ struct Spawner {
     /// Host imports the management surface offers every definition it
     /// spawns ([`crate::ManagementStore::with_imports`]).
     host_imports: std::sync::Mutex<HashMap<String, HostStore>>,
+    /// The management surface's archive: restores read checkpoints, pages
+    /// and blobs from it (spec 16, *Restoring*).
+    archive: std::sync::Mutex<Option<Arc<crate::archive::Archive>>>,
+    /// The transcripts a restore's `replay` may name
+    /// ([`crate::ManagementStore::with_transcripts`]).
+    transcripts: std::sync::Mutex<Option<Arc<crate::TranscriptProvider>>>,
 }
 
 impl SpawnProtocol {
@@ -88,6 +94,8 @@ impl SpawnProtocol {
                     registry,
                     management,
                     host_imports: std::sync::Mutex::default(),
+                    archive: std::sync::Mutex::default(),
+                    transcripts: std::sync::Mutex::default(),
                 }),
                 handle,
             },
@@ -109,6 +117,24 @@ impl SpawnProtocol {
             .host_imports
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = imports;
+    }
+
+    /// The management surface's archive, which restores read.
+    pub(crate) fn set_archive(&self, archive: Arc<crate::archive::Archive>) {
+        *self
+            .spawner
+            .archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(archive);
+    }
+
+    /// The transcripts a restore's `replay` may name, by name.
+    pub(crate) fn set_transcripts(&self, transcripts: Arc<crate::TranscriptProvider>) {
+        *self
+            .spawner
+            .transcripts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(transcripts);
     }
 }
 
@@ -211,6 +237,11 @@ impl SpawnedAssembly {
     pub(crate) fn instance(&self) -> &Arc<AssemblyInstance> {
         &self.instance
     }
+
+    /// Fires when the handle is released.
+    pub(crate) fn cancel(&self) -> &CancelToken {
+        &self.cancel
+    }
 }
 
 /// The spawned instance a handle path (`outstanding/<i>`) names.
@@ -221,7 +252,10 @@ pub(crate) fn handle_of(store: &ProcStore, at: &Path) -> Option<Arc<SpawnedAssem
 
 /// The management paths, which only the management surface serves.
 fn management_path(sub: &Path) -> bool {
-    matches!(sub.iter().next(), Some("paused" | "blocks" | "endpoints"))
+    matches!(
+        sub.iter().next(),
+        Some("paused" | "blocks" | "endpoints" | "accept" | "checkpoints")
+    )
 }
 
 impl HandleProtocol for SpawnProtocol {
@@ -325,6 +359,11 @@ impl Spawner {
             .runtime
             .upgrade()
             .ok_or_else(|| Error::overloaded("runtime is shutting down"))?;
+        if let Value::Map(map) = &request {
+            if map.contains_key("from") {
+                return self.restore(cx, &runtime, map).await;
+            }
+        }
         let (definition, grants) = Self::parse_request(&request)?;
         let def = AssemblyDef::from_value(&definition)
             .map_err(|e| Error::invalid_argument(e.to_string()))?;
@@ -343,7 +382,13 @@ impl Spawner {
         // is published ([`SpawnedAssembly::start`]), so a Block's first turn
         // can already name its own instance (`instances/self`).
         let instance = runtime
-            .instantiate_async_starting(&def, imports, &self.base_dir, !self.management)
+            .instantiate_async_starting(
+                &def,
+                imports,
+                &self.base_dir,
+                !self.management,
+                crate::runtime::Source::default(),
+            )
             .await
             .map_err(|e| match e {
                 crate::RuntimeError::Store(error) => error,
@@ -353,6 +398,181 @@ impl Spawner {
         if let Some(registry) = &self.registry {
             crate::runtime::register_spawned(registry, &instance);
         }
+        Ok(SpawnedAssembly {
+            instance,
+            cancel: cx.cancel,
+            id: cx.id,
+        })
+    }
+}
+
+impl Spawner {
+    /// `write instances {"from": …, "start"?, "accept"?, "replay"?}`: a
+    /// fresh instance from a checkpoint (spec 16, *Restoring*), always a
+    /// new instantiation of its definition, its artifacts from their blobs.
+    async fn restore(
+        &self,
+        cx: HandleCx,
+        runtime: &Arc<RuntimeInner>,
+        request: &BTreeMap<String, Value>,
+    ) -> Result<SpawnedAssembly, Error> {
+        use crate::archive::{item_of, items_named, Kind, Provisional};
+        let archive = self
+            .archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .ok_or_else(|| {
+                Error::permission_denied("only the management store restores checkpoints")
+            })?;
+        if let Some(key) = request
+            .keys()
+            .find(|key| !matches!(key.as_str(), "from" | "start" | "accept" | "replay"))
+        {
+            return Err(Error::invalid_argument(format!(
+                "a restore takes from, start, accept and replay, not '{key}'"
+            )));
+        }
+        let id = request
+            .get("from")
+            .and_then(structfs_core_store::Reference::from_value)
+            .and_then(|link| {
+                link.path
+                    .strip_prefix("checkpoints/")
+                    .and_then(structfs_core_store::PathComponent::id_of)
+            })
+            .ok_or_else(|| {
+                Error::invalid_argument("from is a Reference to checkpoints/<c> in this store")
+            })?;
+        let held = match request.get("start") {
+            None => false,
+            Some(Value::String(start)) if start == "running" => false,
+            Some(Value::String(start)) if start == "held" => true,
+            Some(other) => {
+                return Err(Error::invalid_argument(format!(
+                    "start is \"running\" or \"held\", not {other:?}"
+                )))
+            }
+        };
+        let accept = match request.get("accept") {
+            None => std::collections::BTreeSet::new(),
+            Some(value) => crate::manage::mounts(value)?,
+        };
+        let value = archive.checkpoint_value(id)?;
+        // A seeded continuation is only the original's under the same seed.
+        let mode = crate::runtime::determinism_value(runtime.ctx().determinism());
+        let captured = value.get(&path!("determinism")).cloned();
+        if captured.as_ref() != Some(&mode) {
+            return Err(Error::conflict(format!(
+                "the checkpoint was taken under determinism {captured:?}, and this runtime's \
+                 is {mode:?}"
+            )));
+        }
+        let mut effects = std::collections::BTreeSet::new();
+        if let Some(Value::Map(blocks)) = value.get(&path!("blocks")) {
+            for block in blocks.values() {
+                if let Some(Value::Array(listed)) = block.get(&path!("effects")) {
+                    effects.extend(listed.iter().filter_map(|effect| match effect {
+                        Value::String(effect) => Some(effect.clone()),
+                        _ => None,
+                    }));
+                }
+            }
+        }
+        if !held {
+            if let Some(mount) = effects.iter().find(|mount| !accept.contains(*mount)) {
+                return Err(Error::conflict(format!(
+                    "the checkpoint lists the effect '{mount}', which the restore does not \
+                     accept: a running fork would believe in an effect the live world does not \
+                     hold (restore it held, or accept it)"
+                )));
+            }
+        }
+        let mut guard = Provisional::new(&archive);
+        archive.select_all(&items_named(&value), &mut guard)?;
+        let definition = value
+            .get(&path!("definition"))
+            .and_then(structfs_core_store::Reference::from_value)
+            .and_then(|link| item_of(&link.path))
+            .filter(|(kind, _)| *kind == Kind::Blob)
+            .and_then(|(_, name)| archive.get(Kind::Blob, &name))
+            .ok_or_else(|| Error::invalid_argument("the checkpoint's definition is no blob"))?;
+        let definition: serde_json::Value = serde_json::from_slice(&definition)
+            .map_err(|e| Error::invalid_argument(format!("the checkpoint's definition: {e}")))?;
+        let def = AssemblyDef::from_value(&structfs_serde_store::json_to_value(definition)?)
+            .map_err(|e| Error::invalid_argument(e.to_string()))?;
+        let mut replay = BTreeMap::new();
+        if let Some(named) = request.get("replay") {
+            let Value::Map(named) = named else {
+                return Err(Error::invalid_argument(
+                    "replay maps block transcript keys to transcript names",
+                ));
+            };
+            let provider = self
+                .transcripts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+                .ok_or_else(|| {
+                    Error::permission_denied(
+                        "this management store reads no transcripts (ManagementStore::\
+                         with_transcripts)",
+                    )
+                })?;
+            for (key, name) in named {
+                let Value::String(name) = name else {
+                    return Err(Error::invalid_argument(format!(
+                        "replay.{key} names a transcript by a string"
+                    )));
+                };
+                replay.insert(key.clone(), provider(name)?);
+            }
+        }
+        let plan = Arc::new(crate::checkpoint::RestorePlan::new(
+            &value,
+            archive.clone(),
+            guard,
+            replay,
+        )?);
+        // The scheduler continues from the checkpoint's draws.
+        if let (Some(turnstile), Some(Value::Unsigned(rng))) = (
+            runtime.ctx().turnstile(),
+            value.get(&path!("scheduler/rng")),
+        ) {
+            turnstile.set_rng(*rng);
+        }
+        let mut imports = HashMap::new();
+        for (name, store) in self
+            .host_imports
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+        {
+            imports.insert(name.clone(), store.clone());
+        }
+        let instance = runtime
+            .instantiate_async_starting(
+                &def,
+                imports,
+                &self.base_dir,
+                false,
+                crate::runtime::Source {
+                    archive: Some(archive),
+                    plan: Some(plan),
+                },
+            )
+            .await
+            .map_err(|e| match e {
+                crate::RuntimeError::Store(error) => error,
+                crate::RuntimeError::Assembly(message) => Error::invalid_argument(message),
+                other => Error::store("proc", "restore", other.to_string()),
+            })?;
+        // A held fork starts with its management hold taken, and acts on
+        // nothing until it is released with its effects accepted.
+        if held {
+            instance.holds.pause_now();
+        }
+        instance.holds.set_unaccepted(effects, accept);
         Ok(SpawnedAssembly {
             instance,
             cancel: cx.cancel,

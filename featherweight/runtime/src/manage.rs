@@ -105,7 +105,20 @@ impl ManagementStore {
     /// to it without keeping it alive; once the store is dropped, its
     /// operations fail `overloaded`.
     pub fn host_store(&self) -> HostStore {
-        crate::namespace::async_host_store(WeakManagement(Arc::downgrade(&self.inner)))
+        let weak = Arc::downgrade(&self.inner);
+        // A Block's writes on its own instance (a checkpoint, `paused`, a
+        // step) are no effects a checkpoint lists (spec 16, *Sinks*).
+        let own = weak.clone();
+        crate::namespace::async_host_store(WeakManagement(weak))
+            .with_sink_writes(Arc::new(move |path: &Path| own_instance(&own, path)))
+    }
+
+    /// Name the transcripts a restore's `replay` may read: `provider`
+    /// answers the store a name in `replay` stands for (spec 16,
+    /// *Restoring*).
+    pub fn with_transcripts(self, provider: Arc<crate::TranscriptProvider>) -> Self {
+        self.inner.instances.protocol().set_transcripts(provider);
+        self
     }
 }
 
@@ -155,6 +168,80 @@ fn resolve_self(instances: &ProcStore, rest: Path) -> Option<Path> {
 /// A Block's name for its own instance beneath `instances`.
 pub(crate) const SELF: &str = "self";
 
+/// `outstanding/<i>/checkpoints/…` (relative to `instances`): the handle id
+/// and what follows `checkpoints`.
+fn taken_path(rest: &Path) -> Option<(u64, Path)> {
+    let parts: Vec<&str> = rest.iter().collect();
+    match parts.as_slice() {
+        ["outstanding", id, "checkpoints", ..] => {
+            Some((PathComponent::id_of(id)?, rest.slice(3, rest.len())))
+        }
+        _ => None,
+    }
+}
+
+/// A checkpoint request's payload: a map whose only key is an optional
+/// `label` (a string of at most 256 bytes).
+fn checkpoint_label(value: &Value) -> Result<Option<String>, Error> {
+    let Value::Map(map) = value else {
+        return Err(Error::invalid_argument(
+            "a checkpoint is taken with a map: {} or {\"label\": …}",
+        ));
+    };
+    if let Some(key) = map.keys().find(|key| *key != "label") {
+        return Err(Error::invalid_argument(format!(
+            "a checkpoint request takes only a label, not '{key}'"
+        )));
+    }
+    match map.get("label") {
+        None => Ok(None),
+        Some(Value::String(label)) if label.len() <= 256 => Ok(Some(label.clone())),
+        Some(_) => Err(Error::invalid_argument(
+            "a checkpoint's label is a string of at most 256 bytes",
+        )),
+    }
+}
+
+/// A list of mounts (`accept`): strings, each a path.
+pub(crate) fn mounts(value: &Value) -> Result<std::collections::BTreeSet<String>, Error> {
+    let Value::Array(items) = value else {
+        return Err(Error::invalid_argument("accept takes a list of mounts"));
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            Value::String(mount) if Path::parse(mount).is_ok() => Ok(mount.clone()),
+            _ => Err(Error::invalid_argument(
+                "accept takes a list of mount paths",
+            )),
+        })
+        .collect()
+}
+
+/// Whether a write through a management store at `path` (beneath its root)
+/// is on the writing Block's own instance: a sink write, not an effect
+/// (spec 16, *Sinks*).
+fn own_instance(surface: &Weak<Surface>, path: &Path) -> bool {
+    let parts: Vec<&str> = path.iter().collect();
+    match parts.as_slice() {
+        [INSTANCES, SELF, ..] => true,
+        [INSTANCES, "outstanding", id, ..] => {
+            let (Some(surface), Some((holds, _)), Some(id)) = (
+                surface.upgrade(),
+                crate::hold::caller(),
+                PathComponent::id_of(id),
+            ) else {
+                return false;
+            };
+            surface
+                .instances
+                .get_handle(id)
+                .is_some_and(|handle| Arc::ptr_eq(handle.holds(), &holds))
+        }
+        _ => false,
+    }
+}
+
 fn read(surface: &Surface, from: &Path) -> DetachedFuture<Option<Record>> {
     let instances = &surface.instances;
     let Some(first) = from.iter().next() else {
@@ -170,6 +257,26 @@ fn read(surface: &Surface, from: &Path) -> DetachedFuture<Option<Record>> {
             let Some(rest) = resolve_self(instances, rest) else {
                 return ready(Ok(None));
             };
+            // `<inst>/checkpoints`: the checkpoints taken from the instance
+            // and still held, each a Reference to the store's own.
+            if let Some((id, tail)) = taken_path(&rest) {
+                if crate::spawn::handle_of(instances, &rest).is_none() {
+                    return ready(Ok(None));
+                }
+                let listing = Value::Map(
+                    surface
+                        .archive
+                        .taken_from(id)
+                        .into_iter()
+                        .map(|c| {
+                            let link = Reference::new(format!("checkpoints/{c}")).to_value();
+                            (c.to_string(), link)
+                        })
+                        .collect(),
+                );
+                let parts: Vec<&str> = tail.iter().collect();
+                return ready(Ok(navigate(listing, &parts).map(Record::parsed)));
+            }
             let pass = working(&rest);
             let read = instances.read_as(&Default::default(), &rest);
             // A Reference's own `path`, read on its own, is rebased too.
@@ -216,6 +323,37 @@ fn write(surface: &Surface, to: &Path, data: Record) -> DetachedFuture<Path> {
             let Some(rest) = resolve_self(instances, to.slice(1, to.len())) else {
                 return ready(Err(Error::not_found(to.clone())));
             };
+            // `write <inst>/checkpoints {…}`: take one; answered with the
+            // store's own `checkpoints/<c>` (spec 16, *Taking a checkpoint*).
+            if let Some((id, tail)) = taken_path(&rest) {
+                let Some(handle) = crate::spawn::handle_of(instances, &rest) else {
+                    return ready(Err(Error::not_found(to.clone())));
+                };
+                if !tail.is_empty() {
+                    return ready(Err(Error::permission_denied(
+                        "release a checkpoint at checkpoints/<c>",
+                    )));
+                }
+                let label = data
+                    .into_value(&structfs_core_store::NoCodec)
+                    .and_then(|value| checkpoint_label(&value));
+                let archive = surface.archive.clone();
+                return Box::pin(async move {
+                    let spec = crate::hold::CaptureSpec {
+                        archive,
+                        from: id,
+                        label: label?,
+                    };
+                    let minted = handle
+                        .holds()
+                        .request_checkpoint(spec, handle.cancel())
+                        .await?;
+                    Ok(Path::from_components(vec![
+                        "checkpoints".to_string(),
+                        minted.to_string(),
+                    ]))
+                });
+            }
             let spawn = rest.is_empty();
             let write = instances.write_as(&Default::default(), &rest, data);
             let instances = instances.clone();
@@ -309,9 +447,14 @@ pub(crate) fn handle_value(status: Value, holds: &crate::hold::Holds, id: u64) -
         return status;
     };
     map.insert("paused".to_string(), holds.paused_value());
+    map.insert("accept".to_string(), holds.accept_value());
     map.insert(
         "blocks".to_string(),
         Reference::new(format!("outstanding/{id}/blocks")).to_value(),
+    );
+    map.insert(
+        "checkpoints".to_string(),
+        Reference::new(format!("outstanding/{id}/checkpoints")).to_value(),
     );
     // Reads with effects are never listed as References: named as strings.
     map.insert(
@@ -335,6 +478,7 @@ pub(crate) fn read_handle(
     let parts: Vec<&str> = sub.iter().collect();
     match parts.as_slice() {
         ["paused", rest @ ..] => Some(navigate(holds.paused_value(), rest)),
+        ["accept", rest @ ..] => Some(navigate(holds.accept_value(), rest)),
         ["blocks"] => Some(Some(Value::Map(
             holds
                 .block_keys()
@@ -396,6 +540,11 @@ pub(crate) async fn write_handle(
                 "paused takes a boolean, not {other:?}"
             ))),
         },
+        // A fork's effects, accepted for its release (spec 16, *Restoring*).
+        ["accept"] => mounts(&value).map(|accepted| {
+            holds.accept(accepted.into_iter().collect());
+            sub.clone()
+        }),
         ["blocks", name, verb @ ("turn" | "step")] => {
             let Some(key) = PathComponent::key_of(name).map(|key| key.into_owned()) else {
                 return Some(Err(Error::invalid_argument(format!(
@@ -491,12 +640,17 @@ const OBSERVATION: Option<&str> = Some("observation");
 const TEMPLATES: &[Template] = &[
     Template {
         writable: true,
-        accepts: Some("an assembly definition, or {definition, grants}"),
+        accepts: Some(
+            "an assembly definition, or {definition, grants}; or {from: <Reference to \
+             checkpoints/{id}>, start?: running|held, accept?: [mount], replay?: {key: \
+             transcript}} to restore a checkpoint as a fresh instance",
+        ),
         returns: Some("instances/outstanding/{id}"),
         ..node(
             "instances",
             None,
-            "Spawned instances: write a definition to spawn one; reads list them",
+            "Spawned instances: write a definition to spawn one, or a checkpoint to restore \
+             from; reads list them",
         )
     },
     node("instances/outstanding", OBSERVATION, "The live instances"),
@@ -506,7 +660,7 @@ const TEMPLATES: &[Template] = &[
         ..node(
             "instances/outstanding/{id}",
             None,
-            "One instance: {name, state, code, paused, blocks, endpoints}",
+            "One instance: {name, state, code, paused, accept, blocks, checkpoints, endpoints}",
         )
     },
     Template {
@@ -535,6 +689,33 @@ const TEMPLATES: &[Template] = &[
              instance, taken when the caller's turn returns)",
         )
     },
+    Template {
+        writable: true,
+        accepts: Some("a list of mounts: effects accepted for the fork's release"),
+        ..node(
+            "instances/outstanding/{id}/accept",
+            None,
+            "The mounts whose effects a fork accepts; releasing a fork's last hold with an \
+             effect not accepted is conflict",
+        )
+    },
+    Template {
+        writable: true,
+        accepts: Some("{} or {\"label\": <string>}: take a checkpoint"),
+        returns: Some("checkpoints/{id}"),
+        ..node(
+            "instances/outstanding/{id}/checkpoints",
+            None,
+            "The checkpoints taken from the instance and still held, id -> Reference; write \
+             {} to take one (it answers once complete, or at once and pending from a turn of \
+             the instance)",
+        )
+    },
+    node(
+        "instances/outstanding/{id}/checkpoints/{id}",
+        OBSERVATION,
+        "A checkpoint taken from the instance: a Reference to checkpoints/{id}",
+    ),
     node(
         "instances/outstanding/{id}/endpoints",
         OBSERVATION,
@@ -556,7 +737,8 @@ const TEMPLATES: &[Template] = &[
         ..node(
             "instances/outstanding/{id}/blocks/{name}/turn",
             None,
-            "The Block's turns: {status, held, unit, stamp?, turns, wake?, step?}; status is \
+            "The Block's turns: {status, held, unit, stamp?, turns, wake?, checkpointable, \
+             reason?, step?}; status is \
              created, running, idle, stopped or finished; held while the instance holds any \
              hold; step is \"pending\" or {failed} for a step requested from inside the \
              instance; a run-driven Block reads run_driven: true in place of unit",
@@ -739,7 +921,7 @@ mod tests {
     /// (stopped) and every later one 0 (running).
     const STOPPER: &str = r#"(module
       (memory (export "memory") 1)
-      (global $turns (mut i32) (i32.const 0))
+      (global $turns (export "turns") (mut i32) (i32.const 0))
       (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22ticks\22}}")
       (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
       (func (export "manifest") (param $ret i32) (result i32)
@@ -819,6 +1001,39 @@ mod tests {
             turnstile.rng(),
             before,
             "the released block's turns drew nothing"
+        );
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
+    /// Spec 16 test 26, `simulation_holds_draw_nothing`: under `Simulation`
+    /// a checkpoint — its hold, its capture at the Blocks' gates — takes no
+    /// draw, and the checkpoint holds the draw state it left. (The half
+    /// with a call-parked caller is not covered here.)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn simulation_holds_draw_nothing() {
+        let (runtime, mut mgmt, _dir, _turn) =
+            stopped(crate::Determinism::Simulation { seed: 9 }).await;
+        let turnstile = runtime.turnstile().expect("a simulation");
+        let before = turnstile.rng();
+        let taken = put(
+            &mut mgmt,
+            "instances/outstanding/0/checkpoints",
+            Value::Map(BTreeMap::new()),
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(turnstile.rng(), before, "a checkpoint drew");
+        let value = get(&mut mgmt, &taken.to_string()).await.unwrap();
+        assert_eq!(
+            value.get(&path!("scheduler/rng")),
+            Some(&Value::Unsigned(before))
+        );
+        assert_eq!(
+            value.get(&path!("determinism/mode")),
+            Some(&Value::from("simulation"))
         );
         put(&mut mgmt, "instances/outstanding/0", Value::Null)
             .await

@@ -170,11 +170,14 @@ impl CoreWasmBlock {
                 .await
                 .map_err(|e| RuntimeError::wasm("instantiate", format!("{e:#}")))?;
             store.data_mut().memory = instance.get_memory(&mut store, "memory");
+            // The pages replies are written into, for incremental captures.
+            store.data_mut().imports.host_written = Some(Default::default());
             let turn = instance
                 .get_typed_func::<i64, i32>(&mut store, "turn")
                 .map_err(|e| RuntimeError::wasm("turn", e))?;
             let stamp = instance.get_global(&mut store, "turn_stamp");
-            self.drive(&mut store, turn, stamp, backstop, &meter).await
+            self.drive(&mut store, &instance, turn, stamp, backstop, &meter)
+                .await
         })
         .await;
         let panicked = result.is_err();
@@ -192,6 +195,7 @@ impl CoreWasmBlock {
     async fn drive(
         &self,
         store: &mut TurnStore,
+        instance: &wasmtime::Instance,
         turn: wasmtime::TypedFunc<i64, i32>,
         stamp: Option<wasmtime::Global>,
         backstop: Option<u64>,
@@ -206,6 +210,36 @@ impl CoreWasmBlock {
         let hold: Held = cell.holds().cloned();
         let mut status = Status::Start;
         let mut count = 0u64;
+        // What its captures keep across checkpoints (spec 16, *Incremental
+        // capture and the trusted hint*).
+        let mut tracker = crate::checkpoint::Tracker::default();
+        // A restored Block (spec 16, *Restoring*): its memory, globals and
+        // `/iso` state from its checkpoint, before its first turn; its next
+        // ordinary turn's reason is `restore` when it was captured running
+        // or stopped.
+        let mut restore_reason = false;
+        if let Some((plan, block)) = namespace(store).take_plan() {
+            let memory = store
+                .data()
+                .memory
+                .ok_or_else(|| RuntimeError::wasm("memory", "guest exports no memory"))?;
+            let restored =
+                crate::checkpoint::restore_into(store, instance, &memory, &block, &plan.archive);
+            plan.restored();
+            restored?;
+            namespace(store).restore(&block)?;
+            tracker = crate::checkpoint::Tracker::restored(&block);
+            count = block.turns;
+            slot.set(stamp_of(stamp, &mut *store));
+            status = match block.status.as_str() {
+                "idle" => Status::Idle(None),
+                "stopped" => Status::Stopped { held: false },
+                _ => Status::Running { remainder: None },
+            };
+            // A Block captured stopped holds its stop hold from its
+            // instantiation (taken there, so a release can never come first).
+            restore_reason = block.status != "idle";
+        }
         // A serve turn returned `2`: the run ends when the last hold is
         // released, and the Block gets no further turns.
         let mut finished = false;
@@ -238,6 +272,8 @@ impl CoreWasmBlock {
             let mut counted = false;
             let (budget, woke, kind) = match namespace(store).next_turn().await? {
                 NextTurn::Recorded { budget, woke } => {
+                    // A replay takes its reasons from the transcript.
+                    restore_reason = false;
                     if let Some(target) = namespace(store).stamp_horizon() {
                         let now = stamp_of(stamp, &mut *store).unwrap_or_default();
                         if now.saturating_add(budget) > target {
@@ -275,6 +311,15 @@ impl CoreWasmBlock {
                         .gate(store, &mut status, &hold, &mut needs_grant)
                         .await?
                     {
+                        Gate::Capture(order) => {
+                            // A capture is no turn: the Block's part is read
+                            // at this boundary, and it goes back to its gate.
+                            let part = self
+                                .capture_part(store, instance, &mut tracker, &status, count, &order)
+                                .await;
+                            order.answer(part);
+                            continue;
+                        }
                         Gate::Step(order) => (order.budget, turn::woke("step"), Kind::Step(order)),
                         Gate::Serve(tokens) => (0, turn::woke("serve"), Kind::Serve(tokens)),
                         Gate::Run | Gate::Wait => {
@@ -284,11 +329,11 @@ impl CoreWasmBlock {
                                 Status::Running { remainder } => remainder.take(),
                                 _ => None,
                             };
-                            (
-                                budget.unwrap_or(spec.quantum),
-                                status.woke(),
-                                Kind::Ordinary,
-                            )
+                            let woke = match std::mem::take(&mut restore_reason) {
+                                true => turn::woke("restore"),
+                                false => status.woke(),
+                            };
+                            (budget.unwrap_or(spec.quantum), woke, Kind::Ordinary)
                         }
                     }
                 }
@@ -512,6 +557,7 @@ impl CoreWasmBlock {
     ) -> Result<Gate> {
         let cell = namespace(store).block_cell();
         let Some((holds, key)) = hold else {
+            namespace(store).go_live().await;
             if std::mem::take(needs_grant) {
                 namespace(store).end_grant().await;
             }
@@ -521,6 +567,14 @@ impl CoreWasmBlock {
             return Ok(Gate::Run);
         };
         loop {
+            // A restored Block goes live unless its instance's management
+            // hold is taken — a fork restored held waits for its release
+            // (spec 16, *Restoring*, 4): its mounts reconcile and its timers
+            // and watches are armed (they stay disarmed while any hold is
+            // established), before its wake set is.
+            if !holds.paused() || cell.shutdown_requested() {
+                namespace(store).go_live().await;
+            }
             // An ordinary turn after `running` takes a fresh grant, drawn
             // as usual; held, the Block parks below instead, drawing
             // nothing.
@@ -569,6 +623,96 @@ impl CoreWasmBlock {
                 other => return Ok(other),
             }
         }
+    }
+
+    /// This Block's part of a checkpoint (spec 16, *What a checkpoint
+    /// holds*), read at its boundary in a held instance: its status, stamp,
+    /// turns and wake set; its memory, as pages (asking `written_pages`
+    /// when it exports it); its mutable globals; and its namespace's state.
+    async fn capture_part(
+        &self,
+        store: &mut TurnStore,
+        instance: &wasmtime::Instance,
+        tracker: &mut crate::checkpoint::Tracker,
+        status: &Status,
+        count: u64,
+        order: &crate::hold::CaptureOrder,
+    ) -> std::result::Result<structfs_core_store::Value, StoreError> {
+        use structfs_core_store::Value;
+        let memory = store
+            .data()
+            .memory
+            .ok_or_else(|| StoreError::conflict("the block exports no memory"))?;
+        let hint = match instance.get_typed_func::<(), i32>(&mut *store, "written_pages") {
+            Ok(written) => {
+                let ptr = written
+                    .call_async(&mut *store, ())
+                    .await
+                    .map_err(|e| StoreError::conflict(format!("written_pages trapped: {e:#}")))?;
+                let pages = memory.size(&*store) as usize;
+                let range = super::imports::checked_range(
+                    ptr as u32 as usize,
+                    pages.div_ceil(8),
+                    memory.data_size(&*store),
+                )
+                .map_err(|e| StoreError::conflict(format!("written_pages: {e}")))?;
+                let bitmap = &memory.data(&*store)[range];
+                Some(
+                    (0..pages)
+                        .filter(|page| bitmap[page / 8] & (1 << (page % 8)) != 0)
+                        .map(|page| page as u32)
+                        .collect(),
+                )
+            }
+            Err(_) => None,
+        };
+        let host = store
+            .data_mut()
+            .imports
+            .host_written
+            .replace(Default::default())
+            .unwrap_or_default();
+        let (pages, _) = crate::checkpoint::capture_pages(
+            memory.data(&*store),
+            tracker,
+            hint,
+            host,
+            &order.job,
+        )?;
+        let globals = crate::checkpoint::capture_globals(store, instance)?;
+        let captured = namespace(store).capture().await?;
+        let turns = namespace(store).turns();
+        let mut part = std::collections::BTreeMap::from([
+            ("status".to_string(), Value::from(status.name())),
+            ("turns".to_string(), Value::Unsigned(count)),
+            ("globals".to_string(), globals),
+            ("memory".to_string(), pages),
+            ("iso".to_string(), captured.iso),
+            (
+                "providers".to_string(),
+                Value::Map(captured.providers.into_iter().collect()),
+            ),
+            (
+                "effects".to_string(),
+                Value::Array(captured.effects.into_iter().map(Value::from).collect()),
+            ),
+        ]);
+        if let Some(stamp) = namespace(store).stamp_slot().get() {
+            part.insert("stamp".to_string(), Value::Unsigned(stamp));
+        }
+        if let Some(wake) = turns.and_then(|turns| turns.wake()) {
+            part.insert("wake".to_string(), wake.value);
+        }
+        if let Some(operations) = captured.cursor {
+            part.insert(
+                "cursor".to_string(),
+                Value::Map(std::collections::BTreeMap::from([(
+                    "operations".to_string(),
+                    Value::Unsigned(operations),
+                )])),
+            );
+        }
+        Ok(Value::Map(part))
     }
 
     fn idle(exit: IdleExit) -> structfs_core_store::Value {

@@ -47,6 +47,8 @@ pub(crate) struct BlockRuntime {
     /// `cell.id` it is stable across runs, which is what lets a
     /// recording made today replay tomorrow.
     pub(super) transcript_key: String,
+    /// A restored Block's checkpoint state (spec 16, *Restoring*).
+    pub(super) restore: Option<crate::namespace::RestoreOf>,
     pub(super) task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -67,6 +69,16 @@ impl RtCtx {
     /// transcript's contents are loaded asynchronously by the block's task.
     fn transcript_source(&self, block: &BlockRuntime) -> Result<Option<TranscriptSource>> {
         let key = &block.transcript_key;
+        // A restored Block named in its restore's `replay` continues in
+        // replay from its checkpoint's cursor (spec 16, *Restoring*).
+        if let Some((plan, state)) = &block.restore {
+            if let Some(store) = plan.replay.get(crate::checkpoint::base_key(key)) {
+                return Ok(Some(TranscriptSource::ReplayFrom(
+                    store.clone(),
+                    state.cursor.unwrap_or(0),
+                )));
+            }
+        }
         let opened = match &self.transcript_mode {
             TranscriptMode::Off => return Ok(None),
             TranscriptMode::Record(provider) => provider(key)
@@ -214,6 +226,9 @@ enum TranscriptSource {
     Seek(HostStore, Option<u64>, bool),
     /// A seek to a unit's target: its stamp, and whether it pauses there.
     SeekStamp(HostStore, u64, bool),
+    /// A restored Block's replay from its checkpoint's cursor: the
+    /// operations before it are its restored state's, not replayed.
+    ReplayFrom(HostStore, u64),
 }
 
 impl TranscriptSource {
@@ -242,6 +257,11 @@ impl TranscriptSource {
             TranscriptSource::Replay(store) => BlockTranscript::replaying(store)
                 .await
                 .map_err(|e| format!("transcript for block '{key}': {e}")),
+            TranscriptSource::ReplayFrom(store, cursor) => {
+                BlockTranscript::replaying_from(store, cursor)
+                    .await
+                    .map_err(|e| format!("transcript for block '{key}': {e}"))
+            }
             TranscriptSource::Seek(store, to, round) => {
                 let seeking = match round {
                     true => BlockTranscript::seeking_to_boundary(store, to).await,
@@ -427,7 +447,7 @@ async fn run_namespace(
     transcript: Option<BlockTranscript>,
     session: Option<SessionWitness>,
 ) -> std::result::Result<(), String> {
-    let namespace = Namespace::new(
+    let mut namespace = Namespace::new(
         ctx.clone(),
         Arc::new(IsoSurface::new(iso)),
         block.wiring.clone(),
@@ -436,6 +456,9 @@ async fn run_namespace(
         transcript,
         session,
     );
+    if let Some(restore) = &block.restore {
+        namespace.set_plan(restore.clone());
+    }
     // Spec 05 ties Running to "begins reading requests", but an
     // interactive or client-only block may never read them; the
     // strawman marks Running when the driver's code starts — unless a

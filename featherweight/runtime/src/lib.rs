@@ -79,6 +79,7 @@ pub use admission::{CallBudget, CallBudgetSnapshot, CallLimits, CallMetrics, Cal
 pub(crate) mod archive;
 pub mod assembly;
 pub mod block;
+pub(crate) mod checkpoint;
 pub mod console;
 pub use console::{
     restore_host_terminal, Console, Terminal, TtyMode, TtySize, TtyState, CONSOLE_BUFFER,

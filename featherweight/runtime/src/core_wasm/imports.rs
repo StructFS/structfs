@@ -54,6 +54,9 @@ pub struct CoreImports<S, C> {
     /// The guest's `turn_stamp` export, once looked up (`Some(None)`: it
     /// exports none).
     pub(super) stamp_global: Option<Option<wasmtime::Global>>,
+    /// The memory pages replies were written into since the last capture
+    /// took them, when a turn-driven Block's driver tracks them.
+    pub(super) host_written: Option<std::collections::BTreeSet<u32>>,
 }
 
 impl<S, C> CoreImports<S, C> {
@@ -70,6 +73,22 @@ impl<S, C> CoreImports<S, C> {
             execution: None,
             stamp: None,
             stamp_global: None,
+            host_written: None,
+        }
+    }
+
+    /// Note that a reply wrote `len` bytes at `at` (tracked only when a
+    /// driver asked for it).
+    pub(super) fn host_wrote(&mut self, at: usize, len: usize) {
+        let Some(pages) = &mut self.host_written else {
+            return;
+        };
+        if len == 0 {
+            return;
+        }
+        let page = crate::archive::PAGE_SIZE;
+        for index in at / page..=(at + len - 1) / page {
+            pages.insert(index as u32);
         }
     }
 
@@ -330,7 +349,7 @@ fn ret_record(ptr: u32, len: u32) -> [u8; 8] {
 /// store `{ptr, len}` at the ret pointer. Violations of the guest contract
 /// trap. Evaluates to the reply's status.
 macro_rules! deliver {
-    ($caller:ident, $ret_ptr:expr, $reply:expr, $call:ident $(, $aw:ident)?) => {{
+    ($caller:ident, $get:ident, $ret_ptr:expr, $reply:expr, $call:ident $(, $aw:ident)?) => {{
         let reply: Reply = $reply;
         let memory = guest_memory(&mut $caller)?;
         let ret_ptr = $ret_ptr as u32 as usize;
@@ -356,6 +375,11 @@ macro_rules! deliver {
             ptr as u32
         };
         memory.write(&mut $caller, ret_ptr, &ret_record(ptr, payload.len() as u32))?;
+        // The pages the host wrote, which no guest tracking sees (spec 16,
+        // *Incremental capture and the trusted hint*).
+        let imports = $get($caller.data_mut());
+        imports.host_wrote(ptr as usize, payload.len());
+        imports.host_wrote(ret_ptr, 8);
         Ok(reply.status)
     }};
 }
@@ -375,7 +399,7 @@ macro_rules! read_import {
                 Reply::read(&state.codec, &state.format, result)
             }
         };
-        deliver!($caller, $ret_ptr, reply, $call $(, $aw)?)
+        deliver!($caller, $get, $ret_ptr, reply, $call $(, $aw)?)
     }};
 }
 
@@ -400,7 +424,7 @@ macro_rules! write_import {
                 }
             }
         };
-        deliver!($caller, $ret_ptr, reply, $call $(, $aw)?)
+        deliver!($caller, $get, $ret_ptr, reply, $call $(, $aw)?)
     }};
 }
 

@@ -39,6 +39,10 @@ pub struct BlockDef {
     /// `connect` and `links`, Isotope spec 15). A declaration narrows what
     /// the host grants; it never grants anything itself.
     pub network: Option<Value>,
+    /// A nested assembly given inline (its `artifact` a definition map, as
+    /// a checkpoint's resolved definition holds it; spec 16) rather than by
+    /// a definition file. `artifact` then reads `inline:<block>`.
+    pub inline: Option<Box<AssemblyDef>>,
 }
 
 impl BlockDef {
@@ -52,7 +56,45 @@ impl BlockDef {
             stdio: "null".to_string(),
             spawn: false,
             network: None,
+            inline: None,
         }
+    }
+
+    /// This block's definition as a map, its artifact `artifact`.
+    fn to_value(&self, artifact: Value) -> Value {
+        let mut map = BTreeMap::from([
+            ("artifact".to_string(), artifact),
+            (
+                "serialization".to_string(),
+                Value::from(self.serialization.as_str()),
+            ),
+            ("stdio".to_string(), Value::from(self.stdio.as_str())),
+            ("spawn".to_string(), Value::Bool(self.spawn)),
+        ]);
+        if let Some(hash) = &self.hash {
+            map.insert("hash".to_string(), Value::from(hash.as_str()));
+        }
+        if !self.env.is_empty() {
+            map.insert(
+                "env".to_string(),
+                Value::Map(
+                    self.env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
+                        .collect(),
+                ),
+            );
+        }
+        if !self.args.is_empty() {
+            map.insert(
+                "args".to_string(),
+                Value::Array(self.args.iter().map(|a| Value::from(a.as_str())).collect()),
+            );
+        }
+        if let Some(network) = &self.network {
+            map.insert("network".to_string(), network.clone());
+        }
+        Value::Map(map)
     }
 }
 
@@ -244,17 +286,23 @@ impl AssemblyDef {
                                     "{location}: use either wasm or artifact, not both"
                                 )));
                             }
-                            let mut def = BlockDef::short(expect_string(
-                                fields
-                                    .get("wasm")
-                                    .or_else(|| fields.get("artifact"))
-                                    .ok_or_else(|| {
-                                        RuntimeError::assembly(format!(
-                                            "block '{block_name}' missing artifact"
-                                        ))
-                                    })?,
-                                "artifact",
-                            )?);
+                            let artifact = fields
+                                .get("wasm")
+                                .or_else(|| fields.get("artifact"))
+                                .ok_or_else(|| {
+                                    RuntimeError::assembly(format!(
+                                        "block '{block_name}' missing artifact"
+                                    ))
+                                })?;
+                            let mut def = match artifact {
+                                // A nested assembly given inline.
+                                Value::Map(_) => {
+                                    let mut def = BlockDef::short(format!("inline:{block_name}"));
+                                    def.inline = Some(Box::new(Self::from_value(artifact)?));
+                                    def
+                                }
+                                _ => BlockDef::short(expect_string(artifact, "artifact")?),
+                            };
                             if let Some(v) = fields.get("serialization") {
                                 def.serialization = expect_string(v, "serialization")?;
                             }
@@ -446,6 +494,80 @@ impl AssemblyDef {
         let value = structfs_serde_store::json_to_value(json)
             .map_err(|e| RuntimeError::assembly(format!("definition exceeds limits: {e}")))?;
         Self::from_value(&value)
+    }
+
+    /// This definition as a Value that [`Self::from_value`] reads back,
+    /// each block's artifact as `artifact` names it (a nested assembly's
+    /// may be its definition inline). Extension (`x-`) fields are not kept.
+    pub(crate) fn to_value_with(&self, artifact: &dyn Fn(&str, &BlockDef) -> Value) -> Value {
+        let mut map = BTreeMap::from([
+            ("assembly".to_string(), Value::from(self.name.as_str())),
+            ("public".to_string(), Value::from(self.public.as_str())),
+            (
+                "blocks".to_string(),
+                Value::Map(
+                    self.blocks
+                        .iter()
+                        .map(|(name, block)| (name.clone(), block.to_value(artifact(name, block))))
+                        .collect(),
+                ),
+            ),
+        ]);
+        if let Some(version) = &self.version {
+            map.insert("version".to_string(), Value::from(version.as_str()));
+        }
+        if !self.wiring.is_empty() {
+            map.insert(
+                "wiring".to_string(),
+                Value::Array(
+                    self.wiring
+                        .iter()
+                        .map(|wire| {
+                            let target = match &wire.target {
+                                WireTarget::Block(block) => block.clone(),
+                                WireTarget::Import(import) => format!("${import}"),
+                            };
+                            Value::String(format!("{}:/{} -> {target}", wire.block, wire.prefix))
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        let strings = |entries: &BTreeMap<String, String>| {
+            Value::Map(
+                entries
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::from(v.as_str())))
+                    .collect(),
+            )
+        };
+        if !self.imports.is_empty() {
+            map.insert("imports".to_string(), strings(&self.imports));
+        }
+        if !self.config.is_empty() {
+            map.insert(
+                "config".to_string(),
+                Value::Map(self.config.clone().into_iter().collect()),
+            );
+        }
+        if !self.failure.is_empty() {
+            map.insert(
+                "failure".to_string(),
+                Value::Map(
+                    self.failure
+                        .iter()
+                        .map(|(block, policy)| {
+                            let policy = match policy {
+                                FailurePolicy::FailFast => "fail-fast",
+                                FailurePolicy::Isolate => "isolate",
+                            };
+                            (block.clone(), Value::from(policy))
+                        })
+                        .collect(),
+                ),
+            );
+        }
+        Value::Map(map)
     }
 
     /// The failure policy for a block (default fail-fast).

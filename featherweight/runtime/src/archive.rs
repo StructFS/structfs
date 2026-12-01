@@ -15,10 +15,6 @@
 //! one. An unreferenced item stays until it is deleted (`null`) or the
 //! store ends.
 
-// Captures, restores and pending entries arrive with the capture itself;
-// until then only the store paths use this module.
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -229,17 +225,6 @@ impl Provisional {
             items: Vec::new(),
         }
     }
-
-    /// The archive these references are on.
-    pub(crate) fn archive(&self) -> &Arc<Archive> {
-        &self.archive
-    }
-
-    /// How many references it holds.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.items.len()
-    }
 }
 
 impl Drop for Provisional {
@@ -391,6 +376,19 @@ impl Archive {
         self.insert(kind, name, bytes, Some(guard))
     }
 
+    /// Store a page a capture hashed already (`name` is its hash, and it is
+    /// not all zero), with a provisional reference; whether it was new.
+    pub(crate) fn put_hashed_page(
+        &self,
+        name: String,
+        bytes: &[u8],
+        guard: &mut Provisional,
+    ) -> Result<bool, Error> {
+        let new = !self.lock().pages.contains_key(&name);
+        self.insert(Kind::Page, name, bytes, Some(guard))?;
+        Ok(new)
+    }
+
     /// Take a provisional reference on an item already present (one a
     /// capture reuses, an import or restore names): `false` when it is
     /// not there.
@@ -478,6 +476,7 @@ impl Archive {
 
     /// Whether any item of either kind is referenced (by a checkpoint or a
     /// provisional reference).
+    #[cfg(test)]
     pub(crate) fn referenced(&self) -> Vec<(Kind, String)> {
         let state = self.lock();
         let mut out = Vec::new();
@@ -579,15 +578,6 @@ impl Archive {
                 error: error.to_string(),
             },
         );
-    }
-
-    /// Withdraw a pending id nothing will fill (a capture that was never
-    /// requested from inside, refused before it ran).
-    pub(crate) fn withdraw(&self, id: u64) {
-        let mut state = self.lock();
-        if matches!(state.checkpoints.get(&id), Some(Entry::Pending { .. })) {
-            state.checkpoints.remove(&id);
-        }
     }
 
     /// `write checkpoints <value>`: import a checkpoint value. Every item

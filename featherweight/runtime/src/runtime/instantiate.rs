@@ -15,6 +15,31 @@ use crate::block::{BlockCell, ShutdownMode};
 use crate::error::{Result, RuntimeError};
 use crate::namespace::{host_store, GrantStore, HostInner, HostStore, Target, WiringTable};
 
+/// Where an instantiation's artifacts and Block states come from beyond
+/// the definition and its directory: a restore's archive (artifacts named
+/// `blobs/sha256_…`) and its plan (spec 16, *Restoring*).
+#[derive(Clone, Default)]
+pub(crate) struct Source {
+    pub(crate) archive: Option<Arc<crate::archive::Archive>>,
+    pub(crate) plan: Option<Arc<crate::checkpoint::RestorePlan>>,
+}
+
+/// A checkpoint's `determinism` (spec 16, *What a checkpoint holds*):
+/// `{"mode": "live"}`, or `{"mode": "seeded" | "simulation", "seed": n}`.
+pub(crate) fn determinism_value(determinism: &crate::Determinism) -> structfs_core_store::Value {
+    use structfs_core_store::Value;
+    let (mode, seed) = match determinism {
+        crate::Determinism::Live => ("live", None),
+        crate::Determinism::Seeded { seed } => ("seeded", Some(*seed)),
+        crate::Determinism::Simulation { seed } => ("simulation", Some(*seed)),
+    };
+    let mut map = BTreeMap::from([("mode".to_string(), Value::from(mode))]);
+    if let Some(seed) = seed {
+        map.insert("seed".to_string(), Value::Unsigned(seed));
+    }
+    Value::Map(map)
+}
+
 /// Undoes a partial instantiation: every block created (registered, or
 /// started) anywhere in the tree being instantiated — nested assemblies
 /// included — is shut down and deregistered unless the instantiation
@@ -49,6 +74,10 @@ struct KeyClaim {
 /// order, cycles included.
 struct Prepared {
     def: AssemblyDef,
+    /// `def` resolved: artifacts by blob, nested definitions inline.
+    resolved: structfs_core_store::Value,
+    /// This level's restored Blocks' checkpoint state, by name.
+    restores: BTreeMap<String, crate::namespace::RestoreOf>,
     cells: BTreeMap<String, Arc<BlockCell>>,
     /// Drivers of this level's own (non-nested) blocks; taken when they
     /// register.
@@ -271,7 +300,7 @@ impl RuntimeInner {
         imports: HashMap<String, HostStore>,
         base_dir: &std::path::Path,
     ) -> Result<Arc<AssemblyInstance>> {
-        self.instantiate_starting(def, imports, base_dir, true)
+        self.instantiate_starting(def, imports, base_dir, true, Source::default())
     }
 
     /// [`Self::instantiate`]; with `start` false nothing starts until
@@ -283,8 +312,9 @@ impl RuntimeInner {
         imports: HashMap<String, HostStore>,
         base_dir: &std::path::Path,
         start: bool,
+        source: Source,
     ) -> Result<Arc<AssemblyInstance>> {
-        let instance = self.instantiate_scoped(def, imports, base_dir, &def.name, start);
+        let instance = self.instantiate_scoped(def, imports, base_dir, &def.name, start, &source);
         if !start {
             return instance;
         }
@@ -312,26 +342,26 @@ impl RuntimeInner {
         imports: HashMap<String, HostStore>,
         base_dir: &std::path::Path,
     ) -> Result<Arc<AssemblyInstance>> {
-        self.instantiate_async_starting(def, imports, base_dir, true)
+        self.instantiate_async_starting(def, imports, base_dir, true, Source::default())
             .await
     }
 
     /// [`Self::instantiate_async`]; with `start` false, see
-    /// [`Self::instantiate_starting`].
+    /// [`Self::instantiate_starting`]. A restore names its `source`.
     pub(crate) async fn instantiate_async_starting(
         self: &Arc<Self>,
         def: &AssemblyDef,
         imports: HashMap<String, HostStore>,
         base_dir: &std::path::Path,
         start: bool,
+        source: Source,
     ) -> Result<Arc<AssemblyInstance>> {
         let inner = self.clone();
         let def = def.clone();
         let base_dir = base_dir.to_path_buf();
-        let task = self
-            .ctx
-            .handle
-            .spawn_blocking(move || inner.instantiate_starting(&def, imports, &base_dir, start));
+        let task = self.ctx.handle.spawn_blocking(move || {
+            inner.instantiate_starting(&def, imports, &base_dir, start, source)
+        });
         let mut pending = PendingInstantiation {
             ctx: self.ctx.clone(),
             task: Some(task),
@@ -354,6 +384,7 @@ impl RuntimeInner {
         base_dir: &std::path::Path,
         scope: &str,
         start: bool,
+        source: &Source,
     ) -> Result<Arc<AssemblyInstance>> {
         for import in def.imports.keys() {
             if !imports.contains_key(import) {
@@ -373,7 +404,14 @@ impl RuntimeInner {
         // it; an assembly a block spawns is instantiated here as an
         // instance of its own.
         let holds = crate::hold::Holds::new();
-        let mut prepared = self.prepare(def.clone(), base_dir, scope, &holds, &mut rollback)?;
+        let mut prepared =
+            self.prepare(def.clone(), base_dir, scope, &holds, &mut rollback, source)?;
+        // What a checkpoint holds of the instance as a whole (spec 16).
+        holds.set_instance(crate::hold::InstanceInfo {
+            definition: prepared.resolved.clone(),
+            determinism: determinism_value(&self.ctx.determinism),
+            turnstile: self.ctx.turnstile().cloned(),
+        });
         self.check_seek_target(scope)?;
         // A pausing seek whose target is a Block of this instance holds the
         // instance before anything starts (spec 16, *Seek to a unit*): every
@@ -480,6 +518,7 @@ impl RuntimeInner {
         scope: &str,
         holds: &Arc<crate::hold::Holds>,
         rollback: &mut Rollback,
+        source: &Source,
     ) -> Result<Prepared> {
         // A definition built or edited in code skips the parser's checks;
         // overlapping mounts are refused here before anything registers.
@@ -493,15 +532,57 @@ impl RuntimeInner {
         let mut drivers: BTreeMap<String, Driver> = BTreeMap::new();
         let mut keys: BTreeMap<String, String> = BTreeMap::new();
         let mut children = Vec::new();
+        // The resolved definition a checkpoint holds (spec 16, *What a
+        // checkpoint holds*): each artifact by its blob, nested
+        // definitions inline.
+        let mut resolved: BTreeMap<String, structfs_core_store::Value> = BTreeMap::new();
+        let mut restores: BTreeMap<String, crate::namespace::RestoreOf> = BTreeMap::new();
 
         for (name, block_def) in &def.blocks {
             let artifact = block_def.artifact.as_str();
+            if let Some(inline) = &block_def.inline {
+                check_bindings(&def, name, inline)?;
+                let child_scope = format!("{scope}/{name}");
+                let child = self.prepare(
+                    (**inline).clone(),
+                    base_dir,
+                    &child_scope,
+                    holds,
+                    rollback,
+                    source,
+                )?;
+                resolved.insert(name.clone(), child.resolved.clone());
+                cells.insert(name.clone(), child.public.clone());
+                children.push((name.clone(), child));
+                continue;
+            }
             let prepared = self.prepared.get(artifact).cloned();
             let driver = if let Some(builtin) = artifact.strip_prefix("builtin:") {
                 let factory = self.builtins.get(builtin).cloned().ok_or_else(|| {
                     RuntimeError::assembly(format!("unknown builtin block '{builtin}'"))
                 })?;
+                resolved.insert(name.clone(), structfs_core_store::Value::from(artifact));
                 Driver::Native(factory)
+            } else if let Some((crate::archive::Kind::Blob, blob)) = source
+                .archive
+                .as_ref()
+                .and_then(|_| crate::archive::item_of(artifact))
+            {
+                // A restore's artifact, from the checkpoint's blob: exactly
+                // the captured code.
+                let bytes = source
+                    .archive
+                    .as_ref()
+                    .and_then(|archive| archive.get(crate::archive::Kind::Blob, &blob))
+                    .ok_or_else(|| {
+                        RuntimeError::Store(structfs_core_store::Error::not_found(
+                            Path::parse(artifact).unwrap_or_else(|_| path!("blobs")),
+                        ))
+                    })?;
+                let driver = self.load_artifact(artifact, bytes.to_vec())?;
+                resolved.insert(name.clone(), structfs_core_store::Value::from(artifact));
+                let format = wasm_format(&driver.manifest()?, block_def.serialization.as_str())?;
+                Driver::Wasm(driver, format)
             } else if prepared.is_some() || artifact.ends_with(".wasm") {
                 let driver = match prepared {
                     Some(driver) => driver,
@@ -509,6 +590,11 @@ impl RuntimeInner {
                         self.load_artifact(artifact, std::fs::read(base_dir.join(artifact))?)?
                     }
                 };
+                let by_blob = match driver.artifact_bytes() {
+                    Some(bytes) => format!("blobs/{}", crate::archive::name_of(&bytes)),
+                    None => artifact.to_string(),
+                };
+                resolved.insert(name.clone(), structfs_core_store::Value::from(by_blob));
                 let format = wasm_format(&driver.manifest()?, block_def.serialization.as_str())?;
                 Driver::Wasm(driver, format)
             } else if artifact.ends_with(".json")
@@ -518,14 +604,16 @@ impl RuntimeInner {
                 // The fractal property: a nested assembly is a block. Its
                 // public cell serves as this block's cell, and the wires
                 // on this block bind its imports.
-                let source = std::fs::read_to_string(base_dir.join(artifact))?;
-                let child_def = AssemblyDef::from_str(&source)?;
+                let text = std::fs::read_to_string(base_dir.join(artifact))?;
+                let child_def = AssemblyDef::from_str(&text)?;
                 check_bindings(&def, name, &child_def)?;
                 // The child's scope is its position in the tree, not its
                 // definition's name: two nestings of one definition must
                 // not share transcript identities.
                 let child_scope = format!("{scope}/{name}");
-                let child = self.prepare(child_def, base_dir, &child_scope, holds, rollback)?;
+                let child =
+                    self.prepare(child_def, base_dir, &child_scope, holds, rollback, source)?;
+                resolved.insert(name.clone(), child.resolved.clone());
                 cells.insert(name.clone(), child.public.clone());
                 children.push((name.clone(), child));
                 continue;
@@ -542,9 +630,21 @@ impl RuntimeInner {
             }
             let cell = Arc::new(cell);
             // A native block, or a module without `turn`, is run-driven.
-            let unit = match &driver {
-                Driver::Wasm(driver, _) => driver.turn_unit(),
-                Driver::Native(_) => None,
+            let loaded = match &driver {
+                Driver::Wasm(driver, _) => crate::hold::Loaded {
+                    unit: driver.turn_unit(),
+                    uncheckpointable: driver.checkpointable().err(),
+                    artifact: driver.artifact_bytes(),
+                    replay_key: driver
+                        .manifest()
+                        .ok()
+                        .and_then(|manifest| crate::turn::manifest_replay_key(&manifest).ok())
+                        .flatten(),
+                },
+                Driver::Native(_) => crate::hold::Loaded {
+                    uncheckpointable: Some("it is a native block".to_string()),
+                    ..Default::default()
+                },
             };
             // A Block that will replay a transcript is replaying from the
             // start (spec 16: `paused true` is refused while one replays).
@@ -554,7 +654,38 @@ impl RuntimeInner {
                     | crate::TranscriptMode::Seek { .. }
                     | crate::TranscriptMode::SeekStamp { .. }
             );
-            holds.register(&key, unit, replaying, &cell);
+            // A restored Block: its checkpoint state, applied before its
+            // first turn; its turns reported as captured, so a held fork
+            // reads (and is captured) as it was.
+            let restore = source
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.block(&key).map(|block| (plan.clone(), block)));
+            let replaying = replaying
+                || source.plan.as_ref().is_some_and(|plan| {
+                    plan.replay.contains_key(crate::checkpoint::base_key(&key))
+                });
+            holds.register(&key, loaded, replaying, &cell);
+            if let Some((_, block)) = &restore {
+                let status = match block.status.as_str() {
+                    "idle" => "idle",
+                    "stopped" => "stopped",
+                    _ => "running",
+                };
+                holds.report(
+                    &key,
+                    Some(status),
+                    block.stamp,
+                    block.turns,
+                    block.wake.clone(),
+                );
+                // Captured stopped: its stop hold is taken now, before
+                // anything can release it (a replayed Block takes none).
+                if status == "stopped" && !replaying {
+                    holds.stop(&key);
+                }
+                restores.insert(name.clone(), restore.clone().expect("present"));
+            }
             cell.attach_holds(holds.clone(), key.clone());
             rollback.cells.push(cell.clone());
             cells.insert(name.clone(), cell);
@@ -566,7 +697,15 @@ impl RuntimeInner {
             .get(&def.public)
             .expect("validated by AssemblyDef")
             .clone();
+        let resolved = def.to_value_with(&|name, block| {
+            resolved
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| structfs_core_store::Value::from(block.artifact.as_str()))
+        });
         Ok(Prepared {
+            resolved,
+            restores,
             def,
             cells,
             drivers,
@@ -674,7 +813,10 @@ impl RuntimeInner {
                 };
                 entries.push((wire.prefix.clone(), target));
             }
-            if eager {
+            // A restored Block with state is running already: it starts
+            // with its instance, never lazily.
+            let restore = prepared.restores.remove(&name);
+            if eager || restore.is_some() {
                 prepared.eager.push(cell.clone());
             }
 
@@ -693,6 +835,7 @@ impl RuntimeInner {
                     base_dir: base_dir.to_path_buf(),
                     spawned: prepared.spawned.clone(),
                     transcript_key: prepared.keys[&name].clone(),
+                    restore,
                     task: Mutex::new(None),
                 }),
             );

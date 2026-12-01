@@ -220,6 +220,81 @@ impl IsoSources {
             clock.advance(i64::try_from(ticks).unwrap_or(i64::MAX));
         }
     }
+
+    /// What a checkpoint holds of these sources (spec 16, *What a
+    /// checkpoint holds*): `{entropy, clock_ticks, advance_ns}` — the
+    /// splitmix64 state, the virtual clock's tick count, and the advance
+    /// no transcript line carries yet (`pending` more, still held by the
+    /// Block's recording) — or `None` when they are the world's. Nothing
+    /// is taken: the Block cannot tell.
+    pub(crate) fn export(&self, pending: u64) -> Option<structfs_core_store::Value> {
+        use structfs_core_store::Value;
+        let entropy = self.entropy.as_ref()?;
+        let clock = self.clock.as_ref()?;
+        let entropy = *entropy.lock().unwrap_or_else(|e| e.into_inner());
+        let unrecorded = clock
+            .unrecorded
+            .load(Ordering::SeqCst)
+            .saturating_mul(clock.tick_ns);
+        Some(Value::Map(std::collections::BTreeMap::from([
+            ("entropy".to_string(), Value::Unsigned(entropy)),
+            (
+                "clock_ticks".to_string(),
+                Value::Unsigned(clock.ticks.load(Ordering::SeqCst).max(0) as u64),
+            ),
+            (
+                "advance_ns".to_string(),
+                Value::Unsigned((unrecorded.max(0) as u64).saturating_add(pending)),
+            ),
+        ])))
+    }
+
+    /// Continue from what [`Self::export`] captured: the entropy stream,
+    /// the tick count, and the advance the Block's next recorded operation
+    /// line carries. Refused (`invalid_argument`) when the shape is wrong,
+    /// and (`conflict`) when the sources are live and the capture was not,
+    /// or the other way round.
+    pub(crate) fn import(
+        &self,
+        state: Option<&structfs_core_store::Value>,
+    ) -> Result<(), structfs_core_store::Error> {
+        use structfs_core_store::{Error, Value};
+        let (Some(entropy), Some(clock)) = (&self.entropy, &self.clock) else {
+            return match state {
+                None => Ok(()),
+                Some(_) => Err(Error::conflict(
+                    "the checkpoint's sources are seeded, and this runtime's are live",
+                )),
+            };
+        };
+        let Some(Value::Map(map)) = state else {
+            return Err(Error::conflict(
+                "the checkpoint's sources are live, and this runtime's are seeded",
+            ));
+        };
+        let number = |key: &str| match map.get(key) {
+            Some(Value::Unsigned(n)) => Ok(*n),
+            Some(Value::Integer(n)) if *n >= 0 => Ok(*n as u64),
+            None if key == "advance_ns" => Ok(0),
+            _ => Err(Error::invalid_argument(format!(
+                "a checkpoint's sources.{key} is a non-negative integer"
+            ))),
+        };
+        let (state, ticks, advance) = (
+            number("entropy")?,
+            number("clock_ticks")?,
+            number("advance_ns")?,
+        );
+        *entropy.lock().unwrap_or_else(|e| e.into_inner()) = state;
+        clock
+            .ticks
+            .store(i64::try_from(ticks).unwrap_or(i64::MAX), Ordering::SeqCst);
+        // Carried by the next recorded operation line, as it would have
+        // been in the original.
+        let advance = i64::try_from(advance).unwrap_or(i64::MAX) / clock.tick_ns;
+        clock.unrecorded.store(advance, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 /// Where a `Seeded` idle wait leaves a Block's virtual clock (spec 16,

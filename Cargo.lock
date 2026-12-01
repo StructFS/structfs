@@ -733,6 +733,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "wasmparser 0.254.0",
  "wasmtime",
  "wat",
 ]

@@ -36,6 +36,18 @@ pub trait WasmBlockDriver: Send + Sync + 'static {
     fn turn_unit(&self) -> Option<String> {
         None
     }
+
+    /// Whether checkpoints of the block can be taken (spec 16,
+    /// *Checkpointable modules*), and if not, why. Adapters take none.
+    fn checkpointable(&self) -> std::result::Result<(), String> {
+        Err("its binding does not support checkpoints".to_string())
+    }
+
+    /// The artifact's bytes, which a checkpoint names by blob; `None` when
+    /// the binding takes no checkpoints.
+    fn artifact_bytes(&self) -> Option<Arc<[u8]>> {
+        None
+    }
 }
 
 /// Recognizes and loads wasm artifacts for one binding of the Block ABI.
@@ -108,6 +120,14 @@ impl WasmBlockDriver for CoreWasmDriver {
 
     fn turn_unit(&self) -> Option<String> {
         self.0.turn_unit().map(str::to_string)
+    }
+
+    fn checkpointable(&self) -> std::result::Result<(), String> {
+        self.0.checkpointable().map_err(str::to_string)
+    }
+
+    fn artifact_bytes(&self) -> Option<Arc<[u8]>> {
+        Some(self.0.artifact_bytes())
     }
 }
 
