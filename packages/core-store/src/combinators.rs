@@ -293,8 +293,10 @@ impl TryFrom<LayerShape> for Layer {
 /// A cascade only makes these shapes, and decoding a layer
 /// ([`Layer::from_value`] or serde) refuses others: a `Set` never holds a
 /// mergeable map (that is an opaque map), an opaque map holds no
-/// transparent map or `Whiteouts`, and `Whiteouts` hold only `Delete`s and
-/// `Whiteouts`.
+/// transparent map, `Whiteouts` or `Delete` (deleting inside one removes
+/// the child), `Whiteouts` hold only `Delete`s and `Whiteouts`, and no
+/// transparent map or `Whiteouts` is empty (edits remove those). So a
+/// decoded layer is one some history of edits produces.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerNode {
@@ -534,6 +536,9 @@ impl LayerNode {
             LayerNode::Set(_) | LayerNode::Delete => return Ok(()),
             LayerNode::Map { children, .. } | LayerNode::Whiteouts(children) => children,
         };
+        if self.is_empty_transparent() {
+            return refuse(at, "an empty transparent map or whiteouts");
+        }
         for (key, child) in children {
             at.push(key.clone());
             match (self, child) {
@@ -545,6 +550,9 @@ impl LayerNode {
                     if child.transparent_children().is_some() =>
                 {
                     return refuse(at, "an opaque map holds a transparent map or whiteouts");
+                }
+                (LayerNode::Map { opaque: true, .. }, LayerNode::Delete) => {
+                    return refuse(at, "an opaque map holds a delete");
                 }
                 _ => {}
             }
@@ -691,8 +699,10 @@ impl Layer {
     /// layer; anything that is not the encoding, or a node shape no cascade
     /// makes (see [`LayerNode`]: a `Whiteouts` holding anything but
     /// `Delete`s and `Whiteouts`, a `Set` holding a mergeable map, an
-    /// opaque map holding a transparent map or `Whiteouts`), is
-    /// `InvalidArgument`. Serde deserialisation checks the same shapes.
+    /// opaque map holding a transparent map, `Whiteouts` or `Delete`, an
+    /// empty transparent map or `Whiteouts`), is `InvalidArgument`, so
+    /// `from_value` is a strict inverse of [`to_value`](Self::to_value).
+    /// Serde deserialisation checks the same shapes.
     pub fn from_value(value: &Value) -> Result<Self, Error> {
         let layer = Self {
             root: match value {
@@ -2910,6 +2920,16 @@ mod tests {
             // An opaque map holding a transparent map or whiteouts.
             map(true, map_of(&[("a", map(false, map_of(&[])))])),
             map(true, map_of(&[("a", node("whiteouts", map_of(&[])))])),
+            // Shapes no edit makes: an empty transparent map or whiteouts
+            // (at the root or beneath), and a delete inside an opaque map.
+            map(false, map_of(&[])),
+            node("whiteouts", map_of(&[])),
+            map(false, map_of(&[("a", map(false, map_of(&[])))])),
+            node(
+                "whiteouts",
+                map_of(&[("a", node("whiteouts", map_of(&[])))]),
+            ),
+            map(true, map_of(&[("a", Value::from("delete"))])),
         ];
         for value in bad {
             let decoded = Layer::from_value(&value);
