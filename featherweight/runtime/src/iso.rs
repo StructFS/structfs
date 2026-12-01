@@ -1513,6 +1513,18 @@ impl IsoSurface {
         self.sources.fast_forward(words, ticks);
     }
 
+    /// The scheduler's passage of time not yet on the transcript, in
+    /// nanoseconds, now taken (spec 16, *Clock records*).
+    pub(crate) fn take_unrecorded_passage(&self) -> i64 {
+        self.sources.take_unrecorded()
+    }
+
+    /// Hold the scheduler's passage of time off this Block's clock while
+    /// it replays (a seek's landing sets the clock), or let go of it.
+    pub(crate) fn hold_passage(&self, held: bool) {
+        self.sources.hold_passage(held);
+    }
+
     /// Whether `rel` (beneath `iso/`) is a path this surface serves and
     /// declares `blocking`.
     pub(crate) fn declares_blocking(&self, rel: &Path) -> bool {

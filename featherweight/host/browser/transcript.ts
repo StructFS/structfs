@@ -161,6 +161,9 @@ function segmentsOf(lines: readonly TranscriptLine[]): {
   lines.forEach((line, index) => {
     if ((line.op as string) === "class") {
       pins.push({ before: operations, pin: line as ClassRecord });
+    } else if ((line.op as string) === "clock") {
+      // A clock record (spec 16): the native simulated scheduler's passage
+      // of time. Not an operation; this host has no such scheduler.
     } else if (isRepeatLine(line)) {
       const repeat = repeatOf(line);
       if (repeat === undefined || repeat.period > recent.length) throw malformedRepeat(index);

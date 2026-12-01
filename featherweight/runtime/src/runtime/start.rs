@@ -213,6 +213,12 @@ impl TranscriptSource {
         wiring: &WiringTable,
         effect_payloads: bool,
     ) -> std::result::Result<BlockTranscript, String> {
+        // A replayed Block's clock is the transcript's: the scheduler's
+        // passages of time skip it until a seek hands off (spec 16, *Clock
+        // records*), so the fast-forward is the whole of its prefix's time.
+        if !matches!(self, TranscriptSource::Record(_)) {
+            sources.hold_passage(true);
+        }
         match self {
             TranscriptSource::Record(store) => {
                 Ok(BlockTranscript::recording(store, effect_payloads))

@@ -339,7 +339,7 @@ impl Turnstile {
             }
             // One passage of time for every block, call-parked ones too.
             for clock in &clocks {
-                clock.advance_ns(span);
+                clock.pass_ns(span);
             }
             for wakes in &waiting {
                 wakes.fire_due();

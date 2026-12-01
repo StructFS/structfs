@@ -215,6 +215,26 @@ pub fn is_compat_record(line: &Value) -> bool {
     matches!(line.get(&path!("op")), Some(Value::String(op)) if op == COMPAT_RECORD)
 }
 
+/// The `op` of a clock record (spec 16, *Clock records*): `{"op":
+/// "clock", "advance_ns": n}`, the virtual time the deterministic
+/// scheduler passed on the Block's clock since its last line, written
+/// before the next operation (under `Simulation` only). Not an operation:
+/// like a class record it has a line index and operation counts skip it;
+/// a seek's fast-forward adds it to the clock.
+pub(crate) const CLOCK_RECORD: &str = "clock";
+
+/// Whether a transcript line (as [`read_log`] returns it) is a clock
+/// record.
+pub fn is_clock_record(line: &Value) -> bool {
+    matches!(line.get(&path!("op")), Some(Value::String(op)) if op == CLOCK_RECORD)
+}
+
+/// A line that is not an operation and stands for none: a class, compat
+/// or clock record.
+fn is_annotation(line: &Value) -> bool {
+    is_class_record(line) || is_compat_record(line) || is_clock_record(line)
+}
+
 /// The `op` of a turn line (spec 16, *Turn lines*): `{"op": "turn",
 /// "budget": b, "woke": {...}}`, written before a turn-driven Block's turn
 /// runs. An operation: it counts in seek horizons and replay counts.
@@ -333,7 +353,7 @@ fn stamped_before(stamped: &[bool], j: u64) -> u64 {
 pub fn operations(lines: &[Value]) -> Result<Operations<'_>, Error> {
     let mut ops = 0u64;
     for (index, line) in (0u64..).zip(lines) {
-        if is_class_record(line) || is_compat_record(line) {
+        if is_annotation(line) {
             continue;
         }
         if is_repeat_record(line) {
@@ -461,7 +481,7 @@ impl Iterator for Operations<'_> {
             }
             self.run = None;
             let (index, line) = self.lines.next()?;
-            if is_class_record(line) || is_compat_record(line) {
+            if is_annotation(line) {
                 continue;
             }
             if is_repeat_record(line) {
@@ -870,15 +890,18 @@ pub(crate) enum Line {
     },
     /// A class record.
     Class(Pin),
+    /// A clock record: the scheduler's passage of time, in ticks.
+    Clock(u64),
 }
 
 impl Line {
-    /// The operations this line stands for (none, for a class record).
+    /// The operations this line stands for (none, for a class or clock
+    /// record).
     fn operations(&self) -> u64 {
         match self {
             Line::Op(..) => 1,
             Line::Repeat { count, at, .. } => count - at,
-            Line::Class(_) => 0,
+            Line::Class(_) | Line::Clock(_) => 0,
         }
     }
 }
@@ -1258,13 +1281,49 @@ impl BlockTranscript {
         Ok(())
     }
 
-    /// The class records that come next, before the next operation entry.
+    /// Append a clock record (spec 16, *Clock records*): the scheduler
+    /// passed `advance_ns` of virtual time on the Block's clock since its
+    /// last line. Not an operation; like a class record it ends the repeat
+    /// line in progress.
+    pub(crate) async fn record_clock(&mut self, advance_ns: i64) -> Result<(), Error> {
+        let BlockTranscript::Recording {
+            log,
+            lines,
+            encoder,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        if advance_ns <= 0 {
+            return Ok(());
+        }
+        let ended = {
+            let mut encoder = lock(encoder);
+            encoder.check()?;
+            encoder.end()
+        };
+        if let Some(run) = ended {
+            append(log, encoder, run.to_value()).await?;
+        }
+        let record = Value::Map(std::collections::BTreeMap::from([
+            ("op".to_string(), Value::from(CLOCK_RECORD)),
+            ("advance_ns".to_string(), Value::Integer(advance_ns)),
+        ]));
+        append(log, encoder, record).await?;
+        *lines += 1;
+        Ok(())
+    }
+
+    /// The class records that come next, before the next operation entry
+    /// (clock records among them are passed over: a replay answers clock
+    /// reads from the transcript).
     pub(crate) fn take_pins(&mut self) -> Vec<Pin> {
         let BlockTranscript::Replaying { entries, .. } = self else {
             return Vec::new();
         };
         let mut pins = Vec::new();
-        while let Some(Line::Class(_)) = entries.front() {
+        while let Some(Line::Class(_) | Line::Clock(_)) = entries.front() {
             if let Some(Line::Class(pin)) = entries.pop_front() {
                 pins.push(pin);
             }
@@ -1385,7 +1444,7 @@ impl BlockTranscript {
                 stamps,
                 ..
             } => Some((*line, Recorded::repeated(cycle, *at, *stamps))),
-            Line::Class(_) => None,
+            Line::Class(_) | Line::Clock(_) => None,
         });
         match next {
             Some((index, recorded))
@@ -1500,8 +1559,14 @@ fn profile_of(entries: &VecDeque<Line>, resumes: impl Fn(&Path) -> bool) -> Prea
                     .filter(|(_, _, times)| *times > 0)
                     .collect()
             }
-            Line::Class(_) => Vec::new(),
+            Line::Class(_) | Line::Clock(_) => Vec::new(),
         });
+        // The scheduler's passages of time the prefix's clock records hold.
+        for line in entries {
+            if let Line::Clock(ticks) = line {
+                profile.clock_ticks = profile.clock_ticks.saturating_add(*ticks);
+            }
+        }
         for (index, recorded, times) in operations {
             // Turn and turned lines consume no source and write nothing.
             let Recorded::Entry(entry) = &**recorded else {
@@ -1584,6 +1649,22 @@ impl BlockTranscript {
                     )
                 })?;
                 entries.push_back(Line::Class(pin));
+            } else if is_clock_record(&item) {
+                let ns = match item.get(&path!("advance_ns")) {
+                    Some(Value::Integer(ns)) => u64::try_from(*ns).ok(),
+                    Some(Value::Unsigned(ns)) => Some(*ns),
+                    _ => None,
+                };
+                let ticks = ns
+                    .map(|ns| ns.div_ceil(crate::determinism::TICK_NS.unsigned_abs()))
+                    .ok_or_else(|| {
+                        Error::store(
+                            "transcript",
+                            "replay",
+                            format!("malformed clock record at line {index}"),
+                        )
+                    })?;
+                entries.push_back(Line::Clock(ticks));
             } else if is_repeat_record(&item) {
                 let (period, count) = repeat_of(&item)
                     .filter(|(period, _)| *period <= recent.len())
@@ -1861,7 +1942,7 @@ impl BlockTranscript {
             !matches!(entries.front(), Some(Line::Class(_))),
             "a class record was not taken before {asked}"
         );
-        while let Some(Line::Class(_)) = entries.front() {
+        while let Some(Line::Class(_) | Line::Clock(_)) = entries.front() {
             entries.pop_front();
         }
         // A repeat line answers its operations in turn, every one at the
@@ -2844,6 +2925,41 @@ mod tests {
 
     /// A repeat line's operations count in a seek's profile as many times
     /// as they are answered; a hostile count saturates.
+    #[tokio::test]
+    async fn clock_records_are_lines_a_seek_adds_to_its_clock() {
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        let at = path!("iso/time/monotonic");
+        let now = |ms: i64| Ok(Some(Record::parsed(Value::Integer(ms * 1_000_000))));
+        transcript.record_read(&at, &now(0)).await.unwrap();
+        transcript.record_clock(10_000_000).await.unwrap();
+        transcript.record_clock(0).await.unwrap();
+        transcript.record_read(&at, &now(11)).await.unwrap();
+        transcript.record_clock(5_000_000).await.unwrap();
+        transcript.record_read(&at, &now(17)).await.unwrap();
+        let lines = read_log(&log).await.unwrap();
+        // A zero passage writes nothing; each other one is a line, and no
+        // operation.
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.iter().filter(|line| is_clock_record(line)).count(), 2);
+        assert_eq!(operations(&lines).unwrap().count(), 3);
+        // A seek adds the passages before its horizon to the read ticks.
+        for (to, ticks) in [(1, 1), (2, 12), (3, 18)] {
+            let seek = BlockTranscript::seeking(log.clone(), Some(to))
+                .await
+                .unwrap();
+            assert_eq!(seek.preamble_profile(|_| false).clock_ticks, ticks, "{to}");
+        }
+        // A replay passes over them.
+        let mut replay = BlockTranscript::replaying(log.clone()).await.unwrap();
+        for ms in [0, 11, 17] {
+            assert!(replay.take_pins().is_empty());
+            let answer = replay.replay_read(&at).unwrap().unwrap();
+            assert_eq!(answer.as_value(), Some(&Value::Integer(ms * 1_000_000)));
+        }
+        assert_eq!(replay.remaining(), 0);
+    }
+
     #[tokio::test]
     async fn preamble_profiles_count_repeated_operations() {
         let found = |at: &str| {

@@ -873,6 +873,83 @@ async fn live_input_wakes_an_idle_block_under_simulation() {
     assert_eq!(woken, ["watch"]);
 }
 
+/// A turn-driven Block that, in each of four turns (its `turn_stamp` the
+/// turn's number), reads `iso/time/monotonic` and writes the answer and a
+/// `|` to stdout; its first turn sets a wake set holding only an
+/// `iso/time/after/10` watch, so between turns the scheduler passes 10 ms
+/// of virtual time; the fourth finishes.
+fn sim_clocker() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[
+            "iso/time/monotonic",
+            "iso/stdio/stdout",
+            r#""|""#,
+            "iso/turn/wake",
+            r#"{"watches":[{"path":"iso/time/after/10","tag":"t"}]}"#,
+        ],
+        &format!(
+            r#"(global $stamp (export "turn_stamp") (mut i64) (i64.const 0))
+               (func (export "turn") (param i64) (result i32)
+                 (local $p i32) (local $n i32)
+                 (global.set $bump (i32.const 65536))
+                 (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+                 (global.set $stamp (i64.extend_i32_u (global.get $turns)))
+                 {}
+                 (local.set $p (i32.load (i32.const 16)))
+                 (local.set $n (i32.load (i32.const 20)))
+                 (drop (call $write (global.get $lit_2) (global.get $len_2)
+                   (local.get $p) (local.get $n) (i32.const 24)))
+                 {}
+                 (if (i32.eq (global.get $turns) (i32.const 1)) (then {}))
+                 (select (i32.const 2) (i32.const 1) (i32.eq (global.get $turns) (i32.const 4))))"#,
+            read_lit(1),
+            write_lit(2, 3),
+            write_lit(4, 5)
+        ),
+    )
+}
+
+/// Spec 16, *Clock records*: under `Simulation` the scheduler's passages
+/// of time are on the transcript, so a seek into a simulated run that
+/// passed virtual time lands with the clock the straight run had: the
+/// continuation reads the same instants.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_into_a_simulated_run_keeps_its_clock() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let simulated = || config().with_determinism(Determinism::Simulation { seed: 7 });
+    let straight = ScriptedStdio::interactive();
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::Record(provider.clone())),
+        straight.clone(),
+    );
+    let cell = finish(instantiate(&runtime, dir.path(), &sim_clocker(), &[])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    assert_eq!(straight.output(), "0|11000000|22000000|33000000|");
+    assert!(lines_of(&transcripts)
+        .await
+        .iter()
+        .any(featherweight_runtime::transcript::is_clock_record));
+
+    let seeked = ScriptedStdio::interactive();
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::SeekStamp {
+            provider,
+            target: "turns/c".to_string(),
+            stamp: 2,
+            pause: false,
+            to: Arc::new(|_: &str| None),
+        }),
+        seeked.clone(),
+    );
+    let cell = finish(instantiate(&runtime, dir.path(), &sim_clocker(), &[])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // The replayed turns wrote nothing live; the continuation's reads are
+    // the straight run's.
+    assert_eq!(seeked.output(), "22000000|33000000|");
+}
+
 /// Under `Simulation`, a run-driven Block is refused `iso/timers` and
 /// `iso/watches` (`conflict`) exactly as before turn-driven Blocks were
 /// admitted them (spec 09; spec 16, *Turns Under Determinism*).

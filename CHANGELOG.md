@@ -52,6 +52,16 @@ marks changes that need caller edits or change observable behaviour.
   once. Inside a turn, `iso/time/after/{ms}` answers absent under
   `Simulation`. A replayed turn-driven Block evaluates no wakes: each turn
   follows the last with its next grant.
+- featherweight-runtime: clock records on transcripts (spec 16, *Clock
+  records*). Under `Determinism::Simulation`, a transcribed Block's
+  recording gains `{"op": "clock", "advance_ns": n}` lines for the virtual
+  time the scheduler passed on its clock, each written before the
+  Block's next operation line. They are not operations (operation counts
+  and seek horizons skip them; `transcript::is_clock_record` names them);
+  a seek adds its prefix's clock records to the clock it fast-forwards,
+  so a seek into a simulated run reads the instants the straight run read,
+  and the scheduler's passages skip a Block's clock while it replays. The
+  browser host's transcript reader passes over them.
 - featherweight-runtime: turn lines and stamps on transcripts (spec 16,
   *Transcript Additions*). A transcribed turn-driven Block records a
   `{"op": "turn", "budget", "woke"}` line before each turn and a

@@ -34,7 +34,7 @@
 //! changes a surviving run's values, but whether a run survives a
 //! timeout is the host's, not the seed's.
 
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::hash::{fnv1a, splitmix64};
@@ -110,6 +110,21 @@ impl IsoSources {
     /// time is live.
     pub(crate) fn peek_monotonic(&self) -> Option<i64> {
         self.clock.as_ref().map(|clock| clock.peek_ns())
+    }
+
+    /// The scheduler's passage of time not yet on the transcript, in
+    /// nanoseconds, now taken (0 when time is live).
+    pub(crate) fn take_unrecorded(&self) -> i64 {
+        self.clock
+            .as_ref()
+            .map_or(0, |clock| clock.take_unrecorded())
+    }
+
+    /// Hold (or let go of) the scheduler's passage of time for this clock.
+    pub(crate) fn hold_passage(&self, held: bool) {
+        if let Some(clock) = &self.clock {
+            clock.hold_passage(held);
+        }
     }
 
     /// The next `n` deterministic bytes, or `None` when entropy is live.
@@ -223,9 +238,44 @@ pub(crate) struct VirtualClock {
     epoch_ns: i64,
     tick_ns: i64,
     ticks: AtomicI64,
+    /// Ticks the scheduler's passages of time added that no transcript
+    /// line accounts for yet ([`Self::take_unrecorded`]).
+    unrecorded: AtomicI64,
+    /// While set, the scheduler's passages of time skip this clock: its
+    /// block is replaying a seek's prefix, whose clock the landing sets.
+    passage_held: AtomicBool,
 }
 
+/// Nanoseconds per virtual-clock tick (each clock read advances one).
+pub(crate) const TICK_NS: i64 = 1_000_000;
+
 impl VirtualClock {
+    /// The scheduler's passage of time under `Simulation` (spec 16): an
+    /// advance by `ns` (rounded up to whole ticks), which no operation of
+    /// the block's own accounts for, so it is counted for the block's
+    /// transcript to record. Skipped while the passage is held.
+    pub(crate) fn pass_ns(&self, ns: i64) {
+        if ns <= 0 || self.passage_held.load(Ordering::SeqCst) {
+            return;
+        }
+        let ticks = (i128::from(ns) + i128::from(self.tick_ns) - 1) / i128::from(self.tick_ns);
+        let ticks = i64::try_from(ticks).unwrap_or(i64::MAX);
+        self.advance(ticks);
+        self.unrecorded.fetch_add(ticks, Ordering::SeqCst);
+    }
+
+    /// The nanoseconds of passage not yet recorded, now taken.
+    pub(crate) fn take_unrecorded(&self) -> i64 {
+        self.unrecorded
+            .swap(0, Ordering::SeqCst)
+            .saturating_mul(self.tick_ns)
+    }
+
+    /// Hold (or let go of) the scheduler's passage of time for this clock.
+    pub(crate) fn hold_passage(&self, held: bool) {
+        self.passage_held.store(held, Ordering::SeqCst);
+    }
+
     /// Monotonic nanoseconds now, without the tick a read takes.
     pub(crate) fn peek_ns(&self) -> i64 {
         self.tick_ns
@@ -258,8 +308,10 @@ impl Default for VirtualClock {
             // 2000-01-01T00:00:00Z: recognizably not the real clock,
             // valid to every date library.
             epoch_ns: 946_684_800_000_000_000,
-            tick_ns: 1_000_000, // 1ms per read
+            tick_ns: TICK_NS, // 1ms per read
             ticks: AtomicI64::new(0),
+            unrecorded: AtomicI64::new(0),
+            passage_held: AtomicBool::new(false),
         }
     }
 }

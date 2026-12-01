@@ -729,6 +729,7 @@ impl Namespace {
     /// says: its turn line, recorded (a replay consumed it already) and
     /// witnessed.
     pub(crate) async fn begin_turn(&mut self, budget: u64, woke: &Value) -> Result<(), Error> {
+        self.record_passage().await?;
         let entry = match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => transcript.last_line(),
             Some(transcript) => transcript.record_turn(budget, woke).await?,
@@ -746,6 +747,7 @@ impl Namespace {
         // A seek's prefix that ends inside a turn went live at its last
         // operation; one that ends just before this line goes live here.
         self.hand_off_if_ready().await;
+        self.record_passage().await?;
         let entry = match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
                 transcript.set_shutting_down(self.cell.shutdown_requested());
@@ -1055,6 +1057,18 @@ impl Namespace {
         }
     }
 
+    /// Write the scheduler's passage of time since the last line (under
+    /// `Simulation`) into the recorded transcript as a clock record, ahead
+    /// of the operation line that follows: a seek adds it back to the clock
+    /// (spec 16, *Clock records*).
+    async fn record_passage(&mut self) -> Result<(), Error> {
+        let passed = self.iso.take_unrecorded_passage();
+        match &mut self.transcript {
+            Some(transcript) if passed > 0 => transcript.record_clock(passed).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Write the descriptors pinned since the last call into the recorded
     /// transcript, ahead of the operation entry that follows.
     async fn flush_pins(&mut self) -> Result<(), Error> {
@@ -1109,6 +1123,9 @@ impl Namespace {
     async fn hand_off(&mut self) {
         {
             self.transcript = Some(BlockTranscript::HandedOff);
+            // The landing set the clock; the scheduler's time passes for
+            // it again from here.
+            self.iso.hold_passage(false);
             // Live from here: watches read descriptors live again (the
             // prefix's pins stay, and re-armed watches are judged by them).
             self.meta.set_mode(crate::meta::Mode::Live);
@@ -1189,6 +1206,7 @@ impl structfs_core_store::AsyncReader for Namespace {
             None => self.read_live(from).await,
         };
         self.flush_pins().await?;
+        self.record_passage().await?;
         // The session log links the line the operation was recorded at.
         let entry = match &mut self.transcript {
             Some(transcript) => transcript.record_read(from, &result).await?,
@@ -1282,6 +1300,7 @@ impl structfs_core_store::AsyncWriter for Namespace {
         };
         // Pins an arm's watchability check learned, too.
         self.flush_pins().await?;
+        self.record_passage().await?;
         let entry = match &mut self.transcript {
             Some(transcript) => transcript.record_write(to, wrote, payload, &result).await?,
             None => None,

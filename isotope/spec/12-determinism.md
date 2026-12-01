@@ -697,8 +697,9 @@ read `lost`). A prefix whose effects stay
 inside `/iso` is safe; virtual providers (seeded entropy, the virtual
 clock) must be fast-forwarded past the prefix so a seeded continuation
 is the same run a straight execution would have been — every entropy
-draw, every clock read, and every virtual `time/after/{ms}` span the
-prefix consumed; and inputs that
+draw, every clock read, every virtual `time/after/{ms}` span the
+prefix consumed, and every passage of time a deterministic scheduler
+recorded in it (spec 16, *Clock records*); and inputs that
 legitimately move on (the wall clock, a peer's answers to *later*
 reads) simply move on, exactly as a clock is allowed to jump.
 

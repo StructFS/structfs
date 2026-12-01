@@ -670,6 +670,35 @@ global's value at the moment the import was called:
   so it still compresses. With this, spec 12's rule holds as written: a
   repeat line, expanded, is exactly the lines it replaced.
 
+### Clock records
+
+Under `Simulation` the scheduler advances every Block's virtual clock
+when nothing can run (*Turns Under Determinism*, 4). No operation of the
+Block accounts for that time, so a transcribed Block records it:
+
+```json
+{"op": "clock", "advance_ns": 10000000}
+```
+
+A **clock record** says that the scheduler passed `advance_ns` of virtual
+time on the Block's clock since the Block's previous line. It is written
+just before the Block's next operation line (an entry, a turn or turned
+line), so it falls inside a seek horizon exactly when that operation does.
+Like a class record, it has a line index and is not an operation:
+operation counts and seek horizons skip it, and it ends the repeat line in
+progress. A replay passes over it, because the replay answers clock reads
+from the transcript. A seek's fast-forward of the clock (spec 12, *Seek*)
+adds the clock records of its prefix to the ticks the prefix's clock reads
+consumed, so the continuation reads the instants the straight run read.
+While a Block replays, the scheduler's passages of time skip its clock,
+and they reach it again from the handoff.
+
+Only the scheduler's passages are recorded. Under `Seeded`, an idle Block
+whose deadline completes at once by advancing its clock records nothing
+yet, so a seek past such an idle lands with its clock behind the straight
+run. That is a known gap: recording the advance as a clock record would
+end the repeat line of every idle turn.
+
 ### Seek to a unit
 
 A seek's horizon (spec 12, *Seek*) may be given in the Block's unit as
@@ -1543,7 +1572,8 @@ Concretely, against the reference runtime (`featherweight/runtime`):
   gains an offset (a restored base) and a stop while held. `IsoSources`
   exports and imports its entropy state and tick count.
 - **Transcripts** (`transcript.rs`). `TranscriptEntry` gains `stamp`. New
-  line kinds `turn` and `turned` (operations) and `compat` (not one).
+  line kinds `turn` and `turned` (operations), and `compat` and `clock`
+  (not operations).
   `RunEncoder` leaves `stamp` out of identity and encodes stamp
   progressions on repeat lines. Replay calls turns with recorded budgets
   and splits turns for unit seeks. `SeekPoint` gains a unit horizon, and
