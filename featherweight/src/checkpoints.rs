@@ -14,11 +14,16 @@
 //! - **Ids are kept.** A run with `--checkpoints DIR` mints its ids past
 //!   the highest id DIR holds ([`continue_ids`]), reading none of DIR's
 //!   checkpoints; a restore imports only the checkpoint it names, and its
-//!   items. An export never writes over a file: each is published under a
-//!   name nothing has (a hard link, which fails if the name exists, so two
-//!   concurrent exports cannot replace each other's), and a checkpoint
-//!   file already there holding the same value is left alone, one holding
-//!   another is an error naming it.
+//!   items. Ids past `i64::MAX`, and names that spell no id, are not the
+//!   directory's checkpoints. An export never writes over a file: each is
+//!   published under a name nothing has (a hard link, which fails if the
+//!   name exists; where the filesystem makes no hard links, a check that
+//!   the name is free and a rename), and a checkpoint file already there
+//!   holding the same value is left alone, one holding another is an
+//!   error naming it.
+//! - **One writer per directory.** A run writing to DIR holds an
+//!   exclusive advisory lock on `DIR/.lock` ([`DirLock`]) from before it
+//!   starts; a second `fw` writing there refuses at once.
 //! - **Nothing outside DIR is read.** Only the files a checkpoint's
 //!   checked items name are read (`pages/sha256_<hex>`,
 //!   `blobs/sha256_<hex>`: no other path can be spelled), each a regular
@@ -184,10 +189,13 @@ pub fn ids(dir: &FsPath) -> Result<Vec<u64>, String> {
     for entry in std::fs::read_dir(&at).map_err(|e| format!("{}: {e}", at.display()))? {
         let entry = entry.map_err(|e| format!("{}: {e}", at.display()))?;
         let name = entry.file_name();
+        // Any other name (a stray file, an id past the bound) is not a
+        // checkpoint of the directory's, and is left alone.
         let Some(id) = name
             .to_str()
             .and_then(|name| name.strip_suffix(".json"))
             .and_then(structfs_core_store::PathComponent::id_of)
+            .filter(|id| *id <= MAX_ID)
         else {
             continue;
         };
@@ -197,9 +205,16 @@ pub fn ids(dir: &FsPath) -> Result<Vec<u64>, String> {
     Ok(ids)
 }
 
+/// The largest checkpoint id a directory holds: an id past it (up to
+/// `u64::MAX`) would leave a store no ids to mint after it.
+pub const MAX_ID: u64 = i64::MAX as u64;
+
 /// Checkpoint `id`'s value in `dir`, checked as an import checks it, and
 /// the items it names (store paths).
 pub fn value(dir: &FsPath, id: u64) -> Result<(Value, Vec<String>), String> {
+    if id > MAX_ID {
+        return Err(format!("checkpoint ids are at most {MAX_ID}, not {id}"));
+    }
     let at = collection(dir, "checkpoints")?
         .ok_or_else(|| format!("{} holds no checkpoints", dir.display()))?;
     let file = at.join(format!("{id}.json"));
@@ -267,9 +282,53 @@ pub async fn import(
 pub fn continue_ids(mgmt: &ManagementStore, dir: &FsPath) -> Result<Option<u64>, String> {
     let highest = ids(dir)?.into_iter().max();
     if let Some(highest) = highest {
-        mgmt.skip_checkpoint_id(highest);
+        mgmt.skip_checkpoint_id(highest)
+            .map_err(|e| e.to_string())?;
     }
     Ok(highest)
+}
+
+/// One writer per directory: an exclusive advisory lock on `DIR/.lock`
+/// (created, with DIR, when absent), held while it lives. `fw` takes it
+/// before a run that writes checkpoints to DIR starts, so a second `fw`
+/// writing there refuses at once instead of minting the same ids; while
+/// it is held, every temporary file in DIR is a dead writer's.
+pub struct DirLock {
+    _file: std::fs::File,
+}
+
+impl DirLock {
+    /// Take `dir`'s lock without waiting: `Err` naming DIR when another
+    /// process holds it (or it cannot be taken).
+    pub fn take(dir: &FsPath) -> Result<DirLock, String> {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let at = dir.join(".lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&at)
+            .map_err(|e| format!("{}: {e}", at.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: flock(2) on a descriptor this function owns.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let e = std::io::Error::last_os_error();
+                return Err(match e.raw_os_error() {
+                    Some(libc::EWOULDBLOCK) => format!(
+                        "another fw is writing checkpoints to {} (it holds {}); one writer \
+                         per directory",
+                        dir.display(),
+                        at.display()
+                    ),
+                    _ => format!("{}: {e}", at.display()),
+                });
+            }
+        }
+        Ok(DirLock { _file: file })
+    }
 }
 
 /// The temporary files' prefix: `.tmp-<pid>-<n>-<name>`.
@@ -317,12 +376,56 @@ enum Published {
 
 /// Publish `bytes` as `dir/name`, never replacing what is there: written
 /// to a temporary file, synced, then hard-linked to its name (which fails
-/// if the name exists, atomically, so two writers never replace each
-/// other), and the temporary name removed.
+/// if the name exists, atomically), and the temporary name removed.
 fn publish_new(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<Published, String> {
+    publish_new_with(dir, name, bytes, |from, to| std::fs::hard_link(from, to))
+}
+
+/// Whether `error` says the filesystem makes no hard links (FAT, exFAT,
+/// some network mounts), whichever errno the platform answers with.
+fn links_unsupported(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    if matches!(
+        error.kind(),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied | ErrorKind::CrossesDevices
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::EPERM | libc::ENOTSUP | libc::EOPNOTSUPP | libc::EXDEV)
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// [`publish_new`] through `link`. Where the filesystem makes no hard
+/// links, it publishes by checking the name is free and renaming the
+/// temporary file to it — no-replace too, since the directory's lock
+/// ([`DirLock`]) leaves no other writer.
+fn publish_new_with(
+    dir: &FsPath,
+    name: &str,
+    bytes: &[u8],
+    link: impl Fn(&FsPath, &FsPath) -> std::io::Result<()>,
+) -> Result<Published, String> {
     let temp = write_temp(dir, name, bytes)?;
     let target = dir.join(name);
-    let linked = std::fs::hard_link(&temp, &target);
+    let linked = match link(&temp, &target) {
+        Err(e) if links_unsupported(&e) => match std::fs::symlink_metadata(&target) {
+            Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::rename(&temp, &target)
+            }
+            Err(other) => Err(other),
+        },
+        other => other,
+    };
     let _ = std::fs::remove_file(&temp);
     match linked {
         Ok(()) => {
@@ -348,30 +451,12 @@ fn replace_item(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `pid` names a process still running (unix; elsewhere, assume
-/// so, and keep its files).
-fn running(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return true;
-        };
-        // SAFETY: signal 0 only checks that the process exists.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        alive || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
-/// Remove the temporary files an export of an `fw` no longer running left
-/// in `dir` (one killed mid-write): only names of this module's own
-/// pattern, `.tmp-<pid>-<n>-<name>` with `<name>` an item name or
-/// `<c>.json`.
-fn sweep_temps(dir: &FsPath) {
+/// Remove the temporary files a killed export left in `dir`: only names
+/// of this module's own pattern, `.tmp-<pid>-<n>-<name>` with `<name>` an
+/// item name or `<c>.json`. Called holding the directory's lock
+/// ([`DirLock`]), before this export writes any, so every such file is a
+/// dead writer's.
+fn sweep_temps(dir: &FsPath, _held: &DirLock) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -394,10 +479,7 @@ fn sweep_temps(dir: &FsPath) {
                     .strip_suffix(".json")
                     .and_then(structfs_core_store::PathComponent::id_of)
                     .is_some());
-        let Ok(pid) = pid.parse::<u32>() else {
-            continue;
-        };
-        if ours && pid != std::process::id() && !running(pid) {
+        if ours && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -429,16 +511,20 @@ pub struct Exported {
 /// is written again); a checkpoint file is published only where no file
 /// has its name — one already there holding the same value is left alone,
 /// and one holding another is an error naming it — so nothing is ever
-/// overwritten, by this export or a concurrent one. Temporary files a
-/// killed export left are removed first.
-pub async fn export(mgmt: &mut ManagementStore, dir: &FsPath) -> Result<Exported, String> {
+/// overwritten. It runs holding `dir`'s lock (`held`), the only writer,
+/// so the temporary files a killed export left are removed first.
+pub async fn export(
+    mgmt: &mut ManagementStore,
+    dir: &FsPath,
+    held: &DirLock,
+) -> Result<Exported, String> {
     let mut exported = Exported::default();
     let Some(Value::Map(listing)) = read(mgmt, "checkpoints").await? else {
         return Ok(exported);
     };
     for collection_name in ["checkpoints", "pages", "blobs"] {
         if let Some(at) = collection(dir, collection_name)? {
-            sweep_temps(&at);
+            sweep_temps(&at, held);
         }
     }
     for id in listing.keys() {
@@ -528,31 +614,71 @@ mod tests {
         assert_eq!(names, ["3.json"]);
     }
 
-    /// Archive R2-N2: an export removes the temporary files a killed
-    /// export left — of its own pattern, of an `fw` no longer running —
-    /// and nothing else.
+    /// Archive R3-N2: where the filesystem makes no hard links, a publish
+    /// checks the name is free and renames — still never replacing.
+    #[test]
+    fn a_publish_without_hard_links_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let unsupported =
+            |_: &FsPath, _: &FsPath| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+        assert!(matches!(
+            publish_new_with(dir.path(), "3.json", b"first", unsupported).unwrap(),
+            Published::Written
+        ));
+        assert!(matches!(
+            publish_new_with(dir.path(), "3.json", b"second", unsupported).unwrap(),
+            Published::Existed
+        ));
+        assert_eq!(std::fs::read(dir.path().join("3.json")).unwrap(), b"first");
+        #[cfg(unix)]
+        {
+            let eperm =
+                |_: &FsPath, _: &FsPath| Err(std::io::Error::from_raw_os_error(libc::EPERM));
+            assert!(matches!(
+                publish_new_with(dir.path(), "4.json", b"x", eperm).unwrap(),
+                Published::Written
+            ));
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// Archive R3-S2: one writer per directory — a second lock on it is
+    /// refused at once, naming it, until the first is dropped.
     #[cfg(unix)]
+    #[test]
+    fn a_directory_has_one_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DirLock::take(dir.path()).unwrap();
+        let refused = DirLock::take(dir.path()).err().unwrap();
+        assert!(refused.contains("another fw"), "{refused}");
+        drop(first);
+        DirLock::take(dir.path()).unwrap();
+    }
+
+    /// Archive R2-N2, R3-N3: an export (holding the directory's lock, so
+    /// it is the only writer) removes every temporary file of its own
+    /// pattern a killed export left, whoever left it, and nothing else.
     #[test]
     fn stale_temporary_files_are_swept() {
         let dir = tempfile::tempdir().unwrap();
-        // A pid no process has (above every platform's pid range).
-        let gone = 2_000_000_000u32;
+        let held = DirLock::take(dir.path()).unwrap();
         let item = format!("sha256_{}", "0".repeat(64));
         let stale = [
-            format!(".tmp-{gone}-0-3.json"),
-            format!(".tmp-{gone}-12-{item}"),
+            format!(".tmp-{}-0-3.json", std::process::id()),
+            ".tmp-1-0-3.json".to_string(),
+            format!(".tmp-77-12-{item}"),
         ];
         let kept = [
-            format!(".tmp-{}-0-3.json", std::process::id()),
-            format!(".tmp-{gone}-0-notes.txt"),
-            format!(".tmp-{gone}-x-3.json"),
+            ".tmp-77-0-notes.txt".to_string(),
+            ".tmp-77-x-3.json".to_string(),
+            ".tmp-x-0-3.json".to_string(),
             ".tmp-other".to_string(),
             "3.json".to_string(),
         ];
         for name in stale.iter().chain(&kept) {
             std::fs::write(dir.path().join(name), b"x").unwrap();
         }
-        sweep_temps(dir.path());
+        sweep_temps(dir.path(), &held);
         for name in &stale {
             assert!(!dir.path().join(name).exists(), "{name} kept");
         }

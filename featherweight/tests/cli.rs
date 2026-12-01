@@ -933,6 +933,125 @@ fn a_run_into_a_directory_reads_none_of_its_checkpoints() {
     success(restored);
 }
 
+/// Archive R3-S1: a stray name in `DIR/checkpoints` — here the largest
+/// u64 — is not one of DIR's checkpoints: a run into DIR goes on (no
+/// overflow), and restoring that "id" is refused cleanly, not a panic.
+#[test]
+fn a_stray_checkpoint_name_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_run(dir.path());
+    let junk = format!("{}.json", u64::MAX);
+    std::fs::write(saved.join("checkpoints").join(&junk), b"x").unwrap();
+    let again = run(dir.path(), &["run", "saver.json", "--checkpoints", "saved"]);
+    assert_eq!(String::from_utf8_lossy(&again.stdout), "AB");
+    success(again);
+    assert!(saved.join("checkpoints/1.json").exists());
+    let refused = run(dir.path(), &["restore", "saved", &u64::MAX.to_string()]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("at most"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    let restored = run(
+        dir.path(),
+        &["restore", "saved", "1", "--checkpoints", "saved"],
+    );
+    assert_eq!(String::from_utf8_lossy(&restored.stdout), "B");
+    success(restored);
+}
+
+/// A turn-driven guest like [`SAVER`] whose first turn also idles on a
+/// 3 s wake before its second prints `B`: a run that lasts.
+fn slow_saver() -> String {
+    let wake = r#"{\22watches\22:[{\22path\22:\22iso/time/after/3000\22,\22tag\22:\22t\22}]}"#;
+    let wake_len = wake.replace("\\22", "\"").len();
+    format!(
+        r#"(module
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $n (export "n") (mut i32) (i32.const 0))
+  (data (i32.const 1024) "{{\22turn\22:{{\22unit\22:\22steps\22}}}}")
+  (data (i32.const 1100) "services/manage/instances/self/checkpoints")
+  (data (i32.const 1200) "{{}}")
+  (data (i32.const 1300) "iso/stdio/stdout")
+  (data (i32.const 1400) "\22A\22")
+  (data (i32.const 1500) "\22B\22")
+  (data (i32.const 1600) "iso/turn/wake")
+  (data (i32.const 1700) "{wake}")
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 65536))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+    (i32.const 0))
+  (func (export "turn") (param i64) (result i32)
+    (if (i32.eqz (global.get $n)) (then
+      (drop (call $write (i32.const 1100) (i32.const 42) (i32.const 1200) (i32.const 2) (i32.const 24)))
+      (drop (call $write (i32.const 1300) (i32.const 16) (i32.const 1400) (i32.const 3) (i32.const 24)))
+      (drop (call $write (i32.const 1600) (i32.const 13) (i32.const 1700) (i32.const {wake_len}) (i32.const 24)))
+      (global.set $n (i32.const 1))
+      (return (i32.const 1))))
+    (drop (call $write (i32.const 1300) (i32.const 16) (i32.const 1500) (i32.const 3) (i32.const 24)))
+    (i32.const 2)))"#
+    )
+}
+
+/// Archive R3-S2: one writer per checkpoint directory. A second `fw`
+/// writing to a DIR another is writing to refuses at start-up (exit 2,
+/// naming DIR), and the first writes everything it took.
+#[test]
+fn a_second_writer_to_a_directory_refuses_at_start_up() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("slow.wasm"),
+        wat::parse_str(slow_saver()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("slow.json"),
+        r#"{"assembly":"slow","blocks":{"c":"slow.wasm"},"public":"c",
+            "imports":{"manage":"the management store"},
+            "wiring":["c:/services/manage -> $manage"]}"#,
+    )
+    .unwrap();
+    let first = Command::new(env!("CARGO_BIN_EXE_fw"))
+        .current_dir(dir.path())
+        .args(["run", "slow.json", "--checkpoints", "saved"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Until the first holds DIR's lock.
+    let saved = dir.path().join("saved");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !saved.join(".lock").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first run took no lock"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let mut first = first;
+    if let Some(status) = first.try_wait().unwrap() {
+        let output = first.wait_with_output().unwrap();
+        panic!("the first run ended at once: {status:?} {output:?}");
+    }
+    let second = run(dir.path(), &["run", "slow.json", "--checkpoints", "saved"]);
+    assert_eq!(second.status.code(), Some(2), "{second:?}");
+    let said = String::from_utf8_lossy(&second.stderr).into_owned();
+    assert!(
+        said.contains("another fw") && said.contains("saved"),
+        "{said}"
+    );
+    assert_eq!(String::from_utf8_lossy(&second.stdout), "");
+    let first = first.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&first.stdout), "AB");
+    success(first);
+    assert!(dir.path().join("saved/checkpoints/0.json").exists());
+}
+
 /// Archive R2-S4: `fw restore` never waits on a FIFO in the directory —
 /// a page or a checkpoint file that is one is refused at once. A writer
 /// opens each FIFO after a delay, so a regression that blocks in `open`

@@ -119,7 +119,16 @@ public block's code; it reads only the items the checkpoint names, as
 regular files inside DIR within their size bounds, and refuses any whose
 bytes do not hash to its name. A checkpoint value has no hash of its own:
 it is checked strictly, so an edited but well-formed value restores as
-edited. `--verify-pages` checks each block's `written_pages` hint at every
+edited. A checkpoint directory is as trusted as an assembly file: the
+checks keep a restore consistent with what was captured (each block
+restored as the kind it was captured as, a module from its own artifact,
+never a builtin in its place), not proof of where the directory came
+from. One `fw` writes to a directory at a time: `fw run` or `fw restore`
+with `--checkpoints DIR` holds an exclusive lock on `DIR/.lock` (`flock`,
+on Unix) from start-up, and a second one refuses at once with exit code 2
+naming DIR, so no run's checkpoints are lost to another's ids.
+Names in `DIR/checkpoints` that spell no id up to `i64::MAX` are not
+checkpoints and are left alone. `--verify-pages` checks each block's `written_pages` hint at every
 capture, and `--checkpoint-quota BYTES` bounds what the management store
 holds in memory (default 4 times `--memory-limit`, else 1 GiB: checkpoints
 share the pages they have in common, so a few memories' worth holds many

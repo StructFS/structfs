@@ -95,7 +95,9 @@ struct Cli {
     /// written to DIR with its pages and blobs, for `fw restore` to read in
     /// another process, and failed captures are reported. Nothing in DIR
     /// is ever overwritten: a file holding another checkpoint under an id
-    /// is an error naming it.
+    /// is an error naming it. One writer per DIR: an `fw` writing to DIR
+    /// (`run` or `restore`) holds an exclusive lock on DIR/.lock from
+    /// start-up, and a second one refuses at once (exit 2). (Unix only.)
     #[arg(long, value_name = "DIR", global = true)]
     checkpoints: Option<PathBuf>,
     /// With --checkpoints or `fw restore`: verification mode (Isotope spec
@@ -866,6 +868,7 @@ async fn managed(
     mut imports: HashMap<String, featherweight_runtime::HostStore>,
     base_dir: &std::path::Path,
     mut stop: tokio::sync::watch::Receiver<Option<Stopping>>,
+    dir_lock: Option<&featherweight::checkpoints::DirLock>,
 ) -> (Arc<featherweight_runtime::AssemblyInstance>, Ended) {
     use structfs_core_store::{DetachedWriter, Path, Record, Value};
     let mgmt = runtime.management_store(base_dir);
@@ -937,7 +940,8 @@ async fn managed(
         .unwrap_or_else(|| failure(format!("the management store answered {handle}")));
     let ended = run_until_stopped(&assembly, &mut stop).await;
     if let Some(dir) = &cli.checkpoints {
-        match featherweight::checkpoints::export(&mut mgmt, dir).await {
+        let held = dir_lock.expect("the checkpoint directory's lock is taken at start-up");
+        match featherweight::checkpoints::export(&mut mgmt, dir, held).await {
             Ok(exported) => {
                 // Failed captures are said once, and released.
                 for (id, error) in &exported.failed {
@@ -1096,6 +1100,11 @@ fn main() {
              give --checkpoints DIR, or use `fw restore`",
         );
     }
+    // One writer per checkpoint directory, from before anything runs: a
+    // second `fw` writing there refuses now, not after its run.
+    let dir_lock = cli.checkpoints.as_ref().map(|dir| {
+        featherweight::checkpoints::DirLock::take(dir).unwrap_or_else(|e| usage_error(e))
+    });
 
     let transcripts = transcript_mode(modes);
     let determinism = match (modes.seed, modes.sim) {
@@ -1197,8 +1206,15 @@ fn main() {
     let mut stop = arm_graceful_stop(Duration::from_secs(cli.stop_timeout));
     // Through a management store: checkpoints taken, exported, restored.
     if cli.managed() {
-        let (assembly, ended) =
-            rt.block_on(managed(&runtime, &cli, &def, imports, &base_dir, stop));
+        let (assembly, ended) = rt.block_on(managed(
+            &runtime,
+            &cli,
+            &def,
+            imports,
+            &base_dir,
+            stop,
+            dir_lock.as_ref(),
+        ));
         finish(&cli, &assembly, ended);
     }
     let (assembly, ended) = rt.block_on(async {

@@ -86,8 +86,13 @@ marks changes that need caller edits or change observable behaviour.
   through a symlink or waiting on a FIFO). Files are written
   crash-consistently (temporary name, sync, publish), a damaged item is
   written again, a killed export's temporary files are removed, and
-  failed captures are reported and released. A managed run stops on
-  signals as any run does.
+  failed captures are reported and released. One writer per DIR: a run
+  or restore writing to it locks `DIR/.lock` at start-up, and a second
+  refuses at once (exit 2). Where the filesystem has no hard links,
+  files are published by an existence check and a rename. Checkpoint
+  ids never overflow (`resource_limit`), and names in DIR past
+  `i64::MAX` are ignored. A managed run stops on signals as any run
+  does.
 - featherweight-runtime: holds, steps and the management store (spec 16
   stage 2a: *Holds*, *The Management Store*, *Controlling turns*).
   **Breaking:** `Runtime::management_store` answers a `ManagementStore`
