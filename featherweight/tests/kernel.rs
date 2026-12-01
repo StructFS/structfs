@@ -141,7 +141,9 @@ fn only_build_affecting_variables_are_dropped() {
 
 /// The SDK's `block_alloc(8)` is 8-aligned (spec 11), so a host may take
 /// the `manifest` call's ret record from it; and the manifest it fills
-/// there points at the guest's own bytes.
+/// there points at the guest's own bytes. (wasm32's allocator aligns to 8
+/// anyway, so this cannot catch a lost alignment request: the SDK's
+/// `alloc_tests` pin the layout under a misaligning allocator.)
 #[test]
 fn the_sdk_block_alloc_is_8_aligned() {
     use featherweight_runtime::adapter::{self, wasmtime};

@@ -18,8 +18,6 @@ marks changes that need caller edits or change observable behaviour.
   waits its turn on the caller's task instead of parking a thread; a write
   dropped before its turn gives the turn up.
 
-### Added
-
 #### Isotope spec: turns, checkpoints and inspection (draft)
 
 - **Spec 16 drafted** (`isotope/spec/16-turns-and-checkpoints.md`, status
@@ -39,8 +37,6 @@ marks changes that need caller edits or change observable behaviour.
   replay. Specs 08, 11, 12 and 13 cross-reference it, and spec 13's
   "Resumable execution and inspection" points to it.
 
-### Added
-
 #### Featherweight
 
 - **The core binding's imports are public.**
@@ -52,7 +48,11 @@ marks changes that need caller edits or change observable behaviour.
   binding with its own loop (turns rather than one `run()` call) keeps the
   runtime's range checks, 64 MiB transfer cap, `block_alloc` delivery,
   typed status codes, meter samples and cancellation check instead of
-  rewriting them. Like the `adapter` hooks, the API names the re-exported
+  rewriting them. A driver that grants fuel per turn reports each grant
+  with `CoreImports::refueled`; metered imports on an engine without fuel
+  trap rather than report nothing consumed. The driver applies the block's
+  declared memory with `adapter::BlockLimiter::for_manifest` as its store's
+  limiter. Like the `adapter` hooks, the API names the re-exported
   Wasmtime's types.
 
 ### Changed
@@ -429,12 +429,32 @@ marks changes that need caller edits or change observable behaviour.
   `fw`'s defaults once it declares its need, beside small blocks that keep
   64 MiB. An explicit limit (`with_limits`, `fw --memory-limit`) keeps its
   0.5 meaning — every undeclared block's limit — and is also the ceiling
-  for declared needs, so every 0.5 command line runs as before.
-  `ExecutionPolicy::with_memory_bytes` still grants an undeclared block its
-  limit, and is the run's ceiling for a declared one.
+  for declared needs, so every 0.5 command line runs as before;
+  `with_memory_budget` (both engines) sets the ceiling and the grant
+  apart. `memory.max` is the block's total: a component's core memories
+  share it (`adapter::BlockLimiter` sums them). An initial memory above
+  what the block is admitted is refused at preparation, typed and naming
+  both numbers, rather than failing at instantiation; manifest inspection
+  runs under the undeclared grant (raised to the initial memory), not the
+  ceiling. `ExecutionPolicy::with_memory_bytes` only tightens: it is the
+  run's ceiling for a declared need and caps an undeclared block's grant.
   `CoreWasmBlock::declared_memory` reports the declaration;
-  `adapter::declared_memory` and `adapter::MemoryBudget` (`default`,
-  `explicit`, `admit`) are the shared rule for adapters.
+  `adapter::declared_memory`, `adapter::MemoryBudget`,
+  `adapter::InitialMemory` and `adapter::BlockLimiter` (with
+  `for_manifest`, for drivers) are the shared rule for adapters. The
+  browser host's `instantiate` admits a declared need against its
+  `memoryCeiling` (4 GiB by default) and the guest's initial memory.
+
+#### Spec 11: a null `block_alloc`
+
+- **A `block_alloc` that returns 0 traps the call.** Both reference hosts
+  wrote a payload through a null `block_alloc` (overwriting guest bytes
+  from address 0), and the Rust SDK would then build a `Vec` from null.
+  Spec 11 now says a guest that cannot allocate traps, and a host traps the
+  call (or fails `manifest`) on a 0. The native and browser hosts do; the
+  browser host also reads addresses as unsigned. `featherweight-guest`'s
+  `block_alloc` aborts on allocation failure, and its `take` refuses a null
+  buffer.
 
 ## 0.5.0 — published
 

@@ -45,7 +45,11 @@ The guest provides:
   byte-array layout aligns only 8-byte requests. Hosts rely on the
   alignment of `block_alloc(8)` alone; they copy payloads byte-wise and
   assume nothing else about a buffer. The host calls it only with
-  `len > 0`.
+  `len > 0`. **A guest that cannot allocate traps** (aborts) rather than
+  return 0: a `block_alloc` that returns 0 breaks the guest contract,
+  and the host traps the call in progress (the `read` or `write` import,
+  or `manifest`, which then fails) instead of writing through it.
+  Addresses are unsigned: an `i32` above 2 GiB is read as a `u32`.
 - `manifest` fills the ret record it is passed with `{ptr, len}` of the
   JSON manifest bytes (spec 01) and returns status 0. The guest fills
   this record itself, pointing at bytes in its own memory (static bytes
@@ -149,7 +153,9 @@ in bytes:
 { "serialization": "application/json", "memory": { "max": 134217728 } }
 ```
 
-`memory` is an object; its `max` is a positive integer number of bytes.
+`memory` is an object; its `max` is a positive integer number of bytes:
+the **total** of all the block's linear memories (a core module has one;
+a component may instantiate several, and they share the one need).
 Hosts admit the declared need against the instance's budget, which has
 two parts — a ceiling for declared needs and a grant for blocks that
 declare none:
@@ -159,22 +165,37 @@ declare none:
 - an operator's explicit limit (in `fw`, `--memory-limit`) is both the
   ceiling and the grant, so blocks that declare nothing get it, as they
   did before blocks could declare;
-- a per-run policy may tighten the ceiling for one run.
+- a per-run policy only tightens: it lowers the ceiling for one run, and
+  caps (never raises) the grant of a block that declares nothing.
 
-Then:
+Then, at preparation — before any block of the assembly starts:
 
-- a need within the ceiling caps each of the block's linear memories at
-  that need (its initial size included: a module whose initial memory
-  exceeds it cannot instantiate, and growth past it fails);
-- a need above the ceiling refuses instantiation with a typed
-  `resource_limit` error (status `-8` where it crosses the boundary) whose
-  diagnostic names both numbers;
-- a block that declares nothing gets the grant.
+- a need above the ceiling refuses the block with a typed
+  `resource_limit` error (status `-8` where it crosses the boundary)
+  whose diagnostic names both numbers;
+- the block is admitted its need, or the grant when it declares none; an
+  initial memory above what it is admitted is refused the same way,
+  naming both numbers;
+- at run time the admitted bytes cap the block's memories together:
+  growth past them fails (`memory.grow` returns -1, or traps, as the
+  host's policy says).
+
+The `manifest` call itself runs before the declaration is known: hosts
+give that instance the grant (raised to what its initial memory needs,
+within the ceiling), never the ceiling — `manifest` has no reason to
+grow memory.
 
 A malformed `memory` (not an object, or a `max` that is not a positive
 integer) is a manifest error. The declaration is the binding-neutral part
 of the manifest: the reference runtime applies it to the component
-binding too, to every core memory a component instantiates.
+binding too, its limit bounding all the core memories a component
+instantiates together.
+
+A host that cannot cap a guest-defined memory's growth (a browser: the
+guest's memory grows to its own maximum) still admits: it refuses a need
+above its ceiling and an initial memory above the need, with the same
+typed error. The browser reference host does, with a configurable
+ceiling (4 GiB by default).
 
 ## Relation to the other bindings
 
