@@ -224,6 +224,9 @@ impl EdgeConfig {
 #[derive(Clone)]
 pub struct Edge {
     engine: Arc<Engine>,
+    /// The view's closes, for tests to hold a place in.
+    #[cfg(test)]
+    closing: Arc<Closing>,
 }
 
 impl Edge {
@@ -261,6 +264,8 @@ impl Edge {
             .clone()
             .unwrap_or_else(|| BufferBudget::new(limits.buffer_bytes));
         Self {
+            #[cfg(test)]
+            closing: closing.clone(),
             engine: Engine::with_budget(
                 EdgeBackend {
                     runtime,
@@ -2756,7 +2761,6 @@ mod tests {
             Handle::current(),
             EdgeConfig::default().with_limits(Limits::default().with_lingering(1)),
         );
-        let turned_off = LINGER_TURNED_OFF.load(Ordering::SeqCst);
         let mut conns = Vec::new();
         for _ in 0..3 {
             let conn = write(
@@ -2777,12 +2781,48 @@ mod tests {
                 .unwrap();
             conns.push(conn);
         }
+        // Hold the view's one lingering place, as a close still lingering
+        // does. (A close with nothing unsent lingers for no time, so the
+        // place a real one took may be free again before the next close:
+        // what the bound promises is only that no more are held at once.)
+        let held = edge.closing.take(false).expect("the place is free");
+        let turned_off = LINGER_TURNED_OFF.load(Ordering::SeqCst);
         for conn in conns {
             write(&mut edge, &conn.to_string(), Value::Null)
                 .await
                 .unwrap();
         }
-        assert!(LINGER_TURNED_OFF.load(Ordering::SeqCst) >= turned_off + 2);
+        assert_eq!(
+            edge.closing.lingering.load(Ordering::SeqCst),
+            1,
+            "no close took a place beyond the bound"
+        );
+        assert!(LINGER_TURNED_OFF.load(Ordering::SeqCst) >= turned_off + 3);
+        drop(held);
+        assert!(
+            edge.closing.take(false).is_some(),
+            "a freed place is taken again"
+        );
+    }
+
+    /// The close places count exactly: a view takes at most its limit, a
+    /// freed place is free again, and the process's totals follow.
+    #[test]
+    fn close_places_are_counted() {
+        let closing = Closing::new(2, 1);
+        let lingering = closing.take(false).expect("a lingering place");
+        assert!(closing.take(false).is_none(), "beyond the view's limit");
+        let a = closing.take(true).expect("a draining place");
+        let b = closing.take(true).expect("a second draining place");
+        assert!(closing.take(true).is_none(), "beyond the view's limit");
+        assert_eq!(closing.draining.load(Ordering::SeqCst), 2);
+        drop(a);
+        assert_eq!(closing.draining.load(Ordering::SeqCst), 1);
+        let c = closing.take(true).expect("the freed place");
+        drop((b, c, lingering));
+        assert_eq!(closing.draining.load(Ordering::SeqCst), 0);
+        assert_eq!(closing.lingering.load(Ordering::SeqCst), 0);
+        assert!(closing.take(false).is_some());
     }
 
     /// A peer that reads everything to its end and reports what it got and
