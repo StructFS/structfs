@@ -100,6 +100,8 @@ A turn-driven Block declares its unit in its manifest (spec 01):
   suggests for an ordinary turn. The host chooses each budget. Without a
   quantum or host configuration, the reference runtime uses `1_000_000`.
 - `replay_key` (string, optional, any Block): see *The replay key*.
+- `observation_arena` (`{first, pages}`, optional): see *The observation
+  path*.
 
 ### Declared metering
 
@@ -137,8 +139,11 @@ A turn whose reason is `budget` or `step` is a **continuation**. A
 continuation MUST behave as if the previous turn had not ended. It MUST
 NOT perform an operation, or change state, that the Block would not have
 performed or changed at the same unit count in one longer turn. In
-particular, it MUST NOT serve Requests, poll its mailbox or read
-`iso/turn/woke` as its first act. The Block performs operations only at
+particular, it MUST NOT serve Requests or poll its mailbox as its first
+act. It MAY read `iso/turn/woke` (which is not an operation, and which a
+Block needs to tell `serve` from `observe` at budget 0), but it MUST NOT
+act differently because `woke` reads `budget` or `step`. The Block
+performs operations only at
 points its unit count determines (for example "every 100 ticks"), or in
 turns whose reason is `start`, `wake`, `serve` or `restore`.
 
@@ -402,13 +407,38 @@ Checkpoints, steps, observation on a paused instance, and the management
   flight. Turns already running finish normally.
 - **Serve turns keep calls from wedging.** While a hold is pending or
   established, a Block that has a pending Request from a caller **inside
-  the instance that is mid-turn** is given `serve` turns until it has
-  served that Request. A serve turn's own calls to peers are served the
-  same way, transitively. Every call is bounded by its call deadline, so a
-  hold is always established within the longest call deadline: either the
-  callee serves, or the call fails `deadline_exceeded` and the caller's
-  turn ends. No turn can be left waiting on a held Block. Serve turns are
-  ordinary recorded turns with budget `0`.
+  the instance that is mid-turn** is given **one** `serve` turn for it. It
+  gets another only when another such Request arrives. A serve turn's own
+  calls to peers are served the same way, transitively. A callee that does
+  not answer in its serve turn gets no more serve turns for that Request,
+  and the call fails at its deadline (`deadline_exceeded`), as any call
+  does. Nothing loops. Serve turns are recorded turns with budget `0`
+  (*Ordinary and interleaved turns*).
+- **Call deadlines under determinism.** Under `Seeded` and `Simulation`, a
+  call's deadline is on the caller's virtual clock, so whether a call
+  fails, and how many serve turns a hold causes, is a function of the run.
+  Under `Simulation` a pending call deadline joins the deadlines of rule 4
+  (*Turns Under Determinism*). Under `Seeded`, a call whose callee's serve
+  turn returned without answering fails at once, with the caller's virtual
+  clock advanced to the deadline, because nothing else can answer it while
+  the instance is held.
+- **How long establishing takes.** A hold is established when the turns in
+  flight when it was taken have returned. Each of their calls is bounded by
+  its call deadline, but a turn whose call failed continues and may call
+  again, so the bound is the in-flight turns' remaining time, which the
+  fuel and epoch backstop bounds. No turn can be left waiting on a held
+  Block.
+- **Requested from inside the instance.** A hold-taking write (a
+  checkpoint, `paused true`, a `step`) whose caller is a Block of the same
+  instance is never awaited inside the caller's turn. The caller is itself
+  a turn in flight, so the hold could not be established until the write
+  returned. The write answers its handle **at once**, and the action takes
+  effect at the next instance-wide boundary after the caller's turn
+  returns. Until then the handle reads `pending`: a checkpoint's
+  `checkpoints/<c>` reads `{"pending": true}` (then the checkpoint, or
+  `{"failed": <error>}` until released), `paused` reads `"pending"`, and a
+  step's `turn` reads `"step": "pending"`. A caller in another instance,
+  or a host, is awaited as usual.
 - **Requests from outside the instance** (a host, a parent's wiring) wait
   in the mailbox while the instance is held. They are served after the
   last hold is released, or they fail at their own deadline.
@@ -430,8 +460,13 @@ Checkpoints, steps, observation on a paused instance, and the management
   stopped. Wall-clock reads (`iso/time/now`, `now_unix_ns`) still move,
   because they are the world.
 - **Under `Simulation`**, holds are taken, established and released only
-  at scheduling points, and consume no draws. A serve turn is granted by
-  the same seeded draw as any turn, among the Blocks that owe a serve.
+  at scheduling points, and consume no draws. Serve turns consume no draws
+  either: at a scheduling point, Blocks that owe a serve turn are given
+  them in ascending transcript-key order before the next draw.
+- **Holds can add lines.** A hold adds no transcript line of its own, but
+  the serve turns it causes are recorded on the callees' transcripts. A
+  Block can see a serve turn (its `woke` says `serve`). A checkpoint taken
+  while no in-instance call is in flight adds nothing.
 
 ## Turns Under Determinism
 
@@ -472,20 +507,27 @@ the run so far.
 4. **Virtual time advances only when nothing else can happen.** When no
    Block is runnable, none holds the grant, and some idle Block has a
    deadline, an armed `iso/timers` timer, or an `iso/time/after/{ms}`
-   watch, the scheduler computes each such Block's span from its virtual
+   watch, or some call-parked Block has a call deadline, the scheduler
+   computes each such Block's span from its virtual
    now to its earliest deadline. It reads every clock with a **peek** that
    does not tick (an ordinary virtual-clock read advances one tick, spec
    12). It takes the smallest span `d` and advances **every Block's**
    virtual clock by `d`, call-parked ones included, so that the instance
    shares one passage of time. It then fires everything whose span is now
-   zero (timers deliver their events) and returns to step 2.
+   zero (timers deliver their events, and calls past their deadline fail
+   `deadline_exceeded`) and returns to step 2.
 5. **Deadlock** is as today: no Block runnable, no grant held, no deadline
-   pending, and some Block parked on a call. An idle Block with only
-   watches that no turn can satisfy is quiet, not deadlocked.
-6. **Management actions** (holds, captures, steps, observation turns) act
-   only at scheduling points and consume no draws, so they do not perturb
-   the seeded interleaving. A step or serve turn is a turn like any other
-   for steps 1–5.
+   pending, and some Block parked on a call. Because call deadlines are
+   virtual and count as pending deadlines (rule 4), a call cycle now ends
+   at its earliest call deadline, and the detector fires only for calls
+   that carry no deadline. An idle Block with only watches that no turn
+   can satisfy is quiet, not deadlocked.
+6. **Management actions** (holds, captures, steps, serve turns,
+   observation turns) act only at scheduling points and consume no draws,
+   so they do not perturb the seeded draw sequence. A hold can still add
+   recorded serve turns (*Holds*), and those are part of the run. A step is
+   a turn like any other for steps 1–5, except that it is granted without
+   a draw.
 
 Wakes from live inputs, such as a host edge's sockets or host stdio,
 remain outside the claim, as host-driven traffic is today.
@@ -559,8 +601,11 @@ global's value at the moment the import was called:
 - **Repeat lines stay lossless.** `stamp` is left out of entry identity,
   and a repeat line whose operations carry stamps holds them as an
   arithmetic progression: `{"op": "repeat", "period": 3, "count": 900,
-  "stamp": {"first": 1839000000, "step": 1100}}`. Expanded, the `i`th
-  operation it stands for (from 0) carries `first + i × step`. A recorder
+  "stamp": {"first": 1839000000, "step": 1100}}`. The progression runs
+  over the **stamped** operations the line stands for: operation entries
+  and turned lines. Turn lines carry no stamp and are skipped. Expanded,
+  the `i`th stamped operation (from 0) carries `first + i × step`, and
+  every turn line carries none, exactly as recorded. A recorder
   extends or opens a repeat line only while the stamps fit the
   progression, and otherwise writes the operation as its own line. An
   idle cycle spends a constant number of units per operation (often `0`),
@@ -612,7 +657,9 @@ at its end.
 `fw --seek DIR --at SEQ` keeps its meaning. A new spelling selects a unit
 horizon: `--at BLOCK@N`, where `BLOCK` is a transcript key and `N` a
 stamp. `--pause` holds the instance at the landing point instead of
-handing off.
+handing off. Releasing that hold hands off live, exactly as the seek
+would have without `--pause`: resumable providers reconcile, and timers,
+watches and wake sets are armed, at the release.
 
 ### The replay key
 
@@ -645,14 +692,15 @@ specifies one layout, the one the reference runtime serves.
 <management store>/
 ├── instances/                     the spawn HandleStore (spec 09, Process control)
 │   └── outstanding/<i>/           one instance: written as <inst> below
-│       ├── store/…                the public Block's store (working traffic)
+│       ├── store/…                the public Block's store (working traffic; not listed)
 │       ├── wait                   park until terminal
-│       ├── paused                 bool: the management hold
+│       ├── paused                 bool, or "pending": the management hold
+│       ├── accept                 list of mounts: effects accepted for release (forks)
 │       ├── checkpoints            write {} → take one; read: id → Reference
 │       └── blocks/<b>/
-│           ├── turn               {status, held, unit, stamp?, turns, wake?, checkpointable, reason?}
+│           ├── turn               {status, held, unit, stamp?, turns, wake?, checkpointable, reason?, step?}
 │           ├── step               write {"budget": n}: one turn
-│           └── observe/…          observation reads (Observation)
+│           └── observe/…          observation reads (Observation; not listed)
 ├── checkpoints/<c>                checkpoint values
 ├── pages/sha256_<hex>             memory pages: 65536 Bytes each, write-once
 └── blobs/sha256_<hex>             definitions and artifacts: Bytes, write-once
@@ -668,9 +716,21 @@ four children beneath each assembly, with the same shapes.
   the handle protocol: `instances` and `instances/outstanding` read as
   `{"items": [Reference, …]}` (CLAUDE.md, *Handle protocol*).
 - **The handle.** `<inst>` keeps its status read `{name, state, code?}` and
-  adds `paused` (a boolean, by value) and `checkpoints` and `blocks` (as
-  `Reference`s). `store` and `observe` appear only as `Reference`s. A
-  parent read never sends a Request to a Block.
+  adds `paused` and `accept` (by value) and `checkpoints` and `blocks` (as
+  `Reference`s).
+- **No side-effecting References.** A listing never carries a `Reference`
+  whose target's read has effects: one that sends a Request to a Block or
+  runs a turn. Conformance walks (`check_read_consistency`) and the REPL's
+  `*@reg` follow References, and following one must not change the run.
+  So `store` (whose reads are working Requests, recorded inputs) and
+  `observe` (whose reads run observation turns) are **not listed**, the way
+  a lens is not. They are named as plain path strings in an `endpoints`
+  map instead: `<inst>` holds `"endpoints": {"store":
+  "instances/outstanding/0/store"}`, and `blocks/<b>` holds `"endpoints":
+  {"observe": "instances/outstanding/0/blocks/container/observe"}`. A
+  string is not a link, and nothing follows it. A parent read never sends
+  a Request to a Block. There is no `<inst>/observe`. Observation is
+  always per Block.
 - **Only the management surface.** `iso/proc` is served by the same
   `SpawnProtocol` type. The new handle paths (`paused`, `checkpoints`,
   `blocks`) exist only where the store has no spawner wiring, which is the
@@ -737,9 +797,11 @@ write <inst>/checkpoints {"label": "booted"}
   decides (*Restoring*).
 - Blocks not yet started (`Created`, spec 05) have no state. They are
   recorded as `created` and start fresh in a restore.
-- A transcribed instance stays transcribed. Taking a checkpoint adds no
-  transcript line, and the Block cannot tell (spec 12, *Runtime
-  Obligations*, 4).
+- A transcribed instance stays transcribed. The capture itself adds no
+  transcript line, and the Block cannot tell it happened (spec 12,
+  *Runtime Obligations*, 4). The hold it takes can add recorded serve turns
+  when an in-instance call is in flight (*Holds*), and those are part of
+  the run.
 
 ### What a checkpoint holds
 
@@ -785,10 +847,13 @@ read checkpoints/3
 Instance-wide fields:
 
 - **`definition`**: a `Reference` to the instance's assembly definition in
-  `blobs`. The blob is the definition's canonical interchange rendering
-  (spec 12, *The Interop Format*: sorted keys, no whitespace), so equal
-  definitions share one blob. The definition travels with the checkpoint,
-  and a restore needs nothing else (*Restoring*).
+  `blobs`. The blob is the **fully resolved** definition: nested
+  assemblies the definition references by path are inlined, and every
+  Block's artifact is named by its blob rather than by a file path. It is
+  written in the canonical interchange rendering (spec 12, *The Interop
+  Format*: sorted keys, no whitespace), so equal definitions share one
+  blob. The definition travels with the checkpoint, and a restore needs no
+  file the original instance read (*Restoring*).
 - **`instance`**, **`label`**: lineage and labels, as plain data.
 - **`parent`**: the id of the previous checkpoint taken from the same
   instance in the minting store. This is plain data, not a `Reference`. It
@@ -985,7 +1050,9 @@ write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
   idempotent or irrelevant. A `held` restore is never refused for
   `effects`, because a held fork acts on nothing (*Observation*) until it
   is released, and releasing the last hold of a fork with unaccepted
-  `effects` is that same `conflict`.
+  `effects` is that same `conflict`. To accept them later, write the list
+  to `<inst>/accept` (a list of mounts, extending what the restore
+  accepted; other shapes are `invalid_argument`), then release.
 - `replay` (optional) maps Block transcript keys to transcript paths the
   management store can read. A Block named there continues **in replay**
   from its checkpoint's `cursor`. With `until` (an operation horizon, or a
@@ -1121,7 +1188,9 @@ write <inst>/paused false                        # release the management hold
   holds any hold. `wake` is the wake set in force. An idle held Block
   waits on nothing until released.
 - `paused` takes or releases the management hold. A `true` write answers
-  once the hold is established. A non-boolean value is
+  once the hold is established, except from a Block of the same instance,
+  which is answered at once while `paused` reads `"pending"` (*Holds*,
+  *Requested from inside the instance*). A non-boolean value is
   `invalid_argument`. Writing `true` while it is already taken, or `false`
   while it is not, changes nothing.
 - `step` takes its own hold, waits until it is established, runs exactly
@@ -1162,33 +1231,72 @@ a Block's next boundary when observation Requests are pending. If the
 Block is idle, it runs one at once, without waking it in the recorded
 sense.
 
-- **Unrecorded.** An observation turn writes no turn or turned line. Its
-  reads of `iso/server/observe*`, its responses to observation tokens and
-  its reads of `iso/turn/*` are class `observation`. They are served live
-  in every mode, replay included, and never enter a transcript. They are
-  witnessed in the session log with `"observation": true`.
+- **Invisible to recording and replay.** An observation turn writes no
+  turn or turned line. **Every** operation it makes is invisible to the
+  recorder and to the replayer: its reads of `iso/server/observe*`, its
+  responses to observation tokens, its reads of `iso/turn/*` and
+  observation-class paths, and the refusals of everything else (below).
+  None is recorded, none consumes or is matched against a replay entry,
+  and none is checked for divergence. A refusal is normally an answer that
+  is recorded (spec 12, *Recording*). Here it is not, because the turn
+  itself is outside the run. These operations are served live in every
+  mode, replay included.
+- **A separate witness.** Observation turns are not witnessed in the
+  session log. Their operations go to a separate **observation log**
+  (`fw --record`'s `observation.jsonl`, same entry shape, own `seq`).
+  Attaching a viewer, or not, therefore leaves the session log and every
+  transcript byte-identical.
 - **Confined.** In an observation turn, every other operation is refused
   `permission_denied` ("operation not permitted in an observation turn"),
   except reads of paths whose descriptors declare `observation`. So an
   observation turn cannot consume input, write an effect or call a peer.
   Memory growth is refused: the runtime holds the memory limit at its
-  current size for the turn, so `memory.grow` returns `-1` and a guest
+  current size for the turn, so `memory.grow` returns `-1`, and a guest
   that traps on failed growth traps.
+- **Globals are restored, always.** After every observation turn, on any
+  instance, the runtime restores every mutable global to its value before
+  the turn. This is cheap and covers `__stack_pointer` and `turn_stamp`.
+- **The observation arena.** A manifest MAY declare
+  `"observation_arena": {"first": p, "pages": n}`, a range of `n` pages
+  starting at page `p` that the Block's observation handlers use as
+  scratch. Before every observation turn, on any instance, the runtime
+  saves those pages, and after it, restores them. A Block with no arena
+  declares that its observation turns write no memory at all.
 - **The obligation.** Serving an observation Request MUST leave the
-  Block's computation unaffected: no unit spent, `turn_stamp` unchanged,
-  and nothing a later ordinary turn reads changed. On a **running**
-  instance this obligation is trusted, as every `observation` declaration
-  is (spec 12). On a **held** instance it is enforced by rollback (below).
-- A trap in an observation turn fails the Request (`other`, carrying the
-  trap message) and not the Block. It is followed by a rollback if the
-  instance is held. On a running instance, a trap in an observation turn
-  fails the Block, because nothing can vouch for its state.
+  Block's computation unaffected: no unit spent, and **no memory written
+  outside the arena**. Handlers MUST NOT use the Block's general allocator,
+  because allocator state is memory that later ordinary turns read.
+  Globals and the arena are restored by the runtime, so the obligation is
+  exactly "write only the arena". On a **held** instance it is enforced
+  anyway, by rollback (below). On a **running** instance it is a contract
+  the Block keeps and the runtime does not check, except in verification
+  mode, which hashes every page outside the arena before and after each
+  observation turn and fails the Block (`conflict`, "observation turn
+  wrote outside its arena") when one differs. Live views are trusted only
+  within this contract. A Block that breaks it makes its runs depend on
+  when a viewer looked, and the failure surfaces as replay divergence.
+- **Traps.** A trap in an observation turn fails the Request (`other`,
+  carrying the trap message). On a held instance it does not fail the
+  Block, because the rollback follows. On a running instance it fails the
+  Block, because nothing can vouch for its state.
+- **Unanswered Requests.** An observation Request the Block consumed but
+  did not answer by its deadline is dropped. Its requester gets
+  `deadline_exceeded`, and it is never redelivered.
 
 The management side reaches the path at `<inst>/blocks/<b>/observe/<path>`.
-A read or write there becomes an observation Request for `<path>` to Block
-`<b>`. These paths are reachable **only from the management side**, never
-from a guest namespace. The precedent is the network `Observer` (spec 15,
+A **read** there becomes an observation Request for `<path>` to Block
+`<b>`. Observation is read-only: a write there is refused
+`permission_denied`, because whatever it did would be rolled back on a
+held instance and must change nothing on a running one. These paths are
+reachable **only from the management side**, never from a guest
+namespace. The precedent is the network `Observer` (spec 15,
 *Observation*). Their descriptors declare class `observation`.
+
+`iso/execution/budget` (spec 13) describes the host, and spec 12 already
+leaves it outside the determinism claim. Fuel spent in serve and
+observation turns is counted there. Observation turns are not counted in
+`turns`. The meter is neither captured nor rolled back, and a Block that
+reads it can see that interleaved turns happened.
 
 ### Inspecting a held instance in place
 
@@ -1212,19 +1320,30 @@ For each observation on a held instance, the runtime:
    bits are kept*) written to the page store. This is an incremental
    capture, internal and unminted. Its items carry provisional references
    until the instance's last hold is released. A second observation at the
-   same boundary reuses the base, so it costs nothing here;
+   same boundary reuses the base, so it costs nothing here. **For an
+   instance never captured, the first base is a full capture**: every page
+   is hashed, which is O(memory) (16,384 pages for zaqaru at 1 GiB). **A
+   fork's base** is the checkpoint it was restored from, with an empty
+   dirty union. The guest's tracking agrees, because the capture's
+   `written_pages` call reset it in the image that was captured;
 3. records the Block's globals and `/iso` state;
 4. runs observation turns until the Request is answered or its deadline
    passes;
-5. calls `written_pages`, adds the pages the runtime's imports wrote into,
-   and restores exactly those pages from the base. It then restores the
-   globals and `/iso` state, except that the answered observation Requests
-   stay consumed.
+5. finds the pages the turns wrote, and restores exactly those pages from
+   the base:
+   - with `written_pages`: the pages it reports, plus the pages the
+     runtime's imports wrote into;
+   - without it: the runtime hashes every page and compares each against
+     the base, which is O(memory) per observation. A module without the
+     export can be observed in place, but at that cost;
 
-The cost is the pages the observation turns touched, plus, for the first
-observation after the Block last ran, the pages it wrote since the last
-capture. The original instance is then exactly as it was, by
-construction, provided the hint is complete. That is the same trust a
+   It then restores the globals and `/iso` state, except that the answered
+   observation Requests stay consumed.
+
+With the hint, the cost is the pages the observation turns touched, plus,
+for the first observation after the Block last ran, the pages it wrote
+since the last capture. The original instance is then exactly as it was,
+by construction, provided the hint is complete. That is the same trust a
 checkpoint places in the hint. Verification mode hashes every page before
 and after and fails the observation (`conflict`) if they differ.
 
@@ -1258,8 +1377,12 @@ A framebuffer or a board display that a person watches while the Block
 runs is an output the Block **serves** and the host **pulls**. The host
 reads `<inst>/blocks/<b>/observe/display` while the instance runs, and the
 Block answers in an observation turn at its next boundary. Nothing is
-recorded, a replayed or sought run shows its picture too, and the Block's
-observation obligation is trusted (above). The Block does not push frames
+recorded, and a replayed or sought run shows its picture too. The runtime
+restores the Block's globals and its observation arena after each such
+turn. Everything else rests on the Block's obligation to write only its
+arena (above). **Live views are trusted only within that contract**, and
+verification mode is how a Block author checks that a guest keeps it.
+The Block does not push frames
 through a store, so a live view never marks a mount in `effects` and
 never stands in the way of a checkpoint.
 
@@ -1281,20 +1404,26 @@ Concretely, against the reference runtime (`featherweight/runtime`):
   reads `turn_stamp` at each import (`core_wasm/imports.rs`) and after each
   turn, and keeps fuel and epoch as the backstop (today they bound the
   whole `run`). Observation turns run with a memory limit pinned at the
-  current size. Spec 11's rule 3, "Blocking is real", gains the turn
-  exception.
+  current size, with mutable globals and the declared observation arena
+  saved before and restored after. Spec 11's rule 3, "Blocking is real",
+  gains the turn exception.
 - **Non-waiting reads** (`iso.rs`, `namespace.rs`). Inside a turn, every
   declared-blocking read is polled once, and the `/iso` waits answer
   absent. The meta lens learns the `expired` field (`meta.rs`).
   Observation turns refuse non-observation operations.
 - **`iso/turn` and `iso/server/observe`** (`iso.rs`), in `/iso/meta`, with
   spec 12's class table extended. `iso/turn/*` is refused `not_found` for
-  run-driven Blocks. Responses to observation tokens are routed and not
-  recorded. A response to a token the instance never issued is
-  acknowledged and dropped.
+  run-driven Blocks. Every operation of an observation turn bypasses the
+  recorder and the replayer, refusals included, and is witnessed in a new
+  observation log rather than the session log. A response to a token the
+  instance never issued is acknowledged and dropped.
 - **Holds** (`runtime/instance.rs`, `turnstile.rs`). A per-instance hold
-  count, serialized actions, serve turns for mid-turn callers, frozen
-  clocks, and timers, watches and wake sets disarmed while held.
+  count, serialized actions, one serve turn per pending in-instance
+  Request from a mid-turn caller, call deadlines on the virtual clock
+  under determinism, frozen clocks, and timers, watches and wake sets
+  disarmed while held. Hold-taking writes from a Block of the same
+  instance answer at once and take effect after the caller's turn, with
+  `pending` handles.
 - **Scheduler** (`turnstile.rs`, `determinism.rs`). A park kind for an
   idle turn-driven Block, wake evaluation at scheduling points, and a
   virtual-clock peek and instance-wide advance. The simulation refusals
@@ -1393,7 +1522,28 @@ staged:
 
 Before stage 1 is accepted, the cost of fork-based and in-place
 inspection is measured on the Hubris and Jupyter images: restore time,
-resident memory, and pages rolled back per observation.
+resident memory, and pages rolled back per observation. The gate passes
+when, on the reference runtime with the `written_pages` hint and
+verification off:
+
+- **In-place observation** of a held 1 GiB instance, where the Block
+  wrote about 1 MiB (16 pages) since the last capture and the observation
+  turn writes a few pages, answers in **under 50 ms**. The work is hashing
+  and storing about 16 pages (well under 5 ms of SHA-256 and copying), one
+  zero-budget turn, and restoring a few pages. 50 ms leaves an order of
+  magnitude for overhead and still lets a debugger step and re-read its
+  views at 20 Hz. zaqaru's `Container::ask` costs one zero-budget turn, and
+  the gate keeps in-place observation within that interactive class.
+- **A fork** of a 1 GiB checkpoint (instantiate, grow, zero, copy 16,384
+  pages from the page store) is ready to observe in **under 2 s**. Copying
+  1 GiB is a few hundred milliseconds, and fetching pages through the store
+  is most of the rest. 2 s is a tolerable wait to jump to a past instant
+  once, after which observation is in place.
+
+If the in-place figure fails, the qualifier alternative on this section
+(trusted observational Requests) is revisited. If the fork figure fails,
+the in-process fast path (*page storage shared with the engine*) becomes
+required rather than optional.
 
 ### The fixture guest
 
@@ -1414,8 +1564,10 @@ into `featherweight/host/browser/test/fixtures/`) with:
 - in turns whose reason is `wake`, `serve`, `step` (from idle) or `restore`,
   it reads `iso/turn/woke` and drains its mailbox before ticking. In
   observation turns it serves `iso/server/observe/pending` (`count`,
-  `hash`, `pages`) and nothing else, using a scratch area it writes on page
-  6;
+  `hash`, `pages`) and nothing else, using only page 6, which it declares
+  as its observation arena (`"observation_arena": {"first": 6, "pages":
+  1}`) and never touches in ordinary turns. A variant
+  `turn-counter-leaky.wat` also writes page 7 in observation turns;
 - an idle phase: when `ticks` reaches a multiple of 5000, it writes a wake
   set (`iso/console/ready` and a deadline 10 ms ahead on
   `iso/time/monotonic`), returns `1`, and continues when woken;
@@ -1450,7 +1602,9 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
    byte-identical transcripts and session logs for one seed, and different
    schedules for some pair among eight seeds. A run-driven Block in the
    same assembly is still refused `iso/watches` (`conflict`), and a wake
-   watch on a peer-served path is refused `conflict`.
+   watch on a peer-served path is refused `conflict`. The runs are repeated
+   with a live viewer pulling `observe/count` at random wall-clock times,
+   and the transcripts and session logs are still byte-identical.
 5. `turn_lines_record_budget_before_and_result_after`: every turn has a
    turn line before its operations and a turned line after. A turn that
    traps has a turn line and replays to the same trap. 1000 identical idle
@@ -1480,10 +1634,13 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     and `observe/pages` answer, the Block's memory hash and globals are
     unchanged afterwards, the transcript is unchanged, and verification
     passes. With `turn-counter-badhint`, verification fails the
-    observation `conflict`.
+    observation `conflict`. With `turn-counter-nohint`, the observation
+    also rolls back, by comparing every page. The first observation of an
+    instance never captured takes a full capture first.
 12. `observation_turns_are_confined`: an observation turn's write to
     `iso/console/tx`, read of `iso/random/int` and peer call are refused
-    `permission_denied`, and its `memory.grow` returns `-1`.
+    `permission_denied`, and its `memory.grow` returns `-1`. A write to
+    `observe/…` is refused `permission_denied`.
 13. `seek_to_a_unit_lands_exactly`: for twelve stamps (0, on turn
     boundaries, inside turns, inside an idle phase, and the last stamp), a
     pausing seek holds with `turn_stamp == N`. Memory equals a straight run
@@ -1507,10 +1664,12 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     `turn.status` reads `stopped`, a `step {"budget": 1}` advances one
     tick, and `{"resume": true}` releases the stop hold.
 19. `holds_do_not_wedge_peer_calls`: `turn-caller` is mid-turn with a call
-    to its peer when a checkpoint is written. The peer gets a serve turn,
-    the call is answered, and the checkpoint completes. Run with the peer
-    not serving in `turn(0)`, the call fails `deadline_exceeded` and the
-    checkpoint still completes.
+    to its peer when a checkpoint is written. The peer gets exactly one
+    serve turn, the call is answered, and the checkpoint completes. Run
+    with the peer not serving in `turn(0)`, the peer still gets exactly one
+    serve turn, the call fails `deadline_exceeded`, and the checkpoint
+    still completes. Under `Seeded`, both runs give the same transcripts
+    every time.
 20. `concurrent_holds_do_not_tear`: two checkpoint writes at once, and a
     `paused false` during a capture, each produce checkpoints that pass
     verification, and the instance resumes only after the last hold is
@@ -1534,6 +1693,31 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     observe turn returning `2` does not end the run. A serve turn's turned
     line records the actual result, and replay applies it by the same
     table.
+25. `an_instance_never_holds_itself_from_inside_a_turn`: `turn-counter`
+    wired its own instance's management store writes
+    `<inst>/checkpoints {}`, `paused true` and a `step` from inside a turn.
+    Each write answers at once. The checkpoint reads `{"pending": true}`
+    and `paused` reads `"pending"` until the caller's turn returns, and the
+    checkpoint is then taken at the next instance-wide boundary and
+    verifies. No call reaches its deadline.
+26. `simulation_holds_draw_nothing`: under `Simulation`, a checkpoint taken
+    while `turn-caller` is call-parked on its peer leaves the seeded draw
+    sequence unchanged. The run with the checkpoint differs from the run
+    without it only by the peer's one recorded serve turn.
+27. `viewers_leave_recordings_and_replays_alone`: a recorded run of
+    `turn-counter` with a live viewer pulling `observe/count` throughout,
+    and its replay with a viewer pulling at different times. The
+    transcript and session log equal an unviewed run's byte for byte, the
+    replay does not diverge, and refused operations inside observation
+    turns appear in no transcript. With `turn-counter-leaky` under
+    verification, the first observation turn fails the Block `conflict`.
+28. `references_never_have_effects`: `check_read_consistency` over the
+    whole management store, and dereferencing every `Reference` it
+    returns, sends no Request to any Block and runs no turn. `store` and
+    `observe` are reachable only through their `endpoints` strings.
+29. `a_held_fork_accepts_effects_later`: a fork restored held with
+    unaccepted `effects` refuses `paused false` (`conflict`), then
+    releases after `write <inst>/accept [mount]`.
 
 ## Open Questions
 
