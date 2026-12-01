@@ -285,6 +285,24 @@ fn may_address_non_map(component: &str) -> bool {
     PathComponent::index_of(component).is_some() || component == "path" || component == "type"
 }
 
+/// Whether `names`, each an index, `path` or `type`, could list something
+/// other than a map: an array's `0..n`, or a link's fields alone.
+fn may_be_non_map(names: &[String]) -> bool {
+    let fields = names
+        .iter()
+        .filter(|name| *name == "path" || *name == "type")
+        .count();
+    if fields > 0 {
+        return fields == names.len();
+    }
+    let mut seen = vec![false; names.len()];
+    names.iter().all(|name| {
+        PathComponent::index_of(name)
+            .and_then(|index| seen.get_mut(index))
+            .is_some_and(|slot| !std::mem::replace(slot, true))
+    })
+}
+
 fn not_a_key(component: &str) -> Error {
     Error::invalid_argument(format!(
         "'{component}' is not the PathComponent::encode spelling of any key"
@@ -310,14 +328,18 @@ enum Kind {
     Atomic,
 }
 
-/// What `store` holds at `at`. A listing with a name that only a map can
-/// have settles it without reading the value. A `Null` root counts as
-/// missing, as `MemoryStore` treats it for writes beneath it.
+/// What `store` holds at `at`. A listing only a map can have settles it
+/// without reading the value: a name that is neither an index nor `path` or
+/// `type`, indices that are not exactly `0..n` (an array's), or indices
+/// beside `path`/`type`. Otherwise (`0..n`, an empty listing, a link's
+/// fields) the value is read: names alone cannot tell an array from a map
+/// keyed `0..n`. A `Null` root counts as missing, as `MemoryStore` treats it
+/// for writes beneath it.
 fn kind_of<R: Reader + ?Sized>(store: &mut R, at: &Path) -> Result<Kind, Error> {
     let Some(names) = store.read_children(at)? else {
         return Ok(Kind::Missing);
     };
-    if names.iter().any(|name| !may_address_non_map(name)) {
+    if names.iter().any(|name| !may_address_non_map(name)) || !may_be_non_map(&names) {
         return Ok(Kind::Map);
     }
     Ok(match parsed(store.read(at)?)? {
@@ -722,44 +744,56 @@ enum Meet<'a> {
     Below(usize),
 }
 
-/// Walk `layer` along `path`. The flag is set when a transparent map on the
-/// way stands over a lower node that is not a map, while the path goes on
-/// through a name such a node could have (an index, `path`, `type`): the
-/// lower store then shows nothing beneath it. `Whiteouts` over a lower node
-/// that is not a map stop the walk there instead: they show the lower store.
+/// Where a walk may be cut: the depths at which a transparent map stands
+/// while the path goes on through a name a non-map could have (an index,
+/// `path`, `type`). If the lower node at such a depth is not a map, the
+/// lower store shows nothing beneath it. [`Cuts::any`] decides, reading the
+/// lower store only when asked: a node that answers alone, or a lower read
+/// that finds nothing, never needs it.
+struct Cuts(Vec<usize>);
+
+impl Cuts {
+    fn any<L: Reader + ?Sized>(&self, lower: &mut L, path: &Path) -> Result<bool, Error> {
+        for &depth in &self.0 {
+            if kind_of(lower, &path.slice(0, depth))? != Kind::Map {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+/// Walk `layer` along `path`. `Whiteouts` over a lower node that is not a
+/// map stop the walk there: they show the lower store.
 fn meet<'a, L: Reader + ?Sized>(
     layer: &'a Layer,
     lower: &mut L,
     path: &Path,
-) -> Result<(Meet<'a>, bool), Error> {
-    let mut cut = false;
+) -> Result<(Meet<'a>, Cuts), Error> {
+    let mut cuts = Cuts(Vec::new());
     let Some(mut node) = layer.root.as_ref() else {
-        return Ok((Meet::Below(0), cut));
+        return Ok((Meet::Below(0), cuts));
     };
     let mut depth = 0;
     loop {
         let Some(children) = node.transparent_children() else {
-            return Ok((Meet::Alone(depth, node), cut));
+            return Ok((Meet::Alone(depth, node), cuts));
         };
         if depth == path.len() {
-            return Ok((Meet::Merge(node), cut));
+            return Ok((Meet::Merge(node), cuts));
         }
-        if !cut
-            && matches!(node, LayerNode::Whiteouts(_))
+        if matches!(node, LayerNode::Whiteouts(_))
             && kind_of(lower, &path.slice(0, depth))? == Kind::Atomic
         {
-            return Ok((Meet::Below(depth), cut));
+            return Ok((Meet::Below(depth), cuts));
         }
         let component = &path[depth];
-        if !cut
-            && may_address_non_map(component)
-            && kind_of(lower, &path.slice(0, depth))? != Kind::Map
-        {
-            cut = true;
+        if may_address_non_map(component) {
+            cuts.0.push(depth);
         }
         match PathComponent::key_of(component).and_then(|key| children.get(key.as_ref())) {
             Some(child) => node = child,
-            None => return Ok((Meet::Below(depth + 1), cut)),
+            None => return Ok((Meet::Below(depth + 1), cuts)),
         }
         depth += 1;
     }
@@ -1072,20 +1106,22 @@ fn names_of_read<R: Reader + ?Sized>(
 
 impl<L: Reader> Reader for Cascade<L> {
     fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
-        let (found, cut) = meet(&self.layer, &mut self.lower, from)?;
+        let (found, cuts) = meet(&self.layer, &mut self.lower, from)?;
         let value = match found {
             Meet::Alone(depth, node) => node.get_alone(&from.slice(depth, from.len())),
             Meet::Merge(node) => {
-                let under = if cut {
-                    None
-                } else {
-                    parsed(self.lower.read(from)?)?
+                let under = match self.lower.read(from)? {
+                    Some(_) if cuts.any(&mut self.lower, from)? => None,
+                    record => parsed(record)?,
                 };
                 merge(&mut self.lower, &self.layer, node, under, from)?
             }
-            Meet::Below(_) if cut => None,
             Meet::Below(_) => {
-                return match self.lower.read(from)? {
+                let record = match self.lower.read(from)? {
+                    Some(_) if cuts.any(&mut self.lower, from)? => None,
+                    record => record,
+                };
+                return match record {
                     Some(Record::Parsed(mut value)) if !self.layer.is_empty() => {
                         let links = Links::Touched;
                         inline_beneath(&mut self.lower, &self.layer, &mut value, from, links)?;
@@ -1100,8 +1136,10 @@ impl<L: Reader> Reader for Cascade<L> {
 
     fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
         match meet(&self.layer, &mut self.lower, from)? {
-            (Meet::Below(_), false) => self.lower.read_children(from),
-            (Meet::Below(_), true) => Ok(None),
+            (Meet::Below(_), cuts) => match self.lower.read_children(from)? {
+                Some(_) if cuts.any(&mut self.lower, from)? => Ok(None),
+                names => Ok(names),
+            },
             _ => names_of_read(self, from),
         }
     }
@@ -1113,8 +1151,11 @@ impl<L: Reader> Reader for Cascade<L> {
         limit: usize,
     ) -> Result<Option<crate::ChildPage>, Error> {
         crate::children::check_page_limit(limit)?;
-        if let (Meet::Below(_), false) = meet(&self.layer, &mut self.lower, from)? {
-            return self.lower.read_children_page(from, offset, limit);
+        if let (Meet::Below(_), cuts) = meet(&self.layer, &mut self.lower, from)? {
+            return match self.lower.read_children_page(from, offset, limit)? {
+                Some(_) if cuts.any(&mut self.lower, from)? => Ok(None),
+                page => Ok(page),
+            };
         }
         self.read_children(from)?
             .map(|names| crate::children::page_names(names, offset, limit))
@@ -1127,7 +1168,7 @@ impl<L: Reader> Cascade<L> {
     /// store as needed. Nothing changes yet.
     fn plan(&mut self, to: &Path, value: Value) -> Result<Edit, Error> {
         let n = to.len();
-        let (found, cut) = meet(&self.layer, &mut self.lower, to)?;
+        let (found, cuts) = meet(&self.layer, &mut self.lower, to)?;
         match found {
             Meet::Merge(_) => Ok(land(to, value)),
             Meet::Alone(depth, _) if depth == n => Ok(land(to, value)),
@@ -1143,7 +1184,10 @@ impl<L: Reader> Cascade<L> {
                 None if value.is_null() => Ok(Edit::Keep),
                 None => Err(not_a_key(&to[n - 1])),
             },
-            Meet::Below(depth) => self.plan_below(to, depth, cut, value),
+            Meet::Below(depth) => {
+                let cut = cuts.any(&mut self.lower, to)?;
+                self.plan_below(to, depth, cut, value)
+            }
         }
     }
 
@@ -2738,6 +2782,113 @@ mod tests {
             Some(Value::Array(vec![data, Value::from("edited")]))
         );
         crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    #[test]
+    fn cascade_layer_answered_index_path_does_not_consult_lower() {
+        use crate::test_support::RawMapStore;
+        let mut cascade = Cascade::new(RawMapStore::new());
+        put(&mut cascade, "m/x", 1i64);
+        put(&mut cascade, "m/1", 2i64);
+        cascade
+            .lower_mut()
+            .write(
+                &path!("m"),
+                Record::raw(bytes::Bytes::from_static(b"{}"), crate::Format::JSON),
+            )
+            .unwrap();
+        // Both are `Set`s in the layer; neither needs the lower store.
+        assert_eq!(read_at(&mut cascade, "m/x"), Some(Value::from(1i64)));
+        let one = cascade.read(&path!("m/1"));
+        assert!(
+            matches!(&one, Ok(Some(r)) if r.as_value() == Some(&Value::from(2i64))),
+            "{one:?}"
+        );
+    }
+
+    /// A lower store that records each `read`: its path and how many value
+    /// nodes it returned.
+    struct Counting {
+        inner: MapStore,
+        reads: Vec<(Path, usize)>,
+    }
+
+    fn nodes(value: &Value) -> usize {
+        1 + match value {
+            Value::Map(map) => map.values().map(nodes).sum(),
+            Value::Array(items) => items.iter().map(nodes).sum(),
+            _ => 0,
+        }
+    }
+
+    impl Reader for Counting {
+        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+            let record = self.inner.read(from)?;
+            let size = record.as_ref().and_then(Record::as_value).map_or(0, nodes);
+            self.reads.push((from.clone(), size));
+            Ok(record)
+        }
+        fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
+            self.inner.read_children(from)
+        }
+        fn read_children_page(
+            &mut self,
+            from: &Path,
+            offset: usize,
+            limit: usize,
+        ) -> Result<Option<crate::ChildPage>, Error> {
+            self.inner.read_children_page(from, offset, limit)
+        }
+    }
+
+    /// `conns/{prefix}{id}` for each id, under a cascade.
+    fn counting(prefix: &str, ids: impl IntoIterator<Item = usize>) -> Cascade<Counting> {
+        let mut inner = MapStore::new();
+        for id in ids {
+            put(&mut inner, &format!("conns/{prefix}{id}"), id as i64);
+        }
+        Cascade::new(Counting {
+            inner,
+            reads: Vec::new(),
+        })
+    }
+
+    fn take_reads(cascade: &mut Cascade<Counting>) -> Vec<(Path, usize)> {
+        std::mem::take(&mut cascade.lower_mut().reads)
+    }
+
+    #[test]
+    fn cascade_reads_one_child_of_an_id_keyed_map_alone() {
+        // Ids from 1, as handle ids are: no array has these names.
+        let mut cascade = counting("", 1..=1000);
+        put(&mut cascade, "conns/5", "edited"); // transparent map at `conns`
+        take_reads(&mut cascade);
+        assert_eq!(read_at(&mut cascade, "conns/7"), Some(Value::from(7i64)));
+        assert_eq!(take_reads(&mut cascade), vec![(path!("conns/7"), 1)]);
+        // A miss reads only itself; a layer-answered path reads nothing.
+        assert_eq!(read_at(&mut cascade, "conns/5000"), None);
+        assert_eq!(take_reads(&mut cascade), vec![(path!("conns/5000"), 0)]);
+        assert_eq!(
+            read_at(&mut cascade, "conns/5"),
+            Some(Value::from("edited"))
+        );
+        assert_eq!(take_reads(&mut cascade), vec![]);
+        // Writing another child reads nothing either.
+        put(&mut cascade, "conns/9", "edited");
+        assert_eq!(take_reads(&mut cascade), vec![]);
+
+        // Ids exactly `0..n` list like an array: telling which costs one
+        // read of the map, and only when the child read finds something.
+        let mut cascade = counting("", 0..1000);
+        put(&mut cascade, "conns/5", "edited");
+        take_reads(&mut cascade);
+        assert_eq!(read_at(&mut cascade, "conns/7"), Some(Value::from(7i64)));
+        assert_eq!(
+            take_reads(&mut cascade),
+            vec![(path!("conns/7"), 1), (path!("conns"), 1001)]
+        );
+        assert_eq!(read_at(&mut cascade, "conns/5000"), None);
+        assert_eq!(take_reads(&mut cascade), vec![(path!("conns/5000"), 0)]);
     }
 
     #[test]
