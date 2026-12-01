@@ -139,9 +139,9 @@ fn only_build_affecting_variables_are_dropped() {
     }
 }
 
-/// The SDK's `block_alloc` hands out 8-aligned buffers (spec 11), so a
-/// host may take the `manifest` call's ret record from it; and the
-/// manifest it fills there points at the guest's own bytes.
+/// The SDK's `block_alloc(8)` is 8-aligned (spec 11), so a host may take
+/// the `manifest` call's ret record from it; and the manifest it fills
+/// there points at the guest's own bytes.
 #[test]
 fn the_sdk_block_alloc_is_8_aligned() {
     use featherweight_runtime::adapter::{self, wasmtime};
@@ -163,9 +163,12 @@ fn the_sdk_block_alloc_is_8_aligned() {
     let alloc = instance
         .get_typed_func::<i32, i32>(&mut store, "block_alloc")
         .unwrap();
-    for len in [1, 3, 8, 13, 100, 4097] {
-        let ptr = alloc.call(&mut store, len).unwrap();
-        assert!(ptr != 0 && ptr % 8 == 0, "block_alloc({len}) = {ptr}");
+    for len in [1, 3, 13, 100, 4097] {
+        // Between other sizes, so an 8-byte request is not 8-aligned by
+        // the allocator's habit alone.
+        alloc.call(&mut store, len).unwrap();
+        let ptr = alloc.call(&mut store, 8).unwrap();
+        assert!(ptr != 0 && ptr % 8 == 0, "block_alloc(8) = {ptr}");
     }
     let ret = alloc.call(&mut store, 8).unwrap();
     let manifest = instance

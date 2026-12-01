@@ -216,15 +216,19 @@ pub mod sdk {
         ) -> i32;
     }
 
-    /// What `block_alloc` aligns its buffers to (spec 11): hosts may
-    /// place an 8-byte ret record in one (the `manifest` call's).
-    const ALLOC_ALIGN: usize = 8;
+    /// The size of a ret record: `block_alloc(8)` is 8-aligned (spec 11),
+    /// so a host may place one there (the `manifest` call's). Every other
+    /// buffer is byte-aligned, `Vec<u8>`'s own layout.
+    const RECORD: usize = 8;
 
+    /// The layout `block_alloc` allocates a `len`-byte buffer with.
     fn alloc_layout(len: usize) -> std::alloc::Layout {
-        std::alloc::Layout::from_size_align(len, ALLOC_ALIGN).unwrap()
+        let align = if len == RECORD { RECORD } else { 1 };
+        std::alloc::Layout::from_size_align(len, align).unwrap()
     }
 
-    /// The guest's one obligation: hand the host writable memory, 8-aligned.
+    /// The guest's one obligation: hand the host writable memory
+    /// (8-aligned for an 8-byte request).
     #[no_mangle]
     pub extern "C" fn block_alloc(len: i32) -> *mut u8 {
         if len <= 0 {
@@ -235,19 +239,22 @@ pub mod sdk {
 
     /// Take ownership of a host-filled ret buffer.
     fn take(ret: Ret) -> Vec<u8> {
-        if ret.len == 0 {
+        let len = ret.len as usize;
+        let ptr = ret.ptr as *mut u8;
+        if len == 0 {
             Vec::new()
-        } else {
-            // Copy out of the buffer block_alloc handed out, then free it
-            // with the layout it was allocated with (align 8 is not
-            // Vec<u8>'s, so the buffer cannot become the Vec).
-            let len = ret.len as usize;
-            let ptr = ret.ptr as *mut u8;
+        } else if len == RECORD {
+            // 8-aligned, not Vec<u8>'s layout: copy the 8 bytes out and
+            // free the buffer with the layout it was allocated with.
             unsafe {
                 let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
                 std::alloc::dealloc(ptr, alloc_layout(len));
                 bytes
             }
+        } else {
+            // Byte-aligned, size == len: the buffer becomes the Vec, with
+            // no copy.
+            unsafe { Vec::from_raw_parts(ptr, len, len) }
         }
     }
 
