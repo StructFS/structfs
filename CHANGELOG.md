@@ -61,7 +61,9 @@ marks changes that need caller edits or change observable behaviour.
   strictly (`invalid_argument`), a restore loads each artifact from its
   blob and refuses a definition naming another (`conflict`) and a
   replay-key mismatch. Checkpoint values count toward the archive quota;
-  at most 64 pending and failed entries (`overloaded` past it); a module
+  at most 64 pending and failed entries per instance and 1024 per store
+  (`overloaded` past either); an import allowlists block fields, and a
+  restore's definition names only the checkpoint's Blocks; a module
   with a mutable reference-typed global is not checkpointable.
   `ManagementStore` gains `instance`, `checkpoint_items`, `item_path`,
   `import_checkpoint`, `skip_checkpoint_id` and the bounds as constants.
@@ -74,14 +76,18 @@ marks changes that need caller edits or change observable behaviour.
   the checkpoints taken, with their pages and blobs, to DIR when the run
   ends; `fw restore DIR ID [--accept MOUNT]` restores one in a fresh
   process; `--verify-pages` turns on capture verification, and
-  `--checkpoint-quota BYTES` bounds the store (default 16 times
+  `--checkpoint-quota BYTES` bounds the store (default 4 times
   `--memory-limit`, else 1 GiB); both are refused without a management
-  store. The checkpoints already in DIR keep their ids (a run's own
-  continue after them), and nothing in DIR is overwritten. A restore
-  reads only verified items inside DIR (regular files, size-bounded,
-  never through a symlink). Files are written crash-consistently
-  (temporary name, sync, rename), and a damaged item is written again. A
-  managed run stops on signals as any run does.
+  store. A run's ids continue past the highest id in DIR (reading none
+  of its checkpoints), a restore imports only the checkpoint it names,
+  and nothing in DIR is overwritten, even by concurrent exports (files
+  are published by hard link, which never replaces). A restore reads
+  only verified items inside DIR (regular files, size-bounded, never
+  through a symlink or waiting on a FIFO). Files are written
+  crash-consistently (temporary name, sync, publish), a damaged item is
+  written again, a killed export's temporary files are removed, and
+  failed captures are reported and released. A managed run stops on
+  signals as any run does.
 - featherweight-runtime: holds, steps and the management store (spec 16
   stage 2a: *Holds*, *The Management Store*, *Controlling turns*).
   **Breaking:** `Runtime::management_store` answers a `ManagementStore`

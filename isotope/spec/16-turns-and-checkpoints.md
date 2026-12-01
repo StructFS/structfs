@@ -1431,7 +1431,9 @@ write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
 - Each Block's artifact comes from its `artifact` blob, never from the
   definition's artifact path. A definition that names any other artifact
   for a Block than its entry's `artifact` (a file path, another blob) is
-  `conflict`, before anything runs, so a restore never reads a host file.
+  `conflict`, before anything runs, so a restore never reads a host file,
+  and so is a definition naming a Block the checkpoint does not hold (a
+  `builtin:` one included: a checkpoint holds no builtins).
   A checkpoint therefore restores in a new process with nothing but its
   checkpoint value, pages and blobs.
 - The checkpoint's `determinism` must match the restoring runtime's mode
@@ -1496,8 +1498,11 @@ write B: instances {"from": {"path": "checkpoints/0"}}
   Block entry a map with a known `status`, an `artifact` blob
   `Reference`, a `memory` of `page_size` 65536 whose page indexes are
   canonical decimals below `size` and whose pages are page
-  `Reference`s, and type-tagged `globals`; no other `Reference`
-  anywhere; and the whole at most 16 MiB as Value JSON (the reference
+  `Reference`s, type-tagged `globals`, and no field but those *What a
+  checkpoint holds* names, each in its shape (strings, non-negative
+  integers, `wake_after` a list of instants, `cursor` `{operations}`,
+  `effects` a list of mounts; `iso`, `providers` and `wake` maps); no
+  other `Reference` anywhere; and the whole at most 16 MiB as Value JSON (the reference
   runtime's bound; `resource_limit` past it). Every page and blob it
   names must be present (`not_found`, naming the first missing item).
   The import counts provisional references on them as it checks, so
@@ -1528,11 +1533,13 @@ write B: instances {"from": {"path": "checkpoints/0"}}
   runtime: 1024). Taking one past the bound is `resource_limit`. Pending
   and failed entries do not count toward it. Nothing is released
   automatically.
-- A host also bounds the pending and failed entries a store holds
-  together (the reference runtime: 64). Requesting a checkpoint past it,
-  from inside the instance or not, is `overloaded` until a capture runs
-  or a failed entry is released. This bounds the captures a Block can
-  queue from inside its own turns.
+- A host also bounds the pending and failed entries one instance's
+  captures leave in a store (the reference runtime: 64), and those of all
+  instances together (1024). Requesting a checkpoint of an instance past
+  either, from inside the instance or not, is `overloaded` until a
+  capture runs or a failed entry is released; one instance's backlog does
+  not refuse another's captures below the store's bound. This bounds the
+  captures a Block can queue from inside its own turns.
 
 ### Checkpointable modules
 
