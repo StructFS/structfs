@@ -463,7 +463,8 @@ Checkpoints, steps, observation on a paused instance, and the management
 - **An unanswered serve fails the call at once.** When a callee's serve
   turn returns without having answered the Request it was given for, the
   caller's call fails **at once**, in every mode, with `conflict`
-  ("callee is held and did not answer in its serve turn"). Nothing else
+  ("callee is held or stopped and did not answer in its serve turn").
+  Nothing else
   can answer it while the instance is held, so waiting would only wedge
   the hold. The rule needs no call deadline, and it is deterministic: the
   outcome depends only on what the serve turn did, which is recorded. The
@@ -495,10 +496,10 @@ Checkpoints, steps, observation on a paused instance, and the management
   `{"failed": <error>}` until released), `paused` reads `"pending"`, and a
   step's `turn` reads `"step": "pending"` (then, if the step fails when it
   runs, `"step": {"failed": <error>}` until the next step is requested).
-  A Block's first turns may run before its instance's handle exists (the
-  spawn answers only once the instance is instantiated), so such a write
-  made then answers `not_found`. A caller in another instance,
-  or a host, is awaited as usual.
+  A Block names its own instance at `instances/self` (*The Management
+  Store*); an instance's Blocks start only once its handle exists, so
+  even a first turn can. A caller in another instance, or a host, is
+  awaited as usual.
 - **Requests from outside the instance** (a host, a parent's wiring) wait
   in the mailbox while the instance is held. They are served after the
   last hold is released, or they fail at their own deadline.
@@ -514,13 +515,21 @@ Checkpoints, steps, observation on a paused instance, and the management
   So is a checkpoint, `paused true` or step on such an instance. In such
   an instance a turn-driven Block's `stopped` return takes no instance
   hold: that Block alone stops, until `turn {"resume": true}` or a
-  shutdown, and its peers run on. A pausing seek there holds nothing
-  either: its target waits at the landing point for its shutdown.
+  shutdown, and its peers run on. While stopped alone it is given serve
+  turns as a held Block is, one for each Request a Block of its instance
+  makes of it, run-driven callers included (their calls are as much the
+  instance's own as a turn's), and an unanswered one fails `conflict` at
+  once, so no caller waits for its release. A pausing seek there holds
+  nothing either: its target waits at the landing point for its
+  shutdown.
 - **A held instance cannot be paused while it replays.** Replayed turns
   never wait for a hold, so `paused true` is `conflict` while any Block
-  of the instance replays.
-- **Shutdown releases every hold**, for good: `paused` reads `false` and
-  no stop hold is taken after it.
+  of the instance replays, a Block that will replay included from its
+  instantiation.
+- **The instance's shutdown releases every hold**, for good: `paused`
+  reads `false`, no stop hold is taken after it, and `paused true` and
+  `step` are `conflict`. One Block's shutdown (a failed sibling's, a
+  nested assembly's) releases nothing.
 - **Time stands still while held.** While a hold is established, the
   instance's monotonic clock stops (*Time and entropy*). Wake sets, armed
   timers and armed watches are **disarmed**. A timer keeps its remaining
@@ -589,7 +598,8 @@ the run so far.
    does not tick (an ordinary virtual-clock read advances one tick, spec
    12). It takes the smallest span `d` and advances **every Block's**
    virtual clock by `d`, call-parked ones included (see *One time per
-   scheduler*, below). A clock that moves in whole ticks rounds `d` up to
+   scheduler*, below), except the clocks of an instance whose hold is
+   established: time stands still while held (*Holds*). A clock that moves in whole ticks rounds `d` up to
    a whole tick, so the earliest instant is reached. It then fires
    everything whose span is now zero (timers deliver their events) and
    returns to step 2. Only idle Blocks' instants are considered: a timer
@@ -611,7 +621,9 @@ the run so far.
    so they do not perturb the seeded draw sequence. A hold can still add
    recorded serve turns (*Holds*), and those are part of the run. A step is
    a turn like any other for steps 1–5, except that it is granted without
-   a draw.
+   a draw and its end takes none: a Block whose step returned `running`
+   gives up its grant at its gate, and is drawn for only when its next
+   turn is an ordinary one.
 
 **One time per scheduler.** Every Block a scheduler schedules shares one
 virtual time: when it passes time (step 4), it advances every one of
@@ -793,7 +805,10 @@ its next boundary, so its horizon is rounded up to its next turned line,
 and the instance is then held. A Block whose transcript ends first is held
 at its end. The management hold is taken when the instance is
 instantiated, before any Block starts, so no Block runs a live turn
-before the target lands.
+before the target lands. A pausing seek whose target cannot land (rule 4
+above) is still refused: the target's run fails. The hold stays: the
+other Blocks wait at their boundaries, and the instance is released like
+any pause (`paused false`, or its shutdown).
 
 `fw --seek DIR --at SEQ` keeps its meaning. A new spelling selects a unit
 horizon: `--at BLOCK@N`, where `BLOCK` is a transcript key and `N` a
@@ -838,6 +853,7 @@ specifies one layout, the one the reference runtime serves.
 ```
 <management store>/
 ├── instances/                     the spawn HandleStore (spec 09, Process control)
+│   ├── self/…                     from a turn of an instance: that instance's <inst> (not listed)
 │   └── outstanding/<i>/           one instance: written as <inst> below
 │       ├── store/…                the public Block's store (working traffic; not listed)
 │       ├── wait                   park until terminal
@@ -862,7 +878,16 @@ four children beneath each assembly, with the same shapes.
   instance and answers `instances/outstanding/<i>` (root-relative, as every
   path the store answers). Writing `{"from": …}` restores (*Restoring*). The listing follows
   the handle protocol: `instances` and `instances/outstanding` read as
-  `{"items": [Reference, …]}` (CLAUDE.md, *Handle protocol*).
+  `{"items": [Reference, …]}` (CLAUDE.md, *Handle protocol*). A spawned
+  instance's Blocks start only once its handle exists, so the handle is
+  there from their first turn.
+- **Its own instance.** A Block wired the management store names its own
+  instance at `instances/self`: every path beneath it is the same path
+  beneath that instance's `instances/outstanding/<i>`, and write answers
+  name the real path. It is a path, read and written like any other, and
+  it resolves only for a caller that is a Block of an instance spawned
+  through this store (absent, or `not_found` for a write, otherwise). It
+  is not listed, as a lens is not.
 - **The handle.** `<inst>` keeps its status read `{name, state, code?}` and
   adds `paused` and `accept` (by value) and `checkpoints` and `blocks` (as
   `Reference`s).
