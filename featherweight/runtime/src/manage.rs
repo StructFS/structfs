@@ -185,8 +185,8 @@ impl ManagementStore {
     /// Never mint checkpoint id `id`, or any below it: for an id a
     /// directory holds that could not be imported, so the store's own
     /// checkpoints never take it.
-    pub fn skip_checkpoint_id(&self, id: u64) {
-        self.inner.archive.skip_through(id);
+    pub fn skip_checkpoint_id(&self, id: u64) -> Result<(), Error> {
+        self.inner.archive.skip_through(id)
     }
 
     /// Name the transcripts a restore's `replay` may read: `provider`

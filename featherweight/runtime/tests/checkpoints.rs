@@ -1639,30 +1639,36 @@ async fn a_restore_adds_no_block_the_checkpoint_does_not_hold() {
     let Some(Value::Bytes(bytes)) = get(&mut mgmt, &definition).await else {
         panic!("no definition")
     };
-    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    json["blocks"]["extra"] = serde_json::json!("builtin:echo");
-    let blob = put_value(
-        &mut mgmt,
-        "blobs",
-        Value::Bytes(serde_json::to_vec(&json).unwrap()),
-    )
-    .await
-    .unwrap();
-    let mut edited = value.clone();
-    if let Value::Map(map) = &mut edited {
-        map.insert(
-            "definition".to_string(),
-            Reference::new(blob.to_string()).to_value(),
+    let original: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    // Archive R3-N1: nor may a builtin stand in for a captured Block.
+    let mut added = original.clone();
+    added["blocks"]["extra"] = serde_json::json!("builtin:echo");
+    let mut substituted = original.clone();
+    substituted["blocks"]["c"] = serde_json::json!("builtin:echo");
+    for (json, why) in [(added, "does not hold"), (substituted, "a builtin")] {
+        let blob = put_value(
+            &mut mgmt,
+            "blobs",
+            Value::Bytes(serde_json::to_vec(&json).unwrap()),
+        )
+        .await
+        .unwrap();
+        let mut edited = value.clone();
+        if let Value::Map(map) = &mut edited {
+            map.insert(
+                "definition".to_string(),
+                Reference::new(blob.to_string()).to_value(),
+            );
+        }
+        let other = put_value(&mut mgmt, "checkpoints", edited).await.unwrap();
+        let refused = restore(&mut mgmt, other[1].parse().unwrap(), none())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, Error::Conflict { message } if message.contains(why)),
+            "{why}: {refused}"
         );
     }
-    let other = put_value(&mut mgmt, "checkpoints", edited).await.unwrap();
-    let refused = restore(&mut mgmt, other[1].parse().unwrap(), none())
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(&refused, Error::Conflict { message } if message.contains("does not hold")),
-        "{refused}"
-    );
     release(&mut mgmt, inst).await;
 }
 

@@ -105,6 +105,13 @@ pub(crate) const MAX_UNSETTLED_PER_INSTANCE: usize = 64;
 /// instances together.
 pub(crate) const MAX_UNSETTLED: usize = 1024;
 
+/// The id minted after `id`: `resource_limit` when the ids are exhausted
+/// (never a wrap onto an id taken).
+fn next_after(id: u64) -> Result<u64, Error> {
+    id.checked_add(1)
+        .ok_or_else(|| Error::resource_limit("the store's checkpoint ids are exhausted"))
+}
+
 /// A checkpoint value's encoded size (Value JSON), as the quota counts it.
 pub(crate) fn value_size(value: &Value) -> u64 {
     use structfs_core_store::Codec;
@@ -769,7 +776,7 @@ impl Archive {
             )));
         }
         let id = state.next;
-        state.next += 1;
+        state.next = next_after(id)?;
         state.checkpoints.insert(id, Entry::Pending { from });
         Ok(id)
     }
@@ -876,10 +883,12 @@ impl Archive {
         self.import_at(None, value)
     }
 
-    /// Never mint `id` or any id below it.
-    pub(crate) fn skip_through(&self, id: u64) {
+    /// Never mint `id` or any id below it: `resource_limit` when no id
+    /// would be left after it.
+    pub(crate) fn skip_through(&self, id: u64) -> Result<(), Error> {
         let mut state = self.lock();
-        state.next = state.next.max(id.saturating_add(1));
+        state.next = state.next.max(next_after(id)?);
+        Ok(())
     }
 
     /// Import a checkpoint value as id `at` (the next id when `None`):
@@ -907,14 +916,15 @@ impl Archive {
                 name.clone(),
             ])));
         }
+        let id = at.unwrap_or(state.next);
+        let after = next_after(id)?;
         self.charge(&mut state, size)?;
         for (kind, name) in &items {
             if let Some(item) = state.items(*kind).get_mut(name) {
                 item.refs += 1;
             }
         }
-        let id = at.unwrap_or(state.next);
-        state.next = id + 1;
+        state.next = after;
         state.checkpoints.insert(
             id,
             Entry::Held {
@@ -1426,6 +1436,31 @@ mod tests {
         ));
         assert_eq!(archive.import(checkpoint(&p, &b)).unwrap(), 4);
         assert_eq!(archive.reserve(None).unwrap(), 5);
+    }
+
+    /// Archive R3-S1: the ids never overflow — an import at, or a skip
+    /// through, the last id, and a mint past it, are `resource_limit`, and
+    /// change nothing.
+    #[test]
+    fn checkpoint_ids_never_overflow() {
+        let archive = Archive::new();
+        let p = archive.put(Kind::Page, &page(1), None).unwrap();
+        let b = archive.put(Kind::Blob, b"def", None).unwrap();
+        assert!(matches!(
+            archive.import_at(Some(u64::MAX), checkpoint(&p, &b)),
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert!(archive.referenced().is_empty());
+        assert!(matches!(
+            archive.skip_through(u64::MAX),
+            Err(Error::ResourceLimit { .. })
+        ));
+        archive.skip_through(u64::MAX - 2).unwrap();
+        assert_eq!(archive.reserve(None).unwrap(), u64::MAX - 1);
+        assert!(matches!(
+            archive.reserve(None),
+            Err(Error::ResourceLimit { .. })
+        ));
     }
 
     #[test]
