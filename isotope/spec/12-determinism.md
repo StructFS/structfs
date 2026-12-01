@@ -245,7 +245,13 @@ scheduler fires them at scheduling points, in virtual time (spec 16,
 *Turns Under Determinism*). A
 seeded run without the scheduler runs them live; a watch on
 `iso/time/after/{ms}`, like a timer, waits wall-clock time and never
-advances the virtual clock.
+advances the virtual clock. Their events arrive in the mailbox from
+background waits whenever they fire, so no turn boundary pins how much
+virtual time each one stands for, and the event read is recorded as an
+answer like any other. A turn-driven Block's *wake set* differs: its
+`deadline` and `iso/time/after/{ms}` watches are time wakes the idle wait
+keeps itself, waited in wall time and recorded as a clock advance on the
+next turn line (spec 16, *Turns Under Determinism*, *Clock advances*).
 
 A Response is an `effect`: its payload leaves the Block for the caller,
 and its acknowledgement is recorded like any write's. On replay the
@@ -451,10 +457,18 @@ stands for operations, and every reader expands it. A turn-driven Block's
 transcript (spec 16) also holds `"turn"` and `"turned"` lines, which are
 operations, and an optional `"stamp"` on entries, turned lines and repeat
 lines (a run-driven Block that exports `turn_stamp` stamps its entries
-too). Any Block's transcript opens with a `"compat"` record, which is not
+too). Under determinism, any operation line (an entry, a turn or a turned
+line) may carry `"advance_ns"`, the virtual time the Block's clock advanced
+since its previous line that no operation accounts for (spec 16, *Clock
+advances*); a replaying reader ignores it, and a seek adds it to the
+clock. Any Block's transcript opens with a `"compat"` record, which is not
 an operation, when its manifest declares a `replay_key` (spec 16, *The
-replay key*). A reader that predates these refuses the transcript or
-diverges at the line.
+replay key*). A reader that predates these lines refuses the transcript
+or diverges at the line. A reader that predates `advance_ns` ignores the
+field, as it ignores any unknown field of a line it knows, so it replays
+such a transcript correctly but a seek through it lands with the clock
+behind. The field is new in the reference hosts' 0.6, and only 0.6
+writes it, so no reader released before it meets one.
 
 The answer is one of four shapes, mirroring the four things a boundary
 can say:
@@ -546,7 +560,8 @@ operations only, with the operations earlier repeat lines stand for
 among them: class records are neither operations nor in the cycle.
 
 Two operations are identical when their entries — `op`, `path`,
-`answer`, `wrote` and `payload` — are equal as StructFS Values (Value v1
+`answer`, `wrote`, `payload` and `advance_ns` — are equal as StructFS
+Values (Value v1
 equality, `docs/specs/structfs-value-v1.md`: a float is never an
 integer, `-0.0` is not `0.0`, a byte string is not an array, and NaNs are
 equal). A repeat line therefore loses nothing: expanded, it is exactly the
@@ -706,8 +721,9 @@ inside `/iso` is safe; virtual providers (seeded entropy, the virtual
 clock) must be fast-forwarded past the prefix so a seeded continuation
 is the same run a straight execution would have been — every entropy
 draw, every clock read, every virtual `time/after/{ms}` span the
-prefix consumed, and every passage of time a deterministic scheduler
-recorded in it (spec 16, *Clock records*); and inputs that
+prefix consumed, and every clock advance its operation lines carry, once
+for each operation a repeat line stands for (spec 16, *Clock advances*);
+and inputs that
 legitimately move on (the wall clock, a peer's answers to *later*
 reads) simply move on, exactly as a clock is allowed to jump.
 

@@ -654,14 +654,59 @@ runtime, never on the thread that woke the waker (which may be any
 thread, with no runtime of its own), and requests made while one is
 pending are merged into it.
 
-Under `Live` and `Seeded`, wake-set watches are armed as background waits
-(the reference reuses the watch machinery without the mailbox event). The
-first to complete, the deadline, or a mailbox event wakes the Block, and
-the rest are cancelled. Under `Seeded`, a deadline completes at once by
-advancing the virtual clock, as `time/after` does. A Block that always
-sets a deadline (zaqaru's kernel always has a bound) therefore never
-waits under `Seeded` and spins through virtual time. A run that should
-wait on its peers in virtual time uses `Simulation`.
+Under `Live` and `Seeded`, a wake set's input watches (every watch but
+`iso/time/after/{ms}`) are armed as background waits (the reference
+reuses the watch machinery without the mailbox event). The first to
+complete, the deadline, or a mailbox event wakes the Block, and the rest
+are cancelled. Under `Live` the deadline and `time/after` watches wait in
+wall time too.
+
+Under `Seeded`, the wake set's `deadline` and its `iso/time/after/{ms}`
+watches are **time wakes** on the Block's virtual clock: a `time/after`
+watch is due `ms` after the idle return, the deadline at its instant. The
+idle wait keeps them itself, so that virtual time never races ahead of
+real input:
+
+1. If an input is already ready when the Block goes idle (a mailbox
+   event, a shutdown request, a ready watch), the Block wakes at once and
+   the clock does not move.
+2. Otherwise the Block waits in wall time for at most the virtual span to
+   its earliest time wake. A wait that lasts the whole span is that time
+   wake firing, even when an input ended it at the same moment: the clock
+   advances to the first whole tick at or after the time wake's instant
+   (exactly its instant when that is a whole tick, as every `time/after`
+   instant is), so a loop on a regular timer advances by the same span
+   every round.
+3. If an input wakes the Block before the span has elapsed, the clock
+   advances by the wall time actually waited, in whole ticks, which keeps
+   it below the earliest time wake's instant.
+4. A wake set with no time wake waits in wall time for its inputs, and the
+   clock does not move.
+
+A hold established during the wait disarms the wake set, as every hold
+does (*Holds*, *Time stands still while held*): the wait ends without
+moving the clock, and the next idle wait, its `time/after` spans
+measured afresh, begins at the release. Serve and step turns run while
+held see the clock as it stopped, so their lines carry no `advance_ns`
+unless a wait that ended before the hold was established left one
+unrecorded, which the first of them then carries.
+
+`woke` lists every input found ready and every time wake whose instant
+the clock reached. Either advance is recorded on the next turn line
+(*Clock advances*), so a replay and a seek reproduce it exactly, though
+the straight run's advance on an input wake came from wall time. A Seeded
+Block therefore never spins: an idle Block that always sets a deadline
+waits out each span in wall time. A run whose Blocks should wait on each
+other in virtual time, rather than in wall time, uses `Simulation`.
+
+The paths outside a turn keep their spec 09 and spec 12 behaviour under
+`Seeded`: an `iso/watches` arm on `iso/time/after/{ms}` and an `iso/timers`
+timer wait in wall time and never advance the virtual clock, and a direct
+`iso/time/after/{ms}` read advances it at once by its span. A watch's or
+timer's event reaches the mailbox from a background wait whenever it
+fires, and its read is recorded as an answer like any other; no turn line
+says how much virtual time it stood for, so moving the clock for it would
+leave a seek nothing to add back.
 
 **Under replay**, no wake is evaluated. After an idle return, the runtime
 calls the next recorded turn at once, with its recorded budget, and
@@ -694,11 +739,19 @@ A transcribed turn-driven Block's transcript gains two lines per turn: a
   counts, and each has a session-log witness: `"op": "turn"` with
   `outcome` `"turn"`, and `"op": "turned"` with `outcome`
   `"turned:<result>"`, both with `"path": "iso/turn"`. Both take part in repeat lines. Two turn lines are
-  identical when `budget` and `woke` are equal. Two turned lines are
-  identical when `result` is equal, and their stamps are handled as
-  entry stamps are (below). 300,000 identical idle turns therefore record
-  as one repeat line of period `k + 2`, where `k` is the operations each
-  idle turn makes.
+  identical when `budget`, `woke` and `advance_ns` (*Clock advances*) are
+  equal. Two turned lines are identical when `result` and `advance_ns` are
+  equal, and their stamps are handled as entry stamps are (below).
+  300,000 identical idle turns, each passing the same virtual time or
+  none, therefore record as one repeat line of period `k + 2`, where `k`
+  is the operations each idle turn makes. Identical means what it says:
+  idle turns compress when the wake set is relative (an unchanged
+  `iso/time/after/{ms}` watch, written once or rewritten with the same
+  payload) and the idle turn reads no clock, or when the wake set has no
+  time wake at all (inputs only, so no time passes). A loop that reads
+  `iso/time/now`, `iso/time/now_unix_ns` or `iso/time/monotonic`, or
+  writes an absolute `deadline`, each round records a different answer or
+  payload digest every round and does not compress.
 - A serve turn and a step are recorded the same way, with their own
   budgets and reasons. Observation turns are not recorded (*Observation*).
 
@@ -734,34 +787,50 @@ global's value at the moment the import was called:
   so it still compresses. With this, spec 12's rule holds as written: a
   repeat line, expanded, is exactly the lines it replaced.
 
-### Clock records
+### Clock advances
 
-Under `Simulation` the scheduler advances every Block's virtual clock
-when nothing can run (*Turns Under Determinism*, 4). No operation of the
-Block accounts for that time, so a transcribed Block records it:
+Two things advance a Block's virtual clock without an operation of the
+Block accounting for the time: under `Simulation`, the scheduler passing
+time when nothing can run (*Turns Under Determinism*, 4); under `Seeded`,
+an idle Block's wait, by the span to the time wake that came first or by
+the wall time an input took to arrive (*Turns Under Determinism*, Under
+`Seeded`). A transcribed Block records the advance on its next
+operation line (an entry, a turn or turned line), as the field
+`advance_ns`:
 
 ```json
-{"op": "clock", "advance_ns": 10000000}
+{"op": "turn", "advance_ns": 10000000, "budget": 20000000, "woke": {...}}
 ```
 
-A **clock record** says that the scheduler passed `advance_ns` of virtual
-time on the Block's clock since the Block's previous line. It is written
-just before the Block's next operation line (an entry, a turn or turned
-line), so it falls inside a seek horizon exactly when that operation does.
-Like a class record, it has a line index and is not an operation:
-operation counts and seek horizons skip it, and it ends the repeat line in
-progress. A replay passes over it, because the replay answers clock reads
-from the transcript. A seek's fast-forward of the clock (spec 12, *Seek*)
-adds the clock records of its prefix to the ticks the prefix's clock reads
-consumed, so the continuation reads the instants the straight run read.
-While a Block replays, the scheduler's passages of time skip its clock,
-and they reach it again from the handoff.
+- `advance_ns` is the virtual time, in nanoseconds, the Block's clock
+  advanced since its previous line that no operation accounts for. It is
+  absent when nothing advanced (it is never `0`). It rides on the line
+  after the advance, so it falls inside a seek horizon exactly when that
+  operation does.
+- It is part of the line's identity for repeat lines (spec 12, *Repeated
+  Operations*). An idle loop on an unchanged relative wake set (an
+  `iso/time/after/{ms}` watch) that reads no clock passes the same time
+  every round, writes identical turn lines and records as one repeat
+  line; expanded, each operation carries its `advance_ns`, exactly as
+  recorded. A loop whose advances vary (an input that woke it, an
+  absolute `deadline` rewritten each round), or whose idle turns read the
+  clock, writes each idle turn as its own lines.
+- A replay ignores it, because the replay answers clock reads from the
+  transcript. A seek's fast-forward of the clock (spec 12, *Seek*) adds
+  the advance of every operation line in its prefix, once for each
+  operation a repeat line stands for, to the ticks the prefix's clock
+  reads consumed, so the continuation reads the instants the straight run
+  read. While a Block replays, the scheduler's passages of time skip its
+  clock, and they reach it again from the handoff; while its instance is
+  held they skip it too (*Holds*), so nothing is recorded for them.
 
-Only the scheduler's passages are recorded. Under `Seeded`, an idle Block
-whose deadline completes at once by advancing its clock records nothing
-yet, so a seek past such an idle lands with its clock behind the straight
-run. That is a known gap: recording the advance as a clock record would
-end the repeat line of every idle turn.
+An earlier form recorded the scheduler's passages as **clock records**,
+`{"op": "clock", "advance_ns": n}` lines written just before the next
+operation line. Recordings no longer write them, and readers still accept
+them: like a class record, a clock record has a line index and is not an
+operation (operation counts and seek horizons skip it); a replay passes
+over it; and a seek adds it to the clock when the operation after it is
+inside the horizon.
 
 ### Seek to a unit
 
@@ -1707,7 +1776,7 @@ follows. Once both reference hosts implement it, zaqaru can delete
 |---|---|
 | `zaqaru_run(until) -> i32` (`crates/guest/src/boot.rs:72`), the host's `Turn` (`crates/host/src/lib.rs:49`) | The `turn(budget) -> i32` export, with `turn.unit` in the manifest, and the runtime's driving loop |
 | The stop-at variants (`boot.rs:158`, `boot.rs:234`) | Result `3` (stopped) and its stop hold, `step {"budget"}`, and seek to unit N |
-| The host's idle sleep (`iso/time/after/{min(ms, 20)}`, then a lens read) | `iso/turn/wake` with watches and a `deadline`, with no polling and no 20 ms latency |
+| The host's idle sleep (`iso/time/after/{min(ms, 20)}`, then a lens read) | `iso/turn/wake` with watches and a `deadline`, with no polling and no 20 ms latency. For idle turns to compress into repeat lines, the kernel's `System::idle` (`crates/kernel/src/system.rs:810`) moves to a relative wake set (an unchanged `iso/time/after/{ms}` watch) and reads the clock only when woken by it: today it reads `iso/time/now_unix_ns` and `iso/time/monotonic` every round and waits on an absolute deadline, which no repeat line can hold (*Turn lines*). With no timer pending, it waits on inputs only, with no time wake at all, so its 250 ms patience bound becomes unnecessary |
 | `Snapshot`, `Container::restore` (`crates/host/src/lib.rs:90`, `:147`, `:167`) | `write <inst>/checkpoints {}`, the checkpoint value with its definition and artifact blobs, and `write instances {"from": …}`, always a fresh instance |
 | `zaqaru_written` (`boot.rs:399`) | The optional, trusted `written_pages` export |
 | `Container::ask`, the `Server` mount (`crates/host/src/store.rs:341`), the kernel's `serve` (`crates/kernel/src/server.rs:72`) | `iso/server/observe`, served in observation turns, and `<inst>/blocks/<b>/observe/…`, rolled back on a held instance |

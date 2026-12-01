@@ -367,6 +367,9 @@ fn error_envelope_bound() -> Value {
 
 /// Wait until `target` is ready. Its answer is discarded: the event says
 /// only that the path is ready (or why the wait failed).
+/// One wake-set watch's wait in an idle Block's wall-time wait.
+type IdleWait = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
 async fn wait_for(
     target: WatchTarget,
     at: Path,
@@ -1542,8 +1545,9 @@ impl IsoSurface {
         self.sources.fast_forward(words, ticks);
     }
 
-    /// The scheduler's passage of time not yet on the transcript, in
-    /// nanoseconds, now taken (spec 16, *Clock records*).
+    /// The clock's advances no operation accounts for (the scheduler's
+    /// passages, virtual wake-set deadlines) not yet on the transcript, in
+    /// nanoseconds, now taken (spec 16, *Clock advances*).
     pub(crate) fn take_unrecorded_passage(&self) -> i64 {
         self.sources.take_unrecorded()
     }
@@ -1584,20 +1588,47 @@ impl IsoSurface {
         crate::turn::poll_once(self.read(rel)).unwrap_or(Ok(None))
     }
 
+    /// Whether an input is ready before an idle Block waits: a mailbox
+    /// event, a shutdown request, or a wake-set watch whose wait completes
+    /// on its first poll (taken out of `waits`, marked in `fired`). Every
+    /// watch is polled, so each ready one is listed.
+    fn ready_inputs(&self, waits: &mut [Option<IdleWait>], fired: &mut [bool]) -> bool {
+        let mut ready = self.cell.has_events() || self.cell.shutdown_requested();
+        for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {
+            if wait
+                .as_mut()
+                .is_some_and(|f| crate::turn::poll_once(f.as_mut()).is_some())
+            {
+                *wait = None;
+                *fired = true;
+                ready = true;
+            }
+        }
+        ready
+    }
+
     /// An idle turn-driven Block's wait (spec 16, *The wake set*): until a
     /// mailbox event, a shutdown request, a watch of its wake set, or its
     /// deadline. The watches wait as `iso/watches` watches do, without a
-    /// mailbox event; under the virtual clock the deadline completes at
-    /// once, the clock advanced to it. Every wake found ready is listed in
+    /// mailbox event. Under the virtual clock (`Seeded`) the deadline and
+    /// each `iso/time/after/{ms}` watch (`ms` past now) are time wakes on
+    /// the virtual clock: an input already ready wakes at once and advances
+    /// nothing; otherwise the wait lasts at most the wall time of the span
+    /// to the earliest time wake. A wait that lasted the span fires that
+    /// wake, the clock reaching its instant (rounded up to a whole tick);
+    /// an input that came sooner advances it by the wall time waited, kept
+    /// below the instant (`determinism::seeded_idle_until`). The advance is
+    /// recorded on the next
+    /// operation line (spec 16, *Clock advances*). Every wake found ready
+    /// is listed in
     /// the `woke` it answers. Immediate shutdown ends the wait `cancelled`.
     pub(crate) async fn idle_wait(&self, turns: &Turns) -> Result<IdleExit, Error> {
-        type Wait = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
         let wake = turns.wake();
         let watches = wake.as_ref().map(|w| w.watches.clone()).unwrap_or_default();
         let deadline = wake.as_ref().and_then(|w| w.deadline);
-        let mut waits: Vec<Option<Wait>> = watches
+        let mut waits: Vec<Option<IdleWait>> = watches
             .iter()
-            .map(|(at, _)| -> Option<Wait> {
+            .map(|(at, _)| -> Option<IdleWait> {
                 Some(match self.watch_target(at) {
                     Ok(target) => {
                         let at = at.clone();
@@ -1612,12 +1643,46 @@ impl IsoSurface {
             })
             .collect();
         let mut fired = vec![false; waits.len()];
-        let virtual_deadline = deadline.is_some_and(|ns| self.sources.advance_monotonic_to(ns));
-        let live_deadline = deadline.filter(|_| !virtual_deadline).map(|ns| {
-            let left = ns.saturating_sub(self.cell.monotonic_nanos()).max(0);
-            tokio::time::Instant::now() + std::time::Duration::from_nanos(left as u64)
-        });
-        if !virtual_deadline {
+        // The virtual now, under the virtual clock (`None` when live).
+        let start = self.sources.peek_monotonic();
+        // Under the virtual clock an `iso/time/after/{ms}` watch is a time
+        // wake at the virtual instant `ms` past the idle return, kept by the
+        // clock below rather than waited on as a sleep.
+        let afters: Vec<Option<i64>> = watches
+            .iter()
+            .map(|(at, _)| match (start, self.watch_target(at)) {
+                (Some(now), Ok(WatchTarget::After(ms))) => {
+                    Some(now.saturating_add((ms as i64).saturating_mul(1_000_000)))
+                }
+                _ => None,
+            })
+            .collect();
+        for (wait, after) in waits.iter_mut().zip(&afters) {
+            if after.is_some() {
+                *wait = None;
+            }
+        }
+        // The earliest virtual time wake (deadline or `time/after`).
+        let earliest = start.and(afters.iter().flatten().copied().chain(deadline).min());
+        // An input already ready wakes the Block at once, advancing nothing.
+        let ready = self.ready_inputs(&mut waits, &mut fired);
+        let waited_from = tokio::time::Instant::now();
+        // Wall time stands in for the virtual span to the earliest time
+        // wake (spec 16, *Turns Under Determinism*): a Seeded idle never
+        // spins ahead of its inputs.
+        let span = start
+            .zip(earliest)
+            .map(|(now, at)| at.saturating_sub(now).max(0));
+        let wall_deadline = match span {
+            Some(span) => Some(waited_from + std::time::Duration::from_nanos(span as u64)),
+            None if start.is_none() => deadline.map(|ns| {
+                let left = ns.saturating_sub(self.cell.monotonic_nanos()).max(0);
+                waited_from + std::time::Duration::from_nanos(left as u64)
+            }),
+            None => None,
+        };
+        let mut timed_out = span == Some(0);
+        if !ready && !timed_out {
             let any_watch = std::future::poll_fn(|cx| {
                 for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {
                     if let Some(future) = wait {
@@ -1631,7 +1696,7 @@ impl IsoSurface {
                 std::task::Poll::Pending
             });
             let sleep = async {
-                match live_deadline {
+                match wall_deadline {
                     Some(at) => tokio::time::sleep_until(at).await,
                     None => std::future::pending().await,
                 }
@@ -1643,22 +1708,40 @@ impl IsoSurface {
                 }
                 () = self.cell.wait_mailbox_or_shutdown() => {}
                 () = any_watch => {}
-                () = sleep => {}
+                () = sleep => timed_out = true,
             }
         }
+        // The virtual clock moves by the wait (spec 16, *Clock advances*).
+        if let (Some(now), Some(at)) = (start, earliest) {
+            let waited = if timed_out {
+                i64::MAX
+            } else {
+                i64::try_from(waited_from.elapsed().as_nanos()).unwrap_or(i64::MAX)
+            };
+            self.sources
+                .advance_monotonic_to(crate::determinism::seeded_idle_until(
+                    now, at, waited, ready,
+                ));
+        }
+        let virtual_now = start.and(self.sources.peek_monotonic());
         // Every watch ready now is listed, not only the one that fired.
-        for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {
-            if let Some(future) = wait {
-                if crate::turn::poll_once(future.as_mut()).is_some() {
-                    *fired = true;
-                }
+        for ((wait, fired), after) in waits.iter_mut().zip(fired.iter_mut()).zip(&afters) {
+            let reached = after.zip(virtual_now).is_some_and(|(at, now)| at <= now);
+            if reached
+                || wait
+                    .as_mut()
+                    .is_some_and(|f| crate::turn::poll_once(f.as_mut()).is_some())
+            {
+                *fired = true;
             }
         }
         let wakes = Wakes {
             mailbox: self.cell.has_events(),
             shutdown: self.cell.shutdown_requested(),
-            deadline: virtual_deadline
-                || live_deadline.is_some_and(|at| tokio::time::Instant::now() >= at),
+            deadline: match virtual_now {
+                Some(now) => deadline.is_some_and(|at| at <= now),
+                None => wall_deadline.is_some_and(|at| tokio::time::Instant::now() >= at),
+            },
             watches: watches
                 .into_iter()
                 .zip(fired)
@@ -2914,6 +2997,7 @@ mod tests {
                 wrote,
                 payload: None,
                 stamp: None,
+                advance_ns: None,
             };
             rendered.push(
                 serde_json::to_string(&structfs_serde_store::to_value(&entry).unwrap()).unwrap(),
@@ -3393,6 +3477,49 @@ mod tests {
         output.hold(false);
         assert_eq!(scripted.output_bytes().len(), CONSOLE_BUFFER);
         output.try_write(b"!").unwrap();
+    }
+
+    /// An idle Block's inputs are checked before it waits (spec 16, *Turns
+    /// Under Determinism*): a pending mailbox event, a shutdown request and
+    /// a watch ready on its first poll each count, so the Block wakes with
+    /// no wait and no clock advance.
+    #[tokio::test]
+    async fn ready_inputs_are_found_before_an_idle_waits() {
+        let (_, iso) = surface();
+        let pending = || -> IdleWait { Box::pin(std::future::pending()) };
+        let mut waits = vec![Some(pending())];
+        let mut fired = vec![false];
+        assert!(!iso.ready_inputs(&mut waits, &mut fired));
+
+        let mut waits = vec![
+            Some(pending()),
+            Some(Box::pin(std::future::ready(())) as IdleWait),
+        ];
+        let mut fired = vec![false, false];
+        assert!(iso.ready_inputs(&mut waits, &mut fired));
+        assert_eq!(fired, [false, true]);
+        assert!(waits[0].is_some() && waits[1].is_none());
+
+        let (cell, iso) = surface();
+        iso.write(
+            &path!("timers"),
+            Value::Map(BTreeMap::from([("ms".to_string(), Value::Integer(1))])),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !cell.has_events() {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the timer fired");
+        assert!(iso.ready_inputs(&mut [], &mut []));
+
+        let (cell, iso) = surface();
+        assert!(!iso.ready_inputs(&mut [], &mut []));
+        cell.request_shutdown(ShutdownMode::Graceful);
+        assert!(iso.ready_inputs(&mut [], &mut []));
     }
 
     #[tokio::test]

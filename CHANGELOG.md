@@ -115,7 +115,8 @@ marks changes that need caller edits or change observable behaviour.
   a seek adds its prefix's clock records to the clock it fast-forwards,
   so a seek into a simulated run reads the instants the straight run read,
   and the scheduler's passages skip a Block's clock while it replays. The
-  browser host's transcript reader passes over them.
+  browser host's transcript reader passes over them. (Recordings now carry
+  these advances on operation lines instead; see *Fixed*, clock advances.)
 - featherweight-runtime: turn lines and stamps on transcripts (spec 16,
   *Transcript Additions*). A transcribed turn-driven Block records a
   `{"op": "turn", "budget", "woke"}` line before each turn and a
@@ -490,6 +491,35 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- **Breaking — featherweight-runtime: a `Seeded` idle waits in wall time
+  for its time wakes, and clock advances ride on operation lines** (spec
+  16, *Turns Under Determinism*, *Clock advances*). Under `Seeded` a
+  turn-driven Block's wake-set `deadline` and `iso/time/after/{ms}`
+  watches are time wakes on its virtual clock: an input already ready
+  wakes it at once with no advance; otherwise it waits in wall time for
+  at most the span to the earliest time wake, then advances the clock to
+  the first whole tick at or after that instant (a wait that lasted the
+  span fires the time wake even if an input ended it), or, when an input
+  wakes it sooner, by the wall time waited (in whole ticks, below the
+  instant). The deadline used to
+  complete at once, so a Block that always set one spun through virtual
+  time; a `time/after` watch used to sleep in wall time and leave the
+  clock behind. `iso/watches` arms and `iso/timers` are unchanged (wall
+  time, no advance). A seek into a `Seeded` run landed with its clock
+  behind the straight run's whenever an idle turn's wake-set deadline had
+  advanced it, because nothing recorded that advance; and under
+  `Simulation` each `{"op": "clock"}` record ended the repeat line in
+  progress, so an idle loop that passed time never compressed. Both
+  advances are now recorded as `advance_ns` on the Block's next operation
+  line (an entry, a turn or turned line; `TranscriptEntry::advance_ns`),
+  part of its repeat-line identity: a seek adds each line's advance once
+  per operation it answers, a replay ignores it, and an idle loop that
+  passes the same time every round is one repeat line. Recordings no
+  longer write clock records; transcripts holding them still replay and
+  seek as before, on both hosts (the browser host's preamble profile now
+  counts both forms, and both hosts refuse an `advance_ns` that is not a
+  u64). Idle turns compress only on an unchanged relative wake set with
+  no clock read in the idle turn.
 - core-store: `PathTrie::remove` left emptied nodes behind, so overlay
   mount/unmount and redirect churn grew the route trie for good; it prunes
   them.
