@@ -16,7 +16,7 @@
 {"answer":{"failed":{"kind":"resource_limit","message":"random/bytes limited to 1MiB"}},"op":"read","path":"iso/random/bytes/2000000"}
 {"answer":{"failed":{"kind":"resource_limit","message":"random/bytes limited to 1MiB"}},"op":"read","path":"iso/random/bytes/99999999999999999999999"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"random/bytes: bad byte count"}},"op":"read","path":"iso/random/bytes/x"}
-{"answer":"absent","op":"read","path":"iso/nonexistent"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/nonexistent"}},"op":"read","path":"iso/nonexistent"}
 {"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/env"}
 {"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/self/args"}
 {"answer":{"found":{"parsed":{"requests":"read: next mailbox event (blocking)","responses":"write responses/{token}"}}},"op":"read","path":"iso/server"}
@@ -164,3 +164,9 @@
 {"answer":{"wrote":"iso/watches/2"},"op":"write","path":"iso/watches/2","wrote":"95ad956a0f463cb7"}
 {"answer":{"wrote":"iso/watches/3"},"op":"write","path":"iso/watches/3","wrote":"95ad956a0f463cb7"}
 {"answer":{"wrote":"iso/watches/4"},"op":"write","path":"iso/watches/4","wrote":"95ad956a0f463cb7"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/net/events"}},"op":"read","path":"iso/net/events"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/net/events"}},"op":"write","path":"iso/net/events","wrote":"92a337913d030e9a"}
+{"answer":{"failed":{"kind":"no_route","message":"","path":"iso/net/events"}},"op":"write","path":"iso/watches","wrote":"fdfa071813eafc1e"}
+{"answer":{"failed":{"kind":"permission_denied","message":"spawn capability not granted to this block"}},"op":"read","path":"iso/proc"}
+{"answer":{"failed":{"kind":"permission_denied","message":"spawn capability not granted to this block"}},"op":"write","path":"iso/proc","wrote":"3c4db18e0ef437dc"}
+{"answer":{"failed":{"kind":"permission_denied","message":"spawn capability not granted to this block"}},"op":"write","path":"iso/watches","wrote":"b8eacbcef93811b3"}

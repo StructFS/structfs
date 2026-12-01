@@ -201,6 +201,15 @@ export const PARITY_OPS: readonly ParityOp[] = [
   // The console of a block with none attached (spec 09): served, at EOF,
   // no terminal, cooked; its refusals, word for word.
   ...CONSOLE_OPS,
+  // Unserved sections are refused at routing (spec 04): no route to an
+  // unknown one, and proc (granted to neither surface) denied — reads,
+  // writes and watches alike.
+  read("iso/net/events"),
+  write("iso/net/events"),
+  write("iso/watches", '{"path":"iso/net/events","tag":"t"}'),
+  read("iso/proc"),
+  write("iso/proc", "{}"),
+  write("iso/watches", '{"path":"iso/proc/outstanding/0/wait","tag":"t"}'),
 ];
 
 /// Run `ops` against a fresh seeded surface behind this host's boundary

@@ -339,10 +339,13 @@ const OUT_OF_RANGE = "OutOfRange";
 /// (canonical key order, as the native host renders it).
 export function failurePayload(error: unknown): Uint8Array {
   let message = error instanceof Error ? error.message : String(error);
-  // A typed not-found carries its path, not a message (as natively): the
-  // guest reads the native rendering.
+  // A typed not-found or no-route carries its path, not a message (as
+  // natively): the guest reads the native rendering.
   if (error instanceof StoreError && message === "" && error.detail.kind === "not_found") {
     message = `not found: ${error.detail.path ?? ""}`;
+  }
+  if (error instanceof StoreError && message === "" && error.detail.kind === "no_route") {
+    message = `no route to ${error.detail.path ?? ""}`;
   }
   if (error instanceof StoreError && error.detail.codec !== undefined) {
     return encoder.encode(

@@ -386,7 +386,10 @@ Spawn/wait/kill are the handle pattern: `wait(2)` is a blocking read of
 a handle, `kill(2)` is the handle release, and a released or abandoned
 handle store shuts its children down (no orphans). `/iso/proc` is
 present only for Blocks whose definition grants it (`spawn: true`) — the
-ability to create processes is a capability like any other.
+ability to create processes is a capability like any other. Elsewhere
+every path beneath it (reads, writes and watches) is refused as
+`permission_denied` (`forbidden`), as an ungranted wiring is, never
+answered absent (spec 04, *Routing*).
 
 #### Grants
 

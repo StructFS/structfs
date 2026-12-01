@@ -296,11 +296,11 @@ test("a full repeat line ends at the recorder's limit, and the next operation op
 });
 
 /// The native `cycling_reads`: a start, 4201 operations cycling
-/// x/y/z, an end — every one absent on the iso surface.
+/// x/y/z, an end — unset variables, every one absent on the iso surface.
 const cyclingReads = (): string[] => [
-  "iso/start",
-  ...Array.from({ length: 4201 }, (_, i) => `iso/${["x", "y", "z"][i % 3]}`),
-  "iso/end",
+  "iso/env/start",
+  ...Array.from({ length: 4201 }, (_, i) => `iso/env/${["x", "y", "z"][i % 3]}`),
+  "iso/env/end",
 ];
 
 test("cross-host: a cycle across the repeat limit, mid-phase, is the committed lines", async () => {

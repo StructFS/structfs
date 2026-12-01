@@ -11,10 +11,12 @@
 // there. The shared parity fixture (test/fixtures/iso-parity.jsonl)
 // holds both hosts to it.
 //
-// Unknown readable paths within iso/ are absent (the store
-// convention); writes to an iso/ path this surface does not accept are
-// refused as not writable; any path outside iso/ is denied as an
-// unwired namespace path would be.
+// A path beneath a section this surface does not serve (`iso/net/...`)
+// is refused at routing (`no_route`; `proc`, never granted here, is
+// `permission_denied`) for reads, writes and watches. Within a served
+// section, unknown readable paths are absent (the store convention) and
+// writes this surface does not accept are refused as not writable; any
+// path outside iso/ is denied as an unwired namespace path would be.
 
 import {
   CONSOLE_BUFFER,
@@ -384,6 +386,21 @@ const unwired = (path: string): StoreError =>
 const withinIso = (path: string): boolean =>
   path === "iso" || path.startsWith("iso/");
 
+/// Refuse, at routing, an `iso/` path whose section this surface does not
+/// serve — for reads, writes and watches alike, as natively (spec 04):
+/// absent is "nothing yet" on a served path, so an unserved one must not
+/// answer it. An unknown section is `no_route` (status -1, the whole path,
+/// no message); `proc`, which this host never grants, is
+/// `permission_denied`, as an ungranted wiring is.
+const route = (path: string): void => {
+  const section = path.split("/")[1];
+  if (section === undefined || section === "console" || Object.hasOwn(SECTIONS, section)) return;
+  if (section === "proc") {
+    throw new StoreError(status.PERMISSION_DENIED, "spawn capability not granted to this block");
+  }
+  throw new StoreError(status.NOT_FOUND, "", { kind: "no_route", path });
+};
+
 export class IsoStore implements HostStore {
   readonly block: string;
   readonly args: string[];
@@ -463,6 +480,9 @@ export class IsoStore implements HostStore {
       watchability(target, undefined);
     } else if (parts[0] !== "iso") {
       return this.armRouted(target, request["tag"] ?? null);
+    } else {
+      // Refused as its read would be where this surface does not serve it.
+      route(target);
     }
     watchability(target, describeIso(parts.slice(1)));
     if (parts[1] === "console") {
@@ -802,6 +822,7 @@ export class IsoStore implements HostStore {
 
   read(path: string): StoreValue | undefined {
     if (!withinIso(path)) throw unwired(path);
+    route(path);
     if (path === "iso/console" || path.startsWith("iso/console/")) {
       return this.readConsole(path.split("/").slice(2));
     }
@@ -974,16 +995,17 @@ export class IsoStore implements HostStore {
         return new RawJson(BigInt.asIntN(64, word).toString());
       }
       default:
-        // Unknown paths under the mounted iso surface are absent — the
-        // store convention, and the native runtime's answer. The two
-        // hosts must agree, or a recording made on one diverges on the
-        // other.
+        // Unknown paths beneath a served section are absent — the store
+        // convention, and the native runtime's answer (an unserved
+        // section was refused by `route`). The two hosts must agree, or
+        // a recording made on one diverges on the other.
         return undefined;
     }
   }
 
   write(path: string, value: StoreValue): string {
     if (!withinIso(path)) throw unwired(path);
+    route(path);
     const response = path.match(/^iso\/server\/responses\/([^/]+)$/);
     if (response !== null) {
       // Only the canonical token names a request (`1`, never `01`).
