@@ -1008,7 +1008,7 @@ async fn a_seek_into_a_seeded_run_keeps_its_deadlines_clock() {
 }
 
 /// A turn-driven Block whose first turn sets a wake set holding only an
-/// `iso/time/after/10` watch; every turn reads `iso/self/id` between two
+/// `iso/time/after/2` watch; every turn reads `iso/self/id` between two
 /// stamp units and goes idle, and turn `turns` instead reads
 /// `iso/time/monotonic`, writes it and a `|` to stdout, and finishes.
 fn regular_idler(turns: u32) -> String {
@@ -1017,7 +1017,7 @@ fn regular_idler(turns: u32) -> String {
         &[
             "iso/self/id",
             "iso/turn/wake",
-            r#"{"watches":[{"path":"iso/time/after/10","tag":"t"}]}"#,
+            r#"{"watches":[{"path":"iso/time/after/2","tag":"t"}]}"#,
             "iso/time/monotonic",
             "iso/stdio/stdout",
             r#""|""#,
@@ -1047,9 +1047,10 @@ fn regular_idler(turns: u32) -> String {
 }
 
 /// Spec 16, *Clock advances*: an idle loop that passes the same virtual
-/// time every round — the wake set's `iso/time/after/10` watch, completed
-/// at once under `Seeded` and passed by the scheduler under `Simulation`
-/// — records one repeat line whose turn line carries the advance; it
+/// time every round and reads no clock — the wake set's
+/// `iso/time/after/2` watch, waited for in wall time and then advanced to
+/// exactly under `Seeded`, passed by the scheduler under `Simulation` —
+/// records one repeat line whose turn line carries the advance; it
 /// replays, and a seek into the middle of the repeat line lands with the
 /// straight run's clock.
 #[tokio::test(flavor = "multi_thread")]
@@ -1070,16 +1071,20 @@ async fn a_regular_idle_loop_repeats_with_its_clock_advance() {
         );
         let cell = finish(instantiate(&runtime, dir.path(), &wat, &[])).await;
         assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
-        // 199 idles of 10 ms each, and no clock read before the last.
-        assert_eq!(straight.output(), "1990000000|", "{mode}");
+        // 199 idles of 2 ms each, and no clock read before the last.
+        assert_eq!(straight.output(), "398000000|", "{mode}");
         let lines = lines_of(&transcripts).await;
         assert!(lines.len() < 20, "{mode}: {} lines", lines.len());
         let repeats: Vec<&Value> = lines.iter().filter(|l| is_repeat_record(l)).collect();
         assert_eq!(repeats.len(), 1, "{mode}: {lines:?}");
         assert_eq!(field(repeats[0], "period"), Some(Value::Integer(3)));
         let mut expected = vec![0];
-        expected.extend([10; 199]);
+        expected.extend([2; 199]);
         assert_eq!(advances(&lines), expected, "{mode}");
+        // Every idle woke on the `time/after` watch alone.
+        for woke in &wokes(&transcripts).await[1..] {
+            assert_eq!(woken(woke), (false, vec!["t".to_string()]), "{mode}");
+        }
 
         let runtime = runtime_with(
             config()
@@ -1108,8 +1113,157 @@ async fn a_regular_idle_loop_repeats_with_its_clock_advance() {
         );
         let cell = finish(instantiate(&runtime, dir.path(), &wat, &[])).await;
         assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
-        assert_eq!(seeked.output(), "1990000000|", "{mode}");
+        assert_eq!(seeked.output(), "398000000|", "{mode}");
     }
+}
+
+/// A `woke`'s deadline flag and the tags of its watches.
+fn woken(woke: &Value) -> (bool, Vec<String>) {
+    let tags = match field(woke, "watches") {
+        Some(Value::Array(tags)) => tags
+            .into_iter()
+            .map(|tag| match tag {
+                Value::String(tag) => tag,
+                other => panic!("tag {other:?}"),
+            })
+            .collect(),
+        other => panic!("watches {other:?}"),
+    };
+    (field(woke, "deadline") == Some(Value::Bool(true)), tags)
+}
+
+/// Spec 16, *Turns Under Determinism*: under `Seeded` the earliest time
+/// wake sets the clock, and `woke` lists exactly the time wakes the clock
+/// reached — a later deadline or `time/after` is not listed, and one due
+/// at the same instant is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seeded_idle_wakes_on_its_earliest_time_wake() {
+    let seeded = || config().with_determinism(Determinism::Seeded { seed: 7 });
+    for (wake, output, woke) in [
+        // Turn 1 reads at 0 (the clock then at 1 ms): `a` is due at 11 ms,
+        // `b` at 31 ms, the deadline at 50 ms.
+        (
+            r#"{"deadline":{"monotonic_ns":50000000},"watches":[{"path":"iso/time/after/10","tag":"a"},{"path":"iso/time/after/30","tag":"b"}]}"#,
+            "0|11000000|",
+            (false, vec!["a".to_string()]),
+        ),
+        // The deadline at `a`'s instant: both are listed.
+        (
+            r#"{"deadline":{"monotonic_ns":11000000},"watches":[{"path":"iso/time/after/10","tag":"a"}]}"#,
+            "0|11000000|",
+            (true, vec!["a".to_string()]),
+        ),
+    ] {
+        let (transcripts, provider) = shared_transcripts();
+        let dir = tempfile::tempdir().unwrap();
+        let stdio = ScriptedStdio::interactive();
+        let runtime = runtime_with(
+            seeded().with_transcripts(TranscriptMode::Record(provider)),
+            stdio.clone(),
+        );
+        let cell = finish(instantiate(&runtime, dir.path(), &clocker(wake, 2), &[])).await;
+        assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+        assert_eq!(stdio.output(), output, "{wake}");
+        assert_eq!(woken(&wokes(&transcripts).await[1]), woke, "{wake}");
+    }
+}
+
+/// Spec 16, *Turns Under Determinism*: under `Seeded` an input that wakes
+/// an idle Block before its deadline advances the clock by the wall time
+/// waited, below the deadline, and the turn line records it, so a replay
+/// and a seek past it reproduce the straight run's clock exactly. An input
+/// already ready when the Block idles advances nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seeded_input_wake_advances_the_clock_by_the_wait() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let seeded = || config().with_determinism(Determinism::Seeded { seed: 7 });
+    let wake = r#"{"deadline":{"monotonic_ns":60000000000},"watches":[{"path":"iso/console/ready","tag":"tty"}]}"#;
+    let wat = clocker(wake, 3);
+    let straight = ScriptedStdio::interactive();
+    let runtime = runtime_with(
+        seeded().with_transcripts(TranscriptMode::Record(provider.clone())),
+        straight.clone(),
+    );
+    let assembly = instantiate(&runtime, dir.path(), &wat, &[]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    straight.push("x");
+    let cell = finish(assembly).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let advanced = advances(&lines_of(&transcripts).await);
+    // The wait before turn 2 lasted the input's wall time; before turn 3
+    // the console was still ready, so nothing passed.
+    assert!((250..60_000).contains(&advanced[1]), "{advanced:?}");
+    assert_eq!(advanced[2], 0, "{advanced:?}");
+    for woke in &wokes(&transcripts).await[1..] {
+        assert_eq!(woken(woke), (false, vec!["tty".to_string()]));
+    }
+    let read = instants(&straight.output());
+    assert_eq!(read[1], 1_000_000 + advanced[1] * 1_000_000);
+    assert_eq!(read[2], read[1] + 1_000_000);
+
+    let runtime = runtime_with(
+        seeded().with_transcripts(TranscriptMode::Replay(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&runtime, dir.path(), &wat, &[])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+
+    // Past turn 2, with the console ready again: the continuation reads
+    // the straight run's third instant.
+    let seeked = ScriptedStdio::interactive();
+    seeked.push("x");
+    let runtime = runtime_with(
+        seeded().with_transcripts(TranscriptMode::SeekStamp {
+            provider,
+            target: "turns/c".to_string(),
+            stamp: 2,
+            pause: false,
+            to: Arc::new(|_: &str| None),
+        }),
+        seeked.clone(),
+    );
+    let cell = finish(instantiate(&runtime, dir.path(), &wat, &[])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    assert_eq!(instants(&seeked.output()), [read[2]]);
+}
+
+/// A turn-driven Block that idles forever on a wake set mixing an input
+/// watch (the console) with `iso/time/after/50`, counting its turns.
+fn mixed_idler() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[
+            "iso/turn/wake",
+            r#"{"watches":[{"path":"iso/console/ready","tag":"tty"},{"path":"iso/time/after/50","tag":"t"}]}"#,
+        ],
+        &format!(
+            r#"(func (export "turn") (param i64) (result i32)
+                 (global.set $bump (i32.const 65536))
+                 (if (i32.eqz (global.get $turns)) (then {}))
+                 (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+                 (i32.const 1))"#,
+            write_lit(1, 2)
+        ),
+    )
+}
+
+/// Spec 16, *Turns Under Determinism*: under `Seeded` a wake set that
+/// mixes an input watch with `time/after` waits in wall time for its time
+/// wake, never spinning ahead of its input.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seeded_mixed_wake_set_does_not_spin() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(
+        config().with_determinism(Determinism::Seeded { seed: 7 }),
+        ScriptedStdio::interactive(),
+    );
+    let assembly = instantiate(&runtime, dir.path(), &mixed_idler(), &[]);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let turns = assembly.public_cell().usage().counters["turns"].value;
+    assembly.shutdown(Duration::from_secs(2)).await;
+    // About one turn per 50 ms of wall time (and at least one idle).
+    assert!((2..=20).contains(&turns), "{turns} turns in 400 ms");
 }
 
 /// Two `sim_clocker` Blocks, `a` (public) and `b`, as assembly `turns`,

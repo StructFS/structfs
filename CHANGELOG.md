@@ -445,8 +445,19 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
-- featherweight-runtime: clock advances ride on operation lines (spec 16,
-  *Clock advances*). A seek into a `Seeded` run landed with its clock
+- **Breaking — featherweight-runtime: a `Seeded` idle waits in wall time
+  for its time wakes, and clock advances ride on operation lines** (spec
+  16, *Turns Under Determinism*, *Clock advances*). Under `Seeded` a
+  turn-driven Block's wake-set `deadline` and `iso/time/after/{ms}`
+  watches are time wakes on its virtual clock: an input already ready
+  wakes it at once with no advance; otherwise it waits in wall time for
+  at most the span to the earliest time wake, then advances the clock to
+  that instant exactly, or, when an input wakes it first, by the wall
+  time waited (in whole ticks, below the instant). The deadline used to
+  complete at once, so a Block that always set one spun through virtual
+  time; a `time/after` watch used to sleep in wall time and leave the
+  clock behind. `iso/watches` arms and `iso/timers` are unchanged (wall
+  time, no advance). A seek into a `Seeded` run landed with its clock
   behind the straight run's whenever an idle turn's wake-set deadline had
   advanced it, because nothing recorded that advance; and under
   `Simulation` each `{"op": "clock"}` record ended the repeat line in
@@ -458,9 +469,9 @@ marks changes that need caller edits or change observable behaviour.
   passes the same time every round is one repeat line. Recordings no
   longer write clock records; transcripts holding them still replay and
   seek as before, on both hosts (the browser host's preamble profile now
-  counts both forms). Under `Seeded` a wake-set `iso/time/after/{ms}`
-  watch now waits in virtual time, as a deadline `ms` past the idle
-  return, instead of sleeping in wall time with the clock left behind.
+  counts both forms, and both hosts refuse an `advance_ns` that is not a
+  u64). Idle turns compress only on an unchanged relative wake set with
+  no clock read in the idle turn.
 - core-store: `PathTrie::remove` left emptied nodes behind, so overlay
   mount/unmount and redirect churn grew the route trie for good; it prunes
   them.

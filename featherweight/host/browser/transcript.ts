@@ -157,10 +157,21 @@ const naturalOf = (value: unknown): bigint | undefined => {
 };
 
 /// Virtual-clock ticks (1 ms each, rounded up) covering a clock advance
-/// of `ns` nanoseconds, as the native clock advances by them.
+/// of `ns` nanoseconds, as the native clock advances by them (a line's
+/// advance was checked when its transcript was read, `advanceOf`).
 const advanceTicks = (ns: unknown): bigint => {
   const n = naturalOf(ns);
   return n === undefined ? 0n : (n + 999_999n) / 1_000_000n;
+};
+
+/// Check line `index`'s `advance_ns` (spec 16, *Clock advances*): absent,
+/// or a u64. Anything else refuses the transcript, as natively.
+const checkAdvance = (value: unknown, index: number): void => {
+  if (value === undefined) return;
+  const n = naturalOf(value);
+  if (n === undefined || n > 2n ** 64n - 1n) {
+    throw new StoreError(status.OTHER, `malformed clock advance at line ${index}`);
+  }
 };
 
 /// A transcript's lines as operation segments, class records set aside
@@ -190,8 +201,10 @@ function segmentsOf(lines: readonly TranscriptLine[]): {
       // A clock record (spec 16): an older native recording's form of a
       // clock advance. Not an operation; a seek's profile adds it once the
       // operation after it is inside the horizon.
-      const ticks = advanceTicks((line as unknown as Record<string, unknown>)["advance_ns"]);
-      clocks.push({ before: operations, ticks });
+      const advance = (line as unknown as Record<string, unknown>)["advance_ns"];
+      // A clock record must hold an advance.
+      checkAdvance(advance ?? null, index);
+      clocks.push({ before: operations, ticks: advanceTicks(advance) });
     } else if (isRepeatLine(line)) {
       const repeat = repeatOf(line);
       if (repeat === undefined || repeat.period > recent.length) throw malformedRepeat(index);
@@ -203,6 +216,7 @@ function segmentsOf(lines: readonly TranscriptLine[]): {
       operations += repeat.count;
     } else {
       const entry = line as TranscriptEntry;
+      checkAdvance(entry.advance_ns, index);
       remember(entry);
       segments.push({ line: index, cycle: [entry], count: 1 });
       operations += 1;

@@ -286,6 +286,23 @@ test("preamble profiles add clock advances and older clock records", () => {
   assert.equal(replayed.remaining(), 0);
 });
 
+// As natively (`malformed_clock_advances_are_refused`): an advance that is
+// not a u64 refuses the transcript, on an entry or an older clock record.
+test("malformed clock advances are refused", () => {
+  const entry = `{"advance_ns":ADV,"answer":"absent","op":"read","path":"iso/self/id"}`;
+  const clock = `{"advance_ns":ADV,"op":"clock"}`;
+  for (const template of [entry, clock]) {
+    for (const bad of ["-5", "1.5", `"10"`, "18446744073709551616"]) {
+      const lines = fromJsonl(template.replace("ADV", bad));
+      assert.throws(() => new ReplayingStore(lines), /malformed clock advance at line 0/, bad);
+      assert.throws(() => preambleProfile(lines), /malformed clock advance at line 0/, bad);
+    }
+    const fine = fromJsonl(template.replace("ADV", "18446744073709551615"));
+    new ReplayingStore(fine);
+    assert.equal(preambleProfile(fine).clockTicks, 18_446_744_073_710n);
+  }
+});
+
 test("a seek's fast-forward is a jump: a huge prefix count costs nothing", () => {
   const walked = new SeededSources(3, "j/j");
   for (let i = 0; i < 1000; i += 1) walked.entropyBytes(8);

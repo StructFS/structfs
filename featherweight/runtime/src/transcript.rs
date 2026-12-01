@@ -3030,6 +3030,36 @@ mod tests {
         assert_eq!(replay.remaining(), 0);
     }
 
+    /// A clock advance that is not a natural number — negative, a float, a
+    /// string, past u64 — on an entry, a turn or turned line, or an older
+    /// clock record, refuses the transcript when it is loaded.
+    #[tokio::test]
+    async fn malformed_clock_advances_are_refused() {
+        let line = |text: &str| -> Value {
+            let json: serde_json::Value = serde_json::from_str(text).unwrap();
+            from_value(structfs_serde_store::to_value(&json).unwrap()).unwrap()
+        };
+        let entry = r#"{"op":"read","path":"iso/self/id","answer":"absent","advance_ns":ADV}"#;
+        let turn = r#"{"op":"turn","budget":1,"woke":{"reason":"start"},"advance_ns":ADV}"#;
+        let turned = r#"{"op":"turned","result":1,"advance_ns":ADV}"#;
+        let clock = r#"{"op":"clock","advance_ns":ADV}"#;
+        for template in [entry, turn, turned, clock] {
+            for bad in ["-5", "1.5", "\"10\"", "18446744073709551616"] {
+                let text = template.replace("ADV", bad);
+                let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+                write_line(&log, line(&text)).await.unwrap();
+                let refused = BlockTranscript::replaying(log).await.err();
+                assert!(refused.is_some(), "{text} was accepted");
+            }
+            // A natural advance reads.
+            let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+            write_line(&log, line(&template.replace("ADV", "5")))
+                .await
+                .unwrap();
+            assert!(BlockTranscript::replaying(log).await.is_ok(), "{template}");
+        }
+    }
+
     /// A recording made before clock advances rode on operation lines holds
     /// clock records: lines that are not operations, which a seek adds to
     /// its clock and a replay passes over, exactly as before.
