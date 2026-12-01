@@ -1514,6 +1514,15 @@ const limitError = limit;
 /// `ready` path that is not ready — that it would park.
 export type Now = { value: StoreValue | undefined } | { parked: true };
 
+/// A read tried once (spec 16, *A turn never waits on a declared wait*):
+/// its answer now — `{value}`, the value undefined when absent — or
+/// `WOULD_WAIT` where it would have to wait.
+export const WOULD_WAIT = "would-wait";
+export type TriedRead = { value: StoreValue | undefined } | typeof WOULD_WAIT;
+
+/// A view's `now` answer as a tried read.
+export const triedRead = (now: Now): TriedRead => ("parked" in now ? WOULD_WAIT : { value: now.value });
+
 export const PARKED: Now = { parked: true };
 
 /// The listing of a collection: id → Reference.

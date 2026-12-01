@@ -679,6 +679,9 @@ export interface ConsoleSide {
   ready(): { readable: number; eof: boolean };
   /// The next line, parking until it is whole: `null` at EOF.
   readLine(): string | null;
+  /// The next line without parking: `undefined` when none is whole yet,
+  /// `null` at EOF (a turn's stdin read, spec 16).
+  tryLine?(): string | null | undefined;
   tty(): TtyState | undefined;
   mode(): TtyMode;
   /// A `tty/mode` write: raw takes this block's hold, cooked lets it go.

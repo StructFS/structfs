@@ -16,7 +16,8 @@
 // Works both as a browser module worker and a Node worker_thread; the
 // few lines below bridge the two message APIs.
 
-import { createBlockStore, type BlockStore, type BlockStoreConfig } from "./block-store.ts";
+import { type BlockStore, type BlockStoreConfig } from "./block-store.ts";
+import { prepareBlock } from "./run-block.ts";
 import { ByteRing } from "./byte-ring.ts";
 import { ChannelReceiver } from "./channel.ts";
 import { GuestConsole, type ConsoleInit, type GuestConsoleMessage } from "./console.ts";
@@ -24,7 +25,6 @@ import { NetClient } from "./net-client.ts";
 import type { NetRequest } from "./net-grant.ts";
 import type { LineFormat } from "./transcript.ts";
 import { type SessionEvent } from "./session.ts";
-import { instantiate } from "./structfs-host.ts";
 import { VALUE_JSON } from "./value-json.ts";
 
 export interface WorkerInit {
@@ -41,6 +41,8 @@ export interface WorkerInit {
   /// With `replay`: a seek — replay `seek` entries (or, when `true`,
   /// the whole transcript) and then hand off to live execution.
   seek?: number | true;
+  /// With `replay`: a seek to a unit (spec 16), instead of `seek`.
+  seekStamp?: { stamp: bigint; pause?: boolean };
   /// Witness every boundary operation to the session log under this
   /// block name; events stream to the main thread, which assigns
   /// arrival order.
@@ -140,6 +142,7 @@ onMessage(async (init) => {
     if (init.record !== undefined) config.record = init.record;
     if (init.replay !== undefined) config.replay = init.replay;
     if (init.seek !== undefined) config.seek = init.seek;
+    if (init.seekStamp !== undefined) config.seekStamp = init.seekStamp;
     if (init.session !== undefined) config.session = init.session;
     if (init.determinism !== undefined) config.determinism = init.determinism;
     if (init.recordEffects !== undefined) config.recordEffects = init.recordEffects;
@@ -173,11 +176,26 @@ onMessage(async (init) => {
         resume: () => client.resume(),
       };
     }
-    built = createBlockStore(config);
-    const { iso, store, recording, replaying } = built;
-
-    const guest = await instantiate(wasm, store);
-    const manifest = guest.manifest();
+    // A turn-driven block (spec 16): its stop hold — and a pausing seek's
+    // landing — is released by its shutdown (holds are a later stage),
+    // and its turn lines are witnessed with its other operations.
+    const shutdownWord = init.shutdown === undefined ? undefined : new Int32Array(init.shutdown);
+    const session = init.session;
+    const block = await prepareBlock(wasm, config, {
+      drive: {
+        // Released by the shutdown, which the Block then reads requested
+        // (`iso/shutdown/requested` consults the same word).
+        release: () => {
+          if (shutdownWord !== undefined) while (Atomics.load(shutdownWord, 0) === 0) Atomics.wait(shutdownWord, 0, 0);
+        },
+        witness: (event) => {
+          if (session !== undefined) post({ type: "session", event: { block: session, ...event } });
+        },
+      },
+    });
+    built = block.built;
+    const { iso, recording, replaying } = block.built;
+    const manifest = block.manifest;
     const serialization = manifest.serialization ?? "application/json";
     if (serialization !== "application/json" && serialization !== VALUE_JSON) {
       throw new Error(
@@ -185,7 +203,7 @@ onMessage(async (init) => {
       );
     }
     post({ type: "ready", manifest });
-    const code = guest.run();
+    const code = block.run();
     const exit: WorkerMessage = {
       type: "exit",
       code,

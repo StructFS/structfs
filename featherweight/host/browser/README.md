@@ -33,6 +33,8 @@ as natively (`operations(lines)` expands a transcript).
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. A section it does not serve (`iso/net/...`), or a path off a fixed-shape section's `meta` templates (`iso/console/stderr`), is refused at routing (`no_route`; `proc`, never granted here, `permission_denied`) for reads, writes and watches; an open section (`env`, `timers`, `watches`) answers absent for a name it does not hold; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |
 | `determinism.ts` | Seeded time and entropy (spec 12), bit-identical to the native runtime — the committed seeded fixture holds both hosts to one derivation |
 | `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (plain spec 12 lines, or `fw --record`'s tagged lines); class records, repeat lines, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
+| `turns.ts` | Turn-driven Blocks (spec 16): the manifest's `turn` and `replay_key`, wake sets, the turn state `iso/turn` serves, and `driveTurns`, the native driving loop |
+| `run-block.ts` | `prepareBlock`: instantiate, read the manifest, compose the boundary, check the replay key, and run — through `run`, or in turns |
 | `block-store.ts` | `createBlockStore`: composes a block's boundary — its namespace (`IsoStore`, granted mounts), meta lens, transcript wrapper, session tap — and fast-forwards seeded sources past a seek's replayed prefix |
 | `namespace.ts` | A block's namespace: `/iso` and its granted mounts; anything else unwired |
 | `meta-lens.ts` | Descriptors read from a mount's `meta` and pinned (the native meta lens): watchability and determinism classes, class records |
@@ -52,7 +54,7 @@ as natively (`operations(lines)` expands a transcript).
 | `profiles.ts` | The headless interactive v1 session model (input envelopes, validation), browser-compatible |
 | `web-globals.d.ts` | The few web globals the host touches, declared minimally |
 | `index.html` + `serve.ts` | The demo: wasm-kv resident in a worker, driven by buttons |
-| `test/` | Node tests (`node --test`, TypeScript run natively), the cross-host fixtures, `record-fixture.ts` (regenerates `js-recorded.jsonl`, `iso-parity.jsonl`, `net-js-recorded.jsonl` and `console-js-recorded.jsonl`), `parity.ts` (the parity op list) and `kernel.test.ts` (the `kernel` example, built by `scripts/browser_host_test.sh`, run unchanged) |
+| `test/` | Node tests (`node --test`, TypeScript run natively), the cross-host fixtures, `record-fixture.ts` (regenerates `js-recorded.jsonl`, `iso-parity.jsonl`, `net-js-recorded.jsonl`, `console-js-recorded.jsonl`, `turns-js-recorded.jsonl` and `turns-waited-js-recorded.jsonl`), `parity.ts` (the parity op list) and `kernel.test.ts` (the `kernel` example, built by `scripts/browser_host_test.sh`, run unchanged) |
 
 ## The `/iso` surface
 
@@ -479,14 +481,104 @@ rules: uuid 2 entropy words, int 1, `bytes/{n}` ceil(n/8); `now`,
 `now_unix_ns`, `monotonic` 1 clock tick, `after/{ms}` `ms` ticks — so
 the continuation answers exactly what a straight run would have.
 
-Not yet here (spec 16 parity is a later stage): turn-driven Blocks, and
-the transcript lines they add — `turn` and `turned` lines, `stamp`s on
-entries and repeat lines, and the `compat` record that opens any
-recording whose manifest declares a `replay_key`. A native recording that
-carries any of them does not replay here (the unknown line diverges), and
-a recording made here of an artifact that declares a `replay_key` has no
-`compat` record, so the native runtime refuses to replay it ("a key on
-one side only"). No committed cross-host fixture declares a key.
+## Turn-driven Blocks
+
+A module that exports `turn(budget: i64) -> i32` (spec 16, *Turns*) is
+driven in turns, never through `run`; `prepareBlock` (`run-block.ts`)
+reads its manifest (`turn.unit` required with the export, `turn.quantum`
+the budget, 1 000 000 by default) and composes its boundary, in a batch
+run or in a worker:
+
+```ts
+import { prepareBlock } from "./run-block.ts";
+
+const block = await prepareBlock(wasm, { record: true, args: ["12000"] });
+block.run();                              // drives turns until `2`
+block.built.recording?.jsonl();           // turn lines, stamps, compat record
+```
+
+- **The driver** (`turns.ts` `driveTurns`) is the native loop: the turn
+  line is recorded before each turn (budget and `woke`), the turned line
+  after it (result and `turn_stamp`); `0` continues with `woke`
+  `{"reason":"budget"}`, `1` waits on the wake set, `2` ends the run, `3`
+  takes the stop hold. Holds are a later stage: a stop hold, and a
+  pausing seek's landing, are released by the Block's shutdown (the
+  `release` hook; a worker parks until `shutdown()`).
+- **A turn never waits**: `iso/server/requests` (Null once shutdown is
+  requested), `iso/stdio/stdin` (always, without a console),
+  `iso/time/after/{ms}` (seeded: the virtual clock advances and it
+  answers), `iso/console/ready`, `tx/ready` and `tty/size/changed/{rev}`
+  answer absent unless they would answer at once. A granted store's
+  `blocking` path is tried once — the network's `NetClient.tryRead`, which
+  its server answers without parking — or answers the descriptor's
+  `expired` answer (absent, or `deadline_exceeded`).
+- **`iso/turn`** is `{unit, wake?, woke}`, in `iso` and `iso/meta`; a
+  run-driven Block is refused it `not_found`. `iso/turn/woke` is served
+  from the turn state in every mode: recorded nowhere, replayed from
+  nothing, witnessed by no one.
+- **The wake set**: `write iso/turn/wake {watches?, deadline?}` is checked
+  as `iso/watches` arms are (at most 64; a refused one leaves the last in
+  place). An idle Block wakes on its mailbox (a request, a fired timer or
+  watch), a shutdown request (`IsoStore.requestShutdown`, a worker's
+  shutdown, or — in a batch run — nothing left to wait for), a watch (a
+  console target judged before each park and nudged by the page, a
+  routed one waited on by the network under an id of its own, a refused
+  one at once), or its deadline on `iso/time/monotonic`. `woke` lists
+  every wake found.
+- **Seeded idle waits** (spec 16, *Turns Under Determinism*), as
+  natively (`determinism.ts` `seededIdleUntil`): the deadline and the
+  `time/after/{ms}` watches are time wakes on the virtual clock. An input
+  already ready wakes the Block at once and moves nothing; otherwise it
+  waits in wall time for at most the span to its earliest time wake —
+  lasting it fires that wake, the clock reaching its instant (rounded up
+  to a tick); an input sooner advances the clock by the wall time waited,
+  in whole ticks, below the instant. The advance is recorded as
+  `advance_ns` on the next operation line, and a seek adds it back. A
+  turn's own `time/after/{ms}` read still advances the clock at once by
+  its span.
+- **Transcripts**: entries carry `stamp`; repeat lines hold stamps as
+  `{first, step}`; a recording whose manifest declares `replay_key` opens
+  with the `compat` record, and a replay whose key differs is refused
+  before the Block starts (`ReplayKeyMismatch`, a `conflict`). A seek to a
+  unit (`seekStamp: {stamp, pause?}` on `createBlockStore`, `prepareBlock`
+  or `WorkerHost.start`) replays turn by turn, splits the turn that
+  crosses the stamp, fast-forwards seeded sources at the landing, and
+  hands off live. A line's `advance_ns`, and an older native recording's
+  clock records (lines that are not operations), are added to a seek's
+  fast-forward.
+- **Shutdown**: a turn-driven Block reads `iso/shutdown/requested` true
+  once its shutdown is asked for — the worker's shutdown word (set by
+  `WorkerHost.shutdown()`, before the mailbox's Null is taken),
+  `IsoStore.requestShutdown()`, or in a batch run the release of a hold
+  (only a shutdown releases one, and a batch run has no one to ask). A
+  run-driven Block still reads `false` here, as the parity fixtures pin;
+  natively it reads the real flag.
+- **The batch rule**: in a batch run an idle Block with nothing left to
+  wait for (no deadline, timer or timed watch) is told its shutdown is
+  requested, as a drained mailbox ends a run-driven Block — even with
+  console or routed wake watches armed, which a batch run cannot see fire.
+- **Edges against native**: a store mounted without `tryRead` gets its
+  expired answer in a turn without being asked (natively every store's
+  read is polled once; only the network mount declares blocking paths
+  today, and it tries); a blocking path whose descriptor cannot be read
+  is an ordinary read, which may wait (as natively). A `turn.quantum`
+  past 2^53 is read as the nearest double (the manifest is plain JSON).
+  The `turn` export's `(i64) -> i32` signature is not checked at load (a
+  browser cannot reflect it); a wrong one traps or misbehaves when
+  called.
+- **Not here**: holds, the management store, checkpoints, observation,
+  and `Determinism::Simulation` (this host has no seeded scheduler).
+
+`turn-counter.wat` (spec 16's fixture guest, mirrored from the native
+fixtures with its binary) is recorded seeded by featherweight-runtime's
+`tests/turns_cross_host.rs` twice: with no console (`turns-recorded.jsonl`:
+its console watch is ready at once, so no virtual time passes) and with a
+console nobody types into (`turns-waited-recorded.jsonl`: each idle phase
+waits out its deadline, recorded as `advance_ns`). Here each replays, is
+recorded byte-identically, and this host's recordings
+(`turns-js-recorded.jsonl`, `turns-waited-js-recorded.jsonl`) replay
+natively. `turn-stopper.wat` (a guest that stops and finishes once its
+shutdown is requested) is published with them.
 
 ## Run it
 
@@ -509,12 +601,15 @@ regenerate_poll_fixture` for the polling probe, and `... --exact
 regenerate_repeat_cap_fixture` for `repeat-cap.jsonl`, the cycling
 block's recording past the repeat limit), then `node test/record-fixture.ts`
 here (it writes `js-recorded.jsonl`, `iso-parity.jsonl`,
-`net-js-recorded.jsonl` and `console-js-recorded.jsonl`). The network's schema module, parity script and
+`net-js-recorded.jsonl`, `console-js-recorded.jsonl`,
+`turns-js-recorded.jsonl` and `turns-waited-js-recorded.jsonl`). The network's schema module, parity script and
 native probe recording are regenerated by
 `cargo test -p featherweight --test browser_network -- --ignored regenerate`,
 and the console probe and its native recording by
-`cargo test -p featherweight-runtime --test console -- --ignored regenerate_console_probe`
-(run both before `record-fixture.ts`). Each writes
+`cargo test -p featherweight-runtime --test console -- --ignored regenerate_console_probe`,
+and the turn counter's binary and native recording by
+`cargo test -p featherweight-runtime --test turns_cross_host -- --ignored regenerate_turns_fixture`
+(run them before `record-fixture.ts`). Each writes
 both fixture directories, which must stay byte-identical
 (the native `the_cross_host_fixtures_are_mirrored` test checks). The error
 table is regenerated with

@@ -30,10 +30,11 @@ import {
   type TtyState,
 } from "./console.ts";
 import { sharedClock } from "./channel.ts";
-import { AFTER_TOO_LONG, MAX_AFTER_MS, SeededSources } from "./determinism.ts";
+import { AFTER_TOO_LONG, MAX_AFTER_MS, SeededSources, seededIdleUntil } from "./determinism.ts";
 import { MAX_TEMPLATES, unwatchable, type MetaLens } from "./meta-lens.ts";
 import { keyOf } from "./namecode.ts";
 import { watchError } from "./net-grant.ts";
+import { parseWakeSet, wakesValue, type Turns } from "./turns.ts";
 import {
   canonicalText,
   JsonFloat,
@@ -97,6 +98,15 @@ export interface IsoStoreOptions {
   /// refused as `Conflict`, as natively — their delivery order would be
   /// wall-clock, not seeded — and a seek re-arms none.
   simulated?: boolean;
+  /// A turn-driven Block's turn state (spec 16, turns.ts): `iso/turn` is
+  /// served, declared-blocking reads inside a turn never wait, and an
+  /// idle Block waits on its wake set (`idleWait`). Without it, `iso/turn`
+  /// is refused `not_found`.
+  turns?: Turns;
+  /// Whether the host has requested the Block's shutdown (a worker's
+  /// shutdown word): a turn-driven Block's `iso/shutdown/requested` reads
+  /// it at once, before the mailbox's Null is taken.
+  shuttingDown?: () => boolean;
 }
 
 /// Watches on granted stores (spec 09): judged by the target's descriptor
@@ -214,6 +224,29 @@ const META = {
   "watches/{id}": descriptor(true, true, false, false),
 };
 
+/// `iso/turn`'s children (spec 16), and how `iso/meta` describes them
+/// for a turn-driven Block: none parks. `turn/woke` is recorded on the
+/// turn line, not as an entry.
+const TURN_PATHS = ["unit", "wake", "woke"];
+const TURN_META = {
+  "turn/unit": descriptor(true, false, false, false),
+  "turn/wake": descriptor(true, true, false, false),
+  "turn/woke": descriptor(true, false, false, false),
+};
+const TURN_SECTION = "Turns: unit, wake (the wake set), woke (why this turn began)";
+
+/// What `readTurns` answers for a read a turn-driven Block makes as a
+/// run-driven one would.
+const NOT_TURNS = Symbol("not a turn read");
+
+/// Ids of a wake set's watches on granted stores, apart from
+/// `iso/watches` ids: their firings end an idle wait and are no events.
+/// Each idle wait is a generation of its own (`WAKE_WATCH_BASE +
+/// generation × 64 + index`), so a firing of an earlier wait's watch, late
+/// to its cancel, wakes no later wait.
+const WAKE_WATCH_BASE = 2 ** 40;
+const wakeWatchId = (generation: number, index: number): number => WAKE_WATCH_BASE + generation * 64 + index;
+
 /// One armed watch: what `iso/watches/{id}` reads as, and when it fires
 /// (a `sharedClock` deadline: wall-clock, as natively, even under seeded
 /// sources).
@@ -236,6 +269,9 @@ export interface RearmedArms {
   timers?: ReadonlyMap<number, { ms: bigint; tag: unknown }>;
   nextWatch?: number;
   nextTimer?: number;
+  /// The prefix's last acknowledged `iso/turn/wake` write (`null`: a
+  /// clear), the wake set in force at the handoff (spec 16).
+  wake?: unknown;
 }
 
 /// What `iso/timers` lists for a pending timer, and `timers/{id}` reads.
@@ -538,10 +574,18 @@ const spells = (rel: readonly string[]): boolean =>
 /// templates (`iso/console/stderr`), is `no_route` (status -1, the whole
 /// path, no message); `proc`, which this host never grants, is
 /// `permission_denied`, as an ungranted wiring is.
-const route = (path: string): void => {
+const route = (path: string, turnDriven = false): void => {
   const rel = path.split("/").slice(1);
   const section = rel[0];
   if (section === undefined || OPEN_SECTIONS.has(section)) return;
+  if (section === "turn") {
+    // A turn-driven Block's own section (spec 16): a run-driven Block is
+    // refused it `not_found`, so it cannot mistake "no turn" for "no wake
+    // set".
+    if (!turnDriven) throw new StoreError(status.NOT_FOUND, "", { kind: "not_found", path });
+    if (rel.length === 1 || (rel.length === 2 && TURN_PATHS.includes(rel[1] ?? ""))) return;
+    throw new StoreError(status.NOT_FOUND, "", { kind: "no_route", path });
+  }
   if (section === "proc") {
     throw new StoreError(status.PERMISSION_DENIED, "spawn capability not granted to this block");
   }
@@ -590,8 +634,20 @@ export class IsoStore implements HostStore {
   private readonly watchRoute: WatchRoute | undefined;
   private readonly capabilities: string[];
   private readonly console: ConsoleSide;
+  /// Spec 16: the turn state, a shutdown requested of a turn-driven
+  /// Block, and the wake-set watches on granted stores that fired while
+  /// it was idle (by index), and whether its console wake watches wait.
+  private readonly turns: Turns | undefined;
+  private shutdownAsked = false;
+  private readonly wakeFired = new Set<number>();
+  private wakeGeneration = 0;
+  private wakeWatching = false;
+
+  private readonly shuttingDown: (() => boolean) | undefined;
 
   constructor(options: IsoStoreOptions = {}) {
+    this.turns = options.turns;
+    this.shuttingDown = options.shuttingDown;
     this.console =
       options.console ??
       new NullConsole((stream, bytes) => options.onStdio?.(stream, decoder.decode(bytes)));
@@ -687,22 +743,43 @@ export class IsoStore implements HostStore {
     }
     const parts = at.split("/").filter((part) => part !== "");
     const target = parts.join("/");
+    const kind = this.watchTarget(target);
+    if (kind.kind === "routed") return this.armRouted(target, request["tag"] ?? null);
+    if (kind.kind === "console") {
+      const id = this.nextWatch++;
+      this.watches.set(id, { path: target, tag: request["tag"] ?? null, console: kind.target });
+      this.syncWatching();
+      return `iso/watches/${id}`;
+    }
+    const id = this.nextWatch++;
+    this.watches.set(id, {
+      path: target,
+      tag: request["tag"] ?? null,
+      deadline: sharedClock() + Number(kind.ms),
+    });
+    return `iso/watches/${id}`;
+  }
+
+  /// What a watch on `target` waits on, refused as an arm is when it
+  /// cannot wait there: a console target, a `time/after/{ms}` span, or a
+  /// granted store's path (judged by `armRouted`'s descriptor checks).
+  private watchTarget(
+    target: string,
+  ): { kind: "routed" } | { kind: "console"; target: ConsoleTarget } | { kind: "after"; ms: bigint } {
+    const parts = target === "" ? [] : target.split("/");
     if (parts.length === 0) {
       watchability(target, undefined);
     } else if (parts[0] !== "iso") {
-      return this.armRouted(target, request["tag"] ?? null);
+      return { kind: "routed" };
     } else {
       // Refused as its read would be where this surface does not serve it.
-      route(target);
+      route(target, this.turns !== undefined);
     }
     watchability(target, describeIso(parts.slice(1)));
     if (parts[1] === "console") {
       const console = consoleTarget(parts.slice(1));
       if (console === undefined) throw notWatchable(target, "the target declares no meta");
-      const id = this.nextWatch++;
-      this.watches.set(id, { path: target, tag: request["tag"] ?? null, console });
-      this.syncWatching();
-      return `iso/watches/${id}`;
+      return { kind: "console", target: console };
     }
     // The other blocking, non-consuming path this host serves.
     if (!/^\d+$/.test(parts[3] ?? "")) {
@@ -712,13 +789,7 @@ export class IsoStore implements HostStore {
     if (ms > MAX_AFTER_MS) {
       throw new StoreError(status.INVALID_ARGUMENT, AFTER_TOO_LONG);
     }
-    const id = this.nextWatch++;
-    this.watches.set(id, {
-      path: target,
-      tag: request["tag"] ?? null,
-      deadline: sharedClock() + Number(ms),
-    });
-    return `iso/watches/${id}`;
+    return { kind: "after", ms };
   }
 
   /// A watch on a granted store's path (spec 09), judged as natively: by
@@ -726,6 +797,15 @@ export class IsoStore implements HostStore {
   /// watchable exactly when `blocking` and not `consuming`. Unwired (as the
   /// read would be) when nothing is mounted there.
   private armRouted(target: string, tag: unknown): string {
+    this.checkRouted(target);
+    const id = this.nextWatch++;
+    this.watches.set(id, { path: target, tag });
+    this.watchRoute?.arm(id, target);
+    return `iso/watches/${id}`;
+  }
+
+  /// Refuse a watch on a granted store's path as its arm would be.
+  private checkRouted(target: string): void {
     const route = this.watchRoute;
     const described = route?.lens.describe(target) ?? { kind: "unrouted" as const };
     switch (described.kind) {
@@ -746,10 +826,6 @@ export class IsoStore implements HostStore {
         if (reason !== undefined) throw notWatchable(target, reason);
       }
     }
-    const id = this.nextWatch++;
-    this.watches.set(id, { path: target, tag });
-    route?.arm(id, target);
-    return `iso/watches/${id}`;
   }
 
   /// A seek's handoff: re-arm the timers and watches its prefix left
@@ -760,6 +836,13 @@ export class IsoStore implements HostStore {
   /// watchable is dropped). New ids count past every id the prefix
   /// minted. Under simulation none is re-armed, as natively.
   rearm(arms: RearmedArms): void {
+    if (this.turns !== undefined && arms.wake !== undefined) {
+      try {
+        this.turns.wake = arms.wake === null ? undefined : parseWakeSet(arms.wake);
+      } catch {
+        this.turns.wake = undefined;
+      }
+    }
     this.nextTimer = Math.max(this.nextTimer, arms.nextTimer ?? 0);
     this.nextWatch = Math.max(this.nextWatch, arms.nextWatch ?? 0);
     if (this.simulated && (arms.watches.size > 0 || (arms.timers?.size ?? 0) > 0)) {
@@ -835,7 +918,7 @@ export class IsoStore implements HostStore {
   /// Tell the console whether a watch waits on it: the page then nudges
   /// the mailbox when something changes.
   private syncWatching(): void {
-    let armed = false;
+    let armed = this.wakeWatching;
     for (const watch of this.watches.values()) {
       if (watch.console !== undefined) armed = true;
     }
@@ -946,6 +1029,18 @@ export class IsoStore implements HostStore {
       wait = 0;
       if (event !== null && typeof event === "object" && "$console" in event) {
         this.console.nudged();
+        continue;
+      }
+      if (
+        event !== null &&
+        typeof event === "object" &&
+        "$watch" in event &&
+        (event as { $watch: number }).$watch >= WAKE_WATCH_BASE
+      ) {
+        // A wake-set watch fired (spec 16): it ends an idle wait, and is
+        // no mailbox event. One of an earlier wait's is dropped.
+        const offset = (event as { $watch: number }).$watch - WAKE_WATCH_BASE;
+        if (Math.floor(offset / 64) === this.wakeGeneration) this.wakeFired.add(offset % 64);
         continue;
       }
       if (event !== null && typeof event === "object" && "$watch" in event) {
@@ -1107,11 +1202,284 @@ export class IsoStore implements HostStore {
     }
   }
 
+  // === Turns (spec 16) ===
+
+  /// Request the shutdown of a turn-driven Block (spec 05): it wakes an
+  /// idle Block, and `iso/shutdown/requested` reads true. (A worker's
+  /// mailbox null is the request too.)
+  requestShutdown(): void {
+    this.shutdownAsked = true;
+  }
+
+  /// Whether the Block's shutdown has been requested.
+  shutdownRequested(): boolean {
+    return (
+      this.shutdownAsked ||
+      this.shutdownSeen ||
+      (this.held !== undefined && this.held.event === null) ||
+      this.shuttingDown?.() === true
+    );
+  }
+
+  /// A turn-driven Block's reads that differ from a run-driven one's:
+  /// the directory and `meta` list `turn`, `iso/turn` is its state, a
+  /// requested shutdown reads as one, and inside a turn a
+  /// declared-blocking read never waits. `NOT_TURNS` for every other
+  /// read.
+  private readTurns(path: string, rel: readonly string[]): StoreValue | undefined | typeof NOT_TURNS {
+    const turns = this.turns as Turns;
+    if (path === "iso") {
+      const directory = this.console.attached ? { ...SECTIONS, console: CONSOLE_SECTION } : { ...SECTIONS };
+      return { ...directory, turn: TURN_SECTION };
+    }
+    if (path === "iso/meta") return { ...structuredClone(META), ...structuredClone(TURN_META) };
+    if (rel[0] === "turn") return valueLens(turns.node(), rel.slice(1));
+    if (path === "iso/shutdown") return { requested: this.shutdownRequested() };
+    if (path === "iso/shutdown/requested") return this.shutdownRequested();
+    if (turns.inTurn && describeIso([...rel])?.blocking === true) return this.readWithoutWaiting(path, rel);
+    return NOT_TURNS;
+  }
+
+  /// A declared-blocking read inside a turn (spec 16, *A turn never waits
+  /// on a declared wait*): tried once, and absent — its wait timed out at
+  /// once — unless it would answer at once.
+  private readWithoutWaiting(path: string, rel: readonly string[]): StoreValue | undefined {
+    const at = rel.join("/");
+    if (at === "stdio/stdin") {
+      // A host stdin line cannot be tried without taking it: without a
+      // console it is absent; with one, the console's queue is tried once.
+      if (!this.console.attached) return undefined;
+      return this.console.tryLine?.() ?? undefined;
+    }
+    if (at === "server/requests") {
+      if (this.shutdownSeen) return null;
+      const next = this.nextInOrder();
+      // Nothing yet is absent; a requested shutdown is still Null.
+      if (next === undefined) return this.shutdownAsked ? this.shutDown() : undefined;
+      return next.shutdown ? this.shutDown() : (next.event as StoreValue);
+    }
+    if (rel[0] === "time" && rel[1] === "after") {
+      if (!/^\d+$/.test(rel[2] ?? "")) {
+        throw new StoreError(status.INVALID_ARGUMENT, "time/after: bad duration");
+      }
+      const ms = BigInt(rel[2] ?? "0");
+      if (ms > MAX_AFTER_MS) throw new StoreError(status.INVALID_ARGUMENT, AFTER_TOO_LONG);
+      // Under the virtual clock the wait completes at once; live, it
+      // never sleeps in a turn.
+      if (this.sources !== undefined) {
+        this.sources.advanceAfter(ms);
+        return Number(ms);
+      }
+      return ms === 0n ? 0 : undefined;
+    }
+    if (at === "console/ready") {
+      const { readable, eof } = this.console.readiness();
+      return readable > 0 || eof ? { readable, eof } : undefined;
+    }
+    if (at === "console/tx/ready") {
+      const room = this.console.room();
+      return room > 0 ? { room } : undefined;
+    }
+    if (rel.length === 5 && at.startsWith("console/tty/size/changed/")) {
+      const rev = sizeRevision(rel[4] ?? "");
+      const state = this.console.tty();
+      // Without a terminal, the refusal a read gives.
+      if (state === undefined) return sizeValue(this.console.sizeChanged(rev));
+      return BigInt(state.rev) !== rev ? sizeValue(state) : undefined;
+    }
+    return undefined;
+  }
+
+  /// `write iso/turn/wake`: replace the wake set, or clear it with Null.
+  /// Each watch is checked as an `iso/watches` arm is, in order, with the
+  /// arm's refusals; a refused wake set leaves the previous one in place.
+  private setWake(turns: Turns, value: StoreValue): void {
+    if (value === null) {
+      turns.wake = undefined;
+      return;
+    }
+    const wake = parseWakeSet(value);
+    for (const { path } of wake.watches) {
+      if (this.watchTarget(path).kind === "routed") this.checkRouted(path);
+    }
+    turns.wake = wake;
+  }
+
+  /// Whether the mailbox holds an event now (a request, a fired timer or
+  /// timed watch, a ready console watch), taking nothing.
+  private hasEvents(): boolean {
+    const held = this.peek(0);
+    if (held !== undefined && held.event !== null) return true;
+    const now = sharedClock();
+    for (const timer of this.timers.values()) if (timer.deadline < now) return true;
+    for (const watch of this.watches.values()) {
+      if (watch.deadline !== undefined && watch.deadline < now) return true;
+      if (watch.console !== undefined && this.consoleReady(watch.console)) return true;
+    }
+    return false;
+  }
+
+  /// Whether a console target is ready (a resize target without a
+  /// terminal is: its read is refused at once).
+  private consoleReady(target: ConsoleTarget): boolean {
+    if (target.kind === "ready") {
+      const { readable, eof } = this.console.readiness();
+      return readable > 0 || eof;
+    }
+    if (target.kind === "tx") return this.console.room() > 0;
+    const state = this.console.tty();
+    return state === undefined || BigInt(state.rev) !== target.rev;
+  }
+
+  /// An idle turn-driven Block's wait (spec 16, *The wake set*): until a
+  /// mailbox event, a shutdown request, a watch of its wake set, or its
+  /// deadline. Under seeded sources the deadline and `time/after/{ms}`
+  /// watches are time wakes on the virtual clock: an input already ready
+  /// wakes at once and moves nothing; otherwise the wait lasts at most the
+  /// wall time of the span to the earliest time wake — lasting it fires
+  /// that wake (the clock reaching its instant, rounded up to a tick), an
+  /// input sooner advances the clock by the wall time waited, below the
+  /// instant (`seededIdleUntil`), recorded on the next operation line.
+  /// Every wake found ready is listed in the `woke` it answers, as
+  /// natively.
+  idleWait(): unknown {
+    const turns = this.turns;
+    if (turns === undefined) throw new StoreError(status.CONFLICT, "not a turn-driven block");
+    const wake = turns.wake;
+    const watches = wake?.watches ?? [];
+    const start = sharedClock();
+    const generation = (this.wakeGeneration += 1);
+    this.wakeFired.clear();
+    // Each watch's target, judged now: one refused counts as fired.
+    const targets = watches.map(({ path }, i) => {
+      try {
+        const target = this.watchTarget(path);
+        if (target.kind === "routed") {
+          this.checkRouted(path);
+          this.watchRoute?.arm(wakeWatchId(generation, i), path);
+        }
+        return target;
+      } catch {
+        return { kind: "refused" as const };
+      }
+    });
+    const deadline = wake?.deadline;
+    // The virtual now, under seeded sources (undefined when live). Then
+    // the deadline and each `time/after/{ms}` watch (`ms` past now) are
+    // time wakes on the virtual clock, kept here rather than waited on as
+    // sleeps (spec 16, *Turns Under Determinism*, Under `Seeded`).
+    const virtualStart = this.sources?.peekMonotonicNs();
+    const afters = targets.map((target) =>
+      virtualStart !== undefined && target.kind === "after" ? virtualStart + target.ms * 1_000_000n : undefined,
+    );
+    const timeWakes = [...afters, deadline].filter((at): at is bigint => at !== undefined);
+    const earliest =
+      virtualStart === undefined || timeWakes.length === 0
+        ? undefined
+        : timeWakes.reduce((a, b) => (b < a ? b : a));
+    /// Whether input watch `i` fired (a time wake is judged by the clock).
+    const inputFired = (i: number): boolean => {
+      const target = targets[i];
+      if (target === undefined || afters[i] !== undefined) return false;
+      switch (target.kind) {
+        case "refused":
+          return true;
+        case "routed":
+          return this.wakeFired.has(i);
+        case "console":
+          return this.consoleReady(target.target);
+        case "after":
+          // Live: a wall-clock wait from the idle return.
+          return sharedClock() >= start + Number(target.ms);
+      }
+    };
+    const inputReady = (): boolean =>
+      this.hasEvents() || this.shutdownRequested() || watches.some((_, i) => inputFired(i));
+    // Wall time stands in for the virtual span to the earliest time wake:
+    // a Seeded idle never spins ahead of its inputs. Live, the deadline is
+    // on this host's monotonic scale.
+    const span = virtualStart !== undefined && earliest !== undefined ? earliest - virtualStart : undefined;
+    const wallDeadline =
+      span !== undefined
+        ? start + Number(span > 0n ? span : 0n) / 1e6
+        : virtualStart === undefined && deadline !== undefined
+          ? start + Number(deadline - BigInt(Math.round(performance.now() * 1e6))) / 1e6
+          : undefined;
+    // An input already ready wakes the Block at once, advancing nothing.
+    const ready = inputReady();
+    let timedOut = span !== undefined && span <= 0n;
+    this.wakeWatching = targets.some((target) => target.kind === "console");
+    if (this.wakeWatching) this.syncWatching();
+    try {
+      while (!ready && !timedOut) {
+        if (inputReady()) break;
+        if (wallDeadline !== undefined && sharedClock() >= wallDeadline) {
+          timedOut = true;
+          break;
+        }
+        // Park no longer than the next instant something falls due.
+        const instants: number[] = [];
+        if (wallDeadline !== undefined) instants.push(wallDeadline);
+        targets.forEach((target, i) => {
+          if (target.kind === "after" && afters[i] === undefined) instants.push(start + Number(target.ms));
+        });
+        for (const timer of this.timers.values()) instants.push(timer.deadline);
+        for (const watch of this.watches.values()) if (watch.deadline !== undefined) instants.push(watch.deadline);
+        const next = instants.length === 0 ? undefined : Math.min(...instants);
+        const wait = next === undefined ? undefined : Math.max(1, Math.ceil(next - sharedClock()));
+        if (this.mailbox !== undefined) {
+          this.peek(wait);
+        } else if (wait === undefined) {
+          // Batch mode: the drained mailbox is the shutdown, as for a
+          // run-driven Block.
+          this.shutdownAsked = true;
+        } else {
+          sleepSync(wait);
+        }
+      }
+      // The virtual clock moves by the wait (spec 16, *Clock advances*);
+      // the advance rides on the next operation line.
+      if (virtualStart !== undefined && earliest !== undefined) {
+        const waited = timedOut ? 2n ** 63n - 1n : BigInt(Math.round((sharedClock() - start) * 1e6));
+        this.sources?.advanceMonotonicTo(seededIdleUntil(virtualStart, earliest, waited, ready));
+      }
+      const virtualNow = virtualStart === undefined ? undefined : this.sources?.peekMonotonicNs();
+      const fired = (i: number): boolean => {
+        const at = afters[i];
+        return at !== undefined ? virtualNow !== undefined && at <= virtualNow : inputFired(i);
+      };
+      const wakes = {
+        mailbox: this.hasEvents(),
+        shutdown: this.shutdownRequested(),
+        deadline:
+          virtualNow !== undefined
+            ? deadline !== undefined && deadline <= virtualNow
+            : wallDeadline !== undefined && sharedClock() >= wallDeadline,
+        watches: watches.filter((_, i) => fired(i)).map(({ tag }) => tag),
+      };
+      return wakesValue(wakes);
+    } finally {
+      // The rest are disarmed.
+      targets.forEach((target, i) => {
+        if (target.kind === "routed") this.watchRoute?.cancel(wakeWatchId(generation, i));
+      });
+      this.wakeFired.clear();
+      if (this.wakeWatching) {
+        this.wakeWatching = false;
+        this.syncWatching();
+      }
+    }
+  }
+
   read(path: string): StoreValue | undefined {
     if (!withinIso(path)) throw unwired(path);
-    route(path);
+    route(path, this.turns !== undefined);
     // A lens node: build it, then the rest of the path in it.
     const rel = path.split("/").slice(1);
+    if (this.turns !== undefined) {
+      const turned = this.readTurns(path, rel);
+      if (turned !== NOT_TURNS) return turned;
+    }
     const depth = containerOf(rel);
     if (depth !== undefined) {
       return valueLens(this.read(["iso", ...rel.slice(0, depth)].join("/")), rel.slice(depth));
@@ -1329,7 +1697,11 @@ export class IsoStore implements HostStore {
 
   write(path: string, value: StoreValue): string {
     if (!withinIso(path)) throw unwired(path);
-    route(path);
+    route(path, this.turns !== undefined);
+    if (path === "iso/turn/wake" && this.turns !== undefined) {
+      this.setWake(this.turns, value);
+      return path;
+    }
     const response = path.match(/^iso\/server\/responses\/([^/]+)$/);
     if (response !== null) {
       // Only the canonical token names a request (`1`, never `01`).

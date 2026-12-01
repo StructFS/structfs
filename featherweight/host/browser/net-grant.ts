@@ -56,12 +56,14 @@ import {
   parseEndpoint,
   parseIp,
   Switch,
+  triedRead,
   unserved,
   type Duplex,
   type Limits,
   type NetView,
   type Now,
   type SwitchEndpoint,
+  type TriedRead,
 } from "./net-store.ts";
 import { status, StoreError, type StoreValue } from "./structfs-host.ts";
 import { kindOf } from "./transcript.ts";
@@ -226,6 +228,11 @@ export class GrantedView implements NetView {
     const now = this.now(path);
     if ("parked" in now) throw new StoreError(status.OVERLOADED, `${path} is not ready (wait on it)`);
     return now.value;
+  }
+
+  /// A read tried once (spec 16): its answer now, or `WOULD_WAIT`.
+  tryRead(path: string): TriedRead {
+    return triedRead(this.now(path));
   }
 
   wait(path: string, signal?: AbortSignal): Promise<StoreValue | undefined> {
@@ -672,7 +679,7 @@ function pageConnection(duplex: Duplex, local: string, remote: string): PageConn
 
 /// What a block's worker asks of its view.
 export type NetRequest =
-  | { type: "net"; seq: number; op: "read"; path: string }
+  | { type: "net"; seq: number; op: "read"; path: string; once?: true }
   | { type: "net"; seq: number; op: "write"; path: string; data: string }
   | { type: "net"; seq: number; op: "resume" }
   | { type: "replayed"; op: "read"; path: string; found?: string }
@@ -795,12 +802,14 @@ export class NetServer {
       } else if (request.op === "read") {
         const now = this.view.now(request.path);
         let value: StoreValue | undefined;
-        if ("parked" in now) {
-          value = await this.view.wait(request.path);
+        if ("parked" in now && request.once === true) {
+          // Tried once (a turn's read, spec 16): it would wait. Said so,
+          // apart from an absent answer, and nothing waits.
+          answer = { parked: true };
         } else {
-          value = now.value;
+          value = "parked" in now ? await this.view.wait(request.path) : now.value;
+          answer = value === undefined ? { absent: true } : { ok: value };
         }
-        answer = value === undefined ? { absent: true } : { ok: value };
       } else {
         answer = { ok: this.view.write(request.path, decodeValueJson(request.data)) };
       }
