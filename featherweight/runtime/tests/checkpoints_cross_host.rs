@@ -334,23 +334,12 @@ async fn either_hosts_checkpoint_restores_here() {
             let written = put(&mut mgmt, collection, bytes).await;
             assert_eq!(written.to_string(), item, "{fixture}");
         }
-        let mut value = export
+        // Exactly as written: Value JSON decodes the seed as `Integer`,
+        // and a restore compares determinism by meaning.
+        let value = export
             .get(&Path::parse("checkpoint").unwrap())
             .cloned()
             .unwrap();
-        // Value JSON carries an integer without its signedness, and decodes
-        // the seed as `Integer`; the native restore compares `determinism`
-        // structurally with the runtime's `Unsigned` seed, so a checkpoint
-        // that crossed Value JSON is refused `conflict` (a native-side
-        // issue, reported rather than fixed here). The seed is spelled as
-        // the runtime spells it.
-        if let Value::Map(top) = &mut value {
-            if let Some(Value::Map(mode)) = top.get_mut("determinism") {
-                if let Some(Value::Integer(seed)) = mode.get("seed").cloned() {
-                    mode.insert("seed".to_string(), Value::Unsigned(seed as u64));
-                }
-            }
-        }
         let imported = put(&mut mgmt, "checkpoints", value).await;
         let id = imported
             .to_string()
