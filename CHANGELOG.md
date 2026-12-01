@@ -58,6 +58,19 @@
   its leaf values through the new cascade at its path; writing a whole map
   would be opaque and hide the defaults beneath it.
 
+#### Isotope spec 11 (block_alloc alignment, the manifest's ret record)
+
+- **`block_alloc` returns 8-aligned buffers, and the `manifest` ret record
+  is the host's to provide and the guest's to fill.** Spec 11 said nothing
+  about alignment, while both reference hosts pass `block_alloc(8)` to
+  `manifest` as a 4-aligned ret record; and its prose had the host fill
+  every ret record, while `manifest` has the guest fill it. The binding
+  now requires 8-byte alignment of `block_alloc` (hosts rely on it only
+  to place that record; payloads are copied byte-wise) and states who
+  provides and fills each record. `featherweight-guest`'s `block_alloc`
+  allocated with alignment 1 (8 only by its allocator's habit); it now
+  allocates with alignment 8 and frees received buffers with that layout.
+
 #### Featherweight (raw records)
 
 - **A namespace decodes raw records.** `Namespace::write` with

@@ -139,6 +139,49 @@ fn only_build_affecting_variables_are_dropped() {
     }
 }
 
+/// The SDK's `block_alloc` hands out 8-aligned buffers (spec 11), so a
+/// host may take the `manifest` call's ret record from it; and the
+/// manifest it fills there points at the guest's own bytes.
+#[test]
+fn the_sdk_block_alloc_is_8_aligned() {
+    use featherweight_runtime::adapter::{self, wasmtime};
+    use featherweight_runtime::core_wasm::{self, CoreImports};
+    use featherweight_runtime::NoOpStore;
+    use structfs_core_store::{Format, NoCodec};
+
+    struct Host(CoreImports<NoOpStore, NoCodec>);
+    let mut config = wasmtime::Config::new();
+    adapter::configure_engine(&mut config);
+    let engine = wasmtime::Engine::new(&config).unwrap();
+    let mut linker = wasmtime::Linker::<Host>::new(&engine);
+    core_wasm::add_to_linker(&mut linker, |host| &mut host.0).unwrap();
+    let module = wasmtime::Module::from_file(&engine, kernel_wasm()).unwrap();
+    let imports = CoreImports::new(NoOpStore, NoCodec, Format::OCTET_STREAM);
+    let mut store = wasmtime::Store::new(&engine, Host(imports));
+    adapter::arm_store(&mut store, Some(100_000_000), false, || Ok(())).unwrap();
+    let instance = linker.instantiate(&mut store, &module).unwrap();
+    let alloc = instance
+        .get_typed_func::<i32, i32>(&mut store, "block_alloc")
+        .unwrap();
+    for len in [1, 3, 8, 13, 100, 4097] {
+        let ptr = alloc.call(&mut store, len).unwrap();
+        assert!(ptr != 0 && ptr % 8 == 0, "block_alloc({len}) = {ptr}");
+    }
+    let ret = alloc.call(&mut store, 8).unwrap();
+    let manifest = instance
+        .get_typed_func::<i32, i32>(&mut store, "manifest")
+        .unwrap();
+    assert_eq!(manifest.call(&mut store, ret).unwrap(), 0);
+    let memory = instance.get_memory(&mut store, "memory").unwrap();
+    let mut record = [0u8; 8];
+    memory.read(&store, ret as usize, &mut record).unwrap();
+    let ptr = u32::from_le_bytes(record[..4].try_into().unwrap()) as usize;
+    let len = u32::from_le_bytes(record[4..].try_into().unwrap()) as usize;
+    let json: serde_json::Value =
+        serde_json::from_slice(&memory.data(&store)[ptr..ptr + len]).unwrap();
+    assert!(json.get("serialization").is_some(), "{json}");
+}
+
 /// A directory holding the assembly's `kernel.wasm`.
 fn guest_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();

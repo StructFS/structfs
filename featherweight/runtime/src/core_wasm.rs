@@ -8,9 +8,11 @@
 //!
 //! Result delivery: the host calls the guest's `block_alloc`, copies the
 //! payload into the returned buffer, and stores `{ptr, len}` (two
-//! little-endian u32s) at the caller-provided ret pointer. Calls are
-//! stateless; the typed error taxonomy crosses as negative status codes
-//! ([`crate::protocol::ErrorKind::status`]).
+//! little-endian u32s) at the caller-provided ret pointer. For the
+//! `manifest` export the roles turn around: the host takes the record from
+//! `block_alloc(8)` (which the binding requires to be 8-aligned) and the
+//! guest fills it. Calls are stateless; the typed error taxonomy crosses
+//! as negative status codes ([`crate::protocol::ErrorKind::status`]).
 //!
 //! There is one engine model: a [`CoreWasmEngine`] compiles and inspects
 //! an artifact once ([`CoreWasmEngine::prepare`]), and every run of the
@@ -249,6 +251,10 @@ impl CoreWasmEngine {
     /// export (spec 01), fuel-bounded. Also checks the `run` export exists.
     /// The instance may use up to the engine's ceiling: what the block
     /// declares is not known until its manifest is read.
+    ///
+    /// The host takes the ret record's 8 bytes from the guest's
+    /// `block_alloc` (8-aligned, spec 11); the guest fills it, pointing at
+    /// manifest bytes of its own.
     fn inspect(&self, module: &Module) -> Result<Vec<u8>> {
         let linker = sync_linker::<NoOpStore, NoCodec>(&self.engine)?;
         let mut store = Store::new(

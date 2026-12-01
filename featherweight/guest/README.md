@@ -10,8 +10,8 @@ guest touches is the `sdk` module:
 
 - two imports from the `structfs` module (`read` and `write` over
   linear memory),
-- one export the guest provides (`block_alloc`, a bump allocator
-  suffices),
+- one export the guest provides (`block_alloc`, returning 8-aligned
+  buffers; a bump allocator that rounds up to 8 suffices),
 - safe wrappers: `read_typed(path) -> Result<Option<Vec<u8>>, HostError>`
   and `write_typed(path, data) -> Result<String, HostError>` (the result
   path, relative as the host returns it).
