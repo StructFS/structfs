@@ -989,6 +989,10 @@ async fn fuel_is_a_per_turn_backstop() {
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
     let consumed = cell.usage().wasm_fuel_consumed.unwrap();
     assert!(consumed > backstop, "{consumed} counts the whole run");
+    // Reported as what it is: a per-turn grant, not a limit the run's
+    // consumption exceeded.
+    assert_eq!(cell.usage().wasm_fuel_turn_backstop, Some(backstop));
+    assert_eq!(cell.usage().wasm_fuel_limit, None);
 
     // A turn of 1000 ticks costs more than 20,000 fuel (instantiating
     // does not).
@@ -1797,4 +1801,43 @@ async fn a_split_that_skips_a_recorded_operation_diverges() {
     ))
     .await;
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+}
+
+/// A seek to a unit whose target names no block of the assembly it is in
+/// is refused at instantiation, before anything runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_target_that_names_no_block_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_transcripts, provider) = shared_transcripts();
+    let seek = runtime_with(
+        config().with_transcripts(TranscriptMode::SeekStamp {
+            provider,
+            target: "turns/nobody".into(),
+            stamp: 10,
+            pause: false,
+            to: Arc::new(|_: &str| None),
+        }),
+        ScriptedStdio::interactive(),
+    );
+    std::fs::write(
+        dir.path().join("c.wasm"),
+        wat::parse_str(counter_wat()).unwrap(),
+    )
+    .unwrap();
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "turns", "blocks": {"c": {"artifact": "c.wasm", "args": ["10"]}},
+            "public": "c"}"#,
+    )
+    .unwrap();
+    let Err(error) = seek.instantiate(&def, HashMap::new(), dir.path()) else {
+        panic!("a seek naming no block was not refused");
+    };
+    assert!(
+        matches!(
+            error,
+            featherweight_runtime::RuntimeError::Store(Error::InvalidArgument { .. })
+        ),
+        "{error}"
+    );
+    assert!(error.to_string().contains("turns/nobody"), "{error}");
 }

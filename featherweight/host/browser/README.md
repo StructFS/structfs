@@ -479,6 +479,15 @@ rules: uuid 2 entropy words, int 1, `bytes/{n}` ceil(n/8); `now`,
 `now_unix_ns`, `monotonic` 1 clock tick, `after/{ms}` `ms` ticks — so
 the continuation answers exactly what a straight run would have.
 
+Not yet here (spec 16 parity is a later stage): turn-driven Blocks, and
+the transcript lines they add — `turn` and `turned` lines, `stamp`s on
+entries and repeat lines, and the `compat` record that opens any
+recording whose manifest declares a `replay_key`. A native recording that
+carries any of them does not replay here (the unknown line diverges), and
+a recording made here of an artifact that declares a `replay_key` has no
+`compat` record, so the native runtime refuses to replay it ("a key on
+one side only"). No committed cross-host fixture declares a key.
+
 ## Run it
 
 ```bash

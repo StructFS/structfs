@@ -51,6 +51,9 @@ pub struct CoreImports<S, C> {
     /// Where the guest's `turn_stamp` global is kept, read at every import
     /// (spec 16, *The stamp*).
     pub(super) stamp: Option<std::sync::Arc<crate::turn::StampSlot>>,
+    /// The guest's `turn_stamp` export, once looked up (`Some(None)`: it
+    /// exports none).
+    pub(super) stamp_global: Option<Option<wasmtime::Global>>,
 }
 
 impl<S, C> CoreImports<S, C> {
@@ -66,6 +69,7 @@ impl<S, C> CoreImports<S, C> {
             fuel_spent: 0,
             execution: None,
             stamp: None,
+            stamp_global: None,
         }
     }
 
@@ -238,12 +242,22 @@ pub(super) fn stamp_of(
 /// Keep the guest's current `turn_stamp` where the namespace stamps the
 /// operation about to be dispatched.
 fn record_stamp<T, S, C>(caller: &mut Caller<'_, T>, get: Get<T, S, C>) {
-    if get(caller.data_mut()).stamp.is_none() {
+    let imports = get(caller.data_mut());
+    if imports.stamp.is_none() {
         return;
     }
-    let global = caller
-        .get_export("turn_stamp")
-        .and_then(Extern::into_global);
+    // Looked up by name once, at the first import; a module that exports
+    // none is remembered as such.
+    let global = match imports.stamp_global {
+        Some(global) => global,
+        None => {
+            let found = caller
+                .get_export("turn_stamp")
+                .and_then(Extern::into_global);
+            get(caller.data_mut()).stamp_global = Some(found);
+            found
+        }
+    };
     let stamp = stamp_of(global, &mut *caller);
     if let Some(slot) = &get(caller.data_mut()).stamp {
         slot.set(stamp);

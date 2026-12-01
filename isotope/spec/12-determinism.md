@@ -207,6 +207,8 @@ The system paths carry these classes:
 | `/iso/stdio/stdin` | `input` |
 | `/iso/console/rx/{max}`, `/iso/console/ready`, `/iso/console/tty` (and beneath it, `tty/mode` writes included) | `input` |
 | `/iso/timers`, `/iso/watches` (arm and cancel acknowledgements, listings) | `input` † |
+| `/iso/turn`, `/iso/turn/unit`, `/iso/turn/wake` (reads, and write acknowledgements with a payload digest) | `input` |
+| `/iso/turn/woke` | `input`, recorded on the turn line, never as an entry (spec 16) |
 | `/iso/stdio/stdout`, `/iso/stdio/stderr` | `effect` |
 | `/iso/console/tx`, `/iso/console/err` (writes) | `effect` |
 | `/iso/log` | `effect` |
@@ -436,9 +438,12 @@ record, not an operation: a host that classifies nothing skips it. A line
 whose `op` is `"repeat"` is a repeat line (see *Repeated Operations*): it
 stands for operations, and every reader expands it. A turn-driven Block's
 transcript (spec 16) also holds `"turn"` and `"turned"` lines, which are
-operations, an optional `"stamp"` on entries, turned lines and repeat
-lines, and a leading `"compat"` record, which is not an operation; a
-reader that predates them refuses the transcript or diverges at the line.
+operations, and an optional `"stamp"` on entries, turned lines and repeat
+lines (a run-driven Block that exports `turn_stamp` stamps its entries
+too). Any Block's transcript opens with a `"compat"` record, which is not
+an operation, when its manifest declares a `replay_key` (spec 16, *The
+replay key*). A reader that predates these refuses the transcript or
+diverges at the line.
 
 The answer is one of four shapes, mirroring the four things a boundary
 can say:

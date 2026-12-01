@@ -12,8 +12,10 @@
 ;; Those operations happen at tick counts only, so a continuation turn
 ;; makes none of its own: turn(a) then turn(b) is turn(a + b).
 ;;
-;; A turn whose `woke` reason is not `budget` drains the mailbox before it
-;; ticks (the first such turn also reads its arguments). When the count
+;; A turn that does not continue the last — the first, one after an idle
+;; return, a zero-budget one; told by its own last return, never by
+;; `woke` — drains the mailbox before it ticks (the first also reads its
+;; arguments). When the count
 ;; reaches a multiple of 5000 it writes a wake set (`iso/console/ready`,
 ;; and a deadline `iso/self/args[1]` ms ahead on `iso/time/monotonic`,
 ;; 10 ms by default) and returns 1. It returns 2 (finished) at the tick
@@ -31,7 +33,8 @@
 
   ;; State in page 0: 512 hash, 520 limit, 528 breakpoint (-1: none),
   ;; 536 deadline span in ms, 544 the allocation pointer, 2048 the last
-  ;; non-budget woke (its length at 2560), 2600 started.
+  ;; non-budget woke (its length at 2560), 2600 started, 2604 the last
+  ;; turn's result.
   (data (i32.const 512) "\25\23\22\84\e4\9c\f2\cb")
   (data (i32.const 528) "\ff\ff\ff\ff\ff\ff\ff\ff")
   (data (i32.const 536) "\0a\00\00\00\00\00\00\00")
@@ -253,8 +256,8 @@
       (then (i64.store (i32.const 536) (call $parse (i32.load (i32.const 16))
         (i32.add (i32.load (i32.const 16)) (i32.load (i32.const 20))))))))
 
-  ;; Read `iso/turn/woke`: whether this turn is a continuation. Any other
-  ;; woke is kept for `read woke`. Reading it is not an operation, so it
+  ;; Read `iso/turn/woke`: whether it reads `budget`. Any other woke is
+  ;; kept for `read woke`. Reading it is not an operation, so it
   ;; leaves no trace (split invariance compares memory): its reply lands
   ;; in page 7, which is zeroed again, as is its reply record at 32, and
   ;; the allocation pointer is put back.
@@ -277,9 +280,28 @@
     (i32.store (i32.const 544) (local.get $bump))
     (local.get $budget))
 
+  ;; Whether this turn continues the last (spec 16, *Continuation and
+  ;; split invariance*), from the Block's own last return, never from
+  ;; `woke`: a turn after `running` (0) or `stopped` (3) is one; the first
+  ;; turn, one after `idle` (1), and a zero-budget (serve) turn are not.
+  (func $continues (param $budget i64) (result i32)
+    (local $last i32)
+    (if (i32.eqz (i32.load8_u (i32.const 2600))) (then (return (i32.const 0))))
+    (if (i64.eqz (local.get $budget)) (then (return (i32.const 0))))
+    (local.set $last (i32.load (i32.const 2604)))
+    (i32.or (i32.eqz (local.get $last)) (i32.eq (local.get $last) (i32.const 3))))
+
   (func (export "turn") (param $budget i64) (result i32)
+    (local $result i32)
+    (local.set $result (call $ticking (local.get $budget)))
+    (i32.store (i32.const 2604) (local.get $result))
+    (local.get $result))
+
+  (func $ticking (param $budget i64) (result i32)
     (local $end i64)
-    (if (i32.eqz (call $continuation))
+    ;; `woke` only feeds `read woke`.
+    (drop (call $continuation))
+    (if (i32.eqz (call $continues (local.get $budget)))
       (then
         (if (i32.eqz (i32.load8_u (i32.const 2600)))
           (then (call $init) (i32.store8 (i32.const 2600) (i32.const 1))))

@@ -29,7 +29,9 @@ marks changes that need caller edits or change observable behaviour.
   under `Seeded`), its mailbox and a shutdown request — and reads why at
   `iso/turn/woke`. `turn_stamp` is reported as the `stamp` driver counter
   in the declared unit, beside `turns`, and a run's fuel limit is a
-  per-turn backstop. `WasmBlockDriver::turn_unit` (default `None`) and
+  per-turn backstop, reported as the new
+  `ExecutionUsage::wasm_fuel_turn_backstop` (`wasm_fuel_limit` is then
+  `None`; `wasm_fuel_consumed` counts the whole run). `WasmBlockDriver::turn_unit` (default `None`) and
   `CoreWasmBlock::turn_unit` say whether a block is turn-driven. Holds,
   stepping and the Simulation admissions are later stages: a `stopped`
   Block waits for its shutdown, and a turn-driven Block is refused under
@@ -41,7 +43,8 @@ marks changes that need caller edits or change observable behaviour.
   operations, witnessed in the session log as `turn` and `turned:<result>`.
   A replay calls each turn with its recorded budget, answers
   `iso/turn/woke` from the turn line (it is never an entry), evaluates no
-  wake, and diverges at a turned line whose result differs. Every entry of
+  wake, and diverges at a turned line whose result or stamp differs. Every
+  entry of
   a Block that exports `turn_stamp` carries the stamp it called the import
   at (`TranscriptEntry::stamp`), compared on replay. Stamps are left out of
   repeat-line identity: a repeat line holds them as `"stamp": {"first",
@@ -69,7 +72,9 @@ marks changes that need caller edits or change observable behaviour.
   target's operations before its landing, which `fw --seek DIR --at
   BLOCK@N` turns into every other block's horizon through the session
   log. `--pause` (with `pause: true`) holds the target at the landing
-  point; holds are not built yet, so its shutdown releases it.
+  point; holds are not built yet, so its shutdown releases it. A target
+  inside the assembly being instantiated that names none of its blocks is
+  refused at instantiation (`invalid_argument`).
 
 #### Isotope spec: turns, checkpoints and inspection (draft)
 

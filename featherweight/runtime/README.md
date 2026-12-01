@@ -167,10 +167,13 @@ store's blocking path is polled once (its descriptor's `expired` says what
 it answers otherwise), and a blocking read of a peer is not sent. The
 module's exported `turn_stamp` global is reported as the `stamp` driver
 counter, in the declared unit, beside `turns`; the run's fuel limit, when
-it has one, is a per-turn backstop. `iso/turn` (`unit`, `wake`, `woke`) is
-served only to turn-driven blocks. Turn-driven blocks run only in a
-runtime's assemblies (an owned execution refuses them), and not yet under
-`Determinism::Simulation`. Adapters drive no turns.
+it has one, is a per-turn backstop (reported as
+`ExecutionUsage::wasm_fuel_turn_backstop`, with no whole-run
+`wasm_fuel_limit`). `iso/turn` (`unit`, `wake`, `woke`) is served only to
+turn-driven blocks. Turn-driven blocks run only in a runtime's assemblies
+(an owned execution refuses them), and not yet under
+`Determinism::Simulation`. There is no host setting for the ordinary-turn
+budget yet: it is always the manifest's quantum. Adapters drive no turns.
 
 ### How adapters block
 

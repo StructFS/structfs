@@ -336,10 +336,46 @@ impl RuntimeInner {
             armed: true,
         };
         let mut prepared = self.prepare(def.clone(), base_dir, scope, &mut rollback)?;
+        self.check_seek_target(scope)?;
         self.register(&mut prepared, &imports, base_dir)?;
         self.start(&prepared)?;
         rollback.armed = false;
         Ok(prepared.into_instance(&self.ctx))
+    }
+
+    /// A seek to a unit names its target by transcript key
+    /// ([`crate::TranscriptMode::SeekStamp`]). A target inside the
+    /// assembly tree just prepared (its key begins with `scope`) that no
+    /// block of it claimed names no Block: refused (`invalid_argument`)
+    /// before anything starts, rather than seeking every block by count.
+    /// A target in another tree (one a block may spawn later) is not
+    /// judged here.
+    fn check_seek_target(&self, scope: &str) -> Result<()> {
+        let crate::TranscriptMode::SeekStamp { target, .. } = &self.ctx.transcript_mode else {
+            return Ok(());
+        };
+        if target.split('/').next() != Some(scope) {
+            return Ok(());
+        }
+        let (base, n) = match target.rsplit_once('#') {
+            Some((base, n)) => (base, n.parse::<u64>().unwrap_or(0)),
+            None => (target.as_str(), 1),
+        };
+        let claimed = self
+            .ctx
+            .transcript_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(base)
+            .is_some_and(|uses| n >= 1 && *uses >= n);
+        if claimed {
+            return Ok(());
+        }
+        Err(RuntimeError::Store(
+            structfs_core_store::Error::invalid_argument(format!(
+                "the seek's target '{target}' names no block of assembly '{scope}'"
+            )),
+        ))
     }
 
     /// Claim a block's transcript key: assembly-scoped, `#n` on reuse. The

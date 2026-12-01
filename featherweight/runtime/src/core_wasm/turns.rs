@@ -119,6 +119,8 @@ impl CoreWasmBlock {
         };
         let backstop = run.policy.fuel;
         let (mut store, meter) = self.new_store(memory, run);
+        // The run's fuel limit is each turn's backstop, not the run's.
+        meter.configure_turn_backstop(backstop);
         let result = catching(async {
             Self::arm(&mut store, true)?;
             let linker = async_linker::<Namespace, MultiCodec>(&self.engine.engine)?;

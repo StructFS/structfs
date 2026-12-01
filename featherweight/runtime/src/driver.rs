@@ -29,6 +29,12 @@ pub struct ExecutionUsage {
     pub linear_memory_bytes: Option<usize>,
     pub peak_linear_memory_bytes: Option<usize>,
     pub counters: BTreeMap<String, DriverCounter>,
+    /// A turn-driven block's per-turn fuel backstop (spec 16, *Declared
+    /// metering*): the fuel each turn is granted afresh. Such a run has no
+    /// whole-run limit (`wasm_fuel_limit` is `None`), while
+    /// `wasm_fuel_consumed` counts the whole run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_fuel_turn_backstop: Option<u64>,
     /// Set by the runtime after execution terminates, including failures.
     pub finished: bool,
 }
@@ -44,6 +50,13 @@ impl ExecutionMeter {
         let mut usage = self.0.lock().unwrap_or_else(|e| e.into_inner());
         usage.wasm_fuel_limit = fuel;
         usage.linear_memory_limit_bytes = memory;
+    }
+    /// Report fuel as a turn-driven run's: `fuel` granted per turn, no
+    /// whole-run limit.
+    pub(crate) fn configure_turn_backstop(&self, fuel: Option<u64>) {
+        let mut usage = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        usage.wasm_fuel_limit = None;
+        usage.wasm_fuel_turn_backstop = fuel;
     }
     pub fn sample_fuel(&self, fuel: u64) {
         self.0

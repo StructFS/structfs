@@ -33,7 +33,12 @@ The guest provides:
 (func (export "block_alloc") (param $len i32) (result i32))  ;; -> ptr
 (func (export "manifest") (param $ret_ptr i32) (result i32)) ;; status
 (func (export "run") (result i32))                           ;; exit code
+;; or, or beside run (spec 16):
+(func (export "turn") (param $budget i64) (result i32))      ;; turn result
 ```
+
+A module exports `run`, `turn`, or both; one that exports `turn` is
+driven by `turn`, and its `run` is never called.
 
 - `block_alloc(len)` returns a pointer to `len` bytes of guest memory
   the host may write into during the current call. It is the guest's
@@ -58,8 +63,10 @@ The guest provides:
 - `run` is the block's main; its return value is the exit code used
   only if the block did not write `iso/shutdown/complete` (which takes
   precedence, as for every binding).
-- Draft: an optional `turn(budget)` export, driven in place of `run`,
-  is proposed in spec 16 (`16-turns-and-checkpoints.md`).
+- `turn(budget)` is the entry point of a turn-driven Block, called by the
+  runtime in bounded turns in place of `run` (spec 16,
+  `16-turns-and-checkpoints.md`, *Turns*); its manifest declares
+  `turn.unit`, and it may export `turn_stamp`.
 
 ## The ret record
 
