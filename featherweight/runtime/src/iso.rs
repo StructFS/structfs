@@ -2231,6 +2231,7 @@ mod tests {
                 answer,
                 wrote,
                 payload: None,
+                stamp: None,
             };
             rendered.push(
                 serde_json::to_string(&structfs_serde_store::to_value(&entry).unwrap()).unwrap(),

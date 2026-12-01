@@ -281,6 +281,10 @@ impl Turns {
 pub(crate) struct StampSlot(Mutex<Option<u64>>);
 
 impl StampSlot {
+    pub(crate) fn get(&self) -> Option<u64> {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn set(&self, stamp: Option<u64>) {
         *self.0.lock().unwrap_or_else(|e| e.into_inner()) = stamp;
     }

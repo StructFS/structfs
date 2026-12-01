@@ -154,6 +154,12 @@ pub struct TranscriptEntry {
     /// inspection. Replay never reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Record>,
+    /// The Block's `turn_stamp` when it called the import (spec 16,
+    /// *Stamps on entries*), when the module exports one. Replay compares
+    /// it when both sides have one; it is not part of an entry's identity
+    /// for repeat lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<u64>,
 }
 
 /// The `op` of a class record: a descriptor pinned for a mount (spec 12,
@@ -176,6 +182,15 @@ pub fn is_class_record(line: &Value) -> bool {
 /// — a run of a repeating cycle of `k` operations, in one line. Every
 /// operation it stands for has the repeat line's index.
 pub(crate) const REPEAT_RECORD: &str = "repeat";
+
+/// The `op` of a turn line (spec 16, *Turn lines*): `{"op": "turn",
+/// "budget": b, "woke": {...}}`, written before a turn-driven Block's turn
+/// runs. An operation: it counts in seek horizons and replay counts.
+pub(crate) const TURN_RECORD: &str = "turn";
+
+/// The `op` of a turned line: `{"op": "turned", "result": r, "stamp"?: s}`,
+/// written after the turn returns. An operation.
+pub(crate) const TURNED_RECORD: &str = "turned";
 
 /// The longest cycle a repeat line may name (and the reference recorders
 /// detect).
@@ -207,6 +222,71 @@ fn repeat_of(line: &Value) -> Option<(usize, u64)> {
     let count = int("count")?;
     ((1..=MAX_REPEAT_PERIOD).contains(&period) && (1..=MAX_REPEAT_COUNT).contains(&count))
         .then_some((period, count))
+}
+
+/// A repeat line's stamp progression (spec 16, *Stamps on entries*):
+/// `{"first": f, "step": d}`, the `i`th stamped operation it stands for
+/// (from 0) carrying `f + i × d`.
+fn progression_of(line: &Value) -> Option<(u64, u64)> {
+    let stamp = line.get(&path!("stamp"))?;
+    let int = |field: &str| match stamp.get(&Path::parse(field).ok()?) {
+        Some(Value::Integer(n)) => u64::try_from(*n).ok(),
+        Some(Value::Unsigned(n)) => Some(*n),
+        _ => None,
+    };
+    Some((int("first")?, int("step")?))
+}
+
+/// An operation line's stamp, if it carries one.
+fn stamp_of(line: &Value) -> Option<u64> {
+    match line.get(&path!("stamp")) {
+        Some(Value::Integer(n)) => u64::try_from(*n).ok(),
+        Some(Value::Unsigned(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+/// `line` carrying `stamp` (or, with `None`, no stamp) instead of its own.
+fn restamped(line: &Value, stamp: Option<u64>) -> Value {
+    let mut line = line.clone();
+    if let Value::Map(map) = &mut line {
+        match stamp {
+            Some(stamp) => map.insert("stamp".to_string(), Value::Unsigned(stamp)),
+            None => map.remove("stamp"),
+        };
+    }
+    line.normalize();
+    line
+}
+
+/// An operation line's identity for repeat lines: its stamp's value left
+/// out (whether it carries one is kept), so stamped operations that differ
+/// only in their stamps repeat (spec 16).
+fn identity(line: &Value) -> Value {
+    match line {
+        Value::Map(map) if map.contains_key("stamp") => {
+            let mut map = map.clone();
+            map.insert("stamp".to_string(), Value::Null);
+            Value::Map(map)
+        }
+        _ => line.clone(),
+    }
+}
+
+/// The `n`th stamped operation of a repeat line's expansion: how many of
+/// the operations before position `j` carry a stamp, for a cycle whose
+/// positions carry one where `stamped` says.
+fn stamped_before(stamped: &[bool], j: u64) -> u64 {
+    let period = stamped.len() as u64;
+    let per_cycle = stamped.iter().filter(|s| **s).count() as u64;
+    let partial = stamped
+        .iter()
+        .take((j % period) as usize)
+        .filter(|s| **s)
+        .count() as u64;
+    (j / period)
+        .saturating_mul(per_cycle)
+        .saturating_add(partial)
 }
 
 /// A transcript's operations, its repeat lines expanded, each with the
@@ -246,10 +326,13 @@ pub struct Operations<'a> {
     lines: std::iter::Zip<std::ops::RangeFrom<u64>, std::slice::Iter<'a, Value>>,
     /// The latest operations, as repeat lines name them.
     recent: VecDeque<Value>,
-    /// The repeat line being expanded: its index, cycle, count, and how
-    /// many of its operations were taken.
-    run: Option<(u64, Vec<Value>, u64, u64)>,
+    /// The repeat line being expanded.
+    run: Option<Expanding>,
 }
+
+/// A repeat line being expanded: its index, cycle, count, how many of its
+/// operations were taken, and its stamp progression.
+type Expanding = (u64, Vec<Value>, u64, u64, Option<(u64, u64)>);
 
 impl Operations<'_> {
     fn remember(&mut self, value: &Value) {
@@ -266,8 +349,18 @@ impl Iterator for Operations<'_> {
     fn next(&mut self) -> Option<(u64, Value)> {
         loop {
             let repeated = match &mut self.run {
-                Some((line, cycle, count, at)) if *at < *count => {
-                    let value = cycle[(*at % cycle.len() as u64) as usize].clone();
+                Some((line, cycle, count, at, stamps)) if *at < *count => {
+                    let mut value = cycle[(*at % cycle.len() as u64) as usize].clone();
+                    if stamp_of(&value).is_some() {
+                        let marks: Vec<bool> =
+                            cycle.iter().map(|op| stamp_of(op).is_some()).collect();
+                        let n = stamped_before(&marks, *at);
+                        value = restamped(
+                            &value,
+                            stamps
+                                .map(|(first, step)| first.saturating_add(n.saturating_mul(step))),
+                        );
+                    }
                     *at += 1;
                     Some((*line, value))
                 }
@@ -287,7 +380,7 @@ impl Iterator for Operations<'_> {
                 let (period, count) = repeat_of(line)?;
                 let skip = self.recent.len().checked_sub(period)?;
                 let cycle = self.recent.iter().skip(skip).cloned().collect();
-                self.run = Some((index, cycle, count, 0));
+                self.run = Some((index, cycle, count, 0, progression_of(line)));
                 continue;
             }
             self.remember(line);
@@ -325,18 +418,59 @@ pub(crate) struct RunEncoder {
     streak: Vec<u64>,
     /// The repeat line in progress.
     run: Option<Run>,
+    /// The stamp of the operation last decided, which a [`Step::Start`]
+    /// begins its progression with.
+    last_stamp: Option<u64>,
     /// An append failed: the log no longer matches what the encoder counted,
     /// so nothing more is recorded.
     poisoned: bool,
 }
 
 /// A repeat line in progress: its period, the operations it stands for so
-/// far, and the line index it will occupy.
+/// far, the line index it will occupy, and the stamps of its stamped
+/// operations.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Run {
     pub(crate) period: usize,
     pub(crate) count: u64,
     pub(crate) line: u64,
+    pub(crate) stamps: Stamps,
+}
+
+/// A repeat line's stamp progression so far (spec 16): the first stamp,
+/// the step (known from the second), and how many stamped operations it
+/// holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Stamps {
+    first: Option<u64>,
+    step: Option<u64>,
+    count: u64,
+}
+
+impl Stamps {
+    /// Whether an operation stamped `stamp` (or not stamped) continues the
+    /// progression.
+    fn fits(&self, stamp: Option<u64>) -> bool {
+        let Some(stamp) = stamp else { return true };
+        match (self.first, self.step) {
+            (None, _) => true,
+            (Some(first), None) => stamp >= first,
+            (Some(first), Some(step)) => {
+                first.checked_add(self.count.saturating_mul(step)) == Some(stamp)
+            }
+        }
+    }
+
+    /// Count an operation that fits.
+    fn take(&mut self, stamp: Option<u64>) {
+        let Some(stamp) = stamp else { return };
+        match (self.first, self.step) {
+            (None, _) => self.first = Some(stamp),
+            (Some(first), None) => self.step = Some(stamp - first),
+            _ => {}
+        }
+        self.count += 1;
+    }
 }
 
 impl Run {
@@ -346,6 +480,18 @@ impl Run {
         map.insert("count".to_string(), Value::Unsigned(self.count));
         map.insert("op".to_string(), Value::from(REPEAT_RECORD));
         map.insert("period".to_string(), Value::Unsigned(self.period as u64));
+        if let Some(first) = self.stamps.first {
+            map.insert(
+                "stamp".to_string(),
+                Value::Map(std::collections::BTreeMap::from([
+                    ("first".to_string(), Value::Unsigned(first)),
+                    (
+                        "step".to_string(),
+                        Value::Unsigned(self.stamps.step.unwrap_or(0)),
+                    ),
+                ])),
+            );
+        }
         let mut value = Value::Map(map);
         value.normalize();
         value
@@ -373,6 +519,11 @@ impl RunEncoder {
         if self.streak.is_empty() {
             self.streak = vec![0; MAX_REPEAT_PERIOD];
         }
+        // Stamps are not identity (spec 16): a stamped repeat holds them
+        // as a progression instead.
+        let stamp = stamp_of(entry);
+        let entry = &identity(entry);
+        self.last_stamp = stamp;
         let len = self.recent.len();
         for k in 1..=MAX_REPEAT_PERIOD {
             let same = k <= len && self.recent[len - k].semantic_eq(entry);
@@ -388,7 +539,14 @@ impl RunEncoder {
             self.recent.pop_front();
         }
         if let Some(run) = &mut self.run {
+            if self.streak[run.period - 1] > 0 && !run.stamps.fits(stamp) {
+                // Off the progression: the operation is its own line.
+                return Step::Plain {
+                    ended: self.run.take(),
+                };
+            }
             if self.streak[run.period - 1] > 0 {
+                run.stamps.take(stamp);
                 run.count += 1;
                 if run.count >= RECORDED_REPEAT_LIMIT {
                     let full = *run;
@@ -407,10 +565,13 @@ impl RunEncoder {
 
     /// Begin the repeat line a [`Step::Start`] called for, at `line`.
     pub(crate) fn begin(&mut self, period: usize, line: u64) {
+        let mut stamps = Stamps::default();
+        stamps.take(self.last_stamp);
         self.run = Some(Run {
             period,
             count: 1,
             line,
+            stamps,
         });
     }
 
@@ -492,17 +653,130 @@ async fn write_line(log: &HostStore, line: Value) -> Result<(), Error> {
     Ok(())
 }
 
+/// One recorded operation, as a replay answers from it: a boundary
+/// operation's entry, or a turn-driven Block's turn or turned line
+/// (spec 16).
+#[derive(Debug, Clone)]
+pub(crate) enum Recorded {
+    Entry(Box<TranscriptEntry>),
+    Turn { budget: u64, woke: Value },
+    Turned { result: i64, stamp: Option<u64> },
+}
+
+impl Recorded {
+    /// Read one operation line.
+    fn from_value(line: Value) -> Result<Recorded, Error> {
+        let op = match line.get(&path!("op")) {
+            Some(Value::String(op)) => op.clone(),
+            _ => return Ok(Recorded::Entry(from_value(line)?)),
+        };
+        let unsigned = |field: &str| match line.get(&Path::parse(field).ok()?) {
+            Some(Value::Integer(n)) => u64::try_from(*n).ok(),
+            Some(Value::Unsigned(n)) => Some(*n),
+            _ => None,
+        };
+        let malformed = || Error::store("transcript", "replay", format!("malformed {op} line"));
+        match op.as_str() {
+            TURN_RECORD => Ok(Recorded::Turn {
+                budget: unsigned("budget").ok_or_else(malformed)?,
+                woke: line.get(&path!("woke")).cloned().ok_or_else(malformed)?,
+            }),
+            TURNED_RECORD => Ok(Recorded::Turned {
+                result: match line.get(&path!("result")) {
+                    Some(Value::Integer(n)) => *n,
+                    Some(Value::Unsigned(n)) => i64::try_from(*n).map_err(|_| malformed())?,
+                    _ => return Err(malformed()),
+                },
+                stamp: unsigned("stamp"),
+            }),
+            _ => Ok(Recorded::Entry(from_value(line)?)),
+        }
+    }
+
+    /// Its stamp, if it carries one (a turn line never does).
+    fn stamp(&self) -> Option<u64> {
+        match self {
+            Recorded::Entry(entry) => entry.stamp,
+            Recorded::Turn { .. } => None,
+            Recorded::Turned { stamp, .. } => *stamp,
+        }
+    }
+
+    /// The same operation carrying `stamp` (a repeat line's progression).
+    fn restamped(&self, stamp: Option<u64>) -> Recorded {
+        let mut recorded = self.clone();
+        match &mut recorded {
+            Recorded::Entry(entry) => entry.stamp = stamp,
+            Recorded::Turned { stamp: own, .. } => *own = stamp,
+            Recorded::Turn { .. } => {}
+        }
+        recorded
+    }
+
+    /// The `j`th operation (from 0) of a repeat line over `cycle`, its
+    /// stamp taken from the line's progression (none without one).
+    fn repeated(cycle: &[Arc<Recorded>], j: u64, stamps: Option<(u64, u64)>) -> Arc<Recorded> {
+        let template = &cycle[(j % cycle.len() as u64) as usize];
+        if template.stamp().is_none() {
+            return template.clone();
+        }
+        let stamp = stamps.map(|(first, step)| {
+            let marks: Vec<bool> = cycle.iter().map(|op| op.stamp().is_some()).collect();
+            let n = stamped_before(&marks, j);
+            first.saturating_add(n.saturating_mul(step))
+        });
+        Arc::new(template.restamped(stamp))
+    }
+
+    /// What a divergence report calls it.
+    fn describe(&self) -> String {
+        match self {
+            Recorded::Entry(entry) => format!("{} {}", entry.op, entry.path),
+            Recorded::Turn { budget, .. } => format!("a turn of budget {budget}"),
+            Recorded::Turned { result, .. } => format!("a turn's end (result {result})"),
+        }
+    }
+}
+
+/// A turn line's value.
+fn turn_line(budget: u64, woke: &Value) -> Value {
+    let mut line = Value::Map(std::collections::BTreeMap::from([
+        ("budget".to_string(), Value::Unsigned(budget)),
+        ("op".to_string(), Value::from(TURN_RECORD)),
+        ("woke".to_string(), woke.clone()),
+    ]));
+    line.normalize();
+    line
+}
+
+/// A turned line's value.
+fn turned_line(result: i32, stamp: Option<u64>) -> Value {
+    let mut map = std::collections::BTreeMap::from([
+        ("op".to_string(), Value::from(TURNED_RECORD)),
+        ("result".to_string(), Value::Integer(i64::from(result))),
+    ]);
+    if let Some(stamp) = stamp {
+        map.insert("stamp".to_string(), Value::Unsigned(stamp));
+    }
+    let mut line = Value::Map(map);
+    line.normalize();
+    line
+}
+
 /// One line of a replayed transcript.
 pub(crate) enum Line {
-    /// An operation entry, at its line index in the log.
-    Op(u64, Arc<TranscriptEntry>),
+    /// An operation, at its line index in the log.
+    Op(u64, Arc<Recorded>),
     /// A repeat line, at its line index: `count` operations, the `j`th
     /// (from 0) answered by `cycle[j % cycle.len()]`; `at` of them consumed.
     Repeat {
         line: u64,
-        cycle: Vec<Arc<TranscriptEntry>>,
+        cycle: Vec<Arc<Recorded>>,
         count: u64,
         at: u64,
+        /// The stamp progression `(first, step)` of its stamped
+        /// operations (spec 16).
+        stamps: Option<(u64, u64)>,
     },
     /// A class record.
     Class(Pin),
@@ -671,6 +945,8 @@ pub(crate) enum BlockTranscript {
         /// Run detection, shared with the [`TranscriptTail`] that writes the
         /// repeat line still in progress when the run ends.
         encoder: Arc<std::sync::Mutex<RunEncoder>>,
+        /// The stamp the next operation carries ([`Self::set_stamp`]).
+        stamp: Option<u64>,
     },
     Replaying {
         /// Operation entries and repeat lines, with the class records that
@@ -695,6 +971,9 @@ pub(crate) enum BlockTranscript {
         /// A shutdown was requested of the block: running out is then the
         /// recorded run's end, not a divergence.
         shutting_down: bool,
+        /// The live stamp of the next operation, compared with the
+        /// recorded one ([`Self::set_stamp`]).
+        stamp: Option<u64>,
     },
     /// A seek that reached its horizon: the block runs live, the
     /// transcript inert.
@@ -723,6 +1002,27 @@ impl BlockTranscript {
             lines: 0,
             effect_payloads,
             encoder: Arc::default(),
+            stamp: None,
+        }
+    }
+
+    /// The Block's `turn_stamp` for the operation about to be recorded or
+    /// replayed (spec 16, *Stamps on entries*).
+    pub(crate) fn set_stamp(&mut self, current: Option<u64>) {
+        match self {
+            BlockTranscript::Recording { stamp, .. } | BlockTranscript::Replaying { stamp, .. } => {
+                *stamp = current
+            }
+            BlockTranscript::HandedOff => {}
+        }
+    }
+
+    fn current_stamp(&self) -> Option<u64> {
+        match self {
+            BlockTranscript::Recording { stamp, .. } | BlockTranscript::Replaying { stamp, .. } => {
+                *stamp
+            }
+            BlockTranscript::HandedOff => None,
         }
     }
 
@@ -936,7 +1236,11 @@ impl BlockTranscript {
             }
             Line::Class(_) => Vec::new(),
         });
-        for (index, entry, times) in operations {
+        for (index, recorded, times) in operations {
+            // Turn and turned lines consume no source and write nothing.
+            let Recorded::Entry(entry) = &**recorded else {
+                continue;
+            };
             let components: Vec<&str> = entry.path.iter().collect();
             let found = matches!(entry.answer, TranscriptAnswer::Found(_));
             match (entry.op.as_str(), components.as_slice()) {
@@ -988,7 +1292,7 @@ impl BlockTranscript {
         let mut entries = VecDeque::with_capacity(items.len());
         let mut operations = 0u64;
         // The latest operations, as repeat lines name them (expanded).
-        let mut recent: VecDeque<Arc<TranscriptEntry>> = VecDeque::new();
+        let mut recent: VecDeque<Arc<Recorded>> = VecDeque::new();
         for (index, item) in (0u64..).zip(items) {
             if is_class_record(&item) {
                 let pin = Pin::from_value(&item).ok_or_else(|| {
@@ -1004,11 +1308,12 @@ impl BlockTranscript {
                     .filter(|(period, _)| *period <= recent.len())
                     .ok_or_else(|| malformed_repeat(index))?;
                 let cycle: Vec<_> = recent.iter().skip(recent.len() - period).cloned().collect();
+                let stamps = progression_of(&item);
                 // The operations it stands for are the newest now: the last
                 // of them, at most a window's worth.
                 let window = MAX_REPEAT_PERIOD as u64;
                 for j in count.saturating_sub(window)..count {
-                    recent.push_back(cycle[(j % period as u64) as usize].clone());
+                    recent.push_back(Recorded::repeated(&cycle, j, stamps));
                     if recent.len() > MAX_REPEAT_PERIOD {
                         recent.pop_front();
                     }
@@ -1018,10 +1323,11 @@ impl BlockTranscript {
                     cycle,
                     count,
                     at: 0,
+                    stamps,
                 });
                 operations = operations.saturating_add(count);
             } else {
-                let entry = Arc::new(from_value::<TranscriptEntry>(item)?);
+                let entry = Arc::new(Recorded::from_value(item)?);
                 recent.push_back(entry.clone());
                 if recent.len() > MAX_REPEAT_PERIOD {
                     recent.pop_front();
@@ -1040,6 +1346,7 @@ impl BlockTranscript {
             )),
             diverged: Arc::default(),
             shutting_down: false,
+            stamp: None,
         })
     }
 
@@ -1071,6 +1378,41 @@ impl BlockTranscript {
         wrote: Option<String>,
         payload: Option<Record>,
     ) -> Result<Option<u64>, Error> {
+        if !matches!(self, BlockTranscript::Recording { .. }) {
+            return Ok(None);
+        }
+        let entry = TranscriptEntry {
+            op: op.to_string(),
+            path: at.clone(),
+            answer,
+            wrote,
+            payload,
+            stamp: self.current_stamp(),
+        };
+        self.record_line(to_value(&entry)?).await
+    }
+
+    /// Append a turn line (spec 16): the budget and `woke` of the turn
+    /// about to run. Its line index, while recording.
+    pub(crate) async fn record_turn(
+        &mut self,
+        budget: u64,
+        woke: &Value,
+    ) -> Result<Option<u64>, Error> {
+        self.record_line(turn_line(budget, woke)).await
+    }
+
+    /// Append a turned line: the turn's result, and its stamp.
+    pub(crate) async fn record_turned(
+        &mut self,
+        result: i32,
+        stamp: Option<u64>,
+    ) -> Result<Option<u64>, Error> {
+        self.record_line(turned_line(result, stamp)).await
+    }
+
+    /// Append one operation line, through run detection.
+    async fn record_line(&mut self, value: Value) -> Result<Option<u64>, Error> {
         let BlockTranscript::Recording {
             log,
             lines,
@@ -1080,14 +1422,6 @@ impl BlockTranscript {
         else {
             return Ok(None);
         };
-        let entry = TranscriptEntry {
-            op: op.to_string(),
-            path: at.clone(),
-            answer,
-            wrote,
-            payload,
-        };
-        let value = to_value(&entry)?;
         // Decided under the lock, written after it: the repeat line in
         // progress is the only thing held back, and its index is reserved.
         // Once an append has failed, nothing more is recorded: the log and
@@ -1198,6 +1532,34 @@ impl BlockTranscript {
     }
 
     fn next_unchecked(&mut self, op: &str, at: &Path) -> Result<TranscriptEntry, Divergence> {
+        let (index, recorded) = self.take(&format!("{op} {at}"))?;
+        match &*recorded {
+            Recorded::Entry(entry) if entry.op == op && entry.path == *at => {
+                // Stamps are compared when both sides have one (spec 16).
+                match (entry.stamp, self.current_stamp()) {
+                    (Some(recorded), Some(live)) if recorded != live => Err(Divergence(
+                        format!(
+                            "replay diverged at entry {index}: {op} {at} came at stamp {live}, \
+                             the recorded run's at stamp {recorded}"
+                        ),
+                        RanOut(false),
+                    )),
+                    _ => Ok((**entry).clone()),
+                }
+            }
+            other => Err(Divergence(
+                format!(
+                    "replay diverged at entry {index}: the transcript recorded {}, the run \
+                     asked {op} {at} — the block was not a function of its inputs",
+                    other.describe()
+                ),
+                RanOut(false),
+            )),
+        }
+    }
+
+    /// Take the next recorded operation, for a run that asked `asked`.
+    fn take(&mut self, asked: &str) -> Result<(u64, Arc<Recorded>), Divergence> {
         let BlockTranscript::Replaying {
             entries,
             last,
@@ -1214,7 +1576,7 @@ impl BlockTranscript {
         // later operations without it.
         debug_assert!(
             !matches!(entries.front(), Some(Line::Class(_))),
-            "a class record was not taken before {op} {at}"
+            "a class record was not taken before {asked}"
         );
         while let Some(Line::Class(_)) = entries.front() {
             entries.pop_front();
@@ -1227,8 +1589,9 @@ impl BlockTranscript {
                 cycle,
                 count,
                 at,
+                stamps,
             }) => {
-                let entry = cycle[(*at % cycle.len() as u64) as usize].clone();
+                let entry = Recorded::repeated(cycle, *at, *stamps);
                 let index = *line;
                 *at += 1;
                 if *at >= *count {
@@ -1251,7 +1614,7 @@ impl BlockTranscript {
             };
             return Err(Divergence(
                 format!(
-                    "replay diverged: the transcript ran out {after}, at {op} {at} — the \
+                    "replay diverged: the transcript ran out {after}, at {asked} — the \
                      replayed run asked more of the world than the recorded one did"
                 ),
                 RanOut(true),
@@ -1260,17 +1623,92 @@ impl BlockTranscript {
         *last = Some(index);
         *linked = Some(index);
         left.fetch_sub(1, Ordering::SeqCst);
-        if entry.op != op || entry.path != *at {
-            return Err(Divergence(
-                format!(
-                    "replay diverged at entry {index}: the transcript recorded {} {}, \
-                     the run asked {op} {at} — the block was not a function of its inputs",
-                    entry.op, entry.path
-                ),
-                RanOut(false),
-            ));
+        Ok((index, entry))
+    }
+
+    /// Whether a replay has no operation left (class records aside).
+    fn exhausted(&self) -> bool {
+        match self {
+            BlockTranscript::Replaying { entries, .. } => {
+                entries.iter().all(|line| line.operations() == 0)
+            }
+            _ => true,
         }
-        Ok(Arc::unwrap_or_clone(entry))
+    }
+
+    /// The next turn line's budget and `woke` (spec 16, *Budgets are
+    /// inputs*): `None` when the replay has no operation left — the
+    /// recorded run ended (or a seek's prefix does) at this boundary.
+    pub(crate) fn replay_turn(&mut self) -> Result<Option<(u64, Value)>, Error> {
+        if self.exhausted() {
+            return Ok(None);
+        }
+        let (index, recorded) = self.next_checked("a turn")?;
+        match &*recorded {
+            Recorded::Turn { budget, woke } => Ok(Some((*budget, woke.clone()))),
+            other => Err(self.diverge(format!(
+                "replay diverged at entry {index}: the transcript recorded {}, the run began \
+                 a turn",
+                other.describe()
+            ))),
+        }
+    }
+
+    /// Check a replayed turn's end against its turned line: a different
+    /// result is a divergence at that line.
+    pub(crate) fn replay_turned(&mut self, result: i32, stamp: Option<u64>) -> Result<(), Error> {
+        let asked = format!("a turn's end (result {result})");
+        let (index, recorded) = self.next_checked(&asked)?;
+        match &*recorded {
+            Recorded::Turned {
+                stamp: Some(recorded),
+                ..
+            } if stamp.is_some_and(|live| live != *recorded) => Err(self.diverge(format!(
+                "replay diverged at entry {index}: the turn ended at stamp {}, the recorded \
+                 one at stamp {recorded}",
+                stamp.unwrap_or_default()
+            ))),
+            Recorded::Turned {
+                result: recorded, ..
+            } if *recorded == i64::from(result) => Ok(()),
+            Recorded::Turned {
+                result: recorded, ..
+            } => Err(self.diverge(format!(
+                "replay diverged at entry {index}: the recorded turn returned {recorded}, \
+                 the replayed turn returned {result}"
+            ))),
+            other => Err(self.diverge(format!(
+                "replay diverged at entry {index}: the transcript recorded {}, the run's \
+                 turn ended (result {result})",
+                other.describe()
+            ))),
+        }
+    }
+
+    /// [`Self::take`], with a sticky divergence and running out reported
+    /// as divergences.
+    fn next_checked(&mut self, asked: &str) -> Result<(u64, Arc<Recorded>), Error> {
+        if let BlockTranscript::Replaying { diverged, .. } = self {
+            if let Some(message) = diverged.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                return Err(Error::conflict(message));
+            }
+        }
+        let shutting_down = matches!(
+            self,
+            BlockTranscript::Replaying {
+                shutting_down: true,
+                ..
+            }
+        );
+        match self.take(asked) {
+            Ok(taken) => Ok(taken),
+            // The recorded run was shut down mid-turn: as for any
+            // operation, running out after a shutdown is the recorded end.
+            Err(Divergence(_, RanOut(true))) if shutting_down => Err(Error::cancelled(format!(
+                "{asked}: the replay's transcript ends at the shutdown"
+            ))),
+            Err(Divergence(message, _)) => Err(self.diverge(message)),
+        }
     }
 
     pub(crate) fn replay_read(&mut self, at: &Path) -> Result<Option<Record>, Error> {
@@ -1327,6 +1765,7 @@ mod tests {
             answer,
             wrote: None,
             payload: Some(Record::parsed(Value::Bytes(vec![1, 2]))),
+            stamp: Some(7),
         };
         let value = to_value(&entry).unwrap();
         let reread = from_value::<TranscriptEntry>(value.clone()).unwrap();
@@ -1445,6 +1884,7 @@ mod tests {
             answer: TranscriptAnswer::Found(Record::parsed(Value::Null)),
             wrote: None,
             payload: None,
+            stamp: None,
         };
         let entries = [
             found("iso/time/after/99999999999999999999"),
@@ -1456,7 +1896,7 @@ mod tests {
         let transcript = BlockTranscript::Replaying {
             entries: (0u64..)
                 .zip(entries)
-                .map(|(i, e)| Line::Op(i, Arc::new(e)))
+                .map(|(i, e)| Line::Op(i, Arc::new(Recorded::Entry(Box::new(e)))))
                 .collect(),
             last: None,
             linked: None,
@@ -1464,6 +1904,7 @@ mod tests {
             left: Arc::new(AtomicUsize::new(5)),
             diverged: Arc::default(),
             shutting_down: false,
+            stamp: None,
         };
         let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.
@@ -1718,6 +2159,7 @@ mod tests {
             period: period as usize,
             count,
             line: 0,
+            stamps: Stamps::default(),
         }
         .to_value()
     }
@@ -1938,6 +2380,7 @@ mod tests {
             answer: TranscriptAnswer::Absent,
             wrote: None,
             payload: None,
+            stamp: None,
         })
         .unwrap();
         let line = |period: Value, count: Value| {
@@ -2198,7 +2641,8 @@ mod tests {
                     ended: Some(Run {
                         period: 1,
                         count: 2,
-                        line: 0
+                        line: 0,
+                        stamps: Stamps::default(),
                     })
                 },
                 Step::Plain { ended: None },
@@ -2210,5 +2654,67 @@ mod tests {
         );
         assert_eq!(encoder.end().map(|run| run.count), Some(3));
         assert_eq!(encoder.end(), None);
+    }
+
+    /// Spec 16: a stamp is not identity, but a repeat line goes on only
+    /// while its stamps are an arithmetic progression; the line holds it
+    /// as `{first, step}`, and expands to exactly the stamps recorded.
+    #[test]
+    fn stamped_runs_follow_their_progression() {
+        let at = |stamp: u64| {
+            let mut map =
+                std::collections::BTreeMap::from([("op".to_string(), Value::from("read"))]);
+            map.insert("stamp".to_string(), Value::Unsigned(stamp));
+            let mut value = Value::Map(map);
+            value.normalize();
+            value
+        };
+        let mut encoder = RunEncoder::default();
+        let mut decided = Vec::new();
+        for stamp in [0, 2, 4, 6, 8, 11, 13] {
+            let step = encoder.step(&at(stamp));
+            if let Step::Start { period, .. } = step {
+                encoder.begin(period, 3);
+            }
+            decided.push(step);
+        }
+        let run = Run {
+            period: 1,
+            count: 3,
+            line: 3,
+            stamps: Stamps {
+                first: Some(4),
+                step: Some(2),
+                count: 3,
+            },
+        };
+        assert_eq!(
+            decided,
+            [
+                Step::Plain { ended: None },
+                Step::Plain { ended: None },
+                Step::Start {
+                    ended: None,
+                    period: 1
+                },
+                Step::Join,
+                Step::Join,
+                // 11 is off the progression 4, 6, 8, (10): its own line.
+                Step::Plain { ended: Some(run) },
+                // And a new line starts from it.
+                Step::Start {
+                    ended: None,
+                    period: 1
+                },
+            ]
+        );
+        let line = run.to_value();
+        assert_eq!(progression_of(&line), Some((4, 2)));
+        let lines = vec![at(0), at(2), line];
+        let stamps: Vec<_> = operations(&lines)
+            .unwrap()
+            .map(|(_, op)| stamp_of(&op))
+            .collect();
+        assert_eq!(stamps, [Some(0), Some(2), Some(4), Some(6), Some(8)]);
     }
 }

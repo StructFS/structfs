@@ -62,7 +62,9 @@ impl Status {
             // and after a stop hold is released.
             Status::Running | Status::Stopped => turn::woke("budget"),
             Status::Idle(Some(woke)) => woke.clone(),
-            Status::Idle(None) => crate::turn::Wakes::default().to_value(),
+            // Only a replay idles without a wake, and it takes `woke` from
+            // its transcript.
+            Status::Idle(None) => turn::woke("wake"),
         }
     }
 }
@@ -151,7 +153,21 @@ impl CoreWasmBlock {
                 return Err(StoreError::cancelled("block shutdown (immediate)").into());
             }
             let (budget, woke) = match namespace(store).next_turn().await? {
-                NextTurn::Live => (spec.quantum, status.woke()),
+                NextTurn::Recorded { budget, woke } => (budget, woke),
+                NextTurn::Live => {
+                    // A seek that handed off at an idle boundary waits for
+                    // its wake set now: its prefix evaluated none.
+                    if let Status::Idle(None) = status {
+                        status = match namespace(store).idle_wait().await? {
+                            IdleExit::Woke(woke) => Status::Idle(Some(woke)),
+                            IdleExit::Interleaved(never) => match never {},
+                        };
+                    }
+                    (spec.quantum, status.woke())
+                }
+                // A replay whose transcript ends at a boundary: the
+                // recorded run ended there.
+                NextTurn::Ended => return Ok(0),
             };
             namespace(store).begin_turn(budget, &woke).await?;
             if let Some(fuel) = backstop {

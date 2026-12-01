@@ -3,16 +3,18 @@
 //! spec's numbered list (*The tests*).
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use featherweight_runtime::adapter::{self, wasmtime};
 use featherweight_runtime::core_wasm::{self, CoreImports};
+use featherweight_runtime::transcript::{is_repeat_record, operations, read_log};
 use featherweight_runtime::{
-    AssemblyDef, AssemblyInstance, BlockState, BlockView, Determinism, Runtime, RuntimeConfig,
-    ScriptedStdio, Stdio,
+    host_store, AssemblyDef, AssemblyInstance, BlockState, BlockView, Determinism, HostStore,
+    Runtime, RuntimeConfig, ScriptedStdio, Stdio, TranscriptMode, TranscriptProvider,
 };
 use structfs_core_store::{path, Error, Format, Path, Reader, Record, Value, Writer};
+use structfs_json_store::{LogStore, MemoryAppendBacking};
 use structfs_serde_store::JsonCodec;
 
 fn fixtures_dir() -> std::path::PathBuf {
@@ -403,25 +405,359 @@ async fn turn_driven_blocks_are_refused_under_simulation() {
     assert!(error.contains("deterministic simulation"), "{error}");
 }
 
-/// A mailbox event wakes an idle counter, and the turn it begins reads
-/// `woke` with `mailbox: true`.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_request_wakes_an_idle_block() {
-    let dir = tempfile::tempdir().unwrap();
-    let runtime = runtime_with(config(), ScriptedStdio::interactive());
-    // Idle at 5000 with a one-minute deadline: only the request wakes it.
-    let assembly = instantiate(&runtime, dir.path(), &counter_wat(), &["6000", "60000"]);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let woke = tokio::time::timeout(Duration::from_secs(5), assembly.read(path!("woke")))
-        .await
-        .expect("the request woke the block")
+// === Transcripts ===
+
+type Transcripts = Arc<Mutex<HashMap<String, HostStore>>>;
+
+/// Transcripts in memory, by transcript key, shared between a recording
+/// and its replay.
+fn shared_transcripts() -> (Transcripts, Arc<TranscriptProvider>) {
+    let transcripts: Transcripts = Arc::default();
+    let provider: Arc<TranscriptProvider> = {
+        let transcripts = transcripts.clone();
+        Arc::new(move |key: &str| {
+            Ok(transcripts
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_insert_with(memory_log)
+                .clone())
+        })
+    };
+    (transcripts, provider)
+}
+
+fn memory_log() -> HostStore {
+    host_store(LogStore::open(MemoryAppendBacking::new()).unwrap())
+}
+
+async fn lines_of(transcripts: &Transcripts) -> Vec<Value> {
+    let log = transcripts.lock().unwrap()["turns/c"].clone();
+    read_log(&log).await.unwrap()
+}
+
+/// A field of a line.
+fn field(line: &Value, at: &str) -> Option<Value> {
+    line.get(&Path::parse(at).unwrap()).cloned()
+}
+
+fn op_of(line: &Value) -> String {
+    match field(line, "op") {
+        Some(Value::String(op)) => op,
+        _ => String::new(),
+    }
+}
+
+/// The `woke` of every turn line, in order.
+async fn wokes(transcripts: &Transcripts) -> Vec<Value> {
+    let lines = lines_of(transcripts).await;
+    operations(&lines)
         .unwrap()
+        .filter(|(_, line)| op_of(line) == "turn")
+        .map(|(_, line)| field(&line, "woke").unwrap())
+        .collect()
+}
+
+/// The wake that a turn line's `woke` names, alone.
+fn woken_by(woke: &Value) -> Option<&'static str> {
+    if field(woke, "reason") != Some(Value::from("wake")) {
+        return None;
+    }
+    let on = |key: &str| field(woke, key) == Some(Value::Bool(true));
+    let watches = field(woke, "watches").unwrap_or(Value::Null);
+    match (on("mailbox"), on("deadline"), watches) {
+        (true, false, Value::Array(w)) if w.is_empty() => Some("mailbox"),
+        (false, true, Value::Array(w)) if w.is_empty() => Some("deadline"),
+        (false, false, Value::Array(w)) if w == vec![Value::from("tty")] => Some("watch"),
+        _ => Some("several"),
+    }
+}
+
+/// Spec 16 test 3: each wake kind alone resumes an idle Block, and
+/// `iso/turn/woke` names it (the turn line records what it answered).
+#[tokio::test(flavor = "multi_thread")]
+async fn idle_wakes_on_mailbox_deadline_and_watch() {
+    for kind in ["mailbox", "deadline", "watch"] {
+        let (transcripts, provider) = shared_transcripts();
+        let dir = tempfile::tempdir().unwrap();
+        let stdio = ScriptedStdio::interactive();
+        let runtime = runtime_with(
+            config().with_transcripts(TranscriptMode::Record(provider)),
+            stdio.clone(),
+        );
+        // Idle at 5000; only the deadline run has a short one.
+        let span = if kind == "deadline" { "10" } else { "60000" };
+        let assembly = instantiate(&runtime, dir.path(), &counter_wat(), &["6000", span]);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        match kind {
+            "mailbox" => {
+                // The request wakes it; the turn it begins serves it, and
+                // what it read at `iso/turn/woke` names the mailbox.
+                let woke =
+                    tokio::time::timeout(Duration::from_secs(5), assembly.read(path!("woke")))
+                        .await
+                        .expect("the request woke the block")
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(woken_by(&woke), Some("mailbox"), "{woke:?}");
+            }
+            "watch" => stdio.push("x"),
+            _ => {}
+        }
+        let cell = finish(assembly).await;
+        assert_eq!(
+            cell.state(),
+            BlockState::Stopped,
+            "{kind}: {:?}",
+            cell.last_error()
+        );
+        let woken: Vec<_> = wokes(&transcripts)
+            .await
+            .iter()
+            .filter_map(woken_by)
+            .collect();
+        assert_eq!(woken, [kind], "{kind}");
+    }
+}
+
+/// A turn-driven guest that, for `turns` turns, spends one unit, reads
+/// `iso/self/id`, spends another, and returns idle; its first turn writes
+/// a wake set whose deadline has passed, so every idle turn is woken at
+/// once by it. Then it returns 2. With `trap`, its second turn traps after
+/// its read instead.
+fn idler(turns: u32, trap: bool) -> String {
+    let trap = if trap {
+        "(if (i64.eq (global.get $stamp) (i64.const 4)) (then (unreachable)))"
+    } else {
+        ""
+    };
+    format!(
+        r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $stamp (export "turn_stamp") (mut i64) (i64.const 0))
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 65536))
+  (data (i32.const 1024) "iso/self/id")                ;; 11
+  (data (i32.const 1040) "iso/turn/wake")              ;; 13
+  (data (i32.const 1056) "{{\22deadline\22:{{\22monotonic_ns\22:0}}}}") ;; 31
+  (data (i32.const 1100) "{{\22turn\22:{{\22unit\22:\22ticks\22,\22quantum\22:7}}}}") ;; 37
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1100))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 37))
+    (i32.const 0))
+  (func (export "turn") (param i64) (result i32)
+    (if (i64.eqz (global.get $stamp))
+      (then (drop (call $write (i32.const 1040) (i32.const 13) (i32.const 1056) (i32.const 31)
+        (i32.const 16)))))
+    (global.set $stamp (i64.add (global.get $stamp) (i64.const 1)))
+    (drop (call $read (i32.const 1024) (i32.const 11) (i32.const 16)))
+    (global.set $stamp (i64.add (global.get $stamp) (i64.const 1)))
+    {trap}
+    (if (result i32) (i64.ge_u (global.get $stamp) (i64.const {limit}))
+      (then (i32.const 2)) (else (i32.const 1)))))"#,
+        limit = 2 * u64::from(turns),
+    )
+}
+
+/// Spec 16 test 5: every turn has a turn line before its operations and a
+/// turned line after; a turn that traps has a turn line and replays to the
+/// same trap; 1000 identical idle turns record as one repeat line whose
+/// stamp progression expands exactly; and each recording replays.
+#[tokio::test(flavor = "multi_thread")]
+async fn turn_lines_record_budget_before_and_result_after() {
+    // The counter: turn lines bracket every turn's operations.
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&record, dir.path(), &counter_wat(), &["7000"])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let lines = lines_of(&transcripts).await;
+    let ops: Vec<Value> = operations(&lines).unwrap().map(|(_, line)| line).collect();
+    let mut open = false;
+    let mut turns = 0;
+    for line in &ops {
+        match op_of(line).as_str() {
+            "turn" => {
+                assert!(!open, "a turn line inside a turn");
+                assert_eq!(field(line, "budget"), Some(Value::Integer(1000)));
+                open = true;
+                turns += 1;
+            }
+            "turned" => {
+                assert!(open, "a turned line outside a turn");
+                assert!(field(line, "stamp").is_some(), "{line:?}");
+                open = false;
+            }
+            _ => assert!(open, "an operation outside a turn: {line:?}"),
+        }
+    }
+    assert!(!open);
+    assert_eq!(turns, 7);
+    assert_eq!(
+        field(&ops[0], "woke"),
+        Some(Value::Map(BTreeMap::from([(
+            "reason".to_string(),
+            Value::from("start")
+        )])))
+    );
+    // Its operations carry stamps: the first random draw, at tick 1000.
+    let draw = ops
+        .iter()
+        .find(|line| field(line, "path") == Some(Value::from("iso/random/int")))
         .unwrap();
-    let field = |key: &str| woke.get(&Path::parse(key).unwrap()).cloned();
-    assert_eq!(field("reason"), Some(Value::from("wake")), "{woke:?}");
-    assert_eq!(field("mailbox"), Some(Value::Bool(true)), "{woke:?}");
-    assert_eq!(field("deadline"), Some(Value::Bool(false)), "{woke:?}");
-    assert_eq!(field("watches"), Some(Value::Array(Vec::new())), "{woke:?}");
-    let cell = finish(assembly).await;
+    assert_eq!(field(draw, "stamp"), Some(Value::Integer(1000)));
+    let replay = runtime_with(
+        config().with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&replay, dir.path(), &counter_wat(), &["7000"])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+
+    // A turn that traps: its turn line is there, no turned line, and the
+    // replay reaches the same trap.
+    let (transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&record, dir.path(), &idler(5, true), &[])).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let trapped = cell.last_error().unwrap();
+    assert!(trapped.contains("unreachable"), "{trapped}");
+    let lines = lines_of(&transcripts).await;
+    let kinds: Vec<String> = lines.iter().map(op_of).collect();
+    assert_eq!(
+        kinds,
+        ["turn", "write", "read", "turned", "turn", "read"],
+        "{lines:?}"
+    );
+    assert_eq!(field(&lines[4], "budget"), Some(Value::Integer(7)));
+    let replay = runtime_with(
+        config().with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&replay, dir.path(), &idler(5, true), &[])).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let replayed = cell.last_error().unwrap();
+    assert!(replayed.contains("unreachable"), "{replayed}");
+    assert!(!replayed.contains("diverged"), "{replayed}");
+
+    // 1000 identical idle turns: one repeat line, its stamps a
+    // progression that expands to exactly what each operation carried.
+    let (transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&record, dir.path(), &idler(1002, false), &[])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let lines = lines_of(&transcripts).await;
+    let repeats: Vec<&Value> = lines.iter().filter(|l| is_repeat_record(l)).collect();
+    assert_eq!(repeats.len(), 1, "{lines:?}");
+    assert_eq!(field(repeats[0], "period"), Some(Value::Integer(3)));
+    assert_eq!(field(repeats[0], "stamp/step"), Some(Value::Integer(1)));
+    assert!(lines.len() < 20, "{} lines", lines.len());
+    let expanded: Vec<Value> = operations(&lines).unwrap().map(|(_, line)| line).collect();
+    // The first turn also writes the wake set.
+    assert_eq!(expanded.len(), 3 * 1002 + 1);
+    assert_eq!(op_of(&expanded[1]), "write");
+    for (turn, ops) in expanded[4..].chunks(3).enumerate() {
+        let turn = turn as i64 + 1;
+        assert_eq!(op_of(&ops[0]), "turn");
+        assert_eq!(field(&ops[0], "stamp"), None);
+        assert_eq!(field(&ops[1], "stamp"), Some(Value::Integer(2 * turn + 1)));
+        assert_eq!(field(&ops[2], "stamp"), Some(Value::Integer(2 * turn + 2)));
+        assert_eq!(
+            field(&ops[2], "result"),
+            Some(Value::Integer(if turn == 1001 { 2 } else { 1 }))
+        );
+    }
+    let replay = runtime_with(
+        config().with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&replay, dir.path(), &idler(1002, false), &[])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+}
+
+/// Replay `lines` (with one edited) against the counter.
+async fn replay_edited(lines: Vec<Value>, args: &[&str]) -> BlockView {
+    let log = memory_log();
+    for line in lines {
+        log.write(&path!("append"), Record::parsed(line))
+            .await
+            .unwrap();
+    }
+    let provider: Arc<TranscriptProvider> = Arc::new(move |_: &str| Ok(log.clone()));
+    let dir = tempfile::tempdir().unwrap();
+    let replay = runtime_with(
+        config().with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    finish(instantiate(&replay, dir.path(), &counter_wat(), args)).await
+}
+
+/// `line` with `key` set to `value`.
+fn edited(line: &Value, key: &str, value: Value) -> Value {
+    let mut line = line.clone();
+    if let Value::Map(map) = &mut line {
+        map.insert(key.to_string(), value);
+    }
+    line
+}
+
+/// Spec 16 test 15: a transcript with one stamp edited diverges at that
+/// entry; so does one with a turned line's result edited.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_stamp_diverges() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&record, dir.path(), &counter_wat(), &["3000"])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let lines = lines_of(&transcripts).await;
+
+    let draw = lines
+        .iter()
+        .position(|line| field(line, "path") == Some(Value::from("iso/random/int")))
+        .unwrap();
+    let mut stamped = lines.clone();
+    stamped[draw] = edited(&lines[draw], "stamp", Value::Integer(1001));
+    let cell = replay_edited(stamped, &["3000"]).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let error = cell.last_error().unwrap();
+    assert!(
+        error.contains(&format!("diverged at entry {draw}")),
+        "{error}"
+    );
+    assert!(
+        error.contains("stamp 1000") && error.contains("stamp 1001"),
+        "{error}"
+    );
+
+    let turned = lines
+        .iter()
+        .position(|line| op_of(line) == "turned")
+        .unwrap();
+    let mut changed = lines.clone();
+    changed[turned] = edited(&lines[turned], "result", Value::Integer(1));
+    let cell = replay_edited(changed, &["3000"]).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let error = cell.last_error().unwrap();
+    assert!(
+        error.contains(&format!("diverged at entry {turned}")),
+        "{error}"
+    );
+    assert!(error.contains("returned"), "{error}");
+
+    // Unedited, it replays.
+    let cell = replay_edited(lines, &["3000"]).await;
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
 }

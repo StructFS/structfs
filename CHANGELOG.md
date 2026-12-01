@@ -34,6 +34,19 @@ marks changes that need caller edits or change observable behaviour.
   stepping and the Simulation admissions are later stages: a `stopped`
   Block waits for its shutdown, and a turn-driven Block is refused under
   `Determinism::Simulation`.
+- featherweight-runtime: turn lines and stamps on transcripts (spec 16,
+  *Transcript Additions*). A transcribed turn-driven Block records a
+  `{"op": "turn", "budget", "woke"}` line before each turn and a
+  `{"op": "turned", "result", "stamp"?}` line after it; both are
+  operations, witnessed in the session log as `turn` and `turned:<result>`.
+  A replay calls each turn with its recorded budget, answers
+  `iso/turn/woke` from the turn line (it is never an entry), evaluates no
+  wake, and diverges at a turned line whose result differs. Every entry of
+  a Block that exports `turn_stamp` carries the stamp it called the import
+  at (`TranscriptEntry::stamp`), compared on replay. Stamps are left out of
+  repeat-line identity: a repeat line holds them as `"stamp": {"first",
+  "step"}` and is extended only while they fit, so expanded it is exactly
+  the lines it replaced.
 
 ### Added
 
