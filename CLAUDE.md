@@ -228,6 +228,14 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `RuntimeConfig::register_loader`: `featherweight-component` runs WIT
   component artifacts (the core has no WIT knowledge); WASI is a shim
   above the ABI (`featherweight-wasi`), never a runtime dep
+- **Holds and the management store** (featherweight-runtime `hold.rs`,
+  `manage.rs`; spec 16 stage 2a): `Runtime::management_store` is a
+  `ManagementStore` (`instances` spawns; handles serve `paused` and
+  `blocks/<b>/{turn, step}`). Holds are counted per instance (management,
+  stop holds, steps); while held no ordinary turn starts, and a Block
+  called by its own instance's turn gets one serve turn (`turn(0)`), its
+  unanswered Request failing `conflict`. Writes from inside the instance
+  answer at once (`"pending"`)
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus
   `DetachedReader`/`DetachedWriter` (futures that don't borrow the store,
   for concurrent in-flight operations) and the erased `SharedReader`/
