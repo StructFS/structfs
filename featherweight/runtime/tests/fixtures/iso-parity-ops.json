@@ -226,5 +226,11 @@
 {"op":"settle","path":"iso/timers"},
 {"op":"write","path":"iso/timers/3","data":"null"},
 {"op":"read","path":"iso/server/requests/pending"},
-{"op":"read","path":"iso/timers"}
+{"op":"read","path":"iso/timers"},
+{"op":"write","path":"iso/watches","data":"{\"path\":\"iso/time/after/0\",\"tag\":\"fw\"}"},
+{"op":"settle","path":"iso/watches"},
+{"op":"read","path":"iso/watches"},
+{"op":"read","path":"iso/watches/5"},
+{"op":"write","path":"iso/watches/5","data":"null"},
+{"op":"read","path":"iso/server/requests/pending"}
 ]

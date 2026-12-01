@@ -2138,10 +2138,10 @@ mod tests {
                     callers.push(Box::pin(cell.enqueue("read", at, data)));
                     continue;
                 }
-                // Until every armed timer has fired — left the table and
-                // posted its event, under the table's lock — so what is
-                // sent next is queued after it, however late this thread
-                // wakes.
+                // Until everything armed at the listing (`timers`,
+                // `watches`) has fired — left its table and posted its
+                // event, under the table's lock — so what is sent next is
+                // queued after it, however late this thread wakes.
                 "settle" => {
                     let at = Path::parse(op["path"].as_str().unwrap()).unwrap();
                     let rel = at.strip_prefix(&path!("iso")).expect("an iso path");

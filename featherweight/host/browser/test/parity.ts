@@ -25,8 +25,9 @@ export const PARITY_PAYLOAD = '"x"';
 
 export interface ParityOp {
   /// `enqueue` sends the block a `read` request for `path` carrying
-  /// `data`; `settle` waits until every armed timer has fired (`iso/timers`
-  /// lists none) — a state, not a span of wall time, so a late wake cannot
+  /// `data`; `settle` waits until everything armed at the listing `path`
+  /// (`iso/timers`, `iso/watches`) has fired — the listing is empty — a
+  /// state, not a span of wall time, so a late wake cannot
   /// reorder what follows. Neither is a line of the fixture: they set up
   /// what the reads after them answer.
   op: "read" | "write" | "enqueue" | "settle";
@@ -39,7 +40,7 @@ const read = (path: string): ParityOp => ({ op: "read", path });
 const write = (path: string, data?: string): ParityOp =>
   data === undefined ? { op: "write", path } : { op: "write", path, data };
 const enqueue = (path: string, data: string): ParityOp => ({ op: "enqueue", path, data });
-const settle = (): ParityOp => ({ op: "settle", path: "iso/timers" });
+const settle = (listing = "iso/timers"): ParityOp => ({ op: "settle", path: listing });
 
 /// Floats both hosts must render exactly as serde_json does (spec 12):
 /// written through the boundary decoder, then read back.
@@ -290,6 +291,14 @@ export const PARITY_OPS: readonly ParityOp[] = [
   write("iso/timers/3", "null"),
   read("iso/server/requests/pending"),
   read("iso/timers"),
+  // A timed watch that fired is no longer listed or readable, and a
+  // cancel still withdraws its event.
+  write("iso/watches", '{"path":"iso/time/after/0","tag":"fw"}'),
+  settle("iso/watches"),
+  read("iso/watches"),
+  read("iso/watches/5"),
+  write("iso/watches/5", "null"),
+  read("iso/server/requests/pending"),
 ];
 
 /// Run `ops` against a fresh seeded surface behind this host's boundary
@@ -308,7 +317,8 @@ export function recordParity(ops: readonly ParityOp[]): RecordingStore {
       continue;
     }
     if (op === "settle") {
-      // Until every armed timer has fired (natively: posted its event).
+      // Until everything armed at the listing has fired (natively:
+      // posted its event).
       while (Object.keys(iso.read(path) as object).length > 0) sleepSync(1);
       continue;
     }

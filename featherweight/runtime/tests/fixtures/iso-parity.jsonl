@@ -222,3 +222,8 @@
 {"answer":{"wrote":"iso/timers/3"},"op":"write","path":"iso/timers/3","wrote":"95ad956a0f463cb7"}
 {"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/server/requests/pending"}
 {"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/timers"}
+{"answer":{"wrote":"iso/watches/5"},"op":"write","path":"iso/watches","wrote":"cd52929313f0340d"}
+{"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/watches"}
+{"answer":"absent","op":"read","path":"iso/watches/5"}
+{"answer":{"wrote":"iso/watches/5"},"op":"write","path":"iso/watches/5","wrote":"95ad956a0f463cb7"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/server/requests/pending"}

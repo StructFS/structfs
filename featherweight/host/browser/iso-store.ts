@@ -1135,7 +1135,10 @@ export class IsoStore implements HostStore {
     if (watch !== null) {
       const id = idOf(watch[1] ?? "");
       const armed = id === undefined ? undefined : this.watches.get(id);
-      if (armed === undefined) return undefined;
+      // Fired (a timed watch past its deadline): gone, as natively.
+      if (armed === undefined || (armed.deadline !== undefined && armed.deadline < sharedClock())) {
+        return undefined;
+      }
       const node = { path: armed.path, tag: armed.tag } as Record<string, unknown>;
       return (watch[2] === undefined ? node : node[watch[2]]) as StoreValue;
     }
@@ -1242,8 +1245,13 @@ export class IsoStore implements HostStore {
         return this.timerListing();
       case "iso/watches": {
         // Armed watches by value: each entry reads back beneath it.
+        // A timed watch past its deadline has fired (natively it left the
+        // table as it posted): unlisted, though a cancel still withdraws
+        // its event until the block reads it.
         const listing: Record<string, unknown> = {};
+        const now = sharedClock();
         for (const [id, armed] of this.watches) {
+          if (armed.deadline !== undefined && armed.deadline < now) continue;
           listing[String(id)] = { path: armed.path, tag: armed.tag };
         }
         return listing as StoreValue;

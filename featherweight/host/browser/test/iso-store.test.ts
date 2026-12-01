@@ -590,6 +590,22 @@ test("a cancel withdraws a routed watch's firing held behind an earlier timer", 
   assert.deepEqual(iso.read("iso/watches"), {});
 });
 
+test("a fired timed watch is unlisted, and a cancel still withdraws it, as natively", () => {
+  const iso = new IsoStore();
+  iso.write("iso/watches", { path: "iso/time/after/5", tag: "w" });
+  iso.write("iso/watches", { path: "iso/time/after/5", tag: "kept" });
+  assert.deepEqual(iso.read("iso/watches/0"), { path: "iso/time/after/5", tag: "w" });
+  sleepSync(15);
+  assert.deepEqual(iso.read("iso/watches"), {});
+  assert.equal(iso.read("iso/watches/0"), undefined);
+  assert.equal(iso.read("iso/watches/0/tag"), undefined);
+  iso.write("iso/watches/0", null);
+  // Only the uncancelled one's event comes.
+  assert.deepEqual(iso.read("iso/server/requests/pending"), [
+    { op: "ready", path: "iso/time/after/5", tag: "kept" },
+  ]);
+});
+
 test("a timer span past u64::MAX is refused", () => {
   const iso = new IsoStore();
   assert.throws(
