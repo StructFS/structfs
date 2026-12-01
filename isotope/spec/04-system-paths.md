@@ -76,6 +76,22 @@ The POSIX closure (`09-posix-closure.md`) specifies `env`, `self/args`,
 `console` is served to every Block; `read("/iso")` lists it where a
 console is attached (as it lists `proc` where it is granted).
 
+### Routing
+
+Refusal belongs at routing. A path beneath `/iso/` whose first component
+names no section the runtime serves the Block (`/iso/net/events` on a
+runtime with no `net` section) is refused with `no_route` (status `-1`;
+the error carries the whole path, e.g. `no route to iso/net/events`) for
+reads, writes and watches alike. It is never answered absent. Absent
+means "nothing yet" on a path a store serves (`console/rx/{max}` with no
+input waiting), so a Block probing for a capability can tell "not here"
+from "quiet". `proc` where it is not granted is refused the way an
+ungranted wiring is, as `permission_denied` (`forbidden`). The sections
+served are the ones `read("/iso")` lists, plus `console`, which is served
+to every Block. Beneath a served section, a path the section does not
+define keeps the store convention: a read is absent (`/iso/env/UNSET`,
+`/iso/time/never`), and a write is `permission_denied`.
+
 Every section listed by `read("/iso")` is itself readable as a map — none
 reads absent. Where reading a child has no effect, the listing holds the
 children's values, each equal to what reading beneath the section returns
@@ -97,8 +113,10 @@ when a read of `path` (made through the Block's own namespace) returns, a
 A target is watchable when its own `meta` descriptor says `blocking: true`
 and `consuming: false` (`iso/time/after/{ms}` here, and the `proc` waits
 where `proc` is granted; a wired store's readiness paths, by convention
-`ready` and `ready/{interest}`, through its meta lens); an unwired target
-is `forbidden` and anything else `invalid_argument`. Arming reserves one mailbox event
+`ready` and `ready/{interest}`, through its meta lens). A target is
+refused as its read would be: an unwired one (or an ungranted `proc`) is
+`forbidden`, one in an unserved `/iso/` section `no_route` (see
+*Routing*), and anything else unwatchable `invalid_argument`. Arming reserves one mailbox event
 (`unavailable` when the budget is exhausted). `write("/iso/watches/{id}",
 null)` cancels. Full semantics in spec 09, *Watches*.
 

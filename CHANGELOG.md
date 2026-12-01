@@ -42,6 +42,19 @@
   its leaf values through the new cascade at its path; writing a whole map
   would be opaque and hide the defaults beneath it.
 
+#### featherweight-runtime
+
+- **Unserved `iso/` sections are refused, not absent.** A read, write or
+  watch of a path beneath `iso/` whose section the runtime does not serve
+  (`iso/net/events`) now fails with `NoRoute` (`no_route`, status -1,
+  carrying the whole path), where reads used to answer absent. A guest
+  probing for a capability could not tell "unserved" from "nothing yet",
+  and spun. An ungranted `iso/proc` is refused with `PermissionDenied` for
+  reads and watches, as its writes already were. Beneath a served section,
+  absent keeps its meaning (`iso/env/UNSET`). The browser host's `/iso`
+  surface answers the same, and the shared parity fixture pins it (spec
+  04, *Routing*).
+
 ## Unreleased (0.5.0)
 
 0.5 is a breaking release guided by the

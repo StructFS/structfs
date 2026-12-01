@@ -63,7 +63,7 @@ test("log levels are debug, info, warn, error; nothing else is writable", () => 
   assert.deepEqual(logged, ["debug", "info", "warn", "error"]);
 });
 
-test("non-iso paths are unwired; unknown iso paths are absent", () => {
+test("non-iso paths are unwired; unserved iso sections are no_route", () => {
   const iso = new IsoStore();
   const message = "path is not wired into this namespace: secrets";
   assert.throws(() => iso.read("secrets"), refused(status.PERMISSION_DENIED, message));
@@ -72,8 +72,25 @@ test("non-iso paths are unwired; unknown iso paths are absent", () => {
     () => iso.read("isotope/x"),
     refused(status.PERMISSION_DENIED, "path is not wired into this namespace: isotope/x"),
   );
-  assert.equal(iso.read("iso/nonexistent"), undefined);
+  // A section this surface does not serve is refused, never absent —
+  // reads, writes and watches alike, as natively.
+  const noRoute = (path: string) => (error: unknown) =>
+    error instanceof StoreError &&
+    error.code === status.NOT_FOUND &&
+    error.detail.kind === "no_route" &&
+    error.detail.path === path;
+  for (const path of ["iso/nonexistent", "iso/net/events"]) {
+    assert.throws(() => iso.read(path), noRoute(path));
+    assert.throws(() => iso.write(path, 1), noRoute(path));
+    assert.throws(() => iso.write("iso/watches", { path, tag: "t" }), noRoute(path));
+  }
+  // Never granted here: proc is refused as an ungranted wiring is.
+  const ungranted = "spawn capability not granted to this block";
+  assert.throws(() => iso.read("iso/proc"), refused(status.PERMISSION_DENIED, ungranted));
+  assert.throws(() => iso.write("iso/proc", {}), refused(status.PERMISSION_DENIED, ungranted));
+  // Beneath a served section, absent keeps its meaning.
   assert.equal(iso.read("iso/time/never"), undefined);
+  assert.equal(iso.read("iso/env/UNSET"), undefined);
 });
 
 test("a time/after watch fires once, in deadline order, from the batch mailbox", () => {

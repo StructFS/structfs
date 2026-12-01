@@ -1485,11 +1485,12 @@ async fn the_polling_fixture_is_byte_reproducible_and_replays() {
 }
 
 /// The cycling block's reads: a start, 4201 operations cycling
-/// `iso/x`/`iso/y`/`iso/z`, an end — every one absent.
+/// `iso/env/x`/`iso/env/y`/`iso/env/z`, an end — unset variables, every
+/// one absent.
 fn cycling_reads() -> Vec<String> {
-    let mut reads = vec!["iso/start".to_string()];
-    reads.extend((0..4201).map(|i| format!("iso/{}", ["x", "y", "z"][i % 3])));
-    reads.push("iso/end".to_string());
+    let mut reads = vec!["iso/env/start".to_string()];
+    reads.extend((0..4201).map(|i| format!("iso/env/{}", ["x", "y", "z"][i % 3])));
+    reads.push("iso/env/end".to_string());
     reads
 }
 
@@ -2443,4 +2444,97 @@ async fn a_panicking_driver_leaves_the_simulated_schedule() {
             "seed {seed}: shutdown left work behind"
         );
     }
+}
+
+/// A guest declaring `application/json` that reads `at` once. It exits
+/// with the negated status the read returned (100 for absent) and, on
+/// failure, writes the failure payload to `iso/self/interface` (a codec
+/// diagnostic envelope is JSON; plain text fails to decode and is
+/// dropped). Memory: 1024 ret scratch, 1040 the write's ret, 1088 the
+/// manifest (36), 1136 "iso/self/interface" (18), 1200 `at`.
+fn json_reader_wat(at: &str) -> String {
+    format!(
+        r#"(module
+          (import "structfs" "read"
+            (func $read (param i32 i32 i32) (result i32)))
+          (import "structfs" "write"
+            (func $write (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 1)
+          (global $bump (mut i32) (i32.const 4096))
+          (func (export "block_alloc") (param $len i32) (result i32)
+            (local $ptr i32)
+            (local.set $ptr (global.get $bump))
+            (global.set $bump (i32.add (global.get $bump) (local.get $len)))
+            (local.get $ptr))
+          (data (i32.const 1088) "{{\22serialization\22:\22application/json\22}}")
+          (data (i32.const 1136) "iso/self/interface")
+          (data (i32.const 1200) "{at}")
+          (func (export "manifest") (param $ret i32) (result i32)
+            (i32.store (local.get $ret) (i32.const 1088))
+            (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 36))
+            (i32.const 0))
+          (func (export "run") (result i32)
+            (local $status i32)
+            (local.set $status
+              (call $read (i32.const 1200) (i32.const {len}) (i32.const 1024)))
+            (if (i32.eq (local.get $status) (i32.const 1))
+              (then (return (i32.const 100))))
+            (if (i32.lt_s (local.get $status) (i32.const 0))
+              (then
+                (drop (call $write (i32.const 1136) (i32.const 18)
+                  (i32.load (i32.const 1024)) (i32.load (i32.const 1028))
+                  (i32.const 1040)))))
+            (i32.sub (i32.const 0) (local.get $status))))"#,
+        len = at.len()
+    )
+}
+
+/// Run [`json_reader_wat`] on `at` as `json/reader` under `mode`.
+async fn run_json_reader(at: &str, mode: TranscriptMode) -> BlockView {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("reader.wasm"), json_reader_wat(at)).unwrap();
+    let runtime = Runtime::new(config().with_transcripts(mode));
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "json", "blocks": {"reader": "reader.wasm"}, "public": "reader"}"#,
+    )
+    .unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), dir.path())
+        .unwrap();
+    assembly.wait_public_terminal().await;
+    assembly.shutdown(Duration::from_secs(2)).await;
+    assembly.public_cell()
+}
+
+/// [`run_json_reader`] on `at`, recorded; the block and the transcript's
+/// line for the read of `at`, and the provider holding the transcript.
+async fn record_json_reader(at: &str) -> (BlockView, Value, Arc<TranscriptProvider>) {
+    let (_transcripts, provider) = shared_transcripts();
+    let cell = run_json_reader(at, TranscriptMode::Record(provider.clone())).await;
+    let line = featherweight_runtime::transcript::read_log(&provider("json/reader").unwrap())
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|line| line.get(&path!("path")) == Some(&Value::from(at)))
+        .expect("the read is transcribed");
+    (cell, line, provider)
+}
+
+/// Spec 04: an `iso/` path whose section the runtime does not serve is
+/// refused at routing — `no_route`, status -1 — never answered absent, so
+/// a guest probing `iso/net/events` cannot mistake "unserved" for
+/// "nothing yet". The transcript records the refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unserved_iso_section_is_refused_not_absent() {
+    let (cell, read, _provider) = record_json_reader("iso/net/events").await;
+    assert_eq!(cell.exit_code(), 1, "{:?}", cell.last_error());
+    assert_eq!(
+        read.get(&path!("answer/failed/kind")),
+        Some(&Value::from("no_route")),
+        "{read:?}"
+    );
+    assert_eq!(
+        read.get(&path!("answer/failed/path")),
+        Some(&Value::from("iso/net/events"))
+    );
 }

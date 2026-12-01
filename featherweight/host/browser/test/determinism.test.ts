@@ -49,11 +49,16 @@ test("seeded uuids carry the version and variant bits", () => {
   );
 });
 
-test("unknown iso paths are absent; non-iso paths are denied", () => {
+test("unserved iso sections are no_route; non-iso paths are denied", () => {
   const iso = new IsoStore();
-  // The parity rule both hosts pin: absent within the mounted iso
-  // surface, unwired-namespace denial outside it.
-  assert.equal(iso.read("iso/secrets"), undefined);
+  // The parity rule both hosts pin: no route to an unserved iso section,
+  // absent beneath a served one, unwired-namespace denial outside iso.
+  assert.throws(
+    () => iso.read("iso/secrets"),
+    (error: unknown) =>
+      error instanceof StoreError && error.code === status.NOT_FOUND && error.detail.kind === "no_route",
+  );
+  assert.equal(iso.read("iso/env/secrets"), undefined);
   assert.throws(
     () => iso.read("secrets"),
     (error: unknown) =>

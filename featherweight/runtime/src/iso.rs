@@ -6,7 +6,10 @@
 //! Every block's namespace mounts this surface at `iso/`. It is Isotope's
 //! syscall interface: identity, lifecycle, time, randomness, logging,
 //! stdio, the console, timers, watches, process control (when granted), and the
-//! server-protocol mailbox — all served as reads and writes.
+//! server-protocol mailbox — all served as reads and writes. A path whose
+//! section the surface does not serve (`iso/net/events`) is refused at
+//! routing (`NoRoute`; an ungranted `proc` is `PermissionDenied`), never
+//! answered absent: absent means "nothing yet" on a served path.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -552,6 +555,29 @@ impl IsoSurface {
         Value::Map(map)
     }
 
+    /// Refuse, at routing, a path beneath `iso/` (`rel`) whose section this
+    /// surface does not serve this block, for reads, writes and watches
+    /// alike: absent is "nothing yet" on a served path, so an unserved one
+    /// must not answer it (spec 04). An unknown section is `NoRoute`
+    /// (`no_route`, status -1), as for a path no store is mounted at; an
+    /// ungranted `proc` is `PermissionDenied`, as an ungranted wiring is.
+    fn route(&self, rel: &Path) -> Result<(), Error> {
+        let Some(section) = rel.iter().next() else {
+            return Ok(());
+        };
+        match section {
+            "proc" if self.proc.is_none() => Err(Error::permission_denied(
+                "spawn capability not granted to this block",
+            )),
+            // Served to every block, listed only where one is attached.
+            "proc" | "console" => Ok(()),
+            _ if SECTIONS.iter().any(|(name, _)| *name == section) => Ok(()),
+            _ => Err(Error::NoRoute {
+                path: path!("iso").join(rel),
+            }),
+        }
+    }
+
     /// `iso/console/tty`: `{tty, mode, rows?, cols?}` — the size only for a
     /// terminal.
     fn tty_node(&self) -> Value {
@@ -834,7 +860,7 @@ impl IsoSurface {
     /// meta lens").
     async fn check_watchable(&self, at: &Path) -> Result<(), Error> {
         match at.iter().next() {
-            Some("iso") => watchability(at, described(self.describe(&at.slice(1, at.len())))),
+            Some("iso") => self.check_iso_watchable(at),
             // The namespace root describes nothing.
             None => watchability(at, Described::Undescribed),
             Some(_) => watchability(at, self.routed(at)?.describe(at).await),
@@ -845,10 +871,18 @@ impl IsoSurface {
     /// or by the descriptor the prefix pinned — consulting no store.
     fn recheck_watchable(&self, at: &Path) -> Result<(), Error> {
         match at.iter().next() {
-            Some("iso") => watchability(at, described(self.describe(&at.slice(1, at.len())))),
+            Some("iso") => self.check_iso_watchable(at),
             None => watchability(at, Described::Undescribed),
             Some(_) => watchability(at, self.routed(at)?.pinned(at)),
         }
+    }
+
+    /// An `iso/` target: refused as its read would be where this surface
+    /// does not serve it ([`Self::route`]), else judged by its descriptor.
+    fn check_iso_watchable(&self, at: &Path) -> Result<(), Error> {
+        let rel = at.slice(1, at.len());
+        self.route(&rel)?;
+        watchability(at, described(self.describe(&rel)))
     }
 
     /// How to wait on a watchable target.
@@ -1195,11 +1229,10 @@ impl IsoSurface {
         if path.is_empty() {
             return Ok(Some(Record::parsed(self.directory())));
         }
-        // Process control (granted capability): delegate to the handle store.
-        if &path[0] == "proc" {
-            let Some(proc) = &self.proc else {
-                return Ok(None);
-            };
+        self.route(path)?;
+        // Process control (granted capability; `route` refused it
+        // ungranted): delegate to the handle store.
+        if let (Some("proc"), Some(proc)) = (path.iter().next(), &self.proc) {
             let rel = path.slice(1, path.len());
             return proc.clone().read_detached(&rel).await;
         }
@@ -1470,13 +1503,9 @@ impl IsoSurface {
 
     /// Serve a write. Proc writes may await; everything else is immediate.
     pub async fn write(&self, path: &Path, value: Value) -> Result<Path, Error> {
-        // Process control.
-        if !path.is_empty() && &path[0] == "proc" {
-            let Some(proc) = &self.proc else {
-                return Err(Error::permission_denied(
-                    "spawn capability not granted to this block",
-                ));
-            };
+        self.route(path)?;
+        // Process control (`route` refused it ungranted).
+        if let (Some("proc"), Some(proc)) = (path.iter().next(), &self.proc) {
             let rel = path.slice(1, path.len());
             let result = proc
                 .clone()
@@ -2437,7 +2466,6 @@ mod tests {
             ("iso/stdio/stdin", "its meta declares it consuming"),
             ("iso/time/now", "its meta does not declare it blocking"),
             ("iso/time/after/1/x", "the target declares no meta"),
-            ("iso/proc/outstanding/0/wait", "the target declares no meta"),
             ("iso", "the target declares no meta"),
         ] {
             let err = iso
@@ -2452,7 +2480,6 @@ mod tests {
         for value in [
             watch("iso/server/requests", "t"),
             watch("iso/stdio/stdin", "t"),
-            watch("iso/proc/outstanding/0/ready", "t"),
             watch("iso/time/after/soon", "t"),
             watch("iso/time/after/99999999999999999999999", "t"),
             watch("", "t"),
@@ -3177,12 +3204,61 @@ mod tests {
         }
     }
 
+    /// Ungranted, `proc` is refused as an ungranted wiring is — reads,
+    /// writes and watches alike — never answered absent.
     #[tokio::test]
-    async fn proc_absent_when_not_granted() {
+    async fn proc_is_refused_when_not_granted() {
         let (_cell, iso) = surface();
-        assert_eq!(read_value(&iso, &path!("proc")).await, None);
+        for at in ["proc", "proc/outstanding/0/wait"] {
+            let at = Path::parse(at).unwrap();
+            let err = iso.read(&at).await.unwrap_err();
+            assert!(matches!(err, Error::PermissionDenied { .. }), "{at}: {err}");
+        }
         let err = iso.write(&path!("proc"), Value::map()).await.unwrap_err();
         assert!(matches!(err, Error::PermissionDenied { .. }));
+        let err = iso
+            .write(&path!("watches"), watch("iso/proc/outstanding/0/wait", "w"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PermissionDenied { .. }), "{err}");
+    }
+
+    /// A section this surface does not serve is refused at routing —
+    /// `NoRoute`, naming the whole path — for reads, writes and watches,
+    /// so a guest can tell "unserved" from "nothing yet". Beneath a served
+    /// section, absent keeps its meaning.
+    #[tokio::test]
+    async fn unserved_sections_are_no_route() {
+        let (_cell, iso) = surface();
+        for at in ["net", "net/events", "nonexistent/a/b"] {
+            let rel = Path::parse(at).unwrap();
+            let full = path!("iso").join(&rel);
+            match iso.read(&rel).await.unwrap_err() {
+                Error::NoRoute { path } => assert_eq!(path, full),
+                other => panic!("read {at}: {other}"),
+            }
+            match iso.write(&rel, Value::from("x")).await.unwrap_err() {
+                Error::NoRoute { path } => assert_eq!(path, full),
+                other => panic!("write {at}: {other}"),
+            }
+            match iso
+                .write(&path!("watches"), watch(&full.to_string(), "w"))
+                .await
+                .unwrap_err()
+            {
+                Error::NoRoute { path } => assert_eq!(path, full),
+                other => panic!("watch {at}: {other}"),
+            }
+        }
+        // Served sections keep their answers: absent is "nothing yet".
+        assert_eq!(read_value(&iso, &path!("env/UNSET")).await, None);
+        assert_eq!(read_value(&iso, &path!("time/nonexistent")).await, None);
+        assert_eq!(read_value(&iso, &at("console/rx/8")).await, bytes(""));
+        let err = iso
+            .write(&path!("time/now"), Value::from("x"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::PermissionDenied { .. }), "{err}");
     }
 
     #[tokio::test]

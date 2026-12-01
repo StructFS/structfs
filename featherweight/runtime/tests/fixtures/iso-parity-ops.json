@@ -164,5 +164,11 @@
 {"op":"write","path":"iso/watches","data":"{\"path\":\"iso/console/tty/mode\"}"},
 {"op":"write","path":"iso/watches/2","data":"null"},
 {"op":"write","path":"iso/watches/3","data":"null"},
-{"op":"write","path":"iso/watches/4","data":"null"}
+{"op":"write","path":"iso/watches/4","data":"null"},
+{"op":"read","path":"iso/net/events"},
+{"op":"write","path":"iso/net/events"},
+{"op":"write","path":"iso/watches","data":"{\"path\":\"iso/net/events\",\"tag\":\"t\"}"},
+{"op":"read","path":"iso/proc"},
+{"op":"write","path":"iso/proc","data":"{}"},
+{"op":"write","path":"iso/watches","data":"{\"path\":\"iso/proc/outstanding/0/wait\",\"tag\":\"t\"}"}
 ]
