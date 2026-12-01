@@ -27,7 +27,7 @@ as natively (`operations(lines)` expands a transcript).
 
 | File | What |
 |------|------|
-| `structfs-host.ts` | The binding host: `instantiate(wasmBytes, store)` → `{manifest, run}`; validates guest paths (status -7) before any store sees them, as the native binding does; `canonicalText` (the canonical JSON rendering); malformed write payloads become `codec` failures delivered as the native diagnostic envelope |
+| `structfs-host.ts` | The binding host: `instantiate(wasmBytes, store, {memoryCeiling})` → `{manifest, run}`; `manifest()` admits the guest's declared `memory.max` against the ceiling (4 GiB by default) and its initial memory, a typed `resource_limit` otherwise (spec 11; a browser cannot cap growth, so this is admission only); a `block_alloc` answering 0 traps the call (`GuestContractError`); validates guest paths (status -7) before any store sees them, as the native binding does; `canonicalText` (the canonical JSON rendering); malformed write payloads become `codec` failures delivered as the native diagnostic envelope |
 | `errors.ts` | The typed error taxonomy (status, wire type, transcript label per kind), pinned to the native runtime's table by `test/fixtures/error-kinds.json` |
 | `hash.ts` | FNV-1a 64 and splitmix64 — the digest and entropy primitives both hosts share |
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. A section it does not serve (`iso/net/...`), or a path off a fixed-shape section's `meta` templates (`iso/console/stderr`), is refused at routing (`no_route`; `proc`, never granted here, `permission_denied`) for reads, writes and watches; an open section (`env`, `timers`, `watches`) answers absent for a name it does not hold; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |
@@ -84,13 +84,23 @@ as natively (`operations(lines)` expands a transcript).
   budgets, no fuel metering); and `meta` describes only the paths this
   host serves — the native lens minus `proc`, which this host never
   grants. Mailbox timers (`iso/timers`) arm, fire, list, cancel and
-  re-arm after a seek as natively. `server/cancelled/{token}`
+  re-arm after a seek as natively; a cancel withdraws a timer whose event
+  the block has not read yet. No event budget is kept, so an arm is never
+  `unavailable` (natively, past 256 pending events per block).
+  `server/cancelled/{token}`
   answers as natively (false while the request is queued or delivered and
   unanswered, true otherwise); `self/last_error` is served and absent, as
   this host records no last error.
 - `iso/server/requests/pending` drains the mailbox without parking, as
   natively: ready watches and whatever requests have arrived, never the
   shutdown (a null it takes is the next parked read's answer).
+- Mailbox order is native order. The page stamps each event it sends
+  (`channel.ts`, on the clock both threads share), and a timer or timed
+  watch that fell due before an event was sent is delivered ahead of it,
+  as natively, where it was queued when it fell due. Once the shutdown is
+  delivered, nothing armed fires and every later read answers null at
+  once, as natively, where nothing is delivered after shutdown is
+  requested.
 - `config` (`WorkerHost.start({config})`) is the block's configuration,
   read-only, as an assembly's `config` entry is natively.
 - `iso/console` (spec 09): see *The console* below.
@@ -104,12 +114,11 @@ as natively (`operations(lines)` expands a transcript).
   own `iso/meta` for `iso/`, the mount's `meta` lens (read and pinned,
   `meta-lens.ts`) beneath a mount; others are `invalid_argument` naming
   the reason, unmounted paths `permission_denied`. A network watch waits
-  on the network's thread and fires into the mailbox channel; a cancel that
-  comes first wins; a wait that fails delivers the spec 07 error map
-  (`{type, message, retryable}`) as natively. The mailbox delivers a
-  timed watch whose deadline has passed before any request, and otherwise
-  parks no longer than the next deadline. No event budget is kept, so an
-  arm is never `unavailable`. Console targets (`iso/console/ready`,
+  on the network's thread and fires into the mailbox channel; a cancel
+  wins until the block reads the event; a wait that fails delivers the
+  spec 07 error map (`{type, message, retryable}`) as natively. The
+  mailbox parks no longer than the next deadline. No event budget is
+  kept, so an arm is never `unavailable`. Console targets (`iso/console/ready`,
   `tx/ready`, `tty/size/changed/{rev}`) are judged before each mailbox
   park, and the page's console wakes the mailbox when one may be ready.
 - The network (spec 15): see *The network* below.

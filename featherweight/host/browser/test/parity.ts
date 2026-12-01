@@ -13,7 +13,7 @@
 // must reproduce the transcript byte for byte.
 
 import { SeededSources } from "../determinism.ts";
-import { IsoStore } from "../iso-store.ts";
+import { IsoStore, sleepSync } from "../iso-store.ts";
 import { encodeComponent } from "../namecode.ts";
 import { canonicalText, decodePayload } from "../structfs-host.ts";
 import { operations, RecordingStore } from "../transcript.ts";
@@ -24,15 +24,23 @@ export const PARITY_BLOCK = "parity/probe";
 export const PARITY_PAYLOAD = '"x"';
 
 export interface ParityOp {
-  op: "read" | "write";
+  /// `enqueue` sends the block a `read` request for `path` carrying
+  /// `data`; `settle` waits until everything armed at the listing `path`
+  /// (`iso/timers`, `iso/watches`) has fired — the listing is empty — a
+  /// state, not a span of wall time, so a late wake cannot
+  /// reorder what follows. Neither is a line of the fixture: they set up
+  /// what the reads after them answer.
+  op: "read" | "write" | "enqueue" | "settle";
   path: string;
-  /// The payload's JSON text, for writes.
+  /// The payload's JSON text, for writes and requests.
   data?: string;
 }
 
 const read = (path: string): ParityOp => ({ op: "read", path });
 const write = (path: string, data?: string): ParityOp =>
   data === undefined ? { op: "write", path } : { op: "write", path, data };
+const enqueue = (path: string, data: string): ParityOp => ({ op: "enqueue", path, data });
+const settle = (listing = "iso/timers"): ParityOp => ({ op: "settle", path: listing });
 
 /// Floats both hosts must render exactly as serde_json does (spec 12):
 /// written through the boundary decoder, then read back.
@@ -258,6 +266,39 @@ export const PARITY_OPS: readonly ParityOp[] = [
   read("iso/self/id/x"),
   read("iso/server/requests/pending/0"),
   write("iso/self/interface/x"),
+  // Mailbox order (spec 09): a request sent before a timer's deadline is
+  // delivered before it; one sent after, after it. A request is in flight
+  // until answered; any u64 is a token. (`kv/a` is sent at once, so
+  // before the deadline on both hosts; `kv/b` only once the timer has
+  // fired.)
+  write("iso/timers", '{"ms":100,"tag":"t"}'),
+  enqueue("kv/a", '"x"'),
+  settle(),
+  enqueue("kv/b", '"y"'),
+  read("iso/server/cancelled/0"),
+  read("iso/server/requests"),
+  read("iso/server/requests"),
+  read("iso/server/requests"),
+  write("iso/server/responses/0", '"done"'),
+  read("iso/server/cancelled/0"),
+  read("iso/server/cancelled/1"),
+  write("iso/server/responses/1", '"done"'),
+  read("iso/server/cancelled/18446744073709551615"),
+  read("iso/server/cancelled/18446744073709551616"),
+  // A cancel after its timer fell due withdraws the event.
+  write("iso/timers", '{"ms":0,"tag":"gone"}'),
+  settle(),
+  write("iso/timers/3", "null"),
+  read("iso/server/requests/pending"),
+  read("iso/timers"),
+  // A timed watch that fired is no longer listed or readable, and a
+  // cancel still withdraws its event.
+  write("iso/watches", '{"path":"iso/time/after/0","tag":"fw"}'),
+  settle("iso/watches"),
+  read("iso/watches"),
+  read("iso/watches/5"),
+  write("iso/watches/5", "null"),
+  read("iso/server/requests/pending"),
 ];
 
 /// Run `ops` against a fresh seeded surface behind this host's boundary
@@ -265,13 +306,22 @@ export const PARITY_OPS: readonly ParityOp[] = [
 /// error is recorded and passed over. A payload the decoder refuses never
 /// reaches the store; its refusal is recorded as the write's answer.
 export function recordParity(ops: readonly ParityOp[]): RecordingStore {
-  const recording = new RecordingStore(
-    new IsoStore({
-      sources: new SeededSources(PARITY_SEED, PARITY_BLOCK),
-      block: PARITY_BLOCK,
-    }),
-  );
+  const iso = new IsoStore({
+    sources: new SeededSources(PARITY_SEED, PARITY_BLOCK),
+    block: PARITY_BLOCK,
+  });
+  const recording = new RecordingStore(iso);
   for (const { op, path, data } of ops) {
+    if (op === "enqueue") {
+      iso.enqueue("read", path, decodePayload(new TextEncoder().encode(data ?? PARITY_PAYLOAD)));
+      continue;
+    }
+    if (op === "settle") {
+      // Until everything armed at the listing has fired (natively:
+      // posted its event).
+      while (Object.keys(iso.read(path) as object).length > 0) sleepSync(1);
+      continue;
+    }
     try {
       if (op === "read") {
         recording.read(path);

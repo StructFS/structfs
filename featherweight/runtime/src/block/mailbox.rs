@@ -132,6 +132,17 @@ pub(super) struct ResponseDelivery {
 pub(super) struct QueuedEvent {
     pub(super) event: BlockEvent,
     _charge: Option<crate::admission::CallCharge>,
+    /// The timer or watch that posted it, so a cancel that comes after it
+    /// fired can still withdraw it.
+    origin: Option<EventOrigin>,
+}
+
+/// Which armed timer or watch (`iso/timers/{id}`, `iso/watches/{id}`)
+/// posted a queued event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EventOrigin {
+    Timer(u64),
+    Watch(u64),
 }
 
 impl BlockCell {
@@ -183,6 +194,7 @@ impl BlockCell {
                     token,
                 }),
                 _charge: None,
+                origin: None,
             });
         }
         self.gate.notify();
@@ -248,6 +260,17 @@ impl BlockCell {
         event: BlockEvent,
         charge: crate::admission::CallCharge,
     ) -> Result<(), Error> {
+        self.deliver_event_from(event, charge, None)
+    }
+
+    /// [`Self::deliver_event`] for the timer or watch `origin`, which
+    /// [`Self::withdraw`] can take back while it is still queued.
+    pub(crate) fn deliver_event_from(
+        &self,
+        event: BlockEvent,
+        charge: crate::admission::CallCharge,
+        origin: Option<EventOrigin>,
+    ) -> Result<(), Error> {
         let mut cell = self.lock();
         if cell.state.is_terminal() || cell.shutdown.requested {
             return Err(Error::cancelled("event target stopped"));
@@ -255,6 +278,7 @@ impl BlockCell {
         cell.queue.push_back(QueuedEvent {
             event,
             _charge: Some(charge),
+            origin,
         });
         drop(cell);
         self.gate.notify();
@@ -262,6 +286,24 @@ impl BlockCell {
             turnstile.wake_mailbox(key);
         }
         Ok(())
+    }
+
+    /// Take back the event `origin` posted, if the block has not read it
+    /// yet (its reservation is refunded): a cancel that comes after its
+    /// timer or watch fired still wins.
+    pub(crate) fn withdraw(&self, origin: EventOrigin) -> bool {
+        let mut cell = self.lock();
+        match cell
+            .queue
+            .iter()
+            .position(|queued| queued.origin == Some(origin))
+        {
+            Some(at) => {
+                cell.queue.remove(at);
+                true
+            }
+            None => false,
+        }
     }
 
     #[cfg(test)]

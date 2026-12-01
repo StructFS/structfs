@@ -450,6 +450,8 @@ export class ResumeView implements NetView {
   }
 
   write(path: string, value: StoreValue): string {
+    const refused = unserved(path === "" ? [] : path.split("/"));
+    if (refused !== undefined) throw refused;
     const opened: Kind | undefined =
       path === "tcp/listen" ? "listener" : path === "tcp/connect" ? "conn" : path === "udp/bind" ? "socket" : undefined;
     if (opened !== undefined) {

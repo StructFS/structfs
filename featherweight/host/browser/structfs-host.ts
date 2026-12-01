@@ -365,6 +365,8 @@ interface GuestExports {
 export interface GuestManifest {
   name?: string;
   serialization?: string;
+  /// The declared linear memory (spec 11, *Declared memory*).
+  memory?: unknown;
   [key: string]: unknown;
 }
 
@@ -377,6 +379,66 @@ export interface Guest {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/// The default memory ceiling (spec 11, *Declared memory*): 4 GiB, the
+/// whole wasm32 address space.
+export const DEFAULT_MEMORY_CEILING = 4 * 1024 * 1024 * 1024;
+
+export interface InstantiateOptions {
+  /// The most linear memory a guest's manifest may declare
+  /// (`memory.max`); a need above it is refused when the manifest is read.
+  memoryCeiling?: number;
+}
+
+/// A wasm `i32` address or length, as the unsigned `u32` spec 11 reads.
+export function unsigned(value: number): number {
+  return value >>> 0;
+}
+
+/// A guest broke the binding's contract (spec 11): the host traps the
+/// call — it propagates out of the import — rather than answer it.
+export class GuestContractError extends Error {}
+
+/// The linear memory a manifest declares (`memory.max`, bytes), checked
+/// against `ceiling` and the guest's current (initial) memory as the
+/// native host checks it: a typed `resource_limit` naming both numbers
+/// when it does not fit. A browser cannot cap a guest-defined memory's
+/// growth, so this is admission only.
+export function admitDeclaredMemory(
+  manifest: GuestManifest,
+  ceiling: number,
+  initialBytes: number,
+): number | undefined {
+  const memory = manifest.memory;
+  if (memory === undefined) {
+    return undefined;
+  }
+  if (memory === null || typeof memory !== "object" || Array.isArray(memory)) {
+    throw new Error("manifest error: `memory` must be an object");
+  }
+  const max = (memory as { max?: unknown }).max;
+  if (max === undefined) {
+    return undefined;
+  }
+  if (typeof max !== "number" || !Number.isSafeInteger(max) || max <= 0) {
+    throw new Error(
+      `manifest error: \`memory.max\` must be a positive integer of bytes, not ${JSON.stringify(max)}`,
+    );
+  }
+  if (max > ceiling) {
+    throw new StoreError(
+      status.RESOURCE_LIMIT,
+      `the block declares ${max} bytes of linear memory; the ceiling is ${ceiling} bytes`,
+    );
+  }
+  if (initialBytes > max) {
+    throw new StoreError(
+      status.RESOURCE_LIMIT,
+      `the block's initial linear memory is ${initialBytes} bytes; it is admitted ${max} bytes`,
+    );
+  }
+  return max;
+}
+
 /// Instantiate a core-binding guest over a store.
 ///
 /// Both calls are synchronous, as the ABI is; a store whose mailbox
@@ -385,28 +447,46 @@ const decoder = new TextDecoder();
 export async function instantiate(
   wasmBytes: BufferSource,
   store: HostStore,
+  options: InstantiateOptions = {},
 ): Promise<Guest> {
+  const memoryCeiling = options.memoryCeiling ?? DEFAULT_MEMORY_CEILING;
   let exports: GuestExports;
 
   // Views into guest memory are never cached: block_alloc may grow the
   // memory, detaching earlier ArrayBuffers.
+  // Every pointer and length crossing the binding is a u32 (spec 11); JS
+  // receives an i32 at or above 2 GiB as a negative number.
   const guestBytes = (ptr: number, len: number): Uint8Array =>
-    new Uint8Array(exports.memory.buffer, ptr, len).slice();
+    new Uint8Array(exports.memory.buffer, unsigned(ptr), unsigned(len)).slice();
+
+  // block_alloc, as an unsigned address (an i32 above 2 GiB is negative
+  // in JS); 0 is a guest-contract violation (spec 11): trap, never write
+  // through it.
+  const alloc = (len: number): number => {
+    const ptr = unsigned(exports.block_alloc(len));
+    if (ptr === 0) {
+      throw new GuestContractError(`guest block_alloc returned 0 for ${len} bytes`);
+    }
+    return ptr;
+  };
 
   // Deliver a payload per the binding: allocate via block_alloc, copy,
   // fill the ret record ({ptr, len}, little-endian u32s).
   const deliver = (retPtr: number, bytes: Uint8Array): void => {
     let ptr = 0;
     if (bytes.length > 0) {
-      ptr = exports.block_alloc(bytes.length);
+      ptr = alloc(bytes.length);
       new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
     }
     const view = new DataView(exports.memory.buffer);
-    view.setUint32(retPtr, ptr, true);
-    view.setUint32(retPtr + 4, bytes.length, true);
+    view.setUint32(unsigned(retPtr), ptr, true);
+    view.setUint32(unsigned(retPtr) + 4, bytes.length, true);
   };
 
   const fail = (retPtr: number, error: unknown): number => {
+    if (error instanceof GuestContractError) {
+      throw error;
+    }
     deliver(retPtr, failurePayload(error));
     return error instanceof StoreError ? error.code : status.OTHER;
   };
@@ -462,9 +542,13 @@ export async function instantiate(
   const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
   exports = instance.exports as unknown as GuestExports;
 
-  /// Retrieve the guest's manifest (spec 01), parsed.
+  // The guest's memory before it runs: its initial size.
+  const initialBytes = exports.memory.buffer.byteLength;
+
+  /// Retrieve the guest's manifest (spec 01), parsed, and admit the
+  /// memory it declares against this host's ceiling (spec 11).
   const manifest = (): GuestManifest => {
-    const retPtr = exports.block_alloc(8);
+    const retPtr = alloc(8);
     const code = exports.manifest(retPtr);
     if (code !== status.OK) {
       throw new Error(`guest manifest returned status ${code}`);
@@ -473,6 +557,7 @@ export async function instantiate(
     const ptr = view.getUint32(retPtr, true);
     const len = view.getUint32(retPtr + 4, true);
     const parsed = JSON.parse(decoder.decode(guestBytes(ptr, len))) as GuestManifest;
+    admitDeclaredMemory(parsed, memoryCeiling, initialBytes);
     tagged = parsed.serialization === VALUE_JSON;
     return parsed;
   };

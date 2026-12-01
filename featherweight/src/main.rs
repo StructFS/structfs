@@ -83,7 +83,8 @@ struct Cli {
     /// (blocks read `iso/shutdown/requested` true) and `fw` exits with the
     /// public block's code; once SECS have passed the assembly is stopped
     /// forcibly and `fw` dies of the signal. Repeating the signal never
-    /// escalates; SIGQUIT exits at once.
+    /// escalates; SIGQUIT exits at once. Unix only; a value too large to
+    /// reach means no deadline.
     #[arg(long, value_name = "SECS", default_value_t = 10, global = true)]
     stop_timeout: u64,
 }
@@ -224,15 +225,44 @@ fn exit_of_signal(signal: i32) -> ! {
 /// itself.
 const UNSIGNALLED_SHUTDOWN: Duration = Duration::from_secs(5);
 
+/// The least time the rest of the assembly gets to shut down once the
+/// public block ended within a signalled stop, even at the deadline — so
+/// a block's clean end is not reported unclean only for lack of time. It
+/// stays well inside the watchdog's grace past the deadline.
+const MIN_REST_SHUTDOWN: Duration = Duration::from_secs(1);
+
+/// Test hook (`tests/signals.rs`): with `FW_TEST_STALL_FORCED_STOP` set,
+/// the run never exits after a forced stop, as a run stuck past the
+/// deadline would not — so the watchdog is what ends the process.
+fn stall_forced_stop_for_tests() {
+    if std::env::var_os("FW_TEST_STALL_FORCED_STOP").is_some() {
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+/// Write a diagnostic to stderr, never panicking: a closed pipe or a
+/// vanished terminal (EPIPE, EIO) must not take down the thread that
+/// writes it — least of all the signal thread.
+fn log(line: impl std::fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
 /// A graceful stop a signal asked for: the signal, and the deadline past
-/// which the assembly is stopped forcibly.
+/// which the assembly is stopped forcibly (`None`: a stop timeout too
+/// large to reach, so never).
 #[derive(Clone, Copy, Debug)]
 struct Stopping {
     signal: i32,
-    deadline: std::time::Instant,
+    deadline: Option<std::time::Instant>,
 }
 
-/// What the signal thread and the run share about stopping.
+/// What the signal thread and the run share about stopping. Without unix
+/// signals (`exit_on_signals` does nothing) no stop ever begins, so the
+/// fields are only written there.
+#[cfg_attr(not(unix), allow(dead_code))]
 struct StopControl {
     /// While a run can be stopped gracefully: its stop timeout, and where
     /// to tell it the stop has begun.
@@ -240,6 +270,10 @@ struct StopControl {
     /// The stop under way, once the first stopping signal arrived.
     stopping: Option<Stopping>,
 }
+
+/// Set once the run has finished and `fw` is on its way out with the
+/// run's own outcome: the watchdog then stands down.
+static RUN_FINISHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static STOP: std::sync::Mutex<StopControl> = std::sync::Mutex::new(StopControl {
     armed: None,
@@ -277,13 +311,19 @@ enum StopStep {
 fn begin_stop(signal: i32) -> StopStep {
     let mut control = stop_control();
     if let Some(stopping) = control.stopping {
-        let left = stopping
-            .deadline
-            .saturating_duration_since(std::time::Instant::now());
+        let left = match stopping.deadline {
+            Some(deadline) => format!(
+                "{} s left",
+                deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .as_secs_f64()
+                    .ceil()
+            ),
+            None => "no deadline".to_string(),
+        };
         return StopStep::Repeated(format!(
-            "fw: {}: already stopping, {} s left (SIGQUIT exits now)",
+            "fw: {}: already stopping, {left} (SIGQUIT exits now)",
             signal_name(signal),
-            left.as_secs_f64().ceil()
         ));
     }
     let Some((timeout, sender)) = control.armed.as_ref() else {
@@ -291,7 +331,8 @@ fn begin_stop(signal: i32) -> StopStep {
     };
     let stopping = Stopping {
         signal,
-        deadline: std::time::Instant::now() + *timeout,
+        // A timeout past what an Instant can hold never expires.
+        deadline: std::time::Instant::now().checked_add(*timeout),
     };
     let line = format!(
         "fw: {}: stopping, {} s to stop gracefully (SIGQUIT exits now)",
@@ -303,12 +344,22 @@ fn begin_stop(signal: i32) -> StopStep {
     StopStep::Began(line)
 }
 
-/// Log a line from the signal thread after the blocks' output written so
-/// far (waiting at most a second), not in the middle of it.
+/// The signal thread's log lines: written by a thread of their own after
+/// the blocks' output so far (waiting at most a second), not in the
+/// middle of it — so the signal thread never waits on output, and a
+/// SIGQUIT is served at once.
 #[cfg(unix)]
-fn log_after_output(line: &str) {
-    featherweight_runtime::console::flush_host_output(Duration::from_secs(1));
-    eprintln!("{line}");
+fn signal_logger() -> std::sync::mpsc::Sender<String> {
+    let (sender, lines) = std::sync::mpsc::channel::<String>();
+    let _ = std::thread::Builder::new()
+        .name("fw-signal-log".into())
+        .spawn(move || {
+            for line in lines {
+                featherweight_runtime::console::flush_host_output(Duration::from_secs(1));
+                log(line);
+            }
+        });
+    sender
 }
 
 /// Blocks' standard output and error are written by a thread of their
@@ -407,38 +458,54 @@ fn exit_on_signals() {
             signal_hook::consts::SIGQUIT as usize,
         );
     }
+    let logger = signal_logger();
     let _ = std::thread::Builder::new()
         .name("fw-signals".into())
         .spawn(move || {
             for signal in signals.forever() {
-                if signal == signal_hook::consts::SIGQUIT {
-                    die_now(signal);
-                }
-                match begin_stop(signal) {
-                    StopStep::Unarmed => die_now(signal),
-                    StopStep::Began(line) => {
-                        watch_forced_stop();
-                        log_after_output(&line);
+                // Nothing here may end the thread: an unforeseen panic in
+                // one signal's handling leaves the next one served.
+                let _ = std::panic::catch_unwind(|| {
+                    if signal == signal_hook::consts::SIGQUIT {
+                        die_now(signal);
                     }
-                    StopStep::Repeated(line) => log_after_output(&line),
-                }
+                    match begin_stop(signal) {
+                        StopStep::Unarmed => die_now(signal),
+                        StopStep::Began(line) => {
+                            watch_forced_stop();
+                            line
+                        }
+                        StopStep::Repeated(line) => line,
+                    }
+                })
+                .map(|line| logger.send(line));
             }
         });
 }
 
 /// The run stops the assembly forcibly at the stop's deadline and exits;
-/// should it not, end the process [`FORCED_STOP_GRACE`] later.
+/// should it not, end the process [`FORCED_STOP_GRACE`] later — unless
+/// the run has finished by then, exiting with its own outcome. No
+/// deadline, no watchdog.
 #[cfg(unix)]
 fn watch_forced_stop() {
-    let Some(stopping) = stop_control().stopping else {
+    let Some(Stopping {
+        signal,
+        deadline: Some(deadline),
+    }) = stop_control().stopping
+    else {
+        return;
+    };
+    let Some(end) = deadline.checked_add(FORCED_STOP_GRACE) else {
         return;
     };
     let _ = std::thread::Builder::new()
         .name("fw-stop-watchdog".into())
         .spawn(move || {
-            let end = stopping.deadline + FORCED_STOP_GRACE;
             std::thread::sleep(end.saturating_duration_since(std::time::Instant::now()));
-            die_now(stopping.signal);
+            if !RUN_FINISHED.load(std::sync::atomic::Ordering::SeqCst) {
+                die_now(signal);
+            }
         });
 }
 
@@ -504,7 +571,7 @@ fn quit_received() -> Option<i32> {
 fn usage_error(message: impl std::fmt::Display) -> ! {
     flush_output();
     featherweight_runtime::restore_host_terminal();
-    eprintln!("fw: {message}");
+    log(format_args!("fw: {message}"));
     exit(2);
 }
 
@@ -512,7 +579,7 @@ fn usage_error(message: impl std::fmt::Display) -> ! {
 fn failure(message: impl std::fmt::Display) -> ! {
     flush_output();
     featherweight_runtime::restore_host_terminal();
-    eprintln!("fw: {message}");
+    log(format_args!("fw: {message}"));
     exit(1);
 }
 
@@ -814,30 +881,40 @@ fn main() {
         // Graceful until the deadline: every block is asked to stop, and
         // the public block has until then to end.
         assembly.request_shutdown();
-        let deadline = tokio::time::Instant::from_std(stopping.deadline);
+        let Some(deadline) = stopping.deadline.map(tokio::time::Instant::from_std) else {
+            // No deadline: the public block ends when it ends.
+            assembly.wait_public_terminal().await;
+            let report = assembly.shutdown(UNSIGNALLED_SHUTDOWN).await;
+            return (assembly, report, None, UNSIGNALLED_SHUTDOWN);
+        };
         let ended = tokio::time::timeout_at(deadline, assembly.wait_public_terminal())
             .await
             .is_ok();
-        // What is left shares the deadline; past it, the stop is forced.
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if !ended {
+            // Past the deadline: the stop is forced at once.
+            let report = assembly.shutdown(Duration::ZERO).await;
+            return (assembly, report, Some(stopping), Duration::ZERO);
+        }
+        // What is left shares the deadline, but has at least a little
+        // time: a public block that ended just in time keeps its code.
+        let left = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .max(MIN_REST_SHUTDOWN);
         let report = assembly.shutdown(left).await;
-        let forced = (!ended).then_some(stopping);
-        (
-            assembly,
-            report,
-            forced,
-            Duration::from_secs(cli.stop_timeout),
-        )
+        (assembly, report, None, left)
     });
 
     if let Some(stopping) = forced {
         flush_output();
-        eprintln!(
+        log(format_args!(
             "fw: assembly '{}' did not stop within {} s: stopped forcibly",
             assembly.name, cli.stop_timeout
-        );
+        ));
+        stall_forced_stop_for_tests();
         exit_of_signal(stopping.signal);
     }
+    // The run's own outcome decides the exit from here: no watchdog.
+    RUN_FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
     let public = assembly.public_cell();
     if public.state() == featherweight_runtime::BlockState::Failed {
         failure(format!(
@@ -855,14 +932,14 @@ fn main() {
             .filter(|provider| !provider.is_quiescent())
             .count();
         flush_output();
-        eprintln!(
+        log(format_args!(
             "fw: assembly '{}' did not shut down cleanly: {} block(s) unjoined, \
-             {} provider(s) still busy after {}s",
+             {} provider(s) still busy after {:.1}s",
             assembly.name,
             report.remaining.len(),
             providers,
-            waited.as_secs()
-        );
+            waited.as_secs_f64()
+        ));
     }
     // The public block's exit code is the process's (spec 05: what it
     // declared at iso/shutdown/complete, or its run's return). A code

@@ -19,9 +19,8 @@ use crate::fabric::{EphemeralPorts, PortLease};
 use crate::observe::{Observation, Observe, WeakObservation};
 use crate::schema::{
     action_read, bytes_of, check_option, count, handle_of, is_local_host, map, merge_policy,
-    parse_ip, policy_write, ready_is_empty, ready_value, resolved, template_of, unserved,
-    AddressClass, BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready,
-    SendRequest, WILDCARD,
+    parse_ip, policy_write, ready_is_empty, ready_value, resolved, unserved, AddressClass,
+    BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready, SendRequest, WILDCARD,
 };
 use crate::util::{any, first, poll_once, yield_now, Held, Pinned};
 
@@ -2263,10 +2262,8 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             (Slot::Failed(_), ["tx" | "shutdown" | "options", ..]) => {
                 Err(Error::conflict("connection failed"))
             }
-            _ => Err(match template_of(&path) {
-                Some(_) => Error::permission_denied(format!("{path} is not writable")),
-                None => Error::not_found(path),
-            }),
+            // Served (the write passed `unserved`): read-only.
+            _ => Err(Error::permission_denied(format!("{path} is not writable"))),
         }
     }
 
@@ -2408,7 +2405,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
     }
 
     async fn write(&self, path: Path, value: Value) -> Result<Path, Error> {
-        if let Some(refused) = policy_write(&path) {
+        if let Some(refused) = unserved(&path).or_else(|| policy_write(&path)) {
             return Err(refused);
         }
         let parts: Vec<&str> = path.iter().collect();

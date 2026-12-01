@@ -29,7 +29,9 @@ pub enum GrowthFailure {
 pub struct ExecutionPolicy {
     /// Wasmtime fuel for the run; `None` is unbounded (still counted).
     pub fuel: Option<u64>,
-    /// Linear-memory ceiling in bytes; `None` uses the engine ceiling.
+    /// Linear-memory ceiling in bytes, within the engine's: a declared
+    /// need above it is refused, and an undeclared block's grant is capped
+    /// at it (never raised). `None` uses the engine's budget.
     pub memory_bytes: Option<usize>,
     /// Absolute deadline for admission and execution.
     pub deadline: Option<tokio::time::Instant>,

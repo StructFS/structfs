@@ -125,11 +125,12 @@ be visible.
 | 0.5.0 | 0.6.0 |
 | --- | --- |
 | A `Policy` link matched only its exact written name | Matched by `host_key` (`DB.:5432` reaches the link `db`); linking a name replaces any equal link |
-| A policy-held connection answered `Failed` (or parked while resolving) on any path beneath `ready` | Only `ready/{read,write,both}` are served; other paths read as absent |
+| A policy-held connection answered `Failed` (or parked while resolving) on any path beneath `ready` | Only `ready/{read,write,both}` are served; other paths beneath `ready` are `InvalidArgument` |
 | An option write to a failed connection | `Conflict` |
 | All of `3ff0::/12` classed as documentation | Only `3fff::/20`; wildcard and name rules admit the rest as global |
 | A `{name}` template component never matched a descriptor field name | It does, except where it ends the template (`resolve/type/ready` is watchable) |
-| A read whose path matches no template (`tcp/ready/wait/100`, `tcp/conns/3/rx`) was absent | `InvalidArgument` (`structfs_net::unserved`); check `meta` for what a provider serves |
+| A read of a path outside the profile (`tcp/ready/wait/100`, `tcp/conns/3/rx`, `tcp/ready/waits`, `tcp/listeners/3/accpet`) was absent | `InvalidArgument` (`structfs_net::unserved`); `meta` lists every template, and a path beneath a node no template covers (`tcp/conns/3/state`) still reads inside its value |
+| A write of a path outside the profile was `NotFound` | `InvalidArgument`, as a read; `NotFound` stays for a write beneath an unknown handle, and a write to a node's field is `PermissionDenied` |
 | A connection whose end of file had been read stayed on `tcp/ready` while it had read interest | It leaves the lens once `rx` answers empty; `ready/read` still answers |
 
 Policies that relied on two links differing only in case or a trailing dot
@@ -183,7 +184,7 @@ to a new file `logs`. Rename such files or directories.
 | Two blocks whose keys map to one transcript file (`a b` and `a_b`; `Web` and `web`) shared it | `Conflict` naming both blocks |
 | `--allow-connect` accepted IPv4-embedding IPv6 loopback networks (`[::ffff:127.0.0.0/104]:*` and NAT64, compatible, 6to4 spellings) | Refused, like `127.0.0.0/8` |
 | SIGTERM, SIGINT or SIGHUP killed `fw` at once | A graceful assembly shutdown (`iso/shutdown/requested`); repeats never escalate; `--stop-timeout SECS` (default 10) forces it; SIGQUIT still exits at once |
-| A `stdio/stdin` read or `console/ready` waited on input through a shutdown request; `console/rx/{max}` answered absent | Once shutdown is requested they answer EOF (`rx` empty) when nothing is queued |
+| A `stdio/stdin` read or `console/ready` waited on input through a shutdown request; `console/rx/{max}` answered absent | Once a graceful shutdown is requested, what is queued is still read (a partial line as a last line), then they answer EOF (`rx` empty) for good; an immediate one still fails them as `cancelled` |
 | `fw run`'s public block with no `stdio` got `null` | `host`; say `"stdio": "null"` to keep it silent |
 
 Drop the network flags from replay command lines, give blocks keys that

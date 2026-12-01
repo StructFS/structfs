@@ -180,9 +180,10 @@ test("the channel frames answers; watches fire once, unless cancelled", async ()
   assert.deepEqual(await answer(), { ok: "tcp/listeners/0", seq: 1 });
   server.handle({ type: "net", seq: 2, op: "read", path: "tcp/listeners/9" });
   assert.deepEqual(await answer(), { absent: true, seq: 2 });
-  server.handle({ type: "net", seq: 3, op: "write", path: "nope", data: '["structfs-value",1,["null"]]' });
+  // A write beneath an unknown handle is a typed not-found.
+  server.handle({ type: "net", seq: 3, op: "write", path: "tcp/conns/9/tx", data: '["structfs-value",1,["string","x"]]' });
   assert.deepEqual(await answer(), {
-    error: { code: status.NOT_FOUND, detail: { kind: "not_found", path: "nope" }, message: "" },
+    error: { code: status.NOT_FOUND, detail: { kind: "not_found", path: "tcp/conns/9/tx" }, message: "" },
     seq: 3,
   });
 

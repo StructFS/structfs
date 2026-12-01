@@ -929,3 +929,44 @@ async fn seek_to_a_unit_lands_exactly() {
     let error = cell.last_error().unwrap();
     assert!(error.contains("cannot seek to stamp 12001"), "{error}");
 }
+
+/// Spec 16, *Declared metering*: a run's fuel limit is each turn's
+/// backstop, refilled per turn, while the meter counts the whole run; a
+/// turn that exhausts it traps `resource_limit`.
+#[tokio::test(flavor = "multi_thread")]
+async fn fuel_is_a_per_turn_backstop() {
+    let dir = tempfile::tempdir().unwrap();
+    // Above any one turn's cost, below the run's.
+    let backstop = 200_000;
+    let runtime = runtime_with(
+        config().with_metering(featherweight_runtime::Metering::with_fuel(backstop)),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(
+        &runtime,
+        dir.path(),
+        &counter_wat(),
+        &["12000"],
+    ))
+    .await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let consumed = cell.usage().wasm_fuel_consumed.unwrap();
+    assert!(consumed > backstop, "{consumed} counts the whole run");
+
+    // A turn of 1000 ticks costs more than 20,000 fuel (instantiating
+    // does not).
+    let runtime = runtime_with(
+        config().with_metering(featherweight_runtime::Metering::with_fuel(20_000)),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(
+        &runtime,
+        dir.path(),
+        &counter_wat(),
+        &["12000"],
+    ))
+    .await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let error = cell.last_error().unwrap();
+    assert!(error.contains("the turn exceeded its backstop"), "{error}");
+}

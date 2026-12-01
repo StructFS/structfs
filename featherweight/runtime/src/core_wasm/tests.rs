@@ -18,7 +18,8 @@ const ECHO_GUEST: &str = r#"
       (func (export "block_alloc") (param $len i32) (result i32)
         (local $ptr i32)
         (local.set $ptr (global.get $bump))
-        (global.set $bump (i32.add (global.get $bump) (local.get $len)))
+        (global.set $bump (i32.and (i32.add (i32.add (global.get $bump) (local.get $len))
+                                            (i32.const 7)) (i32.const -8)))
         (local.get $ptr))
       (data (i32.const 1040) "input")
       (data (i32.const 1056) "missing")
@@ -62,7 +63,8 @@ const STATUS_GUEST: &str = r#"
       (func (export "block_alloc") (param $len i32) (result i32)
         (local $ptr i32)
         (local.set $ptr (global.get $bump))
-        (global.set $bump (i32.add (global.get $bump) (local.get $len)))
+        (global.set $bump (i32.and (i32.add (i32.add (global.get $bump) (local.get $len))
+                                            (i32.const 7)) (i32.const -8)))
         (local.get $ptr))
       (data (i32.const 1040) "secret")
       (data (i32.const 1088) "{\"serialization\":\"application/json\"}")
@@ -517,14 +519,82 @@ async fn a_declared_need_above_64_mib_starts() {
     assert_eq!(outcome.result.unwrap(), 0);
     assert_eq!(outcome.usage.linear_memory_limit_bytes, Some(128 << 20));
 
-    let undeclared = Arc::new(
-        engine
-            .prepare(large_guest(r#"{"serialization":"application/json"}"#))
-            .await
-            .unwrap(),
+    // Undeclared, it gets 64 MiB, below its initial 81 MiB: refused at
+    // preparation, typed, naming both numbers.
+    let err = engine
+        .prepare(large_guest(r#"{"serialization":"application/json"}"#))
+        .await
+        .unwrap_err();
+    assert!(resource_limit(&err), "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains(&(1296usize * 65536).to_string()),
+        "{message}"
     );
-    assert_eq!(undeclared.declared_memory(), None);
-    let outcome = undeclared
+    assert!(
+        message.contains(&adapter::DEFAULT_MEMORY_LIMIT.to_string()),
+        "{message}"
+    );
+}
+
+/// An initial memory above the declared need is refused at preparation,
+/// typed, naming both numbers — not at instantiation as an engine error.
+#[tokio::test]
+async fn an_initial_memory_above_the_declared_need_is_refused_at_prepare() {
+    let err = CoreWasmEngine::new(1)
+        .unwrap()
+        .prepare(large_guest(
+            r#"{"serialization":"application/json","memory":{"max":67108864}}"#,
+        ))
+        .await
+        .unwrap_err();
+    assert!(resource_limit(&err), "{err}");
+    let message = err.to_string();
+    assert!(message.contains("84934656"), "{message}");
+    assert!(message.contains("67108864"), "{message}");
+}
+
+/// A guest that declares `max` bytes and whose `run` grows its memory by
+/// `pages`, exiting 7 when growth fails (returns -1).
+fn growing_guest(max: usize, pages: u32) -> Vec<u8> {
+    let manifest = format!(r#"{{"serialization":"application/json","memory":{{"max":{max}}}}}"#);
+    let escaped = manifest.replace('"', "\\\"");
+    format!(
+        r#"(module
+          (memory (export "memory") 1)
+          (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+          (data (i32.const 1088) "{escaped}")
+          (func (export "manifest") (param $ret i32) (result i32)
+            (i32.store (local.get $ret) (i32.const 1088))
+            (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {len}))
+            (i32.const 0))
+          (func (export "run") (result i32)
+            (if (result i32) (i32.eq (memory.grow (i32.const {pages})) (i32.const -1))
+              (then (i32.const 7))
+              (else (i32.const 0)))))"#,
+        len = manifest.len()
+    )
+    .into_bytes()
+}
+
+/// A declared need caps growth, not just admission: a block declaring
+/// 1 MiB cannot grow to 2 MiB, under either growth-failure policy, though
+/// the engine's ceiling is 4 GiB; within its need it grows.
+#[tokio::test]
+async fn a_declared_need_caps_growth() {
+    let engine = CoreWasmEngine::new(1).unwrap();
+    let past = Arc::new(engine.prepare(growing_guest(1 << 20, 31)).await.unwrap());
+    let returned = past
+        .run_host_async(run(
+            NoOpStore,
+            JsonCodec,
+            Format::JSON,
+            ExecutionPolicy::default().with_growth_failure(GrowthFailure::ReturnFailure),
+            CancelToken::new(),
+        ))
+        .await;
+    assert_eq!(returned.result.unwrap(), 7);
+    let trapped = past
         .run_host_async(run(
             NoOpStore,
             JsonCodec,
@@ -533,12 +603,139 @@ async fn a_declared_need_above_64_mib_starts() {
             CancelToken::new(),
         ))
         .await;
-    assert_eq!(
-        outcome.usage.linear_memory_limit_bytes,
-        Some(adapter::DEFAULT_MEMORY_LIMIT)
+    let err = trapped.result.unwrap_err();
+    assert!(err.to_string().contains("2097152"), "{err}");
+    let within = Arc::new(engine.prepare(growing_guest(1 << 20, 15)).await.unwrap());
+    let grew = within
+        .run_host_async(run(
+            NoOpStore,
+            JsonCodec,
+            Format::JSON,
+            ExecutionPolicy::default(),
+            CancelToken::new(),
+        ))
+        .await;
+    assert_eq!(grew.result.unwrap(), 0);
+}
+
+/// Manifest inspection runs under the initial memory plus the undeclared
+/// grant, not the engine's ceiling: a `manifest` that grows its memory to
+/// 128 MiB fails preparation under the default engine, and the error says
+/// why (the limiter's refusal).
+#[tokio::test]
+async fn manifest_inspection_runs_under_the_initial_memory_plus_the_grant() {
+    let guest = r#"(module
+      (memory (export "memory") 1)
+      (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+      (data (i32.const 1088) "{}")
+      (func (export "manifest") (param $ret i32) (result i32)
+        (drop (memory.grow (i32.const 2047)))
+        (i32.store (local.get $ret) (i32.const 1088))
+        (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 2))
+        (i32.const 0))
+      (func (export "run") (result i32) (i32.const 0)))"#;
+    let err = CoreWasmEngine::new(1)
+        .unwrap()
+        .prepare(guest.as_bytes().to_vec())
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("manifest"), "{message}");
+    assert!(message.contains("growing memory"), "{message}");
+    // Within the headroom it may grow: 32 MiB is accepted.
+    let small = guest.replace("2047", "511");
+    CoreWasmEngine::new(1)
+        .unwrap()
+        .prepare(small.into_bytes())
+        .await
+        .unwrap();
+}
+
+/// The motivating case: an 81 MiB module declaring 128 MiB whose
+/// `manifest` allocates (grows a page) prepares and runs. Inspection has
+/// headroom above the initial memory, though that is above the grant.
+#[tokio::test]
+async fn a_large_declared_block_whose_manifest_allocates_prepares() {
+    let guest = String::from_utf8(large_guest(DECLARES_128_MIB))
+        .unwrap()
+        .replace(
+            "(func (export \"manifest\") (param $ret i32) (result i32)",
+            "(func (export \"manifest\") (param $ret i32) (result i32)\n\
+             (drop (memory.grow (i32.const 1)))",
+        );
+    assert!(guest.contains("memory.grow"));
+    let block = Arc::new(
+        CoreWasmEngine::new(1)
+            .unwrap()
+            .prepare(guest.into_bytes())
+            .await
+            .unwrap(),
     );
+    let outcome = block
+        .run_host_async(run(
+            NoOpStore,
+            JsonCodec,
+            Format::JSON,
+            ExecutionPolicy::default(),
+            CancelToken::new(),
+        ))
+        .await;
+    assert_eq!(outcome.result.unwrap(), 0);
+}
+
+/// A run policy only tightens: it cannot raise an undeclared block's grant
+/// past the engine's, and it caps it below.
+#[tokio::test]
+async fn a_policy_only_tightens_an_undeclared_grant() {
+    let block = Arc::new(
+        CoreWasmEngine::new(1)
+            .unwrap()
+            .prepare(SPIN_GUEST.as_bytes().to_vec())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        block
+            .run_memory(&ExecutionPolicy::default().with_memory_bytes(128 << 20))
+            .unwrap(),
+        adapter::DEFAULT_MEMORY_LIMIT
+    );
+    assert_eq!(
+        block
+            .run_memory(&ExecutionPolicy::default().with_memory_bytes(1 << 20))
+            .unwrap(),
+        1 << 20
+    );
+}
+
+/// A guest whose `block_alloc` answers 0 is refused: the manifest's ret
+/// record and every payload delivery trap rather than write through null.
+#[tokio::test]
+async fn a_null_block_alloc_traps() {
+    let null_record = SPIN_GUEST.replace(
+        r#"(func (export "block_alloc") (param i32) (result i32) (i32.const 4096))"#,
+        r#"(func (export "block_alloc") (param i32) (result i32) (i32.const 0))"#,
+    );
+    let err = CoreWasmEngine::new(1)
+        .unwrap()
+        .prepare(null_record.into_bytes())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("returned 0"), "{err}");
+
+    // Answers 8 bytes to the manifest's record, then 0 for a payload.
+    let null_payload = STATUS_GUEST.replace(
+        r#"(local.set $ptr (global.get $bump))"#,
+        r#"(local.set $ptr (if (result i32) (i32.eq (local.get $len) (i32.const 8))
+              (then (global.get $bump)) (else (i32.const 0))))"#,
+    );
+    let block = prepared(&null_payload).await;
+    let mut host = MemoryStore::new();
+    host.write(&path!("secret"), Record::parsed(Value::from("shh")))
+        .unwrap();
+    let outcome = run_sync(&block, host, ExecutionPolicy::default(), CancelToken::new()).await;
     let err = outcome.result.unwrap_err();
-    assert!(matches!(err, RuntimeError::Wasm { .. }), "{err}");
+    assert!(err.to_string().contains("returned 0 for"), "{err}");
 }
 
 /// An explicit limit is the ceiling for a declared need and the grant for

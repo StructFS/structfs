@@ -158,9 +158,6 @@ impl CoreWasmBlock {
         let slot = namespace(store).stamp_slot();
         let mut status = Status::Start;
         let mut count = 0u64;
-        // Fuel spent before the current turn: the per-turn backstop resets
-        // the store's fuel, and the meter reports the run's total.
-        let mut spent = 0u64;
         loop {
             if cell.cancel.is_cancelled() {
                 // Immediate shutdown at a boundary: dropped without calling
@@ -214,12 +211,13 @@ impl CoreWasmBlock {
             };
             namespace(store).begin_turn(budget, &woke).await?;
             if let Some(fuel) = backstop {
+                // A fresh backstop per turn; the meter keeps counting the
+                // whole run.
+                let remaining = store.get_fuel().unwrap_or(0);
                 store
                     .set_fuel(fuel)
                     .map_err(|e| RuntimeError::wasm("fuel", e))?;
-                if let Some((_, initial)) = &mut store.data_mut().imports.meter {
-                    *initial = spent.saturating_add(fuel);
-                }
+                store.data_mut().imports.refueled(remaining, fuel);
             }
             turns.begin(woke);
             let called = turn
@@ -229,9 +227,6 @@ impl CoreWasmBlock {
                 )
                 .await;
             turns.end();
-            if let Some(fuel) = backstop {
-                spent = spent.saturating_add(fuel.saturating_sub(store.get_fuel().unwrap_or(0)));
-            }
             let result = called.map_err(turn_trap)?;
             let stamped = stamp_of(stamp, &mut *store);
             slot.set(stamped);

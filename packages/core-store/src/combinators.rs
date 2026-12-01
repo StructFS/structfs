@@ -195,6 +195,12 @@ impl<S: Reader> Writer for ReadOnly<S> {
 ///   `sys/fs/open`) silently records its write in the layer instead of
 ///   acting. Put action stores beside a cascade (an `OverlayStore` mount),
 ///   not under it.
+/// - **The lower store navigates values as [`Value::get`] does.** Beneath
+///   an atomic value (a scalar, an array, a link) only an index or a link's
+///   `path`/`type` reads anything. A lens store that serves a scalar at `p`
+///   and still answers `p/<name>` (an fs handle's content beside its
+///   `meta`) breaks that: a delete or a deep write beneath such a node does
+///   not read as documented. Mount lens stores beside a cascade too.
 /// - **Links are inlined where the layer touches their target.** A lower
 ///   listing that abbreviates its child `p/k` with a link `{path: q}`
 ///   asserts `read(p/k) == read(q)` (a [`Reference`]'s path is relative to

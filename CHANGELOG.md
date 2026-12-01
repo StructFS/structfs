@@ -68,8 +68,6 @@ marks changes that need caller edits or change observable behaviour.
   log. `--pause` (with `pause: true`) holds the target at the landing
   point; holds are not built yet, so its shutdown releases it.
 
-### Added
-
 #### Isotope spec: turns, checkpoints and inspection (draft)
 
 - **Spec 16 drafted** (`isotope/spec/16-turns-and-checkpoints.md`, status
@@ -91,8 +89,6 @@ marks changes that need caller edits or change observable behaviour.
   replay. Specs 08, 11, 12 and 13 cross-reference it, and spec 13's
   "Resumable execution and inspection" points to it.
 
-### Added
-
 #### Featherweight
 
 - **The core binding's imports are public.**
@@ -104,7 +100,11 @@ marks changes that need caller edits or change observable behaviour.
   binding with its own loop (turns rather than one `run()` call) keeps the
   runtime's range checks, 64 MiB transfer cap, `block_alloc` delivery,
   typed status codes, meter samples and cancellation check instead of
-  rewriting them. Like the `adapter` hooks, the API names the re-exported
+  rewriting them. A driver that grants fuel per turn reports each grant
+  with `CoreImports::refueled`; metered imports on an engine without fuel
+  trap rather than report nothing consumed. The driver applies the block's
+  declared memory with `adapter::BlockLimiter::for_manifest` as its store's
+  limiter. Like the `adapter` hooks, the API names the re-exported
   Wasmtime's types.
 
 ### Changed
@@ -123,26 +123,38 @@ marks changes that need caller edits or change observable behaviour.
   certifies that a guest that read EOF and waits on `tcp/ready/wait`
   parks. Spec 15 and the parity fixtures are updated.
 
-#### net: reads outside the profile are refused
+#### net: reads and writes outside the profile are refused
 
-- **Breaking — a read of a path the `structfs.network` profile does not
-  serve is `InvalidArgument`, not absent**, on every provider
+- **Breaking — a read or write of a path the `structfs.network` profile
+  does not serve is `InvalidArgument`**, on every provider
   (`MemoryNetwork`, `Switch` endpoints, `Edge`, `Policy`, `Union`,
-  `Resume`) and the browser host's ports. A guest that read
-  `tcp/ready/wait/{ms}` (not a template) got absent from every provider,
-  read it as "nothing ready", and spun. Refused now: a path below the
-  root, `tcp`, `udp`, a handle collection or a connection's `options`
-  that no template shapes; anything beneath a parking or consuming path
-  (`tcp/ready/wait/100`, `tcp/listeners/3/accept/x`,
-  `udp/sockets/3/recv/from`); and a path that starts a template without
-  completing it (`tcp/conns/3/rx`, `tcp/conns/3/ready`). Absent stays the
-  answer on served paths, beneath any other node (`tcp/ready/conns/9`,
-  `tcp/conns/3/nope`) and for unknown or non-canonical ids.
-  `structfs_net::unserved` is the rule. `conformance::check_network` now
-  certifies self-description too (`check_self_description`): `meta`
-  describes every template of `TEMPLATES` exactly as the profile does, by
-  key and by concrete path, and reads outside the profile are refused.
-  Spec 15 states the rule and points clients to `meta` before they wait.
+  `Resume`) and the browser host's ports. Reads were absent and writes
+  `NotFound`. A guest that read `tcp/ready/wait/{ms}` (not a template)
+  got absent from every provider, read it as "nothing ready", and spun.
+  Refused now:
+  - a child of a node of a fixed shape (`structfs_net::FIXED_NODES`: the
+    root, `tcp`, `udp`, the handle collections, a connection's `options`,
+    `tcp/ready`, `udp/ready`, a connection, listener or socket, and
+    `resolve/{name}`) that is neither a template nor one of the node's
+    fields, which catches misspellings (`tcp/ready/waits`,
+    `tcp/listeners/3/accpet`);
+  - anything beneath a parking or consuming path (`tcp/ready/wait/100`,
+    `tcp/listeners/3/accept/x`, `udp/sockets/3/recv/from`);
+  - a path that starts a template without completing it
+    (`tcp/conns/3/rx`, `tcp/conns/3/ready`).
+
+  Absent stays the answer on served paths: beneath a field, beneath any
+  other node (`tcp/ready/conns/9`, `tcp/conns/3/state`, `interfaces/x`),
+  and for unknown or non-canonical ids. A write there is
+  `PermissionDenied` (read-only), and `NotFound` is kept only for a write
+  beneath an unknown handle. `structfs_net::unserved` is the rule.
+  `meta` lists every template, not every path. `conformance::check_network`
+  now certifies self-description (`check_self_description`): `meta`
+  describes every template by key and by concrete path, with the
+  `blocking`, `consuming` and `class` spec 15 declares (pinned in the
+  suite), and reads and writes of paths derived as outside the profile
+  (`conformance::outside_paths`) are refused. A unit test holds
+  `TEMPLATES` to spec 15's path table.
 
 #### core-store
 
@@ -335,6 +347,36 @@ marks changes that need caller edits or change observable behaviour.
   `self/last_error` is served and absent. Both were `no_route` under the
   `iso` routing rule (and absent before it), so a guest's cancellation
   checks depended on the host. The iso parity fixture covers both.
+- featherweight-runtime and browser host: `iso/timers/{id}` reads as its
+  `iso/timers` listing value ("armed: write Null to cancel") while the
+  timer is pending, and absent once fired or cancelled, or at a
+  non-canonical id; its `meta` descriptor says readable. It read absent
+  while the listing named it, which broke read consistency. Both hosts'
+  read-consistency walks now cover `timers`.
+- featherweight-runtime and browser host: cancel wins exactly. Cancelling
+  a timer or watch after it fired, while its event is still queued,
+  withdraws the event and refunds its reservation; the event used to be
+  delivered anyway. A seek's prefix reduction drops a timer at its
+  cancel and credits a fired event to the shortest same-tagged timer.
+  With the old behaviour it credited the cancelled timer's event to a
+  pending sibling and lost that sibling on re-arm.
+- browser host: mailbox order and shutdown match native. The page stamps
+  each event it sends (`channel.ts`, on a clock both threads share). A
+  timer or timed watch that fell due before an event was sent is
+  delivered ahead of it, and one that fell due after comes after it; it
+  used to jump ahead of everything waiting. Once the shutdown is
+  delivered, nothing armed fires and every later read answers null at
+  once. Before, timers due after it were delivered and reads parked.
+  `server/cancelled/{token}` takes any u64 token, as natively (it
+  refused 10^15 and above), and a timer span past u64::MAX is refused.
+  A timed watch past its deadline has fired, so it leaves the
+  `iso/watches` listing and its `watches/{id}` read, as natively; a cancel
+  still withdraws its event. A routed watch's firing held behind an
+  earlier timer is withdrawn by a
+  cancel too. The iso parity op list gains set-up ops covering this
+  order: `enqueue` sends a request, and `settle` waits until the armed
+  timers have fired. Waiting for that state, not for a span of wall
+  time, keeps both hosts deterministic when a thread wakes late.
 - browser host: mailbox timers (`iso/timers`) are served as natively. A
   `{ms, tag}` write arms one and answers `iso/timers/{id}`, and it fires
   `{"op": "timer", tag}` into the mailbox after `ms`. `iso/timers` lists
@@ -440,15 +482,23 @@ marks changes that need caller edits or change observable behaviour.
   a kill — and only log how long the stop has left. The new
   `--stop-timeout SECS` (default 10, as for `docker stop`) is the only
   escalation: past it the assembly is shut down immediately and `fw` dies
-  of the signal. SIGQUIT still ends `fw` at once. Output is flushed and
-  the terminal cooked on every path; signals ignored at startup stay
-  ignored. A shutdown request also ends a block's input: a
-  `stdio/stdin` read or `console/ready` waiting on it answers EOF, and
-  `console/rx/{max}` with nothing queued answers empty (EOF) instead of
-  absent; input already queued is still read first. So the demo shell,
-  waiting for a line, exits 0 at once on Ctrl-C or SIGTERM. A block that
-  parks elsewhere and never looks at the request ends at the stop
-  timeout.
+  of the signal; should the run not exit within 5 s of that, a watchdog
+  ends the process (it stands down once the run has finished). A timeout
+  too large for a deadline means none. SIGQUIT still ends `fw` at once,
+  and `fw`'s diagnostics never panic on a closed or vanished stderr, so
+  the signal thread keeps serving signals. Output is flushed and the
+  terminal cooked on every path; signals ignored at startup stay
+  ignored. When the public block ends just before the deadline, the rest
+  of the assembly still gets at least 1 s to shut down.
+- A graceful shutdown request ends a block's input (spec 09): what is
+  queued is still delivered — a partial line as a last line, without its
+  newline — and then the end is latched for good: `stdio/stdin` answers
+  null, `console/rx/{max}` empty (instead of absent) and `console/ready`
+  `{eof: true}`, whatever arrives later. A read waiting for input when
+  the request comes ends so, which lets the demo shell, waiting for a
+  line, exit 0 at once on Ctrl-C or SIGTERM. An immediate shutdown still
+  fails a waiting read as `cancelled`. A block that parks elsewhere and
+  never looks at the request ends at the stop timeout.
 
 #### featherweight (`fw`): `fw run`'s public block prints by default
 
@@ -500,12 +550,35 @@ marks changes that need caller edits or change observable behaviour.
   `fw`'s defaults once it declares its need, beside small blocks that keep
   64 MiB. An explicit limit (`with_limits`, `fw --memory-limit`) keeps its
   0.5 meaning — every undeclared block's limit — and is also the ceiling
-  for declared needs, so every 0.5 command line runs as before.
-  `ExecutionPolicy::with_memory_bytes` still grants an undeclared block its
-  limit, and is the run's ceiling for a declared one.
+  for declared needs, so every 0.5 command line runs as before;
+  `with_memory_budget` (both engines) sets the ceiling and the grant
+  apart. `memory.max` is the block's total: a component's core memories
+  share it (`adapter::BlockLimiter` sums them). Initial memory above what
+  the block is admitted (a component's memories summed, as measured) is
+  refused at preparation, typed and naming both numbers, rather than
+  failing at instantiation; manifest inspection runs under the initial
+  memory plus the undeclared grant, not the ceiling, and its failures
+  keep their cause; a component whose memories each fit the ceiling but
+  together exceed it gets the same typed refusal
+  (`BlockLimiter::refusal`). `ExecutionPolicy::with_memory_bytes` only tightens: it is the
+  run's ceiling for a declared need and caps an undeclared block's grant.
   `CoreWasmBlock::declared_memory` reports the declaration;
-  `adapter::declared_memory` and `adapter::MemoryBudget` (`default`,
-  `explicit`, `admit`) are the shared rule for adapters.
+  `adapter::declared_memory`, `adapter::MemoryBudget`,
+  `adapter::InitialMemory` and `adapter::BlockLimiter` (with
+  `for_manifest`, for drivers) are the shared rule for adapters. The
+  browser host's `instantiate` admits a declared need against its
+  `memoryCeiling` (4 GiB by default) and the guest's initial memory.
+
+#### Spec 11: a null `block_alloc`
+
+- **A `block_alloc` that returns 0 traps the call.** Both reference hosts
+  wrote a payload through a null `block_alloc` (overwriting guest bytes
+  from address 0), and the Rust SDK would then build a `Vec` from null.
+  Spec 11 now says a guest that cannot allocate traps, and a host traps the
+  call (or fails `manifest`) on a 0. The native and browser hosts do; the
+  browser host also reads addresses as unsigned. `featherweight-guest`'s
+  `block_alloc` aborts on allocation failure, and its `take` refuses a null
+  buffer.
 
 ## 0.5.0 — published
 

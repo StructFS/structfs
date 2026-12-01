@@ -21,7 +21,7 @@ use structfs_core_store::{
     path, DetachedReader, DetachedWriter, Error, Path, PathComponent, Record, Value,
 };
 
-use crate::block::{BlockCell, BlockEvent};
+use crate::block::{BlockCell, BlockEvent, EventOrigin};
 use crate::console::{Console, ConsoleOutput, TtyMode, CONSOLE_BUFFER, MAX_CONSOLE_READ};
 use crate::meta::{Described, Descriptor, MetaLens};
 use crate::spawn::ProcStore;
@@ -119,11 +119,20 @@ pub struct IsoSurface {
     /// Whether this block holds the terminal raw: its run's end lets go
     /// (the terminal is cooked again once no block holds it).
     holding: AtomicBool,
+    /// Latched once this block, asked to shut down, has read all the
+    /// input that was queued: from then on its input is at EOF for good
+    /// (`stdio/stdin` null, `console/rx` empty, `console/ready` eof),
+    /// whatever arrives later. Per block: the queue itself is shared
+    /// with the other blocks granted the console, whose input goes on.
+    input_ended: AtomicBool,
     env: Arc<BTreeMap<String, String>>,
     args: Arc<Vec<String>>,
     proc: Option<ProcStore>,
     handle: tokio::runtime::Handle,
-    timers: Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>,
+    /// Pending timers by id: a timer leaves the table as it posts its
+    /// event (both under the table's lock), so a cancel either finds it
+    /// pending or withdraws its queued event.
+    timers: Arc<Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>>,
     next_timer: AtomicU64,
     watches: Arc<Mutex<BTreeMap<u64, ArmedWatch>>>,
     next_watch: AtomicU64,
@@ -150,7 +159,7 @@ impl Drop for IsoSurface {
         }
         for (_, task) in self
             .timers
-            .get_mut()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain()
         {
@@ -321,20 +330,23 @@ async fn run_watch(
         // Immediate shutdown: the watch ends unfired.
         _ = cell.cancel.cancelled() => None,
     };
-    // One-shot: the id is gone before the event exists (or before the
-    // reservation is refunded, unfired). A cancel that removed it first
-    // wins, and nothing is delivered.
-    let armed = watches
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&id)
-        .is_some();
+    // One-shot: the id leaves the table as the event is posted, both
+    // under the table's lock (or before the reservation is refunded,
+    // unfired). A cancel that removed it first wins, and nothing is
+    // delivered; one that comes after withdraws the queued event.
+    let mut table = watches.lock().unwrap_or_else(|e| e.into_inner());
+    let armed = table.remove(&id).is_some();
     let Some(outcome) = outcome.filter(|_| armed) else {
         return;
     };
     let error = outcome.err().map(|error| error_map(&error));
     // Fails only when the block has stopped, and then nobody is reading.
-    let _ = cell.deliver_event(BlockEvent::Ready { tag, path, error }, charge);
+    let _ = cell.deliver_event_from(
+        BlockEvent::Ready { tag, path, error },
+        charge,
+        Some(EventOrigin::Watch(id)),
+    );
+    drop(table);
 }
 
 const SECTIONS: [(&str, &str); 13] = [
@@ -382,6 +394,9 @@ const LENSES: [&str; 6] = [
     "console/tty/size/cols",
     "console/tty/size/rev",
 ];
+
+/// What `iso/timers` lists for a pending timer, and `timers/{id}` reads.
+const ARMED_TIMER: &str = "armed: write Null to cancel";
 
 /// The templates whose value is a container that reads take nothing from
 /// and never park: lens nodes. A path beneath one is served — the node is
@@ -543,12 +558,13 @@ impl IsoSurface {
             output: config.stdio.console_output(),
             console: attached.unwrap_or_else(|| Arc::new(Console::null())),
             holding: AtomicBool::new(false),
+            input_ended: AtomicBool::new(false),
             stdio: config.stdio,
             env: config.env,
             args: config.args,
             proc: config.proc,
             handle: config.handle,
-            timers: Mutex::new(HashMap::new()),
+            timers: Arc::new(Mutex::new(HashMap::new())),
             next_timer: AtomicU64::new(0),
             watches: Arc::default(),
             next_watch: AtomicU64::new(0),
@@ -698,6 +714,19 @@ impl IsoSurface {
         Value::Map(map)
     }
 
+    /// Whether this block's input has ended for good ([`Self::input_ended`]).
+    fn input_ended(&self) -> bool {
+        self.input_ended.load(Ordering::SeqCst)
+    }
+
+    /// A read found nothing left: once the block is asked to shut down,
+    /// that is its input's end, latched.
+    fn end_input_if_stopping(&self) {
+        if self.cell.shutdown_requested() {
+            self.input_ended.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Serve a read beneath `iso/console` (`rest` is beneath it).
     async fn read_console(&self, rest: &[&str]) -> Result<Option<Value>, Error> {
         Ok(match rest {
@@ -711,6 +740,8 @@ impl IsoSurface {
                 ),
                 (
                     "ready".to_string(),
+                    // After a shutdown request this answers
+                    // `{readable: 0, eof: true}` for good (spec 09).
                     Value::from("read: park until rx would answer (blocking; watchable)"),
                 ),
                 ("tx".to_string(), Value::from(CONSOLE_TX)),
@@ -739,21 +770,46 @@ impl IsoSurface {
             ["err"] => Some(Value::from(CONSOLE_ERR)),
             ["rx", max] => {
                 let max = console_read_size(max)?;
+                if self.input_ended() {
+                    return Ok(Some(Value::Bytes(Vec::new())));
+                }
                 match self.console.try_read(max) {
-                    // Nothing yet, and the block is asked to stop: its
-                    // input has ended (EOF, empty), as for `ready`.
-                    None if self.cell.shutdown_requested() => Some(Value::Bytes(Vec::new())),
-                    read => read.map(Value::Bytes),
+                    Some(bytes) if !bytes.is_empty() => Some(Value::Bytes(bytes)),
+                    // EOF, or nothing queued while the block is asked to
+                    // stop: its input has ended (empty), for good.
+                    read if read.is_some() || self.cell.shutdown_requested() => {
+                        self.end_input_if_stopping();
+                        Some(Value::Bytes(Vec::new()))
+                    }
+                    _ => None,
                 }
             }
             ["ready"] => {
-                let (readable, eof) = tokio::select! {
-                    biased;
-                    ready = self.console.ready() => ready,
-                    // Asked to stop: no more input is waited for.
-                    () = self.cell.wait_shutdown_requested() => (0, true),
-                    _ = self.cell.cancel.cancelled() => {
+                let (readable, eof) = if self.input_ended() {
+                    (0, true)
+                } else {
+                    // Immediate shutdown fails the wait first; a graceful
+                    // request ends it with what is queued now.
+                    let ready = tokio::select! {
+                        biased;
+                        _ = self.cell.cancel.cancelled() => {
+                            return Err(Error::cancelled("console wait interrupted by shutdown"));
+                        }
+                        ready = self.console.ready() => ready,
+                        () = self.cell.wait_shutdown_requested() => self.console.readiness(),
+                    };
+                    // An immediate shutdown can land after the biased
+                    // check: it still fails the wait, never latches EOF.
+                    if self.cell.cancel.is_cancelled() {
                         return Err(Error::cancelled("console wait interrupted by shutdown"));
+                    }
+                    match ready {
+                        // Asked to stop, with nothing left: the end.
+                        (0, _) if self.cell.shutdown_requested() => {
+                            self.end_input_if_stopping();
+                            (0, true)
+                        }
+                        ready => ready,
                     }
                 };
                 Some(Value::Map(BTreeMap::from([
@@ -911,7 +967,7 @@ impl IsoSurface {
             ("time/zone", true, false, false, false),
             ("random/int", true, false, false, false),
             ("random/bytes/{n}", true, false, false, false),
-            ("timers/{id}", false, true, false, false),
+            ("timers/{id}", true, true, false, false),
             ("watches/{id}", true, true, false, false),
             ("execution/budget", true, false, false, false),
             ("capabilities", true, false, false, false),
@@ -1103,17 +1159,28 @@ impl IsoSurface {
     }
 
     /// Arm timer `id`: deliver `tag` after `ms` on its reservation `charge`.
+    /// The table is held across the spawn, so a timer that fires at once
+    /// finds itself pending; it leaves the table as it posts its event.
     fn start_timer(&self, id: u64, ms: u64, tag: Value, charge: crate::admission::CallCharge) {
         let cell = self.cell.clone();
+        let table = self.timers.clone();
+        let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         let task = self.handle.spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {
-                    let _ = cell.deliver_event(BlockEvent::Timer { tag }, charge);
+                    let mut timers = table.lock().unwrap_or_else(|e| e.into_inner());
+                    // A cancel that came first wins: nothing is posted.
+                    if timers.remove(&id).is_some() {
+                        let _ = cell.deliver_event_from(
+                            BlockEvent::Timer { tag },
+                            charge,
+                            Some(EventOrigin::Timer(id)),
+                        );
+                    }
                 }
                 _ = cell.cancel.cancelled() => {}
             }
         });
-        let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         timers.retain(|_, task| !task.is_finished());
         timers.insert(id, task);
     }
@@ -1176,13 +1243,14 @@ impl IsoSurface {
                 Ok(target) => self.start_watch(id, at, tag, target, charge),
                 Err(error) => {
                     let error = Some(error_map(&error));
-                    let _ = self.cell.deliver_event(
+                    let _ = self.cell.deliver_event_from(
                         BlockEvent::Ready {
                             tag,
                             path: at,
                             error,
                         },
                         charge,
+                        Some(EventOrigin::Watch(id)),
                     );
                 }
             }
@@ -1610,18 +1678,34 @@ impl IsoSurface {
             (2, "env") => self.env.get(&path[1]).map(|v| Value::String(v.clone())),
             // === stdio ===
             (2, "stdio") if &path[1] == "stdin" && self.console_attached => {
-                // The console's queue, shared with `console/rx/{max}`. A
-                // line already queued is still taken; once a shutdown is
-                // requested, waiting for more answers EOF (spec 05: the
-                // block is asked to stop, so its input ends).
-                let line = tokio::select! {
-                    biased;
-                    line = self.console.read_line() => line,
-                    () = self.cell.wait_shutdown_requested() => None,
-                    _ = self.cell.cancel.cancelled() => {
-                        return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                // The console's queue, shared with `console/rx/{max}`. Once
+                // a shutdown is requested (spec 05: the block is asked to
+                // stop) the block's input ends: what is queued is still
+                // read — a partial line as a last line — and then EOF, for
+                // good. Immediate shutdown fails the wait instead.
+                if self.input_ended() {
+                    return Ok(None);
+                }
+                if !self.cell.shutdown_requested() {
+                    let line = tokio::select! {
+                        biased;
+                        _ = self.cell.cancel.cancelled() => {
+                            return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                        }
+                        line = self.console.read_line() => Some(line),
+                        () = self.cell.wait_shutdown_requested() => None,
+                    };
+                    if let Some(line) = line {
+                        return Ok(line.map(|line| Record::parsed(Value::String(line))));
                     }
-                };
+                }
+                if self.cell.cancel.is_cancelled() {
+                    return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                }
+                let line = self.console.take_last_line();
+                if line.is_none() {
+                    self.end_input_if_stopping();
+                }
                 return Ok(line.map(|line| Record::parsed(Value::String(line))));
             }
             (2, "stdio") if &path[1] == "stdin" => {
@@ -1629,16 +1713,33 @@ impl IsoSurface {
                 // blocking pool, never on a runtime worker. Immediate
                 // shutdown interrupts the wait; a blocking stdin read
                 // already in progress cannot be interrupted and finishes
-                // on its worker, its line discarded. A requested shutdown
-                // ends the wait as EOF, likewise.
+                // on its worker, its line discarded. A graceful request
+                // ends the wait as EOF, likewise, and for good; a read
+                // after it never starts (so it takes nothing).
+                if self.input_ended() {
+                    return Ok(None);
+                }
+                if self.cell.shutdown_requested() {
+                    if self.cell.cancel.is_cancelled() {
+                        return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                    }
+                    self.end_input_if_stopping();
+                    return Ok(None);
+                }
                 let stdio = self.stdio.clone();
                 let read = crate::turnstile::blocking(move || stdio.read_line());
                 let line = tokio::select! {
                     biased;
-                    line = read => line.map_err(|e| Error::store("iso", "stdin", e.to_string()))?,
-                    () = self.cell.wait_shutdown_requested() => None,
                     _ = self.cell.cancel.cancelled() => {
                         return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                    }
+                    line = read => line.map_err(|e| Error::store("iso", "stdin", e.to_string()))?,
+                    () = self.cell.wait_shutdown_requested() => {
+                        if self.cell.cancel.is_cancelled() {
+                            return Err(Error::cancelled("stdin read interrupted by shutdown"));
+                        }
+                        self.end_input_if_stopping();
+                        None
                     }
                 };
                 return Ok(line.map(|line| Record::parsed(Value::String(line))));
@@ -1687,10 +1788,22 @@ impl IsoSurface {
                 Some(Value::Map(
                     timers
                         .keys()
-                        .map(|id| (id.to_string(), Value::from("armed: write Null to cancel")))
+                        .map(|id| (id.to_string(), Value::from(ARMED_TIMER)))
                         .collect(),
                 ))
             }
+            // A pending timer reads as its listing value (read
+            // consistency); a fired, cancelled or unknown one is absent.
+            // Only the canonical id names one.
+            (2, "timers") => structfs_core_store::PathComponent::id_of(&path[1])
+                .filter(|id| {
+                    self.timers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(id)
+                        .is_some_and(|task| !task.is_finished())
+                })
+                .map(|_| Value::from(ARMED_TIMER)),
             // === watches ===
             // Armed watches by value: each entry reads back beneath it.
             (1, "watches") => {
@@ -1875,20 +1988,22 @@ impl IsoSurface {
                 Ok(path!("timers").join(&Path::from_components(vec![id.to_string()])))
             }
             ["timers", id] => {
-                // Null-write cancels a pending timer (idempotent).
+                // Null-write cancels a timer (idempotent). Cancel wins: a
+                // pending timer never fires, and one that fired but whose
+                // event the block has not read is withdrawn — so an
+                // acknowledged cancel means no event will come.
                 if !value.is_null() {
                     return Err(Error::invalid_argument("timers accept only Null (cancel)"));
                 }
                 // Only the canonical spelling names a timer: `timers/01`
                 // is no timer, so it cancels nothing.
                 if let Some(id) = structfs_core_store::PathComponent::id_of(id) {
-                    if let Some(task) = self
-                        .timers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id)
-                    {
-                        task.abort();
+                    let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+                    match timers.remove(&id) {
+                        Some(task) => task.abort(),
+                        None => {
+                            self.cell.withdraw(EventOrigin::Timer(id));
+                        }
                     }
                 }
                 Ok(path.clone())
@@ -1902,19 +2017,20 @@ impl IsoSurface {
                 None => Err(Error::not_found(path!("iso").join(path))),
             },
             ["watches", id] => {
-                // Null-write cancels an armed watch (idempotent) and
-                // refunds its reservation; a fired watch is already gone.
+                // Null-write cancels a watch (idempotent) and refunds its
+                // reservation. Cancel wins: an armed watch never fires,
+                // and one that fired but whose event the block has not
+                // read is withdrawn.
                 if !value.is_null() {
                     return Err(Error::invalid_argument("watches accept only Null (cancel)"));
                 }
                 if let Some(id) = structfs_core_store::PathComponent::id_of(id) {
-                    let removed = self
-                        .watches
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id);
-                    if let Some(watch) = removed {
-                        watch.task.abort();
+                    let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+                    match watches.remove(&id) {
+                        Some(watch) => watch.task.abort(),
+                        None => {
+                            self.cell.withdraw(EventOrigin::Watch(id));
+                        }
                     }
                 }
                 Ok(path.clone())
@@ -2001,6 +2117,11 @@ mod tests {
         iso.write(&path!("watches"), watch("iso/time/after/60000", "w"))
             .await
             .unwrap();
+        for tag in ["a", "b"] {
+            iso.write(&path!("timers"), timer(60000, tag))
+                .await
+                .unwrap();
+        }
         for root in [
             "self",
             "capabilities",
@@ -2009,6 +2130,7 @@ mod tests {
             "shutdown",
             "env",
             "watches",
+            "timers",
             "console/tty",
         ] {
             structfs_core_store::conformance::check_read_consistency(
@@ -2178,7 +2300,7 @@ mod tests {
         assert!(cell.try_begin_start());
         cell.mark_running();
         let iso = IsoSurface::new(IsoConfig {
-            cell,
+            cell: cell.clone(),
             log: Arc::new(StderrLog),
             stdio: Arc::new(NullStdio),
             env: Arc::new(BTreeMap::new()),
@@ -2193,7 +2315,45 @@ mod tests {
             turns: None,
         });
         let mut rendered = Vec::new();
+        // The callers of requests the op list sends (kept, so each stays
+        // in flight until answered).
+        let mut callers = Vec::new();
         for op in &ops {
+            // Set-up, not lines: a request sent to the block, or waiting
+            // for the armed timers to fire.
+            match op["op"].as_str().unwrap() {
+                "enqueue" => {
+                    let data = structfs_serde_store::MultiCodec::standard()
+                        .decode(
+                            &bytes::Bytes::from(op["data"].as_str().unwrap().to_string()),
+                            &structfs_core_store::Format::JSON,
+                        )
+                        .unwrap();
+                    let at = Path::parse(op["path"].as_str().unwrap()).unwrap();
+                    callers.push(Box::pin(cell.enqueue("read", at, data)));
+                    continue;
+                }
+                // Until everything armed at the listing (`timers`,
+                // `watches`) has fired — left its table and posted its
+                // event, under the table's lock — so what is sent next is
+                // queued after it, however late this thread wakes.
+                "settle" => {
+                    let at = Path::parse(op["path"].as_str().unwrap()).unwrap();
+                    let rel = at.strip_prefix(&path!("iso")).expect("an iso path");
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while !matches!(
+                            read_value(&iso, &rel).await,
+                            Some(Value::Map(ref armed)) if armed.is_empty()
+                        ) {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("the armed timers fired");
+                    continue;
+                }
+                _ => {}
+            }
             let at = Path::parse(op["path"].as_str().unwrap()).unwrap();
             let rel = at.strip_prefix(&path!("iso")).expect("an iso path");
             let (answer, wrote) = match op["op"].as_str().unwrap() {
@@ -2249,6 +2409,7 @@ mod tests {
         }
         assert_eq!(rendered, expected);
         assert!(ops.len() >= 40, "the fixture covers the whole surface");
+        drop(callers);
     }
 
     #[tokio::test]
@@ -2323,7 +2484,15 @@ mod tests {
         iso.write(&padded, Value::Null).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert_eq!(cell.events.usage().calls, 1, "a padded id cancelled");
+        // A pending timer reads as its listing value; only at its
+        // canonical id, and not once cancelled.
+        assert_eq!(
+            read_value(&iso, &timer).await,
+            Some(Value::from(ARMED_TIMER))
+        );
+        assert_eq!(read_value(&iso, &padded).await, None);
         iso.write(&timer, Value::Null).await.unwrap();
+        assert_eq!(read_value(&iso, &timer).await, None);
         tokio::time::timeout(std::time::Duration::from_secs(1), async {
             while cell.events.usage().calls != 0 {
                 tokio::task::yield_now().await;
@@ -3030,7 +3199,11 @@ mod tests {
         let listing = read_value(&iso, &path!("watches")).await.unwrap();
         assert_eq!(listing.get(&path!("2/tag")), Some(&Value::from("twin")));
         assert_eq!(listing.get(&path!("4/tag")), Some(&Value::from("kept")));
-        assert!(read_value(&iso, &path!("timers/1")).await.is_none());
+        assert_eq!(
+            read_value(&iso, &path!("timers/1")).await,
+            Some(Value::from(ARMED_TIMER))
+        );
+        assert!(read_value(&iso, &path!("timers/2")).await.is_none());
         assert!(read_value(&iso, &path!("timers"))
             .await
             .unwrap()
@@ -3046,6 +3219,62 @@ mod tests {
                 .await
                 .unwrap(),
             path!("timers/3")
+        );
+    }
+
+    /// Cancel wins exactly: cancelling a timer (or watch) after it fired
+    /// withdraws its queued event, so no event comes — and a seek's prefix
+    /// reduction, which drops the timer at the cancel, does not credit
+    /// that event to a sibling with the same tag, which stays armed.
+    #[tokio::test]
+    async fn a_cancel_after_its_timer_fired_withdraws_the_event() {
+        let (cell, iso) = surface();
+        let mut arms = PrefixArms::default();
+        for ms in [10, 60000] {
+            let at = iso.write(&path!("timers"), timer(ms, "t")).await.unwrap();
+            arms.observe_write(
+                &path!("iso/timers"),
+                &Record::parsed(timer(ms, "t")),
+                &Ok(path!("iso").join(&at)),
+            );
+        }
+        let watch_at = iso
+            .write(&path!("watches"), watch("iso/time/after/10", "w"))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        // Timer 0 and the watch fired: their events are queued, and they
+        // are no longer listed.
+        assert_eq!(
+            read_value(&iso, &path!("timers")).await,
+            Some(Value::Map(BTreeMap::from([(
+                "1".to_string(),
+                Value::from(ARMED_TIMER)
+            )])))
+        );
+        assert_eq!(cell.events.usage().calls, 3);
+        for at in [path!("timers/0"), watch_at] {
+            let answer = iso.write(&at, Value::Null).await;
+            arms.observe_write(
+                &path!("iso").join(&at),
+                &Record::parsed(Value::Null),
+                &answer.map(|wrote| path!("iso").join(&wrote)),
+            );
+        }
+        // Withdrawn, their reservations refunded: no event comes.
+        let pending = read_value(&iso, &path!("server/requests/pending"))
+            .await
+            .unwrap();
+        assert_eq!(pending, Value::Array(Vec::new()));
+        assert_eq!(cell.events.usage().calls, 1);
+        arms.observe_read(
+            &path!("iso/server/requests/pending"),
+            &Ok(Some(Record::parsed(pending))),
+        );
+        // The seek re-arms the sibling: nothing was credited to it.
+        assert_eq!(
+            arms.timers.into_iter().collect::<Vec<_>>(),
+            [(1, (60000, Value::from("t")))]
         );
     }
 
@@ -3238,14 +3467,96 @@ mod tests {
             .unwrap();
         assert_eq!(answer.get(&path!("eof")), Some(&Value::Bool(true)));
         assert_eq!(read_value(&iso, &at("console/rx/4")).await, bytes(""));
-        // What was queued is still read, before the end.
-        stdio.push("q\nrest");
-        assert_eq!(
-            read_value(&iso, &path!("stdio/stdin")).await,
-            Some(Value::from("q"))
-        );
-        assert_eq!(read_value(&iso, &at("console/rx/64")).await, bytes("rest"));
+        // The end is final: input arriving after it is never read.
+        stdio.push("late\nmore");
         assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+        assert_eq!(read_value(&iso, &at("console/rx/64")).await, bytes(""));
+        let answer = read_value(&iso, &path!("console/ready")).await.unwrap();
+        assert_eq!(answer.get(&path!("eof")), Some(&Value::Bool(true)));
+        assert_eq!(answer.get(&path!("readable")), Some(&Value::Integer(0)));
+    }
+
+    /// What was queued when the request came is still read — a partial
+    /// line as a last line, without a newline — and then the input ends.
+    #[tokio::test]
+    async fn queued_input_and_a_partial_line_are_read_before_the_end() {
+        let stdio = ScriptedStdio::interactive();
+        let (cell, iso) = console_surface(&stdio);
+        stdio.push("one\r\ntwo\npart");
+        cell.request_shutdown(ShutdownMode::Graceful);
+        for line in ["one", "two", "part"] {
+            assert_eq!(
+                read_value(&iso, &path!("stdio/stdin")).await,
+                Some(Value::from(line))
+            );
+        }
+        assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+        stdio.push("after\n");
+        assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+        assert_eq!(read_value(&iso, &at("console/rx/64")).await, bytes(""));
+
+        // Bytes alike: queued bytes, then empty for good.
+        let stdio = ScriptedStdio::interactive();
+        let (cell, iso) = console_surface(&stdio);
+        stdio.push("xyz");
+        cell.request_shutdown(ShutdownMode::Graceful);
+        let answer = read_value(&iso, &path!("console/ready")).await.unwrap();
+        assert_eq!(answer.get(&path!("readable")), Some(&Value::Integer(3)));
+        assert_eq!(answer.get(&path!("eof")), Some(&Value::Bool(false)));
+        assert_eq!(read_value(&iso, &at("console/rx/2")).await, bytes("xy"));
+        assert_eq!(read_value(&iso, &at("console/rx/2")).await, bytes("z"));
+        assert_eq!(read_value(&iso, &at("console/rx/2")).await, bytes(""));
+        stdio.push("w");
+        assert_eq!(read_value(&iso, &at("console/rx/2")).await, bytes(""));
+        assert_eq!(read_value(&iso, &path!("stdio/stdin")).await, None);
+    }
+
+    /// An immediate shutdown fails a parked input read as cancelled, as it
+    /// always did — never a graceful EOF.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_immediate_shutdown_fails_parked_input_reads() {
+        let stdio = ScriptedStdio::interactive();
+        let (cell, iso) = console_surface(&stdio);
+        let iso = Arc::new(iso);
+        let parked = |path: Path| {
+            let iso = iso.clone();
+            tokio::spawn(async move { iso.read(&path).await })
+        };
+        let line = parked(path!("stdio/stdin"));
+        let ready = parked(path!("console/ready"));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cell.request_shutdown(ShutdownMode::Immediate);
+        let wait = std::time::Duration::from_secs(5);
+        for read in [line, ready] {
+            let err = tokio::time::timeout(wait, read)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert!(err.is_cancelled(), "{err}");
+        }
+
+        // Without a console: the blocking-pool read fails alike.
+        let (release, blocked) = std::sync::mpsc::channel();
+        let (cell, iso) = surface_with(
+            Arc::new(BlockedStdin(std::sync::Mutex::new(blocked))),
+            BTreeMap::new(),
+            Vec::new(),
+        );
+        let iso = Arc::new(iso);
+        let reader = {
+            let iso = iso.clone();
+            tokio::spawn(async move { iso.read(&path!("stdio/stdin")).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cell.request_shutdown(ShutdownMode::Immediate);
+        let err = tokio::time::timeout(wait, reader)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert!(err.is_cancelled(), "{err}");
+        release.send(()).unwrap();
     }
 
     /// Without a console, a stdin read on the blocking pool ends as EOF

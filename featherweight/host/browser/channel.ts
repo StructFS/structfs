@@ -7,27 +7,37 @@
 // natively. One slot suffices — the producer keeps its own overflow
 // queue and refills on the worker's "taken" notification.
 //
-// Layout: Int32Array [state (0 empty / 1 full), byte length], then the
-// JSON payload bytes at offset 8.
+// Layout: Int32Array [state (0 empty / 1 full), byte length], then a
+// Float64 send time (`sentAt`), then the JSON payload bytes at offset 16.
 
-const HEADER_BYTES = 8;
+const STAMP_OFFSET = 8;
+const HEADER_BYTES = 16;
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+/// The wall clock both threads share, in milliseconds since the epoch
+/// (each thread's `performance.now()` counts from its own origin).
+export const sharedClock = (): number => performance.timeOrigin + performance.now();
 
 export function createChannel(capacity = 64 * 1024): SharedArrayBuffer {
   return new SharedArrayBuffer(HEADER_BYTES + capacity);
 }
 
 /// Producer side (main thread). Never blocks: when the slot is full the
-/// value waits in a local queue until the consumer signals "taken".
+/// value waits in a local queue until the consumer signals "taken". Each
+/// value is stamped with when it was sent, so the consumer can order it
+/// against what fell due meanwhile (a timer, as natively, is queued when
+/// it fires).
 export class ChannelSender {
   private readonly header: Int32Array;
+  private readonly stamp: Float64Array;
   private readonly body: Uint8Array;
-  private readonly pending: Uint8Array[] = [];
+  private readonly pending: { bytes: Uint8Array; at: number }[] = [];
 
   constructor(sab: SharedArrayBuffer) {
     this.header = new Int32Array(sab, 0, 2);
+    this.stamp = new Float64Array(sab, STAMP_OFFSET, 1);
     this.body = new Uint8Array(sab, HEADER_BYTES);
   }
 
@@ -36,7 +46,7 @@ export class ChannelSender {
     if (bytes.length > this.body.length) {
       throw new Error(`message exceeds channel capacity: ${bytes.length}`);
     }
-    this.pending.push(bytes);
+    this.pending.push({ bytes, at: sharedClock() });
     this.pump();
   }
 
@@ -45,10 +55,11 @@ export class ChannelSender {
   pump(): void {
     if (this.pending.length === 0) return;
     if (Atomics.load(this.header, 0) !== 0) return;
-    const bytes = this.pending.shift();
-    if (bytes === undefined) return;
-    this.body.set(bytes);
-    this.header[1] = bytes.length;
+    const next = this.pending.shift();
+    if (next === undefined) return;
+    this.body.set(next.bytes);
+    this.header[1] = next.bytes.length;
+    this.stamp[0] = next.at;
     Atomics.store(this.header, 0, 1);
     Atomics.notify(this.header, 0);
   }
@@ -58,10 +69,13 @@ export class ChannelSender {
 /// arrives — only legal off the main thread.
 export class ChannelReceiver {
   private readonly header: Int32Array;
+  private readonly stamp: Float64Array;
   private readonly body: Uint8Array;
+  private lastSentAt: number | undefined;
 
   constructor(sab: SharedArrayBuffer) {
     this.header = new Int32Array(sab, 0, 2);
+    this.stamp = new Float64Array(sab, STAMP_OFFSET, 1);
     this.body = new Uint8Array(sab, HEADER_BYTES);
   }
 
@@ -73,7 +87,13 @@ export class ChannelReceiver {
       return undefined;
     }
     const bytes = this.body.slice(0, this.header[1] ?? 0);
+    this.lastSentAt = this.stamp[0];
     Atomics.store(this.header, 0, 0);
     return JSON.parse(decoder.decode(bytes));
+  }
+
+  /// When the message `receive` last answered was sent (`sharedClock`).
+  sentAt(): number | undefined {
+    return this.lastSentAt;
   }
 }

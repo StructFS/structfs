@@ -82,10 +82,13 @@
 {"answer":{"failed":{"kind":"permission_denied","message":"policy refuses a connection to example.com:53"}},"op":"write","path":"udp/sockets/0/send","view":"api"}
 {"answer":{"wrote":"udp/sockets/0/send"},"op":"write","path":"udp/sockets/0/send","view":"api"}
 {"answer":{"found":"[\"structfs-value\",1,[\"map\",[[\"conns\",[\"map\",[[\"0\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"failed\"]]]]],[\"1\",[\"map\",[[\"readable\",[\"int\",\"0\"]],[\"room\",[\"int\",\"0\"]],[\"state\",[\"string\",\"failed\"]]]]]]]],[\"listeners\",[\"map\",[]]]]]]"},"op":"read","path":"tcp/ready","view":"api"}
-{"answer":{"failed":{"kind":"invalid_argument","message":"'tcp/ready/wait/100' is not a path of structfs.network (meta describes every path)"}},"op":"read","path":"tcp/ready/wait/100","view":"api"}
-{"answer":{"failed":{"kind":"invalid_argument","message":"'nope' is not a path of structfs.network (meta describes every path)"}},"op":"read","path":"nope","view":"api"}
-{"answer":{"failed":{"kind":"invalid_argument","message":"'tcp/conns/0/ready' is not a path of structfs.network (meta describes every path)"}},"op":"read","path":"tcp/conns/0/ready","view":"api"}
-{"answer":{"failed":{"kind":"invalid_argument","message":"'resolve/example/ready/x' is not a path of structfs.network (meta describes every path)"}},"op":"read","path":"resolve/example/ready/x","view":"api"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"'tcp/ready/wait/100' is not a path of structfs.network (meta lists every template)"}},"op":"read","path":"tcp/ready/wait/100","view":"api"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"'nope' is not a path of structfs.network (meta lists every template)"}},"op":"read","path":"nope","view":"api"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"'tcp/conns/0/ready' is not a path of structfs.network (meta lists every template)"}},"op":"read","path":"tcp/conns/0/ready","view":"api"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"'resolve/example/ready/x' is not a path of structfs.network (meta lists every template)"}},"op":"read","path":"resolve/example/ready/x","view":"api"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"'tcp/ready/waits' is not a path of structfs.network (meta lists every template)"}},"op":"read","path":"tcp/ready/waits","view":"api"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"'tcp/ready/wait/100' is not a path of structfs.network (meta lists every template)"}},"op":"write","path":"tcp/ready/wait/100","view":"api"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"'tcp/conns/0/redy' is not a path of structfs.network (meta lists every template)"}},"op":"write","path":"tcp/conns/0/redy","view":"api"}
 {"answer":"connected","guest":"80","id":"h1","op":"host-connect","view":"api"}
 {"answer":"refused","guest":"81","id":"h2","op":"host-connect","view":"api"}
 {"answer":"started","id":"w8","op":"wait","path":"tcp/listeners/0/ready","view":"api"}

@@ -58,7 +58,7 @@ const MANIFEST_FUEL: u64 = 10_000_000_000;
 /// The Block world declares no resources, so no resource table is needed.
 struct WasmBlockState<S, C> {
     root: Arc<Mutex<CoreToLL<S, C>>>,
-    limits: wasmtime::StoreLimits,
+    limits: adapter::BlockLimiter,
 }
 
 impl<S, C> WasmBlockState<S, C> {
@@ -67,13 +67,13 @@ impl<S, C> WasmBlockState<S, C> {
         Self::limited(root, codec, format, adapter::DEFAULT_MEMORY_LIMIT)
     }
 
-    /// State whose store caps every linear memory at `memory_limit`
-    /// bytes, with the limiter every binding shares (growth past the cap
-    /// traps, as in the core binding).
+    /// State whose store caps all the component's linear memories together
+    /// at `memory_limit` bytes, with the limiter every binding shares
+    /// (growth past the cap traps, as in the core binding).
     fn limited(root: S, codec: C, format: Format, memory_limit: usize) -> Self {
         Self {
             root: Arc::new(Mutex::new(CoreToLL::new(root, codec, format))),
-            limits: adapter::store_limits(memory_limit, true).build(),
+            limits: adapter::BlockLimiter::new(memory_limit, true),
         }
     }
 
@@ -142,14 +142,24 @@ impl ComponentEngine {
     /// An engine whose ticker interrupts cancelled guests every `interval`,
     /// with an explicit `memory_limit` in bytes: the most a component's
     /// manifest may declare (one declaring more is refused at preparation)
-    /// and each core memory's cap for a component declaring none. Growth
-    /// past a cap traps the guest.
+    /// and the cap on all its core memories together when it declares
+    /// none. Growth past the cap traps the guest.
     pub fn with_limits(interval: std::time::Duration, memory_limit: usize) -> Result<Arc<Self>> {
         Self::build(interval, adapter::MemoryBudget::explicit(memory_limit))
     }
 
+    /// An engine with a memory budget chosen outright: its ceiling for
+    /// declared needs and its grant for undeclared components
+    /// ([`adapter::MemoryBudget::new`]).
+    pub fn with_memory_budget(
+        interval: std::time::Duration,
+        memory: adapter::MemoryBudget,
+    ) -> Result<Arc<Self>> {
+        Self::build(interval, memory)
+    }
+
     fn build(interval: std::time::Duration, memory: adapter::MemoryBudget) -> Result<Arc<Self>> {
-        if memory.ceiling == 0 || memory.undeclared == 0 {
+        if memory.ceiling() == 0 || memory.undeclared() == 0 {
             return Err(RuntimeError::EngineConfig(
                 "memory limit must be positive".into(),
             ));
@@ -190,26 +200,49 @@ impl ComponentEngine {
     /// [why-manifest](https://github.com/StructFS/structfs/blob/main/isotope/rationale/04-why-manifest.md)).
     pub fn prepare(self: &Arc<Self>, bytes: &[u8]) -> Result<PreparedComponent> {
         let component = Component::new(&self.engine, bytes).map_err(wasm("component"))?;
+        // What its core memories need to start (unknown for a component
+        // whose resources Wasmtime cannot tell: the undeclared grant).
+        let initial = component
+            .resources_required()
+            .map(|r| adapter::InitialMemory::of(&r))
+            .unwrap_or_default();
+        initial.check(self.memory.ceiling())?;
         let linker = self.linker::<NoOpStore, NoCodec>()?;
-        // Up to the ceiling: what the component declares is not known
-        // until its manifest is read.
+        // What the component declares is not known until its manifest is
+        // read: what it needs to start, plus the undeclared grant as
+        // headroom (its `list<u8>` answer is allocated in the guest).
         let state = WasmBlockState::limited(
             NoOpStore,
             NoCodec,
             Format::OCTET_STREAM,
-            self.memory.ceiling,
+            self.memory.inspection(&initial),
         );
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
         store.set_fuel(MANIFEST_FUEL).map_err(wasm("fuel"))?;
         store.set_epoch_deadline(u64::MAX / 2);
-        let instance = BlockWorld::instantiate(&mut store, &component, &linker)
-            .map_err(wasm("instantiate"))?;
+        let instance = match BlockWorld::instantiate(&mut store, &component, &linker) {
+            Ok(instance) => instance,
+            // Its memories each fit the ceiling (checked above) but not
+            // together: the same typed refusal as the other admissions.
+            Err(e) => {
+                return Err(store
+                    .data()
+                    .limits
+                    .refusal()
+                    .unwrap_or_else(|| wasm("instantiate")(e)))
+            }
+        };
+        // All its core memories at their initial sizes, as measured.
+        let started = store.data().limits.memory_used();
         let manifest = instance
             .featherweight_block_block()
             .call_manifest(&mut store)
             .map_err(wasm("manifest"))?;
         let memory = self.admit_memory(&manifest)?;
+        // The memories' initial sizes together must fit what the
+        // component is admitted (spec 11: memory.max is the total).
+        adapter::admit_initial(started, memory)?;
         Ok(PreparedComponent {
             engine: self.clone(),
             component,
@@ -218,8 +251,9 @@ impl ComponentEngine {
         })
     }
 
-    /// Each core memory's cap for a component with this manifest: its
-    /// declared need, admitted against the ceiling, or the undeclared grant.
+    /// The cap on all core memories of a component with this manifest
+    /// together: its declared need, admitted against the ceiling, or the
+    /// undeclared grant.
     fn admit_memory(&self, manifest: &[u8]) -> Result<usize> {
         self.memory.admit(adapter::declared_memory(manifest)?)
     }
@@ -597,6 +631,168 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains(&ceiling.to_string()), "{err}");
+    }
+
+    /// A component with two core memories, `pages1` (the instance that
+    /// serves `manifest` and `run`) and `pages2` (a second instance whose
+    /// memory `run` grows by `run_grow` pages). Its `manifest` grows its
+    /// own memory by `manifest_grow` pages before answering `manifest`.
+    fn two_memory_component(
+        manifest: &str,
+        pages1: u32,
+        pages2: u32,
+        manifest_grow: u32,
+        run_grow: u32,
+    ) -> Vec<u8> {
+        let escaped = manifest.replace('"', "\\\"");
+        let len = manifest.len();
+        format!(
+            r#"(component
+              (core module $second
+                (memory (export "memory") {pages2})
+                (func (export "grow") (param i32) (result i32)
+                  (memory.grow (local.get 0))))
+              (core instance $two (instantiate $second))
+              (core module $first
+                (import "second" "grow" (func $grow (param i32) (result i32)))
+                (memory (export "memory") {pages1})
+                (data (i32.const 1024) "{escaped}")
+                (func (export "manifest") (result i32)
+                  (drop (memory.grow (i32.const {manifest_grow})))
+                  (i32.store (i32.const 2048) (i32.const 1024))
+                  (i32.store (i32.const 2052) (i32.const {len}))
+                  (i32.const 2048))
+                (func (export "run") (result i32)
+                  (drop (call $grow (i32.const {run_grow})))
+                  (i32.store8 (i32.const 3000) (i32.const 0))
+                  (i32.const 3000)))
+              (core instance $one (instantiate $first (with "second" (instance $two))))
+              (func $manifest (result (list u8))
+                (canon lift (core func $one "manifest") (memory $one "memory")))
+              (func $run (result (result (error string)))
+                (canon lift (core func $one "run") (memory $one "memory")))
+              (instance $block
+                (export "manifest" (func $manifest))
+                (export "run" (func $run)))
+              (export "featherweight:block/block@0.1.0" (instance $block)))"#
+        )
+        .into_bytes()
+    }
+
+    const PAGE: usize = 65_536;
+
+    fn resource_limit(error: &RuntimeError) -> bool {
+        matches!(error, RuntimeError::Store(e)
+            if featherweight_runtime::ErrorKind::of(e)
+                == featherweight_runtime::ErrorKind::ResourceLimit)
+    }
+
+    fn run_component(prepared: &PreparedComponent) -> Result<i32> {
+        prepared.run(
+            TestStore,
+            NoCodec,
+            Format::OCTET_STREAM,
+            None,
+            CancelToken::new(),
+            &featherweight_runtime::ExecutionMeter::default(),
+        )
+    }
+
+    /// A component's core memories share its declaration: 32 + 16 pages
+    /// start within 64, the second may grow by 10 more, but not by 20 —
+    /// though each memory alone would stay within 64 pages.
+    #[tokio::test]
+    async fn a_components_memories_share_its_declared_need() {
+        let engine = ComponentEngine::new().unwrap();
+        let declares = format!(r#"{{"memory":{{"max":{}}}}}"#, 64 * PAGE);
+        let within = engine
+            .prepare(&two_memory_component(&declares, 32, 16, 0, 10))
+            .unwrap();
+        assert_eq!(within.memory, 64 * PAGE);
+        assert_eq!(run_component(&within).unwrap(), 0);
+        let past = engine
+            .prepare(&two_memory_component(&declares, 32, 16, 0, 20))
+            .unwrap();
+        let err = run_component(&past).unwrap_err();
+        assert!(err.to_string().contains("growing memory"), "{err}");
+    }
+
+    /// At preparation: a need above the ceiling is refused, and so are
+    /// initial memories whose sum exceeds the admission though each fits.
+    #[tokio::test]
+    async fn a_component_is_admitted_at_prepare() {
+        let engine = ComponentEngine::with_memory_budget(
+            adapter::DEFAULT_EPOCH_INTERVAL,
+            adapter::MemoryBudget::new(256 * PAGE, 64 * PAGE).unwrap(),
+        )
+        .unwrap();
+        let too_much = format!(r#"{{"memory":{{"max":{}}}}}"#, 512 * PAGE);
+        let err = engine
+            .prepare(&two_memory_component(&too_much, 1, 1, 0, 0))
+            .err()
+            .unwrap();
+        assert!(resource_limit(&err), "{err}");
+        assert!(err.to_string().contains(&(256 * PAGE).to_string()), "{err}");
+
+        let declares = format!(r#"{{"memory":{{"max":{}}}}}"#, 48 * PAGE);
+        let err = engine
+            .prepare(&two_memory_component(&declares, 32, 32, 0, 0))
+            .err()
+            .unwrap();
+        assert!(resource_limit(&err), "{err}");
+        let message = err.to_string();
+        assert!(message.contains(&(64 * PAGE).to_string()), "{message}");
+        assert!(message.contains(&(48 * PAGE).to_string()), "{message}");
+    }
+
+    /// Memories that each fit the ceiling but together exceed it are
+    /// refused at prepare with the same typed `resource_limit`, naming
+    /// both numbers, declared or not; a sum exactly at the ceiling fits.
+    #[tokio::test]
+    async fn a_components_summed_initial_memory_above_the_ceiling_is_typed() {
+        let engine = ComponentEngine::with_memory_budget(
+            adapter::DEFAULT_EPOCH_INTERVAL,
+            adapter::MemoryBudget::new(48 * PAGE, 16 * PAGE).unwrap(),
+        )
+        .unwrap();
+        let declares = format!(r#"{{"memory":{{"max":{}}}}}"#, 48 * PAGE);
+        for manifest in ["{}", declares.as_str()] {
+            let err = engine
+                .prepare(&two_memory_component(manifest, 32, 32, 0, 0))
+                .err()
+                .unwrap();
+            assert!(resource_limit(&err), "{err}");
+            let message = err.to_string();
+            assert!(message.contains(&(64 * PAGE).to_string()), "{message}");
+            assert!(message.contains(&(48 * PAGE).to_string()), "{message}");
+        }
+        engine
+            .prepare(&two_memory_component(&declares, 32, 16, 0, 0))
+            .unwrap();
+    }
+
+    /// The `manifest` call runs under the initial memories plus the
+    /// undeclared grant: a component starting above the grant may still
+    /// allocate its answer, but may not grow to the ceiling.
+    #[tokio::test]
+    async fn a_components_manifest_runs_under_its_initial_memory_plus_the_grant() {
+        let engine = ComponentEngine::with_memory_budget(
+            adapter::DEFAULT_EPOCH_INTERVAL,
+            adapter::MemoryBudget::new(1024 * PAGE, 16 * PAGE).unwrap(),
+        )
+        .unwrap();
+        let declares = format!(r#"{{"memory":{{"max":{}}}}}"#, 128 * PAGE);
+        // 32 + 8 pages start above the 16-page grant; one page allocated.
+        let prepared = engine
+            .prepare(&two_memory_component(&declares, 32, 8, 1, 0))
+            .unwrap();
+        assert_eq!(run_component(&prepared).unwrap(), 0);
+        // Growing 100 pages in `manifest` passes the headroom.
+        let err = engine
+            .prepare(&two_memory_component(&declares, 32, 8, 100, 0))
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("growing memory"), "{err}");
     }
 
     #[tokio::test]

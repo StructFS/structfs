@@ -182,7 +182,7 @@
 {"answer":{"wrote":"iso/timers/0"},"op":"write","path":"iso/timers","wrote":"59d826598470ffb2"}
 {"answer":{"wrote":"iso/timers/1"},"op":"write","path":"iso/timers","wrote":"e38586f4b63c625c"}
 {"answer":{"found":{"parsed":{"0":"armed: write Null to cancel","1":"armed: write Null to cancel"}}},"op":"read","path":"iso/timers"}
-{"answer":"absent","op":"read","path":"iso/timers/0"}
+{"answer":{"found":{"parsed":"armed: write Null to cancel"}},"op":"read","path":"iso/timers/0"}
 {"answer":{"wrote":"iso/timers/00"},"op":"write","path":"iso/timers/00","wrote":"95ad956a0f463cb7"}
 {"answer":{"found":{"parsed":{"0":"armed: write Null to cancel","1":"armed: write Null to cancel"}}},"op":"read","path":"iso/timers"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"timers accept only Null (cancel)"}},"op":"write","path":"iso/timers/0","wrote":"92a337913d030e9a"}
@@ -207,3 +207,23 @@
 {"answer":{"failed":{"kind":"no_route","message":"","path":"iso/self/id/x"}},"op":"read","path":"iso/self/id/x"}
 {"answer":{"failed":{"kind":"no_route","message":"","path":"iso/server/requests/pending/0"}},"op":"read","path":"iso/server/requests/pending/0"}
 {"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/self/interface/x"}},"op":"write","path":"iso/self/interface/x","wrote":"92a337913d030e9a"}
+{"answer":{"wrote":"iso/timers/2"},"op":"write","path":"iso/timers","wrote":"296db5c34d75bb1b"}
+{"answer":{"found":{"parsed":false}},"op":"read","path":"iso/server/cancelled/0"}
+{"answer":{"found":{"parsed":{"data":"x","op":"read","path":"kv/a","respond_to":"iso/server/responses/0"}}},"op":"read","path":"iso/server/requests"}
+{"answer":{"found":{"parsed":{"op":"timer","tag":"t"}}},"op":"read","path":"iso/server/requests"}
+{"answer":{"found":{"parsed":{"data":"y","op":"read","path":"kv/b","respond_to":"iso/server/responses/1"}}},"op":"read","path":"iso/server/requests"}
+{"answer":{"wrote":"iso/server/responses/0"},"op":"write","path":"iso/server/responses/0","wrote":"73d1e36c60fb7b28"}
+{"answer":{"found":{"parsed":true}},"op":"read","path":"iso/server/cancelled/0"}
+{"answer":{"found":{"parsed":false}},"op":"read","path":"iso/server/cancelled/1"}
+{"answer":{"wrote":"iso/server/responses/1"},"op":"write","path":"iso/server/responses/1","wrote":"73d1e36c60fb7b28"}
+{"answer":{"found":{"parsed":true}},"op":"read","path":"iso/server/cancelled/18446744073709551615"}
+{"answer":{"failed":{"kind":"invalid_argument","message":"bad response token '18446744073709551616'"}},"op":"read","path":"iso/server/cancelled/18446744073709551616"}
+{"answer":{"wrote":"iso/timers/3"},"op":"write","path":"iso/timers","wrote":"ce1a5fb71e3ea721"}
+{"answer":{"wrote":"iso/timers/3"},"op":"write","path":"iso/timers/3","wrote":"95ad956a0f463cb7"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/server/requests/pending"}
+{"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/timers"}
+{"answer":{"wrote":"iso/watches/5"},"op":"write","path":"iso/watches","wrote":"cd52929313f0340d"}
+{"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/watches"}
+{"answer":"absent","op":"read","path":"iso/watches/5"}
+{"answer":{"wrote":"iso/watches/5"},"op":"write","path":"iso/watches/5","wrote":"95ad956a0f463cb7"}
+{"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/server/requests/pending"}

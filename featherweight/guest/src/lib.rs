@@ -222,19 +222,25 @@ pub mod sdk {
     const RECORD: usize = 8;
 
     /// The layout `block_alloc` allocates a `len`-byte buffer with.
-    fn alloc_layout(len: usize) -> std::alloc::Layout {
+    pub(crate) fn alloc_layout(len: usize) -> std::alloc::Layout {
         let align = if len == RECORD { RECORD } else { 1 };
         std::alloc::Layout::from_size_align(len, align).unwrap()
     }
 
     /// The guest's one obligation: hand the host writable memory
-    /// (8-aligned for an 8-byte request).
+    /// (8-aligned for an 8-byte request). Out of memory, it aborts (the
+    /// guest traps) rather than hand the host a null pointer.
     #[no_mangle]
     pub extern "C" fn block_alloc(len: i32) -> *mut u8 {
         if len <= 0 {
             return std::ptr::null_mut();
         }
-        unsafe { std::alloc::alloc(alloc_layout(len as usize)) }
+        let layout = alloc_layout(len as usize);
+        let ptr = unsafe { std::alloc::alloc(layout) };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        ptr
     }
 
     /// Take ownership of a host-filled ret buffer.
@@ -243,6 +249,10 @@ pub mod sdk {
         let ptr = ret.ptr as *mut u8;
         if len == 0 {
             Vec::new()
+        } else if ptr.is_null() {
+            // Hosts never deliver through a null buffer (spec 11); a host
+            // that did broke the binding, and its bytes are not ours.
+            panic!("the host delivered {len} bytes at a null pointer")
         } else if len == RECORD {
             // 8-aligned, not Vec<u8>'s layout: copy the 8 bytes out and
             // free the buffer with the layout it was allocated with.
@@ -414,6 +424,60 @@ pub mod state;
 /// Capability-profile schemas (`structfs_state::profiles`).
 #[cfg(feature = "state")]
 pub use structfs_state::profiles;
+
+/// `block_alloc`'s alignment, under an allocator that misaligns every
+/// byte-aligned request (as a bump allocator may): only a layout that asks
+/// for 8 gets 8, so this fails if `block_alloc(8)` stops asking.
+#[cfg(test)]
+mod alloc_tests {
+    use std::alloc::{GlobalAlloc, Layout, System};
+
+    /// Hands every alignment-1 request an odd address.
+    struct Misaligning;
+
+    unsafe impl GlobalAlloc for Misaligning {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            if layout.align() == 1 {
+                let base = System.alloc(Layout::from_size_align_unchecked(layout.size() + 1, 2));
+                if base.is_null() {
+                    base
+                } else {
+                    base.add(1)
+                }
+            } else {
+                System.alloc(layout)
+            }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if layout.align() == 1 {
+                System.dealloc(
+                    ptr.sub(1),
+                    Layout::from_size_align_unchecked(layout.size() + 1, 2),
+                );
+            } else {
+                System.dealloc(ptr, layout)
+            }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Misaligning = Misaligning;
+
+    #[test]
+    fn block_alloc_8_is_8_aligned_and_others_are_vec_layout() {
+        for _ in 0..4 {
+            let record = super::sdk::block_alloc(8);
+            assert_eq!(record as usize % 8, 0, "block_alloc(8) = {record:p}");
+            unsafe { std::alloc::dealloc(record, super::sdk::alloc_layout(8)) };
+        }
+        // Other sizes keep Vec<u8>'s layout, so a buffer becomes its Vec.
+        assert_eq!(super::sdk::alloc_layout(13), Layout::new::<[u8; 13]>());
+        let odd = super::sdk::block_alloc(13);
+        assert_eq!(odd as usize % 2, 1, "the misaligning allocator is in use");
+        drop(unsafe { Vec::from_raw_parts(odd, 13, 13) });
+    }
+}
 
 #[cfg(test)]
 mod codec_diagnostic_tests {

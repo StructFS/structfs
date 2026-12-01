@@ -923,7 +923,8 @@ export class PrefixArms {
               : typeof ms === "bigint" && ms >= 0n
                 ? ms
                 : undefined;
-        if (id !== undefined && span !== undefined) {
+        // A u64, as `iso/timers` takes it (larger arms nothing).
+        if (id !== undefined && span !== undefined && span < 2n ** 64n) {
           this.nextTimer = Math.max(this.nextTimer, Number(id) + 1);
           this.timers.set(Number(id), { ms: span, tag: data?.["tag"] ?? null });
         }

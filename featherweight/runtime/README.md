@@ -129,7 +129,7 @@ Other artifact kinds attach as adapters through
 teaches the runtime to run WIT component-model artifacts as blocks.
 Adapters configure, tick, limit and arm their Wasmtime engines with the
 runtime's hidden `adapter` hooks (`configure_engine`, `start_ticker`,
-`store_limits`, `arm_store`) so metering, memory limits and cancellation
+`BlockLimiter`, `arm_store`) so metering, memory limits and cancellation
 match the core binding; those hooks name Wasmtime types and are outside the
 semver contract. An adapter builds on the runtime's re-exported engine,
 `featherweight_runtime::adapter::wasmtime` — `featherweight-component` turns
@@ -144,8 +144,12 @@ of one `run()` call) does not rewrite the imports:
 over a `core_wasm::CoreImports` kept in its store data, with the runtime's
 own checks — range validation, the 64 MiB transfer cap, `block_alloc`
 delivery, typed status codes, and (when `metered`/`governed`) meter samples
-and the cancellation/deadline check at every import. Like the other hooks,
-it names Wasmtime types.
+and the cancellation/deadline check at every import. A driver that grants
+fuel per turn reports each grant with `CoreImports::refueled`, so the meter
+counts the whole run. The imports do not limit memory: the driver installs
+`adapter::BlockLimiter::for_manifest(manifest, &budget, trap)` as its
+store's limiter, so the block's declared `memory.max` applies as it does in
+the runtime's own bindings. Like the other hooks, these name Wasmtime types.
 
 ### Turn-driven blocks
 
@@ -236,18 +240,19 @@ interval) or `ComponentEngine::with_epoch_interval` in the adapter.
 10 ms epoch ticker, bounded compilation concurrency, up to 10,000 active
 guest stores, and a 4 GiB memory ceiling. A block's manifest declares the
 most linear memory it needs (`"memory": {"max": BYTES}`, spec 11 *Declared
-memory*): preparation refuses a need above the ceiling with a
-`resource_limit` error naming both numbers, and each store is capped at the
-declared need — or at 64 MiB when the block declares none.
-`with_limits` configures the store count and an explicit memory limit,
-which is both the ceiling for declared needs and the grant for undeclared
-blocks (as the single limit was in 0.5; `adapter::MemoryBudget`).
-`ExecutionPolicy::with_memory_bytes` tightens the ceiling per run (and is
-an undeclared block's limit for that run). Prepared stores
-also allow one memory, one table (up to 100,000 elements), and one instance.
+memory*): preparation refuses a need above the ceiling, or an initial
+memory above what the block is admitted, with a `resource_limit` error
+naming both numbers, and each store is capped at the declared need — or at
+64 MiB when the block declares none. `with_limits` configures the store
+count and an explicit memory limit, which is both the ceiling for declared
+needs and the grant for undeclared blocks (as the single limit was in 0.5);
+`with_memory_budget` takes an `adapter::MemoryBudget` that sets the two
+apart. `ExecutionPolicy::with_memory_bytes` only tightens: it lowers the
+ceiling per run and caps an undeclared block's grant. Prepared stores also
+allow one memory, one table (up to 100,000 elements), and one instance.
 These are host policy defaults, not new binding requirements. Manifest
-inspection runs under the ceiling. Hosts must budget aggregate memory
-separately.
+inspection runs under the module's initial memory plus the undeclared
+grant, within the ceiling. Hosts must budget aggregate memory separately.
 
 Call `engine.prepare(bytes).await` once for a verified artifact and retain the
 returned `CoreWasmBlock` in an `Arc`. Preparation compiles once and retrieves a

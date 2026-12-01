@@ -43,6 +43,7 @@ export interface BlockStoreConfig {
   /// Deterministic time and entropy, derived from `seed` and `block`.
   determinism?: { seed: number | bigint; block: string };
   mailbox?: IsoStoreOptions["mailbox"];
+  mailboxSentAt?: IsoStoreOptions["mailboxSentAt"];
   onResponse?: IsoStoreOptions["onResponse"];
   onStdio?: IsoStoreOptions["onStdio"];
   onLog?: IsoStoreOptions["onLog"];
@@ -169,6 +170,7 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   if (config.env !== undefined) options.env = config.env;
   if (sources !== undefined) options.sources = sources;
   if (config.mailbox !== undefined) options.mailbox = config.mailbox;
+  if (config.mailboxSentAt !== undefined) options.mailboxSentAt = config.mailboxSentAt;
   if (config.onResponse !== undefined) options.onResponse = config.onResponse;
   if (config.onStdio !== undefined) options.onStdio = config.onStdio;
   if (config.onLog !== undefined) options.onLog = config.onLog;
