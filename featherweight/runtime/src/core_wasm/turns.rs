@@ -84,6 +84,21 @@ fn turn_trap(error: wasmtime::Error) -> RuntimeError {
     RuntimeError::wasm("turn", format!("{error:#}"))
 }
 
+/// A seek to stamp `target` that the run cannot land: it reached `now`.
+fn unit_refused(target: u64, now: u64) -> RuntimeError {
+    RuntimeError::Store(StoreError::conflict(format!(
+        "cannot seek to stamp {target}: the replayed run reached stamp {now} and no boundary \
+         at {target}"
+    )))
+}
+
+/// A seek to a unit of a Block that exports no `turn_stamp`.
+fn unexported(target: u64) -> RuntimeError {
+    RuntimeError::Store(StoreError::conflict(format!(
+        "cannot seek to stamp {target}: the block exports no turn_stamp"
+    )))
+}
+
 impl CoreWasmBlock {
     /// Run a Block over its namespace: driven in turns when the module
     /// exports `turn`, through `run` otherwise.
@@ -152,8 +167,29 @@ impl CoreWasmBlock {
                 // into the guest.
                 return Err(StoreError::cancelled("block shutdown (immediate)").into());
             }
+            // A seek to a unit lands at the first boundary at its stamp.
+            if let Some(target) = namespace(store).stamp_horizon() {
+                let now = stamp_of(stamp, &mut *store).ok_or_else(|| unexported(target))?;
+                if now > target {
+                    return Err(unit_refused(target, now));
+                }
+                if now == target {
+                    namespace(store).land().await?;
+                }
+            }
+            // The budget a seek to a unit calls the recorded turn with,
+            // when the turn crosses the stamp: it is split there.
+            let mut short = None;
             let (budget, woke) = match namespace(store).next_turn().await? {
-                NextTurn::Recorded { budget, woke } => (budget, woke),
+                NextTurn::Recorded { budget, woke } => {
+                    if let Some(target) = namespace(store).stamp_horizon() {
+                        let now = stamp_of(stamp, &mut *store).unwrap_or_default();
+                        if now.saturating_add(budget) > target {
+                            short = Some(target - now);
+                        }
+                    }
+                    (budget, woke)
+                }
                 NextTurn::Live => {
                     // A seek that handed off at an idle boundary waits for
                     // its wake set now: its prefix evaluated none.
@@ -166,8 +202,15 @@ impl CoreWasmBlock {
                     (spec.quantum, status.woke())
                 }
                 // A replay whose transcript ends at a boundary: the
-                // recorded run ended there.
-                NextTurn::Ended => return Ok(0),
+                // recorded run ended there — short of a seek's stamp, the
+                // seek is refused.
+                NextTurn::Ended => {
+                    if let Some(target) = namespace(store).stamp_horizon() {
+                        let now = stamp_of(stamp, &mut *store).unwrap_or_default();
+                        return Err(unit_refused(target, now));
+                    }
+                    return Ok(0);
+                }
             };
             namespace(store).begin_turn(budget, &woke).await?;
             if let Some(fuel) = backstop {
@@ -180,7 +223,10 @@ impl CoreWasmBlock {
             }
             turns.begin(woke);
             let called = turn
-                .call_async(&mut *store, i64::try_from(budget).unwrap_or(i64::MAX))
+                .call_async(
+                    &mut *store,
+                    i64::try_from(short.unwrap_or(budget)).unwrap_or(i64::MAX),
+                )
                 .await;
             turns.end();
             if let Some(fuel) = backstop {
@@ -196,7 +242,34 @@ impl CoreWasmBlock {
             if let Some(stamped) = stamped {
                 meter.counter("stamp", &spec.unit, stamped)?;
             }
+            if let (Some(_), turn::RUNNING) = (short, result) {
+                // The split turn spent its short budget: it lands at the
+                // stamp (declared metering bounds it to exactly that). The
+                // recorded turned line belongs to the whole turn, and the
+                // run goes live from here; the rest of the turn is a
+                // continuation.
+                let target = namespace(store).stamp_horizon().unwrap_or_default();
+                if stamped != Some(target) {
+                    return Err(unit_refused(target, stamped.unwrap_or_default()));
+                }
+                namespace(store).land().await?;
+                status = Status::Running;
+                continue;
+            }
             namespace(store).end_turn(result, stamped).await?;
+            // A run that finishes or stops short of a seek's stamp
+            // refuses it; one that finishes at it lands there.
+            if let (Some(target), turn::FINISHED | turn::STOPPED) =
+                (namespace(store).stamp_horizon(), result)
+            {
+                let now = stamped.unwrap_or_default();
+                if now < target {
+                    return Err(unit_refused(target, now));
+                }
+                if result == turn::FINISHED {
+                    namespace(store).land().await?;
+                }
+            }
             status = match result {
                 turn::RUNNING => Status::Running,
                 turn::IDLE => {

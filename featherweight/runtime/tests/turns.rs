@@ -832,3 +832,100 @@ fn replay_key_mismatches_are_typed() {
         "conflict: replay key mismatch: recorded `none`, artifact declares `k`"
     );
 }
+
+/// Seek the recorded counter to `stamp`, pausing there.
+fn seek_runtime(provider: &Arc<TranscriptProvider>, stamp: u64, pause: bool) -> Runtime {
+    runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_transcripts(TranscriptMode::SeekStamp {
+                provider: provider.clone(),
+                target: "turns/c".to_string(),
+                stamp,
+                pause,
+                to: Arc::new(|_: &str| None),
+            }),
+        ScriptedStdio::interactive(),
+    )
+}
+
+/// Spec 16 test 13: for twelve stamps — 0, on turn boundaries, inside
+/// turns, at an idle phase, and the last stamp — a pausing seek holds the
+/// Block with its `turn_stamp` at the stamp, after exactly the turns a
+/// straight run takes to its first boundary there (the turn that crosses
+/// the stamp split). Released, it runs on live (seeded sources
+/// fast-forwarded) to the recorded end.
+///
+/// Holds and observation are later stages, so the held state is read
+/// from the driver's counters (`stamp`, `turns`) rather than from memory;
+/// split invariance (test 1) is what makes the split turn's state the
+/// straight run's.
+#[tokio::test(flavor = "multi_thread")]
+async fn seek_to_a_unit_lands_exactly() {
+    let (_transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let record = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&record, dir.path(), &counter_wat(), &["12000"])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+
+    // (stamp, the turns a straight run takes to its first boundary there)
+    for (stamp, turns) in [
+        (0u64, 0u64),
+        (1000, 1),
+        (3000, 3),
+        (1234, 2),
+        (2950, 3),
+        (4999, 5),
+        // The idle phase: the 5th turn returns idle at 5000.
+        (5000, 5),
+        (5001, 6),
+        (7777, 8),
+        (10000, 10),
+        (11500, 12),
+        // The last stamp: the run finishes there.
+        (12000, 12),
+    ] {
+        let seek = seek_runtime(&provider, stamp, true);
+        let assembly = instantiate(&seek, dir.path(), &counter_wat(), &["12000"]);
+        let cell = assembly.public_cell();
+        let held = |cell: &BlockView| {
+            let usage = cell.usage();
+            (
+                usage.counters.get("stamp").map_or(0, |c| c.value),
+                usage.counters.get("turns").map_or(0, |c| c.value),
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while held(&cell) != (stamp, turns) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("stamp {stamp}: reached {:?}", held(&cell)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(held(&cell), (stamp, turns), "stamp {stamp}: not held");
+        assert_eq!(cell.state(), BlockState::Running, "stamp {stamp}");
+        // Released by its shutdown, it hands off and runs on live.
+        assert!(assembly.shutdown(Duration::from_secs(10)).await.complete());
+        let cell = assembly.public_cell();
+        assert_eq!(
+            cell.state(),
+            BlockState::Stopped,
+            "stamp {stamp}: {:?}",
+            cell.last_error()
+        );
+        assert_eq!(held(&cell).0, 12000, "stamp {stamp}");
+    }
+
+    // A stamp the recorded run never reaches refuses the seek.
+    let seek = seek_runtime(&provider, 12001, false);
+    let cell = finish(instantiate(&seek, dir.path(), &counter_wat(), &["12000"])).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let error = cell.last_error().unwrap();
+    assert!(error.contains("cannot seek to stamp 12001"), "{error}");
+}

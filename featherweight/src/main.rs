@@ -166,9 +166,18 @@ struct Modes {
     #[arg(long, value_name = "DIR", global = true)]
     seek: Option<PathBuf>,
 
-    /// With --seek: stop the replay at SEQ on DIR/session.jsonl's timeline.
-    #[arg(long, value_name = "SEQ", global = true, requires = "seek")]
-    at: Option<u64>,
+    /// With --seek: stop the replay at SEQ on DIR/session.jsonl's timeline,
+    /// or, as BLOCK@N, where the turn-driven block keyed BLOCK (its
+    /// transcript key, `assembly/block`) first reaches stamp N in its own
+    /// unit (spec 16); every other block stops where the session log puts
+    /// it then.
+    #[arg(long, value_name = "SEQ|BLOCK@N", global = true, requires = "seek")]
+    at: Option<String>,
+
+    /// With --at BLOCK@N: hold BLOCK at the landing point instead of
+    /// handing off; until holds exist, its shutdown releases it.
+    #[arg(long, global = true, requires = "at")]
+    pause: bool,
 
     /// Deterministic sources: seeded entropy and a virtual clock, so two
     /// runs with one seed see the same inputs (blocks still run in
@@ -520,21 +529,7 @@ fn failure(message: impl std::fmt::Display) -> ! {
 fn transcript_provider(dir: PathBuf, fresh: bool) -> Arc<TranscriptProvider> {
     let claimed = std::sync::Mutex::new(HashMap::<String, String>::new());
     Arc::new(move |block: &str| {
-        let mut file = dir.clone();
-        for segment in block.split('/') {
-            let safe: String = segment
-                .chars()
-                .map(|c| match c {
-                    'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '#' | '.' => c,
-                    _ => '_',
-                })
-                .collect();
-            file.push(if safe == ".." { "__".to_string() } else { safe });
-        }
-        file.set_file_name(format!(
-            "{}.transcript.jsonl",
-            file.file_name().unwrap_or_default().to_string_lossy()
-        ));
+        let file = transcript_file(&dir, block);
         {
             let mut claimed = claimed.lock().unwrap_or_else(|e| e.into_inner());
             let owner = claimed
@@ -562,17 +557,34 @@ fn transcript_provider(dir: PathBuf, fresh: bool) -> Arc<TranscriptProvider> {
     })
 }
 
-/// Per-block seek horizons for "the state just after session `seq`",
-/// read from `dir`'s session log.
-fn seek_horizons(
-    dir: &std::path::Path,
-    seq: u64,
-) -> Arc<featherweight_runtime::transcript::SeekPoint> {
+/// The file holding `block`'s transcript in `dir`: the key's segments as
+/// directories, each sanitized, the last named `<segment>.transcript.jsonl`.
+fn transcript_file(dir: &std::path::Path, block: &str) -> PathBuf {
+    let mut file = dir.to_path_buf();
+    for segment in block.split('/') {
+        let safe: String = segment
+            .chars()
+            .map(|c| match c {
+                'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '#' | '.' => c,
+                _ => '_',
+            })
+            .collect();
+        file.push(if safe == ".." { "__".to_string() } else { safe });
+    }
+    file.set_file_name(format!(
+        "{}.transcript.jsonl",
+        file.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    file
+}
+
+/// `dir`'s session log, which `--at` needs.
+fn read_session(dir: &std::path::Path) -> Vec<SessionEntry> {
     let session = dir.join("session.jsonl");
     if !session.exists() {
         usage_error(format!("--at needs {}", session.display()));
     }
-    let entries = LogStore::open(JsonlFileBacking::new(&session))
+    LogStore::open(JsonlFileBacking::new(&session))
         .and_then(|mut log| featherweight_runtime::transcript::read_log_sync(&mut log))
         .and_then(|items| {
             items
@@ -580,12 +592,72 @@ fn seek_horizons(
                 .map(structfs_serde_store::from_value::<SessionEntry>)
                 .collect::<Result<Vec<_>, _>>()
         })
-        .unwrap_or_else(|e| {
-            usage_error(format!("{} is not a session log: {e}", session.display()))
-        });
+        .unwrap_or_else(|e| usage_error(format!("{} is not a session log: {e}", session.display())))
+}
+
+/// Per-block seek horizons for "the state just after session `seq`",
+/// read from `dir`'s session log.
+fn seek_horizons(
+    dir: &std::path::Path,
+    seq: u64,
+) -> Arc<featherweight_runtime::transcript::SeekPoint> {
+    let entries = read_session(dir);
     let cursors = SessionEntry::cursors_at(&entries, seq)
         .unwrap_or_else(|e| usage_error(format!("cannot seek to --at {seq}: {e}")));
     Arc::new(move |key: &str| Some(cursors.get(key).copied().unwrap_or(0)))
+}
+
+/// Every other block's horizon for a seek of `block` to `stamp` (spec 16,
+/// *Seek to a unit*): the session-log `seq` of `block`'s last operation
+/// before its landing point, as `--at SEQ` would place them.
+fn unit_horizons(
+    dir: &std::path::Path,
+    block: &str,
+    stamp: u64,
+) -> Arc<featherweight_runtime::transcript::SeekPoint> {
+    let file = transcript_file(dir, block);
+    let lines = LogStore::open(JsonlFileBacking::new(&file))
+        .and_then(|mut log| featherweight_runtime::transcript::read_log_sync(&mut log))
+        .unwrap_or_else(|e| usage_error(format!("cannot read {}: {e}", file.display())));
+    let ops = featherweight_runtime::transcript::unit_horizon(&lines, stamp)
+        .unwrap_or_else(|e| usage_error(format!("cannot seek to --at {block}@{stamp}: {e}")));
+    if ops == 0 {
+        return Arc::new(|_: &str| Some(0));
+    }
+    let session = read_session(dir);
+    let landing = session
+        .iter()
+        .filter(|entry| entry.block == block && !entry.observation)
+        .nth(usize::try_from(ops - 1).unwrap_or(usize::MAX))
+        .map(|entry| entry.seq)
+        .unwrap_or_else(|| {
+            usage_error(format!(
+                "cannot seek to --at {block}@{stamp}: the session log holds fewer than {ops} \
+                 of its operations"
+            ))
+        });
+    let cursors = SessionEntry::cursors_at(&session, landing)
+        .unwrap_or_else(|e| usage_error(format!("cannot seek to --at {block}@{stamp}: {e}")));
+    Arc::new(move |key: &str| Some(cursors.get(key).copied().unwrap_or(0)))
+}
+
+/// What `--at` names: a session-log `seq`, or `BLOCK@N`.
+enum At {
+    Seq(u64),
+    Unit(String, u64),
+}
+
+fn parse_at(at: &str) -> At {
+    if let Ok(seq) = at.parse() {
+        return At::Seq(seq);
+    }
+    match at.rsplit_once('@') {
+        Some((block, stamp)) if !block.is_empty() => match stamp.parse() {
+            Ok(stamp) => At::Unit(block.to_string(), stamp),
+            Err(_) => usage_error(format!("--at {at}: N in BLOCK@N must be a stamp")),
+        },
+        _ => usage_error(format!("--at {at}: expected SEQ or BLOCK@N")),
+    }
 }
 
 fn transcript_mode(modes: &Modes) -> TranscriptMode {
@@ -598,9 +670,21 @@ fn transcript_mode(modes: &Modes) -> TranscriptMode {
     if let Some(dir) = &modes.seek {
         // Without --at, every block replays its whole transcript before
         // going live.
-        let to = match modes.at {
+        let to = match modes.at.as_deref().map(parse_at) {
             None => Arc::new(|_: &str| None) as Arc<featherweight_runtime::transcript::SeekPoint>,
-            Some(seq) => seek_horizons(dir, seq),
+            Some(At::Seq(_)) if modes.pause => {
+                usage_error("--pause needs --at BLOCK@N: only a seek to a unit pauses")
+            }
+            Some(At::Seq(seq)) => seek_horizons(dir, seq),
+            Some(At::Unit(target, stamp)) => {
+                return TranscriptMode::SeekStamp {
+                    provider: transcript_provider(dir.clone(), false),
+                    to: unit_horizons(dir, &target, stamp),
+                    target,
+                    stamp,
+                    pause: modes.pause,
+                }
+            }
         };
         return TranscriptMode::Seek {
             provider: transcript_provider(dir.clone(), false),

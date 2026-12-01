@@ -128,6 +128,26 @@ pub enum TranscriptMode {
         provider: Arc<TranscriptProvider>,
         to: Arc<SeekPoint>,
     },
+    /// A seek to a unit (spec 16, *Seek to a unit*): the turn-driven
+    /// block keyed `target` replays turn by turn until its `turn_stamp`
+    /// first reads `stamp` — the turn that crosses it is split, called
+    /// with just the budget that reaches it — and hands off there; every
+    /// other block seeks to the operation count `to` gives it, as
+    /// [`TranscriptMode::Seek`] does. A target that exports no
+    /// `turn_stamp`, or whose run finishes, stops or fails short of
+    /// `stamp`, refuses the seek (`conflict`).
+    ///
+    /// With `pause`, the target is held at the landing point instead of
+    /// handing off. Holds are not built yet, so in this release only the
+    /// Block's shutdown releases it (and it then runs live to its end);
+    /// other blocks are not held.
+    SeekStamp {
+        provider: Arc<TranscriptProvider>,
+        target: String,
+        stamp: u64,
+        pause: bool,
+        to: Arc<SeekPoint>,
+    },
 }
 
 /// Per-block seek horizon: how many operations to replay before
@@ -330,6 +350,63 @@ pub fn operations(lines: &[Value]) -> Result<Operations<'_>, Error> {
         recent: VecDeque::new(),
         run: None,
     })
+}
+
+/// How many of a turn-driven Block's recorded operations come before the
+/// point a seek to `stamp` lands at (spec 16, *Seek to a unit*), read from
+/// its transcript `lines` alone — what places every other Block's horizon
+/// (through the session log, as an operation count does).
+///
+/// The landing point is the first boundary at which the stamp equals
+/// `stamp`: every operation through that turn's turned line. When a turn
+/// crosses `stamp` instead, the seek splits it, and the operations the
+/// short turn makes are taken to be the turn's operations stamped at or
+/// before `stamp`. A transcript that never reaches `stamp`, or carries no
+/// stamps, is refused (`conflict`).
+pub fn unit_horizon(lines: &[Value], stamp: u64) -> Result<u64, Error> {
+    if stamp == 0 {
+        return Ok(0);
+    }
+    let unreached = |reached: u64| {
+        Error::conflict(format!(
+            "cannot seek to stamp {stamp}: the transcript reaches stamp {reached} and no \
+             boundary at {stamp}"
+        ))
+    };
+    let mut now = 0u64;
+    let mut split = false;
+    for (i, (_, line)) in (0u64..).zip(operations(lines)?) {
+        let op = match line.get(&path!("op")) {
+            Some(Value::String(op)) => op.clone(),
+            _ => String::new(),
+        };
+        match op.as_str() {
+            TURN_RECORD => {
+                let budget = match line.get(&path!("budget")) {
+                    Some(Value::Integer(n)) => u64::try_from(*n).unwrap_or(0),
+                    Some(Value::Unsigned(n)) => *n,
+                    _ => 0,
+                };
+                split = now.saturating_add(budget) > stamp;
+            }
+            TURNED_RECORD => {
+                now = stamp_of(&line).ok_or_else(|| {
+                    Error::conflict(format!(
+                        "cannot seek to stamp {stamp}: the transcript carries no stamps"
+                    ))
+                })?;
+                if now == stamp {
+                    return Ok(i + 1);
+                }
+                if now > stamp {
+                    return Ok(i);
+                }
+            }
+            _ if split && stamp_of(&line).is_some_and(|at| at > stamp) => return Ok(i),
+            _ => {}
+        }
+    }
+    Err(unreached(now))
 }
 
 /// The operations of a transcript, expanded as they are taken
@@ -776,6 +853,7 @@ fn turned_line(result: i32, stamp: Option<u64>) -> Value {
 }
 
 /// One line of a replayed transcript.
+#[derive(Clone)]
 pub(crate) enum Line {
     /// An operation, at its line index in the log.
     Op(u64, Arc<Recorded>),
@@ -988,6 +1066,8 @@ pub(crate) enum BlockTranscript {
         stamp: Option<u64>,
         /// The replay key the transcript's compat record declares.
         compat: Option<String>,
+        /// A seek to a unit not yet landed ([`Self::seeking_stamp`]).
+        unit: Option<UnitSeek>,
     },
     /// A seek that reached its horizon: the block runs live, the
     /// transcript inert.
@@ -1112,11 +1192,13 @@ impl BlockTranscript {
     /// operation should run live. The caller flips the transcript to
     /// [`BlockTranscript::HandedOff`] when this answers true.
     pub(crate) fn handoff_ready(&self) -> bool {
+        // A seek to a unit hands off only once it has landed.
         matches!(
             self,
             BlockTranscript::Replaying {
                 left,
                 then_live: true,
+                unit: None,
                 ..
             } if left.load(Ordering::SeqCst) == 0
         )
@@ -1215,23 +1297,7 @@ impl BlockTranscript {
             unreachable!("replaying() builds Replaying");
         };
         if let Some(horizon) = to {
-            // The horizon counts operations — each a repeat line stands for
-            // among them: cut just after the horizon-th (inside a repeat
-            // line, if it falls there), dropping the class records of later
-            // operations.
-            let mut ops = 0u64;
-            let mut cut = entries.len();
-            for (i, line) in entries.iter_mut().enumerate() {
-                if ops == horizon {
-                    cut = i;
-                    break;
-                }
-                let more = line.operations();
-                if let Line::Repeat { count, .. } = line {
-                    *count = (*count).min(horizon - ops);
-                }
-                ops += more.min(horizon - ops);
-            }
+            let ops = truncate_prefix(entries, horizon);
             // A horizon past the transcript's end names a state the
             // recording does not hold (its tail lost, or the wrong
             // transcript): refused, never handed off early.
@@ -1241,25 +1307,143 @@ impl BlockTranscript {
                      operations"
                 )));
             }
-            entries.truncate(cut);
             left.store(usize::try_from(ops).unwrap_or(usize::MAX), Ordering::SeqCst);
         }
         *then_live = true;
         Ok(loaded)
     }
 
+    /// Load a transcript for a seek to a unit (spec 16, *Seek to a unit*):
+    /// replay it turn by turn until the Block's `turn_stamp` is `stamp`
+    /// (the driver splits the turn that crosses it), then hand off. Where
+    /// that is is found online, so the transcript is kept whole until the
+    /// landing ([`Self::land`]).
+    pub(crate) async fn seeking_stamp(
+        log: HostStore,
+        stamp: u64,
+        pause: bool,
+    ) -> Result<Self, Error> {
+        let mut loaded = Self::replaying(log).await?;
+        let BlockTranscript::Replaying {
+            entries,
+            then_live,
+            left,
+            unit,
+            ..
+        } = &mut loaded
+        else {
+            unreachable!("replaying() builds Replaying");
+        };
+        *then_live = true;
+        *unit = Some(UnitSeek {
+            stamp,
+            pause,
+            total: left.load(Ordering::SeqCst) as u64,
+            lines: entries.clone(),
+        });
+        Ok(loaded)
+    }
+
+    /// The stamp a seek to a unit lands at, until it has landed.
+    pub(crate) fn stamp_horizon(&self) -> Option<u64> {
+        match self {
+            BlockTranscript::Replaying {
+                unit: Some(unit), ..
+            } => Some(unit.stamp),
+            _ => None,
+        }
+    }
+
+    /// Whether a seek to a unit holds the Block at its landing point.
+    pub(crate) fn pauses(&self) -> bool {
+        matches!(
+            self,
+            BlockTranscript::Replaying {
+                unit: Some(UnitSeek { pause: true, .. }),
+                ..
+            }
+        )
+    }
+
+    /// A seek to a unit reached its landing point: drop the rest of the
+    /// transcript, so the next operation hands off, and answer what the
+    /// prefix consumed and touched (as [`Self::preamble_profile`] does
+    /// for a prefix cut by an operation count).
+    pub(crate) fn land(&mut self, resumes: impl Fn(&Path) -> bool) -> PreambleProfile {
+        let BlockTranscript::Replaying {
+            entries,
+            left,
+            unit,
+            ..
+        } = self
+        else {
+            return profile_of(&VecDeque::new(), resumes);
+        };
+        let Some(UnitSeek {
+            total, mut lines, ..
+        }) = unit.take()
+        else {
+            return profile_of(&VecDeque::new(), resumes);
+        };
+        let consumed = total.saturating_sub(left.load(Ordering::SeqCst) as u64);
+        truncate_prefix(&mut lines, consumed);
+        entries.clear();
+        left.store(0, Ordering::SeqCst);
+        profile_of(&lines, resumes)
+    }
+
     /// What the (possibly truncated) prefix consumed and touched. Writes
     /// beneath a path `resumes` accepts (a resumable mount, whose provider
     /// reconciles at the handoff) are not peer writes.
     pub(crate) fn preamble_profile(&self, resumes: impl Fn(&Path) -> bool) -> PreambleProfile {
-        let mut profile = PreambleProfile {
-            entropy_words: 0,
-            clock_ticks: 0,
-            peer_write: None,
-        };
-        let BlockTranscript::Replaying { entries, .. } = self else {
-            return profile;
-        };
+        match self {
+            BlockTranscript::Replaying { entries, .. } => profile_of(entries, resumes),
+            _ => profile_of(&VecDeque::new(), resumes),
+        }
+    }
+}
+
+/// A seek to a unit not yet landed: the stamp, the operations the
+/// transcript held, and its lines as loaded (the prefix the landing cuts).
+pub(crate) struct UnitSeek {
+    stamp: u64,
+    /// Hold the Block at the landing point (until its shutdown, in this
+    /// stage) instead of handing off at once.
+    pause: bool,
+    total: u64,
+    lines: VecDeque<Line>,
+}
+
+/// Cut `entries` just after their `horizon`-th operation — each a repeat
+/// line stands for counts, so the cut may fall inside one — dropping the
+/// class records of later operations. Answers the operations kept (fewer
+/// than `horizon` when the transcript holds fewer).
+fn truncate_prefix(entries: &mut VecDeque<Line>, horizon: u64) -> u64 {
+    let mut ops = 0u64;
+    let mut cut = entries.len();
+    for (i, line) in entries.iter_mut().enumerate() {
+        if ops == horizon {
+            cut = i;
+            break;
+        }
+        let more = line.operations();
+        if let Line::Repeat { count, .. } = line {
+            *count = (*count).min(horizon - ops);
+        }
+        ops += more.min(horizon - ops);
+    }
+    entries.truncate(cut);
+    ops
+}
+
+/// What a prefix consumed and touched ([`BlockTranscript::preamble_profile`]).
+fn profile_of(entries: &VecDeque<Line>, resumes: impl Fn(&Path) -> bool) -> PreambleProfile {
+    let mut profile = PreambleProfile {
+        entropy_words: 0,
+        clock_ticks: 0,
+        peer_write: None,
+    };
+    {
         // Indexes are line indexes in the log, as divergence errors cite;
         // each entry comes with how many operations it answers (a repeat
         // line's cycle entry answers every `period`th of its operations).
@@ -1326,9 +1510,11 @@ impl BlockTranscript {
                 _ => {}
             }
         }
-        profile
     }
+    profile
+}
 
+impl BlockTranscript {
     /// Load a transcript for replay through the append-log tail convention.
     pub(crate) async fn replaying(log: HostStore) -> Result<Self, Error> {
         let items = read_log(&log).await?;
@@ -1404,6 +1590,7 @@ impl BlockTranscript {
             shutting_down: false,
             stamp: None,
             compat,
+            unit: None,
         })
     }
 
@@ -1963,6 +2150,7 @@ mod tests {
             shutting_down: false,
             stamp: None,
             compat: None,
+            unit: None,
         };
         let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.
@@ -2712,6 +2900,45 @@ mod tests {
         );
         assert_eq!(encoder.end().map(|run| run.count), Some(3));
         assert_eq!(encoder.end(), None);
+    }
+
+    /// Where a seek to a unit lands, counted in operations: through the
+    /// first turned line at the stamp, or into the turn that crosses it.
+    #[test]
+    fn unit_horizons_count_the_operations_before_the_landing() {
+        let read = |stamp: u64| {
+            let mut entry = to_value(&TranscriptEntry {
+                op: "read".to_string(),
+                path: path!("iso/random/int"),
+                answer: TranscriptAnswer::Absent,
+                wrote: None,
+                payload: None,
+                stamp: Some(stamp),
+            })
+            .unwrap();
+            entry.normalize();
+            entry
+        };
+        let lines = vec![
+            Value::Map(std::collections::BTreeMap::from([
+                ("op".to_string(), Value::from(COMPAT_RECORD)),
+                ("replay_key".to_string(), Value::from("k")),
+            ])),
+            turn_line(10, &crate::turn::woke("start")),
+            read(5),
+            turned_line(0, Some(10)),
+            turn_line(10, &crate::turn::woke("budget")),
+            read(15),
+            read(20),
+            turned_line(0, Some(20)),
+        ];
+        for (stamp, ops) in [(0, 0), (10, 3), (12, 4), (15, 5), (20, 7)] {
+            assert_eq!(unit_horizon(&lines, stamp).unwrap(), ops, "stamp {stamp}");
+        }
+        assert!(matches!(
+            unit_horizon(&lines, 25),
+            Err(Error::Conflict { .. })
+        ));
     }
 
     /// Spec 16: a stamp is not identity, but a repeat line goes on only

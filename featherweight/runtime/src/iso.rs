@@ -1209,6 +1209,12 @@ impl IsoSurface {
         Ok(())
     }
 
+    /// Fast-forward seeded sources past a replayed prefix (a seek to a
+    /// unit, once it lands).
+    pub(crate) fn fast_forward(&self, words: u64, ticks: u64) {
+        self.sources.fast_forward(words, ticks);
+    }
+
     /// Whether `rel` (beneath `iso/`) is a path this surface serves and
     /// declares `blocking`.
     pub(crate) fn declares_blocking(&self, rel: &Path) -> bool {

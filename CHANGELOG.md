@@ -55,6 +55,18 @@ marks changes that need caller edits or change observable behaviour.
   one side only included — fails before the Block starts with the new
   `RuntimeError::ReplayKeyMismatch` ("conflict: replay key mismatch:
   recorded `<a>`, artifact declares `<b>`"), answering no operation.
+- featherweight-runtime, featherweight: seek to a unit (spec 16, *Seek to
+  a unit*). `TranscriptMode::SeekStamp` replays a turn-driven block turn
+  by turn until its `turn_stamp` first reads the stamp, splitting the
+  turn that crosses it (called with just the budget that reaches it), and
+  hands off there — the prefix checked and seeded sources fast-forwarded
+  at the landing; a run that never reaches the stamp, or a block with no
+  `turn_stamp`, refuses the seek (`conflict`). Other blocks seek to the
+  operation counts it is given; `transcript::unit_horizon` counts the
+  target's operations before its landing, which `fw --seek DIR --at
+  BLOCK@N` turns into every other block's horizon through the session
+  log. `--pause` (with `pause: true`) holds the target at the landing
+  point; holds are not built yet, so its shutdown releases it.
 
 ### Added
 

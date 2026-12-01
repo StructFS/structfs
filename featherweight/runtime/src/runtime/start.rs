@@ -78,6 +78,18 @@ impl RtCtx {
             TranscriptMode::Seek { provider, to } => provider(key)
                 .map(|store| TranscriptSource::Seek(store, to(key)))
                 .map_err(|e| format!("seek transcript for block '{key}': {e}")),
+            TranscriptMode::SeekStamp {
+                provider,
+                target,
+                stamp,
+                pause,
+                to,
+            } => provider(key)
+                .map(|store| match key == target {
+                    true => TranscriptSource::SeekStamp(store, *stamp, *pause),
+                    false => TranscriptSource::Seek(store, to(key)),
+                })
+                .map_err(|e| format!("seek transcript for block '{key}': {e}")),
         };
         opened.map(Some).map_err(RuntimeError::Assembly)
     }
@@ -180,6 +192,8 @@ enum TranscriptSource {
     Record(HostStore),
     Replay(HostStore),
     Seek(HostStore, Option<u64>),
+    /// A seek to a unit's target: its stamp, and whether it pauses there.
+    SeekStamp(HostStore, u64, bool),
 }
 
 impl TranscriptSource {
@@ -217,6 +231,14 @@ impl TranscriptSource {
                 }
                 sources.fast_forward(profile.entropy_words, profile.clock_ticks);
                 Ok(transcript)
+            }
+            // Where the prefix ends is found online: the same soundness
+            // check and fast-forward happen at the landing
+            // (`Namespace::land`).
+            TranscriptSource::SeekStamp(store, stamp, pause) => {
+                BlockTranscript::seeking_stamp(store, stamp, pause)
+                    .await
+                    .map_err(|e| format!("seek transcript for block '{key}': {e}"))
             }
         }
     }
@@ -283,6 +305,13 @@ async fn drive(
     };
     if let Some(transcript) = &mut transcript {
         check_replay_key(block, transcript).await?;
+        if let (Some(stamp), None) = (transcript.stamp_horizon(), &iso.turns) {
+            return Err(structfs_core_store::Error::conflict(format!(
+                "cannot seek block '{}' to stamp {stamp}: it is not turn-driven",
+                block.transcript_key
+            ))
+            .to_string());
+        }
     }
     let unconsumed = transcript.as_ref().and_then(BlockTranscript::unconsumed);
     let divergence = transcript.as_ref().and_then(BlockTranscript::divergence);

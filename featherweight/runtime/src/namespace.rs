@@ -696,9 +696,12 @@ impl Namespace {
             self.meta.adopt(pin);
         }
         transcript.set_shutting_down(self.cell.shutdown_requested());
+        let unit = transcript.stamp_horizon().is_some();
         match transcript.replay_turn()? {
             Some((budget, woke)) => Ok(NextTurn::Recorded { budget, woke }),
-            None if hands_off => {
+            // A seek to a unit that runs out has not landed: the driver
+            // refuses it.
+            None if hands_off && !unit => {
                 self.hand_off().await;
                 Ok(NextTurn::Live)
             }
@@ -743,6 +746,45 @@ impl Namespace {
             entry,
         )
         .await;
+        Ok(())
+    }
+
+    /// The stamp a seek to a unit lands this Block at, until it lands.
+    pub(crate) fn stamp_horizon(&self) -> Option<u64> {
+        self.transcript
+            .as_ref()
+            .and_then(BlockTranscript::stamp_horizon)
+    }
+
+    /// A seek to a unit reached its landing point (spec 16, *Seek to a
+    /// unit*): the replayed prefix ends here. As a seek by operation count
+    /// does before the Block starts, a prefix that wrote to a wired peer
+    /// (other than through a resumable mount) is refused, seeded sources
+    /// are fast-forwarded past it, and the Block hands off to live
+    /// execution.
+    pub(crate) async fn land(&mut self) -> Result<(), Error> {
+        let Some(transcript) = &mut self.transcript else {
+            return Ok(());
+        };
+        let wiring = self.wiring.clone();
+        let pause = transcript.pauses();
+        let profile = transcript.land(|at| wiring.resumable(at).is_some());
+        if let Some((index, at)) = profile.peer_write {
+            return Err(Error::conflict(format!(
+                "cannot land the seek past entry {index}: the prefix writes to '{at}', an \
+                 effect the live world will not hold"
+            )));
+        }
+        self.iso
+            .fast_forward(profile.entropy_words, profile.clock_ticks);
+        if pause {
+            // Held at the landing point. Holds are a later stage: until
+            // then the Block's shutdown, which releases every hold, is the
+            // release, and the Block hands off live then.
+            tracing::info!(block = %self.cell.name, "seek landed; held until shutdown");
+            self.cell.wait_shutdown_requested().await;
+        }
+        self.hand_off().await;
         Ok(())
     }
 
