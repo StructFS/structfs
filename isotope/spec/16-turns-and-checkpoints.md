@@ -631,12 +631,15 @@ real input:
    event, a shutdown request, a ready watch), the Block wakes at once and
    the clock does not move.
 2. Otherwise the Block waits in wall time for at most the virtual span to
-   its earliest time wake. If that span elapses first, the clock advances
-   to the time wake's instant **exactly**, so a loop on a regular timer
-   advances by the same span every round.
-3. If an input wakes the Block first, the clock advances by the wall time
-   actually waited, in whole ticks and kept below the earliest time wake's
-   instant.
+   its earliest time wake. A wait that lasts the whole span is that time
+   wake firing, even when an input ended it at the same moment: the clock
+   advances to the first whole tick at or after the time wake's instant
+   (exactly its instant when that is a whole tick, as every `time/after`
+   instant is), so a loop on a regular timer advances by the same span
+   every round.
+3. If an input wakes the Block before the span has elapsed, the clock
+   advances by the wall time actually waited, in whole ticks, which keeps
+   it below the earliest time wake's instant.
 4. A wake set with no time wake waits in wall time for its inputs, and the
    clock does not move.
 
@@ -696,10 +699,11 @@ A transcribed turn-driven Block's transcript gains two lines per turn: a
   is the operations each idle turn makes. Identical means what it says:
   idle turns compress when the wake set is relative (an unchanged
   `iso/time/after/{ms}` watch, written once or rewritten with the same
-  payload) and the idle turn reads no clock. A loop that reads
-  `iso/time/now` or `iso/time/monotonic`, or writes an absolute
-  `deadline`, each round records a different answer or payload digest
-  every round and does not compress.
+  payload) and the idle turn reads no clock, or when the wake set has no
+  time wake at all (inputs only, so no time passes). A loop that reads
+  `iso/time/now`, `iso/time/now_unix_ns` or `iso/time/monotonic`, or
+  writes an absolute `deadline`, each round records a different answer or
+  payload digest every round and does not compress.
 - A serve turn and a step are recorded the same way, with their own
   budgets and reasons. Observation turns are not recorded (*Observation*).
 
@@ -1698,7 +1702,7 @@ follows. Once both reference hosts implement it, zaqaru can delete
 |---|---|
 | `zaqaru_run(until) -> i32` (`crates/guest/src/boot.rs:72`), the host's `Turn` (`crates/host/src/lib.rs:49`) | The `turn(budget) -> i32` export, with `turn.unit` in the manifest, and the runtime's driving loop |
 | The stop-at variants (`boot.rs:158`, `boot.rs:234`) | Result `3` (stopped) and its stop hold, `step {"budget"}`, and seek to unit N |
-| The host's idle sleep (`iso/time/after/{min(ms, 20)}`, then a lens read) | `iso/turn/wake` with watches and a `deadline`, with no polling and no 20 ms latency. For idle turns to compress into repeat lines, the kernel's `System::idle` (`crates/kernel/src/system.rs:820`) moves to a relative wake set (an unchanged `iso/time/after/{ms}` watch) and reads the clock only when woken by it: today it reads `iso/time/now` and `iso/time/monotonic` every round and waits on an absolute deadline, which no repeat line can hold (*Turn lines*) |
+| The host's idle sleep (`iso/time/after/{min(ms, 20)}`, then a lens read) | `iso/turn/wake` with watches and a `deadline`, with no polling and no 20 ms latency. For idle turns to compress into repeat lines, the kernel's `System::idle` (`crates/kernel/src/system.rs:810`) moves to a relative wake set (an unchanged `iso/time/after/{ms}` watch) and reads the clock only when woken by it: today it reads `iso/time/now_unix_ns` and `iso/time/monotonic` every round and waits on an absolute deadline, which no repeat line can hold (*Turn lines*). With no timer pending, it waits on inputs only, with no time wake at all, so its 250 ms patience bound becomes unnecessary |
 | `Snapshot`, `Container::restore` (`crates/host/src/lib.rs:90`, `:147`, `:167`) | `write <inst>/checkpoints {}`, the checkpoint value with its definition and artifact blobs, and `write instances {"from": …}`, always a fresh instance |
 | `zaqaru_written` (`boot.rs:399`) | The optional, trusted `written_pages` export |
 | `Container::ask`, the `Server` mount (`crates/host/src/store.rs:341`), the kernel's `serve` (`crates/kernel/src/server.rs:72`) | `iso/server/observe`, served in observation turns, and `<inst>/blocks/<b>/observe/…`, rolled back on a held instance |
