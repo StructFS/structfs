@@ -2124,7 +2124,8 @@ mod tests {
         // in flight until answered).
         let mut callers = Vec::new();
         for op in &ops {
-            // Set-up, not lines: a request sent to the block, or a wait.
+            // Set-up, not lines: a request sent to the block, or waiting
+            // for the armed timers to fire.
             match op["op"].as_str().unwrap() {
                 "enqueue" => {
                     let data = structfs_serde_store::MultiCodec::standard()
@@ -2137,9 +2138,23 @@ mod tests {
                     callers.push(Box::pin(cell.enqueue("read", at, data)));
                     continue;
                 }
-                "sleep" => {
-                    let ms = op["path"].as_str().unwrap().parse().unwrap();
-                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                // Until every armed timer has fired — left the table and
+                // posted its event, under the table's lock — so what is
+                // sent next is queued after it, however late this thread
+                // wakes.
+                "settle" => {
+                    let at = Path::parse(op["path"].as_str().unwrap()).unwrap();
+                    let rel = at.strip_prefix(&path!("iso")).expect("an iso path");
+                    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                        while !matches!(
+                            read_value(&iso, &rel).await,
+                            Some(Value::Map(ref armed)) if armed.is_empty()
+                        ) {
+                            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("the armed timers fired");
                     continue;
                 }
                 _ => {}

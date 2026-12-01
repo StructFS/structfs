@@ -25,9 +25,11 @@ export const PARITY_PAYLOAD = '"x"';
 
 export interface ParityOp {
   /// `enqueue` sends the block a `read` request for `path` carrying
-  /// `data`; `sleep` waits `path` milliseconds. Neither is a line of the
-  /// fixture: they set up what the reads after them answer.
-  op: "read" | "write" | "enqueue" | "sleep";
+  /// `data`; `settle` waits until every armed timer has fired (`iso/timers`
+  /// lists none) — a state, not a span of wall time, so a late wake cannot
+  /// reorder what follows. Neither is a line of the fixture: they set up
+  /// what the reads after them answer.
+  op: "read" | "write" | "enqueue" | "settle";
   path: string;
   /// The payload's JSON text, for writes and requests.
   data?: string;
@@ -37,7 +39,7 @@ const read = (path: string): ParityOp => ({ op: "read", path });
 const write = (path: string, data?: string): ParityOp =>
   data === undefined ? { op: "write", path } : { op: "write", path, data };
 const enqueue = (path: string, data: string): ParityOp => ({ op: "enqueue", path, data });
-const sleep = (ms: number): ParityOp => ({ op: "sleep", path: String(ms) });
+const settle = (): ParityOp => ({ op: "settle", path: "iso/timers" });
 
 /// Floats both hosts must render exactly as serde_json does (spec 12):
 /// written through the boundary decoder, then read back.
@@ -265,10 +267,12 @@ export const PARITY_OPS: readonly ParityOp[] = [
   write("iso/self/interface/x"),
   // Mailbox order (spec 09): a request sent before a timer's deadline is
   // delivered before it; one sent after, after it. A request is in flight
-  // until answered; any u64 is a token.
-  write("iso/timers", '{"ms":20,"tag":"t"}'),
+  // until answered; any u64 is a token. (`kv/a` is sent at once, so
+  // before the deadline on both hosts; `kv/b` only once the timer has
+  // fired.)
+  write("iso/timers", '{"ms":100,"tag":"t"}'),
   enqueue("kv/a", '"x"'),
-  sleep(40),
+  settle(),
   enqueue("kv/b", '"y"'),
   read("iso/server/cancelled/0"),
   read("iso/server/requests"),
@@ -282,7 +286,7 @@ export const PARITY_OPS: readonly ParityOp[] = [
   read("iso/server/cancelled/18446744073709551616"),
   // A cancel after its timer fell due withdraws the event.
   write("iso/timers", '{"ms":0,"tag":"gone"}'),
-  sleep(10),
+  settle(),
   write("iso/timers/3", "null"),
   read("iso/server/requests/pending"),
   read("iso/timers"),
@@ -303,8 +307,9 @@ export function recordParity(ops: readonly ParityOp[]): RecordingStore {
       iso.enqueue("read", path, decodePayload(new TextEncoder().encode(data ?? PARITY_PAYLOAD)));
       continue;
     }
-    if (op === "sleep") {
-      sleepSync(Number(path));
+    if (op === "settle") {
+      // Until every armed timer has fired (natively: posted its event).
+      while (Object.keys(iso.read(path) as object).length > 0) sleepSync(1);
       continue;
     }
     try {

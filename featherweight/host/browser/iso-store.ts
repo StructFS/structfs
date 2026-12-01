@@ -568,7 +568,9 @@ export class IsoStore implements HostStore {
   /// An event taken from the mailbox (or the batch queue) and not yet
   /// delivered, with when it was sent: what fell due before then goes
   /// first. A null is the shutdown.
-  private held: { event: unknown; at: number } | undefined;
+  /// `watch`: the routed watch whose firing it is, so a cancel before the
+  /// block reads it withdraws it, as natively.
+  private held: { event: unknown; at: number; watch?: number } | undefined;
   private nextResponse = 0;
   /// Request tokens in flight: queued or delivered, not yet answered.
   private readonly inFlight = new Set<number>();
@@ -662,7 +664,7 @@ export class IsoStore implements HostStore {
     const now = sharedClock();
     const listing: Record<string, string> = {};
     for (const [id, timer] of this.timers) {
-      if (timer.deadline > now) listing[String(id)] = ARMED_TIMER;
+      if (timer.deadline >= now) listing[String(id)] = ARMED_TIMER;
     }
     return listing;
   }
@@ -948,7 +950,9 @@ export class IsoStore implements HostStore {
       }
       if (event !== null && typeof event === "object" && "$watch" in event) {
         const ready = this.routedEvent(event as { $watch: number; error?: unknown });
-        if (ready !== undefined) this.held = { event: ready, at };
+        if (ready !== undefined) {
+          this.held = { event: ready, at, watch: (event as { $watch: number }).$watch };
+        }
         continue;
       }
       this.held = { event, at };
@@ -964,7 +968,9 @@ export class IsoStore implements HostStore {
     const ready = this.consoleDue();
     if (ready !== undefined) return { event: ready, shutdown: false };
     const due = this.nextDue();
-    const fallen = due !== undefined && due.deadline <= sharedClock() ? due : undefined;
+    // Fallen due once its deadline is strictly past: an event sent at any
+    // later instant was sent after it (a listed timer has not fired).
+    const fallen = due !== undefined && due.deadline < sharedClock() ? due : undefined;
     const held = this.peek(0);
     if (fallen !== undefined && (held === undefined || fallen.deadline < held.at)) {
       return { event: fallen.fire(), shutdown: false };
@@ -1123,7 +1129,7 @@ export class IsoStore implements HostStore {
       // fired, cancelled or unknown one, or a non-canonical id, is absent.
       const id = idOf(timer[1] ?? "");
       const armed = id === undefined ? undefined : this.timers.get(id);
-      return armed !== undefined && armed.deadline > sharedClock() ? ARMED_TIMER : undefined;
+      return armed !== undefined && armed.deadline >= sharedClock() ? ARMED_TIMER : undefined;
     }
     const watch = path.match(/^iso\/watches\/([^/]+)(?:\/(path|tag))?$/);
     if (watch !== null) {
@@ -1363,8 +1369,9 @@ export class IsoStore implements HostStore {
     }
     const cancel = path.match(/^iso\/watches\/([^/]+)$/);
     if (cancel !== null) {
-      // Null cancels an armed watch (idempotent); only the canonical id
-      // names one.
+      // Null cancels a watch (idempotent); only the canonical id names
+      // one. Cancel wins until the block reads the event: a routed
+      // watch's firing held behind an earlier timer is withdrawn too.
       if (value !== null) {
         throw new StoreError(
           status.INVALID_ARGUMENT,
@@ -1373,6 +1380,7 @@ export class IsoStore implements HostStore {
       }
       const id = idOf(cancel[1] ?? "");
       if (id !== undefined) {
+        if (this.held?.watch === id) this.held = undefined;
         const armed = this.watches.get(id);
         this.watches.delete(id);
         if (armed?.console !== undefined) this.syncWatching();

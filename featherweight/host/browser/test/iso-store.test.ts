@@ -10,6 +10,7 @@ import { sharedClock } from "../channel.ts";
 import { SeededSources } from "../determinism.ts";
 import { encodeComponent } from "../namecode.ts";
 import { IsoStore, sleepSync } from "../iso-store.ts";
+import type { MetaLens } from "../meta-lens.ts";
 import { RawJson, status, StoreError } from "../structfs-host.ts";
 import { PrefixArms } from "../transcript.ts";
 
@@ -557,6 +558,36 @@ test("a cancel after its timer fell due withdraws the event, as natively", () =>
   assert.deepEqual(pending, []);
   arms.observe({ op: "read", path: "iso/server/requests/pending", found: pending as never });
   assert.deepEqual([...arms.timers], [[1, { ms: 60000n, tag: "t" }]]);
+});
+
+test("a cancel withdraws a routed watch's firing held behind an earlier timer", () => {
+  // The routed watch fired (its `$watch` envelope was sent after a timer
+  // fell due), so the timer goes first and the firing waits; a cancel
+  // between the two reads withdraws it, as natively.
+  const events: { event: unknown; at: number }[] = [];
+  const cancelled: number[] = [];
+  const iso = new IsoStore({
+    ...stampedMailbox(events),
+    watchRoute: {
+      lens: {
+        describe: () => ({
+          kind: "found",
+          descriptor: { blocking: true, consuming: false },
+          pinned: true,
+        }),
+      } as unknown as MetaLens,
+      arm: () => {},
+      cancel: (id) => cancelled.push(id),
+    },
+  });
+  assert.equal(iso.write("iso/watches", { path: "services/net/ready", tag: "w" }), "iso/watches/0");
+  iso.write("iso/timers", { ms: 5, tag: "t" });
+  sleepSync(10);
+  events.push({ event: { $watch: 0 }, at: sharedClock() });
+  assert.deepEqual(iso.read("iso/server/requests"), { op: "timer", tag: "t" });
+  assert.equal(iso.write("iso/watches/0", null), "iso/watches/0");
+  assert.deepEqual(iso.read("iso/server/requests/pending"), []);
+  assert.deepEqual(iso.read("iso/watches"), {});
 });
 
 test("a timer span past u64::MAX is refused", () => {

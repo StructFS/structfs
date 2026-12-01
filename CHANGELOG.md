@@ -319,8 +319,11 @@ marks changes that need caller edits or change observable behaviour.
   once. Before, timers due after it were delivered and reads parked.
   `server/cancelled/{token}` takes any u64 token, as natively (it
   refused 10^15 and above), and a timer span past u64::MAX is refused.
-  The iso parity op list gains request and sleep set-up ops covering
-  this order.
+  A routed watch's firing held behind an earlier timer is withdrawn by a
+  cancel too. The iso parity op list gains set-up ops covering this
+  order: `enqueue` sends a request, and `settle` waits until the armed
+  timers have fired. Waiting for that state, not for a span of wall
+  time, keeps both hosts deterministic when a thread wakes late.
 - browser host: mailbox timers (`iso/timers`) are served as natively. A
   `{ms, tag}` write arms one and answers `iso/timers/{id}`, and it fires
   `{"op": "timer", tag}` into the mailbox after `ms`. `iso/timers` lists

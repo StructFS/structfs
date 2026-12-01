@@ -207,7 +207,7 @@
 {"answer":{"failed":{"kind":"no_route","message":"","path":"iso/self/id/x"}},"op":"read","path":"iso/self/id/x"}
 {"answer":{"failed":{"kind":"no_route","message":"","path":"iso/server/requests/pending/0"}},"op":"read","path":"iso/server/requests/pending/0"}
 {"answer":{"failed":{"kind":"permission_denied","message":"iso path is not writable: iso/self/interface/x"}},"op":"write","path":"iso/self/interface/x","wrote":"92a337913d030e9a"}
-{"answer":{"wrote":"iso/timers/2"},"op":"write","path":"iso/timers","wrote":"1b1beb9816272b02"}
+{"answer":{"wrote":"iso/timers/2"},"op":"write","path":"iso/timers","wrote":"296db5c34d75bb1b"}
 {"answer":{"found":{"parsed":false}},"op":"read","path":"iso/server/cancelled/0"}
 {"answer":{"found":{"parsed":{"data":"x","op":"read","path":"kv/a","respond_to":"iso/server/responses/0"}}},"op":"read","path":"iso/server/requests"}
 {"answer":{"found":{"parsed":{"op":"timer","tag":"t"}}},"op":"read","path":"iso/server/requests"}
