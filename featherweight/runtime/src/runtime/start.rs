@@ -378,7 +378,10 @@ async fn check_replay_key(
     if transcript.is_replaying() {
         let recorded = transcript.replay_key().map(str::to_string);
         if recorded != declared {
-            return Err(RuntimeError::ReplayKeyMismatch { recorded, declared }.to_string());
+            // Typed all the way to the host (`BlockView::last_failure`).
+            return Err(block
+                .cell
+                .note_failure(RuntimeError::ReplayKeyMismatch { recorded, declared }));
         }
     } else if let Some(key) = &declared {
         transcript
@@ -442,7 +445,7 @@ async fn run_namespace(
                 usage: block.cell.usage.clone(),
             })
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| block.cell.note_failure(e))
             .map(|code| {
                 // Spec 11: run's return value is the exit code, unless the
                 // block already declared one via shutdown/complete.
@@ -482,12 +485,19 @@ impl Drop for RunGuard {
 /// Record a finished driver run on the cell and apply the failure policy.
 fn finalize(block: &BlockRuntime, result: std::result::Result<(), String>) {
     block.cell.usage.finish();
+    // A typed error noted on the way stands only if the run failed with
+    // it (a later divergence, say, replaces it).
+    let typed = block.cell.last_failure();
+    if !matches!((&result, &typed), (Err(message), Some(error)) if *message == error.to_string()) {
+        block.cell.clear_failure();
+    }
     match result {
         Ok(()) => block.cell.set_state(BlockState::Stopped),
         Err(message) => {
             if block.cell.shutdown_requested() {
                 // Errors while tearing down (cancelled parked reads) are
                 // intentional termination, not failure.
+                block.cell.clear_failure();
                 block.cell.set_state(BlockState::Stopped);
             } else {
                 block.cell.record_error(message);

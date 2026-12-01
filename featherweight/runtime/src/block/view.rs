@@ -40,6 +40,16 @@ impl BlockView {
         self.0.last_error()
     }
 
+    /// The typed error the block's run failed with, when the runtime knows
+    /// its type: a wasm driver's [`crate::RuntimeError`] (a refused seek, a
+    /// trap, an exhausted backstop), or a refusal before the block started
+    /// such as [`crate::RuntimeError::ReplayKeyMismatch`]. Its `Display` is
+    /// [`Self::last_error`]. `None` for a block that has not failed, or
+    /// whose failure is known only as a message.
+    pub fn last_failure(&self) -> Option<std::sync::Arc<crate::RuntimeError>> {
+        self.0.last_failure()
+    }
+
     /// The exit code: what the block declared via `shutdown/complete`,
     /// defaulting to 0 for a clean stop and 1 for failure.
     pub fn exit_code(&self) -> i64 {

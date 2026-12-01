@@ -821,6 +821,21 @@ async fn a_mismatched_replay_key_is_refused_before_start() {
             )
         );
         assert!(read_log(&session).await.unwrap().is_empty());
+        // Typed, for a host to match on.
+        let failure = cell.last_failure().expect("a typed failure");
+        match &*failure {
+            featherweight_runtime::RuntimeError::ReplayKeyMismatch {
+                recorded,
+                declared: artifact,
+            } => {
+                assert_eq!(recorded.as_deref(), Some("turn-counter/1"));
+                assert_eq!(
+                    artifact.as_deref(),
+                    (declared != "none").then_some(declared)
+                );
+            }
+            other => panic!("not a replay key mismatch: {other}"),
+        }
     }
 
     // The key matches: the replay runs.
@@ -940,6 +955,16 @@ async fn seek_to_a_unit_lands_exactly() {
     assert_eq!(cell.state(), BlockState::Failed);
     let error = cell.last_error().unwrap();
     assert!(error.contains("cannot seek to stamp 12001"), "{error}");
+    assert!(
+        matches!(
+            cell.last_failure().as_deref(),
+            Some(featherweight_runtime::RuntimeError::Store(
+                Error::Conflict { .. }
+            ))
+        ),
+        "{:?}",
+        cell.last_failure()
+    );
 }
 
 /// Spec 16, *Declared metering*: a run's fuel limit is each turn's

@@ -152,6 +152,8 @@ struct CellState {
     shutdown: ShutdownFlags,
     interface: Option<Value>,
     last_error: Option<String>,
+    /// The typed error a failed run ended with, when it is known.
+    last_failure: Option<Arc<crate::RuntimeError>>,
 }
 
 /// The single shared state record for one block instance. Runtime-internal:
@@ -213,6 +215,7 @@ impl BlockCell {
                 shutdown: ShutdownFlags::default(),
                 interface: None,
                 last_error: None,
+                last_failure: None,
                 callers: BTreeMap::new(),
             }),
             gate: Gate::new(),
@@ -330,6 +333,25 @@ impl BlockCell {
     /// Last recorded failure, if any.
     pub(crate) fn last_error(&self) -> Option<String> {
         self.lock().last_error.clone()
+    }
+
+    /// Keep the typed error a run is about to fail with; answers the
+    /// message it is recorded under ([`Self::record_error`] records it
+    /// when the run ends failed).
+    pub(crate) fn note_failure(&self, error: crate::RuntimeError) -> String {
+        let message = error.to_string();
+        self.lock().last_failure = Some(Arc::new(error));
+        message
+    }
+
+    /// Forget a typed error noted for a run that did not end failed.
+    pub(crate) fn clear_failure(&self) {
+        self.lock().last_failure = None;
+    }
+
+    /// The typed error the run failed with, if known.
+    pub(crate) fn last_failure(&self) -> Option<Arc<crate::RuntimeError>> {
+        self.lock().last_failure.clone()
     }
 
     /// Nanoseconds since the cell was created (the block's monotonic clock).

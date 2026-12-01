@@ -54,7 +54,10 @@ marks changes that need caller edits or change observable behaviour.
   or seek whose transcript's key differs from the artifact's — a key on
   one side only included — fails before the Block starts with the new
   `RuntimeError::ReplayKeyMismatch` ("conflict: replay key mismatch:
-  recorded `<a>`, artifact declares `<b>`"), answering no operation.
+  recorded `<a>`, artifact declares `<b>`"), answering no operation. A
+  host matches on the variant through the new `BlockView::last_failure`,
+  which also carries a wasm driver's typed error (a trap, an exhausted
+  backstop, a refused seek); `last_error` stays its message.
 - featherweight-runtime, featherweight: seek to a unit (spec 16, *Seek to
   a unit*). `TranscriptMode::SeekStamp` replays a turn-driven block turn
   by turn until its `turn_stamp` first reads the stamp, splitting the
