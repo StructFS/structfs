@@ -618,10 +618,14 @@ Under `Live` and `Seeded`, wake-set watches are armed as background waits
 (the reference reuses the watch machinery without the mailbox event). The
 first to complete, the deadline, or a mailbox event wakes the Block, and
 the rest are cancelled. Under `Seeded`, a deadline completes at once by
-advancing the virtual clock, as `time/after` does. A Block that always
-sets a deadline (zaqaru's kernel always has a bound) therefore never
-waits under `Seeded` and spins through virtual time. A run that should
-wait on its peers in virtual time uses `Simulation`.
+advancing the virtual clock, as `time/after` does, and a wake-set
+`iso/time/after/{ms}` watch is a deadline `ms` past the idle return: the
+earliest of them and the deadline completes at once, the clock advanced
+to it, and `woke` lists every one whose instant the clock reached. The
+advance is recorded on the next turn line (*Clock advances*). A Block
+that always sets a deadline (zaqaru's kernel always has a bound)
+therefore never waits under `Seeded` and spins through virtual time. A
+run that should wait on its peers in virtual time uses `Simulation`.
 
 **Under replay**, no wake is evaluated. After an idle return, the runtime
 calls the next recorded turn at once, with its recorded budget, and
@@ -654,11 +658,12 @@ A transcribed turn-driven Block's transcript gains two lines per turn: a
   counts, and each has a session-log witness: `"op": "turn"` with
   `outcome` `"turn"`, and `"op": "turned"` with `outcome`
   `"turned:<result>"`, both with `"path": "iso/turn"`. Both take part in repeat lines. Two turn lines are
-  identical when `budget` and `woke` are equal. Two turned lines are
-  identical when `result` is equal, and their stamps are handled as
-  entry stamps are (below). 300,000 identical idle turns therefore record
-  as one repeat line of period `k + 2`, where `k` is the operations each
-  idle turn makes.
+  identical when `budget`, `woke` and `advance_ns` (*Clock advances*) are
+  equal. Two turned lines are identical when `result` and `advance_ns` are
+  equal, and their stamps are handled as entry stamps are (below).
+  300,000 identical idle turns, each passing the same virtual time or
+  none, therefore record as one repeat line of period `k + 2`, where `k`
+  is the operations each idle turn makes.
 - A serve turn and a step are recorded the same way, with their own
   budgets and reasons. Observation turns are not recorded (*Observation*).
 
@@ -694,34 +699,46 @@ global's value at the moment the import was called:
   so it still compresses. With this, spec 12's rule holds as written: a
   repeat line, expanded, is exactly the lines it replaced.
 
-### Clock records
+### Clock advances
 
-Under `Simulation` the scheduler advances every Block's virtual clock
-when nothing can run (*Turns Under Determinism*, 4). No operation of the
-Block accounts for that time, so a transcribed Block records it:
+Two things advance a Block's virtual clock without an operation of the
+Block accounting for the time: under `Simulation`, the scheduler passing
+time when nothing can run (*Turns Under Determinism*, 4); under `Seeded`,
+an idle Block's wake-set deadline or `iso/time/after/{ms}` watch
+completing at once. A transcribed Block records the advance on its next
+operation line (an entry, a turn or turned line), as the field
+`advance_ns`:
 
 ```json
-{"op": "clock", "advance_ns": 10000000}
+{"op": "turn", "advance_ns": 10000000, "budget": 20000000, "woke": {...}}
 ```
 
-A **clock record** says that the scheduler passed `advance_ns` of virtual
-time on the Block's clock since the Block's previous line. It is written
-just before the Block's next operation line (an entry, a turn or turned
-line), so it falls inside a seek horizon exactly when that operation does.
-Like a class record, it has a line index and is not an operation:
-operation counts and seek horizons skip it, and it ends the repeat line in
-progress. A replay passes over it, because the replay answers clock reads
-from the transcript. A seek's fast-forward of the clock (spec 12, *Seek*)
-adds the clock records of its prefix to the ticks the prefix's clock reads
-consumed, so the continuation reads the instants the straight run read.
-While a Block replays, the scheduler's passages of time skip its clock,
-and they reach it again from the handoff.
+- `advance_ns` is the virtual time, in nanoseconds, the Block's clock
+  advanced since its previous line that no operation accounts for. It is
+  absent when nothing advanced (it is never `0`). It rides on the line
+  after the advance, so it falls inside a seek horizon exactly when that
+  operation does.
+- It is part of the line's identity for repeat lines (spec 12, *Repeated
+  Operations*). An idle loop that passes the same time every round, such
+  as a wake set's `iso/time/after/{ms}` watch, writes identical turn lines
+  and still records as one repeat line; expanded, each operation carries
+  its `advance_ns`, exactly as recorded. A loop whose advances vary writes
+  each idle turn as its own lines.
+- A replay ignores it, because the replay answers clock reads from the
+  transcript. A seek's fast-forward of the clock (spec 12, *Seek*) adds
+  the advance of every operation line in its prefix, once for each
+  operation a repeat line stands for, to the ticks the prefix's clock
+  reads consumed, so the continuation reads the instants the straight run
+  read. While a Block replays, the scheduler's passages of time skip its
+  clock, and they reach it again from the handoff.
 
-Only the scheduler's passages are recorded. Under `Seeded`, an idle Block
-whose deadline completes at once by advancing its clock records nothing
-yet, so a seek past such an idle lands with its clock behind the straight
-run. That is a known gap: recording the advance as a clock record would
-end the repeat line of every idle turn.
+An earlier form recorded the scheduler's passages as **clock records**,
+`{"op": "clock", "advance_ns": n}` lines written just before the next
+operation line. Recordings no longer write them, and readers still accept
+them: like a class record, a clock record has a line index and is not an
+operation (operation counts and seek horizons skip it); a replay passes
+over it; and a seek adds it to the clock when the operation after it is
+inside the horizon.
 
 ### Seek to a unit
 
