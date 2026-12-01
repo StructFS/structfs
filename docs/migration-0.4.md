@@ -4,7 +4,7 @@
 2026-09-14 specification snapshot; 0.4.0 was published for all workspace crates
 on 2026-09-16. See [registry status](release-status.md) for verified
 publication information, and [migration-0.5](migration-0.5.md) for the next
-(unreleased) line.
+line.
 Value JSON v1 and profile encodings remain independently versioned.
 
 ## Recoverable hosting

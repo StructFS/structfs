@@ -8,26 +8,23 @@ read/write interface.
 
 ## Library quickstart
 
-**0.4.0** is the latest published release of every `structfs-*` and
-`featherweight*` crate (namecode is versioned separately; see
-[registry status](docs/release-status.md)). This checkout is **0.5.0**
-(not yet published), a breaking release guided by the
-[2026-09-17 code audit](docs/code-audit-2026-09-17.md); its breaking changes
-are in the [0.5 migration guide](docs/migration-0.5.md). See also the
+**0.5.0** is the latest published release of every `structfs-*` and
+`featherweight*` crate, and namecode (versioned separately) is at 0.2.0;
+both were verified against the registry on 2026-11-30 (see
+[registry status](docs/release-status.md)). 0.5 is a breaking release guided
+by the [2026-09-17 code audit](docs/code-audit-2026-09-17.md); its breaking
+changes are in the [0.5 migration guide](docs/migration-0.5.md). See also the
 [0.4 migration guide](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md)
 and [platform matrix](https://github.com/StructFS/structfs/blob/main/docs/platforms.md).
 
-The quickstart targets this checkout's 0.5.0 line. It is not on crates.io
-yet, so depend on this repository with a `git` (or local `path`) dependency:
+The quickstart uses the published release:
 
 ```toml
 [dependencies]
-structfs = { git = "https://github.com/StructFS/structfs" }
-# or, from a local checkout:
-# structfs = { path = "../structfs/packages/structfs" }
+structfs = "0.5.0"
 ```
 
-The published 0.4.0 release (crates.io) uses the older feature names:
+The 0.4.0 release used the older feature names:
 
 ```toml
 [dependencies]
@@ -62,7 +59,7 @@ Rust 1.96+ is supported. Higher-level consistency, persistence, observation and
 process guarantees belong to each store's documented contract.
 
 See the [changelog](https://github.com/StructFS/structfs/blob/main/CHANGELOG.md),
-migration guides for [0.5](docs/migration-0.5.md) (unreleased),
+migration guides for [0.5](docs/migration-0.5.md),
 [0.4](https://github.com/StructFS/structfs/blob/main/docs/migration-0.4.md),
 [0.3](https://github.com/StructFS/structfs/blob/main/docs/migration-0.3.md) and
 [0.2](https://github.com/StructFS/structfs/blob/main/docs/migration-0.2.md),
@@ -112,7 +109,7 @@ cargo run -p structfs-repl
 | `featherweight-guest` | Guest SDK and reference block for the core-wasm Block ABI binding |
 | `featherweight-wasi` | WASI-over-Isotope shim core: the syscall surface implemented over the Block ABI |
 | `featherweight` | Isotope runtime CLI (`fw`): run assemblies and the demo shell |
-| `namecode` | Encode Unicode strings as valid programming-language identifiers (independently versioned; 0.1.1 published, this checkout is the breaking 0.2.0, not yet published) |
+| `namecode` | Encode Unicode strings as valid programming-language identifiers (independently versioned; 0.2.0 published) |
 
 ## Store Types
 

@@ -42,17 +42,120 @@
   its leaf values through the new cascade at its path; writing a whole map
   would be opaque and hide the defaults beneath it.
 
-## Unreleased (0.5.0)
+#### json_store
+
+- **Breaking —** a `LogStore` tail cursor past the end is `Conflict` (was
+  clamped to `next = len`).
+- `JsonFileBacking` saves keep the replaced file's permissions (were reset
+  to the temp file's `0600`) and rewrite a symlink's target instead of
+  replacing the link with a regular file. `JsonlFileBacking` writes each
+  record with its newline in one write, and under `Synced` syncs the
+  parent directory once per instance and on file creation instead of on
+  every append.
+
+#### service
+
+- **Breaking — stream reads.** `StreamReadiness`'s `eof` stays unset after a
+  reset. A `StreamStore`'s write-only `tx` and `shutdown` read as their
+  action schema.
+- **Breaking —** an `OwnedTail` cursor before the retained range or past its
+  end is `Conflict` (it depends on the tail's state); a zero-item page stays
+  `InvalidArgument`.
+
+#### state
+
+- **Breaking — reads.** A page kind the handle does not serve
+  (`changes/{n}` on a snapshot handle, `snapshot/{n}` on a watch) reads as
+  absent. An empty batch and a zero-item page are `Fault::Invalid` (were
+  `Fault::ResourceLimit`). Reads of a `Session`'s or `OperationHandle`'s
+  write-only controls (`input`, `processed`, `presented`, `release`;
+  `cancel`, `release`) return their action schema, `status` navigates, and
+  unknown paths read as absent (all were `PermissionDenied`).
+
+#### http
+
+- **Breaking — `HttpClientStore` paths, bodies and headers.** A read of a
+  non-JSON body returns its text as a string (was Null). Store path
+  components name URL segments by key (`PathComponent::key_of`,
+  percent-encoded): `items.json` is reached through its encoded component
+  (was sent as the literal `_N_…` spelling); a spelling of no name, `.`,
+  `..` or a name holding a separator is `InvalidArgument`. Header names
+  ignore case: a request's `authorization` overrides a default
+  `Authorization`, and a request naming one header twice in different cases
+  is `InvalidArgument` (`Error::DuplicateHeader`) instead of sending either.
+- `SseFramer::finish` discards an event the stream ended inside instead of
+  dispatching it truncated.
+
+#### sys
+
+- **Breaking — rooted `proc/self`.** `ProcStore::rooted(env)` serves cwd
+  `/`, args `[]` and no `exe`, so no host path leaks through `proc/self`.
+- **Breaking — fs handles check their mode and keep their cursor.** A
+  write to a `read` handle is `PermissionDenied` and an `at/{offset}` write
+  to an `append` handle is `Conflict` (O_APPEND would silently append it),
+  both before any I/O; a handle read that fails (`ResourceLimit`, invalid
+  UTF-8) leaves the cursor where it was.
+- **Breaking —** fs `handles/{id}/close` reads as its schema (was
+  `PermissionDenied`).
+
+#### Featherweight
+
+- **Breaking —** `fw --replay` with `-p` or `--allow-connect` is a usage
+  error (the replayed network is unmounted).
+
+### Fixed
+
+- core-store: `PathTrie::remove` left emptied nodes behind, so overlay
+  mount/unmount and redirect churn grew the route trie for good; it prunes
+  them.
+- core-store: `OverlayStore` accepted a mount or redirect at a `_N_`
+  component that spells no key (`_N_x`), routed but never listed in its
+  parent; `MountStore` accepted such names (`a/_N_x`) and spellings of
+  non-normalized names (`ctx/mounts/` + the spelling of `a//b`), which
+  mounted `a/b` at an address that then read as nothing. All are
+  `InvalidArgument`.
+- core-store: `OverlayStore::read_children` and `read_children_page` at a
+  path with routes beneath did a full routed read (cloning a root-mounted
+  store's whole tree) and projected names from it; they merge the routed
+  store's own names with the routes' presence instead, reading values
+  only for a listing of ids (which may be an array).
+- core-store: `Rooted` passed References in read values through unrebased,
+  so links the inner store minted dangled through it and showed its root;
+  they are rebased onto the root, and a read holding a link outside the
+  root is `PermissionDenied`, like an escaping write result.
+- path-macro: a literal forwarded to `path!` through a `macro_rules!`
+  `$x:expr` fragment was type-checked as a `PathComponent` expression and
+  failed to compile; it is validated as a literal.
+- repl: command paths resolve `.` and `..` anywhere (`cd ../..`,
+  `read ./x`, `a/../b` were refused), and the paths docs say a slash-less
+  path is relative, not the same path. Help links, search results and
+  `help <topic>` reach topics under `meta/` or `search/` at their spelled
+  address instead of the help lenses (`help_store::topic_address`). `help`
+  lists the default mounts its context made, describing a confined REPL's
+  `/ctx/sys` as rooted. `ConfinedReplStoreFactory` matches every mount type
+  exhaustively, so a new type cannot fall through unconfined.
+- structfs facade: `net` re-exports `RedirectPolicy` and (with
+  `net-blocking`) `BrokerLimits`, and `os` re-exports `confine_path`; the
+  facade's own constructors take or return them.
+- featherweight-wasi: `path_open` refuses a path segment that is a
+  byte-stream operation word (`append`, `at`, `closed`, `len`;
+  `RESERVED_NAMES`) with `ENOTCAPABLE`. It passed them through, so
+  `logs/append` with create appended to a new file `logs` instead.
+
+## 0.5.0 — published
+
+Published for every workspace crate, with `namecode` 0.2.0, as verified
+against the registry on 2026-11-30; see the generated
+[registry status](docs/release-status.md).
 
 0.5 is a breaking release guided by the
 [2026-09-17 code audit](docs/code-audit-2026-09-17.md). The
 [migration guide](docs/migration-0.5.md) has before/after tables for every
 breaking change below.
 
-In this checkout every workspace crate is versioned 0.5.0 and `namecode` is
-versioned 0.2.0; none is published yet. Two crates are retired at their
-published 0.4.0: `structfs-handles` and `structfs-profiles` (see *service*
-and *state* under Changed).
+Every workspace crate is versioned 0.5.0 and `namecode` is versioned 0.2.0.
+Two crates are retired at their published 0.4.0: `structfs-handles` and
+`structfs-profiles` (see *service* and *state* under Changed).
 
 Entries are grouped by crate in the same order in every section: core-store,
 ll-store and the path crates, serde-store, json_store, service, state, http,
@@ -165,8 +268,7 @@ change observable behaviour.
   `fs/stat`; `read random/bytes/{n}`; caps `DEFAULT_MAX_READ_LEN`,
   `DEFAULT_MAX_HANDLES`, `DEFAULT_MAX_RESULTS`, `MAX_RANDOM_BYTES`,
   `MAX_SLEEP`; `EnvStore::{isolated, from_vars, allowlisted, share, vars,
-  var, reads_process_environment}`, `ProcStore::rooted(env)` (cwd `/`,
-  args `[]`, no `exe`, so no host path leaks through `proc/self`),
+  var, reads_process_environment}`, `ProcStore::rooted(env)`,
   `SysStore::confined(fs, env)`, `FsStore::with_max_results`.
 - net (new crate `structfs-net`): the `structfs.network` profile (Isotope
   spec 15), TCP and UDP as a granted store. Handle paths come back from
@@ -523,8 +625,8 @@ change observable behaviour.
   then returns the instanced `HostStore`) and `observer()` (the host's
   `structfs_net::Observer` of every block view, by block path).
   `--replay` mounts the network unmounted (`network::unmounted`: no
-  sockets, no published ports, only the profile's `meta` descriptors), so
-  `-p` and `--allow-connect` are usage errors with it; `$net` providers are opted in as serving a meta lens; `--record-effects`
+  sockets, no published ports, only the profile's `meta` descriptors);
+  `$net` providers are opted in as serving a meta lens; `--record-effects`
   keeps effect payloads on the transcripts; `--seek` hands off with spec
   15's rule. `--memory-limit BYTES` (K/M/G suffixes) raises the per-store
   linear-memory ceiling of both wasm bindings from 64 MiB.
@@ -894,8 +996,7 @@ change observable behaviour.
   are `items`, `next` and `done`. Tail pages use the shared page form
   `{items, next, done}` (was `{items, next, status: "open"}`), are bounded by
   the page size (were the whole tail), and `next` is the cursor after the
-  returned items; `done` is always `false` for a live log. A cursor past
-  the end is `Conflict` (was clamped to `next = len`). `LogStore`
+  returned items; `done` is always `false` for a live log. `LogStore`
   rejects appending Null with `InvalidArgument`. The store passes
   `conformance::check_read_consistency`.
 - **Breaking —** `append_log` and `persist` are private modules; every item
@@ -905,12 +1006,6 @@ change observable behaviour.
   retrying them all on the next write if a sync failed) and, best effort,
   the file's pre-existing ancestor chain on each backing instance's first
   write.
-- `JsonFileBacking` saves keep the replaced file's permissions (were reset
-  to the temp file's `0600`) and rewrite a symlink's target instead of
-  replacing the link with a regular file. `JsonlFileBacking` writes each
-  record with its newline in one write, and under `Synced` syncs the
-  parent directory once per instance and on file creation instead of on
-  every append.
 
 #### service
 
@@ -942,17 +1037,13 @@ change observable behaviour.
   `StreamReadiness` key `released`→`closed`; it gains a `reset` field (the
   receive side was torn down and queued bytes lost) and is
   `#[non_exhaustive]`, and its value — what a `StreamStore` read of the
-  readiness snapshot answers — carries a `reset` key; `eof` stays unset
-  after a reset. A `StreamStore` root reads the readiness snapshot, its
-  write-only `tx` and `shutdown` read as their action schema, and unknown
-  paths read as absent (were `NotFound`);
+  readiness snapshot answers — carries a `reset` key. A `StreamStore` root reads the
+  readiness snapshot and unknown paths read as absent (were `NotFound`);
   `rx/{max}` takes a canonical decimal. `DuplexStream::pair` returns
   `Result<(Self, Self), Error>` (zero capacity is `InvalidArgument`), and
   `DuplexStream::store` takes `self: &Arc<Self>`.
 - **Breaking — one page envelope.** `TailRead` is removed, replaced by
-  `Page<Vec<u8>>`. An `OwnedTail` cursor before the retained range or past
-  its end is `Conflict` (it depends on the tail's state); a zero-item page
-  stays `InvalidArgument`.
+  `Page<Vec<u8>>`.
 - **Breaking — stop verbs.** `close()` requests cleanup without blocking;
   `join(timeout)` waits and reports. `Owner`: `cancel`→`close`,
   `close(t)`→`join(t)`, `join()`→`join_indefinitely()`. `OwnerHandle`:
@@ -1007,20 +1098,14 @@ change observable behaviour.
   back (`read version` was `PermissionDenied`), `operations` reads as its
   write schema (was `PermissionDenied`), a handle's reply navigates
   (`outstanding/{id}/status` was `NotFound`), and other unknown paths read
-  as absent (were `PermissionDenied`), as does a page kind the handle does
-  not serve (`changes/{n}` on a snapshot handle, `snapshot/{n}` on a watch).
-  Snapshot offsets and change revisions must be canonical decimals
-  (`snapshot/05` is `InvalidArgument`). An empty batch and a zero-item
-  page are `Fault::Invalid` (were `Fault::ResourceLimit`).
+  as absent (were `PermissionDenied`). Snapshot offsets and change
+  revisions must be canonical decimals (`snapshot/05` is
+  `InvalidArgument`).
 - **Breaking — stop verbs and constructors.** `StateHandle::release`→
   `close` (`async`, returns `Result<(), ClientError>`, no `join`).
   `Session::release`→`close`, plus `join(t)`. `OperationHandle::release`→
   `close`, plus `join(t)`; `OperationHandle::cancel` keeps its name (it
-  cancels the operation's work). Reads of a `Session`'s or
-  `OperationHandle`'s write-only controls (`input`, `processed`,
-  `presented`, `release`; `cancel`, `release`) return their action schema,
-  `status` navigates, and unknown paths read as absent (all were
-  `PermissionDenied`). `Profiled::new`, `OperationHandle::start`
+  cancels the operation's work). `Profiled::new`, `OperationHandle::start`
   and `HeadlessHost::open` return `Self`/`Session` instead of `Arc`.
   `State::shared` is the only `State` constructor.
 - **Breaking —** `ResourceKind::Retained` (was `Registration`) charges an
@@ -1075,14 +1160,6 @@ change observable behaviour.
   `with_any_origin()` opts in to other URLs but never sends default headers
   outside the base. At the root, a map with a `method` or `path` key is a
   request and anything else is POSTed. A Null write sends `DELETE`.
-  A read of a non-JSON body returns its text as a string (was Null).
-  Store path components name URL segments by key (`PathComponent::key_of`,
-  percent-encoded): `items.json` is reached through its encoded component
-  (was sent as the literal `_N_…` spelling); a spelling of no name, `.`,
-  `..` or a name holding a separator is `InvalidArgument`.
-  Header names ignore case: a request's `authorization` overrides a default
-  `Authorization`, and a request naming one header twice in different cases
-  is `InvalidArgument` (`Error::DuplicateHeader`) instead of sending either.
 - **Breaking — redirects follow an explicit policy**: the reqwest executors
   follow only same-origin redirects (was reqwest's default, ten hops
   anywhere), and `HttpClientStore::new` follows only redirects that stay
@@ -1095,9 +1172,8 @@ change observable behaviour.
   → `Overloaded`; 16 requests in flight); the background broker uses a
   bounded blocking pool instead of a thread per request, and releasing a
   handle abandons its request. One request builder serves both executors.
-  SSE ids and `retry` persist per the WHATWG spec, a leading UTF-8 BOM
-  is skipped, and `SseFramer::finish` discards an event the stream ended
-  inside instead of dispatching it truncated.
+  SSE ids and `retry` persist per the WHATWG spec, and a leading UTF-8 BOM
+  is skipped.
 
 #### sys
 
@@ -1125,14 +1201,8 @@ change observable behaviour.
   the process cwd. A rooted fs reports root-relative paths
   (`handles/{id}/meta.path`, `meta/handles/{id}/state/file`) instead of host
   paths.
-- **Breaking — fs handles check their mode and keep their cursor.** A
-  write to a `read` handle is `PermissionDenied` and an `at/{offset}` write
-  to an `append` handle is `Conflict` (O_APPEND would silently append it),
-  both before any I/O; a handle read that fails (`ResourceLimit`, invalid
-  UTF-8) leaves the cursor where it was.
 - **Breaking — read consistency.** Root and sub-store roots list children;
-  fs write-only action paths (`open`, `stat`, …, and `handles/{id}/close`,
-  was `PermissionDenied`) read as their schema;
+  fs write-only action paths (`open`, `stat`, …) read as their schema;
   `meta/handles/{id}` links `at` to `meta/handles/{id}/at` and adds a `meta`
   link; an unknown handle id reads as absent (was `NotFound`) and a
   malformed `results/{id}` is `InvalidArgument` (was absent). `docs` lists
@@ -1480,27 +1550,6 @@ change observable behaviour.
   written inside a map value), a `_N_` component could reach a plain key a
   second way, and writing through a spelling inserted a shadowing literal
   key.
-- core-store: `PathTrie::remove` left emptied nodes behind, so overlay
-  mount/unmount and redirect churn grew the route trie for good; it prunes
-  them.
-- core-store: `OverlayStore` accepted a mount or redirect at a `_N_`
-  component that spells no key (`_N_x`), routed but never listed in its
-  parent; `MountStore` accepted such names (`a/_N_x`) and spellings of
-  non-normalized names (`ctx/mounts/` + the spelling of `a//b`), which
-  mounted `a/b` at an address that then read as nothing. All are
-  `InvalidArgument`.
-- core-store: `OverlayStore::read_children` and `read_children_page` at a
-  path with routes beneath did a full routed read (cloning a root-mounted
-  store's whole tree) and projected names from it; they merge the routed
-  store's own names with the routes' presence instead, reading values
-  only for a listing of ids (which may be an array).
-- core-store: `Rooted` passed References in read values through unrebased,
-  so links the inner store minted dangled through it and showed its root;
-  they are rebased onto the root, and a read holding a link outside the
-  root is `PermissionDenied`, like an escaping write result.
-- path-macro: a literal forwarded to `path!` through a `macro_rules!`
-  `$x:expr` fragment was type-checked as a `PathComponent` expression and
-  failed to compile; it is validated as a literal.
 - json_store: the tagged JSON encoder could write values deeper than its
   decoder accepts; a persisted Null root reopens as an empty store.
 - service: handle budgets were checked per (scope, owner), so one state
@@ -1543,18 +1592,7 @@ change observable behaviour.
   that did not read back (`docs/title`, `docs/{section}/{key}`, help
   `meta/{topic}/{field}`, registers `docs/{key}`); the help docs redirect
   example is `/ctx/help/ctx/sys`, and the "Make HTTP request" example uses
-  the execute-on-read `/ctx/http_sync` broker. Command paths resolve `.`
-  and `..` anywhere (`cd ../..`, `read ./x`, `a/../b` were refused), and
-  the paths docs say a slash-less path is relative, not the same path.
-  Help links, search results and `help <topic>` reach topics under `meta/`
-  or `search/` at their spelled address instead of the help lenses
-  (`help_store::topic_address`). `help` lists the default mounts its
-  context made, describing a confined REPL's `/ctx/sys` as rooted.
-  `ConfinedReplStoreFactory` matches every mount type exhaustively, so a
-  new type cannot fall through unconfined.
-- structfs facade: `net` re-exports `RedirectPolicy` and (with
-  `net-blocking`) `BrokerLimits`, and `os` re-exports `confine_path`; the
-  facade's own constructors take or return them.
+  the execute-on-read `/ctx/http_sync` broker.
 - featherweight-runtime: a wasm block with an async or service
   session/transcript store no longer panics on `block_on` inside a runtime.
   Under `Determinism::Simulation`, a block whose driver panicked (or whose
@@ -1579,10 +1617,6 @@ change observable behaviour.
   simulation handles deadlocks in a deterministic order.
 - featherweight-wasi: a write after a huge seek grew the file without bound
   and offset arithmetic could overflow.
-- featherweight-wasi: `path_open` refuses a path segment that is a
-  byte-stream operation word (`append`, `at`, `closed`, `len`;
-  `RESERVED_NAMES`) with `ENOTCAPABLE`. It passed them through, so
-  `logs/append` with create appended to a new file `logs` instead.
 - featherweight site: `build.sh` compiles the TypeScript browser host
   (`npm run build`) and serves its `.js` output; it copied `.mjs` files
   that no longer exist.

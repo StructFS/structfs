@@ -1,7 +1,7 @@
 # Platform and feature contracts
 
-The published 0.4.0 release and 0.5.0 (this checkout; its crates carry
-version 0.5.0 but are not yet published) both keep
+The published 0.4.0 and 0.5.0 releases (0.5.0 verified against the registry
+on 2026-11-30) both keep
 portable schemas and cancellation independent of native executor features.
 The table's "Selection" column names the 0.5 crates and facade features; the
 "0.4.0 (published)" column gives what differs in the published release.
@@ -27,8 +27,7 @@ browser support for OS I/O or native Wasmtime execution.
 | Featherweight runtime and service cleanup example | Yes | No native-runtime support promised | `featherweight-runtime`; keep the selected Tokio runtime alive through engine ticking and retained cleanup | Same |
 
 Use target-specific dependencies for native host functionality in a shared
-crate. On 0.5.0 (not yet published; until it is, consume this checkout by
-`path` or `git`) the split is reachable through the facade alone:
+crate. On 0.5.0 the split is reachable through the facade alone:
 
 ```toml
 [dependencies]

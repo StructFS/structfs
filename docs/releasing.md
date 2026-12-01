@@ -1,15 +1,16 @@
 # Coordinated release procedure
 
-StructFS and Featherweight **0.4.0** are published, paired with the Isotope
-2026-09-14 specification snapshot. This checkout is versioned **0.5.0** (not
-yet published). Namecode is independently versioned: 0.1.1 is published and this
-checkout carries 0.2.0. `structfs-handles` and `structfs-profiles` were merged
+StructFS and Featherweight **0.5.0** are published, as is namecode 0.2.0
+(namecode is independently versioned); the registry confirmed every package on
+2026-11-30. 0.4.0 was paired with the Isotope 2026-09-14 specification
+snapshot. `structfs-handles` and `structfs-profiles` were merged
 into `structfs-service` and `structfs-state` and end at 0.4.0; they are no
 longer workspace members or release candidates. Never
 overwrite an existing publication. [Registry status](release-status.md) records
 exact-version availability; repeat verification immediately before publication.
 
-The 0.4 packages were verified as published on 2026-09-16. Historical validation
+The 0.5 packages were verified as published on 2026-11-30, and the 0.4 packages
+on 2026-09-16. Historical validation
 records in [history/](history/) describe their dated workloads and do not certify
 this revision. See [0.4 implementation decisions](design/2026-09-14-coherent-contracts.md)
 and [migration](migration-0.4.md) for the 0.4 contracts; 0.5 work is guided by

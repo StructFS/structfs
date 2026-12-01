@@ -1,7 +1,8 @@
 # Migrating to 0.5
 
-This guide covers upgrading from 0.4.0 to **0.5.0** (not yet published), and
-`namecode` from 0.1.1 to **0.2.0**. 0.5 is a breaking cleanup of the 0.4
+This guide covers upgrading from 0.4.0 to **0.5.0**, and `namecode` from
+0.1.1 to **0.2.0** (both published; verified against the registry on
+2026-11-30). 0.5 is a breaking cleanup of the 0.4
 surface, driven by the
 [2026-09-17 code audit](code-audit-2026-09-17.md). The
 [CHANGELOG](../CHANGELOG.md) lists every change; this guide says what callers
@@ -62,9 +63,6 @@ structfs-state = "0.5.0"
 | `structfs-handles` `sync-bridge` | removed; drive futures with your runtime |
 | `featherweight-guest` `profiles` | `featherweight-guest` `state` |
 | `featherweight-guest` default `reference-guest` | not default: build the reference guest with `--features reference-guest` |
-
-Until 0.5.0 is published, depend on the workspace by path or git (see the
-root README); the version requirements above are what to write afterwards.
 
 ## The `structfs` facade
 

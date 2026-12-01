@@ -4,8 +4,8 @@ Status: accompanies the published 0.4.0 crates; the specification snapshot
 itself is not tagged. Registry evidence is maintained in [release status](../docs/release-status.md).
 
 The normative source is `isotope/spec/`. This snapshot accompanies StructFS and Featherweight 0.4.0.
-This checkout's crates are versioned 0.5.0 (not yet published); specification
-edits made since the snapshot ship with that release. Isotope is a specification, not a Cargo
+The 0.5.0 crates are published (verified against the registry on 2026-11-30)
+and ship the specification edits made since the snapshot up to that release. Isotope is a specification, not a Cargo
 package. A future specification tag must identify the reviewed implementation
 commit; this work does not create or publish a tag. Site builds copy the normative source; do not
 edit generated site chapters independently.
@@ -15,7 +15,7 @@ edit generated site chapters independently.
 | Contract | Candidate |
 | --- | --- |
 | Isotope specification snapshot | 2026-09-14 |
-| StructFS / Featherweight crates | 0.4.0 (published); 0.5.0 in this checkout, unpublished |
+| StructFS / Featherweight crates | 0.4.0 (published); 0.5.0 (published) |
 | StructFS Value and canonical tagged JSON | v1 |
 | Core-Wasm binding | Spec 11 in this snapshot; exactly `structfs.read` and `structfs.write` imports |
 | Optional capability profiles | v1, discovered per provider |
