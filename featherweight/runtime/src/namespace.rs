@@ -555,6 +555,60 @@ fn route_context(ctx: &RtCtx) -> structfs_service::CallContext {
     context
 }
 
+/// A held Block's one wake under `Simulation`: a shutdown request (which
+/// releases every hold). It has no instant, so time never advances for it.
+/// When a held Block may go on: a hold released, a step or a serve turn
+/// due, a shutdown.
+type HoldCheck = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// A Block parked on a hold under `Simulation` (spec 16, *Turns Under
+/// Determinism*, 6): what lets it go on is a management action, so it is
+/// granted without a draw.
+struct HoldWake(HoldCheck);
+
+impl crate::turnstile::IdleWakes for HoldWake {
+    fn urgent(&self) -> bool {
+        (self.0)()
+    }
+
+    fn evaluate(&self) -> bool {
+        false
+    }
+
+    fn next_span(&self) -> Option<i64> {
+        // Held: the Block's timers and deadline are disarmed.
+        None
+    }
+
+    fn fire_due(&self) {}
+}
+
+/// An idle Block's wakes under `Simulation`, and its instance becoming
+/// held, which disarms them: that is a management action, granted without
+/// a draw, checked before the wakes are.
+struct IdleOrHeld {
+    wakes: Arc<crate::iso::SimIdle>,
+    held: HoldCheck,
+}
+
+impl crate::turnstile::IdleWakes for IdleOrHeld {
+    fn urgent(&self) -> bool {
+        (self.held)()
+    }
+
+    fn evaluate(&self) -> bool {
+        self.wakes.evaluate()
+    }
+
+    fn next_span(&self) -> Option<i64> {
+        self.wakes.next_span()
+    }
+
+    fn fire_due(&self) {
+        self.wakes.fire_due()
+    }
+}
+
 /// Where a turn-driven Block's next turn comes from.
 pub(crate) enum NextTurn {
     /// Live: the host chooses the budget, and `woke` follows from the
@@ -713,6 +767,7 @@ impl Namespace {
     /// says: its turn line, recorded (a replay consumed it already) and
     /// witnessed.
     pub(crate) async fn begin_turn(&mut self, budget: u64, woke: &Value) -> Result<(), Error> {
+        self.record_passage().await?;
         let entry = match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => transcript.last_line(),
             Some(transcript) => transcript.record_turn(budget, woke).await?,
@@ -730,6 +785,7 @@ impl Namespace {
         // A seek's prefix that ends inside a turn went live at its last
         // operation; one that ends just before this line goes live here.
         self.hand_off_if_ready().await;
+        self.record_passage().await?;
         let entry = match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => {
                 transcript.set_shutting_down(self.cell.shutdown_requested());
@@ -793,10 +849,10 @@ impl Namespace {
                 Some((holds, _)) => {
                     tracing::info!(block = %self.cell.name, "seek landed; held until released");
                     let cell = self.cell.clone();
-                    cell.wait_gate(|| (cell.shutdown_requested() || !holds.held()).then_some(()))
+                    self.wait_hold(Arc::new(move || cell.shutdown_requested() || !holds.held()))
                         .await?;
                 }
-                None => self.cell.wait_shutdown_requested().await,
+                None => self.wait_hold_release().await,
             }
         }
         self.hand_off().await;
@@ -821,11 +877,99 @@ impl Namespace {
             .is_some_and(BlockTranscript::is_replaying)
     }
 
-    /// An idle turn-driven Block's wait for its wake set (spec 16).
+    /// An idle turn-driven Block's wait for its wake set (spec 16). Under
+    /// `Simulation` the Block parks with the scheduler, which evaluates its
+    /// wakes at scheduling points and grants its next turn (*Turns Under
+    /// Determinism*).
     pub(crate) async fn idle_wait(&self) -> Result<crate::turn::IdleExit, Error> {
-        match &self.turns {
-            Some(turns) => self.iso.idle_wait(turns).await,
-            None => Err(Error::conflict("not a turn-driven block")),
+        let Some(turns) = &self.turns else {
+            return Err(Error::conflict("not a turn-driven block"));
+        };
+        let Some((key, turnstile)) = self.cell.sim() else {
+            return self.iso.idle_wait(turns).await;
+        };
+        let wakes = self.iso.simulated_idle(turns);
+        turnstile.park_idle(key, wakes.clone());
+        turnstile.wait_turn(key).await;
+        wakes
+            .take_woke()
+            .map(crate::turn::IdleExit::Woke)
+            .ok_or_else(|| Error::cancelled("idle wait ended: the block left the schedule"))
+    }
+
+    /// [`Self::idle_wait`] that also ends — answering `None` — when `held`
+    /// holds: the instance became held, which disarms the wake set (spec 16,
+    /// *Holds*). Under `Simulation` that is a management action, granted
+    /// without a draw; otherwise the hold is raced against the wait, the
+    /// hold first, so a virtual clock is not advanced to a deadline the hold
+    /// disarmed.
+    pub(crate) async fn idle_wait_or_held(
+        &self,
+        held: HoldCheck,
+    ) -> Result<Option<crate::turn::IdleExit>, Error> {
+        let Some(turns) = &self.turns else {
+            return Err(Error::conflict("not a turn-driven block"));
+        };
+        if held() {
+            return Ok(None);
+        }
+        let Some((key, turnstile)) = self.cell.sim() else {
+            let cell = self.cell.clone();
+            return tokio::select! {
+                biased;
+                waited = cell.wait_gate(|| held().then_some(())) => waited.map(|()| None),
+                woke = self.iso.idle_wait(turns) => woke.map(Some),
+            };
+        };
+        let wakes = self.iso.simulated_idle(turns);
+        turnstile.park_idle(
+            key,
+            Arc::new(IdleOrHeld {
+                wakes: wakes.clone(),
+                held,
+            }),
+        );
+        turnstile.wait_turn(key).await;
+        Ok(wakes.take_woke().map(crate::turn::IdleExit::Woke))
+    }
+
+    /// Wait while held, until `go_on` holds: a hold released, a step or a
+    /// serve turn due, a shutdown (spec 16, *Holds*). Under `Simulation` the
+    /// scheduler grant is released first, so the other Blocks keep running
+    /// (*Turns Under Determinism*, 5: a hold never creates a deadlock), and
+    /// taken again — without a draw, at a scheduling point (6) — before the
+    /// Block goes on. Immediate shutdown ends the wait `cancelled`.
+    pub(crate) async fn wait_hold(&self, go_on: HoldCheck) -> Result<(), Error> {
+        if go_on() {
+            return Ok(());
+        }
+        let Some((key, turnstile)) = self.cell.sim() else {
+            return self.cell.wait_gate(|| go_on().then_some(())).await;
+        };
+        turnstile.park_idle(key, Arc::new(HoldWake(go_on)));
+        turnstile.wait_turn(key).await;
+        if self.cell.cancel.is_cancelled() {
+            return Err(Error::cancelled("block shutdown (immediate)"));
+        }
+        Ok(())
+    }
+
+    /// Wait until a stop or a paused seek that no instance hold covers is
+    /// released: only a shutdown releases it ([`Self::wait_hold`]).
+    pub(crate) async fn wait_hold_release(&self) {
+        let cell = self.cell.clone();
+        let _ = self
+            .wait_hold(Arc::new(move || cell.shutdown_requested()))
+            .await;
+    }
+
+    /// Between two ordinary turns under `Simulation`: the grant ends, and
+    /// the next turn begins only with a fresh one (spec 16, *Turns Under
+    /// Determinism*, 1). A no-op otherwise.
+    pub(crate) async fn end_grant(&self) {
+        if let Some((key, turnstile)) = self.cell.sim() {
+            let (key, turnstile) = (key.clone(), turnstile.clone());
+            turnstile.yield_now(&key).await;
         }
     }
 
@@ -1013,6 +1157,18 @@ impl Namespace {
         }
     }
 
+    /// Write the scheduler's passage of time since the last line (under
+    /// `Simulation`) into the recorded transcript as a clock record, ahead
+    /// of the operation line that follows: a seek adds it back to the clock
+    /// (spec 16, *Clock records*).
+    async fn record_passage(&mut self) -> Result<(), Error> {
+        let passed = self.iso.take_unrecorded_passage();
+        match &mut self.transcript {
+            Some(transcript) if passed > 0 => transcript.record_clock(passed).await,
+            _ => Ok(()),
+        }
+    }
+
     /// Write the descriptors pinned since the last call into the recorded
     /// transcript, ahead of the operation entry that follows.
     async fn flush_pins(&mut self) -> Result<(), Error> {
@@ -1034,11 +1190,15 @@ impl Namespace {
         }
     }
 
-    /// Under simulation, every boundary operation is a seeded
-    /// interleaving point: yield the turn and let the schedule decide
-    /// who runs next. A no-op outside simulation — the performance path
-    /// pays one None check.
+    /// Under simulation, every boundary operation of a run-driven block
+    /// is a seeded interleaving point: yield the turn and let the schedule
+    /// decide who runs next. A turn-driven block's operations do not yield
+    /// (spec 16, *Turns Under Determinism*, 1): its turns do. A no-op
+    /// outside simulation — the performance path pays one None check.
     async fn sim_yield(&self) {
+        if self.turns.is_some() {
+            return;
+        }
         if let Some((key, turnstile)) = self.cell.sim() {
             let turnstile = turnstile.clone();
             let key = key.clone();
@@ -1063,6 +1223,9 @@ impl Namespace {
     async fn hand_off(&mut self) {
         {
             self.transcript = Some(BlockTranscript::HandedOff);
+            // The landing set the clock; the scheduler's time passes for
+            // it again from here.
+            self.iso.hold_passage(false);
             // Live from here: watches read descriptors live again (the
             // prefix's pins stay, and re-armed watches are judged by them).
             self.meta.set_mode(crate::meta::Mode::Live);
@@ -1143,6 +1306,7 @@ impl structfs_core_store::AsyncReader for Namespace {
             None => self.read_live(from).await,
         };
         self.flush_pins().await?;
+        self.record_passage().await?;
         // The session log links the line the operation was recorded at.
         let entry = match &mut self.transcript {
             Some(transcript) => transcript.record_read(from, &result).await?,
@@ -1236,6 +1400,7 @@ impl structfs_core_store::AsyncWriter for Namespace {
         };
         // Pins an arm's watchability check learned, too.
         self.flush_pins().await?;
+        self.record_passage().await?;
         let entry = match &mut self.transcript {
             Some(transcript) => transcript.record_write(to, wrote, payload, &result).await?,
             None => None,

@@ -1,12 +1,11 @@
 # Turns, Checkpoints and Inspection
 
 **Status: Draft — stages 1 and 2a implemented in the reference runtime**
-(stage 1: *Turns* and *Transcript Additions*, `Live` and `Seeded`; stage 2a:
-*Holds*, step, *The Management Store* without checkpoints, pages, blobs,
-restore, `accept`, `checkpointable` and `observe`, and the parts of
-*Controlling turns* that need no checkpoint). `Simulation` refuses
-turn-driven Blocks. Checkpoints, observation and the browser host are later
-stages (*What Changes From Today*).
+(stage 1: *Turns*, *Transcript Additions* and *Turns Under Determinism*;
+stage 2a: *Holds*, step, *The Management Store* without checkpoints, pages,
+blobs, restore, `accept`, `checkpointable` and `observe`, and the parts of
+*Controlling turns* that need no checkpoint). Checkpoints, observation and
+the browser host are later stages (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from
@@ -265,9 +264,11 @@ write iso/turn/wake {
   order (`forbidden`, `invalid_argument`, `resource_limit`). Under
   `Simulation`, a watch whose target is served by a peer Block is refused
   `conflict` ("a peer-served wait cannot be evaluated at a scheduling
-  point"). A refused wake set is the write's answer, and the previous wake
-  set stays in place. At most 64 watches are allowed; more is
-  `invalid_argument`.
+  point"), after the routing check and before the peer is asked for its
+  descriptor. The same refusal applies to an `iso/watches` arm of a
+  turn-driven Block under `Simulation`. A refused wake set is the
+  write's answer, and the previous wake set stays in place. At most 64
+  watches are allowed; more is `invalid_argument`.
 - `deadline.monotonic_ns` is an instant on the Block's own
   `iso/time/monotonic` scale. That scale is the virtual clock under
   determinism, and it continues across a restore (*Time and entropy*). A
@@ -560,17 +561,25 @@ the run so far.
 2. **Wakes are evaluated at scheduling points.** When a grant ends (a turn
    returns, a call parks, a Block exits) and before the next draw, the
    runtime visits every idle turn-driven Block in ascending transcript-key
-   order. For each one it checks, in order: its mailbox (non-empty),
-   shutdown requested, each wake-set watch in wake-set order, and each
-   armed `iso/watches` watch in arming order. A watch is checked by reading
-   its target through the Block's namespace, tried once as in *A turn
-   never waits*. Peer-served targets were refused at the write, so every
-   target is a host or `/iso` path. A Block with any satisfied wake
-   becomes runnable, and its `woke` is fixed then. An `iso/watches` watch
-   found ready delivers its `ready` event to the mailbox at that point.
-   These checks are the runtime's own reads: they are not recorded and not
-   witnessed, as a watch's background read is not today (spec 12, *Class
-   Defaults*, †).
+   order. It first fires the Block's `iso/timers` timers whose instants
+   have passed (delivering their events to its mailbox), then checks, in
+   order: its mailbox (non-empty), shutdown requested, each wake-set watch
+   in wake-set order, its wake-set deadline (at or before its virtual now,
+   read with the peek of step 4), and each armed `iso/watches` watch in
+   arming order. A watch is checked by polling a read of its target
+   through the Block's namespace, without waiting, as in *A turn never
+   waits*; the one read is kept from the first evaluation that polls it
+   until it completes. Peer-served targets were refused at the write, so
+   every target is a host or `/iso` path. An
+   `iso/time/after/{ms}` watch is not read: it is satisfied once the
+   Block's virtual now reaches the instant `ms` after it was armed (for a
+   wake-set watch, after the idle return that armed the wake set). A Block
+   with any satisfied wake becomes runnable, and its `woke` is fixed then,
+   listing every wake satisfied at that evaluation. An `iso/watches` watch
+   found ready delivers its `ready` event to the mailbox at that point,
+   so the same `woke` lists `mailbox: true`. These checks are the
+   runtime's own reads: they are not recorded and not witnessed, as a
+   watch's background read is not today (spec 12, *Class Defaults*, †).
 3. **The seeded draw** picks among runnable Blocks, as today.
 4. **Virtual time advances only when nothing else can happen.** When no
    Block is runnable, none holds the grant, and some idle Block has a
@@ -579,15 +588,24 @@ the run so far.
    now to its earliest deadline. It reads every clock with a **peek** that
    does not tick (an ordinary virtual-clock read advances one tick, spec
    12). It takes the smallest span `d` and advances **every Block's**
-   virtual clock by `d`, call-parked ones included, so that the instance
-   shares one passage of time. It then fires everything whose span is now
-   zero (timers deliver their events) and returns to step 2.
+   virtual clock by `d`, call-parked ones included (see *One time per
+   scheduler*, below). A clock that moves in whole ticks rounds `d` up to
+   a whole tick, so the earliest instant is reached. It then fires
+   everything whose span is now zero (timers deliver their events) and
+   returns to step 2. Only idle Blocks' instants are considered: a timer
+   or `iso/time/after/{ms}` watch of a Block that is runnable or parked on
+   a call fires at the first evaluation after that Block is idle again,
+   its instant having passed.
 5. **Deadlock** is exactly as today (spec 12; the reference `turnstile`):
    no Block runnable, no grant held, no deadline pending, and some Block
    parked on a call. An idle Block with only watches that no turn can
    satisfy is quiet, not deadlocked. A hold never creates a deadlock: a
    call whose callee's serve turn returned without answering fails at
-   once (*Holds*), so no caller stays parked on a held callee.
+   once (*Holds*), so no caller stays parked on a held callee, and a held
+   Block (one that returned `stopped`, or a seek paused at its landing)
+   gives up its grant while it is held. A hold holds every Block of its
+   instance, each parked at its gate (quiet, not call-parked), and the
+   Blocks of other instances run on.
 6. **Management actions** (holds, captures, steps, serve turns,
    observation turns) act only at scheduling points and consume no draws,
    so they do not perturb the seeded draw sequence. A hold can still add
@@ -595,8 +613,28 @@ the run so far.
    a turn like any other for steps 1–5, except that it is granted without
    a draw.
 
+**One time per scheduler.** Every Block a scheduler schedules shares one
+virtual time: when it passes time (step 4), it advances every one of
+their clocks by the same span. In the reference runtime one scheduler
+serves every simulated instance of the runtime, so its instances share
+one time, not only the Blocks of one instance. The reason is that one
+scheduler serves them all. With a time per instance, step 4 would have
+no single next instant: an instance whose Blocks wait on another
+instance (a call into it, answered once that instance's deadline
+passes) could be left waiting forever on a deadline measured on a clock
+it does not share. With one time, step 4's smallest span is the next
+instant anywhere in the runtime.
+
 Wakes from live inputs, such as a host edge's sockets or host stdio,
-remain outside the claim, as host-driven traffic is today.
+remain outside the claim, as host-driven traffic is today: when they
+arrive relative to the schedule is the host's, not the seed's. They are
+never lost. A target's pending read is polled with a waker that asks the
+scheduler for a scheduling point, so input that arrives while no Block
+can run revives the schedule, and the Block's wake is found by the
+evaluation that point makes. That scheduling point is made on the
+runtime, never on the thread that woke the waker (which may be any
+thread, with no runtime of its own), and requests made while one is
+pending are merged into it.
 
 Under `Live` and `Seeded`, wake-set watches are armed as background waits
 (the reference reuses the watch machinery without the mailbox event). The
@@ -677,6 +715,35 @@ global's value at the moment the import was called:
   idle cycle spends a constant number of units per operation (often `0`),
   so it still compresses. With this, spec 12's rule holds as written: a
   repeat line, expanded, is exactly the lines it replaced.
+
+### Clock records
+
+Under `Simulation` the scheduler advances every Block's virtual clock
+when nothing can run (*Turns Under Determinism*, 4). No operation of the
+Block accounts for that time, so a transcribed Block records it:
+
+```json
+{"op": "clock", "advance_ns": 10000000}
+```
+
+A **clock record** says that the scheduler passed `advance_ns` of virtual
+time on the Block's clock since the Block's previous line. It is written
+just before the Block's next operation line (an entry, a turn or turned
+line), so it falls inside a seek horizon exactly when that operation does.
+Like a class record, it has a line index and is not an operation:
+operation counts and seek horizons skip it, and it ends the repeat line in
+progress. A replay passes over it, because the replay answers clock reads
+from the transcript. A seek's fast-forward of the clock (spec 12, *Seek*)
+adds the clock records of its prefix to the ticks the prefix's clock reads
+consumed, so the continuation reads the instants the straight run read.
+While a Block replays, the scheduler's passages of time skip its clock,
+and they reach it again from the handoff.
+
+Only the scheduler's passages are recorded. Under `Seeded`, an idle Block
+whose deadline completes at once by advancing its clock records nothing
+yet, so a seek past such an idle lands with its clock behind the straight
+run. That is a known gap: recording the advance as a clock record would
+end the repeat line of every idle turn.
 
 ### Seek to a unit
 
@@ -1561,7 +1628,8 @@ Concretely, against the reference runtime (`featherweight/runtime`):
   gains an offset (a restored base) and a stop while held. `IsoSources`
   exports and imports its entropy state and tick count.
 - **Transcripts** (`transcript.rs`). `TranscriptEntry` gains `stamp`. New
-  line kinds `turn` and `turned` (operations) and `compat` (not one).
+  line kinds `turn` and `turned` (operations), and `compat` and `clock`
+  (not operations).
   `RunEncoder` leaves `stamp` out of identity and encodes stamp
   progressions on repeat lines. Replay calls turns with recorded budgets
   and splits turns for unit seeks. `SeekPoint` gains a unit horizon, and

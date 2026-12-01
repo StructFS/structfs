@@ -132,7 +132,7 @@ pub struct IsoSurface {
     /// Pending timers by id: a timer leaves the table as it posts its
     /// event (both under the table's lock), so a cancel either finds it
     /// pending or withdraws its queued event.
-    timers: Arc<Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>>,
+    timers: Arc<Mutex<HashMap<u64, Arm<SimTimer>>>>,
     next_timer: AtomicU64,
     watches: Arc<Mutex<BTreeMap<u64, ArmedWatch>>>,
     next_watch: AtomicU64,
@@ -173,12 +173,114 @@ impl Drop for IsoSurface {
     }
 }
 
-/// One armed watch: what `iso/watches/{id}` reads as, and the task whose
-/// read fires it. Aborting the task refunds the event reservation it owns.
+/// One armed watch: what `iso/watches/{id}` reads as, and what fires it.
+/// Aborting it refunds the event reservation it owns.
 struct ArmedWatch {
     path: Path,
     tag: Value,
-    task: tokio::task::JoinHandle<()>,
+    task: Arm<SimWait>,
+}
+
+/// How an armed timer or watch fires: a background task, or — for a
+/// turn-driven Block under `Simulation` (spec 16, *Turns Under
+/// Determinism*) — the scheduler, at a scheduling point, holding the
+/// event's reservation until then.
+enum Arm<T> {
+    Task(tokio::task::JoinHandle<()>),
+    Simulated {
+        what: T,
+        charge: crate::admission::CallCharge,
+    },
+}
+
+impl<T> Arm<T> {
+    /// Whether it has fired (a simulated arm leaves its table as it fires).
+    fn is_finished(&self) -> bool {
+        match self {
+            Arm::Task(task) => task.is_finished(),
+            Arm::Simulated { .. } => false,
+        }
+    }
+
+    /// Cancel it: a task is aborted; a simulated arm's reservation is
+    /// refunded as it is dropped.
+    fn abort(&self) {
+        if let Arm::Task(task) = self {
+            task.abort();
+        }
+    }
+}
+
+/// What a simulated wait is ready on: a virtual instant on the Block's
+/// `iso/time/monotonic` scale (`iso/time/after/{ms}`), or a target whose
+/// wait is polled at each evaluation.
+#[derive(Clone)]
+enum SimWait {
+    At(i64),
+    Poll(Arc<PollWait>),
+}
+
+type BoxedWait = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send>>;
+
+/// A simulated wait on a target: one wait, kept from the first evaluation
+/// that polls it until it completes, polled only at scheduling points with
+/// a waker that asks the scheduler for one. Readiness is sampled only
+/// there; the waker is how live input (the console, a host socket) revives
+/// a quiet schedule.
+struct PollWait {
+    target: WatchTarget,
+    at: Path,
+    execution: Option<crate::ExecutionScope>,
+    wait: Mutex<Option<BoxedWait>>,
+}
+
+impl PollWait {
+    fn new(target: WatchTarget, at: Path, execution: Option<crate::ExecutionScope>) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            at,
+            execution,
+            wait: Mutex::new(None),
+        })
+    }
+
+    /// Poll the wait once with `waker`: its outcome once it completes
+    /// (after which a later poll starts a new wait), `None` while pending.
+    /// The wait is taken out of its slot while it is polled, so no lock is
+    /// held across the store's poll (the `IdleWakes` contract). Polls are
+    /// serialized by the scheduler's decisions, the only callers; were two
+    /// to overlap, the second would find the slot empty and start a second
+    /// read, and the slot would keep whichever was put back last.
+    fn poll(&self, waker: &std::task::Waker) -> Option<Result<(), Error>> {
+        let taken = self.wait.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let mut wait = taken.unwrap_or_else(|| {
+            // Unconstrained: a scheduling decision may run inside a task
+            // whose cooperative budget is spent, and a budget-exhausted
+            // poll wakes its waker at once, which would ask for decisions
+            // without end.
+            Box::pin(tokio::task::unconstrained(wait_for(
+                self.target.clone(),
+                self.at.clone(),
+                self.execution.clone(),
+            )))
+        });
+        match wait
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+        {
+            std::task::Poll::Ready(outcome) => Some(outcome),
+            std::task::Poll::Pending => {
+                *self.wait.lock().unwrap_or_else(|e| e.into_inner()) = Some(wait);
+                None
+            }
+        }
+    }
+}
+
+/// A simulated `iso/timers` timer: its virtual instant and its tag.
+struct SimTimer {
+    at: i64,
+    tag: Value,
 }
 
 impl ArmedWatch {
@@ -191,6 +293,7 @@ impl ArmedWatch {
 }
 
 /// What a watch waits on.
+#[derive(Clone)]
 enum WatchTarget {
     /// `iso/time/after/{ms}`: a wall-clock wait, exactly an `iso/timers`
     /// timer.
@@ -1046,8 +1149,51 @@ impl IsoSurface {
             Some("iso") => self.check_iso_watchable(at),
             // The namespace root describes nothing.
             None => watchability(at, Described::Undescribed),
-            Some(_) => watchability(at, self.routed(at)?.describe(at).await),
+            Some(_) => {
+                let route = self.routed(at)?;
+                self.refuse_peer_wait(route, at)?;
+                watchability(at, route.describe(at).await)
+            }
         }
+    }
+
+    /// Under `Simulation`, a wait on a path another Block serves is
+    /// refused `conflict` (spec 16, *The wake set*), before its descriptor
+    /// is asked for: the scheduler evaluates waits at scheduling points by
+    /// trying them once, and trying a peer's would be a call.
+    fn refuse_peer_wait(&self, route: &MetaLens, at: &Path) -> Result<(), Error> {
+        if self.cell.simulated() && Self::peer_served(route, at) {
+            return Err(Error::conflict(format!(
+                "a peer-served wait cannot be evaluated at a scheduling point: {at}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `at` is served by another Block (not the host).
+    fn peer_served(route: &MetaLens, at: &Path) -> bool {
+        route
+            .wiring()
+            .lens_route(at)
+            .is_some_and(|route| !route.to_host())
+    }
+
+    /// Whether this is a turn-driven Block under `Simulation`, whose
+    /// timers, watches and wake set the scheduler fires (spec 16, *Turns
+    /// Under Determinism*).
+    fn simulates_turns(&self) -> bool {
+        self.cell.simulated() && self.turns.is_some()
+    }
+
+    /// Whether this is a run-driven Block under `Simulation`, which is
+    /// refused timers and watches (spec 09).
+    fn refuses_simulated_arms(&self) -> bool {
+        self.cell.simulated() && self.turns.is_none()
+    }
+
+    /// The virtual `iso/time/monotonic` now, peeked (it does not tick).
+    fn virtual_now(&self) -> i64 {
+        self.sources.peek_monotonic().unwrap_or_default()
     }
 
     /// A seek's re-armed watch, judged as its arm was — by the `/iso` table,
@@ -1056,7 +1202,11 @@ impl IsoSurface {
         match at.iter().next() {
             Some("iso") => self.check_iso_watchable(at),
             None => watchability(at, Described::Undescribed),
-            Some(_) => watchability(at, self.routed(at)?.pinned(at)),
+            Some(_) => {
+                let route = self.routed(at)?;
+                self.refuse_peer_wait(route, at)?;
+                watchability(at, route.pinned(at))
+            }
         }
     }
 
@@ -1101,9 +1251,11 @@ impl IsoSurface {
     /// `path` in the background. The reservation is what makes delivery
     /// infallible; an exhausted event budget refuses the arm (`Overloaded`).
     async fn arm_watch(&self, value: Value) -> Result<Path, Error> {
-        // As for timers: delivery would come from a task no turn governs,
-        // so its arrival order would be the host's, not the seed's.
-        if self.cell.simulated() {
+        // As for timers: a run-driven block's delivery would come from a
+        // task no turn governs, so its arrival order would be the host's,
+        // not the seed's. A turn-driven block's watch is fired by the
+        // scheduler instead (spec 16).
+        if self.refuses_simulated_arms() {
             return Err(Error::conflict(
                 "iso watches: watches are not supported under deterministic \
                  simulation: their delivery order would be wall-clock, not seeded",
@@ -1114,8 +1266,87 @@ impl IsoSurface {
         let target = self.watch_target(&at)?;
         let charge = self.reserve_ready(&at, &tag)?;
         let id = self.next_watch.fetch_add(1, Ordering::SeqCst);
-        self.start_watch(id, at, tag, target, charge);
+        if self.simulates_turns() {
+            self.start_simulated_watch(id, at, tag, target, charge);
+        } else {
+            self.start_watch(id, at, tag, target, charge);
+        }
         Ok(path!("watches").join(&Path::from_components(vec![id.to_string()])))
+    }
+
+    /// Arm watch `id` for the scheduler to fire (spec 16, *Turns Under
+    /// Determinism*): an `iso/time/after/{ms}` watch at the virtual instant
+    /// `ms` from now, any other tried once at each evaluation of the Block's
+    /// wakes. The reservation is held until it fires or is cancelled.
+    fn start_simulated_watch(
+        &self,
+        id: u64,
+        at: Path,
+        tag: Value,
+        target: WatchTarget,
+        charge: crate::admission::CallCharge,
+    ) {
+        let what = self.simulated_wait(target, &at);
+        self.watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                ArmedWatch {
+                    path: at,
+                    tag,
+                    task: Arm::Simulated { what, charge },
+                },
+            );
+    }
+
+    /// What a simulated wait on `target` (at `at`) is ready on, armed now.
+    fn simulated_wait(&self, target: WatchTarget, at: &Path) -> SimWait {
+        match target {
+            WatchTarget::After(ms) => SimWait::At(
+                self.virtual_now().saturating_add(
+                    i64::try_from(ms)
+                        .unwrap_or(i64::MAX)
+                        .saturating_mul(1_000_000),
+                ),
+            ),
+            target => SimWait::Poll(PollWait::new(target, at.clone(), self.execution.clone())),
+        }
+    }
+
+    /// What simulated waits are polled with: a waker that asks this
+    /// Block's scheduler for a scheduling point (a no-op without one).
+    fn scheduler_waker(&self) -> std::task::Waker {
+        match self.cell.sim() {
+            Some((_, turnstile)) => turnstile.waker(),
+            None => std::task::Waker::noop().clone(),
+        }
+    }
+
+    /// Arm timer `id` for the scheduler to fire at the virtual instant `ms`
+    /// from now (spec 16, *Turns Under Determinism*).
+    fn start_simulated_timer(
+        &self,
+        id: u64,
+        ms: u64,
+        tag: Value,
+        charge: crate::admission::CallCharge,
+    ) {
+        let at = self.virtual_now().saturating_add(
+            i64::try_from(ms)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000),
+        );
+        self.timers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                Arm::Simulated {
+                    what: SimTimer { at, tag },
+                    charge,
+                },
+            );
     }
 
     /// Reserve the one event a watch on `at` tagged `tag` will deliver —
@@ -1158,7 +1389,7 @@ impl IsoSurface {
             ArmedWatch {
                 path: at,
                 tag,
-                task,
+                task: Arm::Task(task),
             },
         );
     }
@@ -1206,7 +1437,7 @@ impl IsoSurface {
             }
         });
         timers.retain(|_, task| !task.is_finished());
-        timers.insert(id, task);
+        timers.insert(id, Arm::Task(task));
     }
 
     /// A seek's handoff (spec 12): re-arm every timer and watch the
@@ -1239,13 +1470,16 @@ impl IsoSurface {
         }
         self.next_timer.fetch_max(arms.next_timer, Ordering::SeqCst);
         self.next_watch.fetch_max(arms.next_watch, Ordering::SeqCst);
-        if self.cell.simulated() && !(arms.timers.is_empty() && arms.watches.is_empty()) {
+        if self.refuses_simulated_arms() && !(arms.timers.is_empty() && arms.watches.is_empty()) {
             tracing::warn!(block = %self.cell.name,
                 "a seek's armed timers and watches are not re-armed under deterministic simulation");
             return;
         }
+        // A turn-driven Block's are re-armed for the scheduler to fire.
+        let simulated = self.simulates_turns();
         for (id, (ms, tag)) in arms.timers {
             match self.cell.reserve_timer(&tag) {
+                Ok(charge) if simulated => self.start_simulated_timer(id, ms, tag, charge),
                 Ok(charge) => self.start_timer(id, ms, tag, charge),
                 Err(error) => {
                     tracing::warn!(block = %self.cell.name, id, %error, "a seek's timer was not re-armed")
@@ -1264,6 +1498,7 @@ impl IsoSurface {
                 .recheck_watchable(&at)
                 .and_then(|()| self.watch_target(&at))
             {
+                Ok(target) if simulated => self.start_simulated_watch(id, at, tag, target, charge),
                 Ok(target) => self.start_watch(id, at, tag, target, charge),
                 Err(error) => {
                     let error = Some(error_map(&error));
@@ -1307,6 +1542,18 @@ impl IsoSurface {
         self.sources.fast_forward(words, ticks);
     }
 
+    /// The scheduler's passage of time not yet on the transcript, in
+    /// nanoseconds, now taken (spec 16, *Clock records*).
+    pub(crate) fn take_unrecorded_passage(&self) -> i64 {
+        self.sources.take_unrecorded()
+    }
+
+    /// Hold the scheduler's passage of time off this Block's clock while
+    /// it replays (a seek's landing sets the clock), or let go of it.
+    pub(crate) fn hold_passage(&self, held: bool) {
+        self.sources.hold_passage(held);
+    }
+
     /// Whether `rel` (beneath `iso/`) is a path this surface serves and
     /// declares `blocking`.
     pub(crate) fn declares_blocking(&self, rel: &Path) -> bool {
@@ -1325,6 +1572,14 @@ impl IsoSurface {
         let parts: Vec<&str> = rel.iter().collect();
         if parts == ["stdio", "stdin"] && !self.console_attached {
             return Ok(None);
+        }
+        // Under `Simulation` virtual time passes only at scheduling points
+        // (spec 16), never inside a turn: a wait for any of it is absent.
+        if let (true, ["time", "after", ms]) = (self.cell.simulated(), parts.as_slice()) {
+            let ms = decimal_argument(ms, "time/after: bad duration")?
+                .filter(|ms| *ms <= crate::determinism::MAX_AFTER_MS)
+                .ok_or_else(crate::determinism::after_too_long)?;
+            return Ok((ms == 0).then(|| Record::parsed(Value::Integer(0))));
         }
         crate::turn::poll_once(self.read(rel)).unwrap_or(Ok(None))
     }
@@ -1412,6 +1667,237 @@ impl IsoSurface {
                 .collect(),
         };
         Ok(IdleExit::Woke(wakes.to_value()))
+    }
+
+    /// An idle turn-driven Block's wakes under `Simulation` (spec 16,
+    /// *Turns Under Determinism*), for the scheduler to evaluate: the wake
+    /// set in force, its `iso/time/after/{ms}` watches fixed to virtual
+    /// instants now (when the Block goes idle).
+    pub(crate) fn simulated_idle(self: &Arc<Self>, turns: &Turns) -> Arc<SimIdle> {
+        let wake = turns.wake();
+        let watches = wake
+            .as_ref()
+            .map(|wake| wake.watches.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(at, tag)| {
+                // A target refused now (unwired, a peer's, unwatchable)
+                // counts as fired, as a refused live wait does.
+                let peer = self
+                    .watch_route
+                    .get()
+                    .is_some_and(|route| Self::peer_served(route, &at));
+                let wait = match self.watch_target(&at) {
+                    Ok(target) if !peer => Some(self.simulated_wait(target, &at)),
+                    _ => None,
+                };
+                (tag, wait)
+            })
+            .collect();
+        Arc::new(SimIdle {
+            iso: self.clone(),
+            watches,
+            deadline: wake.and_then(|wake| wake.deadline),
+            woke: Mutex::new(None),
+        })
+    }
+
+    /// Whether a simulated wait is ready at virtual `now`, and how: an
+    /// instant by the clock; a target's wait polled once with `waker`.
+    /// `None` while it is not.
+    fn simulated_ready(
+        wait: &SimWait,
+        now: i64,
+        waker: &std::task::Waker,
+    ) -> Option<Result<(), Error>> {
+        match wait {
+            SimWait::At(at) => (now >= *at).then_some(Ok(())),
+            SimWait::Poll(wait) => wait.poll(waker),
+        }
+    }
+
+    /// Deliver the `ready` event of every simulated `iso/watches` watch
+    /// ready at `now`, in arming order (spec 16, step 2). The waits are
+    /// polled without the table's lock (a store read may call back into
+    /// this surface), and the events are delivered after it is let go
+    /// (delivery wakes the scheduler). Evaluation runs only while the Block
+    /// is idle, so no cancel of its own races it.
+    fn fire_ready_watches(&self, now: i64) {
+        let armed: Vec<(u64, SimWait)> = self
+            .watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(id, watch)| match &watch.task {
+                Arm::Simulated { what, .. } => Some((*id, what.clone())),
+                Arm::Task(_) => None,
+            })
+            .collect();
+        let waker = self.scheduler_waker();
+        let ready: Vec<(u64, Result<(), Error>)> = armed
+            .into_iter()
+            .filter_map(|(id, wait)| Some((id, Self::simulated_ready(&wait, now, &waker)?)))
+            .collect();
+        let fired: Vec<_> = {
+            let mut table = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+            ready
+                .into_iter()
+                .filter_map(|(id, outcome)| match table.remove(&id) {
+                    Some(ArmedWatch {
+                        path,
+                        tag,
+                        task: Arm::Simulated { charge, .. },
+                    }) => Some((id, path, tag, charge, outcome)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (id, path, tag, charge, outcome) in fired {
+            let error = outcome.err().map(|error| error_map(&error));
+            let _ = self.cell.deliver_event_from(
+                BlockEvent::Ready { tag, path, error },
+                charge,
+                Some(EventOrigin::Watch(id)),
+            );
+        }
+    }
+
+    /// Deliver the event of every simulated `iso/timers` timer due at
+    /// `now`, earliest first (ties by id), after the table's lock is let go
+    /// (spec 16, steps 2 and 4).
+    fn fire_due_timers(&self, now: i64) {
+        let fired: Vec<_> = {
+            let mut table = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due: Vec<(i64, u64)> = table
+                .iter()
+                .filter_map(|(id, timer)| match timer {
+                    Arm::Simulated { what, .. } if what.at <= now => Some((what.at, *id)),
+                    _ => None,
+                })
+                .collect();
+            due.sort_unstable();
+            due.into_iter()
+                .filter_map(|(_, id)| match table.remove(&id) {
+                    Some(Arm::Simulated { what, charge }) => Some((id, what.tag, charge)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (id, tag, charge) in fired {
+            let _ = self.cell.deliver_event_from(
+                BlockEvent::Timer { tag },
+                charge,
+                Some(EventOrigin::Timer(id)),
+            );
+        }
+    }
+
+    /// The earliest virtual instant a simulated timer or `iso/time/after`
+    /// watch is armed for.
+    fn next_simulated_instant(&self) -> Option<i64> {
+        let timers = self
+            .timers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(|timer| match timer {
+                Arm::Simulated { what, .. } => Some(what.at),
+                Arm::Task(_) => None,
+            })
+            .min();
+        let watches = self
+            .watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter_map(|watch| match &watch.task {
+                Arm::Simulated {
+                    what: SimWait::At(at),
+                    ..
+                } => Some(*at),
+                _ => None,
+            })
+            .min();
+        timers.into_iter().chain(watches).min()
+    }
+}
+
+/// An idle turn-driven Block's wakes under `Simulation`, as the scheduler
+/// evaluates them (spec 16, *Turns Under Determinism*): its mailbox,
+/// shutdown, its wake set's watches and deadline, and its armed
+/// `iso/watches`, at its virtual now. The `woke` of the turn a satisfied
+/// evaluation begins is fixed then.
+pub(crate) struct SimIdle {
+    iso: Arc<IsoSurface>,
+    /// The wake set's watches, `(tag, wait)` in wake-set order; `None` for
+    /// one whose target was refused (it counts as fired).
+    watches: Vec<(Value, Option<SimWait>)>,
+    deadline: Option<i64>,
+    woke: Mutex<Option<Value>>,
+}
+
+impl SimIdle {
+    /// The `woke` the evaluation that made the Block runnable fixed.
+    pub(crate) fn take_woke(&self) -> Option<Value> {
+        self.woke.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+impl crate::turnstile::IdleWakes for SimIdle {
+    fn evaluate(&self) -> bool {
+        let iso = &self.iso;
+        let now = iso.virtual_now();
+        // A timer already due (the clock passed it while the Block was
+        // running or parked on a call) fires as the Block goes idle: a
+        // mailbox wake, as an overdue deadline is a wake.
+        iso.fire_due_timers(now);
+        let shutdown = iso.cell.shutdown_requested();
+        let waker = iso.scheduler_waker();
+        let watches: Vec<Value> = self
+            .watches
+            .iter()
+            .filter(|(_, wait)| match wait {
+                Some(wait) => IsoSurface::simulated_ready(wait, now, &waker).is_some(),
+                None => true,
+            })
+            .map(|(tag, _)| tag.clone())
+            .collect();
+        let deadline = self.deadline.is_some_and(|at| now >= at);
+        // A ready `iso/watches` watch delivers its event now, which is a
+        // mailbox wake.
+        iso.fire_ready_watches(now);
+        let mailbox = iso.cell.has_events();
+        if !(mailbox || shutdown || deadline || !watches.is_empty()) {
+            return false;
+        }
+        *self.woke.lock().unwrap_or_else(|e| e.into_inner()) = Some(
+            Wakes {
+                mailbox,
+                shutdown,
+                deadline,
+                watches,
+            }
+            .to_value(),
+        );
+        true
+    }
+
+    fn next_span(&self) -> Option<i64> {
+        let now = self.iso.virtual_now();
+        let waits = self.watches.iter().filter_map(|(_, wait)| match wait {
+            Some(SimWait::At(at)) => Some(*at),
+            _ => None,
+        });
+        self.deadline
+            .into_iter()
+            .chain(waits)
+            .chain(self.iso.next_simulated_instant())
+            .min()
+            .map(|at| at.saturating_sub(now).max(0))
+    }
+
+    fn fire_due(&self) {
+        self.iso.fire_due_timers(self.iso.virtual_now());
     }
 }
 
@@ -1997,8 +2483,10 @@ impl IsoSurface {
                 // governs — arrival order would be the host's, not the
                 // seed's. Refused loudly rather than quietly racy, as a
                 // `Conflict`: the request is well formed, but does not fit
-                // the runtime's current (simulated) mode.
-                if self.cell.simulated() {
+                // the runtime's current (simulated) mode. A turn-driven
+                // block's timer is fired by the scheduler instead, in
+                // virtual time (spec 16).
+                if self.refuses_simulated_arms() {
                     return Err(Error::conflict(
                         "iso timers: mailbox timers are not supported under \
                          deterministic simulation: their delivery order would \
@@ -2008,7 +2496,11 @@ impl IsoSurface {
                 let (ms, tag) = timer_request(&value)?;
                 let charge = self.cell.reserve_timer(&tag)?;
                 let id = self.next_timer.fetch_add(1, Ordering::SeqCst);
-                self.start_timer(id, ms, tag, charge);
+                if self.simulates_turns() {
+                    self.start_simulated_timer(id, ms, tag, charge);
+                } else {
+                    self.start_timer(id, ms, tag, charge);
+                }
                 Ok(path!("timers").join(&Path::from_components(vec![id.to_string()])))
             }
             ["timers", id] => {
@@ -2491,6 +2983,118 @@ mod tests {
         let value = Value::Map(BTreeMap::from([("ms".into(), Value::Integer(1))]));
         let err = iso.write(&path!("timers"), value).await.unwrap_err();
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
+    }
+
+    /// A simulated timer the clock passed while its Block was not idle
+    /// (running, or parked on a call while virtual time advanced) fires as
+    /// the Block goes idle: the evaluation of its wakes delivers it, a
+    /// mailbox wake, without waiting for the scheduler's next advance.
+    #[tokio::test]
+    async fn an_overdue_simulated_timer_fires_when_its_block_goes_idle() {
+        use crate::turnstile::IdleWakes as _;
+        let mut cell = BlockCell::new("test", FailurePolicy::FailFast);
+        cell.attach_simulation("test", crate::turnstile::Turnstile::new(7));
+        let cell = Arc::new(cell);
+        let sources = crate::determinism::Determinism::Simulation { seed: 7 }.sources_for("test");
+        let clock = sources.shared_clock().unwrap();
+        let turns = Arc::new(Turns::new("ticks".into()));
+        let iso = Arc::new(IsoSurface::new(IsoConfig {
+            cell: cell.clone(),
+            log: Arc::new(StderrLog),
+            stdio: Arc::new(ScriptedStdio::interactive()),
+            env: Arc::new(BTreeMap::new()),
+            args: Arc::new(Vec::new()),
+            proc: None,
+            handle: tokio::runtime::Handle::current(),
+            sources,
+            capabilities: Vec::new(),
+            calls: crate::CallBudget::shared(Default::default()),
+            execution: None,
+            turns: Some(turns.clone()),
+        }));
+        iso.write(&path!("timers"), timer(5, "t")).await.unwrap();
+        clock.advance_ns(20_000_000);
+        let idle = iso.simulated_idle(&turns);
+        assert!(idle.evaluate(), "the overdue timer is a wake");
+        let woke = idle.take_woke().unwrap();
+        assert_eq!(woke.get(&path!("mailbox")), Some(&Value::Bool(true)));
+        assert_eq!(
+            cell.pending_events()
+                .into_iter()
+                .map(|event| event.to_value())
+                .collect::<Vec<_>>(),
+            vec![event("timer", "t", None)]
+        );
+    }
+
+    /// A turn-driven Block under simulation is admitted timers and watches
+    /// (spec 16, *Turns Under Determinism*): armed with no background task,
+    /// listed as live ones are, refunded on cancel, and fired by the
+    /// scheduler's evaluation once virtual time reaches them.
+    #[tokio::test]
+    async fn a_simulated_turn_driven_block_arms_timers_and_watches_for_the_scheduler() {
+        use crate::turnstile::IdleWakes as _;
+        let mut cell = BlockCell::new("test", FailurePolicy::FailFast);
+        cell.attach_simulation("test", crate::turnstile::Turnstile::new(7));
+        let cell = Arc::new(cell);
+        let sources = crate::determinism::Determinism::Simulation { seed: 7 }.sources_for("test");
+        let clock = sources.shared_clock().unwrap();
+        let turns = Arc::new(Turns::new("ticks".into()));
+        let iso = Arc::new(IsoSurface::new(IsoConfig {
+            cell: cell.clone(),
+            log: Arc::new(StderrLog),
+            stdio: Arc::new(ScriptedStdio::interactive()),
+            env: Arc::new(BTreeMap::new()),
+            args: Arc::new(Vec::new()),
+            proc: None,
+            handle: tokio::runtime::Handle::current(),
+            sources,
+            capabilities: Vec::new(),
+            calls: crate::CallBudget::shared(Default::default()),
+            execution: None,
+            turns: Some(turns.clone()),
+        }));
+        let armed = iso.write(&path!("timers"), timer(30, "t")).await.unwrap();
+        assert_eq!(armed, path!("timers/0"));
+        iso.write(&path!("timers"), timer(5, "gone")).await.unwrap();
+        let watched = iso
+            .write(&path!("watches"), watch("iso/time/after/20", "w"))
+            .await
+            .unwrap();
+        assert_eq!(watched, path!("watches/0"));
+        assert_eq!(
+            read_value(&iso, &path!("timers/0")).await,
+            Some(Value::from(ARMED_TIMER))
+        );
+        assert!(read_value(&iso, &path!("watches/0/path")).await.is_some());
+        // A cancelled one never fires.
+        iso.write(&path!("timers/1"), Value::Null).await.unwrap();
+        assert_eq!(read_value(&iso, &path!("timers/1")).await, None);
+
+        // Nothing is due before virtual time passes; the earliest instant
+        // is the watch's.
+        let idle = iso.simulated_idle(&turns);
+        assert!(!idle.evaluate());
+        assert_eq!(idle.next_span(), Some(20_000_000));
+        clock.advance_ns(20_000_000);
+        idle.fire_due();
+        assert!(idle.evaluate(), "the watch fired: a mailbox wake");
+        assert_eq!(read_value(&iso, &path!("watches/0")).await, None);
+        let woke = idle.take_woke().unwrap();
+        assert_eq!(woke.get(&path!("mailbox")), Some(&Value::Bool(true)));
+        assert_eq!(cell.pending_events().len(), 1);
+        assert_eq!(idle.next_span(), Some(10_000_000));
+        clock.advance_ns(10_000_000);
+        idle.fire_due();
+        assert_eq!(read_value(&iso, &path!("timers/0")).await, None);
+        assert_eq!(
+            cell.pending_events()
+                .into_iter()
+                .map(|event| event.to_value())
+                .collect::<Vec<_>>(),
+            vec![event("timer", "t", None)]
+        );
+        assert_eq!(idle.next_span(), None);
     }
 
     /// A timer is addressed only by its canonical id: `timers/01` is no

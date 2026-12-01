@@ -253,7 +253,7 @@ impl CoreWasmBlock {
                 }
                 NextTurn::Live => {
                     if finished {
-                        self.until_released(&cell, &hold).await?;
+                        self.until_released(store, &hold).await?;
                         return Ok(0);
                     }
                     // One that handed off at a replayed stop keeps the stop
@@ -261,7 +261,7 @@ impl CoreWasmBlock {
                     // released.
                     if let Status::Stopped { held } = &mut status {
                         if std::mem::take(held) {
-                            self.stop_hold(&cell, &hold).await;
+                            self.stop_hold(store, &hold).await;
                         }
                     }
                     match self.gate(store, &mut status, &hold).await? {
@@ -367,6 +367,7 @@ impl CoreWasmBlock {
                 status = Status::Running {
                     remainder: short.map(|short| budget - short),
                 };
+                namespace(store).end_grant().await;
                 continue;
             }
             namespace(store).end_turn(result, stamped).await?;
@@ -426,7 +427,7 @@ impl CoreWasmBlock {
                 _ => {
                     let replayed = namespace(store).replays_turns();
                     if !replayed {
-                        self.stop_hold(&cell, &hold).await;
+                        self.stop_hold(store, &hold).await;
                     }
                     Status::Stopped { held: replayed }
                 }
@@ -436,15 +437,23 @@ impl CoreWasmBlock {
             if let Kind::Step(order) = kind {
                 order.answer(Ok(()));
             }
+            // Under `Simulation` the next turn needs a fresh grant: after
+            // `running`, and after a replayed `idle` (whose next recorded
+            // turn is called at once). A live idle, stop or hold parks at
+            // the gate, giving the grant up there.
+            let replayed_idle = result == turn::IDLE && namespace(store).replays_turns();
+            if result == turn::RUNNING || replayed_idle {
+                namespace(store).end_grant().await;
+            }
         }
     }
 
     /// Take the Block's stop hold. A Block outside any instance's holds
     /// keeps stage 1's rule: only its shutdown releases the stop.
-    async fn stop_hold(&self, cell: &crate::block::BlockCell, hold: &Held) {
+    async fn stop_hold(&self, store: &mut TurnStore, hold: &Held) {
         match hold {
             Some((holds, key)) => holds.stop(key),
-            None => cell.wait_shutdown_requested().await,
+            None => namespace(store).wait_hold_release().await,
         }
     }
 
@@ -453,19 +462,22 @@ impl CoreWasmBlock {
     /// Request its own instance's turns make of it meanwhile fails
     /// `conflict` at once, as one its serve turn left unanswered does
     /// (spec 16, *Holds*): no turn is left waiting on it.
-    async fn until_released(&self, cell: &crate::block::BlockCell, hold: &Held) -> Result<()> {
+    async fn until_released(&self, store: &mut TurnStore, hold: &Held) -> Result<()> {
         let Some((holds, _)) = hold else {
             return Ok(());
         };
+        let cell = namespace(store).block_cell();
         loop {
             if cell.shutdown_requested() || !holds.held() {
                 return Ok(());
             }
             cell.fail_unserved(&cell.owed_serve());
-            cell.wait_gate(|| {
-                (cell.shutdown_requested() || !holds.held() || cell.owes_serve()).then_some(())
-            })
-            .await?;
+            let (cell, holds) = (cell.clone(), holds.clone());
+            namespace(store)
+                .wait_hold(Arc::new(move || {
+                    cell.shutdown_requested() || !holds.held() || cell.owes_serve()
+                }))
+                .await?;
         }
     }
 
@@ -493,14 +505,13 @@ impl CoreWasmBlock {
             }
             if let (Status::Idle(None), false) = (&status, holds.held()) {
                 // The wake set is armed; the instance becoming held disarms
-                // it again (re-armed at the release). Biased, hold first: a
-                // hold already taken must win before the wait's first poll
-                // advances a virtual clock to its deadline.
-                let ns = namespace(store);
-                tokio::select! {
-                    biased;
-                    held = cell.wait_gate(|| holds.held().then_some(())) => held?,
-                    woke = ns.idle_wait() => *status = Status::Idle(Some(Self::idle(woke?))),
+                // it again (re-armed at the release).
+                let held = holds.clone();
+                let woke = namespace(store)
+                    .idle_wait_or_held(Arc::new(move || held.held()))
+                    .await?;
+                if let Some(woke) = woke {
+                    *status = Status::Idle(Some(Self::idle(woke)));
                 }
                 continue;
             }
@@ -511,14 +522,15 @@ impl CoreWasmBlock {
                     if let Status::Idle(Some(_)) = status {
                         *status = Status::Idle(None);
                     }
-                    cell.wait_gate(|| {
-                        (cell.shutdown_requested()
-                            || !holds.blocked(key)
-                            || holds.step_ready(key)
-                            || (holds.held() && cell.owes_serve()))
-                        .then_some(())
-                    })
-                    .await?;
+                    let (cell, holds, key) = (cell.clone(), holds.clone(), key.clone());
+                    namespace(store)
+                        .wait_hold(Arc::new(move || {
+                            cell.shutdown_requested()
+                                || !holds.blocked(&key)
+                                || holds.step_ready(&key)
+                                || (holds.blocked(&key) && cell.owes_serve())
+                        }))
+                        .await?;
                 }
                 other => return Ok(other),
             }

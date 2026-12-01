@@ -388,21 +388,736 @@ async fn the_counter_runs_through_its_idle_phases_to_its_limit() {
     assert_eq!(usage.counters["turns"].value, 12, "{:?}", usage.counters);
 }
 
-/// Spec 16, *Turns Under Determinism*: the Simulation admissions are not
-/// built, so a turn-driven Block is refused under the deterministic
-/// scheduler (`conflict`) rather than left waiting on wakes no turn
-/// governs.
-#[tokio::test(flavor = "multi_thread")]
-async fn turn_driven_blocks_are_refused_under_simulation() {
+// === 4. Simulation ===
+
+/// A core-wasm module whose `data` segments are `literals` (laid out from
+/// offset 1024, each found by its index with `$at`/`$len` below) and whose
+/// exported function is `body`, given `$lit_<i>` and `$len_<i>` constants.
+/// Its manifest is `manifest`.
+fn literal_module(manifest: &str, literals: &[&str], body: &str) -> String {
+    let mut data = String::new();
+    let mut consts = String::new();
+    let mut at = 1024;
+    for (i, text) in std::iter::once(&manifest).chain(literals).enumerate() {
+        let escaped = text.replace('"', "\\22");
+        data.push_str(&format!("(data (i32.const {at}) \"{escaped}\")\n"));
+        consts.push_str(&format!(
+            "(global $lit_{i} i32 (i32.const {at})) (global $len_{i} i32 (i32.const {}))\n",
+            text.len()
+        ));
+        at += text.len().div_ceil(16) * 16 + 16;
+    }
+    format!(
+        r#"(module
+          (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+          (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 2)
+          (global $bump (mut i32) (i32.const 65536))
+          (global $turns (mut i32) (i32.const 0))
+          (func (export "block_alloc") (param $len i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.add (global.get $bump) (i32.add (local.get $len) (i32.const 8))))
+            (local.get $p))
+          {data}
+          {consts}
+          (func (export "manifest") (param $ret i32) (result i32)
+            (i32.store (local.get $ret) (global.get $lit_0))
+            (i32.store (i32.add (local.get $ret) (i32.const 4)) (global.get $len_0))
+            (i32.const 0))
+          {body})"#
+    )
+}
+
+/// `(drop (call $write <path literal i> <data literal j>))`.
+fn write_lit(path: usize, data: usize) -> String {
+    format!(
+        "(drop (call $write (global.get $lit_{path}) (global.get $len_{path}) \
+         (global.get $lit_{data}) (global.get $len_{data}) (i32.const 16)))"
+    )
+}
+
+/// `(drop (call $read <path literal i>))`.
+fn read_lit(path: usize) -> String {
+    format!("(drop (call $read (global.get $lit_{path}) (global.get $len_{path}) (i32.const 16)))")
+}
+
+const TURNS_MANIFEST: &str = r#"{"turn":{"unit":"turns"}}"#;
+
+/// A run-driven Block that arms an `iso/watches` watch and an `iso/timers`
+/// timer, and exits 0. Under `Simulation` both writes are refused
+/// `conflict` (its transcript says so).
+fn sim_runner() -> String {
+    literal_module(
+        "{}",
+        &[
+            "iso/watches",
+            r#"{"path":"iso/time/after/5","tag":"x"}"#,
+            "iso/timers",
+            r#"{"ms":5,"tag":"t"}"#,
+        ],
+        &format!(
+            r#"(func (export "run") (result i32) {} {} (i32.const 0))"#,
+            write_lit(1, 2),
+            write_lit(3, 4)
+        ),
+    )
+}
+
+/// A turn-driven Block admitted what simulation refuses a run-driven one:
+/// its first turn arms an `iso/timers` timer (30 ms) and an `iso/watches`
+/// watch on `iso/time/after/20`, and goes idle with no wake set. Each
+/// later turn drains its mailbox; the third reads `iso/time/monotonic`
+/// and finishes. Its first turn also reads `iso/time/after/5`, which no
+/// turn waits for.
+fn sim_arms() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[
+            "iso/timers",
+            r#"{"ms":30,"tag":"t"}"#,
+            "iso/watches",
+            r#"{"path":"iso/time/after/20","tag":"w"}"#,
+            "iso/server/requests/pending",
+            "iso/time/monotonic",
+            "iso/time/after/5",
+        ],
+        &format!(
+            r#"(func (export "turn") (param i64) (result i32)
+                 (global.set $bump (i32.const 65536))
+                 (if (i32.eqz (global.get $turns)) (then {} {} {}))
+                 (if (global.get $turns) (then {}))
+                 (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+                 (if (i32.eq (global.get $turns) (i32.const 3))
+                   (then {} (return (i32.const 2))))
+                 (i32.const 1))"#,
+            read_lit(7),
+            write_lit(1, 2),
+            write_lit(3, 4),
+            read_lit(5),
+            read_lit(6)
+        ),
+    )
+}
+
+/// A turn-driven Block whose one turn writes a wake set watching a path a
+/// peer Block serves (`services/peer/count`), and finishes. Under
+/// `Simulation` the write is refused `conflict`.
+fn sim_peer_waker() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[
+            "iso/turn/wake",
+            r#"{"watches":[{"path":"services/peer/count","tag":"p"}]}"#,
+        ],
+        &format!(
+            r#"(func (export "turn") (param i64) (result i32) {} (i32.const 2))"#,
+            write_lit(1, 2)
+        ),
+    )
+}
+
+/// One simulated run of `blocks` (name → wat and args, all started;
+/// `p` wired to `a` when present), recorded: every block's transcript
+/// lines by name, and the session log.
+async fn simulate(
+    seed: u64,
+    blocks: &[(&str, String, &[&str])],
+) -> (BTreeMap<String, Vec<Value>>, Vec<Value>) {
+    let (transcripts, provider) = shared_transcripts();
+    let session = memory_log();
     let dir = tempfile::tempdir().unwrap();
     let runtime = runtime_with(
-        config().with_determinism(Determinism::Simulation { seed: 1 }),
+        config()
+            .with_determinism(Determinism::Simulation { seed })
+            .with_transcripts(TranscriptMode::Record(provider))
+            .with_session_log(session.clone()),
         ScriptedStdio::interactive(),
     );
-    let cell = finish(instantiate(&runtime, dir.path(), &counter_wat(), &["100"])).await;
-    assert_eq!(cell.state(), BlockState::Failed);
-    let error = cell.last_error().unwrap_or_default();
-    assert!(error.contains("deterministic simulation"), "{error}");
+    let mut defs = serde_json::Map::new();
+    for (name, wat, args) in blocks {
+        std::fs::write(
+            dir.path().join(format!("{name}.wasm")),
+            wat::parse_str(wat).unwrap(),
+        )
+        .unwrap();
+        defs.insert(
+            name.to_string(),
+            serde_json::json!({"artifact": format!("{name}.wasm"), "args": args}),
+        );
+    }
+    let wiring: Vec<&str> = if defs.contains_key("p") {
+        vec!["p:/services/peer -> a"]
+    } else {
+        vec![]
+    };
+    let def = serde_json::json!({
+        "assembly": "sim",
+        "blocks": defs,
+        "public": blocks[0].0,
+        "wiring": wiring,
+    });
+    let def = AssemblyDef::from_str(&def.to_string()).unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), dir.path())
+        .unwrap();
+    for (name, _, _) in blocks {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            assembly.cell(name).unwrap().wait_terminal(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not finish"));
+    }
+    for (name, _, _) in blocks {
+        let cell = assembly.cell(name).unwrap();
+        assert_eq!(
+            cell.state(),
+            BlockState::Stopped,
+            "{name}: {:?}",
+            cell.last_error()
+        );
+    }
+    assembly.shutdown(Duration::from_secs(2)).await;
+    let logs: Vec<(String, HostStore)> = transcripts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(key, log)| (key.clone(), log.clone()))
+        .collect();
+    let mut lines = BTreeMap::new();
+    for (key, log) in logs {
+        lines.insert(key, read_log(&log).await.unwrap());
+    }
+    (lines, read_log(&session).await.unwrap())
+}
+
+/// The recorded answer of `block`'s first operation `op` on `at`.
+fn answer_of(lines: &BTreeMap<String, Vec<Value>>, block: &str, op: &str, at: &str) -> Value {
+    lines[&format!("sim/{block}")]
+        .iter()
+        .find(|line| op_of(line) == op && field(line, "path") == Some(Value::from(at)))
+        .and_then(|line| field(line, "answer"))
+        .unwrap_or_else(|| panic!("{block} has no {op} {at}"))
+}
+
+/// Whether a recorded answer is a refusal of type `kind`.
+fn refused(answer: &Value, kind: &str) -> bool {
+    format!("{answer:?}").contains(&format!("\"{kind}\""))
+}
+
+/// The block of a session-log entry, and its op and outcome.
+fn witnessed(entry: &Value) -> (String, String, String) {
+    let text = |at: &str| match field(entry, at) {
+        Some(Value::String(text)) => text,
+        _ => String::new(),
+    };
+    (text("block"), text("op"), text("outcome"))
+}
+
+/// The order in which the turn-driven counters' turns began, by block: what
+/// the seeded scheduler decides for them.
+fn turn_schedule_of(session: &[Value]) -> Vec<String> {
+    session
+        .iter()
+        .map(witnessed)
+        .filter(|(block, op, _)| op == "turn" && (block == "sim/a" || block == "sim/b"))
+        .map(|(block, _, _)| block)
+        .collect()
+}
+
+/// Whether another Block operated between a counter's `running` return
+/// and its next turn: each turn began with a fresh grant (spec 16, *Turns
+/// Under Determinism*, 1), not as the last one's continuation.
+fn interleaves_running_turns(session: &[Value]) -> bool {
+    let mut running: Option<String> = None;
+    for (block, op, outcome) in session.iter().map(witnessed) {
+        match &running {
+            Some(held) if *held != block => return true,
+            Some(_) if op == "turn" => running = None,
+            _ => {}
+        }
+        if (block == "sim/a" || block == "sim/b") && op == "turned" && outcome == "turned:0" {
+            running = Some(block);
+        }
+    }
+    false
+}
+
+/// Spec 16 test 4: two `turn-counter` Blocks under `Simulation { seed }`,
+/// idling on deadlines (their console watches never ready; see
+/// `live_input_wakes_an_idle_block_under_simulation`), give identical
+/// transcripts and session logs for one seed, and among eight seeds the
+/// counters' turns are scheduled differently, a running counter's next
+/// turn sometimes after another Block's operation. A run-driven Block in
+/// the same assembly is still refused `iso/watches` and `iso/timers`
+/// (`conflict`), a wake watch on a peer-served path is refused `conflict`,
+/// a turn's `iso/time/after/5` answers absent, and a turn-driven Block is
+/// admitted timers and watches, fired in virtual time. (The live
+/// observation viewer the spec adds to this test is a later stage.)
+#[tokio::test(flavor = "multi_thread")]
+async fn simulation_admits_turn_wakes_deterministically() {
+    let blocks = |_: u64| -> Vec<(&str, String, &[&str])> {
+        vec![
+            ("a", counter_wat(), &["12000"][..]),
+            ("b", counter_wat(), &["11000", "5"][..]),
+            ("r", sim_runner(), &[][..]),
+            ("p", sim_peer_waker(), &[][..]),
+            ("w", sim_arms(), &[][..]),
+        ]
+    };
+    let (lines, session) = simulate(11, &blocks(11)).await;
+    let (again, session_again) = simulate(11, &blocks(11)).await;
+    assert_eq!(lines, again, "one seed, one set of transcripts");
+    assert_eq!(session, session_again, "one seed, one session log");
+
+    // The run-driven Block is still refused timers and watches.
+    assert!(refused(
+        &answer_of(&lines, "r", "write", "iso/watches"),
+        "conflict"
+    ));
+    assert!(refused(
+        &answer_of(&lines, "r", "write", "iso/timers"),
+        "conflict"
+    ));
+    // A wake watch on a peer's path is refused.
+    let peer = answer_of(&lines, "p", "write", "iso/turn/wake");
+    assert!(refused(&peer, "conflict"), "{peer:?}");
+
+    // The turn-driven Block is admitted both; the watch (20 ms) fires
+    // before the timer (30 ms), each a mailbox wake, and virtual time has
+    // passed the timer's instant when it finishes.
+    let w = &lines["sim/w"];
+    // Inside a turn no virtual time passes: the wait is absent.
+    let after = answer_of(&lines, "w", "read", "iso/time/after/5");
+    assert!(field(&after, "found").is_none(), "{after:?}");
+    assert!(!refused(
+        &answer_of(&lines, "w", "write", "iso/timers"),
+        "conflict"
+    ));
+    assert!(!refused(
+        &answer_of(&lines, "w", "write", "iso/watches"),
+        "conflict"
+    ));
+    let drained: Vec<String> = w
+        .iter()
+        .filter(|line| field(line, "path") == Some(Value::from("iso/server/requests/pending")))
+        .map(|line| format!("{:?}", field(line, "answer")))
+        .collect();
+    assert_eq!(drained.len(), 2, "{drained:?}");
+    assert!(drained[0].contains("ready"), "{drained:?}");
+    assert!(drained[1].contains("timer"), "{drained:?}");
+    let now = w
+        .iter()
+        .find(|line| field(line, "path") == Some(Value::from("iso/time/monotonic")))
+        .and_then(|line| field(line, "answer/found/parsed"));
+    assert!(
+        matches!(now, Some(Value::Integer(ns)) if ns >= 30_000_000),
+        "{now:?}"
+    );
+    let woken: Vec<_> = operations(w)
+        .unwrap()
+        .filter(|(_, line)| op_of(line) == "turn")
+        .map(|(_, line)| field(&line, "woke/mailbox"))
+        .collect();
+    assert_eq!(
+        woken,
+        [None, Some(Value::Bool(true)), Some(Value::Bool(true))]
+    );
+
+    // Both counters ran to their limits through their idle phases, each
+    // woken by its deadline.
+    for (block, limit) in [("a", 12000), ("b", 11000)] {
+        let wokes: Vec<Value> = operations(&lines[&format!("sim/{block}")])
+            .unwrap()
+            .filter(|(_, line)| op_of(line) == "turn")
+            .filter_map(|(_, line)| field(&line, "woke"))
+            .filter(|woke| field(woke, "reason") == Some(Value::from("wake")))
+            .collect();
+        assert_eq!(wokes.len(), 2, "{block}: {wokes:?}");
+        assert!(wokes.iter().all(|woke| woken_by(woke) == Some("deadline")));
+        let turned = lines[&format!("sim/{block}")]
+            .iter()
+            .rev()
+            .find(|line| op_of(line) == "turned")
+            .cloned()
+            .unwrap();
+        assert_eq!(field(&turned, "stamp"), Some(Value::from(limit as u64)));
+    }
+
+    // Among eight seeds the counters' turns are scheduled differently, and
+    // some seed runs another Block between two turns of a running counter.
+    let mut schedules = std::collections::BTreeSet::new();
+    let mut interleaved = false;
+    for seed in 0..8 {
+        let session = simulate(seed, &blocks(seed)).await.1;
+        interleaved |= interleaves_running_turns(&session);
+        schedules.insert(turn_schedule_of(&session));
+    }
+    assert!(schedules.len() > 1, "eight seeds, one schedule of turns");
+    assert!(interleaved, "no seed interleaved a running counter's turns");
+}
+
+/// A turn-driven Block whose first turn returns `3` (stopped) and whose
+/// next, once a shutdown releases its stop hold, finishes.
+fn sim_stopper() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[],
+        r#"(func (export "turn") (param i64) (result i32)
+             (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+             (select (i32.const 3) (i32.const 2) (i32.eq (global.get $turns) (i32.const 1))))"#,
+    )
+}
+
+/// Spec 16, *Turns Under Determinism*, 5: a hold never creates a deadlock.
+/// Under `Simulation` a stopped Block's stop hold holds its instance: the
+/// turn-counter beside it parks at its gate, giving up the scheduler's
+/// grant, and nothing is reported wedged. The shutdown releases every hold,
+/// and both run to their ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_hold_is_no_deadlock_in_a_simulation() {
+    for seed in 0..6 {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(
+            config().with_determinism(Determinism::Simulation { seed }),
+            ScriptedStdio::interactive(),
+        );
+        for (name, wat) in [("c", counter_wat()), ("s", sim_stopper())] {
+            std::fs::write(
+                dir.path().join(format!("{name}.wasm")),
+                wat::parse_str(&wat).unwrap(),
+            )
+            .unwrap();
+        }
+        let def = serde_json::json!({
+            "assembly": "stop",
+            "blocks": {
+                "c": {"artifact": "c.wasm", "args": ["100000", "10"]},
+                "s": {"artifact": "s.wasm"},
+            },
+            "public": "c",
+        });
+        let def = AssemblyDef::from_str(&def.to_string()).unwrap();
+        let assembly = runtime
+            .instantiate(&def, HashMap::new(), dir.path())
+            .unwrap();
+        // Held, not wedged: no deadlock shut the counter down.
+        let stopper = assembly.cell("s").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while stopper.usage().counters.get("turns").map_or(0, |c| c.value) < 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("seed {seed}: the stopper never stopped"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let counter = assembly.public_cell();
+        assert_eq!(counter.state(), BlockState::Running, "seed {seed}");
+        assert!(
+            counter.usage().counters.get("stamp").map_or(0, |c| c.value) < 100000,
+            "seed {seed}: the counter ran on through the stop hold"
+        );
+        assert!(assembly.shutdown(Duration::from_secs(5)).await.complete());
+        assert_eq!(
+            counter.usage().counters["stamp"].value,
+            100000,
+            "seed {seed}"
+        );
+        let stopper = assembly.cell("s").unwrap();
+        assert_eq!(
+            stopper.state(),
+            BlockState::Stopped,
+            "seed {seed}: {:?}",
+            stopper.last_error()
+        );
+    }
+}
+
+/// A turn-driven Block whose first turn writes a wake set holding only an
+/// `iso/console/ready` watch and goes idle; its next turn finishes.
+fn sim_console_waiter() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[
+            "iso/turn/wake",
+            r#"{"watches":[{"path":"iso/console/ready","tag":"tty"}]}"#,
+        ],
+        &format!(
+            r#"(func (export "turn") (param i64) (result i32)
+                 (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+                 (if (i32.eq (global.get $turns) (i32.const 1)) (then {} (return (i32.const 1))))
+                 (i32.const 2))"#,
+            write_lit(1, 2)
+        ),
+    )
+}
+
+/// Live input reaches the scheduler (spec 16, *Turns Under Determinism*:
+/// outside the determinism claim, but never lost). Under `Simulation` a
+/// Block idle on a wake set whose one watch is the console wakes when
+/// input arrives while nothing else runs, and its `woke` names the watch.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_input_wakes_an_idle_block_under_simulation() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let stdio = ScriptedStdio::interactive();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Simulation { seed: 1 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        stdio.clone(),
+    );
+    let assembly = instantiate(&runtime, dir.path(), &sim_console_waiter(), &[]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        assembly.public_cell().state(),
+        BlockState::Running,
+        "idle on the console until input comes"
+    );
+    stdio.push("x");
+    tokio::time::timeout(Duration::from_secs(5), assembly.wait_public_terminal())
+        .await
+        .expect("the console input woke the block");
+    let cell = finish(assembly).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let woken: Vec<_> = wokes(&transcripts)
+        .await
+        .iter()
+        .filter_map(woken_by)
+        .collect();
+    assert_eq!(woken, ["watch"]);
+}
+
+/// A turn-driven Block that, in each of four turns (its `turn_stamp` the
+/// turn's number), reads `iso/time/monotonic` and writes the answer and a
+/// `|` to stdout; its first turn sets a wake set holding only an
+/// `iso/time/after/10` watch, so between turns the scheduler passes 10 ms
+/// of virtual time; the fourth finishes.
+fn sim_clocker() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[
+            "iso/time/monotonic",
+            "iso/stdio/stdout",
+            r#""|""#,
+            "iso/turn/wake",
+            r#"{"watches":[{"path":"iso/time/after/10","tag":"t"}]}"#,
+        ],
+        &format!(
+            r#"(global $stamp (export "turn_stamp") (mut i64) (i64.const 0))
+               (func (export "turn") (param i64) (result i32)
+                 (local $p i32) (local $n i32)
+                 (global.set $bump (i32.const 65536))
+                 (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+                 (global.set $stamp (i64.extend_i32_u (global.get $turns)))
+                 {}
+                 (local.set $p (i32.load (i32.const 16)))
+                 (local.set $n (i32.load (i32.const 20)))
+                 (drop (call $write (global.get $lit_2) (global.get $len_2)
+                   (local.get $p) (local.get $n) (i32.const 24)))
+                 {}
+                 (if (i32.eq (global.get $turns) (i32.const 1)) (then {}))
+                 (select (i32.const 2) (i32.const 1) (i32.eq (global.get $turns) (i32.const 4))))"#,
+            read_lit(1),
+            write_lit(2, 3),
+            write_lit(4, 5)
+        ),
+    )
+}
+
+/// Spec 16, *Clock records*: under `Simulation` the scheduler's passages
+/// of time are on the transcript, so a seek into a simulated run that
+/// passed virtual time lands with the clock the straight run had: the
+/// continuation reads the same instants.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_into_a_simulated_run_keeps_its_clock() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let simulated = || config().with_determinism(Determinism::Simulation { seed: 7 });
+    let straight = ScriptedStdio::interactive();
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::Record(provider.clone())),
+        straight.clone(),
+    );
+    let cell = finish(instantiate(&runtime, dir.path(), &sim_clocker(), &[])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    assert_eq!(straight.output(), "0|11000000|22000000|33000000|");
+    assert!(lines_of(&transcripts)
+        .await
+        .iter()
+        .any(featherweight_runtime::transcript::is_clock_record));
+
+    let seeked = ScriptedStdio::interactive();
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::SeekStamp {
+            provider,
+            target: "turns/c".to_string(),
+            stamp: 2,
+            pause: false,
+            to: Arc::new(|_: &str| None),
+        }),
+        seeked.clone(),
+    );
+    let cell = finish(instantiate(&runtime, dir.path(), &sim_clocker(), &[])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // The replayed turns wrote nothing live; the continuation's reads are
+    // the straight run's.
+    assert_eq!(seeked.output(), "22000000|33000000|");
+}
+
+/// Two `sim_clocker` Blocks, `a` and `b`, each the public Block of an
+/// instance of its own (assemblies `clocka` and `clockb`: one scheduler
+/// serves both, so they share one time, but a hold on one holds nothing of
+/// the other), each with its own stdout.
+fn two_clockers(
+    config: RuntimeConfig,
+    dir: &std::path::Path,
+) -> (
+    (Arc<AssemblyInstance>, Arc<AssemblyInstance>),
+    ScriptedStdio,
+    ScriptedStdio,
+) {
+    let (a, b) = (ScriptedStdio::interactive(), ScriptedStdio::interactive());
+    let stdios = (a.clone(), b.clone());
+    let runtime = Runtime::new(config.with_stdio_provider(Arc::new(move |name: &str| {
+        let stdio = if name == "a" { &stdios.0 } else { &stdios.1 };
+        Some(Arc::new(stdio.clone()) as Arc<dyn Stdio>)
+    })));
+    std::fs::write(
+        dir.join("clock.wasm"),
+        wat::parse_str(sim_clocker()).unwrap(),
+    )
+    .unwrap();
+    let instance = |name: &str| {
+        let def = serde_json::json!({
+            "assembly": format!("clock{name}"),
+            "blocks": {name: {"artifact": "clock.wasm"}},
+            "public": name,
+        });
+        let def = AssemblyDef::from_str(&def.to_string()).unwrap();
+        runtime.instantiate(&def, HashMap::new(), dir).unwrap()
+    };
+    ((instance("a"), instance("b")), a, b)
+}
+
+/// The instants a `sim_clocker` wrote, in nanoseconds.
+fn instants(output: &str) -> Vec<i64> {
+    output
+        .split('|')
+        .filter(|text| !text.is_empty())
+        .map(|text| text.parse().unwrap())
+        .collect()
+}
+
+/// Spec 16, *Clock records*: while a Block replays, the scheduler's
+/// passages of time skip its clock, so time a live peer passes is not
+/// counted on top of the passages its prefix's clock records hold. Here
+/// `b` seeks to stamp 2 and pauses at its landing while `a` (horizon 0,
+/// live from the start, in another instance, so `b`'s pause holds nothing
+/// of it) passes 30 ms; released by its shutdown, `b`'s next two reads are
+/// one and two ticks past its straight run's second read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replaying_block_skips_a_live_peers_passage_of_time() {
+    let (_, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let simulated = || config().with_determinism(Determinism::Simulation { seed: 3 });
+    let ((a, b), _, straight) = two_clockers(
+        simulated().with_transcripts(TranscriptMode::Record(provider.clone())),
+        dir.path(),
+    );
+    let cell = finish(b).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let cell = finish(a).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let read = instants(&straight.output());
+    assert_eq!(read.len(), 4, "{read:?}");
+
+    let ((a, b), live, seeked) = two_clockers(
+        simulated().with_transcripts(TranscriptMode::SeekStamp {
+            provider,
+            target: "clockb/b".to_string(),
+            stamp: 2,
+            pause: true,
+            to: Arc::new(|key: &str| (key == "clocka/a").then_some(0)),
+        }),
+        dir.path(),
+    );
+    let cell = finish(a).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // `b` waits at its landing until its shutdown releases it.
+    assert!(b.shutdown(Duration::from_secs(5)).await.complete());
+    let cell = b.public_cell();
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // The live peer passed its time while `b` was paused...
+    assert_eq!(instants(&live.output()).len(), 4);
+    // ...and none of it reached `b`, whose shutdown woke it at once.
+    assert_eq!(
+        instants(&seeked.output()),
+        [read[1] + 1_000_000, read[1] + 2_000_000]
+    );
+}
+
+/// Under `Simulation`, a run-driven Block is refused `iso/timers` and
+/// `iso/watches` (`conflict`) exactly as before turn-driven Blocks were
+/// admitted them (spec 09; spec 16, *Turns Under Determinism*).
+#[tokio::test(flavor = "multi_thread")]
+async fn simulation_still_refuses_a_run_driven_blocks_timers_and_watches() {
+    let (lines, _) = simulate(3, &[("r", sim_runner(), &[])]).await;
+    for at in ["iso/watches", "iso/timers"] {
+        let answer = answer_of(&lines, "r", "write", at);
+        assert!(refused(&answer, "conflict"), "{at}: {answer:?}");
+    }
+}
+
+/// Spec 16, *Turns Under Determinism*: under replay no wake is evaluated;
+/// a simulated turn-driven run replays from its transcript, every idle
+/// return followed at once by the next recorded turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulated_turn_driven_run_replays() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let simulated = || config().with_determinism(Determinism::Simulation { seed: 5 });
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let recorded = finish(instantiate(
+        &runtime,
+        dir.path(),
+        &counter_wat(),
+        &["11000"],
+    ))
+    .await;
+    assert_eq!(
+        recorded.state(),
+        BlockState::Stopped,
+        "{:?}",
+        recorded.last_error()
+    );
+    let before = lines_of(&transcripts).await.len();
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let started = std::time::Instant::now();
+    let replayed = finish(instantiate(
+        &runtime,
+        dir.path(),
+        &counter_wat(),
+        &["11000"],
+    ))
+    .await;
+    assert_eq!(
+        replayed.state(),
+        BlockState::Stopped,
+        "{:?}",
+        replayed.last_error()
+    );
+    assert_eq!(replayed.usage().counters["stamp"].value, 11000);
+    // Nothing was appended, and no wake was waited for.
+    assert_eq!(lines_of(&transcripts).await.len(), before);
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 // === Transcripts ===
@@ -2279,7 +2994,92 @@ async fn holds_do_not_wedge_peer_calls() {
             }
         }
         assert_eq!(runs[0], runs[1], "seeded runs differ");
+
+        // Under `Simulation`: no hold wedges and the deadlock detector does
+        // not fire (every Block of the instance starts at once, so the
+        // peer's first turns depend on the seed), and two runs with one
+        // seed are identical, holds and serve turns included.
+        let first = simulated_held_run(peer, answered).await;
+        let second = simulated_held_run(peer, answered).await;
+        assert_eq!(first, second, "simulated runs differ");
     }
+}
+
+/// Test 19's assembly under `Simulation { seed: 5 }`: both Blocks stopped,
+/// `c` stepped into a call to its held peer, then both resumed and run to
+/// their ends. Every operation line of `c` and `p`.
+async fn simulated_held_run(peer: &str, answered: bool) -> (Vec<Value>, Vec<Value>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Simulation { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let caller = caller_wat();
+    spawn(
+        &mut mgmt,
+        dir.path(),
+        &[
+            ("c", &caller, &["2000", "600000", "501"]),
+            // No breakpoint: `c`'s stop holds the instance wherever the
+            // seed has brought `p` by then.
+            ("p", peer, &["20000", "600000"]),
+        ],
+        &["c:/services/peer -> p"],
+        &[],
+    )
+    .await;
+    let c = turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+    assert_eq!(stamp_of(&c), 501);
+    put(
+        &mut mgmt,
+        &block_at("held/c", "step"),
+        serde_json::json!({"budget": 499}),
+    )
+    .await
+    .unwrap();
+    let c = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(stamp_of(&c), 1000);
+    for key in ["held/p", "held/c"] {
+        put(
+            &mut mgmt,
+            &block_at(key, "turn"),
+            serde_json::json!({"resume": true}),
+        )
+        .await
+        .unwrap();
+    }
+    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    turn_when(&mut mgmt, "held/p", status_is("finished")).await;
+    release(&mut mgmt).await;
+    drop(mgmt);
+    drop(runtime);
+    let c_ops = ops_of(&transcripts, "held/c").await;
+    let p_ops = ops_of(&transcripts, "held/p").await;
+    let serves = p_ops
+        .iter()
+        .filter(|l| op_of(l) == "turn" && reason_of(l) == Some(Value::from("serve")))
+        .count();
+    assert!(serves >= 1, "no serve turn");
+    // The stepped read at 1000 was served by a serve turn.
+    let at_1000 = c_ops
+        .iter()
+        .find(|l| {
+            field(l, "path") == Some(Value::from("services/peer/count"))
+                && field(l, "stamp") == Some(Value::Integer(1000))
+        })
+        .expect("the read at 1000");
+    match answered {
+        true => assert!(field(at_1000, "answer/found").is_some(), "{at_1000:?}"),
+        false => assert_eq!(
+            field(at_1000, "answer/failed/kind"),
+            Some(Value::from("conflict"))
+        ),
+    }
+    (c_ops, p_ops)
 }
 
 /// Spec 16 test 20 (the hold half): a `paused` hold, two concurrent steps

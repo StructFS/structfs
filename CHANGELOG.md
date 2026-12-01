@@ -35,7 +35,11 @@ marks changes that need caller edits or change observable behaviour.
   before. A pausing seek holds its instance from instantiation (the other
   Blocks round their horizons up to their next turned line) and hands off
   when the hold is released; `fw` mounts no management store, so there
-  only stopping the run releases it. Shutdown releases every hold. `ManagementStore::
+  only stopping the run releases it. Shutdown releases every hold. Under
+  `Determinism::Simulation` a held Block parks with the scheduler (its
+  grant given up), and what a hold lets it do (a step, a serve turn, the
+  release) is granted at a scheduling point without a draw, so a hold
+  neither wedges nor perturbs the seeded draws. `ManagementStore::
   with_imports` offers host imports to spawned definitions, and
   `ManagementStore::host_store` wires the store into its own instances.
   The `turn-counter` fixture takes a first breakpoint as `args[2]`, and a
@@ -73,6 +77,40 @@ marks changes that need caller edits or change observable behaviour.
   stepping and the Simulation admissions are later stages: a `stopped`
   Block waits for its shutdown, and a turn-driven Block is refused under
   `Determinism::Simulation`.
+- featherweight-runtime: turn-driven Blocks run under
+  `Determinism::Simulation` (spec 16, *Turns Under Determinism*), where
+  they were refused. Each turn begins with a fresh grant from the seeded
+  scheduler, and the operations inside it do not yield. An idle Block parks
+  with the scheduler, which evaluates its wakes at every scheduling point,
+  in ascending transcript-key order before the draw: its mailbox, a
+  shutdown request, its wake set's watches (polled) and deadline, and
+  its armed `iso/watches`. Such a Block is admitted `iso/timers` and
+  `iso/watches` (a run-driven Block is still refused them, `conflict`),
+  fired by the scheduler rather than by background tasks; a wait on a
+  peer-served path is refused `conflict`. Virtual time advances only when
+  no Block can run: by the smallest span to an idle Block's earliest
+  deadline, timer or `iso/time/after/{ms}` watch, on every Block's clock at
+  once. Inside a turn, `iso/time/after/{ms}` answers absent under
+  `Simulation`. A replayed turn-driven Block evaluates no wakes: each turn
+  follows the last with its next grant. A held Block (a `stopped` return,
+  a paused seek) gives up the grant while held, so the others run on. A
+  wait on a target keeps one pending read, polled with a waker that asks
+  the scheduler for a scheduling point (decided on the runtime, never on
+  the waking thread, and merged while one is pending), so live input (the
+  console, a host socket) wakes an idle Block even when nothing else runs,
+  and a timer that came due while its Block was busy fires as the Block
+  goes idle.
+  Every simulated instance of a runtime shares one virtual time.
+- featherweight-runtime: clock records on transcripts (spec 16, *Clock
+  records*). Under `Determinism::Simulation`, a transcribed Block's
+  recording gains `{"op": "clock", "advance_ns": n}` lines for the virtual
+  time the scheduler passed on its clock, each written before the
+  Block's next operation line. They are not operations (operation counts
+  and seek horizons skip them; `transcript::is_clock_record` names them);
+  a seek adds its prefix's clock records to the clock it fast-forwards,
+  so a seek into a simulated run reads the instants the straight run read,
+  and the scheduler's passages skip a Block's clock while it replays. The
+  browser host's transcript reader passes over them.
 - featherweight-runtime: turn lines and stamps on transcripts (spec 16,
   *Transcript Additions*). A transcribed turn-driven Block records a
   `{"op": "turn", "budget", "woke"}` line before each turn and a

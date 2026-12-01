@@ -216,7 +216,7 @@ impl Runtime {
         loaders.push(Arc::new(core));
         let inner = Arc::new_cyclic(|weak: &Weak<RuntimeInner>| {
             let turnstile = determinism.simulation_seed().map(|seed| {
-                let turnstile = Turnstile::new(seed);
+                let turnstile = Turnstile::with_handle(seed, Some(handle.clone()));
                 let runtime = weak.clone();
                 // A wedged schedule can never recover on its own (all wakes
                 // happen on turns), so shut the assembly down loudly — in

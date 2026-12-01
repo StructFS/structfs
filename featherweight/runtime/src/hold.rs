@@ -220,8 +220,13 @@ impl Holds {
             .iter()
             .filter_map(Weak::upgrade)
             .collect();
-        for cell in cells {
+        for cell in &cells {
             cell.notify_gate();
+        }
+        // Under `Simulation` a held Block parks with the scheduler, which
+        // finds what a hold change allows at its next scheduling point.
+        if let Some((_, turnstile)) = cells.iter().find_map(|cell| cell.sim()) {
+            turnstile.poke();
         }
     }
 
@@ -304,9 +309,14 @@ impl Holds {
     pub(crate) fn gate(&self, key: &str, owed: impl FnOnce() -> Vec<u64>) -> Gate {
         let mut state = self.lock();
         if !state.held() {
-            // A Block stopped alone waits for its own release.
+            // A Block stopped alone waits for its own release, serving the
+            // calls its instance's turns make of it meanwhile.
             if state.blocked(key) {
-                return Gate::Wait;
+                let owed = owed();
+                return match owed.is_empty() {
+                    true => Gate::Wait,
+                    false => Gate::Serve(owed),
+                };
             }
             state.in_flight += 1;
             state.retime();

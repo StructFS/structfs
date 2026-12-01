@@ -168,6 +168,10 @@ impl RtCtx {
         // runnable follows instantiation order, never task-start races.
         if let Some(turnstile) = &self.turnstile {
             turnstile.enroll(&sim_key);
+            // Virtual time passes for every block at once (spec 16).
+            if let Some(clock) = iso.sources.shared_clock() {
+                turnstile.enroll_clock(&sim_key, clock);
+            }
         }
         let identity = self.turnstile.as_ref().map(|_| sim_key.clone());
         let run = run_block(self.clone(), block.clone(), iso, transcript, session);
@@ -220,6 +224,12 @@ impl TranscriptSource {
         wiring: &WiringTable,
         effect_payloads: bool,
     ) -> std::result::Result<BlockTranscript, String> {
+        // A replayed Block's clock is the transcript's: the scheduler's
+        // passages of time skip it until a seek hands off (spec 16, *Clock
+        // records*), so the fast-forward is the whole of its prefix's time.
+        if !matches!(self, TranscriptSource::Record(_)) {
+            sources.hold_passage(true);
+        }
         match self {
             TranscriptSource::Record(store) => {
                 Ok(BlockTranscript::recording(store, effect_payloads))
@@ -292,18 +302,6 @@ async fn drive(
     transcript: Option<TranscriptSource>,
     session: Option<SessionWitness>,
 ) -> std::result::Result<(), String> {
-    // Spec 16's Simulation admissions (wakes evaluated at scheduling
-    // points, virtual time advanced instance-wide) are not built yet: a
-    // turn-driven Block is refused under the deterministic scheduler
-    // rather than left to wait on wakes no turn governs.
-    if iso.turns.is_some() && ctx.turnstile.is_some() {
-        return Err(structfs_core_store::Error::conflict(format!(
-            "block '{}' is turn-driven, and turn-driven blocks are not yet supported \
-             under deterministic simulation",
-            block.transcript_key
-        ))
-        .to_string());
-    }
     let mut transcript = match transcript {
         Some(source) => Some(
             source
