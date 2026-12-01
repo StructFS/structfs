@@ -28,7 +28,9 @@ pub struct BlockDef {
     pub env: std::collections::BTreeMap<String, String>,
     /// Arguments served at `iso/self/args`.
     pub args: Vec<String>,
-    /// Stdio attachment: `"null"` (default) or `"host"`.
+    /// Stdio attachment: `"null"` (default) or `"host"`. A driver may
+    /// default a block it runs differently: `fw run` gives the public block
+    /// `"host"` when its definition leaves `stdio` out.
     pub stdio: String,
     /// Whether `iso/proc` (spawn/wait/kill) is granted.
     pub spawn: bool,

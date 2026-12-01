@@ -64,6 +64,107 @@ pub fn raise_open_file_limit() -> Option<u64> {
     }
 }
 
+/// Give the public block of an assembly `fw run` drives the host's stdio
+/// (`stdio: host`) when its definition (`source`, parsed into `def`)
+/// leaves `stdio` out; an explicit `stdio: null` stands.
+///
+/// The runtime's default is `null` (EOF on input, output to the log), and
+/// which blocks get real stdio is the runtime's decision (Isotope spec
+/// 09). For `fw run` the public block is the program being run: without
+/// this, a one-block assembly whose block writes `iso/stdio/stdout` or
+/// `iso/console/tx` printed nothing at all. A public block that is a
+/// nested assembly is left alone: such a block takes no `stdio` (spec
+/// 02), and its own definition says which of its blocks get the host's.
+pub fn default_public_stdio(def: &mut featherweight_runtime::AssemblyDef, source: &str) {
+    if declares_stdio(source, &def.public) {
+        return;
+    }
+    let Some(block) = def.blocks.get_mut(&def.public) else {
+        return;
+    };
+    let nested = [".json", ".yaml", ".yml"]
+        .iter()
+        .any(|extension| block.artifact.ends_with(extension));
+    if !nested {
+        block.stdio = "host".to_string();
+    }
+}
+
+/// Whether `source` (JSON, else YAML, as the runtime reads a definition)
+/// gives `block` a `stdio` field. One it cannot read counts as declaring
+/// it, so nothing is changed.
+fn declares_stdio(source: &str, block: &str) -> bool {
+    let parsed: Option<serde_json::Value> = if source.trim_start().starts_with('{') {
+        serde_json::from_str(source).ok()
+    } else {
+        serde_norway::from_str(source).ok()
+    };
+    match parsed {
+        None => true,
+        Some(definition) => definition
+            .get("blocks")
+            .and_then(|blocks| blocks.get(block))
+            .and_then(|block| block.get("stdio"))
+            .is_some(),
+    }
+}
+
+#[cfg(test)]
+mod stdio_tests {
+    use super::default_public_stdio;
+    use featherweight_runtime::AssemblyDef;
+
+    fn public_stdio(source: &str) -> String {
+        let mut def = AssemblyDef::from_str(source).unwrap();
+        default_public_stdio(&mut def, source);
+        def.blocks[&def.public].stdio.clone()
+    }
+
+    /// Left out, the public block's stdio is the host's — short form or
+    /// map, JSON or YAML; said, it stands; other blocks keep `null`.
+    #[test]
+    fn the_public_block_defaults_to_the_hosts_stdio() {
+        assert_eq!(
+            public_stdio(r#"{"assembly":"a","blocks":{"m":"m.wasm"},"public":"m"}"#),
+            "host"
+        );
+        assert_eq!(
+            public_stdio("assembly: a\nblocks:\n  m:\n    artifact: m.wasm\npublic: m\n"),
+            "host"
+        );
+        assert_eq!(
+            public_stdio(
+                r#"{"assembly":"a","blocks":{"m":{"artifact":"m.wasm","stdio":"null"}},
+                    "public":"m"}"#
+            ),
+            "null"
+        );
+        assert_eq!(
+            public_stdio(
+                "assembly: a\nblocks:\n  m:\n    artifact: m.wasm\n    stdio: \"null\"\npublic: m\n"
+            ),
+            "null"
+        );
+        let source = r#"{"assembly":"a","blocks":{"m":"m.wasm","s":"s.wasm"},"public":"m"}"#;
+        let mut def = AssemblyDef::from_str(source).unwrap();
+        default_public_stdio(&mut def, source);
+        assert_eq!(def.blocks["s"].stdio, "null");
+    }
+
+    /// A nested assembly as the public block takes no `stdio`.
+    #[test]
+    fn a_nested_public_block_is_left_alone() {
+        for artifact in ["child.json", "child.yaml", "child.yml"] {
+            assert_eq!(
+                public_stdio(&format!(
+                    r#"{{"assembly":"a","blocks":{{"m":"{artifact}"}},"public":"m"}}"#
+                )),
+                "null"
+            );
+        }
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::raise_open_file_limit;

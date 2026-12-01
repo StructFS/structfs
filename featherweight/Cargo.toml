@@ -27,15 +27,21 @@ structfs-json-store = { workspace = true }
 structfs-serde-store = { workspace = true }
 structfs-net = { workspace = true, features = ["edge"] }
 clap = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
 # The published libraries accept any semver-compatible Wasmtime 48 release;
 # the `fw` binary pins the exact engine release it is tested against, so
 # `cargo install featherweight` builds that engine. Not used directly.
 wasmtime = { version = "=48.0.1", default-features = false }
+# Reading an assembly definition as written, to tell a block that leaves
+# `stdio` out from one that says `null` (as the runtime parses it: JSON,
+# else YAML). Both already in the graph through the runtime.
+serde_json = { workspace = true }
+serde_norway = "0.9"
 
 [target.'cfg(unix)'.dependencies]
-# SIGHUP, SIGINT, SIGQUIT and SIGTERM end `fw` with the terminal cooked,
-# waited for on a thread of its own (independent of the async runtime).
+# SIGHUP, SIGINT and SIGTERM stop the assembly gracefully and SIGQUIT ends
+# `fw`, always with the terminal cooked; they are waited for on a thread of
+# its own (independent of the async runtime).
 # Already in the workspace's graph (crossterm's event reader, in the REPL).
 signal-hook = "0.3"
 # Reading a signal's inherited action (`sigaction` with no new one), so a
@@ -43,9 +49,9 @@ signal-hook = "0.3"
 libc = "0.2"
 
 [dev-dependencies]
-# The browser host's network fixtures (tests/browser_network.rs): canonical
-# JSON lines, and the networked probe guest assembled from its wat.
-serde_json = { workspace = true }
+# The browser host's network fixtures (tests/browser_network.rs): the
+# networked probe guest assembled from its wat (canonical JSON lines use
+# serde_json, a normal dependency).
 wat = "1"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "net", "io-util"] }

@@ -167,6 +167,7 @@ fn flags_are_position_free_and_documented() {
         "--seed",
         "--sim",
         "--session",
+        "--stop-timeout",
     ] {
         assert!(text.contains(flag), "{flag} missing from:\n{text}");
     }
@@ -389,6 +390,59 @@ fn memory_limit_lets_a_block_grow_past_the_default() {
     // Raised, but not far enough: still refused.
     let short = run(dir.path(), &["run", "grow.json", "--memory-limit", "72M"]);
     assert_ne!(short.status.code(), Some(0));
+}
+
+/// `fw run`'s public block prints to the terminal unless it says not to:
+/// left out, its `stdio` is the host's, so what it writes to
+/// `iso/console/tx` and `iso/stdio/stdout` reaches `fw`'s stdout; an
+/// explicit `"stdio": "null"` keeps it silent.
+#[test]
+fn the_public_block_of_fw_run_prints_unless_it_says_not_to() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("hello.wasm"),
+        r#"(module
+      (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 0) "{\"serialization\":\"application/json\"}")
+      (data (i32.const 100) "iso/console/tx")
+      (data (i32.const 120) "\"hello from tx\\n\"")
+      (data (i32.const 160) "iso/stdio/stdout")
+      (data (i32.const 180) "\"hello from stdout\"")
+      (func (export "block_alloc") (param i32) (result i32) i32.const 4096)
+      (func (export "manifest") (param $p i32) (result i32)
+        local.get $p i32.const 0 i32.store
+        local.get $p i32.const 4 i32.add i32.const 36 i32.store i32.const 0)
+      (func (export "run") (result i32)
+        (if (call $write (i32.const 100) (i32.const 14) (i32.const 120) (i32.const 17)
+              (i32.const 1024))
+          (then (return (i32.const 3))))
+        (if (call $write (i32.const 160) (i32.const 16) (i32.const 180) (i32.const 19)
+              (i32.const 1024))
+          (then (return (i32.const 4))))
+        i32.const 0))"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("default.json"),
+        r#"{"assembly":"hello","blocks":{"main":"hello.wasm"},"public":"main"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("silent.yaml"),
+        "assembly: hello\nblocks:\n  main:\n    artifact: hello.wasm\n    stdio: \"null\"\n\
+         public: main\n",
+    )
+    .unwrap();
+    let printed = run(dir.path(), &["run", "default.json"]);
+    let stdout = String::from_utf8_lossy(&printed.stdout).into_owned();
+    success(printed);
+    assert!(stdout.contains("hello from tx\n"), "{stdout:?}");
+    assert!(stdout.contains("hello from stdout"), "{stdout:?}");
+    let silent = run(dir.path(), &["run", "silent.yaml"]);
+    let stdout = String::from_utf8_lossy(&silent.stdout).into_owned();
+    success(silent);
+    assert!(!stdout.contains("hello"), "{stdout:?}");
 }
 
 #[test]

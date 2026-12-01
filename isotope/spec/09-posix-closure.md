@@ -100,6 +100,9 @@ Stdio is line/value-oriented at this layer (bytes and the terminal are
 canonical JSON (keys sorted, no whitespace), so every host prints the
 same bytes. Which Blocks get real stdio is a runtime/Assembly
 decision; unattached Blocks read EOF and their writes go to the log.
+(The reference CLI attaches the public Block of the Assembly `fw run`
+runs unless its definition says `stdio: "null"`; every other Block is
+unattached unless it says `stdio: host`.)
 This closes the "terminal I/O is out-of-band" hole: an interactive Block
 does all its I/O through its namespace.
 
@@ -211,14 +214,18 @@ terminal raw and reads bytes as typed.
   ended by a signal restores it too: the reference CLI (`fw`, on unix)
   catches SIGHUP, SIGINT, SIGQUIT and SIGTERM — each unless it was
   started ignoring it (`nohup`, a non-interactive shell's `&`), which it
-  leaves ignored — flushes the Blocks' output for at most a second
-  (a write a Block is still making included),
-  cooks the terminal and then dies of the signal by its default action,
-  so its parent sees it killed by the signal (a shell loop stops on
-  Ctrl-C; SIGQUIT dumps core where cores are on). Only if it outlived
-  that would it exit with the shell's status for the signal, 128 + its
-  number. A run the signal ends another way first (its public Block
-  ending) dies of it too. A SIGHUP may come from a terminal that
+  leaves ignored. SIGHUP, SIGINT and SIGTERM request a graceful shutdown
+  of the Assembly (spec 05: `shutdown/requested` reads true), and `fw`
+  exits with the public Block's exit code once it ends. A repeated
+  signal never escalates; only the stop timeout (`--stop-timeout`, 10 s
+  by default) does, after which the Assembly is shut down immediately.
+  SIGQUIT ends `fw` at once. Either way out of a signal — the forced
+  stop or SIGQUIT — flushes the Blocks' output (a write a Block is still
+  making included; for at most a second on SIGQUIT), cooks the terminal
+  and then dies of the signal by its default action, so its parent sees
+  it killed by the signal (SIGQUIT dumps core where cores are on). Only
+  if it outlived that would it exit with the shell's status for the
+  signal, 128 + its number. A SIGHUP may come from a terminal that
   is gone: its writes fail at once and restoring it is refused, so
   neither waits on it. The runtime itself keeps no process-wide signal
   state (size changes are polled, not taken from SIGWINCH); signals are

@@ -12,6 +12,10 @@
 //! (`featherweight::network`); `-p/--publish` and `--allow-connect` say
 //! what it may reach on the host, and `--memory-limit` raises the wasm
 //! linear-memory ceiling.
+//!
+//! SIGTERM, SIGINT and SIGHUP stop the assembly gracefully, forcibly only
+//! once `--stop-timeout` has passed; SIGQUIT exits at once
+//! ([`exit_on_signals`]).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -73,6 +77,14 @@ struct Cli {
     modes: Modes,
     #[command(flatten)]
     grants: Grants,
+    /// How long a graceful stop may take, in seconds (default 10, like
+    /// `docker stop`): SIGTERM, SIGINT or SIGHUP asks the assembly to stop
+    /// (blocks read `iso/shutdown/requested` true) and `fw` exits with the
+    /// public block's code; once SECS have passed the assembly is stopped
+    /// forcibly and `fw` dies of the signal. Repeating the signal never
+    /// escalates; SIGQUIT exits at once.
+    #[arg(long, value_name = "SECS", default_value_t = 10, global = true)]
+    stop_timeout: u64,
 }
 
 #[derive(Args)]
@@ -175,15 +187,115 @@ struct Modes {
 
 /// Exit with `code`, never leaving the user's terminal raw: a block that
 /// set `iso/console/tty/mode` raw restores it when its run ends, and this
-/// catches whatever did not end before the process does. A run a signal
-/// ended dies of that signal ([`die_of`]), however it got here.
+/// catches whatever did not end before the process does. A run SIGQUIT
+/// ended dies of it ([`die_of`]), however it got here.
 fn exit(code: i32) -> ! {
     flush_output();
     featherweight_runtime::restore_host_terminal();
-    if let Some(signal) = signalled() {
+    if let Some(signal) = quit_received() {
         die_of(signal);
     }
     std::process::exit(code);
+}
+
+/// End the process as [`exit`] does, then die of `signal` ([`die_of`]):
+/// a stop the deadline forced ends as the signal would have, so a shell,
+/// `make` or a supervisor sees the process killed by it.
+fn exit_of_signal(signal: i32) -> ! {
+    flush_output();
+    featherweight_runtime::restore_host_terminal();
+    die_of(signal);
+}
+
+/// How long the assembly has to shut down once its public block ended by
+/// itself.
+const UNSIGNALLED_SHUTDOWN: Duration = Duration::from_secs(5);
+
+/// A graceful stop a signal asked for: the signal, and the deadline past
+/// which the assembly is stopped forcibly.
+#[derive(Clone, Copy, Debug)]
+struct Stopping {
+    signal: i32,
+    deadline: std::time::Instant,
+}
+
+/// What the signal thread and the run share about stopping.
+struct StopControl {
+    /// While a run can be stopped gracefully: its stop timeout, and where
+    /// to tell it the stop has begun.
+    armed: Option<(Duration, tokio::sync::watch::Sender<Option<Stopping>>)>,
+    /// The stop under way, once the first stopping signal arrived.
+    stopping: Option<Stopping>,
+}
+
+static STOP: std::sync::Mutex<StopControl> = std::sync::Mutex::new(StopControl {
+    armed: None,
+    stopping: None,
+});
+
+fn stop_control() -> std::sync::MutexGuard<'static, StopControl> {
+    STOP.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// From here on, a stopping signal asks the run to stop gracefully within
+/// `timeout`, through the returned receiver; before this, it ends `fw` at
+/// once (there is no assembly yet to stop).
+fn arm_graceful_stop(timeout: Duration) -> tokio::sync::watch::Receiver<Option<Stopping>> {
+    let (sender, receiver) = tokio::sync::watch::channel(None);
+    stop_control().armed = Some((timeout, sender));
+    receiver
+}
+
+/// What a stopping signal did.
+#[cfg(unix)]
+enum StopStep {
+    /// Nothing to stop yet: the caller ends the process.
+    Unarmed,
+    /// The first: a graceful stop began.
+    Began(String),
+    /// A repeat: it only says how long the stop has left.
+    Repeated(String),
+}
+
+/// The first stopping signal begins a graceful stop; later ones only say
+/// how long it has left. Each returns the line to log.
+#[cfg(unix)]
+fn begin_stop(signal: i32) -> StopStep {
+    let mut control = stop_control();
+    if let Some(stopping) = control.stopping {
+        let left = stopping
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        return StopStep::Repeated(format!(
+            "fw: {}: already stopping, {} s left (SIGQUIT exits now)",
+            signal_name(signal),
+            left.as_secs_f64().ceil()
+        ));
+    }
+    let Some((timeout, sender)) = control.armed.as_ref() else {
+        return StopStep::Unarmed;
+    };
+    let stopping = Stopping {
+        signal,
+        deadline: std::time::Instant::now() + *timeout,
+    };
+    let line = format!(
+        "fw: {}: stopping, {} s to stop gracefully (SIGQUIT exits now)",
+        signal_name(signal),
+        timeout.as_secs()
+    );
+    sender.send_replace(Some(stopping));
+    control.stopping = Some(stopping);
+    StopStep::Began(line)
+}
+
+/// Log a line from the signal thread after the blocks' output written so
+/// far (waiting at most a second), not in the middle of it.
+#[cfg(unix)]
+fn log_after_output(line: &str) {
+    featherweight_runtime::console::flush_host_output(Duration::from_secs(1));
+    eprintln!("{line}");
 }
 
 /// Blocks' standard output and error are written by a thread of their
@@ -202,25 +314,62 @@ const ENDING_SIGNALS: [i32; 4] = [
     signal_hook::consts::SIGTERM,
 ];
 
-/// On any of [`ENDING_SIGNALS`], end the process as [`exit`] does (output
-/// flushed, the terminal cooked), then die of the signal ([`die_of`]). The
-/// flush is brief (1 s, as for a fatal panic): a SIGHUP may come from a
-/// terminal that is gone, whose writes fail at once, or from one nobody
-/// reads. Restoring the terminal never waits on it (crossterm applies the
-/// saved mode at once, and a vanished terminal refuses it), so the process
-/// always ends.
+/// How long past a stop's deadline the run has to stop the assembly
+/// forcibly and exit before the signal thread ends the process itself.
+#[cfg(unix)]
+const FORCED_STOP_GRACE: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+fn signal_name(signal: i32) -> &'static str {
+    match signal {
+        signal_hook::consts::SIGHUP => "SIGHUP",
+        signal_hook::consts::SIGINT => "SIGINT",
+        signal_hook::consts::SIGQUIT => "SIGQUIT",
+        signal_hook::consts::SIGTERM => "SIGTERM",
+        _ => "signal",
+    }
+}
+
+/// End the process at once: output flushed (briefly), the terminal
+/// cooked, then death by `signal` ([`die_of`]).
+#[cfg(unix)]
+fn die_now(signal: i32) -> ! {
+    featherweight_runtime::console::flush_host_output(Duration::from_secs(1));
+    featherweight_runtime::restore_host_terminal();
+    die_of(signal);
+}
+
+/// Catch [`ENDING_SIGNALS`].
+///
+/// - **SIGTERM, SIGINT and SIGHUP** ask the running assembly to stop
+///   gracefully: every block reads `iso/shutdown/requested` true, and the
+///   run exits as the public block does — with the code it declared at
+///   `iso/shutdown/complete`. Only the deadline escalates: once
+///   `--stop-timeout` has passed since the first such signal, the assembly
+///   is stopped forcibly and `fw` dies of that signal. Later signals never
+///   escalate (a supervisor resending SIGTERM must not turn a graceful
+///   stop into a kill): each only logs how long the stop has left. Before
+///   the run's assembly exists there is nothing to stop, and the signal
+///   ends `fw` at once.
+/// - **SIGQUIT** ends `fw` at once, as before: the escape hatch.
+///
+/// Ending at once flushes output briefly (1 s, as for a fatal panic): a
+/// SIGHUP may come from a terminal that is gone, whose writes fail at
+/// once, or from one nobody reads. Restoring the terminal never waits on
+/// it (crossterm applies the saved mode at once, and a vanished terminal
+/// refuses it), so the process always ends. Should the run not exit
+/// within [`FORCED_STOP_GRACE`] of a stop's deadline, a watchdog ends the
+/// process the same way.
 ///
 /// A signal `fw` was started ignoring (`nohup`, or a non-interactive
 /// shell's `&` for SIGINT and SIGQUIT) stays ignored: only signals whose
 /// action is not `SIG_IGN` are caught.
 ///
 /// A thread of its own waits for the signals, so a runtime whose workers
-/// are all busy (or a run still being set up) is ended all the same; the
-/// handlers only wake it, and record the signal ([`signalled`]) for a run
-/// that the signal ends another way first — a vanished terminal's SIGHUP
-/// also ends the console's input, so the public block may end and `fw`
-/// exit before this thread does. Without the handlers a signal would end
-/// the process with the terminal left raw. The runtime keeps no
+/// are all busy (or a run still being set up) is served all the same; the
+/// handlers only wake it, and record a SIGQUIT ([`quit_received`]) for a
+/// run that ends another way first. Without the handlers a signal would
+/// end the process with the terminal left raw. The runtime keeps no
 /// process-wide signal state of its own (`console::SIZE_POLL`): that is
 /// the binary's to own.
 #[cfg(unix)]
@@ -236,19 +385,47 @@ fn exit_on_signals() {
         // Not registered: the signals keep their default actions.
         return;
     };
-    let received = SIGNALLED.get_or_init(Arc::default);
-    for &signal in &caught {
+    if caught.contains(&signal_hook::consts::SIGQUIT) {
+        let received = QUIT.get_or_init(Arc::default);
         // The iterator handles the signal either way: this only records it.
-        let _ = signal_hook::flag::register_usize(signal, received.clone(), signal as usize);
+        let _ = signal_hook::flag::register_usize(
+            signal_hook::consts::SIGQUIT,
+            received.clone(),
+            signal_hook::consts::SIGQUIT as usize,
+        );
     }
     let _ = std::thread::Builder::new()
         .name("fw-signals".into())
         .spawn(move || {
-            if let Some(signal) = signals.forever().next() {
-                featherweight_runtime::console::flush_host_output(Duration::from_secs(1));
-                featherweight_runtime::restore_host_terminal();
-                die_of(signal);
+            for signal in signals.forever() {
+                if signal == signal_hook::consts::SIGQUIT {
+                    die_now(signal);
+                }
+                match begin_stop(signal) {
+                    StopStep::Unarmed => die_now(signal),
+                    StopStep::Began(line) => {
+                        watch_forced_stop();
+                        log_after_output(&line);
+                    }
+                    StopStep::Repeated(line) => log_after_output(&line),
+                }
             }
+        });
+}
+
+/// The run stops the assembly forcibly at the stop's deadline and exits;
+/// should it not, end the process [`FORCED_STOP_GRACE`] later.
+#[cfg(unix)]
+fn watch_forced_stop() {
+    let Some(stopping) = stop_control().stopping else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("fw-stop-watchdog".into())
+        .spawn(move || {
+            let end = stopping.deadline + FORCED_STOP_GRACE;
+            std::thread::sleep(end.saturating_duration_since(std::time::Instant::now()));
+            die_now(stopping.signal);
         });
 }
 
@@ -290,16 +467,15 @@ fn die_of(signal: i32) -> ! {
     std::process::exit(128 + signal);
 }
 
-/// The last of [`ENDING_SIGNALS`] received (0 for none), set by the
-/// signal handler itself.
+/// SIGQUIT's number once received (0 before), set by the signal handler
+/// itself.
 #[cfg(unix)]
-static SIGNALLED: std::sync::OnceLock<Arc<std::sync::atomic::AtomicUsize>> =
-    std::sync::OnceLock::new();
+static QUIT: std::sync::OnceLock<Arc<std::sync::atomic::AtomicUsize>> = std::sync::OnceLock::new();
 
-/// The ending signal `fw` received, if any.
+/// SIGQUIT, if `fw` received it.
 #[cfg(unix)]
-fn signalled() -> Option<i32> {
-    let signal = SIGNALLED.get()?.load(std::sync::atomic::Ordering::SeqCst);
+fn quit_received() -> Option<i32> {
+    let signal = QUIT.get()?.load(std::sync::atomic::Ordering::SeqCst);
     i32::try_from(signal).ok().filter(|signal| *signal != 0)
 }
 
@@ -307,7 +483,7 @@ fn signalled() -> Option<i32> {
 fn exit_on_signals() {}
 
 #[cfg(not(unix))]
-fn signalled() -> Option<i32> {
+fn quit_received() -> Option<i32> {
     None
 }
 
@@ -470,7 +646,11 @@ fn main() {
             (source, base)
         }
     };
-    let def = AssemblyDef::from_str(&source).unwrap_or_else(|e| failure(e));
+    let mut def = AssemblyDef::from_str(&source).unwrap_or_else(|e| failure(e));
+    if let Command::Run { .. } = &cli.command {
+        // The block being run prints to the terminal unless it says not to.
+        featherweight::default_public_stdio(&mut def, &source);
+    }
     let grant = NetworkGrant::new(cli.grants.publish.clone(), cli.grants.allow_connect.clone());
     grant
         .check(&def, &base_dir)
@@ -527,16 +707,49 @@ fn main() {
     }
     let runtime = Runtime::new(config);
 
-    let (assembly, report) = rt.block_on(async {
+    // From here a stopping signal stops the assembly gracefully, even one
+    // that arrives while it is being instantiated.
+    let mut stop = arm_graceful_stop(Duration::from_secs(cli.stop_timeout));
+    let (assembly, report, forced, waited) = rt.block_on(async {
         let assembly = runtime
             .instantiate_async(&def, imports, &base_dir)
             .await
             .unwrap_or_else(|e| failure(e));
-        assembly.wait_public_terminal().await;
-        let report = assembly.shutdown(Duration::from_secs(5)).await;
-        (assembly, report)
+        let stopping = tokio::select! {
+            () = assembly.wait_public_terminal() => None,
+            stopping = stop.wait_for(Option::is_some) => stopping.ok().and_then(|s| *s),
+        };
+        let Some(stopping) = stopping else {
+            let report = assembly.shutdown(UNSIGNALLED_SHUTDOWN).await;
+            return (assembly, report, None, UNSIGNALLED_SHUTDOWN);
+        };
+        // Graceful until the deadline: every block is asked to stop, and
+        // the public block has until then to end.
+        assembly.request_shutdown();
+        let deadline = tokio::time::Instant::from_std(stopping.deadline);
+        let ended = tokio::time::timeout_at(deadline, assembly.wait_public_terminal())
+            .await
+            .is_ok();
+        // What is left shares the deadline; past it, the stop is forced.
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let report = assembly.shutdown(left).await;
+        let forced = (!ended).then_some(stopping);
+        (
+            assembly,
+            report,
+            forced,
+            Duration::from_secs(cli.stop_timeout),
+        )
     });
 
+    if let Some(stopping) = forced {
+        flush_output();
+        eprintln!(
+            "fw: assembly '{}' did not stop within {} s: stopped forcibly",
+            assembly.name, cli.stop_timeout
+        );
+        exit_of_signal(stopping.signal);
+    }
     let public = assembly.public_cell();
     if public.state() == featherweight_runtime::BlockState::Failed {
         failure(format!(
@@ -556,10 +769,11 @@ fn main() {
         flush_output();
         eprintln!(
             "fw: assembly '{}' did not shut down cleanly: {} block(s) unjoined, \
-             {} provider(s) still busy after 5s",
+             {} provider(s) still busy after {}s",
             assembly.name,
             report.remaining.len(),
-            providers
+            providers,
+            waited.as_secs()
         );
     }
     // The public block's exit code is the process's (spec 05: what it

@@ -108,6 +108,10 @@ struct Setup {
     /// Signals `fw` starts ignoring, as `nohup` or a shell's `&` leave
     /// them.
     ignoring: &'static [libc::c_int],
+    /// `--stop-timeout`: the demo shell parks on its input and never
+    /// looks at `iso/shutdown/requested`, so a stopping signal ends it
+    /// only at this deadline — kept short, so the tests do not wait.
+    stop_timeout: &'static str,
 }
 
 impl Default for Setup {
@@ -118,6 +122,7 @@ impl Default for Setup {
             piped_output: false,
             controlling: false,
             ignoring: &[],
+            stop_timeout: "1",
         }
     }
 }
@@ -164,12 +169,13 @@ fn collect(
 /// ending signals at their defaults but for the `ignoring` ones, ignored.
 fn fw_command(setup: Setup) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fw"));
-    command.arg("shell");
     let Setup {
         controlling,
         ignoring,
+        stop_timeout,
         ..
     } = setup;
+    command.args(["shell", "--stop-timeout", stop_timeout]);
     // SAFETY: only async-signal-safe calls (setsid, ioctl, signal,
     // getrlimit/setrlimit) between fork and exec; nothing allocates.
     unsafe {
@@ -417,7 +423,9 @@ fn the_terminal_is_raw_while_held_and_cooked_after_a_clean_exit() {
 }
 
 /// A signal that ends `fw` while a block holds the terminal raw: the
-/// terminal is cooked, and `fw` dies of the signal.
+/// terminal is cooked, and `fw` dies of the signal. SIGTERM, SIGHUP and
+/// SIGINT ask the shell to stop, which parked on its input it never sees:
+/// the stop timeout forces the stop. SIGQUIT ends `fw` at once.
 fn a_signal_cooks_the_terminal(signal: Signal) {
     let mut fw = Fw::spawn(Setup::default());
     fw.raw();
@@ -446,7 +454,8 @@ fn sigquit_cooks_the_terminal() {
 }
 
 /// Ctrl-C typed at a cooked controlling terminal is SIGINT to `fw`, its
-/// foreground process group: it dies of it, the terminal cooked.
+/// foreground process group: it dies of it (once the stop timeout forces
+/// the stop of a shell parked on its input), the terminal cooked.
 #[test]
 fn ctrl_c_at_a_cooked_terminal_ends_fw_with_sigint() {
     let mut fw = Fw::spawn(Setup {
@@ -475,15 +484,17 @@ fn ctrl_c_at_a_raw_terminal_is_input() {
     assert_eq!(fw.mode(), Mode::Cooked);
 }
 
-/// What a block wrote is out before `fw` dies of a signal: the shell's
+/// What a block wrote is out before `fw` exits on a signal: the shell's
 /// answer is still being written to a terminal nobody reads (so it backs
 /// up) when SIGTERM arrives, and all of it reaches the terminal once it
-/// is read again — within the flush `fw` allows. The answer (~264 KiB, one
-/// write) is larger than any platform's pty buffer (Linux holds ~64 KiB)
-/// plus `fw`'s own 64 KiB output queue, so most of it is still `fw`'s to
-/// write when the signal arrives.
+/// is read again. The answer (~264 KiB, one write) is larger than any
+/// platform's pty buffer (Linux holds ~64 KiB) plus `fw`'s own 64 KiB
+/// output queue, so most of it is still `fw`'s to write when the signal
+/// arrives. The signal asks for a graceful stop: the shell finishes its
+/// answer, sees the request before its next prompt, and ends — so `fw`
+/// exits as the shell does, 0.
 #[test]
-fn output_written_before_a_signal_is_out_before_fw_dies() {
+fn output_written_before_a_signal_is_out_before_fw_exits() {
     let mut fw = Fw::spawn(Setup::default());
     // Raw: no echo, and no limit on a line's length but the console's
     // 64 KiB queue — so the answer is a map of six values that each fit.
@@ -511,7 +522,9 @@ fn output_written_before_a_signal_is_out_before_fw_dies() {
     });
     fw.signal(Signal::TERM);
     fw.paused.store(false, Ordering::SeqCst);
-    fw.dies_of(Signal::TERM);
+    let status = fw.exits();
+    assert_eq!(status.code(), Some(0), "{status:?}: {}", fw.text());
+    assert_eq!(fw.mode(), Mode::Cooked);
     for (i, value) in values.iter().enumerate() {
         fw.shows(&format!("\"{i}\": \"{value}\""));
     }
@@ -539,7 +552,8 @@ fn ignored_signals_stay_ignored() {
 }
 
 /// Without a terminal nothing changes: what was written is out, and `fw`
-/// dies of the signal as it did before it caught it.
+/// dies of the signal (once the stop timeout forces the stop of a shell
+/// parked on its input).
 #[test]
 fn a_signal_ends_a_run_without_a_terminal_as_before() {
     let mut child = fw_command(Setup::default())
@@ -660,26 +674,25 @@ fn closing_the_master_is_seen_as_a_hang_up() {
     assert_eq!(fw.exits().code(), Some(0), "{}", fw.text());
 }
 
-/// A controlling terminal that vanishes while held raw sends `fw` SIGHUP:
-/// it neither hangs flushing output to it nor restoring it, and dies of
-/// the SIGHUP.
+/// A controlling terminal that vanishes while held raw sends `fw` SIGHUP,
+/// a graceful stop: the terminal's input ends too, so the shell ends at
+/// its input's end and `fw` exits as it does, 0 — neither hanging on
+/// flushing output to the terminal nor on restoring it.
 #[test]
-fn a_vanished_controlling_terminal_ends_fw_with_sighup() {
+fn a_vanished_controlling_terminal_stops_fw_gracefully() {
     let mut fw = Fw::spawn(Setup {
         piped_output: true,
         controlling: true,
+        // Long enough that the input's end, not the deadline, ends the run.
+        stop_timeout: "10",
         ..Setup::default()
     });
     fw.raw();
     let gone = Instant::now();
     fw.hang_up();
     let status = fw.exits();
-    assert_eq!(
-        status.signal(),
-        Some(Signal::HUP.as_raw()),
-        "{status:?}: {}",
-        fw.text()
-    );
+    assert_eq!(status.code(), Some(0), "{status:?}: {}", fw.text());
+    assert!(fw.text().contains("SIGHUP: stopping"), "{}", fw.text());
     // Bounded by the brief flush, not by a terminal nobody answers.
     assert!(
         gone.elapsed() < Duration::from_secs(30),
