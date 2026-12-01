@@ -129,13 +129,17 @@ A turn begins for one of these reasons, which the Block can read at
 |---|---|
 | `start` | instantiation; the first turn of a run |
 | `budget` | a `running` return |
-| `step` | a `running` or `stopped` return, run by a management `step` |
+| `step` | a `running`, `stopped` or `idle` return, run by a management `step` |
 | `wake` | an `idle` return, after a wake fired |
 | `serve` | anything; a zero-budget turn the runtime runs so the Block serves Requests (*Holds*) |
 | `restore` | a restore of a Block captured `running` or `stopped` |
 | `observe` | anything; an unrecorded zero-budget turn serving observation Requests (*Observation*) |
 
-A turn whose reason is `budget` or `step` is a **continuation**. A
+A turn whose reason is `budget`, or `step` after a `running` or `stopped`
+return, is a **continuation**. A `step` after an `idle` return is an
+ordinary turn that is not a continuation: the Block may drain its mailbox
+and act on its wakes, as after `wake`. The Block tells the two kinds of
+`step` apart by its own last return value, never by `woke`. A
 continuation MUST behave as if the previous turn had not ended. It MUST
 NOT perform an operation, or change state, that the Block would not have
 performed or changed at the same unit count in one longer turn. In
@@ -145,7 +149,8 @@ Block needs to tell `serve` from `observe` at budget 0), but it MUST NOT
 act differently because `woke` reads `budget` or `step`. The Block
 performs operations only at
 points its unit count determines (for example "every 100 ticks"), or in
-turns whose reason is `start`, `wake`, `serve` or `restore`.
+turns whose reason is `start`, `wake`, `serve` or `restore`, or `step`
+after an `idle` return.
 
 **Split invariance** follows. From any boundary state, `turn(a)` returning
 `0`, followed by the continuation `turn(b)`, MUST reach the same memory,
@@ -306,7 +311,10 @@ loop:
     record the turned line {result, stamp}
     match result:
         0 running  → status ← running
-        1 idle     → status ← idle; arm wake set; wait for a wake or shutdown
+        1 idle     → status ← idle; arm wake set; wait for a wake, shutdown,
+                     an owed serve turn, a pending observation Request,
+                     a step, or a hold (the loop's top runs whichever is due;
+                     an interleaved turn leaves the Block idle and waiting)
         2 finished → end the run
         3 stopped  → status ← stopped; take the Block's stop hold
 ```
@@ -317,7 +325,9 @@ loop:
   shutdown at a boundary drops the instance without calling into the
   guest. A turn in progress is interrupted by epoch, as a run is today.
 - **Zero-budget turns.** `turn(0)` executes no units. The runtime calls it
-  only as an interleaved turn (below). A Block SHOULD serve its pending
+  only as an interleaved turn (below). An ordinary turn always has a
+  positive budget, so a `step {"budget": 0}` is refused
+  `invalid_argument`. A Block SHOULD serve its pending
   Requests in a `serve` turn. A Block that does not makes in-instance calls
   to it fail at their deadline while the instance is held.
 - **Lifecycle.** The Block is `Running` from its first turn (spec 05). A
@@ -367,13 +377,16 @@ The next **ordinary** turn's `woke` is derived from the scheduling state,
 never from the interleaved turn:
 
 - after `running`, it is `{"reason": "budget"}`, a continuation, however
-  many interleaved turns came between;
+  many interleaved turns came between, unless a step comes first;
 - after `idle`, it is `{"reason": "wake", …}`, listing the wakes found when
   the runtime evaluated the wake set (a mailbox event already consumed by
   a serve turn is no longer pending, so it is not listed);
 - after `stopped`, the next ordinary turn is a `step`, or a `budget` turn
   once the stop hold is released by `{"resume": true}`;
-- a management `step` always reads `{"reason": "step"}`.
+- a management `step` always reads `{"reason": "step"}`. It is a
+  continuation after `running` or `stopped`, and an ordinary
+  non-continuation turn after `idle` (*Continuation and split
+  invariance*).
 
 ### Budgets are inputs
 
@@ -1197,9 +1210,10 @@ write <inst>/paused false                        # release the management hold
   one turn of the Block with the given budget (reason `step`), and
   releases its hold. It answers when that turn returns. Peers called
   during the step get serve turns (*Holds*). On a Block whose status is
-  `idle`, the step is not a continuation, and its `woke` reads
-  `{"reason": "step"}` with no wakes. A negative budget is
-  `invalid_argument`. A step on a `created` or `finished` Block, or on a
+  `idle`, the step is an ordinary turn that is not a continuation, and
+  its `woke` reads `{"reason": "step"}` with no wakes. On a `running` or
+  `stopped` Block it is a continuation. A zero or negative budget is
+  `invalid_argument`, because only the runtime calls `turn(0)`. A step on a `created` or `finished` Block, or on a
   Block being replayed (its budgets come from the transcript, so use a
   seek by unit instead), is `conflict`.
 - A Block that returns `3` takes its stop hold, and `turn.status` reads
@@ -1561,8 +1575,10 @@ into `featherweight/host/browser/test/fixtures/`) with:
   `iso/server/requests/pending` and serves `read count` and `read hash`.
   Those operations happen at unit-determined points only, so continuation
   turns obey *Continuation and split invariance*;
-- in turns whose reason is `wake`, `serve`, `step` (from idle) or `restore`,
-  it reads `iso/turn/woke` and drains its mailbox before ticking. In
+- in turns whose reason is `wake`, `serve` or `restore`, and in a `step`
+  when its own last return was `idle`, it reads `iso/turn/woke` and drains
+  its mailbox before ticking. A `step` after a `running` or `stopped`
+  return is a continuation, and it does neither. In
   observation turns it serves `iso/server/observe/pending` (`count`,
   `hash`, `pages`) and nothing else, using only page 6, which it declares
   as its observation arena (`"observation_arena": {"first": 6, "pages":
