@@ -29,6 +29,7 @@ import {
   type TtyMode,
   type TtyState,
 } from "./console.ts";
+import { sharedClock } from "./channel.ts";
 import { AFTER_TOO_LONG, MAX_AFTER_MS, SeededSources } from "./determinism.ts";
 import { MAX_TEMPLATES, unwatchable, type MetaLens } from "./meta-lens.ts";
 import { keyOf } from "./namecode.ts";
@@ -63,6 +64,13 @@ export interface IsoStoreOptions {
   /// answer `undefined` (nothing arrived); without one it parks until
   /// something does. Armed watches pass the time to their deadline.
   mailbox?: (timeoutMs?: number) => unknown;
+  /// When the event `mailbox` last answered was sent, on the clock both
+  /// threads share (`sharedClock`). Events are delivered in the order
+  /// they arrived or fell due, as natively: a timer or timed watch that
+  /// fell due before an event was sent comes first, and none after a
+  /// shutdown that was sent first. Without it, an event counts as sent
+  /// when it is taken.
+  mailboxSentAt?: () => number | undefined;
   /// Called for iso/server/responses/{id} writes.
   onResponse?: (id: number, value: unknown) => void;
   /// Called for stdout/stderr writes.
@@ -207,8 +215,8 @@ const META = {
 };
 
 /// One armed watch: what `iso/watches/{id}` reads as, and when it fires
-/// (a `performance.now()` deadline: wall-clock, as natively, even under
-/// seeded sources).
+/// (a `sharedClock` deadline: wall-clock, as natively, even under seeded
+/// sources).
 interface ArmedWatch {
   path: string;
   tag: unknown;
@@ -252,6 +260,8 @@ const timerRequest = (value: StoreValue): { ms: bigint; tag: unknown } => {
   if (typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0) span = BigInt(ms);
   else if (ms instanceof RawJson && /^\d+$/.test(ms.text)) span = BigInt(ms.text);
   else if (typeof ms === "bigint" && ms >= 0n) span = ms;
+  // A u64, as natively (the boundary decoder already refuses larger).
+  if (span !== undefined && span > U64_MAX) span = undefined;
   if (span === undefined) throw new StoreError(status.INVALID_ARGUMENT, "timers: missing ms");
   return { ms: span, tag: request["tag"] ?? null };
 };
@@ -548,11 +558,17 @@ export class IsoStore implements HostStore {
   shutdownComplete: unknown = undefined;
 
   private readonly mailbox: IsoStoreOptions["mailbox"];
+  private readonly mailboxSentAt: IsoStoreOptions["mailboxSentAt"];
   private readonly onResponse: IsoStoreOptions["onResponse"];
   private readonly onStdio: IsoStoreOptions["onStdio"];
   private readonly onLog: IsoStoreOptions["onLog"];
   private readonly sources: SeededSources | undefined;
-  private readonly queue: ServerEnvelope[] = [];
+  /// The batch queue, each envelope with when it was enqueued.
+  private readonly queue: { envelope: ServerEnvelope; at: number }[] = [];
+  /// An event taken from the mailbox (or the batch queue) and not yet
+  /// delivered, with when it was sent: what fell due before then goes
+  /// first. A null is the shutdown.
+  private held: { event: unknown; at: number } | undefined;
   private nextResponse = 0;
   /// Request tokens in flight: queued or delivered, not yet answered.
   private readonly inFlight = new Set<number>();
@@ -560,11 +576,14 @@ export class IsoStore implements HostStore {
   private nextWatch = 0;
   /// Mailbox timers (`iso/timers`), by id. One whose deadline has passed
   /// has fired (natively its event is queued then): it is no longer
-  /// listed or cancellable, and its event is delivered from here.
+  /// listed, and its event is delivered from here unless a cancel
+  /// withdraws it first.
   private readonly timers = new Map<number, ArmedTimer>();
   private nextTimer = 0;
   private readonly simulated: boolean;
-  /// A pending drain took the shutdown: the next parked read answers it.
+  /// The shutdown was delivered: every later read answers null, and
+  /// nothing armed fires (natively, nothing is delivered once shutdown is
+  /// requested).
   private shutdownSeen = false;
   private readonly watchRoute: WatchRoute | undefined;
   private readonly capabilities: string[];
@@ -580,6 +599,7 @@ export class IsoStore implements HostStore {
     this.args = options.args ?? [];
     this.env = options.env ?? {};
     this.mailbox = options.mailbox;
+    this.mailboxSentAt = options.mailboxSentAt;
     this.onResponse = options.onResponse;
     this.onStdio = options.onStdio;
     this.onLog = options.onLog;
@@ -602,7 +622,7 @@ export class IsoStore implements HostStore {
       respond_to: `iso/server/responses/${id}`,
     };
     if (data !== null) envelope.data = data;
-    this.queue.push(envelope);
+    this.queue.push({ envelope, at: sharedClock() });
     this.inFlight.add(id);
     return id;
   }
@@ -621,26 +641,25 @@ export class IsoStore implements HostStore {
 
   /// Arm timer `id` for its whole span from now.
   private startTimer(id: number, ms: bigint, tag: unknown): void {
-    this.timers.set(id, { ms, tag, deadline: performance.now() + Number(ms) });
+    this.timers.set(id, { ms, tag, deadline: sharedClock() + Number(ms) });
   }
 
-  /// `write iso/timers/{id} null`: cancel a pending timer (idempotent).
-  /// Only the canonical id names one; a timer that has fired is gone (its
-  /// event is delivered regardless), as natively.
+  /// `write iso/timers/{id} null`: cancel a timer (idempotent). Cancel
+  /// wins, as natively: a pending timer never fires, and one that has
+  /// fired but whose event the block has not read is withdrawn — so an
+  /// acknowledged cancel means no event will come. Only the canonical id
+  /// names one.
   private cancelTimer(at: string, value: StoreValue): void {
     if (value !== null) {
       throw new StoreError(status.INVALID_ARGUMENT, "timers accept only Null (cancel)");
     }
     const id = idOf(at);
-    const timer = id === undefined ? undefined : this.timers.get(id);
-    if (id !== undefined && timer !== undefined && timer.deadline > performance.now()) {
-      this.timers.delete(id);
-    }
+    if (id !== undefined) this.timers.delete(id);
   }
 
   /// `iso/timers`: the pending timers by id.
   private timerListing(): Record<string, string> {
-    const now = performance.now();
+    const now = sharedClock();
     const listing: Record<string, string> = {};
     for (const [id, timer] of this.timers) {
       if (timer.deadline > now) listing[String(id)] = ARMED_TIMER;
@@ -695,7 +714,7 @@ export class IsoStore implements HostStore {
     this.watches.set(id, {
       path: target,
       tag: request["tag"] ?? null,
-      deadline: performance.now() + Number(ms),
+      deadline: sharedClock() + Number(ms),
     });
     return `iso/watches/${id}`;
   }
@@ -767,7 +786,7 @@ export class IsoStore implements HostStore {
       if (parts[0] === "iso") {
         const ms = /^iso\/time\/after\/(\d+)$/.exec(path)?.[1];
         if (ms === undefined || BigInt(ms) > MAX_AFTER_MS) continue;
-        this.watches.set(id, { path, tag, deadline: performance.now() + Number(ms) });
+        this.watches.set(id, { path, tag, deadline: sharedClock() + Number(ms) });
         continue;
       }
       const described = this.watchRoute?.lens.describe(path);
@@ -901,44 +920,87 @@ export class IsoStore implements HostStore {
     return { op: "ready", path: watch.path, tag: watch.tag };
   }
 
-  /// The next mailbox event: a watch whose deadline has passed, else a
-  /// request (the custom mailbox, or the batch queue), parking no longer
-  /// than the next watch's deadline; with nothing armed and nothing
-  /// queued, the batch queue answers null (shutdown).
-  /// `iso/server/requests/pending`: every event there is now, without
-  /// parking — ready console watches, timed watches past their deadline,
-  /// and what the mailbox already holds. Never the shutdown: a null taken
-  /// here is kept for the next parked read, as natively.
-  private pendingEvents(): unknown[] {
-    const events: unknown[] = [];
-    for (;;) {
-      const ready = this.consoleDue();
-      if (ready !== undefined) {
-        events.push(ready);
-        continue;
+  /// The event taken from the mailbox (or the batch queue) and not yet
+  /// delivered, taking the next one — parking up to `timeoutMs`
+  /// (`undefined`: until one arrives) — when none is held. A console
+  /// nudge is acted on, and a routed watch's firing becomes its event (or
+  /// nothing, when a cancel came first); either way the take goes on
+  /// without parking.
+  private peek(timeoutMs: number | undefined): { event: unknown; at: number } | undefined {
+    let wait = timeoutMs;
+    while (this.held === undefined) {
+      let event: unknown;
+      let at: number;
+      if (this.mailbox !== undefined) {
+        event = this.mailbox(wait);
+        if (event === undefined) return undefined;
+        at = this.mailboxSentAt?.() ?? sharedClock();
+      } else {
+        const queued = this.queue.shift();
+        if (queued === undefined) return undefined;
+        event = queued.envelope;
+        at = queued.at;
       }
-      const due = this.nextDue();
-      if (due !== undefined && due.deadline <= performance.now()) {
-        events.push(due.fire());
-        continue;
-      }
-      if (this.shutdownSeen) return events;
-      const event = this.mailbox !== undefined ? this.mailbox(0) : this.queue.shift();
-      if (event === undefined) return events;
-      if (event === null) {
-        this.shutdownSeen = true;
-        return events;
-      }
-      if (typeof event === "object" && "$console" in event) {
+      wait = 0;
+      if (event !== null && typeof event === "object" && "$console" in event) {
         this.console.nudged();
         continue;
       }
-      if (typeof event === "object" && "$watch" in event) {
-        const fired = this.routedEvent(event as { $watch: number; error?: unknown });
-        if (fired !== undefined) events.push(fired);
+      if (event !== null && typeof event === "object" && "$watch" in event) {
+        const ready = this.routedEvent(event as { $watch: number; error?: unknown });
+        if (ready !== undefined) this.held = { event: ready, at };
         continue;
       }
-      events.push(this.delivered(event));
+      this.held = { event, at };
+    }
+    return this.held;
+  }
+
+  /// The next event in the order the mailbox would hold it natively: a
+  /// timer or timed watch due before the held event was sent goes ahead
+  /// of it (natively it was queued when it fell due). Without parking;
+  /// `undefined` when there is none yet. A held shutdown is not taken.
+  private nextInOrder(): { event: unknown; shutdown: boolean } | undefined {
+    const ready = this.consoleDue();
+    if (ready !== undefined) return { event: ready, shutdown: false };
+    const due = this.nextDue();
+    const fallen = due !== undefined && due.deadline <= sharedClock() ? due : undefined;
+    const held = this.peek(0);
+    if (fallen !== undefined && (held === undefined || fallen.deadline < held.at)) {
+      return { event: fallen.fire(), shutdown: false };
+    }
+    if (held === undefined) return undefined;
+    if (held.event === null) return { event: null, shutdown: true };
+    this.held = undefined;
+    return { event: this.delivered(held.event), shutdown: false };
+  }
+
+  /// The shutdown is delivered: nothing armed fires from here on, and
+  /// every later read answers null, as natively (no event is delivered
+  /// once shutdown is requested).
+  private shutDown(): null {
+    this.held = undefined;
+    this.shutdownSeen = true;
+    this.timers.clear();
+    for (const [id, watch] of this.watches) {
+      if (watch.deadline !== undefined || watch.console !== undefined) this.watches.delete(id);
+    }
+    this.syncWatching();
+    return null;
+  }
+
+  /// `iso/server/requests/pending`: every event there is now, without
+  /// parking — ready console watches, timers and timed watches past their
+  /// deadline, and what the mailbox already holds, in order. Never the
+  /// shutdown: a null taken here is kept for the next parked read, as
+  /// natively.
+  private pendingEvents(): unknown[] {
+    const events: unknown[] = [];
+    if (this.shutdownSeen) return events;
+    for (;;) {
+      const next = this.nextInOrder();
+      if (next === undefined || next.shutdown) return events;
+      events.push(next.event);
     }
   }
 
@@ -954,37 +1016,26 @@ export class IsoStore implements HostStore {
     return event;
   }
 
+  /// The next mailbox event, in the order natively queued: a ready
+  /// console watch, else whichever of the held event and a timer or timed
+  /// watch past its deadline came first. Parks no longer than the next
+  /// deadline; a console watch that is not ready is woken by the page's
+  /// nudge (a `{"$console": true}` mailbox event). The shutdown is
+  /// answered once delivered and on every read after it. With nothing
+  /// armed and nothing queued, the batch queue answers null.
   private nextEvent(): unknown {
     for (;;) {
-      // A console watch that is ready fires first; one that is not is
-      // woken by the page's nudge (a `{"$console": true}` mailbox event).
-      const ready = this.consoleDue();
-      if (ready !== undefined) return ready;
-      const due = this.nextDue();
-      const wait = due === undefined ? undefined : due.deadline - performance.now();
-      if (due !== undefined && wait !== undefined && wait <= 0) {
-        return due.fire();
-      }
-      // A shutdown a pending drain took is the parked read's answer.
       if (this.shutdownSeen) return null;
+      const next = this.nextInOrder();
+      if (next !== undefined) return next.shutdown ? this.shutDown() : next.event;
+      const due = this.nextDue();
+      const wait = due === undefined ? undefined : Math.max(0, Math.ceil(due.deadline - sharedClock()));
       if (this.mailbox !== undefined) {
-        const event = this.mailbox(wait === undefined ? undefined : Math.ceil(wait));
-        if (event !== null && typeof event === "object" && "$console" in event) {
-          this.console.nudged();
-          continue;
-        }
-        if (event !== null && typeof event === "object" && "$watch" in event) {
-          const ready = this.routedEvent(event as { $watch: number; error?: unknown });
-          if (ready !== undefined) return ready;
-          continue;
-        }
-        if (event !== undefined) return this.delivered(event);
+        this.peek(wait);
         continue;
       }
-      const queued = this.queue.shift();
-      if (queued !== undefined) return this.delivered(queued);
-      if (due === undefined) return null;
-      sleepSync(Math.ceil(wait ?? 0));
+      if (wait === undefined) return null;
+      sleepSync(wait);
     }
   }
 
@@ -1072,7 +1123,7 @@ export class IsoStore implements HostStore {
       // fired, cancelled or unknown one, or a non-canonical id, is absent.
       const id = idOf(timer[1] ?? "");
       const armed = id === undefined ? undefined : this.timers.get(id);
-      return armed !== undefined && armed.deadline > performance.now() ? ARMED_TIMER : undefined;
+      return armed !== undefined && armed.deadline > sharedClock() ? ARMED_TIMER : undefined;
     }
     const watch = path.match(/^iso\/watches\/([^/]+)(?:\/(path|tag))?$/);
     if (watch !== null) {
@@ -1086,15 +1137,16 @@ export class IsoStore implements HostStore {
     if (cancelled !== null) {
       // As natively: false while the request is in flight, true once it
       // is answered and for a token no request holds. Only the canonical
-      // token names a request (`1`, never `01`).
-      const id = idOf(cancelled[1] ?? "");
+      // token names a request (`1`, never `01`); any u64 is a token. One
+      // past this host's safe integers names no request it minted.
+      const id = u64Of(cancelled[1] ?? "");
       if (id === undefined) {
         throw new StoreError(
           status.INVALID_ARGUMENT,
           `bad response token '${cancelled[1] ?? ""}'`,
         );
       }
-      return !this.inFlight.has(id);
+      return id > BigInt(Number.MAX_SAFE_INTEGER) || !this.inFlight.has(Number(id));
     }
     // Numeric arguments are arguments: a non-numeric one is malformed
     // regardless of state (the native surface's invalid_argument).

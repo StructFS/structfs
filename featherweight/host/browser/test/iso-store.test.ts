@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { sharedClock } from "../channel.ts";
 import { SeededSources } from "../determinism.ts";
 import { encodeComponent } from "../namecode.ts";
 import { IsoStore, sleepSync } from "../iso-store.ts";
@@ -247,11 +248,93 @@ test("a custom mailbox waits no longer than the next watch", () => {
   // The mailbox was asked to wait unless the watch was already due when
   // the read came (a machine stalled past its 100 ms).
   assert.ok(timeouts.length >= 1 || performance.now() - armed >= 100, "the mailbox was never waited on");
-  // With nothing armed the mailbox parks without a timeout.
+  // With nothing armed the mailbox is looked at without parking, then
+  // parks without a timeout.
   request = { op: "read" };
   timeouts.length = 0;
   assert.deepEqual(iso.read("iso/server/requests"), { op: "read" });
-  assert.deepEqual(timeouts, [undefined]);
+  assert.deepEqual(timeouts, [0]);
+  const waits: (number | undefined)[] = [];
+  const parked = new IsoStore({
+    mailbox: (timeoutMs) => {
+      waits.push(timeoutMs);
+      return waits.length === 2 ? { op: "read" } : undefined;
+    },
+  });
+  assert.deepEqual(parked.read("iso/server/requests"), { op: "read" });
+  assert.deepEqual(waits, [0, undefined]);
+});
+
+// Mailbox order (spec 09), as natively: an event is delivered after what
+// fell due before it was sent, and before what fell due after.
+
+/// A custom mailbox over `events`, each sent at its `at` on the shared
+/// clock; a parked take with nothing left waits out its timeout.
+const stampedMailbox = (events: { event: unknown; at: number }[]) => {
+  let sentAt: number | undefined;
+  return {
+    mailbox: (timeoutMs?: number) => {
+      const next = events.shift();
+      if (next === undefined) {
+        if (timeoutMs !== undefined) sleepSync(timeoutMs);
+        return undefined;
+      }
+      sentAt = next.at;
+      return next.event;
+    },
+    mailboxSentAt: () => sentAt,
+  };
+};
+
+test("a request sent before a timer's deadline is delivered first", () => {
+  const events: { event: unknown; at: number }[] = [];
+  const iso = new IsoStore(stampedMailbox(events));
+  iso.write("iso/timers", { ms: 20, tag: "t" });
+  events.push({ event: { op: "read", path: "a" }, at: sharedClock() });
+  sleepSync(40);
+  assert.deepEqual(iso.read("iso/server/requests"), { op: "read", path: "a" });
+  assert.deepEqual(iso.read("iso/server/requests"), { op: "timer", tag: "t" });
+  // One sent after the deadline comes after the timer; a drain keeps the
+  // same order.
+  iso.write("iso/timers", { ms: 0, tag: "u" });
+  iso.write("iso/watches", { path: "iso/time/after/0", tag: "w" });
+  sleepSync(5);
+  events.push({ event: { op: "read", path: "b" }, at: sharedClock() });
+  assert.deepEqual(iso.read("iso/server/requests/pending"), [
+    { op: "timer", tag: "u" },
+    { op: "ready", path: "iso/time/after/0", tag: "w" },
+    { op: "read", path: "b" },
+  ]);
+});
+
+test("after the shutdown nothing fires and every read answers null", () => {
+  const events: { event: unknown; at: number }[] = [];
+  const iso = new IsoStore(stampedMailbox(events));
+  iso.write("iso/timers", { ms: 0, tag: "before" });
+  sleepSync(5);
+  iso.write("iso/timers", { ms: 20, tag: "after" });
+  iso.write("iso/watches", { path: "iso/time/after/20", tag: "after" });
+  events.push({ event: null, at: sharedClock() });
+  sleepSync(40);
+  // Due before the shutdown was sent: delivered (it was queued first).
+  assert.deepEqual(iso.read("iso/server/requests/pending"), [{ op: "timer", tag: "before" }]);
+  assert.equal(iso.read("iso/server/requests"), null);
+  // Due after it: dropped; later reads do not park.
+  const start = performance.now();
+  assert.equal(iso.read("iso/server/requests"), null);
+  assert.deepEqual(iso.read("iso/server/requests/pending"), []);
+  assert.ok(performance.now() - start < 15, "a read after the shutdown parked");
+  assert.deepEqual(iso.read("iso/timers"), {});
+});
+
+test("server/cancelled takes any u64 token, as natively", () => {
+  const iso = new IsoStore();
+  assert.equal(iso.read("iso/server/cancelled/18446744073709551615"), true);
+  assert.equal(iso.read("iso/server/cancelled/1000000000000000"), true);
+  assert.throws(
+    () => iso.read("iso/server/cancelled/18446744073709551616"),
+    refused(status.INVALID_ARGUMENT, "bad response token '18446744073709551616'"),
+  );
 });
 
 test("watch refusals match the native surface", () => {
@@ -452,6 +535,43 @@ test("a seek re-arms the prefix's timers and watches, ids continuing past it", (
   simulated.rearm(arms);
   assert.deepEqual(simulated.read("iso/timers"), {});
   assert.equal(logged.length, 1);
+});
+
+test("a cancel after its timer fell due withdraws the event, as natively", () => {
+  // Cancel wins exactly, so a seek's reduction (which drops the timer at
+  // the cancel) does not credit its event to a same-tagged sibling.
+  const iso = new IsoStore();
+  const arms = new PrefixArms();
+  for (const ms of [10, 60000]) {
+    const written = iso.write("iso/timers", { ms, tag: "t" });
+    arms.observe({ op: "write", path: "iso/timers", data: { ms, tag: "t" }, written });
+  }
+  const watch = iso.write("iso/watches", { path: "iso/time/after/10", tag: "w" });
+  sleepSync(30);
+  assert.deepEqual(iso.read("iso/timers"), { "1": "armed: write Null to cancel" });
+  for (const path of ["iso/timers/0", watch]) {
+    const written = iso.write(path, null);
+    arms.observe({ op: "write", path, data: null, written });
+  }
+  const pending = iso.read("iso/server/requests/pending");
+  assert.deepEqual(pending, []);
+  arms.observe({ op: "read", path: "iso/server/requests/pending", found: pending as never });
+  assert.deepEqual([...arms.timers], [[1, { ms: 60000n, tag: "t" }]]);
+});
+
+test("a timer span past u64::MAX is refused", () => {
+  const iso = new IsoStore();
+  assert.throws(
+    () => iso.write("iso/timers", { ms: 2n ** 64n }),
+    refused(status.INVALID_ARGUMENT, "timers: missing ms"),
+  );
+  assert.throws(
+    () => iso.write("iso/timers", { ms: new RawJson("18446744073709551616") }),
+    refused(status.INVALID_ARGUMENT, "timers: missing ms"),
+  );
+  const arms = new PrefixArms();
+  arms.observe({ op: "write", path: "iso/timers", data: { ms: 2n ** 64n }, written: "iso/timers/0" });
+  assert.equal(arms.timers.size, 0);
 });
 
 test("a fired timer is the shortest of its tag", () => {

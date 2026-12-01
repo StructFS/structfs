@@ -21,7 +21,7 @@ use structfs_core_store::{
     path, DetachedReader, DetachedWriter, Error, Path, PathComponent, Record, Value,
 };
 
-use crate::block::{BlockCell, BlockEvent};
+use crate::block::{BlockCell, BlockEvent, EventOrigin};
 use crate::console::{Console, ConsoleOutput, TtyMode, CONSOLE_BUFFER, MAX_CONSOLE_READ};
 use crate::meta::{Described, Descriptor, MetaLens};
 use crate::spawn::ProcStore;
@@ -125,7 +125,10 @@ pub struct IsoSurface {
     args: Arc<Vec<String>>,
     proc: Option<ProcStore>,
     handle: tokio::runtime::Handle,
-    timers: Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>,
+    /// Pending timers by id: a timer leaves the table as it posts its
+    /// event (both under the table's lock), so a cancel either finds it
+    /// pending or withdraws its queued event.
+    timers: Arc<Mutex<HashMap<u64, tokio::task::JoinHandle<()>>>>,
     next_timer: AtomicU64,
     watches: Arc<Mutex<BTreeMap<u64, ArmedWatch>>>,
     next_watch: AtomicU64,
@@ -151,7 +154,7 @@ impl Drop for IsoSurface {
         }
         for (_, task) in self
             .timers
-            .get_mut()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .drain()
         {
@@ -322,20 +325,23 @@ async fn run_watch(
         // Immediate shutdown: the watch ends unfired.
         _ = cell.cancel.cancelled() => None,
     };
-    // One-shot: the id is gone before the event exists (or before the
-    // reservation is refunded, unfired). A cancel that removed it first
-    // wins, and nothing is delivered.
-    let armed = watches
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&id)
-        .is_some();
+    // One-shot: the id leaves the table as the event is posted, both
+    // under the table's lock (or before the reservation is refunded,
+    // unfired). A cancel that removed it first wins, and nothing is
+    // delivered; one that comes after withdraws the queued event.
+    let mut table = watches.lock().unwrap_or_else(|e| e.into_inner());
+    let armed = table.remove(&id).is_some();
     let Some(outcome) = outcome.filter(|_| armed) else {
         return;
     };
     let error = outcome.err().map(|error| error_map(&error));
     // Fails only when the block has stopped, and then nobody is reading.
-    let _ = cell.deliver_event(BlockEvent::Ready { tag, path, error }, charge);
+    let _ = cell.deliver_event_from(
+        BlockEvent::Ready { tag, path, error },
+        charge,
+        Some(EventOrigin::Watch(id)),
+    );
+    drop(table);
 }
 
 const SECTIONS: [(&str, &str); 13] = [
@@ -553,7 +559,7 @@ impl IsoSurface {
             args: config.args,
             proc: config.proc,
             handle: config.handle,
-            timers: Mutex::new(HashMap::new()),
+            timers: Arc::new(Mutex::new(HashMap::new())),
             next_timer: AtomicU64::new(0),
             watches: Arc::default(),
             next_watch: AtomicU64::new(0),
@@ -1118,17 +1124,28 @@ impl IsoSurface {
     }
 
     /// Arm timer `id`: deliver `tag` after `ms` on its reservation `charge`.
+    /// The table is held across the spawn, so a timer that fires at once
+    /// finds itself pending; it leaves the table as it posts its event.
     fn start_timer(&self, id: u64, ms: u64, tag: Value, charge: crate::admission::CallCharge) {
         let cell = self.cell.clone();
+        let table = self.timers.clone();
+        let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         let task = self.handle.spawn(async move {
             tokio::select! {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(ms)) => {
-                    let _ = cell.deliver_event(BlockEvent::Timer { tag }, charge);
+                    let mut timers = table.lock().unwrap_or_else(|e| e.into_inner());
+                    // A cancel that came first wins: nothing is posted.
+                    if timers.remove(&id).is_some() {
+                        let _ = cell.deliver_event_from(
+                            BlockEvent::Timer { tag },
+                            charge,
+                            Some(EventOrigin::Timer(id)),
+                        );
+                    }
                 }
                 _ = cell.cancel.cancelled() => {}
             }
         });
-        let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         timers.retain(|_, task| !task.is_finished());
         timers.insert(id, task);
     }
@@ -1186,13 +1203,14 @@ impl IsoSurface {
                 Ok(target) => self.start_watch(id, at, tag, target, charge),
                 Err(error) => {
                     let error = Some(error_map(&error));
-                    let _ = self.cell.deliver_event(
+                    let _ = self.cell.deliver_event_from(
                         BlockEvent::Ready {
                             tag,
                             path: at,
                             error,
                         },
                         charge,
+                        Some(EventOrigin::Watch(id)),
                     );
                 }
             }
@@ -1784,39 +1802,42 @@ impl IsoSurface {
                 Ok(path!("timers").join(&Path::from_components(vec![id.to_string()])))
             }
             ["timers", id] => {
-                // Null-write cancels a pending timer (idempotent).
+                // Null-write cancels a timer (idempotent). Cancel wins: a
+                // pending timer never fires, and one that fired but whose
+                // event the block has not read is withdrawn — so an
+                // acknowledged cancel means no event will come.
                 if !value.is_null() {
                     return Err(Error::invalid_argument("timers accept only Null (cancel)"));
                 }
                 // Only the canonical spelling names a timer: `timers/01`
                 // is no timer, so it cancels nothing.
                 if let Some(id) = structfs_core_store::PathComponent::id_of(id) {
-                    if let Some(task) = self
-                        .timers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id)
-                    {
-                        task.abort();
+                    let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+                    match timers.remove(&id) {
+                        Some(task) => task.abort(),
+                        None => {
+                            self.cell.withdraw(EventOrigin::Timer(id));
+                        }
                     }
                 }
                 Ok(path.clone())
             }
             ["watches"] => self.arm_watch(value).await,
             ["watches", id] => {
-                // Null-write cancels an armed watch (idempotent) and
-                // refunds its reservation; a fired watch is already gone.
+                // Null-write cancels a watch (idempotent) and refunds its
+                // reservation. Cancel wins: an armed watch never fires,
+                // and one that fired but whose event the block has not
+                // read is withdrawn.
                 if !value.is_null() {
                     return Err(Error::invalid_argument("watches accept only Null (cancel)"));
                 }
                 if let Some(id) = structfs_core_store::PathComponent::id_of(id) {
-                    let removed = self
-                        .watches
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&id);
-                    if let Some(watch) = removed {
-                        watch.task.abort();
+                    let mut watches = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+                    match watches.remove(&id) {
+                        Some(watch) => watch.task.abort(),
+                        None => {
+                            self.cell.withdraw(EventOrigin::Watch(id));
+                        }
                     }
                 }
                 Ok(path.clone())
@@ -2085,7 +2106,7 @@ mod tests {
         assert!(cell.try_begin_start());
         cell.mark_running();
         let iso = IsoSurface::new(IsoConfig {
-            cell,
+            cell: cell.clone(),
             log: Arc::new(StderrLog),
             stdio: Arc::new(NullStdio),
             env: Arc::new(BTreeMap::new()),
@@ -2099,7 +2120,30 @@ mod tests {
             execution: None,
         });
         let mut rendered = Vec::new();
+        // The callers of requests the op list sends (kept, so each stays
+        // in flight until answered).
+        let mut callers = Vec::new();
         for op in &ops {
+            // Set-up, not lines: a request sent to the block, or a wait.
+            match op["op"].as_str().unwrap() {
+                "enqueue" => {
+                    let data = structfs_serde_store::MultiCodec::standard()
+                        .decode(
+                            &bytes::Bytes::from(op["data"].as_str().unwrap().to_string()),
+                            &structfs_core_store::Format::JSON,
+                        )
+                        .unwrap();
+                    let at = Path::parse(op["path"].as_str().unwrap()).unwrap();
+                    callers.push(Box::pin(cell.enqueue("read", at, data)));
+                    continue;
+                }
+                "sleep" => {
+                    let ms = op["path"].as_str().unwrap().parse().unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    continue;
+                }
+                _ => {}
+            }
             let at = Path::parse(op["path"].as_str().unwrap()).unwrap();
             let rel = at.strip_prefix(&path!("iso")).expect("an iso path");
             let (answer, wrote) = match op["op"].as_str().unwrap() {
@@ -2154,6 +2198,7 @@ mod tests {
         }
         assert_eq!(rendered, expected);
         assert!(ops.len() >= 40, "the fixture covers the whole surface");
+        drop(callers);
     }
 
     #[tokio::test]
@@ -2962,6 +3007,62 @@ mod tests {
                 .await
                 .unwrap(),
             path!("timers/3")
+        );
+    }
+
+    /// Cancel wins exactly: cancelling a timer (or watch) after it fired
+    /// withdraws its queued event, so no event comes — and a seek's prefix
+    /// reduction, which drops the timer at the cancel, does not credit
+    /// that event to a sibling with the same tag, which stays armed.
+    #[tokio::test]
+    async fn a_cancel_after_its_timer_fired_withdraws_the_event() {
+        let (cell, iso) = surface();
+        let mut arms = PrefixArms::default();
+        for ms in [10, 60000] {
+            let at = iso.write(&path!("timers"), timer(ms, "t")).await.unwrap();
+            arms.observe_write(
+                &path!("iso/timers"),
+                &Record::parsed(timer(ms, "t")),
+                &Ok(path!("iso").join(&at)),
+            );
+        }
+        let watch_at = iso
+            .write(&path!("watches"), watch("iso/time/after/10", "w"))
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        // Timer 0 and the watch fired: their events are queued, and they
+        // are no longer listed.
+        assert_eq!(
+            read_value(&iso, &path!("timers")).await,
+            Some(Value::Map(BTreeMap::from([(
+                "1".to_string(),
+                Value::from(ARMED_TIMER)
+            )])))
+        );
+        assert_eq!(cell.events.usage().calls, 3);
+        for at in [path!("timers/0"), watch_at] {
+            let answer = iso.write(&at, Value::Null).await;
+            arms.observe_write(
+                &path!("iso").join(&at),
+                &Record::parsed(Value::Null),
+                &answer.map(|wrote| path!("iso").join(&wrote)),
+            );
+        }
+        // Withdrawn, their reservations refunded: no event comes.
+        let pending = read_value(&iso, &path!("server/requests/pending"))
+            .await
+            .unwrap();
+        assert_eq!(pending, Value::Array(Vec::new()));
+        assert_eq!(cell.events.usage().calls, 1);
+        arms.observe_read(
+            &path!("iso/server/requests/pending"),
+            &Ok(Some(Record::parsed(pending))),
+        );
+        // The seek re-arms the sibling: nothing was credited to it.
+        assert_eq!(
+            arms.timers.into_iter().collect::<Vec<_>>(),
+            [(1, (60000, Value::from("t")))]
         );
     }
 

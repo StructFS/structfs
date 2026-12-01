@@ -128,6 +128,9 @@ onMessage(async (init) => {
         if (value !== undefined) post({ type: "taken" });
         return value;
       },
+      // When the page sent it: a timer that fell due before then is
+      // delivered first, as natively.
+      mailboxSentAt: () => channel.sentAt(),
       onResponse: (id, value) => post({ type: "response", id, value }),
       onStdio: (stream, text) => post({ type: "stdio", stream, text }),
       onLog: (level, value) => post({ type: "log", level, value }),

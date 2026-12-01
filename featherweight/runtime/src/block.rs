@@ -24,6 +24,7 @@ mod mailbox;
 mod view;
 
 pub(crate) use mailbox::BlockEvent;
+pub(crate) use mailbox::EventOrigin;
 #[cfg(test)]
 pub(crate) use mailbox::ServerRequest;
 pub use view::BlockView;

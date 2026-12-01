@@ -303,6 +303,24 @@ marks changes that need caller edits or change observable behaviour.
   non-canonical id; its `meta` descriptor says readable. It read absent
   while the listing named it, which broke read consistency. Both hosts'
   read-consistency walks now cover `timers`.
+- featherweight-runtime and browser host: cancel wins exactly. Cancelling
+  a timer or watch after it fired, while its event is still queued,
+  withdraws the event and refunds its reservation; the event used to be
+  delivered anyway. A seek's prefix reduction drops a timer at its
+  cancel and credits a fired event to the shortest same-tagged timer.
+  With the old behaviour it credited the cancelled timer's event to a
+  pending sibling and lost that sibling on re-arm.
+- browser host: mailbox order and shutdown match native. The page stamps
+  each event it sends (`channel.ts`, on a clock both threads share). A
+  timer or timed watch that fell due before an event was sent is
+  delivered ahead of it, and one that fell due after comes after it; it
+  used to jump ahead of everything waiting. Once the shutdown is
+  delivered, nothing armed fires and every later read answers null at
+  once. Before, timers due after it were delivered and reads parked.
+  `server/cancelled/{token}` takes any u64 token, as natively (it
+  refused 10^15 and above), and a timer span past u64::MAX is refused.
+  The iso parity op list gains request and sleep set-up ops covering
+  this order.
 - browser host: mailbox timers (`iso/timers`) are served as natively. A
   `{ms, tag}` write arms one and answers `iso/timers/{id}`, and it fires
   `{"op": "timer", tag}` into the mailbox after `ms`. `iso/timers` lists

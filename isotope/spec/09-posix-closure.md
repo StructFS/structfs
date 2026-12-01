@@ -288,7 +288,8 @@ terminal raw and reads bytes as typed.
 /iso/timers             # Write {"ms": N, "tag": "..."} -> timers/{id};
                         #   a {"op":"timer","tag":...} event is delivered
                         #   to the mailbox at expiry. Write Null to the
-                        #   returned path to cancel. Read: the pending
+                        #   returned path to cancel (an unread event is
+                        #   withdrawn: see Watches). Read: the pending
                         #   ids, each "armed: write Null to cancel" —
                         #   which `timers/{id}` reads too while pending.
 ```
@@ -376,9 +377,14 @@ direct read, so a watch carries exactly the authority a read would.
   exhausted budget refuses the arm with `unavailable` (`Overloaded`); an
   armed watch's delivery never fails or drops for lack of room.
 - **Cancellation.** `write watches/{id} null` cancels (idempotent) and
-  refunds the reservation; a cancel that races a firing watch may find
-  its event already delivered. Shutdown cancels every watch, and all of
-  a Block's watches end with its run, as timers do.
+  refunds the reservation. Cancel wins until the Block reads the event:
+  an armed watch never fires, and one that has fired but whose event is
+  still queued has the event withdrawn. An acknowledged cancel therefore
+  means no event will come; only an event the Block has already read
+  cannot be taken back. A seek's prefix reduction (spec 12) relies on
+  this. Timers cancel the same way. Shutdown cancels every watch: nothing
+  is delivered once shutdown is requested, and all of a Block's watches
+  end with its run, as timers do.
 - **Determinism.** The delivered event is a mailbox input, recorded like
   any other (spec 12). The background read is not separately recorded —
   its result is the event — so under replay watches fire from the
