@@ -88,7 +88,7 @@
 //!
 //! | Error | When |
 //! | --- | --- |
-//! | `InvalidArgument` | malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; a datagram over [`MAX_DATAGRAM`] |
+//! | `InvalidArgument` | malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; a datagram over [`MAX_DATAGRAM`]; a read of a path outside the profile ([`unserved`]) |
 //! | `Conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection, or a lost handle; overwriting a live handle |
 //! | `PermissionDenied` | refused by policy; writing a read-only path |
 //! | `ResourceLimit` | a handle, connecting, accepted, lookup or buffer budget ([`Limits`]) is exhausted |
@@ -126,6 +126,17 @@
 //!   runtime records by it. `template` lets a runtime cache one
 //!   descriptor for every id. The `ready` paths are watchable because they
 //!   say so (`blocking`, not `consuming`), not because of their name.
+//!   Every provider describes every template, the same way.
+//! - **Absent only where served.** Absent ("nothing yet") is an answer only
+//!   on a path the profile serves. A read no template shapes — below the
+//!   root, `tcp`, `udp`, a handle collection or a connection's `options`,
+//!   beneath a parking or consuming path (`tcp/ready/wait/100`), or part
+//!   of a template (`tcp/conns/3/rx`) — is `InvalidArgument`
+//!   ([`unserved`]), on every provider, so a guest that misspells a
+//!   `ready` path learns so instead of reading "nothing ready" forever.
+//!   Beneath any other node a read navigates the node's value
+//!   (`tcp/ready/conns/3`, `tcp/conns/3/state`). A client checks a path
+//!   against `meta` before it waits on it.
 //! - **Listener nodes carry `state`** (`listening`, or `lost` — produced only
 //!   by [`Resume`], for a listener or socket that could not be re-bound
 //!   after a seek). `published` is a boolean: whether the listener is
@@ -383,7 +394,7 @@ pub use observe::{Observation, Observe, Observer, WeakObservation};
 pub use policy::Policy;
 pub use resume::Resume;
 pub use schema::{
-    is_local_host, parse_ip, read_meta, template_of, AddressClass, BindRequest, Class,
+    is_local_host, parse_ip, read_meta, template_of, unserved, AddressClass, BindRequest, Class,
     ConnectRequest, Endpoint, ListenRequest, SendRequest, Template, MAX_DATAGRAM, MAX_LINGER,
     MAX_SOCKET_BUFFER, OPTIONS, TEMPLATES,
 };

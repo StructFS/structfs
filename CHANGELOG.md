@@ -4,6 +4,27 @@
 
 ### Changed
 
+#### net: reads outside the profile are refused
+
+- **Breaking — a read of a path the `structfs.network` profile does not
+  serve is `InvalidArgument`, not absent**, on every provider
+  (`MemoryNetwork`, `Switch` endpoints, `Edge`, `Policy`, `Union`,
+  `Resume`) and the browser host's ports. A guest that read
+  `tcp/ready/wait/{ms}` (not a template) got absent from every provider,
+  read it as "nothing ready", and spun. Refused now: a path below the
+  root, `tcp`, `udp`, a handle collection or a connection's `options`
+  that no template shapes; anything beneath a parking or consuming path
+  (`tcp/ready/wait/100`, `tcp/listeners/3/accept/x`,
+  `udp/sockets/3/recv/from`); and a path that starts a template without
+  completing it (`tcp/conns/3/rx`, `tcp/conns/3/ready`). Absent stays the
+  answer on served paths, beneath any other node (`tcp/ready/conns/9`,
+  `tcp/conns/3/nope`) and for unknown or non-canonical ids.
+  `structfs_net::unserved` is the rule. `conformance::check_network` now
+  certifies self-description too (`check_self_description`): `meta`
+  describes every template of `TEMPLATES` exactly as the profile does, by
+  key and by concrete path, and reads outside the profile are refused.
+  Spec 15 states the rule and points clients to `meta` before they wait.
+
 #### core-store
 
 - **Breaking — `Cascade` is an overlay mount.** `Cascade<A, B>` (a writable

@@ -19,8 +19,9 @@ use crate::fabric::{EphemeralPorts, PortLease};
 use crate::observe::{Observation, Observe, WeakObservation};
 use crate::schema::{
     action_read, bytes_of, check_option, count, handle_of, is_local_host, map, merge_policy,
-    parse_ip, policy_write, ready_is_empty, ready_value, resolved, template_of, AddressClass,
-    BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready, SendRequest, WILDCARD,
+    parse_ip, policy_write, ready_is_empty, ready_value, resolved, template_of, unserved,
+    AddressClass, BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready,
+    SendRequest, WILDCARD,
 };
 use crate::util::{any, first, poll_once, yield_now, Held, Pinned};
 
@@ -2272,6 +2273,9 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
     // ── Reads and writes ────────────────────────────────────────────
 
     async fn read(&self, path: Path) -> Result<Option<Value>, Error> {
+        if let Some(refused) = unserved(&path) {
+            return Err(refused);
+        }
         let parts: Vec<&str> = path.iter().collect();
         match parts.as_slice() {
             // The guest's own view of its policy, with the inner

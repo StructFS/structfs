@@ -159,7 +159,8 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   combinators `Policy<N>` (authority as a serde `PolicyConfig`; resolves
   names itself and checks the address found), `Union<A, B>` and
   `Resume<N>` (seek handoff); `conformance::check_network` certifies
-  them. Every provider serves the guest's effective policy read-only at
+  them, `meta` describing every template included. A read no template
+  covers is `InvalidArgument` (`unserved`), never absent. Every provider serves the guest's effective policy read-only at
   `policy`; the host's `Observer` (class `observation`) reads live handles
   and byte counters, never in a guest namespace. The browser host ports
   `Switch`/`MemoryNetwork`/`Resume` to TS (`featherweight/host/browser/net-store.ts`,

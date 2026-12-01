@@ -43,8 +43,8 @@ use structfs_core_store::{
 
 use crate::observe::{Observation, Observe, WeakObservation};
 use crate::schema::{
-    action_read, count, default_options, handle_of, map, ready_is_empty, ready_value, BindRequest,
-    ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready,
+    action_read, count, default_options, handle_of, map, ready_is_empty, ready_value, unserved,
+    BindRequest, ConnectRequest, Endpoint, Kind, Lens, ListenRequest, Ready,
 };
 use crate::util::Held;
 
@@ -574,6 +574,9 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
     }
 
     async fn read(self, path: Path) -> Result<Option<Value>, Error> {
+        if let Some(refused) = unserved(&path) {
+            return Err(refused);
+        }
         if let Some((lens, rest)) = Lens::of(&path) {
             if Lens::is_wait(&rest) {
                 return self.wait(lens).await;

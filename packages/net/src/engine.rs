@@ -12,8 +12,8 @@ use crate::cells::{Conn, Interest, Listener, Mark, ReadySet, Sink, Socket};
 use crate::observe::{Counts, Observation};
 use crate::schema::{
     action_read, bytes_of, check_option, handle_of, links_policy, policy_write, read_static,
-    ready_is_empty, ready_value, resolved, template_of, BindRequest, ConnectRequest, Kind, Lens,
-    ListenRequest, Ready, SendRequest,
+    ready_is_empty, ready_value, resolved, template_of, unserved, BindRequest, ConnectRequest,
+    Kind, Lens, ListenRequest, Ready, SendRequest,
 };
 
 /// Bounds on one provider view: handle budgets (exhausted: `ResourceLimit`)
@@ -669,6 +669,9 @@ impl Engine {
     /// Serve a read. Parks only beneath `ready`, and then without holding
     /// the engine: a dropped provider closes its handles, failing the park.
     pub async fn read(self: Arc<Self>, path: Path) -> Result<Option<Value>, Error> {
+        if let Some(refused) = unserved(&path) {
+            return Err(refused);
+        }
         if let Some(value) = read_static(&path) {
             return Ok(value);
         }
@@ -1480,12 +1483,23 @@ mod tests {
             Some(Value::from("null"))
         );
         // Beneath a lens, what it does not list is absent.
-        for absent in ["tcp/ready/nope", "udp/ready/sockets/9", "tcp/ready/wait/x"] {
+        for absent in ["tcp/ready/nope", "udp/ready/sockets/9"] {
             let read = net
                 .read_detached(&Path::parse(absent).unwrap())
                 .await
                 .unwrap();
             assert!(read.is_none(), "{absent}");
+        }
+        // Beneath a parking path nothing is served: refused, never absent
+        // (which a waiting guest would read as "nothing ready" forever).
+        for refused in ["tcp/ready/wait/x", "tcp/ready/wait/100", "nope", "tcp/nope"] {
+            assert!(
+                matches!(
+                    net.read_detached(&Path::parse(refused).unwrap()).await,
+                    Err(Error::InvalidArgument { .. })
+                ),
+                "{refused}"
+            );
         }
         // Unknown handles read as absent beneath their collections.
         for absent in [

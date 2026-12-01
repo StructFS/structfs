@@ -522,6 +522,59 @@ const matches = (template: NetTemplate, parts: readonly string[]): boolean => {
 export const templateOf = (parts: readonly string[]): NetTemplate | undefined =>
   TEMPLATES.find((t) => matches(t, parts));
 
+/// The nodes whose children are exactly the templates beneath them, as
+/// schema.rs's `CLOSED` (the root is one too).
+const CLOSED: readonly string[] = [
+  "tcp",
+  "udp",
+  "tcp/listeners",
+  "tcp/conns",
+  "udp/sockets",
+  "tcp/conns/{id}/options",
+];
+
+/// Whether a component has a template component's shape (`shapes`).
+const shapes = (template: string, part: string): boolean => {
+  switch (template) {
+    case "{id}":
+    case "{max}":
+    case "{name}":
+      return true;
+    case "{key}":
+      return OPTIONS.some(([key]) => key === part);
+    default:
+      return template === part;
+  }
+};
+
+/// Whether `parts` are a whole template's shape, or a prefix of one.
+const shaped = (template: NetTemplate, parts: readonly string[], whole: boolean): boolean => {
+  const t = template.path.split("/");
+  const fits = whole ? t.length === parts.length : t.length > parts.length;
+  return fits && parts.every((p, i) => shapes(t[i] ?? "", p));
+};
+
+/// The refusal of a read of a path the profile does not serve
+/// (`unserved`): `InvalidArgument`, never absent — absent reads as
+/// "nothing yet", so a guest waiting on a misspelled `ready` path would
+/// spin. Below a closed node, beneath a parking or consuming path, or part
+/// of a template; beneath any other node a read navigates its value.
+export function unserved(parts: readonly string[]): StoreError | undefined {
+  if (parts.length === 0 || TEMPLATES.some((t) => shaped(t, parts, true))) return undefined;
+  const refuse = invalid(`'${parts.join("/")}' is not a path of structfs.network (meta describes every path)`);
+  for (let k = parts.length - 1; k >= 0; k -= 1) {
+    const above = parts.slice(0, k);
+    const template = TEMPLATES.find((t) => shaped(t, above, true));
+    if (k > 0 && template === undefined) continue;
+    if (template === undefined) return refuse;
+    const leaf = template.blocking || template.consuming;
+    const closed = CLOSED.includes(template.path);
+    const startsOne = TEMPLATES.some((t) => shaped(t, parts.slice(0, k + 1), false));
+    return leaf || closed || startsOne ? refuse : undefined;
+  }
+  return refuse;
+}
+
 /// A template's descriptor (`Template::descriptor`).
 export function descriptor(template: NetTemplate): Map_ {
   const node: [string, StoreValue][] = [
@@ -1600,6 +1653,8 @@ export class Engine {
   /// would park.
   now(path: string): Now {
     const parts = split(path);
+    const refused = unserved(parts);
+    if (refused !== undefined) throw refused;
     const served = readStatic(parts);
     if (served !== undefined) return { value: served.value };
     const rest = (n: number): string[] => parts.slice(n);

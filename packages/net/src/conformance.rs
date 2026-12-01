@@ -15,6 +15,10 @@
 //! - the skeleton, `docs` and `meta` (every descriptor well-formed; action
 //!   paths read as their descriptor; `ready` paths blocking and not
 //!   consuming; `accept`, `rx`, `recv` consuming and not blocking);
+//! - self-description ([`check_self_description`]): `meta` describes every
+//!   template of [`TEMPLATES`] exactly as the profile does, by key and by
+//!   concrete path, and a read of a path outside the profile is
+//!   `InvalidArgument` rather than absent;
 //! - store conventions: listings are maps of canonical decimal id →
 //!   Reference, a null write closes a handle and is a no-op on an unknown
 //!   one, a live handle is not overwritten, a non-canonical id names
@@ -374,6 +378,94 @@ pub async fn check_skeleton<S: DetachedStore + Clone>(store: &S) {
             read(&mut s, action).await,
             read(&mut s, &format!("meta/{action}")).await,
             "{action} must read as its descriptor"
+        );
+    }
+    check_self_description(&mut s).await;
+}
+
+/// A concrete path of `template`: `{id}` 0, `{max}` 1, `{name}` a host
+/// name, `{key}` an option.
+fn instance(template: &str) -> String {
+    template
+        .replace("{id}", "0")
+        .replace("{max}", "1")
+        .replace("{name}", "example")
+        .replace("{key}", "nodelay")
+}
+
+/// Self-description: `meta` describes every template of the profile
+/// exactly as the profile does (its `blocking`, `consuming` and `class`
+/// above all, so a client can check a path before it waits on it), by
+/// template key and by concrete path; a read of a path no template covers
+/// is `InvalidArgument`, never absent (absent reads as "nothing yet", and a
+/// client waiting on a misspelled `ready` path would spin); and absent
+/// stays the answer on served paths.
+pub async fn check_self_description<S: DetachedStore>(s: &mut S) {
+    let Some(Value::Map(meta)) = read(s, "meta").await else {
+        panic!("meta must read as a map")
+    };
+    for template in TEMPLATES {
+        let want = template.descriptor();
+        assert_eq!(
+            meta.get(template.path),
+            Some(&want),
+            "meta must describe {} as the profile does",
+            template.path
+        );
+        let key = PathComponent::encode(template.path);
+        assert_eq!(
+            read(s, &format!("meta/{key}")).await.as_ref(),
+            Some(&want),
+            "meta/{key} must read {}'s descriptor",
+            template.path
+        );
+        let concrete = instance(template.path);
+        assert_eq!(
+            read(s, &format!("meta/{concrete}")).await.as_ref(),
+            Some(&want),
+            "meta/{concrete} must read {}'s descriptor",
+            template.path
+        );
+    }
+    for outside in [
+        "nope",
+        "tcp/nope",
+        "udp/nope",
+        "tcp/wait",
+        "tcp/ready/wait/100",
+        "udp/ready/wait/100",
+        "tcp/conns/0/rx",
+        "tcp/conns/0/ready",
+        "tcp/conns/0/ready/sideways",
+        "tcp/conns/0/ready/read/x",
+        "tcp/conns/0/rx/1/x",
+        "tcp/conns/0/options/nope",
+        "tcp/listeners/0/accept/x",
+        "tcp/listeners/0/ready/x",
+        "udp/sockets/0/recv/x",
+        "udp/sockets/0/ready",
+        "udp/sockets/0/ready/both",
+        "resolve/example/ready/x",
+    ] {
+        assert_err(
+            try_read(s, outside).await,
+            "InvalidArgument",
+            &format!("a read of {outside}, outside the profile,"),
+        );
+    }
+    for absent in [
+        "tcp/conns/4000000000",
+        "tcp/conns/4000000000/state",
+        "tcp/listeners/4000000000/accept",
+        "tcp/ready/conns/4000000000",
+        "tcp/ready/nope",
+        "docs/nope",
+        "meta/nope",
+    ] {
+        assert_eq!(
+            read(s, absent).await,
+            None,
+            "{absent} is served: absent, not refused"
         );
     }
 }
