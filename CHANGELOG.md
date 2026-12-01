@@ -47,6 +47,14 @@ marks changes that need caller edits or change observable behaviour.
   repeat-line identity: a repeat line holds them as `"stamp": {"first",
   "step"}` and is extended only while they fit, so expanded it is exactly
   the lines it replaced.
+- featherweight-runtime: the replay key (spec 16, *The replay key*). A
+  manifest may declare `replay_key` (a string of at most 256 bytes, any
+  Block); a recording then opens with a `{"op": "compat", "replay_key"}`
+  record (not an operation; `transcript::is_compat_record`), and a replay
+  or seek whose transcript's key differs from the artifact's — a key on
+  one side only included — fails before the Block starts with the new
+  `RuntimeError::ReplayKeyMismatch` ("conflict: replay key mismatch:
+  recorded `<a>`, artifact declares `<b>`"), answering no operation.
 
 ### Added
 

@@ -183,6 +183,18 @@ pub fn is_class_record(line: &Value) -> bool {
 /// operation it stands for has the repeat line's index.
 pub(crate) const REPEAT_RECORD: &str = "repeat";
 
+/// The `op` of a compat record (spec 16, *The replay key*): `{"op":
+/// "compat", "replay_key": <key>}`, a transcript's first line when the
+/// recorded artifact's manifest declares a replay key. Not an operation:
+/// like a class record it has a line index and operation counts skip it.
+pub(crate) const COMPAT_RECORD: &str = "compat";
+
+/// Whether a transcript line (as [`read_log`] returns it) is a compat
+/// record.
+pub fn is_compat_record(line: &Value) -> bool {
+    matches!(line.get(&path!("op")), Some(Value::String(op)) if op == COMPAT_RECORD)
+}
+
 /// The `op` of a turn line (spec 16, *Turn lines*): `{"op": "turn",
 /// "budget": b, "woke": {...}}`, written before a turn-driven Block's turn
 /// runs. An operation: it counts in seek horizons and replay counts.
@@ -301,7 +313,7 @@ fn stamped_before(stamped: &[bool], j: u64) -> u64 {
 pub fn operations(lines: &[Value]) -> Result<Operations<'_>, Error> {
     let mut ops = 0u64;
     for (index, line) in (0u64..).zip(lines) {
-        if is_class_record(line) {
+        if is_class_record(line) || is_compat_record(line) {
             continue;
         }
         if is_repeat_record(line) {
@@ -372,7 +384,7 @@ impl Iterator for Operations<'_> {
             }
             self.run = None;
             let (index, line) = self.lines.next()?;
-            if is_class_record(line) {
+            if is_class_record(line) || is_compat_record(line) {
                 continue;
             }
             if is_repeat_record(line) {
@@ -974,6 +986,8 @@ pub(crate) enum BlockTranscript {
         /// The live stamp of the next operation, compared with the
         /// recorded one ([`Self::set_stamp`]).
         stamp: Option<u64>,
+        /// The replay key the transcript's compat record declares.
+        compat: Option<String>,
     },
     /// A seek that reached its horizon: the block runs live, the
     /// transcript inert.
@@ -1015,6 +1029,35 @@ impl BlockTranscript {
             }
             BlockTranscript::HandedOff => {}
         }
+    }
+
+    /// The replay key a replayed transcript's compat record declares.
+    pub(crate) fn replay_key(&self) -> Option<&str> {
+        match self {
+            BlockTranscript::Replaying { compat, .. } => compat.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Write the compat record (spec 16, *The replay key*): the first line
+    /// of a recording whose artifact declares `key`. Not an operation.
+    pub(crate) async fn record_compat(&mut self, key: &str) -> Result<(), Error> {
+        let BlockTranscript::Recording {
+            log,
+            lines,
+            encoder,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        let record = Value::Map(std::collections::BTreeMap::from([
+            ("op".to_string(), Value::from(COMPAT_RECORD)),
+            ("replay_key".to_string(), Value::from(key)),
+        ]));
+        append(log, encoder, record).await?;
+        *lines += 1;
+        Ok(())
     }
 
     fn current_stamp(&self) -> Option<u64> {
@@ -1293,8 +1336,21 @@ impl BlockTranscript {
         let mut operations = 0u64;
         // The latest operations, as repeat lines name them (expanded).
         let mut recent: VecDeque<Arc<Recorded>> = VecDeque::new();
+        let mut compat = None;
         for (index, item) in (0u64..).zip(items) {
-            if is_class_record(&item) {
+            if is_compat_record(&item) {
+                // Only a transcript's first line declares its replay key.
+                match item.get(&path!("replay_key")) {
+                    Some(Value::String(key)) if index == 0 => compat = Some(key.clone()),
+                    _ => {
+                        return Err(Error::store(
+                            "transcript",
+                            "replay",
+                            format!("malformed compat record at line {index}"),
+                        ))
+                    }
+                }
+            } else if is_class_record(&item) {
                 let pin = Pin::from_value(&item).ok_or_else(|| {
                     Error::store(
                         "transcript",
@@ -1347,6 +1403,7 @@ impl BlockTranscript {
             diverged: Arc::default(),
             shutting_down: false,
             stamp: None,
+            compat,
         })
     }
 
@@ -1905,6 +1962,7 @@ mod tests {
             diverged: Arc::default(),
             shutting_down: false,
             stamp: None,
+            compat: None,
         };
         let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.

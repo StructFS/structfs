@@ -62,6 +62,22 @@ pub enum RuntimeError {
     /// state, if any, may have broken invariants.
     #[error("host panic: {0}")]
     HostPanic(String),
+
+    /// A replay, seek or restore was refused before the Block started:
+    /// the transcript's replay key (spec 16, *The replay key*) and the
+    /// artifact's manifest disagree, a key on one side only included. A
+    /// `conflict` in the error taxonomy.
+    #[error(
+        "conflict: replay key mismatch: recorded `{}`, artifact declares `{}`",
+        .recorded.as_deref().unwrap_or("none"),
+        .declared.as_deref().unwrap_or("none")
+    )]
+    ReplayKeyMismatch {
+        /// The key the transcript (or checkpoint) carries.
+        recorded: Option<String>,
+        /// The key the artifact's manifest declares.
+        declared: Option<String>,
+    },
 }
 
 impl RuntimeError {

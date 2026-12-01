@@ -268,7 +268,7 @@ async fn drive(
         ))
         .to_string());
     }
-    let transcript = match transcript {
+    let mut transcript = match transcript {
         Some(source) => Some(
             source
                 .open(
@@ -281,6 +281,9 @@ async fn drive(
         ),
         None => None,
     };
+    if let Some(transcript) = &mut transcript {
+        check_replay_key(block, transcript).await?;
+    }
     let unconsumed = transcript.as_ref().and_then(BlockTranscript::unconsumed);
     let divergence = transcript.as_ref().and_then(BlockTranscript::divergence);
     let tail = transcript.as_ref().and_then(BlockTranscript::tail);
@@ -325,6 +328,36 @@ async fn drive(
         }
         (outcome, _) => outcome,
     }
+}
+
+/// The replay key (spec 16, *The replay key*), before the Block starts: a
+/// recording opens with the compat record of the key its artifact's
+/// manifest declares; a replay or seek whose transcript's key differs from
+/// the artifact's — a key on one side only included — is refused
+/// ([`RuntimeError::ReplayKeyMismatch`]), so no operation is answered.
+async fn check_replay_key(
+    block: &BlockRuntime,
+    transcript: &mut BlockTranscript,
+) -> std::result::Result<(), String> {
+    let declared = match &block.driver {
+        Driver::Wasm(driver, _) => driver
+            .manifest()
+            .map_err(|e| e.to_string())
+            .and_then(|manifest| crate::turn::manifest_replay_key(&manifest))?,
+        Driver::Native(_) => None,
+    };
+    if transcript.is_replaying() {
+        let recorded = transcript.replay_key().map(str::to_string);
+        if recorded != declared {
+            return Err(RuntimeError::ReplayKeyMismatch { recorded, declared }.to_string());
+        }
+    } else if let Some(key) = &declared {
+        transcript
+            .record_compat(key)
+            .await
+            .map_err(|e| format!("transcript for block '{}': {e}", block.transcript_key))?;
+    }
+    Ok(())
 }
 
 /// Build the block's namespace over `transcript` and drive its code.

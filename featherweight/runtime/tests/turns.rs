@@ -761,3 +761,74 @@ async fn a_changed_stamp_diverges() {
     let cell = replay_edited(lines, &["3000"]).await;
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
 }
+
+/// Spec 16 test 14: replaying a `turn-counter/1` transcript with an
+/// artifact declaring `turn-counter/2` (or no key) fails before the Block
+/// starts, with the typed error, and the Block answers no operation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mismatched_replay_key_is_refused_before_start() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&record, dir.path(), &counter_wat(), &["1500"])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // The compat record opens the transcript.
+    let lines = lines_of(&transcripts).await;
+    assert_eq!(op_of(&lines[0]), "compat");
+    assert_eq!(
+        field(&lines[0], "replay_key"),
+        Some(Value::from("turn-counter/1"))
+    );
+
+    for (artifact, declared) in [
+        (
+            counter_wat().replace("turn-counter/1", "turn-counter/2"),
+            "turn-counter/2",
+        ),
+        // Same length, no `replay_key` field: a key on one side only.
+        (counter_wat().replace("replay_key", "replay_kez"), "none"),
+    ] {
+        let session = memory_log();
+        let replay = runtime_with(
+            config()
+                .with_transcripts(TranscriptMode::Replay(provider.clone()))
+                .with_session_log(session.clone()),
+            ScriptedStdio::interactive(),
+        );
+        let cell = finish(instantiate(&replay, dir.path(), &artifact, &["1500"])).await;
+        assert_eq!(cell.state(), BlockState::Failed);
+        let error = cell.last_error().unwrap();
+        assert_eq!(
+            error,
+            format!(
+                "conflict: replay key mismatch: recorded `turn-counter/1`, artifact declares \
+                 `{declared}`"
+            )
+        );
+        assert!(read_log(&session).await.unwrap().is_empty());
+    }
+
+    // The key matches: the replay runs.
+    let replay = runtime_with(
+        config().with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(&replay, dir.path(), &counter_wat(), &["1500"])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+}
+
+/// The typed error the refusal is made of.
+#[test]
+fn replay_key_mismatches_are_typed() {
+    let error = featherweight_runtime::RuntimeError::ReplayKeyMismatch {
+        recorded: None,
+        declared: Some("k".into()),
+    };
+    assert_eq!(
+        error.to_string(),
+        "conflict: replay key mismatch: recorded `none`, artifact declares `k`"
+    );
+}
