@@ -452,8 +452,10 @@ marks changes that need caller edits or change observable behaviour.
   watches are time wakes on its virtual clock: an input already ready
   wakes it at once with no advance; otherwise it waits in wall time for
   at most the span to the earliest time wake, then advances the clock to
-  that instant exactly, or, when an input wakes it first, by the wall
-  time waited (in whole ticks, below the instant). The deadline used to
+  the first whole tick at or after that instant (a wait that lasted the
+  span fires the time wake even if an input ended it), or, when an input
+  wakes it sooner, by the wall time waited (in whole ticks, below the
+  instant). The deadline used to
   complete at once, so a Block that always set one spun through virtual
   time; a `time/after` watch used to sleep in wall time and leave the
   clock behind. `iso/watches` arms and `iso/timers` are unchanged (wall

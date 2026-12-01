@@ -1186,14 +1186,33 @@ async fn a_seeded_input_wake_advances_the_clock_by_the_wait() {
         straight.clone(),
     );
     let assembly = instantiate(&runtime, dir.path(), &wat, &[]);
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The gate: the start of the last poll that did not yet find turn 1's
+    // turned line, so an instant before its idle wait began.
+    let mut gate = std::time::Instant::now();
+    loop {
+        let polled = std::time::Instant::now();
+        if lines_of(&transcripts)
+            .await
+            .iter()
+            .any(|line| op_of(line) == "turned")
+        {
+            break;
+        }
+        gate = polled;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
     straight.push("x");
     let cell = finish(assembly).await;
+    let elapsed = i64::try_from(gate.elapsed().as_millis()).unwrap();
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
     let advanced = advances(&lines_of(&transcripts).await);
-    // The wait before turn 2 lasted the input's wall time; before turn 3
-    // the console was still ready, so nothing passed.
-    assert!((250..60_000).contains(&advanced[1]), "{advanced:?}");
+    // The wait before turn 2 lasted the input's wall time: at least a
+    // tick, no longer than the time since the gate, short of the deadline.
+    // Before turn 3 the console was still ready, so nothing passed.
+    assert!(advanced[1] >= 1, "{advanced:?}");
+    assert!(advanced[1] <= elapsed + 1, "{advanced:?} in {elapsed} ms");
+    assert!(advanced[1] < 60_000, "{advanced:?}");
     assert_eq!(advanced[2], 0, "{advanced:?}");
     for woke in &wokes(&transcripts).await[1..] {
         assert_eq!(woken(woke), (false, vec!["tty".to_string()]));
@@ -1259,11 +1278,35 @@ async fn a_seeded_mixed_wake_set_does_not_spin() {
         ScriptedStdio::interactive(),
     );
     let assembly = instantiate(&runtime, dir.path(), &mixed_idler(), &[]);
+    let turns = || {
+        assembly
+            .public_cell()
+            .usage()
+            .counters
+            .get("turns")
+            .map_or(0, |counter| counter.value)
+    };
+    // Gated on the first turn, so startup is outside the window.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while turns() < 1 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the block's first turn ran");
+    let window = std::time::Instant::now();
+    let before = turns();
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let turns = assembly.public_cell().usage().counters["turns"].value;
+    let after = turns();
+    let ms = window.elapsed().as_millis() as u64;
     assembly.shutdown(Duration::from_secs(2)).await;
-    // About one turn per 50 ms of wall time (and at least one idle).
-    assert!((2..=20).contains(&turns), "{turns} turns in 400 ms");
+    // A time wake never fires early: at most one turn per 50 ms of the
+    // window, plus the turn in progress at each end.
+    assert!(
+        after - before <= ms / 50 + 2,
+        "{} turns in {ms} ms",
+        after - before
+    );
 }
 
 /// Two `sim_clocker` Blocks, `a` (public) and `b`, as assembly `turns`,
