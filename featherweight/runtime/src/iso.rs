@@ -1174,7 +1174,10 @@ impl IsoSurface {
             // The block's clock stands still while its instance is held
             // (spec 16): a timer keeps its remaining span across a hold —
             // it is pushed back by however long the instance stood still —
-            // and fires only once the hold is released.
+            // and fires only once the hold is released. The span is measured
+            // on tokio's clock and the held time on the std clock: the two
+            // agree unless tokio's time is paused (a test harness), where
+            // only an instance that is never held keeps exact timers.
             let mut until = tokio::time::Instant::now() + std::time::Duration::from_millis(ms);
             let mut counted = cell.stood_still();
             loop {

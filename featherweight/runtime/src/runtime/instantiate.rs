@@ -344,6 +344,20 @@ impl RuntimeInner {
         let holds = crate::hold::Holds::new();
         let mut prepared = self.prepare(def.clone(), base_dir, scope, &holds, &mut rollback)?;
         self.check_seek_target(scope)?;
+        // A pausing seek whose target is a Block of this instance holds the
+        // instance before anything starts (spec 16, *Seek to a unit*): every
+        // other Block replays to its next boundary and waits there, so none
+        // runs a live turn before the target lands.
+        if let crate::TranscriptMode::SeekStamp {
+            target,
+            pause: true,
+            ..
+        } = &self.ctx.transcript_mode
+        {
+            if holds.contains(target) {
+                holds.pause_now();
+            }
+        }
         self.register(&mut prepared, &imports, base_dir)?;
         self.start(&prepared)?;
         rollback.armed = false;

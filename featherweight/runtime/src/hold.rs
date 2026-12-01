@@ -62,6 +62,9 @@ struct BlockTurn {
     /// A step requested from inside the instance waits for its caller's
     /// turn to return.
     step_pending: bool,
+    /// Why the last step requested from inside the instance failed, until
+    /// the next step is requested.
+    step_failed: Option<String>,
 }
 
 /// A queued step: one ordinary turn of `budget`, answered when it returns.
@@ -88,6 +91,11 @@ struct State {
     paused: Paused,
     /// Blocks holding their stop hold, by transcript key.
     stops: BTreeSet<String>,
+    /// Blocks stopped in an instance that cannot be held (it has a
+    /// run-driven Block): each stops alone, holding nothing.
+    solo: BTreeSet<String>,
+    /// A shutdown was requested: it releases every hold, for good.
+    shutdown: bool,
     /// Actions in progress (steps), each one hold.
     actions: usize,
     /// Ordinary turns in flight.
@@ -105,7 +113,14 @@ struct State {
 
 impl State {
     fn held(&self) -> bool {
-        self.paused == Paused::Taken || !self.stops.is_empty() || self.actions > 0
+        !self.shutdown
+            && (self.paused == Paused::Taken || !self.stops.is_empty() || self.actions > 0)
+    }
+
+    /// Whether `key` may not start an ordinary turn: the instance is held,
+    /// or `key` stopped alone.
+    fn blocked(&self, key: &str) -> bool {
+        self.held() || (!self.shutdown && self.solo.contains(key))
     }
 
     fn established(&self) -> bool {
@@ -156,6 +171,8 @@ impl Holds {
             state: Mutex::new(State {
                 paused: Paused::Released,
                 stops: BTreeSet::new(),
+                solo: BTreeSet::new(),
+                shutdown: false,
                 actions: 0,
                 in_flight: 0,
                 run_driven: None,
@@ -185,6 +202,13 @@ impl Holds {
         };
         self.notify();
         out
+    }
+
+    /// [`Self::change`] for a change no Block's gate waits on (what the
+    /// management store reports): only the management side is woken.
+    fn report_change(&self, change: impl FnOnce(&mut State)) {
+        change(&mut self.lock());
+        self.gate.notify();
     }
 
     fn notify(&self) {
@@ -222,6 +246,7 @@ impl Holds {
                 wake: None,
                 replaying: false,
                 step_pending: false,
+                step_failed: None,
             },
         );
     }
@@ -231,10 +256,45 @@ impl Holds {
         self.lock().held()
     }
 
+    /// Whether `key` may not start an ordinary turn now.
+    pub(crate) fn blocked(&self, key: &str) -> bool {
+        self.lock().blocked(key)
+    }
+
+    /// Whether the instance can be held: every Block is turn-driven.
+    pub(crate) fn can_hold(&self) -> bool {
+        self.lock().run_driven.is_none()
+    }
+
+    /// Whether `key` is a Block of the instance.
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.lock().blocks.contains_key(key)
+    }
+
+    /// A shutdown of the instance was requested: it releases every hold
+    /// (spec 16), and none is held again.
+    pub(crate) fn shut_down(&self) {
+        self.change(|state| {
+            state.shutdown = true;
+            state.paused = Paused::Released;
+            state.stops.clear();
+            state.solo.clear();
+        });
+    }
+
     /// How long the instance has stood still (held and established) in all.
     pub(crate) fn stopped_for(&self) -> Duration {
+        self.stopped_for_at(Instant::now())
+    }
+
+    /// [`Self::stopped_for`] as of `now`, so a clock that subtracts it from
+    /// its own elapsed time at the same instant never goes backwards.
+    pub(crate) fn stopped_for_at(&self, now: Instant) -> Duration {
         let state = self.lock();
-        state.stopped_for + state.stopped_since.map_or(Duration::ZERO, |s| s.elapsed())
+        state.stopped_for
+            + state
+                .stopped_since
+                .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
     }
 
     // === The driver's side ===
@@ -244,6 +304,10 @@ impl Holds {
     pub(crate) fn gate(&self, key: &str, owed: impl FnOnce() -> Vec<u64>) -> Gate {
         let mut state = self.lock();
         if !state.held() {
+            // A Block stopped alone waits for its own release.
+            if state.blocked(key) {
+                return Gate::Wait;
+            }
             state.in_flight += 1;
             state.retime();
             return Gate::Run;
@@ -306,24 +370,41 @@ impl Holds {
         for (block, budget) in deferred {
             let holds = self.clone();
             tokio::spawn(async move {
-                let _ = holds.step(&block, budget, true).await;
-                holds.change(|state| {
+                let result = holds.step(&block, budget, true).await;
+                if let Err(error) = &result {
+                    tracing::warn!(block = %block, %error, "a step requested from inside failed");
+                }
+                holds.report_change(|state| {
                     if let Some(info) = state.blocks.get_mut(&block) {
                         info.step_pending = false;
+                        info.step_failed = result.err().map(|error| error.to_string());
                     }
                 });
             });
         }
     }
 
-    /// `key` returned `3`: its stop hold.
+    /// `key` returned `3`: its stop hold — or, in an instance that cannot be
+    /// held (it has a run-driven Block), a stop of `key` alone, as before
+    /// holds (spec 16, *Holds*).
     pub(crate) fn stop(&self, key: &str) {
-        self.change(|state| state.stops.insert(key.to_string()));
+        self.change(|state| {
+            if state.run_driven.is_some() {
+                state.solo.insert(key.to_string());
+            } else {
+                state.stops.insert(key.to_string());
+            }
+        });
     }
 
-    /// A pausing seek landed: the management hold is taken.
+    /// A pausing seek: the management hold is taken, when the instance can
+    /// be held.
     pub(crate) fn pause_now(&self) {
-        self.change(|state| state.paused = Paused::Taken);
+        self.change(|state| {
+            if state.run_driven.is_none() {
+                state.paused = Paused::Taken;
+            }
+        });
     }
 
     /// Update what the management store reports about `key`.
@@ -335,7 +416,7 @@ impl Holds {
         turns: u64,
         wake: Option<Value>,
     ) {
-        self.change(|state| {
+        self.report_change(|state| {
             if let Some(info) = state.blocks.get_mut(key) {
                 if let Some(status) = status {
                     info.status = status;
@@ -364,6 +445,7 @@ impl Holds {
             }
             state.steps.remove(key);
             state.stops.remove(key);
+            state.solo.remove(key);
         });
     }
 
@@ -375,6 +457,19 @@ impl Holds {
         match &self.lock().run_driven {
             Some(key) => Err(Error::conflict(format!(
                 "the instance cannot be held: block '{key}' is run-driven"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// `paused true` also needs no Block replaying: replayed turns never
+    /// pass the gate, so the hold would hold nothing.
+    fn pausable(&self) -> Result<(), Error> {
+        self.holdable()?;
+        let state = self.lock();
+        match state.blocks.iter().find(|(_, info)| info.replaying) {
+            Some((key, _)) => Err(Error::conflict(format!(
+                "the instance cannot be paused: block '{key}' is being replayed"
             ))),
             None => Ok(()),
         }
@@ -418,7 +513,7 @@ impl Holds {
             });
             return Ok(());
         }
-        self.holdable()?;
+        self.pausable()?;
         if let Some(caller) = self.inside() {
             self.change(|state| {
                 if state.paused == Paused::Released {
@@ -467,6 +562,14 @@ impl Holds {
         }
         if info.step_pending {
             map.insert("step".to_string(), Value::from("pending"));
+        } else if let Some(failed) = &info.step_failed {
+            map.insert(
+                "step".to_string(),
+                Value::Map(BTreeMap::from([(
+                    "failed".to_string(),
+                    Value::from(failed.as_str()),
+                )])),
+            );
         }
         Some(Value::Map(map))
     }
@@ -477,7 +580,10 @@ impl Holds {
         if !self.lock().blocks.contains_key(key) {
             return Err(no_block(key));
         }
-        self.change(|state| state.stops.remove(key));
+        self.change(|state| {
+            state.stops.remove(key);
+            state.solo.remove(key);
+        });
         Ok(())
     }
 
@@ -517,6 +623,7 @@ impl Holds {
             self.change(|state| {
                 if let Some(info) = state.blocks.get_mut(key) {
                     info.step_pending = true;
+                    info.step_failed = None;
                 }
                 state.deferred.push((
                     caller,
@@ -728,6 +835,46 @@ mod tests {
             holds.request_step("nobody", 1).await,
             Err(Error::NotFound { .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_every_hold_for_good() {
+        let (holds, _cells) = instance(&[("a", true), ("b", true)]);
+        let cancel = structfs_service::handles::CancelToken::new();
+        holds.set_paused(true, &cancel).await.unwrap();
+        holds.stop("b");
+        assert!(holds.held());
+        holds.shut_down();
+        assert!(!holds.held());
+        assert_eq!(holds.paused_value(), Value::Bool(false));
+        holds.stop("a");
+        assert!(!holds.held(), "held again after the shutdown");
+    }
+
+    #[tokio::test]
+    async fn a_replaying_instance_is_not_paused() {
+        let (holds, _cells) = instance(&[("a", true), ("b", true)]);
+        holds.set_replaying("b", true);
+        let cancel = structfs_service::handles::CancelToken::new();
+        let error = holds.set_paused(true, &cancel).await.unwrap_err();
+        assert!(matches!(&error, Error::Conflict { message } if message.contains("'b'")));
+        holds.set_replaying("b", false);
+        holds.set_paused(true, &cancel).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_in_an_unholdable_instance_stops_its_block_alone() {
+        let (holds, _cells) = instance(&[("a", true), ("r", false)]);
+        holds.stop("a");
+        assert!(!holds.held());
+        assert!(holds.blocked("a"));
+        assert!(matches!(holds.gate("a", Vec::new), Gate::Wait));
+        assert!(matches!(holds.gate("r", Vec::new), Gate::Run));
+        holds.resume("a").unwrap();
+        assert!(!holds.blocked("a"));
+        // A pausing seek takes no hold either.
+        holds.pause_now();
+        assert!(!holds.held());
     }
 
     #[tokio::test]

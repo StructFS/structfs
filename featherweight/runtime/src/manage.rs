@@ -11,7 +11,7 @@
 //! │       ├── paused               bool, or "pending": the management hold
 //! │       ├── endpoints            {store: <path>}: unlisted paths, as strings
 //! │       └── blocks/<b>/
-//! │           ├── turn             {status, held, unit, stamp?, turns, wake?, step?}
+//! │           ├── turn             {status, held, unit | run_driven, stamp?, turns, wake?, step?}
 //! │           └── step             write {"budget": n}: one turn
 //! └── meta                         path descriptors
 //! ```
@@ -464,7 +464,8 @@ const TEMPLATES: &[Template] = &[
             None,
             "The Block's turns: {status, held, unit, stamp?, turns, wake?, step?}; status is \
              created, running, idle, stopped or finished; held while the instance holds any \
-             hold",
+             hold; step is \"pending\" or {failed} for a step requested from inside the \
+             instance; a run-driven Block reads run_driven: true in place of unit",
         )
     },
     Template {

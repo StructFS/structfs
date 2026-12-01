@@ -1286,6 +1286,21 @@ impl BlockTranscript {
     /// Load a transcript prefix for seek-then-live: replay `to` entries
     /// (`None` = all of them), then hand off instead of failing.
     pub(crate) async fn seeking(log: HostStore, to: Option<u64>) -> Result<Self, Error> {
+        Self::seeking_prefix(log, to, false).await
+    }
+
+    /// [`Self::seeking`] for a Block that is not a pausing seek's target
+    /// (spec 16, *Seek to a unit*): its horizon is rounded up to its next
+    /// boundary — past the turned line of a turn it falls inside — so it
+    /// hands off between turns, where the held instance stops it.
+    pub(crate) async fn seeking_to_boundary(
+        log: HostStore,
+        to: Option<u64>,
+    ) -> Result<Self, Error> {
+        Self::seeking_prefix(log, to, true).await
+    }
+
+    async fn seeking_prefix(log: HostStore, to: Option<u64>, round: bool) -> Result<Self, Error> {
         let mut loaded = Self::replaying(log).await?;
         let BlockTranscript::Replaying {
             entries,
@@ -1297,6 +1312,10 @@ impl BlockTranscript {
             unreachable!("replaying() builds Replaying");
         };
         if let Some(horizon) = to {
+            let horizon = match round {
+                true => next_boundary(entries, horizon),
+                false => horizon,
+            };
             let ops = truncate_prefix(entries, horizon);
             // A horizon past the transcript's end names a state the
             // recording does not hold (its tail lost, or the wrong
@@ -1457,6 +1476,36 @@ pub(crate) struct UnitSeek {
 /// line stands for counts, so the cut may fall inside one — dropping the
 /// class records of later operations. Answers the operations kept (fewer
 /// than `horizon` when the transcript holds fewer).
+/// The first operation count at or after `horizon` that is not inside a
+/// turn: `horizon` itself, or the count just past the turned line of the
+/// turn it falls inside (the transcript's end, when that turn never
+/// returned).
+fn next_boundary(entries: &VecDeque<Line>, horizon: u64) -> u64 {
+    let mut ops = 0u64;
+    let mut open = false;
+    for line in entries {
+        let records: Vec<&Arc<Recorded>> = match line {
+            Line::Op(_, record) => vec![record],
+            Line::Repeat { cycle, count, .. } if !cycle.is_empty() => (0..*count)
+                .map(|j| &cycle[(j as usize) % cycle.len()])
+                .collect(),
+            _ => Vec::new(),
+        };
+        for record in records {
+            if ops >= horizon && !open {
+                return ops;
+            }
+            match &**record {
+                Recorded::Turn { .. } => open = true,
+                Recorded::Turned { .. } => open = false,
+                Recorded::Entry(_) => {}
+            }
+            ops += 1;
+        }
+    }
+    ops
+}
+
 fn truncate_prefix(entries: &mut VecDeque<Line>, horizon: u64) -> u64 {
     let mut ops = 0u64;
     let mut cut = entries.len();

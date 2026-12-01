@@ -320,7 +320,9 @@ impl CoreWasmBlock {
                 None => call.await,
             };
             turns.end();
-            drop(returned);
+            // The turn counts as returned (in flight, for holds) only once
+            // its turned line is recorded, its stop hold taken and its
+            // `turn` reported: `returned` drops after them, or on an error.
             let result = match called {
                 Ok(result) => result,
                 Err(error) => {
@@ -353,6 +355,13 @@ impl CoreWasmBlock {
                     return Err(unit_refused(target, stamped.unwrap_or_default()));
                 }
                 namespace(store).check_split(target)?;
+                if let Some((holds, key)) = &hold {
+                    let wake = turns.wake().map(|wake| wake.value);
+                    holds.report(key, Some("running"), stamped, count, wake);
+                }
+                // A replayed turn is not counted in flight; the landing may
+                // wait for a pausing seek's release.
+                drop(returned);
                 namespace(store).land().await?;
                 // The rest of the recorded turn's budget: b − (N − s).
                 status = Status::Running {
@@ -395,6 +404,7 @@ impl CoreWasmBlock {
                 cell.fail_unserved(tokens);
                 finished |= result == turn::FINISHED;
                 report(None, wake());
+                drop(returned);
                 continue;
             }
             status = match result {
@@ -405,6 +415,7 @@ impl CoreWasmBlock {
                 turn::IDLE => Status::Idle(None),
                 turn::FINISHED => {
                     report(Some("finished"), wake());
+                    drop(returned);
                     if let Kind::Step(order) = kind {
                         order.answer(Ok(()));
                     }
@@ -421,6 +432,7 @@ impl CoreWasmBlock {
                 }
             };
             report(Some(status.name()), wake());
+            drop(returned);
             if let Kind::Step(order) = kind {
                 order.answer(Ok(()));
             }
@@ -436,13 +448,25 @@ impl CoreWasmBlock {
         }
     }
 
-    /// Park until the instance holds nothing (or the Block is shut down).
+    /// A serve turn finished the Block: park until the instance holds
+    /// nothing (or the Block is shut down). It gets no more turns, so a
+    /// Request its own instance's turns make of it meanwhile fails
+    /// `conflict` at once, as one its serve turn left unanswered does
+    /// (spec 16, *Holds*): no turn is left waiting on it.
     async fn until_released(&self, cell: &crate::block::BlockCell, hold: &Held) -> Result<()> {
-        if let Some((holds, _)) = hold {
-            cell.wait_gate(|| (cell.shutdown_requested() || !holds.held()).then_some(()))
-                .await?;
+        let Some((holds, _)) = hold else {
+            return Ok(());
+        };
+        loop {
+            if cell.shutdown_requested() || !holds.held() {
+                return Ok(());
+            }
+            cell.fail_unserved(&cell.owed_serve());
+            cell.wait_gate(|| {
+                (cell.shutdown_requested() || !holds.held() || cell.owes_serve()).then_some(())
+            })
+            .await?;
         }
-        Ok(())
     }
 
     /// The instance's gate before a live turn (spec 16, *Holds*): what the
@@ -469,11 +493,14 @@ impl CoreWasmBlock {
             }
             if let (Status::Idle(None), false) = (&status, holds.held()) {
                 // The wake set is armed; the instance becoming held disarms
-                // it again (re-armed at the release).
+                // it again (re-armed at the release). Biased, hold first: a
+                // hold already taken must win before the wait's first poll
+                // advances a virtual clock to its deadline.
                 let ns = namespace(store);
                 tokio::select! {
-                    woke = ns.idle_wait() => *status = Status::Idle(Some(Self::idle(woke?))),
+                    biased;
                     held = cell.wait_gate(|| holds.held().then_some(())) => held?,
+                    woke = ns.idle_wait() => *status = Status::Idle(Some(Self::idle(woke?))),
                 }
                 continue;
             }
@@ -486,9 +513,9 @@ impl CoreWasmBlock {
                     }
                     cell.wait_gate(|| {
                         (cell.shutdown_requested()
-                            || !holds.held()
+                            || !holds.blocked(key)
                             || holds.step_ready(key)
-                            || cell.owes_serve())
+                            || (holds.held() && cell.owes_serve()))
                         .then_some(())
                     })
                     .await?;

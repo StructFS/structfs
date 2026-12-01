@@ -778,14 +778,20 @@ impl Namespace {
         self.iso
             .fast_forward(profile.entropy_words, profile.clock_ticks);
         if pause {
-            // Held at the landing point: the instance's management hold is
-            // taken, and the Block hands off live when the last hold is
-            // released (`paused false`) — or at its shutdown, which
-            // releases every hold.
-            match self.cell.holds().cloned() {
+            // Held at the landing point: the instance's management hold was
+            // taken when it was instantiated (so no other Block runs a live
+            // turn first), and the Block hands off live when the last hold
+            // is released (`paused false`) — or at its shutdown, which
+            // releases every hold. An instance that cannot be held (it has
+            // a run-driven Block) keeps the pre-hold rule: only shutdown.
+            match self
+                .cell
+                .holds()
+                .cloned()
+                .filter(|(holds, _)| holds.can_hold())
+            {
                 Some((holds, _)) => {
                     tracing::info!(block = %self.cell.name, "seek landed; held until released");
-                    holds.pause_now();
                     let cell = self.cell.clone();
                     cell.wait_gate(|| (cell.shutdown_requested() || !holds.held()).then_some(()))
                         .await?;

@@ -416,10 +416,16 @@ impl BlockCell {
     /// clock), less the time its instance stood still while held (spec
     /// 16, *Time stands still while held*).
     pub(crate) fn monotonic_nanos(&self) -> i64 {
+        // One instant for both, so the difference never goes backwards.
+        let now = Instant::now();
         let held = self
             .holds()
-            .map_or(std::time::Duration::ZERO, |(holds, _)| holds.stopped_for());
-        self.started_at.elapsed().saturating_sub(held).as_nanos() as i64
+            .map_or(std::time::Duration::ZERO, |(holds, _)| {
+                holds.stopped_for_at(now)
+            });
+        now.saturating_duration_since(self.started_at)
+            .saturating_sub(held)
+            .as_nanos() as i64
     }
 
     // === Shutdown ===
@@ -459,6 +465,10 @@ impl BlockCell {
             }
         }
         self.gate.notify();
+        // Shutdown releases every hold on the instance (spec 16).
+        if let Some((holds, _)) = self.holds() {
+            holds.shut_down();
+        }
         // A shutdown request is a mailbox wake: a simulated block idle
         // on its mailbox must run to observe the null-unblock. A
         // call-parked block is freed instead by its response failing

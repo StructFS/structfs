@@ -76,7 +76,7 @@ impl RtCtx {
                 .map(TranscriptSource::Replay)
                 .map_err(|e| format!("transcript for block '{key}': {e}")),
             TranscriptMode::Seek { provider, to } => provider(key)
-                .map(|store| TranscriptSource::Seek(store, to(key)))
+                .map(|store| TranscriptSource::Seek(store, to(key), false))
                 .map_err(|e| format!("seek transcript for block '{key}': {e}")),
             TranscriptMode::SeekStamp {
                 provider,
@@ -84,12 +84,21 @@ impl RtCtx {
                 stamp,
                 pause,
                 to,
-            } => provider(key)
-                .map(|store| match key == target {
-                    true => TranscriptSource::SeekStamp(store, *stamp, *pause),
-                    false => TranscriptSource::Seek(store, to(key)),
-                })
-                .map_err(|e| format!("seek transcript for block '{key}': {e}")),
+            } => {
+                // The other Blocks of a pausing seek's held instance round
+                // their horizons up to their next boundary (spec 16).
+                let round = *pause
+                    && block
+                        .cell
+                        .holds()
+                        .is_some_and(|(holds, _)| holds.contains(target) && holds.can_hold());
+                provider(key)
+                    .map(|store| match key == target {
+                        true => TranscriptSource::SeekStamp(store, *stamp, *pause),
+                        false => TranscriptSource::Seek(store, to(key), round),
+                    })
+                    .map_err(|e| format!("seek transcript for block '{key}': {e}"))
+            }
         };
         opened.map(Some).map_err(RuntimeError::Assembly)
     }
@@ -191,7 +200,9 @@ impl RtCtx {
 enum TranscriptSource {
     Record(HostStore),
     Replay(HostStore),
-    Seek(HostStore, Option<u64>),
+    /// A seek by operation count, and whether its horizon rounds up to the
+    /// Block's next boundary (another Block of a pausing seek's instance).
+    Seek(HostStore, Option<u64>, bool),
     /// A seek to a unit's target: its stamp, and whether it pauses there.
     SeekStamp(HostStore, u64, bool),
 }
@@ -216,10 +227,13 @@ impl TranscriptSource {
             TranscriptSource::Replay(store) => BlockTranscript::replaying(store)
                 .await
                 .map_err(|e| format!("transcript for block '{key}': {e}")),
-            TranscriptSource::Seek(store, to) => {
-                let transcript = BlockTranscript::seeking(store, to)
-                    .await
-                    .map_err(|e| format!("seek transcript for block '{key}': {e}"))?;
+            TranscriptSource::Seek(store, to, round) => {
+                let seeking = match round {
+                    true => BlockTranscript::seeking_to_boundary(store, to).await,
+                    false => BlockTranscript::seeking(store, to).await,
+                };
+                let transcript =
+                    seeking.map_err(|e| format!("seek transcript for block '{key}': {e}"))?;
                 let profile = transcript.preamble_profile(|at| wiring.resumable(at).is_some());
 
                 if let Some((index, at)) = &profile.peer_write {
