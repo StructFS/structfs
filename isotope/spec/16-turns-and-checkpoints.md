@@ -290,18 +290,20 @@ run-driven Block that reads or writes `iso/turn/*` is refused
 The runtime drives a turn-driven Block as follows:
 
 ```
-reason ← "start"
+status ← "start"                        # the scheduling state: last ordinary result
 loop:
-    while held and no serve or step is due: wait
-    budget ← host's choice (quantum, step budget, 0 for serve, or a split seek)
-    record the turn line {budget, woke}
+    while held and no serve, step or observation is due: wait
+    if an interleaved turn is due:      # serve or observe; see below
+        run it; apply its result by the interleaved-turn table; continue
+    budget ← host's choice (quantum, step budget, or a split seek)
+    record the turn line {budget, woke}  # woke derived from status
     result ← turn(budget)
     record the turned line {result, stamp}
     match result:
-        0 running  → reason ← "budget"
-        1 idle     → arm wake set; wait for a wake or shutdown; reason ← "wake"
+        0 running  → status ← running
+        1 idle     → status ← idle; arm wake set; wait for a wake or shutdown
         2 finished → end the run
-        3 stopped  → take the Block's stop hold
+        3 stopped  → status ← stopped; take the Block's stop hold
 ```
 
 - **Shutdown.** Graceful shutdown (spec 05) sets `iso/shutdown/requested`
@@ -309,14 +311,64 @@ loop:
   calling `turn` until it returns `2` or the shutdown escalates. Immediate
   shutdown at a boundary drops the instance without calling into the
   guest. A turn in progress is interrupted by epoch, as a run is today.
-- **Zero-budget turns.** `turn(0)` executes no units. Its reason is
-  `serve` (or `observe`, see *Observation*). A Block SHOULD serve its
-  pending Requests in it. A Block that does not makes in-instance calls to
-  it fail at their deadline while the instance is held. A `turn(0)` that
-  serves nothing returns `0` or `1`.
+- **Zero-budget turns.** `turn(0)` executes no units. The runtime calls it
+  only as an interleaved turn (below). A Block SHOULD serve its pending
+  Requests in a `serve` turn. A Block that does not makes in-instance calls
+  to it fail at their deadline while the instance is held.
 - **Lifecycle.** The Block is `Running` from its first turn (spec 05). A
   held Block stays `Running`. Holds are the management side's view, not a
   lifecycle state.
+
+### Ordinary and interleaved turns
+
+Turns are of two kinds:
+
+- **Ordinary turns** have reasons `start`, `budget`, `step`, `wake` and
+  `restore`. They advance the Block's computation, and their result sets
+  its **scheduling state**: the last ordinary result (`running`, `idle` or
+  `stopped`) together with the wake set in force.
+- **Interleaved turns** are `serve` turns (*Holds*) and `observe` turns
+  (*Observation*). Both are `turn(0)`, and the runtime inserts them at a
+  boundary between two ordinary turns. **An interleaved turn never changes
+  the Block's scheduling state.** A running Block stays runnable, an idle
+  Block stays idle with its wake set, and a stopped Block stays stopped.
+
+An interleaved turn's result is applied as follows:
+
+| result | from a `serve` turn | from an `observe` turn |
+|---|---|---|
+| `0` running | ignored | ignored |
+| `1` idle | ignored | ignored |
+| `2` finished | ends the run, as from any turn | ignored (an observation turn cannot write `iso/shutdown/complete`) |
+| `3` stopped | ignored (a zero-budget turn reaches no new breakpoint) | ignored |
+| trap | fails the Block | fails the observation Request; see *The observation path* |
+
+A Block therefore need not report `idle` correctly from a zero-budget
+turn, and a running Block whose serve turn returns `1` is not stalled.
+
+A `serve` turn is recorded (turn and turned lines, with its actual
+result). Replay checks the result against the turned line like any
+other, and applies it by this table. An `observe` turn is not recorded.
+
+A wake-set write made in a serve turn replaces the wake set as any
+wake-set write does. The runtime itself never arms, disarms or clears the
+wake set because of an interleaved turn's result. While the instance is
+held, the wake set is disarmed anyway (*Holds*), and it is re-armed from
+whatever is in force when the last hold is released.
+
+**`woke` after an interleaved turn.** An interleaved turn's own `woke` is
+`{"reason": "serve"}` or `{"reason": "observe"}`, with no wakes listed.
+The next **ordinary** turn's `woke` is derived from the scheduling state,
+never from the interleaved turn:
+
+- after `running`, it is `{"reason": "budget"}`, a continuation, however
+  many interleaved turns came between;
+- after `idle`, it is `{"reason": "wake", …}`, listing the wakes found when
+  the runtime evaluated the wake set (a mailbox event already consumed by
+  a serve turn is no longer pending, so it is not listed);
+- after `stopped`, the next ordinary turn is a `step`, or a `budget` turn
+  once the stop hold is released by `{"resume": true}`;
+- a management `step` always reads `{"reason": "step"}`.
 
 ### Budgets are inputs
 
@@ -1475,6 +1527,13 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
 23. A cross-host fixture (`turns-recorded.jsonl`) recorded by `fw` replays
     in the browser host and vice versa, byte-identical in the interop form
     (stage 2).
+24. `interleaved_turns_keep_the_scheduling_state`: a running
+    `turn-counter` whose serve turn returns `1` keeps running, and its
+    next ordinary turn's `woke` is `budget`. An idle one keeps its wake set
+    through a serve turn and an observe turn, and wakes with `wake`. An
+    observe turn returning `2` does not end the run. A serve turn's turned
+    line records the actual result, and replay applies it by the same
+    table.
 
 ## Open Questions
 
