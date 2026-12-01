@@ -23,7 +23,10 @@ import { kindOf } from "./transcript.ts";
 export interface SessionEntry {
   seq: number;
   block: string;
-  op: "read" | "write";
+  /// A turn-driven Block's turn and turned lines (spec 16) are witnessed
+  /// as `turn` (outcome `turn`) and `turned` (`turned:<result>`) at
+  /// `iso/turn`.
+  op: "read" | "write" | "turn" | "turned";
   path: string;
   /// `found`, `absent`, `wrote`, or `failed:<kind>`.
   outcome: string;

@@ -81,6 +81,9 @@ export interface TranscriptEntry {
   /// For an `effect` write recorded with effect payloads kept: the
   /// payload, for inspection (replay never reads it).
   payload?: { parsed: unknown };
+  /// The Block's `turn_stamp` when it called the import (spec 16, *Stamps
+  /// on entries*), when the module exports one.
+  stamp?: number | RawJson;
   /// Virtual time (ns) the block's clock advanced since the previous line
   /// that no operation accounts for (spec 16, *Clock advances*): written by
   /// the native host's deterministic scheduler and virtual wake-set
@@ -97,12 +100,15 @@ export interface RepeatLine {
   op: "repeat";
   period: number;
   count: number;
+  /// The stamp progression of the stamped operations it stands for
+  /// (spec 16): the `i`th carries `first + i × step`.
+  stamp?: { first: number | RawJson; step: number | RawJson };
 }
 
 /// A line of a transcript: an operation, a class record (a descriptor
 /// pinned for a mount, meta-lens.ts) or a repeat line — the last two not
-/// operations, but lines.
-export type TranscriptLine = TranscriptEntry | ClassRecord | RepeatLine;
+/// operations, but lines — or one of spec 16's lines (turns.ts).
+export type TranscriptLine = TranscriptEntry | ClassRecord | RepeatLine | Spec16Line;
 
 /// The longest cycle a repeat line may name (and the recorders detect).
 export const MAX_REPEAT_PERIOD = 64;
@@ -140,11 +146,18 @@ const malformedRepeat = (line: number): Error =>
   new StoreError(status.OTHER, `malformed repeat line at line ${line}`);
 
 /// One stretch of a transcript's operations: a single entry, or a repeat
-/// line's `count` operations, the `j`th answered by `cycle[j % period]`.
+/// line's `count` operations, the `j`th answered by `cycle[j % period]`
+/// (restamped from the line's progression, spec 16: `operationAt`).
 interface Segment {
   line: number;
+  /// Turn and turned lines (spec 16) ride here too: `operationAt` answers
+  /// them as `Operation`s.
   cycle: readonly TranscriptEntry[];
   count: number;
+  /// A repeat line (whose stamped operations take their stamps from
+  /// `stamps`), not a single operation line.
+  repeat?: boolean;
+  stamps?: Progression;
 }
 
 /// A non-negative integer field as either line format parses it, exactly
@@ -177,20 +190,23 @@ const checkAdvance = (value: unknown, index: number): void => {
 /// A transcript's lines as operation segments, class records set aside
 /// (each with the number of operations before it) — what replay, seek
 /// horizons and preamble profiles count. An older native recording's clock
-/// records are set aside the same way. A repeat line out of range, or
-/// naming more operations than precede it, is refused.
+/// records are set aside the same way, and spec 16's compat record (a
+/// transcript's first line) is a line but not an operation. A repeat line
+/// out of range, or naming more operations than precede it, is refused.
 function segmentsOf(lines: readonly TranscriptLine[]): {
   segments: Segment[];
   pins: { before: number; pin: ClassRecord }[];
   clocks: { before: number; ticks: bigint }[];
+  compat: string | undefined;
 } {
   const segments: Segment[] = [];
   const pins: { before: number; pin: ClassRecord }[] = [];
   const clocks: { before: number; ticks: bigint }[] = [];
+  let compat: string | undefined;
   // The latest operations (expanded), as repeat lines name them.
-  const recent: TranscriptEntry[] = [];
+  const recent: Operation[] = [];
   let operations = 0;
-  const remember = (entry: TranscriptEntry): void => {
+  const remember = (entry: Operation): void => {
     recent.push(entry);
     if (recent.length > MAX_REPEAT_PERIOD) recent.shift();
   };
@@ -205,24 +221,30 @@ function segmentsOf(lines: readonly TranscriptLine[]): {
       // A clock record must hold an advance.
       checkAdvance(advance ?? null, index);
       clocks.push({ before: operations, ticks: advanceTicks(advance) });
+    } else if ((line.op as string) === "compat") {
+      compat = compatKey(line, index);
     } else if (isRepeatLine(line)) {
       const repeat = repeatOf(line);
       if (repeat === undefined || repeat.period > recent.length) throw malformedRepeat(index);
       const cycle = recent.slice(recent.length - repeat.period);
+      const segment: Segment = { line: index, cycle: cycle as TranscriptEntry[], count: repeat.count, repeat: true };
+      const stamps = progressionOf(line);
+      if (stamps !== undefined) segment.stamps = stamps;
       for (let j = Math.max(0, repeat.count - MAX_REPEAT_PERIOD); j < repeat.count; j += 1) {
-        remember(cycle[j % repeat.period] as TranscriptEntry);
+        remember(operationAt(segment, j));
       }
-      segments.push({ line: index, cycle, count: repeat.count });
+      segments.push(segment);
       operations += repeat.count;
     } else {
-      const entry = line as TranscriptEntry;
-      checkAdvance(entry.advance_ns, index);
+      const entry = line as Operation;
+      checkTurnLine(entry);
+      checkAdvance((entry as TranscriptEntry).advance_ns, index);
       remember(entry);
-      segments.push({ line: index, cycle: [entry], count: 1 });
+      segments.push({ line: index, cycle: [entry as TranscriptEntry], count: 1 });
       operations += 1;
     }
   });
-  return { segments, pins, clocks };
+  return { segments, pins, clocks, compat };
 }
 
 /// Cut segments after `until` operations (inside a repeat line, if the
@@ -250,8 +272,11 @@ export function operations(
 ): IterableIterator<{ line: number; entry: TranscriptEntry }> {
   const { segments } = segmentsOf(lines);
   return (function* () {
-    for (const { line, cycle, count } of segments) {
-      for (let j = 0; j < count; j += 1) yield { line, entry: cycle[j % cycle.length] as TranscriptEntry };
+    for (const segment of segments) {
+      for (let j = 0; j < segment.count; j += 1) {
+        // Turn and turned lines (spec 16) are operations too.
+        yield { line: segment.line, entry: operationAt(segment, j) as TranscriptEntry };
+      }
     }
   })();
 }
@@ -271,17 +296,34 @@ class RunEncoder {
   private readonly recent: (string | undefined)[] = [];
   private readonly streak: number[] = new Array<number>(MAX_REPEAT_PERIOD).fill(0);
   run: RepeatLine | undefined;
+  /// The run's stamp progression so far (spec 16), and the stamp of the
+  /// operation last decided, which a run begins its progression with.
+  private stamps = new Stamps();
+  private lastStamp: bigint | undefined;
+
+  /// Begin the repeat line a "start" called for: it stands for the
+  /// operation just decided, and its progression starts at that stamp.
+  begin(run: RepeatLine): void {
+    this.run = run;
+    this.stamps = new Stamps();
+    this.stamps.take(this.lastStamp);
+    this.stamps.writeTo(run);
+  }
 
   /// Count `entry`: "join" (the run in progress grew), "start" (a new run
   /// of `period`), or "plain"; any run it ended has been dropped from
-  /// `run` (the caller's line was already in place).
-  step(entry: TranscriptEntry): { kind: "join" } | { kind: "plain" } | { kind: "start"; period: number } {
+  /// `run` (the caller's line was already in place). Stamps are not
+  /// identity (spec 16): a run holds them as a progression, and an
+  /// operation off it is its own line.
+  step(entry: Operation): { kind: "join" } | { kind: "plain" } | { kind: "start"; period: number } {
+    const stamp = stampOf(entry);
     let key: string | undefined;
     try {
-      key = encodeValueJson(entry);
+      key = encodeValueJson(identity(entry));
     } catch {
       key = undefined;
     }
+    this.lastStamp = stamp;
     const len = this.recent.length;
     for (let k = 1; k <= MAX_REPEAT_PERIOD; k += 1) {
       const same = key !== undefined && k <= len && this.recent[len - k] === key;
@@ -290,7 +332,14 @@ class RunEncoder {
     this.recent.push(key);
     if (this.recent.length > MAX_REPEAT_PERIOD) this.recent.shift();
     const run = this.run;
+    if (run !== undefined && (this.streak[run.period - 1] as number) > 0 && !this.stamps.fits(stamp)) {
+      // Off the progression: the operation is its own line.
+      this.run = undefined;
+      return { kind: "plain" };
+    }
     if (run !== undefined && (this.streak[run.period - 1] as number) > 0) {
+      this.stamps.take(stamp);
+      this.stamps.writeTo(run);
       run.count += 1;
       // A full repeat line is done (natively, written at once): the next
       // operation opens another.
@@ -320,6 +369,13 @@ export interface RecordingOptions {
   recordEffects?: boolean;
   /// The line format (`spec12` by default).
   format?: LineFormat;
+  /// The Block's `turn_stamp` at the operation being recorded (spec 16,
+  /// *Stamps on entries*): each entry carries it when it is defined.
+  stamp?: () => bigint | undefined;
+  /// The virtual time the Block's clock advanced that no line records
+  /// yet, in nanoseconds, taken (spec 16, *Clock advances*: a Seeded idle
+  /// wait's advance): the next operation line carries it as `advance_ns`.
+  advance?: () => bigint;
 }
 
 /// The kind label of any thrown error: a StoreError's own kind when it
@@ -440,12 +496,49 @@ export class RecordingStore implements HostStore {
   private readonly format: LineFormat;
   private readonly encoder = new RunEncoder();
   private last: number | undefined;
+  private readonly stamp: (() => bigint | undefined) | undefined;
 
   constructor(inner: HostStore, options: RecordingOptions = {}) {
     this.inner = inner;
     this.lens = options.lens;
     this.recordEffects = options.recordEffects ?? false;
     this.format = options.format ?? "spec12";
+    this.stamp = options.stamp;
+    this.advance = options.advance;
+  }
+
+  private readonly advance: (() => bigint) | undefined;
+
+  /// Write the compat record (spec 16, *The replay key*): the first line
+  /// of a recording whose artifact declares `key`. Not an operation.
+  recordCompat(key: string): void {
+    if (this.entries.length > 0) {
+      throw new StoreError(status.OTHER, "the compat record must be a transcript's first line");
+    }
+    this.entries.push(compatRecord(key) as unknown as TranscriptEntry);
+  }
+
+  /// Append a turn line (spec 16, *Turn lines*): the budget and `woke`
+  /// of the turn about to run. Its line index.
+  recordTurn(budget: bigint, woke: unknown): number {
+    this.last = undefined;
+    this.push(turnLine(budget, woke));
+    return this.last as unknown as number;
+  }
+
+  /// Append a turned line: the turn's result, and its stamp. Its line
+  /// index.
+  recordTurned(result: number, stamp: bigint | undefined): number {
+    this.last = undefined;
+    this.push(turnedLine(result, stamp));
+    return this.last as unknown as number;
+  }
+
+  /// `entry` carrying the Block's current stamp, when it has one.
+  private stamped(entry: TranscriptEntry): TranscriptEntry {
+    const stamp = this.stamp?.();
+    if (stamp !== undefined) entry.stamp = u64Value(stamp);
+    return entry;
   }
 
   /// The index the next line will occupy.
@@ -461,7 +554,11 @@ export class RecordingStore implements HostStore {
   }
 
   /// Record one operation's line, or count it into a repeat line.
-  private push(entry: TranscriptEntry): void {
+  private push(entry: Operation): void {
+    // The clock advance since the last line, if any, rides on this one
+    // (part of its identity), as natively.
+    const advance = this.advance?.() ?? 0n;
+    if (advance > 0n) (entry as TranscriptEntry).advance_ns = u64Value(advance);
     const step = this.encoder.step(entry);
     if (step.kind === "join") {
       this.last = this.entries.length - 1;
@@ -469,10 +566,10 @@ export class RecordingStore implements HostStore {
     }
     if (step.kind === "start") {
       const run: RepeatLine = { op: "repeat", period: step.period, count: 1 };
-      this.encoder.run = run;
+      this.encoder.begin(run);
       this.entries.push(run as unknown as TranscriptEntry);
     } else {
-      this.entries.push(entry);
+      this.entries.push(entry as TranscriptEntry);
     }
     this.last = this.entries.length - 1;
   }
@@ -510,22 +607,22 @@ export class RecordingStore implements HostStore {
     try {
       const value = this.inner.read(path);
       this.flushPins();
-      this.push({
+      this.push(this.stamped({
         op: "read",
         path,
         answer:
           value === undefined
             ? "absent"
             : { found: { parsed: value } },
-      });
+      }));
       return value;
     } catch (error) {
       this.flushPins();
-      this.push({
+      this.push(this.stamped({
         op: "read",
         path,
         answer: { failed: toTranscriptError(error) },
-      });
+      }));
       throw error;
     }
   }
@@ -541,7 +638,7 @@ export class RecordingStore implements HostStore {
     const keep = (entry: TranscriptEntry): TranscriptEntry => {
       if (wrote !== undefined) entry.wrote = wrote;
       if (cls === "effect" && this.recordEffects) entry.payload = { parsed: value };
-      return entry;
+      return this.stamped(entry);
     };
     try {
       const resultPath = this.inner.write(path, value);
@@ -559,7 +656,7 @@ export class RecordingStore implements HostStore {
   /// (a payload the boundary decoder rejected): the refusal is the
   /// answer, and there is no payload to digest.
   recordRefusal(op: "read" | "write", path: string, error: unknown): void {
-    this.push({ op, path, answer: { failed: toTranscriptError(error) } });
+    this.push(this.stamped({ op, path, answer: { failed: toTranscriptError(error) } }));
   }
 }
 
@@ -678,6 +775,13 @@ export interface ReplayOptions {
   /// Told each acknowledged write the replay answers whose payload the
   /// recording kept (`recordEffects`): the effect, for a viewer to show.
   onEffect?: (path: string, payload: unknown) => void;
+  /// The Block's live `turn_stamp` at each operation (spec 16): compared
+  /// with a recorded entry's stamp when both are there.
+  stamp?: () => bigint | undefined;
+  /// A seek to a unit (spec 16, *Seek to a unit*), with `live`: the
+  /// transcript is kept whole until the turn driver lands at the first
+  /// boundary at `stamp` (`land`), then hands off. Not with `until`.
+  unit?: { stamp: bigint; pause?: boolean };
 }
 
 /// Answer every operation from the transcript. The inner store does
@@ -705,12 +809,20 @@ export class ReplayingStore implements HostStore {
   /// The operations, as single entries and repeat lines, each at its line
   /// index in the transcript, as natively: class records and repeat lines
   /// occupy lines too, so indexes reported and linked are lines.
-  private readonly segments: readonly Segment[];
-  private readonly total: number;
+  private segments: readonly Segment[];
+  private total: number;
   private readonly live: HostStore | undefined;
   private readonly witness: ReplayOptions["witness"];
   private readonly onHandoff: ReplayOptions["onHandoff"];
   private handed = false;
+  /// Spec 16: the live stamp source, the transcript's replay key (its
+  /// compat record), the whole transcript (what a unit seek's landing
+  /// profiles), a unit seek not yet landed, and how its prefix is judged.
+  private readonly stamp: (() => bigint | undefined) | undefined;
+  private readonly compat: string | undefined;
+  private readonly lines: readonly TranscriptLine[];
+  private unit: { stamp: bigint; pause: boolean } | undefined;
+  private readonly resumable: (path: string) => boolean;
 
   constructor(entries: readonly TranscriptLine[], options: ReplayOptions = {}) {
     // Class records (`op: "class"`, spec 12) pin descriptors for wired
@@ -719,7 +831,17 @@ export class ReplayingStore implements HostStore {
     // seek's `until` counts operations — every one a repeat line stands
     // for), but they are lines of the log.
     const until = options.until ?? Infinity;
-    const { segments, pins } = segmentsOf(entries);
+    const { segments, pins, compat } = segmentsOf(entries);
+    this.lines = entries;
+    this.compat = compat;
+    this.stamp = options.stamp;
+    this.resumable = options.resumable ?? (() => false);
+    if (options.unit !== undefined) {
+      if (options.live === undefined || options.until !== undefined) {
+        throw new StoreError(status.INVALID_ARGUMENT, "a seek to a unit hands off live, and has no operation horizon");
+      }
+      this.unit = { stamp: options.unit.stamp, pause: options.unit.pause ?? false };
+    }
     this.segments = cutSegments(segments, until);
     this.total = this.segments.reduce((sum, segment) => sum + segment.count, 0);
     // A horizon past the transcript's end names a state the recording does
@@ -738,32 +860,42 @@ export class ReplayingStore implements HostStore {
     this.onHandoff = options.onHandoff;
     this.shuttingDown = options.shuttingDown;
     this.onEffect = options.onEffect;
-    if (this.live !== undefined) {
+    if (this.live !== undefined && this.unit === undefined) {
       // A seek's prefix must be reconstructible: an effect into a
       // non-iso target was suppressed during replay, and a live world
       // missing the block's own effects is refused up front — unless the
       // target is a resumable mount, shown the prefix and reconciled at
-      // the handoff (spec 12, *Seek*; the network: net-resume.ts).
-      const resumable = options.resumable ?? (() => false);
-      for (const { line, cycle } of this.segments) {
-        const entry = cycle.find(
-          (entry) => entry.op === "write" && !entry.path.startsWith("iso/") && !resumable(entry.path),
+      // the handoff (spec 12, *Seek*; the network: net-resume.ts). A seek
+      // to a unit finds its prefix online, so judges it at its landing.
+      const write = this.peerWrite(this.segments);
+      if (write !== undefined) {
+        throw new StoreError(
+          status.CONFLICT,
+          `cannot seek past entry ${write.line}: the prefix writes to ` +
+            `'${write.path}', an effect the live world ` +
+            `will not hold — seek before it, or replay the whole run`,
         );
-        if (entry !== undefined) {
-          throw new StoreError(
-            status.CONFLICT,
-            `cannot seek past entry ${line}: the prefix writes to ` +
-              `'${entry.path}', an effect the live world ` +
-              `will not hold — seek before it, or replay the whole run`,
-          );
-        }
       }
     }
   }
 
-  /// Whether the seek reached its horizon and operations now run live.
+  /// The first write in `segments` into a non-iso target that is not a
+  /// resumable mount: an effect a seek's live world will not hold.
+  private peerWrite(segments: readonly Segment[]): { line: number; path: string } | undefined {
+    for (const { line, cycle } of segments) {
+      for (const entry of cycle) {
+        if (entry.op === "write" && !entry.path.startsWith("iso/") && !this.resumable(entry.path)) {
+          return { line, path: entry.path };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  /// Whether the seek reached its horizon and operations now run live. A
+  /// seek to a unit reaches it only by landing.
   handedOff(): boolean {
-    return this.live !== undefined && this.consumed >= this.total;
+    return this.live !== undefined && this.unit === undefined && this.consumed >= this.total;
   }
 
   /// Operations the replay has not consumed — a replayed run that exits
@@ -799,7 +931,10 @@ export class ReplayingStore implements HostStore {
     return new StoreError(status.CONFLICT, this.diverged, { kind: "conflict" });
   }
 
-  private next(op: "read" | "write", path: string): TranscriptEntry {
+  /// Take the next recorded operation for a run that asked `asked`: its
+  /// line, and the operation (a repeat line's restamped from its
+  /// progression). A sticky divergence, or running out, throws.
+  private take(asked: string): { index: number; entry: Operation } {
     this.last = undefined;
     if (this.diverged !== undefined) {
       throw new StoreError(status.CONFLICT, this.diverged, { kind: "conflict" });
@@ -812,20 +947,20 @@ export class ReplayingStore implements HostStore {
       if (this.shuttingDown?.() === true) {
         throw new StoreError(
           status.CANCELLED,
-          `${op} ${path}: the replay's transcript ends at the shutdown`,
+          `${asked}: the replay's transcript ends at the shutdown`,
           { kind: "cancelled" },
         );
       }
       const last = this.lastConsumed;
       const after = last === undefined ? "before any entry" : `after entry ${last}`;
       throw this.diverge(
-        `replay diverged: the transcript ran out ${after}, at ${op} ${path} — the ` +
+        `replay diverged: the transcript ran out ${after}, at ${asked} — the ` +
           `replayed run asked more of the world than the recorded one did`,
       );
     }
     // A repeat line answers its operations in turn, every one at its
     // line; it is consumed with the last of them.
-    const entry = segment.cycle[this.within % segment.cycle.length] as TranscriptEntry;
+    const entry = operationAt(segment, this.within);
     const index = segment.line;
     this.consumed += 1;
     this.within += 1;
@@ -835,14 +970,148 @@ export class ReplayingStore implements HostStore {
     }
     this.last = index;
     this.lastConsumed = index;
+    return { index, entry };
+  }
+
+  private next(op: "read" | "write", path: string): TranscriptEntry {
+    const { index, entry } = this.take(`${op} ${path}`);
     if (entry.op !== op || entry.path !== path) {
       throw this.diverge(
         `replay diverged at entry ${index}: the transcript recorded ` +
-          `${entry.op} ${entry.path}, the run asked ${op} ${path} — the ` +
+          `${describe(entry)}, the run asked ${op} ${path} — the ` +
           `block was not a function of its inputs`,
       );
     }
+    // Stamps are compared when both sides have one (spec 16).
+    const recorded = stampOf(entry);
+    const live = this.stamp?.();
+    if (recorded !== undefined && live !== undefined && recorded !== live) {
+      throw this.diverge(
+        `replay diverged at entry ${index}: ${op} ${path} came at stamp ${live}, ` +
+          `the recorded run's at stamp ${recorded}`,
+      );
+    }
     return entry;
+  }
+
+  // === Spec 16: turns, the replay key, seeks to a unit ===
+
+  /// The replay key the transcript's compat record declares.
+  replayKey(): string | undefined {
+    return this.compat;
+  }
+
+  /// Whether no operation is left to answer.
+  private exhausted(): boolean {
+    return this.segment >= this.segments.length;
+  }
+
+  /// The next turn line's budget and `woke`, and its line (spec 16,
+  /// *Budgets are inputs*): `undefined` when the replay has no operation
+  /// left — the recorded run (or a seek's prefix) ended at this boundary.
+  replayTurn(): { budget: bigint; woke: unknown; line: number } | undefined {
+    // Exhausted, the run ends here — diverged or not (its verdict is its
+    // divergence), as natively.
+    if (this.exhausted()) return undefined;
+    const { index, entry } = this.take("a turn");
+    if (entry.op !== "turn") {
+      throw this.diverge(
+        `replay diverged at entry ${index}: the transcript recorded ${describe(entry)}, ` +
+          `the run began a turn`,
+      );
+    }
+    const budget = integerOf(entry.budget);
+    if (budget === undefined) throw new StoreError(status.OTHER, "malformed turn line");
+    return { budget: BigInt(budget), woke: entry.woke, line: index };
+  }
+
+  /// Check a replayed turn's end against its turned line: a different
+  /// result, or stamp, is a divergence at that line. Its line.
+  replayTurned(result: number, stamp: bigint | undefined): number {
+    const { index, entry } = this.take(`a turn's end (result ${result})`);
+    if (entry.op !== "turned") {
+      throw this.diverge(
+        `replay diverged at entry ${index}: the transcript recorded ${describe(entry)}, ` +
+          `the run's turn ended (result ${result})`,
+      );
+    }
+    const recorded = stampOf(entry);
+    if (recorded !== undefined && stamp !== undefined && recorded !== stamp) {
+      throw this.diverge(
+        `replay diverged at entry ${index}: the turn ended at stamp ${stamp}, the recorded ` +
+          `one at stamp ${recorded}`,
+      );
+    }
+    if (integerOf(entry.result) !== result) {
+      throw this.diverge(
+        `replay diverged at entry ${index}: the recorded turn returned ${canonicalText(entry.result)}, ` +
+          `the replayed turn returned ${result}`,
+      );
+    }
+    return index;
+  }
+
+  /// Whether this is a seek's prefix, which hands off to live execution.
+  handsOff(): boolean {
+    return this.live !== undefined;
+  }
+
+  /// Hand a seek off to live execution now (idempotent): the hand-off
+  /// hook runs once.
+  handOff(): void {
+    this.liveStore();
+  }
+
+  /// The stamp a seek to a unit lands at, until it has landed.
+  stampHorizon(): bigint | undefined {
+    return this.unit?.stamp;
+  }
+
+  /// Whether a seek to a unit holds the Block at its landing point.
+  pauses(): boolean {
+    return this.unit?.pause === true;
+  }
+
+  /// A split turn returned `0` at the seek's `stamp` (spec 16, *Seek to
+  /// a unit*): by split invariance it made every recorded operation of the
+  /// turn stamped at or before `stamp`, so the next recorded operation
+  /// must be stamped after it. One stamped at or before it was skipped:
+  /// the Block broke split invariance, and the seek diverges there.
+  checkSplit(stamp: bigint): void {
+    const segment = this.segments[this.segment];
+    if (segment === undefined) return;
+    const next = operationAt(segment, this.within);
+    const at = stampOf(next);
+    if (next.op !== "turned" && at !== undefined && at <= stamp) {
+      throw this.diverge(
+        `replay diverged at entry ${segment.line}: the turn split at stamp ${stamp} returned ` +
+          `without ${describe(next)}, recorded at stamp ${at} — the block broke split invariance`,
+      );
+    }
+  }
+
+  /// A seek to a unit reached its landing point: the rest of the
+  /// transcript is dropped, so the next operation hands off, and what the
+  /// prefix consumed is answered (to fast-forward seeded sources). A prefix
+  /// that wrote to a wired target other than a resumable mount is refused.
+  land(): PreambleProfile {
+    const consumed = this.consumed;
+    const prefix = cutSegments(segmentsOf(this.lines).segments, consumed);
+    const write = this.peerWrite(prefix);
+    if (write !== undefined) {
+      throw new StoreError(
+        status.CONFLICT,
+        `cannot land the seek past entry ${write.line}: the prefix writes to '${write.path}', ` +
+          `an effect the live world will not hold`,
+        { kind: "conflict" },
+      );
+    }
+    this.unit = undefined;
+    this.segments = prefix;
+    this.segment = prefix.length;
+    this.within = 0;
+    this.total = consumed;
+    return preambleProfile(this.lines, consumed);
   }
 
   /// Before the first live operation of a seek: the hand-off hook runs
@@ -945,10 +1214,18 @@ export class PrefixArms {
   nextWatch = 0;
   nextTimer = 0;
   consoleMode: "raw" | "cooked" | undefined;
+  /// The last acknowledged `iso/turn/wake` write (spec 16): `null` for a
+  /// clear, undefined when the prefix wrote none — the wake set in force
+  /// at the handoff.
+  wake: unknown;
 
   observe(replayed: Replayed): void {
     if (replayed.op === "write") {
       if (replayed.written === undefined) return;
+      if (replayed.path === "iso/turn/wake") {
+        this.wake = replayed.data ?? null;
+        return;
+      }
       if (replayed.path === "iso/console/tty/mode") {
         if (replayed.data === "raw" || replayed.data === "cooked") this.consoleMode = replayed.data;
         return;
@@ -1023,4 +1300,211 @@ export class PrefixArms {
     }
     if (oldest !== undefined) this.watches.delete(oldest);
   }
+}
+
+// === Spec 16: turn lines, stamps, compat and clock records ===
+//
+// isotope/spec/16-turns-and-checkpoints.md, *Transcript Additions*, as the
+// native `transcript.rs` writes and reads them: a turn-driven Block's
+// transcript gains a turn line before each turn and a turned line after it
+// (both operations), every operation entry carries the Block's
+// `turn_stamp` when the module exports one, a repeat line holds its
+// stamped operations' stamps as a progression `{first, step}`, a recording
+// whose artifact declares a replay key opens with a compat record, and the
+// native simulated scheduler's clock records are lines that are not
+// operations.
+
+/// A turn line: the budget and `woke` of the turn about to run.
+export interface TurnLine {
+  op: "turn";
+  budget: number | RawJson;
+  woke: unknown;
+}
+
+/// A turned line: the turn's result, and its stamp after it.
+export interface TurnedLine {
+  op: "turned";
+  result: number;
+  stamp?: number | RawJson;
+}
+
+/// The compat record (spec 16, *The replay key*): a transcript's first
+/// line when the recorded artifact declares a replay key.
+export interface CompatRecord {
+  op: "compat";
+  replay_key: string;
+}
+
+/// A clock record (spec 16, *Clock records*): virtual time the native
+/// simulated scheduler passed on the Block's clock since its last line.
+export interface ClockRecord {
+  op: "clock";
+  advance_ns: number | RawJson;
+}
+
+/// Spec 16's lines.
+export type Spec16Line = TurnLine | TurnedLine | CompatRecord | ClockRecord;
+
+/// An operation a replay answers from: a boundary operation's entry, or a
+/// turn or turned line.
+export type Operation = TranscriptEntry | TurnLine | TurnedLine;
+
+const U64_LIMIT = 2n ** 64n;
+
+/// An unsigned 64-bit integer as a line holds it: a number, or RawJson
+/// past 2^53 (both formats parse it so).
+const u64Of = (value: unknown): bigint | undefined => {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : undefined;
+  if (typeof value === "bigint") return value >= 0n && value < U64_LIMIT ? value : undefined;
+  if (value instanceof RawJson && /^\d+$/.test(value.text)) {
+    const n = BigInt(value.text);
+    return n < U64_LIMIT ? n : undefined;
+  }
+  return undefined;
+};
+
+/// A u64 as a line carries it: exact either way.
+export const u64Value = (n: bigint): number | RawJson =>
+  n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : new RawJson(n.toString());
+
+/// An operation line's stamp, if it carries one.
+export const stampOf = (line: unknown): bigint | undefined =>
+  line !== null && typeof line === "object" ? u64Of((line as Record<string, unknown>)["stamp"]) : undefined;
+
+/// `line` carrying `stamp` (or, with none, no stamp) instead of its own.
+function restamped<T extends Operation>(line: T, stamp: bigint | undefined): T {
+  const copy = { ...line } as Record<string, unknown>;
+  if (stamp === undefined) delete copy["stamp"];
+  else copy["stamp"] = u64Value(stamp);
+  return copy as T;
+}
+
+/// An operation's identity for repeat lines: its stamp's value left out
+/// (whether it carries one is kept), so operations that differ only in
+/// their stamps repeat.
+function identity(line: Operation): unknown {
+  return Object.hasOwn(line, "stamp") ? { ...line, stamp: null } : line;
+}
+
+/// A repeat line's stamp progression.
+interface Progression {
+  first: bigint;
+  step: bigint;
+}
+
+/// A repeat line's progression, when it holds one.
+function progressionOf(line: unknown): Progression | undefined {
+  const stamp = (line as Record<string, unknown>)["stamp"];
+  if (stamp === null || typeof stamp !== "object") return undefined;
+  const first = u64Of((stamp as Record<string, unknown>)["first"]);
+  const step = u64Of((stamp as Record<string, unknown>)["step"]);
+  return first === undefined || step === undefined ? undefined : { first, step };
+}
+
+/// How many of a cycle's operations before position `j` carry a stamp
+/// (`stamped` marks the cycle's stamped positions).
+function stampedBefore(stamped: readonly boolean[], j: number): bigint {
+  const period = stamped.length;
+  const perCycle = stamped.filter((s) => s).length;
+  const partial = stamped.slice(0, j % period).filter((s) => s).length;
+  return BigInt(Math.floor(j / period)) * BigInt(perCycle) + BigInt(partial);
+}
+
+/// The `j`th operation (from 0) of a segment: a single line's own, or a
+/// repeat line's cycle entry, restamped from the line's progression (none
+/// without one) when the entry is stamped.
+function operationAt(segment: Segment, j: number): Operation {
+  const template = segment.cycle[j % segment.cycle.length] as Operation;
+  if (segment.repeat !== true || stampOf(template) === undefined) return template;
+  const n = stampedBefore(
+    segment.cycle.map((op) => stampOf(op) !== undefined),
+    j,
+  );
+  const p = segment.stamps;
+  return restamped(template, p === undefined ? undefined : p.first + n * p.step);
+}
+
+/// A repeat line's stamp progression as a recorder builds it: the first
+/// stamp, the step (known from the second), and how many stamped
+/// operations it holds — the native `Stamps`.
+class Stamps {
+  private first: bigint | undefined;
+  private step: bigint | undefined;
+  private count = 0n;
+
+  /// Whether an operation stamped `stamp` (or not stamped) continues it.
+  fits(stamp: bigint | undefined): boolean {
+    if (stamp === undefined || this.first === undefined) return true;
+    if (this.step === undefined) return stamp >= this.first;
+    return this.first + this.count * this.step === stamp;
+  }
+
+  /// Count an operation that fits.
+  take(stamp: bigint | undefined): void {
+    if (stamp === undefined) return;
+    if (this.first === undefined) this.first = stamp;
+    else if (this.step === undefined) this.step = stamp - this.first;
+    this.count += 1n;
+  }
+
+  /// The repeat line's `stamp`, once it has a first.
+  writeTo(run: RepeatLine): void {
+    if (this.first === undefined) return;
+    run.stamp = { first: u64Value(this.first), step: u64Value(this.step ?? 0n) };
+  }
+}
+
+/// What a divergence report calls a recorded operation.
+function describe(op: Operation): string {
+  if (op.op === "turn") return `a turn of budget ${canonicalText(op.budget)}`;
+  if (op.op === "turned") return `a turn's end (result ${canonicalText(op.result)})`;
+  return `${op.op} ${op.path}`;
+}
+
+/// Refuse a malformed turn or turned line when the transcript loads, as
+/// natively: a turn line needs a u64 `budget` and a `woke`, a turned line
+/// an integer `result`.
+function checkTurnLine(line: Operation): void {
+  if (line.op === "turn" && (u64Of(line.budget) === undefined || !Object.hasOwn(line, "woke"))) {
+    throw new StoreError(status.OTHER, "malformed turn line");
+  }
+  if (line.op === "turned") {
+    const result = (line as unknown as Record<string, unknown>)["result"];
+    const integral =
+      (typeof result === "number" && Number.isSafeInteger(result)) ||
+      (result instanceof RawJson && /^-?\d+$/.test(result.text));
+    if (!integral) throw new StoreError(status.OTHER, "malformed turned line");
+  }
+}
+
+/// A turn line's value.
+function turnLine(budget: bigint, woke: unknown): TurnLine {
+  return { budget: u64Value(budget), op: "turn", woke };
+}
+
+/// A turned line's value.
+function turnedLine(result: number, stamp: bigint | undefined): TurnedLine {
+  const line: TurnedLine = { op: "turned", result };
+  if (stamp !== undefined) line.stamp = u64Value(stamp);
+  return line;
+}
+
+/// A compat record's value.
+function compatRecord(key: string): CompatRecord {
+  return { op: "compat", replay_key: key };
+}
+
+/// The key a compat record declares; only a transcript's first line
+/// declares one.
+function compatKey(line: unknown, index: number): string {
+  const key = (line as Record<string, unknown>)["replay_key"];
+  if (index !== 0 || typeof key !== "string") {
+    throw new StoreError(status.OTHER, `malformed compat record at line ${index}`);
+  }
+  return key;
+}
+
+/// Read a transcript's replay key (its compat record), or undefined.
+export function transcriptReplayKey(lines: readonly TranscriptLine[]): string | undefined {
+  return segmentsOf(lines).compat;
 }
