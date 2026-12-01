@@ -51,7 +51,13 @@ marks changes that need caller edits or change observable behaviour.
   deadline, timer or `iso/time/after/{ms}` watch, on every Block's clock at
   once. Inside a turn, `iso/time/after/{ms}` answers absent under
   `Simulation`. A replayed turn-driven Block evaluates no wakes: each turn
-  follows the last with its next grant.
+  follows the last with its next grant. A held Block (a `stopped` return,
+  a paused seek) gives up the grant while held, so the others run on. A
+  wait on a target keeps one pending read, polled with a waker that asks
+  the scheduler for a scheduling point, so live input (the console, a host
+  socket) wakes an idle Block even when nothing else runs, and a timer
+  that came due while its Block was busy fires as the Block goes idle.
+  Every simulated instance of a runtime shares one virtual time.
 - featherweight-runtime: clock records on transcripts (spec 16, *Clock
   records*). Under `Determinism::Simulation`, a transcribed Block's
   recording gains `{"op": "clock", "advance_ns": n}` lines for the virtual

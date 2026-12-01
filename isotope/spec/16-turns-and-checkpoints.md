@@ -1,9 +1,9 @@
 # Turns, Checkpoints and Inspection
 
 **Status: Draft — stage 1 (turns) implemented in the reference runtime**
-(*Turns*, *Transcript Additions*, *Turns Under Determinism*; only shutdown
-releases a stop). Holds, checkpoints, observation and the browser host are
-later stages (*What Changes From Today*).
+(*Turns*, *Transcript Additions*, *Turns Under Determinism* steps 1–5;
+only shutdown releases a stop). Holds, checkpoints, observation and the
+browser host are later stages (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from
@@ -541,13 +541,16 @@ the run so far.
 2. **Wakes are evaluated at scheduling points.** When a grant ends (a turn
    returns, a call parks, a Block exits) and before the next draw, the
    runtime visits every idle turn-driven Block in ascending transcript-key
-   order. For each one it checks, in order: its mailbox (non-empty),
-   shutdown requested, each wake-set watch in wake-set order, its
-   wake-set deadline (at or before its virtual now, read with the peek of
-   step 4), and each armed `iso/watches` watch in arming order. A watch is
-   checked by reading its target through the Block's namespace, tried once
-   as in *A turn never waits*. Peer-served targets were refused at the
-   write, so every target is a host or `/iso` path. An
+   order. It first fires the Block's `iso/timers` timers whose instants
+   have passed (delivering their events to its mailbox), then checks, in
+   order: its mailbox (non-empty), shutdown requested, each wake-set watch
+   in wake-set order, its wake-set deadline (at or before its virtual now,
+   read with the peek of step 4), and each armed `iso/watches` watch in
+   arming order. A watch is checked by polling a read of its target
+   through the Block's namespace, without waiting, as in *A turn never
+   waits*; the one read is kept from the first evaluation that polls it
+   until it completes. Peer-served targets were refused at the write, so
+   every target is a host or `/iso` path. An
    `iso/time/after/{ms}` watch is not read: it is satisfied once the
    Block's virtual now reaches the instant `ms` after it was armed (for a
    wake-set watch, after the idle return that armed the wake set). A Block
@@ -565,21 +568,22 @@ the run so far.
    now to its earliest deadline. It reads every clock with a **peek** that
    does not tick (an ordinary virtual-clock read advances one tick, spec
    12). It takes the smallest span `d` and advances **every Block's**
-   virtual clock by `d`, call-parked ones included, so that the instance
-   shares one passage of time. (A clock that moves in whole ticks rounds
-   `d` up to one, so the earliest instant is reached; the reference
-   scheduler spans every Block it schedules, across instances.) It then
-   fires everything whose span is now zero (timers deliver their events)
-   and returns to step 2. Only idle Blocks' instants are considered: a
-   timer or `iso/time/after/{ms}` watch of a Block that is runnable or
-   parked on a call fires once that Block is idle again and its instant
-   has passed.
+   virtual clock by `d`, call-parked ones included (see *One time per
+   scheduler*, below). A clock that moves in whole ticks rounds `d` up to
+   a whole tick, so the earliest instant is reached. It then fires
+   everything whose span is now zero (timers deliver their events) and
+   returns to step 2. Only idle Blocks' instants are considered: a timer
+   or `iso/time/after/{ms}` watch of a Block that is runnable or parked on
+   a call fires at the first evaluation after that Block is idle again,
+   its instant having passed.
 5. **Deadlock** is exactly as today (spec 12; the reference `turnstile`):
    no Block runnable, no grant held, no deadline pending, and some Block
    parked on a call. An idle Block with only watches that no turn can
    satisfy is quiet, not deadlocked. A hold never creates a deadlock: a
    call whose callee's serve turn returned without answering fails at
-   once (*Holds*), so no caller stays parked on a held callee.
+   once (*Holds*), so no caller stays parked on a held callee, and a held
+   Block (one that returned `stopped`, or a seek paused at its landing)
+   gives up its grant while it is held, so the other Blocks run on.
 6. **Management actions** (holds, captures, steps, serve turns,
    observation turns) act only at scheduling points and consume no draws,
    so they do not perturb the seeded draw sequence. A hold can still add
@@ -587,8 +591,25 @@ the run so far.
    a turn like any other for steps 1–5, except that it is granted without
    a draw.
 
+**One time per scheduler.** Every Block a scheduler schedules shares one
+virtual time: when it passes time (step 4), it advances every one of
+their clocks by the same span. In the reference runtime one scheduler
+serves every simulated instance of the runtime, so its instances share
+one time, not only the Blocks of one instance. The reason is that one
+scheduler serves them all. With a time per instance, step 4 would have
+no single next instant: an instance whose Blocks wait on another
+instance (a call into it, answered once that instance's deadline
+passes) could be left waiting forever on a deadline measured on a clock
+it does not share. With one time, step 4's smallest span is the next
+instant anywhere in the runtime.
+
 Wakes from live inputs, such as a host edge's sockets or host stdio,
-remain outside the claim, as host-driven traffic is today.
+remain outside the claim, as host-driven traffic is today: when they
+arrive relative to the schedule is the host's, not the seed's. They are
+never lost. A target's pending read is polled with a waker that asks the
+scheduler for a scheduling point, so input that arrives while no Block
+can run revives the schedule, and the Block's wake is found by the
+evaluation that point makes.
 
 Under `Live` and `Seeded`, wake-set watches are armed as background waits
 (the reference reuses the watch machinery without the mailbox event). The

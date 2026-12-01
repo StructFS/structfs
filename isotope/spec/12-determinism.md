@@ -107,6 +107,14 @@ implementation uses, per Block:
   `9223372036854` ms (the longest whose nanoseconds fit an i64) is
   refused, live or seeded, as `invalid_argument` with the message
   `time/after: duration exceeds 9223372036854 ms`.
+- **One time per scheduler**: each Block's clock is its own (its reads
+  tick it alone), but under a deterministic scheduler the scheduler's
+  passages of time advance every Block it schedules by the same span —
+  across instances too, when one scheduler serves several, as the
+  reference runtime's does. One scheduler serving them all is the reason:
+  a time per instance would give it no single next instant, and could
+  leave an instance waiting forever on another's deadline (spec 16, *One
+  time per scheduler*).
 - **Saturation**: the virtual clock never wraps. Its tick count and
   `time/now_unix_ns` saturate at `i64::MAX` (2262-04-11T23:47:16.854Z),
   and a seek's fast-forward saturates with them.
