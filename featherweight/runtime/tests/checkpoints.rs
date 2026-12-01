@@ -1675,6 +1675,65 @@ async fn iso_timers_watches_and_the_terminal_cross_a_restore() {
     release(&mut mgmt, inst).await;
 }
 
+/// Spec 16 (archive S1): a guest-chosen value shaped like a Reference — a
+/// timer tag naming a page that is not there, a path out of the store, an
+/// item name — is held encoded: the capture commits, counts nothing for
+/// it, and the fork holds the guest's tags again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_tag_shaped_like_a_reference_is_only_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let item = format!("pages/sha256_{}", "0".repeat(64));
+    let wat = scripted(
+        &[(
+            &[
+                ("iso/timers", r#"{"ms":10000,"tag":{"path":"pages/x"}}"#),
+                (
+                    "iso/timers",
+                    r#"{"ms":10000,"tag":{"path":"blobs/../../dev/zero"}}"#,
+                ),
+                (
+                    "iso/timers",
+                    &format!(r#"{{"ms":10000,"tag":{{"path":"{item}"}}}}"#),
+                ),
+            ],
+            1,
+        )],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("idle")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let iso = field(&entry(&mut mgmt, id, "held/c").await, "iso").unwrap();
+    let Some(Value::String(timers)) = field(&iso, "timers/encoded") else {
+        panic!("the tags are not held encoded: {iso:?}")
+    };
+    for tag in ["pages/x", "blobs/../../dev/zero", item.as_str()] {
+        assert!(timers.contains(tag), "{timers}");
+    }
+    let fork = restore(&mut mgmt, id, none()).await.unwrap();
+    turn_when(&mut mgmt, fork, "held/c#2", status_is("idle")).await;
+    let again = checkpoint(&mut mgmt, fork).await.unwrap();
+    let forked = field(&entry(&mut mgmt, again, "held/c#2").await, "iso").unwrap();
+    let Some(Value::String(timers)) = field(&forked, "timers/encoded") else {
+        panic!("{forked:?}")
+    };
+    for tag in ["pages/x", "blobs/../../dev/zero", item.as_str()] {
+        assert!(timers.contains(tag), "{timers}");
+    }
+    release(&mut mgmt, fork).await;
+    release(&mut mgmt, inst).await;
+}
+
 /// Spec 16 (semantics F6): the pages replies are written into count, with
 /// no help from the hint: under verification, a capture after a reply
 /// changed page 1 (the counter's `iso/random/int` answer at tick 4000),

@@ -79,9 +79,11 @@ impl ManagementStore {
         self
     }
 
-    /// Bound the bytes the store's pages and blobs hold together (16 GiB
-    /// by default). Writing an item past it, or a capture that would, is
-    /// `resource_limit` (spec 16, *The page and blob stores*).
+    /// Bound the bytes the store's pages, blobs and checkpoint values (by
+    /// their Value JSON encoding) hold together ([`Self::DEFAULT_QUOTA`],
+    /// 16 GiB, by default). Writing an item or importing a checkpoint past
+    /// it, or a capture that would, is `resource_limit` (spec 16, *The page
+    /// and blob stores*).
     pub fn with_archive_quota(self, bytes: u64) -> Self {
         self.inner.archive.set_limits(|limits| limits.quota = bytes);
         self
@@ -117,6 +119,39 @@ impl ManagementStore {
         let own = weak.clone();
         crate::namespace::async_host_store(WeakManagement(weak))
             .with_sink_writes(Arc::new(move |path: &Path| own_instance(&own, path)))
+    }
+
+    /// A page's size in bytes: every `pages/<h>` item is exactly this long.
+    pub const PAGE_SIZE: u64 = crate::archive::PAGE_SIZE as u64;
+
+    /// The default bound on one blob.
+    pub const MAX_BLOB_BYTES: u64 = crate::archive::MAX_BLOB_BYTES;
+
+    /// The bound on one checkpoint value's Value JSON encoding.
+    pub const MAX_VALUE_BYTES: u64 = crate::archive::MAX_VALUE_BYTES;
+
+    /// The default archive quota ([`Self::with_archive_quota`]).
+    pub const DEFAULT_QUOTA: u64 = crate::archive::DEFAULT_QUOTA;
+
+    /// The store paths (`pages/sha256_<hex>`, `blobs/sha256_<hex>`) of the
+    /// items checkpoint `value` names — only its `definition`, each
+    /// block's `artifact` and `memory.pages`, the fields an item's count
+    /// covers — with its shape checked as an import checks it
+    /// (`invalid_argument` otherwise). What exports and imports a
+    /// checkpoint directory walks.
+    pub fn checkpoint_items(value: &Value) -> Result<Vec<String>, Error> {
+        Ok(crate::archive::checkpoint_items(value)?
+            .into_iter()
+            .map(|(kind, name)| format!("{}/{name}", kind.collection()))
+            .collect())
+    }
+
+    /// Import checkpoint `value` as id `id` (spec 16, *Checkpoints are
+    /// values*), as a directory of checkpoints is read back: ids are minted
+    /// in order, so one below the next id is `conflict`, and the ids taken
+    /// after continue from it. Its items must be present.
+    pub fn import_checkpoint(&self, id: u64, value: Value) -> Result<(), Error> {
+        self.inner.archive.import_at(Some(id), value).map(|_| ())
     }
 
     /// Name the transcripts a restore's `replay` may read: `provider`
@@ -336,8 +371,8 @@ fn write(surface: &Surface, to: &Path, data: Record) -> DetachedFuture<Path> {
                     return ready(Err(Error::not_found(to.clone())));
                 };
                 if !tail.is_empty() {
-                    return ready(Err(Error::permission_denied(
-                        "release a checkpoint at checkpoints/<c>",
+                    return ready(Err(Error::conflict(
+                        "a checkpoint value is immutable; release it at checkpoints/<c>",
                     )));
                 }
                 let label = data
@@ -1079,7 +1114,7 @@ mod tests {
                 .with_determinism(crate::Determinism::Simulation { seed: 9 }),
         );
         let other = fresh.management_store(dir.path());
-        for (kind, name) in crate::archive::items_named(&value) {
+        for (kind, name) in crate::archive::checkpoint_items(&value).unwrap() {
             let bytes = mgmt.inner.archive.get(kind, &name).unwrap();
             other.inner.archive.put(kind, &bytes, None).unwrap();
         }

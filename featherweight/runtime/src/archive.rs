@@ -92,24 +92,231 @@ pub(crate) fn item_of(path: &str) -> Option<(Kind, String)> {
     is_item_name(name).then(|| (kind, name.to_string()))
 }
 
-/// Every item a checkpoint value names (by its References), in order.
-pub(crate) fn items_named(value: &Value) -> BTreeSet<(Kind, String)> {
-    fn walk(value: &Value, out: &mut BTreeSet<(Kind, String)>) {
-        if let Some(link) = Reference::from_value(value) {
-            if let Some(item) = item_of(&link.path) {
-                out.insert(item);
-            }
-            return;
-        }
-        match value {
-            Value::Map(map) => map.values().for_each(|v| walk(v, out)),
-            Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
-            _ => {}
+/// The most bytes one checkpoint value may encode to (its pages and blobs
+/// are items, not part of it).
+pub(crate) const MAX_VALUE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// The most pending and failed checkpoint entries one store keeps: past it
+/// a new capture is `overloaded` until some are released.
+pub(crate) const MAX_UNSETTLED: usize = 64;
+
+/// A checkpoint value's encoded size (Value JSON), as the quota counts it.
+pub(crate) fn value_size(value: &Value) -> u64 {
+    use structfs_core_store::Codec;
+    structfs_serde_store::MultiCodec::standard()
+        .encode(value, &structfs_core_store::Format::VALUE_JSON)
+        .map_or(u64::MAX, |bytes| bytes.len() as u64)
+}
+
+/// The item a field the spec defines as an item Reference names: `kind`,
+/// or `invalid_argument` naming `what`.
+fn item_field(value: Option<&Value>, kind: Kind, what: &str) -> Result<String, Error> {
+    value
+        .and_then(Reference::from_value)
+        .filter(|link| link.type_info.is_none())
+        .and_then(|link| item_of(&link.path))
+        .filter(|(found, _)| *found == kind)
+        .map(|(_, name)| name)
+        .ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "a checkpoint's {what} is a Reference to {}/sha256_<hex>",
+                kind.collection()
+            ))
+        })
+}
+
+fn non_negative(value: &Value) -> Option<u64> {
+    match value {
+        Value::Unsigned(n) => Some(*n),
+        Value::Integer(n) => u64::try_from(*n).ok(),
+        _ => None,
+    }
+}
+
+/// Whether `value` holds a Reference-shaped map anywhere.
+fn has_reference(value: &Value) -> bool {
+    if Reference::from_value(value).is_some() {
+        return true;
+    }
+    match value {
+        Value::Map(map) => map.values().any(has_reference),
+        Value::Array(items) => items.iter().any(has_reference),
+        _ => false,
+    }
+}
+
+/// The items a checkpoint value names, and its shape checked (spec 16,
+/// *What a checkpoint holds*): only its `definition`, each block's
+/// `artifact` and each block's `memory.pages` are item References — the
+/// only fields an item's count covers — and no other Reference appears
+/// anywhere (a guest-chosen value with one is held encoded,
+/// `checkpoint::guest_out`). Every other field is shape-checked, the
+/// `label` at most 256 bytes, the whole at most [`MAX_VALUE_BYTES`].
+/// Anything else is `invalid_argument`; a pending or failed entry's shape
+/// is `conflict`.
+pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>, Error> {
+    fn bad<T>(what: String) -> Result<T, Error> {
+        Err(Error::invalid_argument(format!("a checkpoint's {what}")))
+    }
+    let Value::Map(map) = value else {
+        return Err(Error::invalid_argument("a checkpoint is a map"));
+    };
+    if map.get("pending") == Some(&Value::Bool(true)) {
+        return Err(Error::conflict("checkpoint is pending"));
+    }
+    if map.contains_key("failed") {
+        return Err(Error::conflict("checkpoint failed"));
+    }
+    if value_size(value) > MAX_VALUE_BYTES {
+        return Err(Error::resource_limit(format!(
+            "a checkpoint value is at most {MAX_VALUE_BYTES} bytes"
+        )));
+    }
+    for key in map.keys() {
+        if !matches!(
+            key.as_str(),
+            "definition" | "label" | "instance" | "parent" | "determinism" | "scheduler" | "blocks"
+        ) {
+            return bad(format!("field '{key}' is not one a checkpoint holds"));
         }
     }
-    let mut out = BTreeSet::new();
-    walk(value, &mut out);
-    out
+    let mut items = BTreeSet::new();
+    items.insert((
+        Kind::Blob,
+        item_field(map.get("definition"), Kind::Blob, "definition")?,
+    ));
+    match map.get("label") {
+        None => {}
+        Some(Value::String(label)) if label.len() <= 256 => {}
+        Some(_) => return bad("label is a string of at most 256 bytes".into()),
+    }
+    for key in ["instance", "parent"] {
+        if map.get(key).is_some_and(|v| non_negative(v).is_none()) {
+            return bad(format!("{key} is a non-negative integer"));
+        }
+    }
+    match map.get("determinism") {
+        Some(Value::Map(mode)) => {
+            let seeded = match mode.get("mode") {
+                Some(Value::String(m)) if m == "live" => false,
+                Some(Value::String(m)) if m == "seeded" || m == "simulation" => true,
+                _ => return bad("determinism.mode is live, seeded or simulation".into()),
+            };
+            if mode.keys().any(|k| k != "mode" && k != "seed")
+                || seeded != mode.get("seed").is_some_and(|s| non_negative(s).is_some())
+            {
+                return bad("determinism is {mode, seed?}".into());
+            }
+        }
+        _ => return bad("determinism is a map".into()),
+    }
+    match map.get("scheduler") {
+        None | Some(Value::Null) => {}
+        Some(Value::Map(s)) if s.len() == 1 && s.get("rng").and_then(non_negative).is_some() => {}
+        Some(_) => return bad("scheduler is null or {rng}".into()),
+    }
+    let Some(Value::Map(blocks)) = map.get("blocks") else {
+        return bad("blocks is a map".into());
+    };
+    for (key, entry) in blocks {
+        let Value::Map(entry) = entry else {
+            return bad(format!("block '{key}' is not a map"));
+        };
+        items.insert((
+            Kind::Blob,
+            item_field(
+                entry.get("artifact"),
+                Kind::Blob,
+                &format!("block '{key}' artifact"),
+            )?,
+        ));
+        let status = match entry.get("status") {
+            Some(Value::String(status))
+                if matches!(status.as_str(), "created" | "running" | "idle" | "stopped") =>
+            {
+                status.as_str()
+            }
+            _ => return bad(format!("block '{key}' status")),
+        };
+        for (field, value) in entry {
+            match field.as_str() {
+                "artifact" => {}
+                "memory" => {
+                    let Value::Map(memory) = value else {
+                        return bad(format!("block '{key}' memory is a map"));
+                    };
+                    if memory.get("page_size").and_then(non_negative) != Some(PAGE_SIZE as u64)
+                        || memory
+                            .keys()
+                            .any(|k| !matches!(k.as_str(), "page_size" | "size" | "pages"))
+                    {
+                        return bad(format!(
+                            "block '{key}' memory is {{page_size: 65536, size, pages}}"
+                        ));
+                    }
+                    let size = memory
+                        .get("size")
+                        .and_then(non_negative)
+                        .filter(|size| *size <= u64::from(u32::MAX))
+                        .map_or_else(|| bad::<u64>(format!("block '{key}' memory.size")), Ok)?;
+                    let pages = match memory.get("pages") {
+                        Some(Value::Map(pages)) => pages,
+                        None => continue,
+                        Some(_) => return bad(format!("block '{key}' memory.pages is a map")),
+                    };
+                    for (page, link) in pages {
+                        if PathComponent::id_of(page).is_none_or(|page| page >= size) {
+                            return bad(format!("block '{key}' page index '{page}'"));
+                        }
+                        items.insert((
+                            Kind::Page,
+                            item_field(
+                                Some(link),
+                                Kind::Page,
+                                &format!("block '{key}' page {page}"),
+                            )?,
+                        ));
+                    }
+                }
+                "globals" => {
+                    let Value::Map(globals) = value else {
+                        return bad(format!("block '{key}' globals is a map"));
+                    };
+                    for (name, global) in globals {
+                        let typed = match global {
+                            Value::Map(g) if g.len() == 1 => match g.iter().next() {
+                                Some((t, Value::Integer(_) | Value::Unsigned(_)))
+                                    if matches!(t.as_str(), "i32" | "i64") =>
+                                {
+                                    true
+                                }
+                                Some((t, v)) if matches!(t.as_str(), "f32" | "f64") => {
+                                    non_negative(v).is_some()
+                                }
+                                Some((t, Value::Bytes(b))) if t == "v128" => b.len() == 16,
+                                _ => false,
+                            },
+                            _ => false,
+                        };
+                        if !typed {
+                            return bad(format!("block '{key}' global '{name}' is not typed"));
+                        }
+                    }
+                }
+                _ if has_reference(value) => {
+                    return bad(format!(
+                        "block '{key}' holds a Reference at '{field}': only pages and blobs are \
+                         named by Reference"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if status == "created" && entry.contains_key("memory") {
+            return bad(format!("block '{key}' was created only, yet holds memory"));
+        }
+    }
+    Ok(items)
 }
 
 struct Item {
@@ -126,11 +333,13 @@ enum Entry {
     Pending { from: Option<u64> },
     /// It failed; released with `null`.
     Failed { from: Option<u64>, error: String },
-    /// A checkpoint value, and the items it names.
+    /// A checkpoint value, the items it names, and its encoded size (as the
+    /// quota charges it).
     Held {
         from: Option<u64>,
         value: Value,
         items: BTreeSet<(Kind, String)>,
+        size: u64,
     },
 }
 
@@ -180,6 +389,11 @@ impl State {
             .values()
             .filter(|entry| matches!(entry, Entry::Held { .. }))
             .count()
+    }
+
+    /// Pending and failed entries.
+    fn unsettled(&self) -> usize {
+        self.checkpoints.len() - self.held()
     }
 }
 
@@ -404,32 +618,6 @@ impl Archive {
         }
     }
 
-    /// Take provisional references on every item `names` lists, or none:
-    /// `not_found` naming the first missing one.
-    pub(crate) fn select_all(
-        &self,
-        names: &BTreeSet<(Kind, String)>,
-        guard: &mut Provisional,
-    ) -> Result<(), Error> {
-        let mut state = self.lock();
-        if let Some((kind, name)) = names
-            .iter()
-            .find(|(kind, name)| !state.items(*kind).contains_key(name))
-        {
-            return Err(Error::not_found(Path::from_components(vec![
-                kind.collection().to_string(),
-                name.clone(),
-            ])));
-        }
-        for (kind, name) in names {
-            if let Some(item) = state.items(*kind).get_mut(name) {
-                item.provisional += 1;
-            }
-            guard.items.push((*kind, name.clone()));
-        }
-        Ok(())
-    }
-
     /// An item's bytes.
     pub(crate) fn get(&self, kind: Kind, name: &str) -> Option<Arc<[u8]>> {
         self.lock()
@@ -503,10 +691,30 @@ impl Archive {
         Ok(())
     }
 
-    /// Mint a pending checkpoint id for a capture of instance `from`.
+    /// Charge a checkpoint value of `size` bytes to the quota.
+    fn charge(&self, state: &mut State, size: u64) -> Result<(), Error> {
+        let quota = self.limits().quota;
+        if state.stored.saturating_add(size) > quota {
+            return Err(Error::resource_limit(format!(
+                "the archive's quota of {quota} bytes is full"
+            )));
+        }
+        state.stored += size;
+        Ok(())
+    }
+
+    /// Mint a pending checkpoint id for a capture of instance `from`:
+    /// `overloaded` while [`MAX_UNSETTLED`] pending and failed entries are
+    /// held (until a capture runs or a failure is released).
     pub(crate) fn reserve(&self, from: Option<u64>) -> Result<u64, Error> {
         let mut state = self.lock();
         self.bounded(&state)?;
+        if state.unsettled() >= MAX_UNSETTLED {
+            return Err(Error::overloaded(format!(
+                "the store holds {MAX_UNSETTLED} pending and failed checkpoints; release the \
+                 failed ones first"
+            )));
+        }
         let id = state.next;
         state.next += 1;
         state.checkpoints.insert(id, Entry::Pending { from });
@@ -517,9 +725,29 @@ impl Archive {
     /// every item it names counts it. The capture's provisional references
     /// (`guard`) are released after, so nothing is unreferenced between.
     pub(crate) fn commit(&self, id: u64, value: Value, guard: Provisional) -> Result<(), Error> {
-        let items = items_named(&value);
+        let checked = checkpoint_items(&value);
+        let size = value_size(&value);
         let mut state = self.lock();
-        if let Err(error) = self.bounded(&state) {
+        let items = match checked {
+            Ok(items) => items,
+            Err(error) => {
+                let from = state.checkpoints.get(&id).and_then(Entry::from);
+                state.checkpoints.insert(
+                    id,
+                    Entry::Failed {
+                        from,
+                        error: error.to_string(),
+                    },
+                );
+                drop(state);
+                drop(guard);
+                return Err(error);
+            }
+        };
+        if let Err(error) = self
+            .bounded(&state)
+            .and_then(|()| self.charge(&mut state, size))
+        {
             let from = state.checkpoints.get(&id).and_then(Entry::from);
             state.checkpoints.insert(
                 id,
@@ -548,6 +776,7 @@ impl Archive {
                     error: missing.to_string(),
                 },
             );
+            state.stored = state.stored.saturating_sub(size);
             drop(state);
             drop(guard);
             return Err(missing);
@@ -558,9 +787,15 @@ impl Archive {
             }
         }
         let from = state.checkpoints.get(&id).and_then(Entry::from);
-        state
-            .checkpoints
-            .insert(id, Entry::Held { from, value, items });
+        state.checkpoints.insert(
+            id,
+            Entry::Held {
+                from,
+                value,
+                items,
+                size,
+            },
+        );
         drop(state);
         drop(guard);
         Ok(())
@@ -580,14 +815,30 @@ impl Archive {
         );
     }
 
-    /// `write checkpoints <value>`: import a checkpoint value. Every item
-    /// it names must be present (`not_found`, naming the first missing
-    /// one); a pending or failed entry's shape is `conflict`.
+    /// `write checkpoints <value>`: import a checkpoint value, its shape
+    /// checked strictly ([`checkpoint_items`]). Every item it names must be
+    /// present (`not_found`, naming the first missing one); a pending or
+    /// failed entry's shape is `conflict`.
     pub(crate) fn import(&self, value: Value) -> Result<u64, Error> {
-        check_checkpoint(&value)?;
-        let items = items_named(&value);
+        self.import_at(None, value)
+    }
+
+    /// Import a checkpoint value as id `at` (the next id when `None`):
+    /// ids are minted in order, so `at` below the next is `conflict`; the
+    /// ids after it continue from it.
+    pub(crate) fn import_at(&self, at: Option<u64>, value: Value) -> Result<u64, Error> {
+        let items = checkpoint_items(&value)?;
+        let size = value_size(&value);
         let mut state = self.lock();
         self.bounded(&state)?;
+        if let Some(at) = at {
+            if at < state.next {
+                return Err(Error::conflict(format!(
+                    "checkpoint id {at} is taken: the store mints from {}",
+                    state.next
+                )));
+            }
+        }
         if let Some((kind, name)) = items
             .iter()
             .find(|(kind, name)| !state.items(*kind).contains_key(name))
@@ -597,19 +848,21 @@ impl Archive {
                 name.clone(),
             ])));
         }
+        self.charge(&mut state, size)?;
         for (kind, name) in &items {
             if let Some(item) = state.items(*kind).get_mut(name) {
                 item.refs += 1;
             }
         }
-        let id = state.next;
-        state.next += 1;
+        let id = at.unwrap_or(state.next);
+        state.next = id + 1;
         state.checkpoints.insert(
             id,
             Entry::Held {
                 from: None,
                 value,
                 items,
+                size,
             },
         );
         Ok(id)
@@ -630,35 +883,54 @@ impl Archive {
             }
             Some(_) => {}
         }
-        if let Some(Entry::Held { items, .. }) = state.checkpoints.remove(&id) {
+        if let Some(Entry::Held { items, size, .. }) = state.checkpoints.remove(&id) {
             for (kind, name) in items {
                 if let Some(item) = state.items(kind).get_mut(&name) {
                     item.refs = item.refs.saturating_sub(1);
                 }
             }
+            state.stored = state.stored.saturating_sub(size);
         }
         Ok(())
+    }
+
+    /// Checkpoint `id`'s value, with provisional references on every item
+    /// it names taken under the same lock (so a release and a delete
+    /// between cannot take an item out from under a restore): `not_found`
+    /// when it is absent, `conflict` when pending or failed.
+    pub(crate) fn checkpoint_selected(
+        &self,
+        id: u64,
+        guard: &mut Provisional,
+    ) -> Result<Value, Error> {
+        let mut state = self.lock();
+        let (value, items) = match state.checkpoints.get(&id) {
+            None => {
+                return Err(Error::not_found(Path::from_components(vec![
+                    "checkpoints".to_string(),
+                    id.to_string(),
+                ])))
+            }
+            Some(Entry::Pending { .. }) => {
+                return Err(Error::conflict(format!("checkpoint {id} is pending")))
+            }
+            Some(Entry::Failed { .. }) => {
+                return Err(Error::conflict(format!("checkpoint {id} failed")))
+            }
+            Some(Entry::Held { value, items, .. }) => (value.clone(), items.clone()),
+        };
+        for (kind, name) in items {
+            if let Some(item) = state.items(kind).get_mut(&name) {
+                item.provisional += 1;
+            }
+            guard.items.push((kind, name));
+        }
+        Ok(value)
     }
 
     /// What `checkpoints/<id>` reads as.
     pub(crate) fn checkpoint(&self, id: u64) -> Option<Value> {
         self.lock().checkpoints.get(&id).map(Entry::value)
-    }
-
-    /// Checkpoint `id`'s value, for a restore: `not_found` when it is
-    /// absent, `conflict` when pending or failed.
-    pub(crate) fn checkpoint_value(&self, id: u64) -> Result<Value, Error> {
-        match self.lock().checkpoints.get(&id) {
-            None => Err(Error::not_found(Path::from_components(vec![
-                "checkpoints".to_string(),
-                id.to_string(),
-            ]))),
-            Some(Entry::Pending { .. }) => {
-                Err(Error::conflict(format!("checkpoint {id} is pending")))
-            }
-            Some(Entry::Failed { .. }) => Err(Error::conflict(format!("checkpoint {id} failed"))),
-            Some(Entry::Held { value, .. }) => Ok(value.clone()),
-        }
     }
 
     /// Every checkpoint id, in order.
@@ -687,34 +959,6 @@ impl Archive {
             .find(|(_, entry)| entry.from() == Some(from))
             .map(|(id, _)| *id)
     }
-}
-
-/// A checkpoint value's shape, as an import checks it: a map whose
-/// `definition` is a blob Reference and whose `blocks` is a map. A
-/// pending or failed entry's shape is `conflict`.
-fn check_checkpoint(value: &Value) -> Result<(), Error> {
-    let Value::Map(map) = value else {
-        return Err(Error::invalid_argument("a checkpoint is a map"));
-    };
-    if map.get("pending") == Some(&Value::Bool(true)) {
-        return Err(Error::conflict("checkpoint is pending"));
-    }
-    if map.contains_key("failed") {
-        return Err(Error::conflict("checkpoint failed"));
-    }
-    let definition = map
-        .get("definition")
-        .and_then(Reference::from_value)
-        .and_then(|link| item_of(&link.path));
-    if !matches!(definition, Some((Kind::Blob, _))) {
-        return Err(Error::invalid_argument(
-            "a checkpoint's definition is a Reference to a blob",
-        ));
-    }
-    if !matches!(map.get("blocks"), Some(Value::Map(_))) {
-        return Err(Error::invalid_argument("a checkpoint's blocks is a map"));
-    }
-    Ok(())
 }
 
 // === The store paths ===
@@ -802,13 +1046,15 @@ pub(crate) fn write(
                 archive.release(id)?;
                 Ok(path(vec!["checkpoints".into(), id.to_string()]))
             }
-            _ => Err(Error::permission_denied(
+            _ => Err(Error::conflict(
                 "a checkpoint value is immutable; release it whole",
             )),
         };
     }
     let Some(kind) = Kind::of(first) else {
-        return Err(Error::not_found(rest.clone()));
+        return Err(Error::invalid_argument(format!(
+            "{first}/{rest} is no path of the store"
+        )));
     };
     match (parts.as_slice(), value) {
         ([], Value::Null) => Err(Error::invalid_argument(format!(
@@ -838,7 +1084,9 @@ pub(crate) fn write(
             "{first} take Bytes, not {}",
             kind_name(&other)
         ))),
-        _ => Err(Error::not_found(rest.clone())),
+        _ => Err(Error::invalid_argument(format!(
+            "{first}/{rest} is no path of the store: an item is written whole"
+        ))),
     }
 }
 
@@ -867,23 +1115,231 @@ mod tests {
         page
     }
 
+    fn map(entries: Vec<(&str, Value)>) -> Value {
+        Value::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        )
+    }
+
     fn checkpoint(page: &str, blob: &str) -> Value {
-        Value::Map(BTreeMap::from([
-            ("definition".to_string(), Kind::Blob.link(blob)),
+        map(vec![
+            ("definition", Kind::Blob.link(blob)),
+            ("determinism", map(vec![("mode", Value::from("live"))])),
             (
-                "blocks".to_string(),
-                Value::Map(BTreeMap::from([(
-                    "a/c".to_string(),
-                    Value::Map(BTreeMap::from([(
-                        "memory".to_string(),
-                        Value::Map(BTreeMap::from([(
-                            "pages".to_string(),
-                            Value::Map(BTreeMap::from([("0".to_string(), Kind::Page.link(page))])),
-                        )])),
-                    )])),
-                )])),
+                "blocks",
+                map(vec![(
+                    "a/c",
+                    map(vec![
+                        ("status", Value::from("idle")),
+                        ("artifact", Kind::Blob.link(blob)),
+                        (
+                            "globals",
+                            map(vec![("g", map(vec![("i32", Value::Integer(-3))]))]),
+                        ),
+                        ("timers", map(vec![("tag", Value::from("t"))])),
+                        (
+                            "memory",
+                            map(vec![
+                                ("page_size", Value::Unsigned(PAGE_SIZE as u64)),
+                                ("size", Value::Unsigned(2)),
+                                ("pages", map(vec![("0", Kind::Page.link(page))])),
+                            ]),
+                        ),
+                    ]),
+                )]),
             ),
-        ]))
+        ])
+    }
+
+    /// `value` with the field at `at` set to `to` (or removed, for `None`).
+    fn with(value: &Value, at: &str, to: Option<Value>) -> Value {
+        let mut value = value.clone();
+        let path = Path::parse(at).unwrap();
+        let mut node = &mut value;
+        for part in path.iter().take(path.len() - 1) {
+            let Value::Map(map) = node else { panic!() };
+            node = map.get_mut(part).unwrap();
+        }
+        let Value::Map(map) = node else { panic!() };
+        let last = path.iter().last().unwrap().to_string();
+        match to {
+            Some(to) => map.insert(last, to),
+            None => map.remove(&last),
+        };
+        value
+    }
+
+    /// Archive S1, S3: an import is checked strictly, and only the fields
+    /// the spec names are counted as items — a Reference anywhere else
+    /// (a guest's timer tag included) is refused, never counted.
+    #[test]
+    fn an_import_is_strict_and_counts_only_its_items() {
+        let archive = Archive::new();
+        let p = archive.put(Kind::Page, &page(1), None).unwrap();
+        let q = archive.put(Kind::Page, &page(2), None).unwrap();
+        let b = archive.put(Kind::Blob, b"def", None).unwrap();
+        let good = checkpoint(&p, &b);
+        let refused = [
+            with(&good, "label", Some(Kind::Page.link(&q))),
+            with(
+                &good,
+                "x",
+                Some(Reference::new("nowhere/at/all").to_value()),
+            ),
+            with(&good, "label", Some(Value::from("l".repeat(257)))),
+            with(&good, "determinism", None),
+            with(&good, "determinism/mode", Some(Value::from("fast"))),
+            with(&good, "scheduler", Some(Value::from(1))),
+            with(&good, "instance", Some(Value::Integer(-1))),
+        ];
+        for value in refused {
+            let error = archive.import(value.clone()).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidArgument { .. }),
+                "{error}: {value:?}"
+            );
+        }
+        let blocks = [
+            ("status", Some(Value::from("dancing"))),
+            ("artifact", Some(Kind::Page.link(&p))),
+            ("artifact", None),
+            ("timers/tag", Some(Kind::Page.link(&q))),
+            ("memory/page_size", Some(Value::Unsigned(4096))),
+            ("memory/pages/2", Some(Kind::Page.link(&q))),
+            ("memory/pages/0", Some(Kind::Blob.link(&b))),
+            ("memory/pages/0", Some(Value::from("pages/x"))),
+            ("globals/g", Some(map(vec![("i32", Value::from("x"))]))),
+            (
+                "globals/g",
+                Some(map(vec![("v128", Value::Bytes(vec![0; 3]))])),
+            ),
+        ];
+        for (at, to) in blocks {
+            let Value::Map(top) = &good else { panic!() };
+            let Some(Value::Map(entries)) = top.get("blocks") else {
+                panic!()
+            };
+            let entry = with(&entries["a/c"], at, to);
+            let mut value = good.clone();
+            if let Value::Map(top) = &mut value {
+                top.insert("blocks".into(), map(vec![("a/c", entry)]));
+            }
+            let error = archive.import(value.clone()).unwrap_err();
+            assert!(
+                matches!(error, Error::InvalidArgument { .. }),
+                "{at}: {error}"
+            );
+        }
+        // A block entry that is not a map.
+        let mut value = good.clone();
+        if let Value::Map(top) = &mut value {
+            top.insert("blocks".into(), map(vec![("k", Value::from(7))]));
+        }
+        assert!(matches!(
+            archive.import(value),
+            Err(Error::InvalidArgument { .. })
+        ));
+        assert!(archive.referenced().is_empty());
+        archive.import(good).unwrap();
+        assert_eq!(archive.counts(Kind::Page, &q), Some((0, 0)));
+        assert_eq!(archive.counts(Kind::Page, &p), Some((1, 0)));
+    }
+
+    /// Archive S4, W2: checkpoint values are charged to the quota, and a
+    /// deleted item or a released checkpoint gives its bytes back.
+    #[test]
+    fn the_quota_charges_values_and_refunds_deletes() {
+        let archive = Archive::new();
+        let b = archive.put(Kind::Blob, b"def", None).unwrap();
+        let p = archive.put(Kind::Page, &page(1), None).unwrap();
+        let value = checkpoint(&p, &b);
+        let size = value_size(&value);
+        // Room for the items and not the value.
+        archive.set_limits(|limits| limits.quota = PAGE_SIZE as u64 + 3 + size - 1);
+        assert!(matches!(
+            archive.import(value.clone()),
+            Err(Error::ResourceLimit { .. })
+        ));
+        archive.set_limits(|limits| limits.quota = PAGE_SIZE as u64 + 3 + size);
+        let id = archive.import(value.clone()).unwrap();
+        assert!(matches!(
+            archive.put(Kind::Blob, b"x", None),
+            Err(Error::ResourceLimit { .. })
+        ));
+        archive.release(id).unwrap();
+        archive.put(Kind::Blob, b"x", None).unwrap();
+        // A full quota, an item deleted: there is room again.
+        archive.set_limits(|limits| limits.quota = PAGE_SIZE as u64 + 4);
+        assert!(matches!(
+            archive.put(Kind::Blob, b"y", None),
+            Err(Error::ResourceLimit { .. })
+        ));
+        archive.delete(Kind::Page, &p).unwrap();
+        archive.put(Kind::Blob, b"y", None).unwrap();
+    }
+
+    /// Archive S5: pending and failed entries are bounded.
+    #[test]
+    fn pending_and_failed_entries_are_bounded() {
+        let archive = Archive::new();
+        let ids: Vec<u64> = (0..MAX_UNSETTLED)
+            .map(|_| archive.reserve(None).unwrap())
+            .collect();
+        assert!(matches!(
+            archive.reserve(None),
+            Err(Error::Overloaded { .. })
+        ));
+        archive.fail(ids[0], &Error::conflict("no"));
+        assert!(matches!(
+            archive.reserve(None),
+            Err(Error::Overloaded { .. })
+        ));
+        archive.release(ids[0]).unwrap();
+        archive.reserve(None).unwrap();
+    }
+
+    /// Archive N1: a restore's read of a checkpoint and its references on
+    /// the items are one step, so a release and a delete after it cannot
+    /// take an item away.
+    #[test]
+    fn a_selected_checkpoint_keeps_its_items() {
+        let archive = Archive::new();
+        let p = archive.put(Kind::Page, &page(1), None).unwrap();
+        let b = archive.put(Kind::Blob, b"def", None).unwrap();
+        let id = archive.import(checkpoint(&p, &b)).unwrap();
+        let mut guard = Provisional::new(&archive);
+        let value = archive.checkpoint_selected(id, &mut guard).unwrap();
+        assert_eq!(value, checkpoint(&p, &b));
+        archive.release(id).unwrap();
+        assert!(matches!(
+            archive.delete(Kind::Page, &p),
+            Err(Error::Conflict { .. })
+        ));
+        drop(guard);
+        archive.delete(Kind::Page, &p).unwrap();
+        assert!(matches!(
+            archive.checkpoint_selected(id, &mut Provisional::new(&archive)),
+            Err(Error::NotFound { .. })
+        ));
+    }
+
+    /// Archive B1: a directory's checkpoints are imported at their own ids,
+    /// and the ids minted after continue past them.
+    #[test]
+    fn an_import_at_an_id_keeps_it() {
+        let archive = Archive::new();
+        let p = archive.put(Kind::Page, &page(1), None).unwrap();
+        let b = archive.put(Kind::Blob, b"def", None).unwrap();
+        assert_eq!(archive.import_at(Some(3), checkpoint(&p, &b)).unwrap(), 3);
+        assert!(matches!(
+            archive.import_at(Some(2), checkpoint(&p, &b)),
+            Err(Error::Conflict { .. })
+        ));
+        assert_eq!(archive.import(checkpoint(&p, &b)).unwrap(), 4);
+        assert_eq!(archive.reserve(None).unwrap(), 5);
     }
 
     #[test]
@@ -984,7 +1440,7 @@ mod tests {
         );
         assert!(matches!(archive.release(id), Err(Error::Conflict { .. })));
         assert!(matches!(
-            archive.checkpoint_value(id),
+            archive.checkpoint_selected(id, &mut Provisional::new(&archive)),
             Err(Error::Conflict { .. })
         ));
         assert_eq!(archive.taken_from(4), vec![id]);
@@ -1062,11 +1518,29 @@ mod tests {
             read(&archive, "checkpoints", &path!("0")).unwrap(),
             Some(value.clone())
         );
-        // Immutable; released with null.
+        // Immutable (conflict, whole or in part); released with null.
         assert!(matches!(
             write(&archive, "checkpoints", &path!("0"), value),
             Err(Error::Conflict { .. })
         ));
+        assert!(matches!(
+            write(&archive, "checkpoints", &path!("0/label"), Value::from("x")),
+            Err(Error::Conflict { .. })
+        ));
+        // Beneath an item is no path of the store (archive N2).
+        for to in [Value::Null, Value::Bytes(page(9))] {
+            let error = write(
+                &archive,
+                "pages",
+                &Path::from_components(vec![name.clone(), "more".into()]),
+                to,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&error, Error::InvalidArgument { message } if message.contains(&format!("pages/{name}/more"))),
+                "{error}"
+            );
+        }
         write(&archive, "checkpoints", &path!("0"), Value::Null).unwrap();
         assert_eq!(read(&archive, "checkpoints", &path!("0")).unwrap(), None);
         // The page is unreferenced again: it may be deleted.

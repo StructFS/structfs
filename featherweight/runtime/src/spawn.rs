@@ -416,7 +416,7 @@ impl Spawner {
         runtime: &Arc<RuntimeInner>,
         request: &BTreeMap<String, Value>,
     ) -> Result<SpawnedAssembly, Error> {
-        use crate::archive::{item_of, items_named, Kind, Provisional};
+        use crate::archive::{item_of, Kind, Provisional};
         let archive = self
             .archive
             .lock()
@@ -458,7 +458,9 @@ impl Spawner {
             None => std::collections::BTreeSet::new(),
             Some(value) => crate::manage::mounts(value)?,
         };
-        let value = archive.checkpoint_value(id)?;
+        // The value and its items' provisional references under one lock.
+        let mut guard = Provisional::new(&archive);
+        let value = archive.checkpoint_selected(id, &mut guard)?;
         // A seeded continuation is only the original's under the same seed.
         let mode = crate::runtime::determinism_value(runtime.ctx().determinism());
         let captured = value.get(&path!("determinism")).cloned();
@@ -488,8 +490,6 @@ impl Spawner {
                 )));
             }
         }
-        let mut guard = Provisional::new(&archive);
-        archive.select_all(&items_named(&value), &mut guard)?;
         let definition = value
             .get(&path!("definition"))
             .and_then(structfs_core_store::Reference::from_value)

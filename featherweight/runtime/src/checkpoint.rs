@@ -24,6 +24,68 @@ use structfs_core_store::{Error, Path, Reference, Value};
 
 use crate::archive::{name_of, Archive, Kind, Provisional, PAGE_SIZE};
 
+// === Guest-chosen values ===
+
+/// The one key of an envelope: a guest-chosen value held as its Value
+/// JSON text.
+const ENCODED: &str = "encoded";
+
+/// Whether `value` holds a Reference-shaped map (only `path` and an
+/// optional `type`) anywhere.
+fn holds_reference(value: &Value) -> bool {
+    if Reference::from_value(value).is_some() {
+        return true;
+    }
+    match value {
+        Value::Map(map) => map.values().any(holds_reference),
+        Value::Array(items) => items.iter().any(holds_reference),
+        _ => false,
+    }
+}
+
+fn is_envelope(value: &Value) -> bool {
+    matches!(value, Value::Map(map) if map.len() == 1 && matches!(map.get(ENCODED), Some(Value::String(_))))
+}
+
+/// A guest-chosen value (a timer or watch tag, the declared interface, a
+/// wake set, a provider's state) as a checkpoint holds it: as is, unless
+/// it would put a Reference-shaped map into the checkpoint (a checkpoint's
+/// only References are its pages and blobs; spec 16, *What a checkpoint
+/// holds*), when it is held as its Value JSON text, `{"encoded": "…"}`.
+/// An envelope-shaped value is encoded too, so [`guest_in`] is exact.
+pub(crate) fn guest_out(value: Value) -> Value {
+    if !holds_reference(&value) && !is_envelope(&value) {
+        return value;
+    }
+    use structfs_core_store::Codec;
+    let text = structfs_serde_store::MultiCodec::standard()
+        .encode(&value, &structfs_core_store::Format::VALUE_JSON)
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok())
+        .unwrap_or_default();
+    Value::Map(BTreeMap::from([(ENCODED.to_string(), Value::String(text))]))
+}
+
+/// The guest's value [`guest_out`] held.
+pub(crate) fn guest_in(value: Value) -> Result<Value, Error> {
+    if !is_envelope(&value) {
+        return Ok(value);
+    }
+    let Value::Map(map) = value else {
+        unreachable!("an envelope is a map")
+    };
+    let Some(Value::String(text)) = map.get(ENCODED) else {
+        unreachable!("an envelope holds text")
+    };
+    use structfs_core_store::Codec;
+    structfs_serde_store::MultiCodec::standard()
+        .decode(
+            &bytes::Bytes::from(text.clone().into_bytes()),
+            &structfs_core_store::Format::VALUE_JSON,
+        )
+        .map_err(|e| Error::invalid_argument(format!("an encoded guest value: {e}")))
+}
+
 // === Capturing ===
 
 /// One capture in progress: the archive it writes to, the provisional
@@ -507,9 +569,25 @@ impl BlockPlan {
         let providers = match map.get("providers") {
             Some(Value::Map(providers)) => providers
                 .iter()
-                .map(|(prefix, state)| (prefix.clone(), state.clone()))
-                .collect(),
+                .map(|(prefix, state)| Ok((prefix.clone(), guest_in(state.clone())?)))
+                .collect::<Result<Vec<_>, Error>>()?,
             _ => Vec::new(),
+        };
+        // The guest-chosen fields, as the guest chose them.
+        let iso = match map.get("iso").cloned() {
+            Some(Value::Map(mut iso)) => {
+                for key in ["timers", "watches", "interface"] {
+                    if let Some(value) = iso.remove(key) {
+                        iso.insert(key.to_string(), guest_in(value)?);
+                    }
+                }
+                Value::Map(iso)
+            }
+            _ => Value::Null,
+        };
+        let wake = match map.get("wake").cloned().filter(|wake| !wake.is_null()) {
+            Some(wake) => Some(guest_in(wake)?),
+            None => None,
         };
         let effects = match map.get("effects") {
             Some(Value::Array(effects)) => effects
@@ -526,8 +604,8 @@ impl BlockPlan {
             size,
             pages,
             globals: globals.into_iter().collect(),
-            iso: map.get("iso").cloned().unwrap_or(Value::Null),
-            wake: map.get("wake").cloned().filter(|wake| !wake.is_null()),
+            iso,
+            wake,
             wake_after: match map.get("wake_after") {
                 Some(Value::Array(instants)) => Some(
                     instants
@@ -671,6 +749,40 @@ pub(crate) fn restore_into<T>(
 mod tests {
     use super::*;
 
+    /// Archive S1: a guest's value is held as is unless it holds a
+    /// Reference-shaped map (or looks like an envelope), and comes back
+    /// exactly.
+    #[test]
+    fn guest_values_round_trip_and_hold_no_reference() {
+        let link = Reference::new("pages/x").to_value();
+        let envelope = Value::Map(BTreeMap::from([("encoded".to_string(), Value::from("7"))]));
+        for value in [
+            Value::from("plain"),
+            Value::Map(BTreeMap::from([("path".to_string(), Value::from(3))])),
+            link.clone(),
+            Value::Array(vec![Value::Null, link]),
+            envelope,
+        ] {
+            let held = guest_out(value.clone());
+            assert!(!holds_reference(&held), "{held:?}");
+            assert_eq!(guest_in(held).unwrap(), value);
+        }
+        assert_eq!(guest_out(Value::from("plain")), Value::from("plain"));
+    }
+
+    /// The smallest checkpoint value a commit accepts.
+    fn committable(archive: &Archive) -> Value {
+        let definition = archive.put(Kind::Blob, b"{}", None).unwrap();
+        Value::Map(BTreeMap::from([
+            ("definition".to_string(), Kind::Blob.link(&definition)),
+            (
+                "determinism".to_string(),
+                Value::Map(BTreeMap::from([("mode".to_string(), Value::from("live"))])),
+            ),
+            ("blocks".to_string(), Value::Map(BTreeMap::new())),
+        ]))
+    }
+
     fn memory(pages: &[(u32, u8)], size: u32) -> Vec<u8> {
         let mut data = vec![0u8; size as usize * PAGE_SIZE];
         // Each page its own content: its index, and `byte`.
@@ -709,7 +821,7 @@ mod tests {
         assert_eq!(counts.hashed, u64::from(size), "a first capture hashes all");
         assert_eq!(page_count(&value), size as usize);
         let id = archive.reserve(None).unwrap();
-        first.commit(id, Value::Map(BTreeMap::new())).ok();
+        first.commit(id, committable(&archive)).unwrap();
         // Sixteen pages change.
         let changed: BTreeSet<u32> = (100..116).collect();
         for page in &changed {
@@ -739,7 +851,7 @@ mod tests {
         )
         .unwrap();
         let id = archive.reserve(None).unwrap();
-        first.commit(id, Value::Map(BTreeMap::new())).ok();
+        first.commit(id, committable(&archive)).unwrap();
         data[PAGE_SIZE + 3] = 9;
         let second = CaptureJob::new(&archive);
         let error = capture_pages(
@@ -782,7 +894,7 @@ mod tests {
         )
         .unwrap();
         let id = archive.reserve(None).unwrap();
-        first.commit(id, Value::Map(BTreeMap::new())).ok();
+        first.commit(id, committable(&archive)).unwrap();
         data[9] = 3;
         // Reported, but the capture never commits.
         let failed = CaptureJob::new(&archive);
@@ -826,7 +938,7 @@ mod tests {
         )
         .unwrap();
         let id = archive.reserve(None).unwrap();
-        first.commit(id, Value::Map(BTreeMap::new())).unwrap();
+        first.commit(id, committable(&archive)).unwrap();
         // Page 1 changes; the hint (dishonestly) omits it; its stored copy
         // is deleted.
         data[PAGE_SIZE + 9] = 7;

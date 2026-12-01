@@ -811,10 +811,16 @@ impl CoreWasmBlock {
             ("turns".to_string(), Value::Unsigned(count)),
             ("globals".to_string(), globals),
             ("memory".to_string(), pages),
-            ("iso".to_string(), captured.iso),
+            ("iso".to_string(), guest_fields(captured.iso)),
             (
                 "providers".to_string(),
-                Value::Map(captured.providers.into_iter().collect()),
+                Value::Map(
+                    captured
+                        .providers
+                        .into_iter()
+                        .map(|(at, state)| (at, crate::checkpoint::guest_out(state)))
+                        .collect(),
+                ),
             ),
             (
                 "effects".to_string(),
@@ -826,7 +832,7 @@ impl CoreWasmBlock {
         }
         if let Some(turns) = &turns {
             if let Some(wake) = turns.wake() {
-                part.insert("wake".to_string(), wake.value);
+                part.insert("wake".to_string(), crate::checkpoint::guest_out(wake.value));
             }
             // Its time wakes' instants, once fixed: a fork wakes when the
             // original would (spec 16, *What a checkpoint holds*).
@@ -868,4 +874,19 @@ impl CoreWasmBlock {
             IdleExit::Interleaved(never) => match never {},
         }
     }
+}
+
+/// The `/iso` state with its guest-chosen fields (timers' and watches'
+/// tags, the interface) as a checkpoint holds them
+/// (`checkpoint::guest_out`).
+fn guest_fields(iso: structfs_core_store::Value) -> structfs_core_store::Value {
+    let structfs_core_store::Value::Map(mut map) = iso else {
+        return iso;
+    };
+    for key in ["timers", "watches", "interface"] {
+        if let Some(value) = map.remove(key) {
+            map.insert(key.to_string(), crate::checkpoint::guest_out(value));
+        }
+    }
+    structfs_core_store::Value::Map(map)
 }
