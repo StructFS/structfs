@@ -519,13 +519,19 @@ Checkpoints, steps, observation on a paused instance, and the management
   turns as a held Block is, one for each Request a Block of its instance
   makes of it, run-driven callers included (their calls are as much the
   instance's own as a turn's), and an unanswered one fails `conflict` at
-  once, so no caller waits for its release. A pausing seek there holds
-  nothing either: its target waits at the landing point for its
-  shutdown.
+  once, so no caller waits for its release. A run-driven caller that
+  retries such a call in a loop gets a recorded serve turn for each try:
+  that is a busy loop of the guest's own, recorded truthfully, and
+  identical tries compress into repeat lines (spec 12). A pausing seek
+  there holds nothing either: its target waits at the landing point for
+  its shutdown.
 - **A held instance cannot be paused while it replays.** Replayed turns
   never wait for a hold, so `paused true` is `conflict` while any Block
   of the instance replays, a Block that will replay included from its
-  instantiation.
+  start. A Block never started (a lazy one nothing has called) or
+  finished replays nothing and does not count; one started later, during
+  a hold, replays its prefix and then waits at its gate. A seek's target
+  stops counting once it lands.
 - **The instance's shutdown releases every hold**, for good: `paused`
   reads `false`, no stop hold is taken after it, and `paused true` and
   `step` are `conflict`. One Block's shutdown (a failed sibling's, a
@@ -887,7 +893,9 @@ four children beneath each assembly, with the same shapes.
   name the real path. It is a path, read and written like any other, and
   it resolves only for a caller that is a Block of an instance spawned
   through this store (absent, or `not_found` for a write, otherwise). It
-  is not listed, as a lens is not.
+  is not listed, as a lens is not, and `meta` describes every path
+  beneath it as the same path beneath a handle (a watch on
+  `instances/self/wait` is a watch on the handle's `wait`).
 - **The handle.** `<inst>` keeps its status read `{name, state, code?}` and
   adds `paused` and `accept` (by value) and `checkpoints` and `blocks` (as
   `Reference`s).
