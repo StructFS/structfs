@@ -1057,16 +1057,17 @@ impl Namespace {
         }
     }
 
-    /// Write the scheduler's passage of time since the last line (under
-    /// `Simulation`) into the recorded transcript as a clock record, ahead
-    /// of the operation line that follows: a seek adds it back to the clock
-    /// (spec 16, *Clock records*).
+    /// Hand the clock's advances since the last line that no operation
+    /// accounts for (the scheduler's passages under `Simulation`, a virtual
+    /// wake-set deadline) to the recorded transcript: the operation line
+    /// that follows carries them, and a seek adds them back to the clock
+    /// (spec 16, *Clock advances*).
     async fn record_passage(&mut self) -> Result<(), Error> {
         let passed = self.iso.take_unrecorded_passage();
-        match &mut self.transcript {
-            Some(transcript) if passed > 0 => transcript.record_clock(passed).await,
-            _ => Ok(()),
+        if let Some(transcript) = &mut self.transcript {
+            transcript.record_clock(passed);
         }
+        Ok(())
     }
 
     /// Write the descriptors pinned since the last call into the recorded

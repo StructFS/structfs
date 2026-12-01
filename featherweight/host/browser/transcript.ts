@@ -81,6 +81,12 @@ export interface TranscriptEntry {
   /// For an `effect` write recorded with effect payloads kept: the
   /// payload, for inspection (replay never reads it).
   payload?: { parsed: unknown };
+  /// Virtual time (ns) the block's clock advanced since the previous line
+  /// that no operation accounts for (spec 16, *Clock advances*): written by
+  /// the native host's deterministic scheduler and virtual wake-set
+  /// deadlines, never by this host. Part of the line's identity; replay
+  /// ignores it, and a seek's preamble profile adds it.
+  advance_ns?: number | RawJson | bigint;
 }
 
 /// A repeat line (spec 12, *Repeated Operations*): the `count` operations
@@ -141,16 +147,35 @@ interface Segment {
   count: number;
 }
 
+/// A non-negative integer field as either line format parses it, exactly
+/// (a number, RawJson past 2^53, or a bigint), or undefined.
+const naturalOf = (value: unknown): bigint | undefined => {
+  if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0 ? BigInt(value) : undefined;
+  if (typeof value === "bigint") return value >= 0n ? value : undefined;
+  if (value instanceof RawJson && /^\d+$/.test(value.text)) return BigInt(value.text);
+  return undefined;
+};
+
+/// Virtual-clock ticks (1 ms each, rounded up) covering a clock advance
+/// of `ns` nanoseconds, as the native clock advances by them.
+const advanceTicks = (ns: unknown): bigint => {
+  const n = naturalOf(ns);
+  return n === undefined ? 0n : (n + 999_999n) / 1_000_000n;
+};
+
 /// A transcript's lines as operation segments, class records set aside
 /// (each with the number of operations before it) — what replay, seek
-/// horizons and preamble profiles count. A repeat line out of range, or
+/// horizons and preamble profiles count. An older native recording's clock
+/// records are set aside the same way. A repeat line out of range, or
 /// naming more operations than precede it, is refused.
 function segmentsOf(lines: readonly TranscriptLine[]): {
   segments: Segment[];
   pins: { before: number; pin: ClassRecord }[];
+  clocks: { before: number; ticks: bigint }[];
 } {
   const segments: Segment[] = [];
   const pins: { before: number; pin: ClassRecord }[] = [];
+  const clocks: { before: number; ticks: bigint }[] = [];
   // The latest operations (expanded), as repeat lines name them.
   const recent: TranscriptEntry[] = [];
   let operations = 0;
@@ -162,8 +187,11 @@ function segmentsOf(lines: readonly TranscriptLine[]): {
     if ((line.op as string) === "class") {
       pins.push({ before: operations, pin: line as ClassRecord });
     } else if ((line.op as string) === "clock") {
-      // A clock record (spec 16): the native simulated scheduler's passage
-      // of time. Not an operation; this host has no such scheduler.
+      // A clock record (spec 16): an older native recording's form of a
+      // clock advance. Not an operation; a seek's profile adds it once the
+      // operation after it is inside the horizon.
+      const ticks = advanceTicks((line as unknown as Record<string, unknown>)["advance_ns"]);
+      clocks.push({ before: operations, ticks });
     } else if (isRepeatLine(line)) {
       const repeat = repeatOf(line);
       if (repeat === undefined || repeat.period > recent.length) throw malformedRepeat(index);
@@ -180,7 +208,7 @@ function segmentsOf(lines: readonly TranscriptLine[]): {
       operations += 1;
     }
   });
-  return { segments, pins };
+  return { segments, pins, clocks };
 }
 
 /// Cut segments after `until` operations (inside a repeat line, if the
@@ -542,7 +570,8 @@ const MAX_ENTROPY_BYTES = 1 << 20;
 /// `iso/random/int` 1, `iso/random/bytes/{n}` ceil(n/8);
 /// `iso/time/now`, `now_unix_ns` and `monotonic` consume 1 tick, and
 /// `iso/time/after/{ms}` consumes `ms` ticks. Refusals and absences
-/// consumed nothing.
+/// consumed nothing. A line's `advance_ns` (and an older recording's clock
+/// record) adds its ticks, rounded up, as natively.
 export function preambleProfile(
   entries: readonly TranscriptLine[],
   until = Infinity,
@@ -564,13 +593,19 @@ export function preambleProfile(
     profile.entropyWords = sum > U64_MAX ? U64_MAX : sum;
   };
   const answered: { entry: TranscriptEntry; times: number }[] = [];
-  for (const { cycle, count } of cutSegments(segmentsOf(entries).segments, until)) {
+  const { segments, clocks } = segmentsOf(entries);
+  for (const { cycle, count } of cutSegments(segments, until)) {
     cycle.forEach((entry, r) => {
       const times = Math.floor(count / cycle.length) + (r < count % cycle.length ? 1 : 0);
       if (times > 0) answered.push({ entry, times });
     });
   }
+  // The clock advances no operation accounts for (spec 16, *Clock
+  // advances*): an older recording's clock records before the horizon...
+  for (const { before, ticks } of clocks) if (before < until) tick(ticks);
   for (const { entry, times } of answered) {
+    // ...and the advance each operation line carries, once per answer.
+    tick(advanceTicks(entry.advance_ns) * BigInt(times));
     if (entry.op !== "read") continue;
     if (typeof entry.answer !== "object" || !("found" in entry.answer)) {
       continue;

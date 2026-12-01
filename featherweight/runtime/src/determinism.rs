@@ -112,8 +112,9 @@ impl IsoSources {
         self.clock.as_ref().map(|clock| clock.peek_ns())
     }
 
-    /// The scheduler's passage of time not yet on the transcript, in
-    /// nanoseconds, now taken (0 when time is live).
+    /// The clock's advances no operation accounts for (the scheduler's
+    /// passages of time, virtual wake-set deadlines) not yet on the
+    /// transcript, in nanoseconds, now taken (0 when time is live).
     pub(crate) fn take_unrecorded(&self) -> i64 {
         self.clock
             .as_ref()
@@ -191,13 +192,16 @@ impl IsoSources {
     /// (spec 16, *Turns Under Determinism*): the deadline completes at
     /// once, the clock advanced (without the tick an ordinary read
     /// takes) to at least `monotonic_ns` on the Block's
-    /// `iso/time/monotonic` scale. Answers false when time is live and
-    /// the caller should really wait.
+    /// `iso/time/monotonic` scale. No operation accounts for the advance,
+    /// so it is counted for the transcript to record on the next
+    /// operation line (spec 16, *Clock advances*), as the scheduler's
+    /// passages are. Answers false when time is live and the caller
+    /// should really wait.
     pub(crate) fn advance_monotonic_to(&self, monotonic_ns: i64) -> bool {
         let Some(clock) = &self.clock else {
             return false;
         };
-        clock.advance_ns(monotonic_ns.saturating_sub(clock.peek_ns()));
+        clock.advance_unrecorded(monotonic_ns.saturating_sub(clock.peek_ns()));
         true
     }
 
@@ -238,8 +242,9 @@ pub(crate) struct VirtualClock {
     epoch_ns: i64,
     tick_ns: i64,
     ticks: AtomicI64,
-    /// Ticks the scheduler's passages of time added that no transcript
-    /// line accounts for yet ([`Self::take_unrecorded`]).
+    /// Ticks that advances no operation accounts for (the scheduler's
+    /// passages of time, a virtual wake-set deadline) added and no
+    /// transcript line records yet ([`Self::take_unrecorded`]).
     unrecorded: AtomicI64,
     /// While set, the scheduler's passages of time skip this clock: its
     /// block is replaying a seek's prefix, whose clock the landing sets.
@@ -255,13 +260,27 @@ impl VirtualClock {
     /// the block's own accounts for, so it is counted for the block's
     /// transcript to record. Skipped while the passage is held.
     pub(crate) fn pass_ns(&self, ns: i64) {
-        if ns <= 0 || self.passage_held.load(Ordering::SeqCst) {
+        if self.passage_held.load(Ordering::SeqCst) {
+            return;
+        }
+        self.advance_unrecorded(ns);
+    }
+
+    /// Advance by `ns` (rounded up to whole ticks; nothing for `ns <= 0`),
+    /// an advance no operation of the block's own accounts for: counted
+    /// for its transcript to record ([`Self::take_unrecorded`]).
+    fn advance_unrecorded(&self, ns: i64) {
+        if ns <= 0 {
             return;
         }
         let ticks = (i128::from(ns) + i128::from(self.tick_ns) - 1) / i128::from(self.tick_ns);
         let ticks = i64::try_from(ticks).unwrap_or(i64::MAX);
         self.advance(ticks);
-        self.unrecorded.fetch_add(ticks, Ordering::SeqCst);
+        self.unrecorded
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |unrecorded| {
+                Some(unrecorded.saturating_add(ticks))
+            })
+            .expect("the update always succeeds");
     }
 
     /// The nanoseconds of passage not yet recorded, now taken.
@@ -283,7 +302,10 @@ impl VirtualClock {
     }
 
     /// Advance by `ns` nanoseconds, rounded up to whole ticks so an
-    /// instant `ns` ahead is reached; nothing for `ns <= 0`.
+    /// instant `ns` ahead is reached; nothing for `ns <= 0`. Tests move a
+    /// clock this way; the runtime's advances are counted for the
+    /// transcript ([`Self::pass_ns`], `IsoSources::advance_monotonic_to`).
+    #[cfg(test)]
     pub(crate) fn advance_ns(&self, ns: i64) {
         if ns > 0 {
             let ticks = (i128::from(ns) + i128::from(self.tick_ns) - 1) / i128::from(self.tick_ns);
@@ -366,6 +388,10 @@ mod tests {
         // A deadline already passed leaves the clock alone.
         assert!(sources.advance_monotonic_to(0));
         assert_eq!(sources.monotonic_ns(), Some(12_000_000));
+        // Only the deadline's advance is the transcript's to record: the
+        // reads are operations of their own.
+        assert_eq!(sources.take_unrecorded(), 11_000_000);
+        assert_eq!(sources.take_unrecorded(), 0);
         assert!(!Determinism::Live.sources_for("api").advance_monotonic_to(1));
     }
 

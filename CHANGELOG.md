@@ -69,7 +69,8 @@ marks changes that need caller edits or change observable behaviour.
   a seek adds its prefix's clock records to the clock it fast-forwards,
   so a seek into a simulated run reads the instants the straight run read,
   and the scheduler's passages skip a Block's clock while it replays. The
-  browser host's transcript reader passes over them.
+  browser host's transcript reader passes over them. (Recordings now carry
+  these advances on operation lines instead; see *Fixed*, clock advances.)
 - featherweight-runtime: turn lines and stamps on transcripts (spec 16,
   *Transcript Additions*). A transcribed turn-driven Block records a
   `{"op": "turn", "budget", "woke"}` line before each turn and a
@@ -444,6 +445,22 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: clock advances ride on operation lines (spec 16,
+  *Clock advances*). A seek into a `Seeded` run landed with its clock
+  behind the straight run's whenever an idle turn's wake-set deadline had
+  advanced it, because nothing recorded that advance; and under
+  `Simulation` each `{"op": "clock"}` record ended the repeat line in
+  progress, so an idle loop that passed time never compressed. Both
+  advances are now recorded as `advance_ns` on the Block's next operation
+  line (an entry, a turn or turned line; `TranscriptEntry::advance_ns`),
+  part of its repeat-line identity: a seek adds each line's advance once
+  per operation it answers, a replay ignores it, and an idle loop that
+  passes the same time every round is one repeat line. Recordings no
+  longer write clock records; transcripts holding them still replay and
+  seek as before, on both hosts (the browser host's preamble profile now
+  counts both forms). Under `Seeded` a wake-set `iso/time/after/{ms}`
+  watch now waits in virtual time, as a deadline `ms` past the idle
+  return, instead of sleeping in wall time with the clock left behind.
 - core-store: `PathTrie::remove` left emptied nodes behind, so overlay
   mount/unmount and redirect churn grew the route trie for good; it prunes
   them.

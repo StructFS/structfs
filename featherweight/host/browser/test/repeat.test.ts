@@ -259,6 +259,33 @@ test("preamble profiles count repeated operations", () => {
   assert.equal(preambleProfile(hostile).clockTicks, 2n ** 64n - 1n);
 });
 
+// Spec 16, *Clock advances*: the counts the native
+// `clock_advances_ride_on_the_next_line_and_repeat` and
+// `older_clock_records_still_replay_and_seek` pin.
+test("preamble profiles add clock advances and older clock records", () => {
+  const now: TranscriptEntry = { op: "read", path: "iso/time/monotonic", answer: { found: { parsed: 0 } } };
+  const idle = (ns: number): TranscriptEntry => ({ op: "read", path: DRAIN, answer: { found: { parsed: [] } }, advance_ns: ns });
+  const lines: TranscriptLine[] = [now, idle(10_000_000), idle(10_000_000), { op: "repeat", period: 1, count: 4 }, idle(5_000_000)];
+  for (const [until, ticks] of [[1, 1n], [2, 11n], [5, 41n], [7, 61n], [8, 66n]] as const) {
+    assert.equal(preambleProfile(lines, until).clockTicks, ticks, `${until}`);
+  }
+  // A replay answers every operation, the advances aside.
+  const replay = new ReplayingStore(lines);
+  replay.read("iso/time/monotonic");
+  for (let i = 0; i < 7; i += 1) assert.deepEqual(replay.read(DRAIN), []);
+  assert.equal(replay.remaining(), 0);
+
+  const at = (ms: number): TranscriptEntry => ({ op: "read", path: "iso/time/monotonic", answer: { found: { parsed: ms * 1_000_000 } } });
+  const clock = (ns: number): TranscriptLine => ({ op: "clock", advance_ns: ns }) as unknown as TranscriptLine;
+  const older: TranscriptLine[] = [at(0), clock(10_000_000), at(11), clock(5_000_000), at(17)];
+  for (const [until, ticks] of [[1, 1n], [2, 12n], [3, 18n]] as const) {
+    assert.equal(preambleProfile(older, until).clockTicks, ticks, `${until}`);
+  }
+  const replayed = new ReplayingStore(older);
+  for (const ms of [0, 11, 17]) assert.equal(replayed.read("iso/time/monotonic"), ms * 1_000_000);
+  assert.equal(replayed.remaining(), 0);
+});
+
 test("a seek's fast-forward is a jump: a huge prefix count costs nothing", () => {
   const walked = new SeededSources(3, "j/j");
   for (let i = 0; i < 1000; i += 1) walked.entropyBytes(8);

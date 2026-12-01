@@ -180,6 +180,13 @@ pub struct TranscriptEntry {
     /// for repeat lines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<u64>,
+    /// Virtual time the Block's clock advanced since its previous line
+    /// that no operation accounts for (spec 16, *Clock advances*): the
+    /// deterministic scheduler's passages, a virtual wake-set deadline.
+    /// Part of the entry's identity for repeat lines; replay ignores it,
+    /// and a seek adds it to the clock it fast-forwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advance_ns: Option<u64>,
 }
 
 /// The `op` of a class record: a descriptor pinned for a mount (spec 12,
@@ -215,16 +222,22 @@ pub fn is_compat_record(line: &Value) -> bool {
     matches!(line.get(&path!("op")), Some(Value::String(op)) if op == COMPAT_RECORD)
 }
 
-/// The `op` of a clock record (spec 16, *Clock records*): `{"op":
+/// The `op` of a clock record (spec 16, *Clock advances*): `{"op":
 /// "clock", "advance_ns": n}`, the virtual time the deterministic
-/// scheduler passed on the Block's clock since its last line, written
-/// before the next operation (under `Simulation` only). Not an operation:
-/// like a class record it has a line index and operation counts skip it;
-/// a seek's fast-forward adds it to the clock.
+/// scheduler passed on the Block's clock since its last line. Recordings
+/// no longer write it (the next operation line carries `advance_ns`
+/// instead), but transcripts that hold it still read: it is not an
+/// operation (like a class record it has a line index and operation counts
+/// skip it), and a seek's fast-forward adds it to the clock.
 pub(crate) const CLOCK_RECORD: &str = "clock";
 
+/// The field of an operation line (an entry, a turn or a turned line)
+/// holding the virtual time its Block's clock advanced since the previous
+/// line that no operation accounts for (spec 16, *Clock advances*).
+pub(crate) const ADVANCE_FIELD: &str = "advance_ns";
+
 /// Whether a transcript line (as [`read_log`] returns it) is a clock
-/// record.
+/// record (an older recording's form of a clock advance).
 pub fn is_clock_record(line: &Value) -> bool {
     matches!(line.get(&path!("op")), Some(Value::String(op)) if op == CLOCK_RECORD)
 }
@@ -296,6 +309,22 @@ fn stamp_of(line: &Value) -> Option<u64> {
         Some(Value::Unsigned(n)) => Some(*n),
         _ => None,
     }
+}
+
+/// An operation line's clock advance in nanoseconds (0 without one).
+fn advance_of(line: &Value) -> Option<u64> {
+    match line.get(&path!("advance_ns")) {
+        None => Some(0),
+        Some(Value::Integer(n)) => u64::try_from(*n).ok(),
+        Some(Value::Unsigned(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+/// Virtual-clock ticks covering `ns`, as the clock advances by them
+/// (rounded up to whole ticks).
+fn ticks_of(ns: u64) -> u64 {
+    ns.div_ceil(crate::determinism::TICK_NS.unsigned_abs())
 }
 
 /// `line` carrying `stamp` (or, with `None`, no stamp) instead of its own.
@@ -768,8 +797,17 @@ async fn write_line(log: &HostStore, line: Value) -> Result<(), Error> {
 #[derive(Debug, Clone)]
 pub(crate) enum Recorded {
     Entry(Box<TranscriptEntry>),
-    Turn { budget: u64, woke: Value },
-    Turned { result: i64, stamp: Option<u64> },
+    Turn {
+        budget: u64,
+        woke: Value,
+        /// The clock advance the line carries (spec 16, *Clock advances*).
+        advance_ns: u64,
+    },
+    Turned {
+        result: i64,
+        stamp: Option<u64>,
+        advance_ns: u64,
+    },
 }
 
 impl Recorded {
@@ -789,6 +827,7 @@ impl Recorded {
             TURN_RECORD => Ok(Recorded::Turn {
                 budget: unsigned("budget").ok_or_else(malformed)?,
                 woke: line.get(&path!("woke")).cloned().ok_or_else(malformed)?,
+                advance_ns: advance_of(&line).ok_or_else(malformed)?,
             }),
             TURNED_RECORD => Ok(Recorded::Turned {
                 result: match line.get(&path!("result")) {
@@ -797,8 +836,17 @@ impl Recorded {
                     _ => return Err(malformed()),
                 },
                 stamp: unsigned("stamp"),
+                advance_ns: advance_of(&line).ok_or_else(malformed)?,
             }),
             _ => Ok(Recorded::Entry(from_value(line)?)),
+        }
+    }
+
+    /// The clock advance its line carries, in nanoseconds.
+    fn advance_ns(&self) -> u64 {
+        match self {
+            Recorded::Entry(entry) => entry.advance_ns.unwrap_or(0),
+            Recorded::Turn { advance_ns, .. } | Recorded::Turned { advance_ns, .. } => *advance_ns,
         }
     }
 
@@ -1060,6 +1108,9 @@ pub(crate) enum BlockTranscript {
         encoder: Arc<std::sync::Mutex<RunEncoder>>,
         /// The stamp the next operation carries ([`Self::set_stamp`]).
         stamp: Option<u64>,
+        /// The clock advance, in nanoseconds, the next operation line
+        /// carries ([`Self::record_clock`]).
+        advance_ns: u64,
     },
     Replaying {
         /// Operation entries and repeat lines, with the class records that
@@ -1120,6 +1171,7 @@ impl BlockTranscript {
             effect_payloads,
             encoder: Arc::default(),
             stamp: None,
+            advance_ns: 0,
         }
     }
 
@@ -1281,38 +1333,20 @@ impl BlockTranscript {
         Ok(())
     }
 
-    /// Append a clock record (spec 16, *Clock records*): the scheduler
-    /// passed `advance_ns` of virtual time on the Block's clock since its
-    /// last line. Not an operation; like a class record it ends the repeat
-    /// line in progress.
-    pub(crate) async fn record_clock(&mut self, advance_ns: i64) -> Result<(), Error> {
-        let BlockTranscript::Recording {
-            log,
-            lines,
-            encoder,
-            ..
+    /// Record a clock advance (spec 16, *Clock advances*): the Block's
+    /// virtual clock advanced by `advance_ns` since its last line, by the
+    /// scheduler's passage of time or a virtual wake-set deadline, with no
+    /// operation accounting for it. The next operation line carries it (as
+    /// `advance_ns`, part of its identity), so a seek whose prefix holds
+    /// that line adds it back, and an idle loop that passes the same time
+    /// every round still repeats.
+    pub(crate) fn record_clock(&mut self, advance_ns: i64) {
+        if let BlockTranscript::Recording {
+            advance_ns: due, ..
         } = self
-        else {
-            return Ok(());
-        };
-        if advance_ns <= 0 {
-            return Ok(());
+        {
+            *due = due.saturating_add(u64::try_from(advance_ns).unwrap_or(0));
         }
-        let ended = {
-            let mut encoder = lock(encoder);
-            encoder.check()?;
-            encoder.end()
-        };
-        if let Some(run) = ended {
-            append(log, encoder, run.to_value()).await?;
-        }
-        let record = Value::Map(std::collections::BTreeMap::from([
-            ("op".to_string(), Value::from(CLOCK_RECORD)),
-            ("advance_ns".to_string(), Value::Integer(advance_ns)),
-        ]));
-        append(log, encoder, record).await?;
-        *lines += 1;
-        Ok(())
     }
 
     /// The class records that come next, before the next operation entry
@@ -1561,13 +1595,19 @@ fn profile_of(entries: &VecDeque<Line>, resumes: impl Fn(&Path) -> bool) -> Prea
             }
             Line::Class(_) | Line::Clock(_) => Vec::new(),
         });
-        // The scheduler's passages of time the prefix's clock records hold.
+        // The clock advances no operation accounts for: an older
+        // recording's clock records...
         for line in entries {
             if let Line::Clock(ticks) = line {
                 profile.clock_ticks = profile.clock_ticks.saturating_add(*ticks);
             }
         }
         for (index, recorded, times) in operations {
+            // ...and the advances operation lines carry, once per time the
+            // line is answered.
+            profile.clock_ticks = profile
+                .clock_ticks
+                .saturating_add(times.saturating_mul(ticks_of(recorded.advance_ns())));
             // Turn and turned lines consume no source and write nothing.
             let Recorded::Entry(entry) = &**recorded else {
                 continue;
@@ -1655,15 +1695,13 @@ impl BlockTranscript {
                     Some(Value::Unsigned(ns)) => Some(*ns),
                     _ => None,
                 };
-                let ticks = ns
-                    .map(|ns| ns.div_ceil(crate::determinism::TICK_NS.unsigned_abs()))
-                    .ok_or_else(|| {
-                        Error::store(
-                            "transcript",
-                            "replay",
-                            format!("malformed clock record at line {index}"),
-                        )
-                    })?;
+                let ticks = ns.map(ticks_of).ok_or_else(|| {
+                    Error::store(
+                        "transcript",
+                        "replay",
+                        format!("malformed clock record at line {index}"),
+                    )
+                })?;
                 entries.push_back(Line::Clock(ticks));
             } else if is_repeat_record(&item) {
                 let (period, count) = repeat_of(&item)
@@ -1752,6 +1790,8 @@ impl BlockTranscript {
             wrote,
             payload,
             stamp: self.current_stamp(),
+            // The line carries the advance due ([`Self::record_line`]).
+            advance_ns: None,
         };
         self.record_line(to_value(&entry)?).await
     }
@@ -1775,17 +1815,26 @@ impl BlockTranscript {
         self.record_line(turned_line(result, stamp)).await
     }
 
-    /// Append one operation line, through run detection.
-    async fn record_line(&mut self, value: Value) -> Result<Option<u64>, Error> {
+    /// Append one operation line, through run detection; it carries the
+    /// clock advance since the last line, if any.
+    async fn record_line(&mut self, mut value: Value) -> Result<Option<u64>, Error> {
         let BlockTranscript::Recording {
             log,
             lines,
             encoder,
+            advance_ns,
             ..
         } = self
         else {
             return Ok(None);
         };
+        if *advance_ns > 0 {
+            if let Value::Map(map) = &mut value {
+                map.insert(ADVANCE_FIELD.to_string(), Value::Unsigned(*advance_ns));
+            }
+            value.normalize();
+            *advance_ns = 0;
+        }
         // Decided under the lock, written after it: the repeat line in
         // progress is the only thing held back, and its index is reserved.
         // Once an append has failed, nothing more is recorded: the log and
@@ -2009,7 +2058,7 @@ impl BlockTranscript {
         }
         let (index, recorded) = self.next_checked("a turn")?;
         match &*recorded {
-            Recorded::Turn { budget, woke } => Ok(Some((*budget, woke.clone()))),
+            Recorded::Turn { budget, woke, .. } => Ok(Some((*budget, woke.clone()))),
             other => Err(self.diverge(format!(
                 "replay diverged at entry {index}: the transcript recorded {}, the run began \
                  a turn",
@@ -2130,6 +2179,7 @@ mod tests {
             wrote: None,
             payload: Some(Record::parsed(Value::Bytes(vec![1, 2]))),
             stamp: Some(7),
+            advance_ns: Some(3_000_000),
         };
         let value = to_value(&entry).unwrap();
         let reread = from_value::<TranscriptEntry>(value.clone()).unwrap();
@@ -2249,6 +2299,7 @@ mod tests {
             wrote: None,
             payload: None,
             stamp: None,
+            advance_ns: None,
         };
         let entries = [
             found("iso/time/after/99999999999999999999"),
@@ -2747,6 +2798,7 @@ mod tests {
             wrote: None,
             payload: None,
             stamp: None,
+            advance_ns: None,
         })
         .unwrap();
         let line = |period: Value, count: Value| {
@@ -2923,34 +2975,104 @@ mod tests {
         );
     }
 
-    /// A repeat line's operations count in a seek's profile as many times
-    /// as they are answered; a hostile count saturates.
+    /// Spec 16, *Clock advances*: an advance no operation accounts for
+    /// rides on the next operation line as `advance_ns`, part of its
+    /// identity, so a poll that passes the same time every round is one
+    /// repeat line; a seek adds each line's advance once per time it is
+    /// answered, and a replay ignores it.
     #[tokio::test]
-    async fn clock_records_are_lines_a_seek_adds_to_its_clock() {
+    async fn clock_advances_ride_on_the_next_line_and_repeat() {
         let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
         let mut transcript = BlockTranscript::recording(log.clone(), false);
         let at = path!("iso/time/monotonic");
-        let now = |ms: i64| Ok(Some(Record::parsed(Value::Integer(ms * 1_000_000))));
-        transcript.record_read(&at, &now(0)).await.unwrap();
-        transcript.record_clock(10_000_000).await.unwrap();
-        transcript.record_clock(0).await.unwrap();
-        transcript.record_read(&at, &now(11)).await.unwrap();
-        transcript.record_clock(5_000_000).await.unwrap();
-        transcript.record_read(&at, &now(17)).await.unwrap();
+        let now = Ok(Some(Record::parsed(Value::Integer(0))));
+        transcript.record_read(&at, &now).await.unwrap();
+        let (pending, drained) = drained();
+        for _ in 0..6 {
+            transcript.record_clock(10_000_000);
+            transcript.record_clock(0);
+            transcript.record_read(&pending, &drained).await.unwrap();
+        }
+        // An irregular advance ends the run.
+        transcript.record_clock(5_000_000);
+        transcript.record_read(&pending, &drained).await.unwrap();
+        transcript.tail().unwrap().finish().await.unwrap();
         let lines = read_log(&log).await.unwrap();
-        // A zero passage writes nothing; each other one is a line, and no
-        // operation.
-        assert_eq!(lines.len(), 5);
+        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert!(!lines.iter().any(is_clock_record));
+        assert_eq!(lines[0].get(&path!("advance_ns")), None);
+        assert_eq!(
+            lines[1].get(&path!("advance_ns")),
+            Some(&Value::Integer(10_000_000))
+        );
+        assert_eq!(lines[3], repeat(1, 4));
+        assert_eq!(
+            lines[4].get(&path!("advance_ns")),
+            Some(&Value::Integer(5_000_000))
+        );
+        assert_eq!(operations(&lines).unwrap().count(), 8);
+        // A seek adds the advances before its horizon to the read ticks.
+        for (to, ticks) in [(1, 1), (2, 11), (5, 41), (7, 61), (8, 66)] {
+            let seek = BlockTranscript::seeking(log.clone(), Some(to))
+                .await
+                .unwrap();
+            assert_eq!(seek.preamble_profile(|_| false).clock_ticks, ticks, "{to}");
+        }
+        // A replay answers every operation, the advances aside.
+        let mut replay = BlockTranscript::replaying(log.clone()).await.unwrap();
+        replay.replay_read(&at).unwrap().unwrap();
+        for _ in 0..7 {
+            assert_eq!(
+                replay.replay_read(&pending).unwrap().unwrap().as_value(),
+                Some(&Value::Array(Vec::new()))
+            );
+        }
+        assert_eq!(replay.remaining(), 0);
+    }
+
+    /// A recording made before clock advances rode on operation lines holds
+    /// clock records: lines that are not operations, which a seek adds to
+    /// its clock and a replay passes over, exactly as before.
+    #[tokio::test]
+    async fn older_clock_records_still_replay_and_seek() {
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        let at = path!("iso/time/monotonic");
+        let read = |ms: i64| {
+            to_value(&TranscriptEntry {
+                op: "read".to_string(),
+                path: at.clone(),
+                answer: TranscriptAnswer::Found(Record::parsed(Value::Integer(ms * 1_000_000))),
+                wrote: None,
+                payload: None,
+                stamp: None,
+                advance_ns: None,
+            })
+            .unwrap()
+        };
+        let clock = |ns: i64| {
+            Value::Map(std::collections::BTreeMap::from([
+                ("op".to_string(), Value::from(CLOCK_RECORD)),
+                ("advance_ns".to_string(), Value::Integer(ns)),
+            ]))
+        };
+        for line in [
+            read(0),
+            clock(10_000_000),
+            read(11),
+            clock(5_000_000),
+            read(17),
+        ] {
+            write_line(&log, line).await.unwrap();
+        }
+        let lines = read_log(&log).await.unwrap();
         assert_eq!(lines.iter().filter(|line| is_clock_record(line)).count(), 2);
         assert_eq!(operations(&lines).unwrap().count(), 3);
-        // A seek adds the passages before its horizon to the read ticks.
         for (to, ticks) in [(1, 1), (2, 12), (3, 18)] {
             let seek = BlockTranscript::seeking(log.clone(), Some(to))
                 .await
                 .unwrap();
             assert_eq!(seek.preamble_profile(|_| false).clock_ticks, ticks, "{to}");
         }
-        // A replay passes over them.
         let mut replay = BlockTranscript::replaying(log.clone()).await.unwrap();
         for ms in [0, 11, 17] {
             assert!(replay.take_pins().is_empty());
@@ -3069,6 +3191,7 @@ mod tests {
                 wrote: None,
                 payload: None,
                 stamp: Some(stamp),
+                advance_ns: None,
             })
             .unwrap();
             entry.normalize();

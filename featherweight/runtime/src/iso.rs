@@ -1518,8 +1518,9 @@ impl IsoSurface {
         self.sources.fast_forward(words, ticks);
     }
 
-    /// The scheduler's passage of time not yet on the transcript, in
-    /// nanoseconds, now taken (spec 16, *Clock records*).
+    /// The clock's advances no operation accounts for (the scheduler's
+    /// passages, virtual wake-set deadlines) not yet on the transcript, in
+    /// nanoseconds, now taken (spec 16, *Clock advances*).
     pub(crate) fn take_unrecorded_passage(&self) -> i64 {
         self.sources.take_unrecorded()
     }
@@ -1563,8 +1564,11 @@ impl IsoSurface {
     /// An idle turn-driven Block's wait (spec 16, *The wake set*): until a
     /// mailbox event, a shutdown request, a watch of its wake set, or its
     /// deadline. The watches wait as `iso/watches` watches do, without a
-    /// mailbox event; under the virtual clock the deadline completes at
-    /// once, the clock advanced to it. Every wake found ready is listed in
+    /// mailbox event; under the virtual clock the deadline, or an
+    /// `iso/time/after/{ms}` watch's instant `ms` from now if that is
+    /// earlier, completes at once, the clock advanced to it (the advance
+    /// is recorded on the next operation line, spec 16, *Clock
+    /// advances*). Every wake found ready is listed in
     /// the `woke` it answers. Immediate shutdown ends the wait `cancelled`.
     pub(crate) async fn idle_wait(&self, turns: &Turns) -> Result<IdleExit, Error> {
         type Wait = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
@@ -1588,7 +1592,22 @@ impl IsoSurface {
             })
             .collect();
         let mut fired = vec![false; waits.len()];
-        let virtual_deadline = deadline.is_some_and(|ns| self.sources.advance_monotonic_to(ns));
+        // Under the virtual clock an `iso/time/after/{ms}` watch waits in
+        // virtual time: a deadline `ms` past the idle return.
+        let afters: Vec<Option<i64>> = watches
+            .iter()
+            .map(
+                |(at, _)| match (self.sources.peek_monotonic(), self.watch_target(at)) {
+                    (Some(now), Ok(WatchTarget::After(ms))) => {
+                        Some(now.saturating_add((ms as i64).saturating_mul(1_000_000)))
+                    }
+                    _ => None,
+                },
+            )
+            .collect();
+        let earliest = afters.iter().flatten().copied().chain(deadline).min();
+        let virtual_deadline = earliest.is_some_and(|ns| self.sources.advance_monotonic_to(ns));
+        let virtual_now = self.sources.peek_monotonic().filter(|_| virtual_deadline);
         let live_deadline = deadline.filter(|_| !virtual_deadline).map(|ns| {
             let left = ns.saturating_sub(self.cell.monotonic_nanos()).max(0);
             tokio::time::Instant::now() + std::time::Duration::from_nanos(left as u64)
@@ -1623,17 +1642,20 @@ impl IsoSurface {
             }
         }
         // Every watch ready now is listed, not only the one that fired.
-        for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {
-            if let Some(future) = wait {
-                if crate::turn::poll_once(future.as_mut()).is_some() {
-                    *fired = true;
-                }
+        for ((wait, fired), after) in waits.iter_mut().zip(fired.iter_mut()).zip(&afters) {
+            let reached = after.zip(virtual_now).is_some_and(|(at, now)| at <= now);
+            if reached
+                || wait
+                    .as_mut()
+                    .is_some_and(|f| crate::turn::poll_once(f.as_mut()).is_some())
+            {
+                *fired = true;
             }
         }
         let wakes = Wakes {
             mailbox: self.cell.has_events(),
             shutdown: self.cell.shutdown_requested(),
-            deadline: virtual_deadline
+            deadline: deadline.zip(virtual_now).is_some_and(|(at, now)| at <= now)
                 || live_deadline.is_some_and(|at| tokio::time::Instant::now() >= at),
             watches: watches
                 .into_iter()
@@ -2890,6 +2912,7 @@ mod tests {
                 wrote,
                 payload: None,
                 stamp: None,
+                advance_ns: None,
             };
             rendered.push(
                 serde_json::to_string(&structfs_serde_store::to_value(&entry).unwrap()).unwrap(),
