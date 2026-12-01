@@ -58,6 +58,17 @@
   its leaf values through the new cascade at its path; writing a whole map
   would be opaque and hide the defaults beneath it.
 
+#### Featherweight (raw records)
+
+- **A namespace decodes raw records.** `Namespace::write` with
+  `Record::raw(bytes, application/cbor)` failed with
+  `UnsupportedFormat(application/cbor)` on `iso/` paths, although the
+  standard transports read CBOR. The namespace now decodes a raw record in
+  the format it names with `MultiCodec::standard()` (JSON, CBOR,
+  FlexBuffers, tagged Value JSON) before the transcript or any store sees
+  it. Another format is `UnsupportedFormat` naming it; bytes that do not
+  decode are the codec's decode error.
+
 #### Featherweight (declared memory)
 
 - **Breaking — a block declares its linear memory; engines hold a
