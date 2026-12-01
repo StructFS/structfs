@@ -225,6 +225,10 @@ impl Runtime {
                     if let Some(runtime) = runtime.upgrade() {
                         let blocks: Vec<_> = runtime.ctx.lock_blocks().values().cloned().collect();
                         for block in blocks {
+                            // Every instance is shut down: its holds go too.
+                            if let Some((holds, _)) = block.cell.holds() {
+                                holds.shut_down();
+                            }
                             block.cell.request_shutdown(ShutdownMode::Immediate);
                             // Free any caller stuck awaiting this block: the
                             // cycle means its response is never coming.
@@ -272,6 +276,13 @@ impl Runtime {
     }
 
     /// Number of retained block registrations, including lazy blocks.
+    /// The deterministic scheduler, under `Simulation` (tests read its draw
+    /// state).
+    #[cfg(test)]
+    pub(crate) fn turnstile(&self) -> Option<Arc<Turnstile>> {
+        self.inner.ctx.turnstile().cloned()
+    }
+
     pub fn registered_blocks(&self) -> usize {
         self.inner.ctx.lock_blocks().len()
     }

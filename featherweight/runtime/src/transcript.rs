@@ -1531,10 +1531,6 @@ pub(crate) struct UnitSeek {
     lines: VecDeque<Line>,
 }
 
-/// Cut `entries` just after their `horizon`-th operation — each a repeat
-/// line stands for counts, so the cut may fall inside one — dropping the
-/// class records of later operations. Answers the operations kept (fewer
-/// than `horizon` when the transcript holds fewer).
 /// The first operation count at or after `horizon` that is not inside a
 /// turn: `horizon` itself, or the count just past the turned line of the
 /// turn it falls inside (the transcript's end, when that turn never
@@ -1543,18 +1539,21 @@ fn next_boundary(entries: &VecDeque<Line>, horizon: u64) -> u64 {
     let mut ops = 0u64;
     let mut open = false;
     for line in entries {
-        let records: Vec<&Arc<Recorded>> = match line {
-            Line::Op(_, record) => vec![record],
-            Line::Repeat { cycle, count, .. } if !cycle.is_empty() => (0..*count)
-                .map(|j| &cycle[(j as usize) % cycle.len()])
-                .collect(),
-            _ => Vec::new(),
+        let (cycle, count): (&[Arc<Recorded>], u64) = match line {
+            Line::Op(_, record) => (std::slice::from_ref(record), 1),
+            Line::Repeat { cycle, count, .. } => (cycle.as_slice(), *count),
+            // Not operations.
+            _ => (&[], 0),
         };
-        for record in records {
+        if cycle.is_empty() {
+            continue;
+        }
+        // A repeat line's operations, without expanding it.
+        for j in 0..count {
             if ops >= horizon && !open {
                 return ops;
             }
-            match &**record {
+            match &*cycle[(j % cycle.len() as u64) as usize] {
                 Recorded::Turn { .. } => open = true,
                 Recorded::Turned { .. } => open = false,
                 Recorded::Entry(_) => {}
@@ -1565,6 +1564,10 @@ fn next_boundary(entries: &VecDeque<Line>, horizon: u64) -> u64 {
     ops
 }
 
+/// Cut `entries` just after their `horizon`-th operation — each a repeat
+/// line stands for counts, so the cut may fall inside one — dropping the
+/// class records of later operations. Answers the operations kept (fewer
+/// than `horizon` when the transcript holds fewer).
 fn truncate_prefix(entries: &mut VecDeque<Line>, horizon: u64) -> u64 {
     let mut ops = 0u64;
     let mut cut = entries.len();

@@ -488,7 +488,8 @@ impl BlockCell {
             });
             unanswered
         };
-        let error = Error::conflict("callee is held and did not answer in its serve turn");
+        let error =
+            Error::conflict("callee is held or stopped and did not answer in its serve turn");
         for token in unanswered {
             self.respond(token, crate::protocol::error_to_response(&error));
         }

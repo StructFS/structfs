@@ -96,6 +96,27 @@ fn working(at: &Path) -> bool {
     at.len() >= 3 && &at[0] == "outstanding" && &at[2] == "store"
 }
 
+/// `self/…` beneath `instances`, from a turn of an instance spawned through
+/// this store: the same path beneath that instance's own handle,
+/// `outstanding/<i>/…` (spec 16, *The Management Store*). Every other path
+/// is itself; `None` when `self` names no instance (the caller is no turn
+/// of one).
+fn resolve_self(instances: &ProcStore, rest: Path) -> Option<Path> {
+    if rest.iter().next() != Some(SELF) {
+        return Some(rest);
+    }
+    let (holds, _) = crate::hold::caller()?;
+    let id = instances.handle_ids().into_iter().find(|id| {
+        instances
+            .get_handle(*id)
+            .is_some_and(|handle| Arc::ptr_eq(handle.holds(), &holds))
+    })?;
+    Some(ProcStore::handle_path(id).join(&rest.slice(1, rest.len())))
+}
+
+/// A Block's name for its own instance beneath `instances`.
+pub(crate) const SELF: &str = "self";
+
 fn read(instances: &ProcStore, from: &Path) -> DetachedFuture<Option<Record>> {
     let Some(first) = from.iter().next() else {
         return ready(Ok(Some(Record::parsed(root()))));
@@ -103,6 +124,9 @@ fn read(instances: &ProcStore, from: &Path) -> DetachedFuture<Option<Record>> {
     let rest = from.slice(1, from.len());
     match first {
         INSTANCES => {
+            let Some(rest) = resolve_self(instances, rest) else {
+                return ready(Ok(None));
+            };
             let pass = working(&rest);
             let read = instances.read_as(&Default::default(), &rest);
             // A Reference's own `path`, read on its own, is rebased too.
@@ -137,8 +161,23 @@ fn read(instances: &ProcStore, from: &Path) -> DetachedFuture<Option<Record>> {
 fn write(instances: &ProcStore, to: &Path, data: Record) -> DetachedFuture<Path> {
     match to.iter().next() {
         Some(INSTANCES) => {
-            let write = instances.write_as(&Default::default(), &to.slice(1, to.len()), data);
-            Box::pin(async move { Ok(path!("instances").join(&write.await?)) })
+            let Some(rest) = resolve_self(instances, to.slice(1, to.len())) else {
+                return ready(Err(Error::not_found(to.clone())));
+            };
+            let spawn = rest.is_empty();
+            let write = instances.write_as(&Default::default(), &rest, data);
+            let instances = instances.clone();
+            Box::pin(async move {
+                let written = write.await?;
+                // A spawned instance starts once its handle is published:
+                // its Blocks' first turns can name it.
+                if spawn {
+                    if let Some(handle) = crate::spawn::handle_of(&instances, &written) {
+                        handle.start();
+                    }
+                }
+                Ok(path!("instances").join(&written))
+            })
         }
         Some("meta") => ready(Err(Error::permission_denied("meta is read-only"))),
         Some(_) => ready(Err(Error::not_found(to.clone()))),
@@ -408,6 +447,16 @@ const TEMPLATES: &[Template] = &[
     node("instances/outstanding", OBSERVATION, "The live instances"),
     Template {
         writable: true,
+        ..node(
+            "instances/self",
+            None,
+            "From a turn of an instance spawned here, that instance's own handle: every path \
+             beneath it is the same path beneath instances/outstanding/{id}; absent otherwise \
+             (not listed)",
+        )
+    },
+    Template {
+        writable: true,
         accepts: Some("null: shut the instance down and release the handle"),
         ..node(
             "instances/outstanding/{id}",
@@ -560,6 +609,174 @@ fn read_meta(rest: &Path) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A turn-driven Block (no imports) whose first turn returns 3
+    /// (stopped) and every later one 0 (running).
+    const STOPPER: &str = r#"(module
+      (memory (export "memory") 1)
+      (global $turns (mut i32) (i32.const 0))
+      (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22ticks\22}}")
+      (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+      (func (export "manifest") (param $ret i32) (result i32)
+        (i32.store (local.get $ret) (i32.const 1024))
+        (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+        (i32.const 0))
+      (func (export "turn") (param i64) (result i32)
+        (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+        (select (i32.const 3) (i32.const 0) (i32.eq (global.get $turns) (i32.const 1)))))"#;
+
+    async fn put(mgmt: &mut ManagementStore, at: &str, value: Value) -> Result<Path, Error> {
+        mgmt.write_detached(&Path::parse(at).unwrap(), Record::parsed(value))
+            .await
+    }
+
+    async fn get(mgmt: &mut ManagementStore, at: &str) -> Option<Value> {
+        mgmt.read_detached(&Path::parse(at).unwrap())
+            .await
+            .unwrap()
+            .map(|record| record.as_value().unwrap().clone())
+    }
+
+    /// Spawn `STOPPER` as `s` and wait until it stopped.
+    async fn stopped(
+        determinism: crate::Determinism,
+    ) -> (crate::Runtime, ManagementStore, tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.wasm"), wat::parse_str(STOPPER).unwrap()).unwrap();
+        let runtime = crate::Runtime::new(
+            crate::RuntimeConfig::new(tokio::runtime::Handle::current())
+                .with_determinism(determinism),
+        );
+        let mut mgmt = runtime.management_store(dir.path());
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "one", "blocks": {"s": "s.wasm"}, "public": "s"
+        }))
+        .unwrap();
+        put(&mut mgmt, "instances", def).await.unwrap();
+        let turn = format!(
+            "instances/outstanding/0/blocks/{}/turn",
+            block_name("one/s")
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let status = get(&mut mgmt, &turn)
+                .await
+                .and_then(|t| t.get(&path!("status")).cloned());
+            if status == Some(Value::from("stopped")) {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never stopped");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        (runtime, mgmt, dir, turn)
+    }
+
+    /// Spec 16, *Turns Under Determinism*, 6: a step takes no draw — not to
+    /// begin (it is granted without one), and not to end: a held Block
+    /// whose step returned `running` parks without a draw. Its next
+    /// ordinary turn, once released, is drawn for as usual.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_step_draws_nothing_under_simulation() {
+        let (runtime, mut mgmt, _dir, turn) =
+            stopped(crate::Determinism::Simulation { seed: 9 }).await;
+        let turnstile = runtime.turnstile().expect("a simulation");
+        let step = turn.replace("/turn", "/step");
+        let budget = || Value::Map(BTreeMap::from([("budget".to_string(), Value::Integer(5))]));
+        let before = turnstile.rng();
+        put(&mut mgmt, &step, budget()).await.unwrap();
+        put(&mut mgmt, &step, budget()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(turnstile.rng(), before, "a step drew");
+        let resume = Value::Map(BTreeMap::from([("resume".to_string(), Value::Bool(true))]));
+        put(&mut mgmt, &turn, resume).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_ne!(
+            turnstile.rng(),
+            before,
+            "the released block's turns drew nothing"
+        );
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
+    /// Spec 16, *The Management Store*: a spawn's instance starts only once
+    /// its handle is published, so a Block's first turn can already name
+    /// its own instance (`instances/self`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_spawned_instance_starts_after_its_handle_is_published() {
+        use structfs_service::handles::{CancelToken, HandleCx, HandleProtocol, Opened};
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.wasm"), wat::parse_str(STOPPER).unwrap()).unwrap();
+        let runtime =
+            crate::Runtime::new(crate::RuntimeConfig::new(tokio::runtime::Handle::current()));
+        let mgmt = runtime.management_store(dir.path());
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "one", "blocks": {"s": "s.wasm"}, "public": "s"
+        }))
+        .unwrap();
+        let opened = mgmt
+            .inner
+            .protocol()
+            .open(HandleCx::new(0, CancelToken::new()), def)
+            .await
+            .unwrap();
+        let Opened::Handle(handle) = opened else {
+            panic!("no handle")
+        };
+        let public = handle.instance().public_cell();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            public.state(),
+            crate::BlockState::Created,
+            "started before published"
+        );
+        handle.start();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while public.state() == crate::BlockState::Created {
+            assert!(tokio::time::Instant::now() < deadline, "never started");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        handle.instance().request_shutdown();
+    }
+
+    /// Spec 16, *Holds*: the instance's shutdown releases every hold, and
+    /// after it nothing is held again: `paused true` and `step` are
+    /// `conflict`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_instance_shutdown_releases_its_holds_for_good() {
+        let (_runtime, mut mgmt, _dir, turn) = stopped(crate::Determinism::Live).await;
+        put(
+            &mut mgmt,
+            "instances/outstanding/0/paused",
+            Value::Bool(true),
+        )
+        .await
+        .unwrap();
+        let handle =
+            crate::spawn::handle_of(&mgmt.inner, &path!("outstanding/0")).expect("the handle");
+        handle.instance().request_shutdown();
+        assert_eq!(
+            get(&mut mgmt, "instances/outstanding/0/paused").await,
+            Some(Value::Bool(false))
+        );
+        let refused = put(
+            &mut mgmt,
+            "instances/outstanding/0/paused",
+            Value::Bool(true),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(refused, Error::Conflict { .. }), "{refused}");
+        let budget = Value::Map(BTreeMap::from([("budget".to_string(), Value::Integer(1))]));
+        let refused = put(&mut mgmt, &turn.replace("/turn", "/step"), budget)
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, Error::Conflict { .. }), "{refused}");
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
 
     #[test]
     fn every_template_describes_itself_and_matches_its_paths() {

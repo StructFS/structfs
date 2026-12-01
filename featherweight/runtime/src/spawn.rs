@@ -194,6 +194,31 @@ pub struct SpawnedAssembly {
     id: u64,
 }
 
+impl SpawnedAssembly {
+    /// Start the instance (the management surface spawns it unstarted, and
+    /// starts it once its handle is published). Nothing, the second time.
+    pub(crate) fn start(&self) {
+        self.instance.start_deferred();
+    }
+
+    /// The holds on the instance: who its turns are (`instances/self`).
+    pub(crate) fn holds(&self) -> &Arc<crate::hold::Holds> {
+        &self.instance.holds
+    }
+
+    /// The spawned instance.
+    #[cfg(test)]
+    pub(crate) fn instance(&self) -> &Arc<AssemblyInstance> {
+        &self.instance
+    }
+}
+
+/// The spawned instance a handle path (`outstanding/<i>`) names.
+pub(crate) fn handle_of(store: &ProcStore, at: &Path) -> Option<Arc<SpawnedAssembly>> {
+    let (id, _) = structfs_service::handles::parse_handle_path(at)?;
+    store.get_handle(id)
+}
+
 /// The management paths, which only the management surface serves.
 fn management_path(sub: &Path) -> bool {
     matches!(sub.iter().next(), Some("paused" | "blocks" | "endpoints"))
@@ -212,6 +237,9 @@ impl HandleProtocol for SpawnProtocol {
 
     fn read(&self, handle: Arc<Self::Handle>, sub: Path) -> DetachedFuture<Option<Record>> {
         let management = self.spawner.management;
+        // A handle in use is a published one: its instance starts (if the
+        // spawning write was dropped before it could start it).
+        handle.start();
         Box::pin(async move {
             // Status: {name, state, code}; on the management surface also
             // paused, blocks and endpoints (spec 16).
@@ -262,6 +290,7 @@ impl HandleProtocol for SpawnProtocol {
 
     fn write(&self, handle: Arc<Self::Handle>, sub: Path, data: Record) -> DetachedFuture<Path> {
         let management = self.spawner.management;
+        handle.start();
         Box::pin(async move {
             if !sub.is_empty() && &sub[0] == "store" {
                 let rel = sub.slice(1, sub.len());
@@ -313,8 +342,11 @@ impl Spawner {
         {
             imports.entry(name.clone()).or_insert_with(|| store.clone());
         }
+        // The management surface starts the instance only once its handle
+        // is published ([`SpawnedAssembly::start`]), so a Block's first turn
+        // can already name its own instance (`instances/self`).
         let instance = runtime
-            .instantiate_async(&def, imports, &self.base_dir)
+            .instantiate_async_starting(&def, imports, &self.base_dir, !self.management)
             .await
             .map_err(|e| match e {
                 crate::RuntimeError::Store(error) => error,

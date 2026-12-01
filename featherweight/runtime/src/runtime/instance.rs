@@ -26,6 +26,9 @@ pub struct AssemblyInstance {
     /// The holds on the instance this assembly belongs to (spec 16): its
     /// own, or its top-level assembly's when it is nested.
     pub(crate) holds: Arc<crate::hold::Holds>,
+    /// Cells instantiated but not started yet, in start order
+    /// ([`Self::start_deferred`]).
+    pub(crate) deferred_start: std::sync::Mutex<Vec<Arc<BlockCell>>>,
 }
 
 /// The assemblies an assembly's blocks spawned, held weakly: a released
@@ -84,6 +87,29 @@ impl Drop for AssemblyInstance {
 }
 
 impl AssemblyInstance {
+    /// Start what an instantiation left unstarted (the management surface
+    /// starts an instance once its handle is published). Nothing, the
+    /// second time. A Block that cannot start fails, as at instantiation.
+    pub(crate) fn start_deferred(&self) {
+        let order = std::mem::take(
+            &mut *self
+                .deferred_start
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if order.is_empty() {
+            return;
+        }
+        for cell in &order {
+            if let Err(error) = self.ctx.ensure_started(cell) {
+                tracing::warn!(block = %cell.name, %error, "a block of a spawned instance did not start");
+            }
+        }
+        if let Some(turnstile) = self.ctx.turnstile() {
+            turnstile.launch();
+        }
+    }
+
     /// The public block — the assembly's identity from outside.
     pub fn public_cell(&self) -> BlockView {
         BlockView(self.public.clone())

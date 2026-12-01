@@ -465,10 +465,6 @@ impl BlockCell {
             }
         }
         self.gate.notify();
-        // Shutdown releases every hold on the instance (spec 16).
-        if let Some((holds, _)) = self.holds() {
-            holds.shut_down();
-        }
         // A shutdown request is a mailbox wake: a simulated block idle
         // on its mailbox must run to observe the null-unblock. A
         // call-parked block is freed instead by its response failing

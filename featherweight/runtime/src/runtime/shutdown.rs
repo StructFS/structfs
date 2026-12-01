@@ -69,6 +69,10 @@ impl AssemblyInstance {
     /// tree and, recursively, in the assemblies its blocks spawned (at any
     /// depth). A stopped block keeps the mode it stopped under.
     pub(super) fn request_shutdown_mode(&self, mode: ShutdownMode) {
+        // The instance's shutdown releases every hold on it (spec 16); a
+        // single Block's shutdown (a failed sibling's, a nested assembly's)
+        // releases nothing.
+        self.holds.shut_down();
         for cell in self.all_cells() {
             // Checked and requested under one lock: a block finishing in
             // between keeps the mode it stopped under.

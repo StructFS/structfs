@@ -163,6 +163,11 @@ impl RtCtx {
             },
         };
 
+        // Time stands still while the instance is held (spec 16): its holds
+        // keep the scheduler's passages of time off this Block's clock.
+        if let (Some((holds, _)), Some(clock)) = (block.cell.holds(), iso.sources.shared_clock()) {
+            holds.attach_clock(&clock);
+        }
         let sim_key = block.transcript_key.clone();
         // Enroll before the task exists: the schedule's view of who is
         // runnable follows instantiation order, never task-start races.
@@ -422,7 +427,7 @@ async fn run_namespace(
     transcript: Option<BlockTranscript>,
     session: Option<SessionWitness>,
 ) -> std::result::Result<(), String> {
-    let mut namespace = Namespace::new(
+    let namespace = Namespace::new(
         ctx.clone(),
         Arc::new(IsoSurface::new(iso)),
         block.wiring.clone(),
@@ -444,6 +449,26 @@ async fn run_namespace(
             cell.request_shutdown(ShutdownMode::Immediate);
         }))
     });
+    // A run-driven Block's operations know their caller, as a turn's do: a
+    // Request it makes of a Block of its own instance that is stopped is
+    // owed a serve turn (spec 16, *Holds*).
+    let run_driven = match &block.driver {
+        Driver::Native(_) => true,
+        Driver::Wasm(driver, _) => driver.turn_unit().is_none(),
+    };
+    let run = run_driver(ctx, block, namespace);
+    match block.cell.holds().cloned().filter(|_| run_driven) {
+        Some((holds, key)) => crate::hold::in_turn_of(holds, key, run).await,
+        None => run.await,
+    }
+}
+
+/// Run the Block's driver over its namespace.
+async fn run_driver(
+    ctx: &Arc<RtCtx>,
+    block: &Arc<BlockRuntime>,
+    mut namespace: Namespace,
+) -> std::result::Result<(), String> {
     match &block.driver {
         Driver::Native(factory) => {
             let factory = factory.clone();

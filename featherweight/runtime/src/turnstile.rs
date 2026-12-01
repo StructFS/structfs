@@ -254,6 +254,12 @@ impl Turnstile {
         *self.on_deadlock.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(handler));
     }
 
+    /// The seeded draw state (tests pin it across management actions).
+    #[cfg(test)]
+    pub(crate) fn rng(&self) -> u64 {
+        self.lock().rng
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, TurnState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }

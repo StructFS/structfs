@@ -209,6 +209,9 @@ impl CoreWasmBlock {
         // A serve turn returned `2`: the run ends when the last hold is
         // released, and the Block gets no further turns.
         let mut finished = false;
+        // The last live turn returned `running`: under `Simulation` the
+        // next ordinary turn waits for a fresh, drawn grant.
+        let mut needs_grant = false;
         loop {
             if cell.cancel.is_cancelled() {
                 // Immediate shutdown at a boundary: dropped without calling
@@ -264,7 +267,10 @@ impl CoreWasmBlock {
                             self.stop_hold(store, &hold).await;
                         }
                     }
-                    match self.gate(store, &mut status, &hold).await? {
+                    match self
+                        .gate(store, &mut status, &hold, &mut needs_grant)
+                        .await?
+                    {
                         Gate::Step(order) => (order.budget, turn::woke("step"), Kind::Step(order)),
                         Gate::Serve(tokens) => (0, turn::woke("serve"), Kind::Serve(tokens)),
                         Gate::Run | Gate::Wait => {
@@ -440,10 +446,17 @@ impl CoreWasmBlock {
             // Under `Simulation` the next turn needs a fresh grant: after
             // `running`, and after a replayed `idle` (whose next recorded
             // turn is called at once). A live idle, stop or hold parks at
-            // the gate, giving the grant up there.
-            let replayed_idle = result == turn::IDLE && namespace(store).replays_turns();
-            if result == turn::RUNNING || replayed_idle {
-                namespace(store).end_grant().await;
+            // the gate, giving the grant up there. A live `running` Block
+            // gives it up at the gate too, drawn for only if its next turn
+            // is an ordinary one: one a hold stops (after a step, say)
+            // parks there without a draw (spec 16, *Turns Under
+            // Determinism*, 6).
+            if namespace(store).replays_turns() {
+                if result == turn::RUNNING || result == turn::IDLE {
+                    namespace(store).end_grant().await;
+                }
+            } else if result == turn::RUNNING {
+                needs_grant = true;
             }
         }
     }
@@ -486,15 +499,32 @@ impl CoreWasmBlock {
     /// set fires, when it is idle; held, a step queued for it once the hold
     /// is established, or one serve turn for the Requests its own
     /// instance's turns made of it. Shutdown releases every hold.
-    async fn gate(&self, store: &mut TurnStore, status: &mut Status, hold: &Held) -> Result<Gate> {
+    async fn gate(
+        &self,
+        store: &mut TurnStore,
+        status: &mut Status,
+        hold: &Held,
+        needs_grant: &mut bool,
+    ) -> Result<Gate> {
         let cell = namespace(store).block_cell();
         let Some((holds, key)) = hold else {
+            if std::mem::take(needs_grant) {
+                namespace(store).end_grant().await;
+            }
             if let Status::Idle(None) = status {
                 *status = Status::Idle(Some(Self::idle(namespace(store).idle_wait().await?)));
             }
             return Ok(Gate::Run);
         };
         loop {
+            // An ordinary turn after `running` takes a fresh grant, drawn
+            // as usual; held, the Block parks below instead, drawing
+            // nothing.
+            if *needs_grant && !holds.blocked(key) {
+                *needs_grant = false;
+                namespace(store).end_grant().await;
+                continue;
+            }
             if cell.shutdown_requested() {
                 if let Status::Idle(None) = status {
                     // Shutdown is a wake: the wait answers at once.

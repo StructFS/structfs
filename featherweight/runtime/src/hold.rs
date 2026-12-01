@@ -150,6 +150,10 @@ pub(crate) struct Holds {
     gate: structfs_service::handles::Gate,
     /// Actions are serialized per instance.
     actions: tokio::sync::Mutex<()>,
+    /// The instance's virtual clocks (under `Seeded` and `Simulation`),
+    /// which the scheduler's passages of time skip while a hold is
+    /// established.
+    clocks: Mutex<Vec<Weak<crate::determinism::VirtualClock>>>,
 }
 
 /// What a Block's gate allows next.
@@ -185,7 +189,17 @@ impl Holds {
             cells: Mutex::new(Vec::new()),
             gate: structfs_service::handles::Gate::new(),
             actions: tokio::sync::Mutex::new(()),
+            clocks: Mutex::new(Vec::new()),
         })
+    }
+
+    /// A Block of the instance started with this virtual clock.
+    pub(crate) fn attach_clock(&self, clock: &Arc<crate::determinism::VirtualClock>) {
+        clock.hold_for_instance(self.lock().established());
+        self.clocks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(clock));
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -198,6 +212,18 @@ impl Holds {
             let mut state = self.lock();
             let out = change(&mut state);
             state.retime();
+            // Time stands still while held: the scheduler's passages of
+            // time skip the instance's virtual clocks too.
+            let established = state.established();
+            for clock in self
+                .clocks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(Weak::upgrade)
+            {
+                clock.hold_for_instance(established);
+            }
             out
         };
         self.notify();
@@ -232,7 +258,15 @@ impl Holds {
 
     /// Register a Block of the instance under its transcript key; `unit` is
     /// `None` for a run-driven Block, which makes the instance unholdable.
-    pub(crate) fn register(&self, key: &str, unit: Option<String>, cell: &Arc<BlockCell>) {
+    /// `replaying`: its turns will come from a transcript (it is refused
+    /// `paused true` from the start, not only once it runs).
+    pub(crate) fn register(
+        &self,
+        key: &str,
+        unit: Option<String>,
+        replaying: bool,
+        cell: &Arc<BlockCell>,
+    ) {
         self.cells
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -249,7 +283,7 @@ impl Holds {
                 stamp: None,
                 turns: 0,
                 wake: None,
-                replaying: false,
+                replaying,
                 step_pending: false,
                 step_failed: None,
             },
@@ -464,7 +498,13 @@ impl Holds {
     /// Holds need every Block of the instance turn-driven (`conflict`,
     /// naming the first that is not).
     fn holdable(&self) -> Result<(), Error> {
-        match &self.lock().run_driven {
+        let state = self.lock();
+        if state.shutdown {
+            return Err(Error::conflict(
+                "the instance cannot be held: it is shutting down",
+            ));
+        }
+        match &state.run_driven {
             Some(key) => Err(Error::conflict(format!(
                 "the instance cannot be held: block '{key}' is run-driven"
             ))),
@@ -769,7 +809,7 @@ mod tests {
             .iter()
             .map(|(key, turn_driven)| {
                 let cell = Arc::new(BlockCell::new(*key, FailurePolicy::FailFast));
-                holds.register(key, turn_driven.then(|| "ticks".to_string()), &cell);
+                holds.register(key, turn_driven.then(|| "ticks".to_string()), false, &cell);
                 cell
             })
             .collect();
@@ -870,6 +910,18 @@ mod tests {
         assert!(matches!(&error, Error::Conflict { message } if message.contains("'b'")));
         holds.set_replaying("b", false);
         holds.set_paused(true, &cancel).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_block_registered_replaying_refuses_a_pause_before_it_runs() {
+        let holds = Holds::new();
+        let cell = Arc::new(BlockCell::new("a", FailurePolicy::FailFast));
+        holds.register("a", Some("ticks".into()), true, &cell);
+        let cancel = structfs_service::handles::CancelToken::new();
+        assert!(matches!(
+            holds.set_paused(true, &cancel).await,
+            Err(Error::Conflict { .. })
+        ));
     }
 
     #[tokio::test]
