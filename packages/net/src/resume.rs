@@ -522,41 +522,89 @@ impl<N: DetachedStore + Clone + Sync + 'static> Resume<N> {
     /// Take back what [`Resume::export`] captured, as a seek's replayed
     /// prefix would have shown it: every handle is held by the guest and
     /// not yet by the live world, until [`Resume::resume`] reconciles.
-    /// `InvalidArgument` when `state` is not an export's shape.
+    ///
+    /// Strict and atomic: `state` must be an export's shape exactly — the
+    /// three collections and `next`, nothing else; canonical ids; each
+    /// entry a map of `request` (required for listeners and sockets) and an
+    /// optional `node`; each `next` a non-negative
+    /// integer past every id held — or nothing is imported
+    /// (`InvalidArgument`). A view that already holds a handle, or has
+    /// minted an id, refuses it (`Conflict`): an import is a fresh view's.
     pub fn import(&self, state: &Value) -> Result<(), Error> {
+        let bad = |what: String| Err(Error::invalid_argument(format!("a network state's {what}")));
         let Value::Map(state) = state else {
-            return Err(Error::invalid_argument("a network state is a map"));
+            return bad("shape: it is a map".into());
         };
-        let mut table = self.lock();
-        for kind in [Kind::Listener, Kind::Conn, Kind::Socket] {
+        let kinds = [Kind::Listener, Kind::Conn, Kind::Socket];
+        if let Some(key) = state
+            .keys()
+            .find(|key| *key != "next" && !kinds.iter().any(|kind| kind.section() == key.as_str()))
+        {
+            return bad(format!(
+                "'{key}': it holds {{listeners, conns, sockets, next}}"
+            ));
+        }
+        let Some(Value::Map(nexts)) = state.get("next") else {
+            return bad("next: a map".into());
+        };
+        /// A held handle: its id, request and node.
+        type Held = (u64, Option<Value>, Option<Value>);
+        let mut parsed: Vec<(Kind, Vec<Held>, u64)> = Vec::new();
+        for kind in kinds {
             let name = kind.section();
+            let Some(Value::Map(section)) = state.get(name) else {
+                return bad(format!("{name}: a map"));
+            };
+            let mut held = Vec::new();
+            for (id, entry) in section {
+                let Some(id) = PathComponent::id_of(id) else {
+                    return bad(format!("{name} id '{id}'"));
+                };
+                let Value::Map(entry) = entry else {
+                    return bad(format!("{name}/{id}: a map"));
+                };
+                if let Some(key) = entry.keys().find(|key| *key != "request" && *key != "node") {
+                    return bad(format!("{name}/{id}/{key}: it holds request and node"));
+                }
+                let request = entry.get("request").cloned();
+                if request.is_none() && !matches!(kind, Kind::Conn) {
+                    return bad(format!(
+                        "{name}/{id}: a listener or socket holds the request that opened it"
+                    ));
+                }
+                held.push((id, request, entry.get("node").cloned()));
+            }
+            let next = match nexts.get(name) {
+                Some(Value::Integer(n)) => u64::try_from(*n).ok(),
+                Some(Value::Unsigned(n)) => Some(*n),
+                _ => None,
+            };
+            let Some(next) = next.filter(|next| held.iter().all(|(id, ..)| id < next)) else {
+                return bad(format!("next/{name}: an integer past every {name} id held"));
+            };
+            parsed.push((kind, held, next));
+        }
+        if nexts.len() != kinds.len() {
+            return bad("next: it holds listeners, conns and sockets".into());
+        }
+        let mut table = self.lock();
+        if kinds
+            .iter()
+            .any(|kind| table.of(*kind).next > 0 || !table.of(*kind).slots.is_empty())
+        {
+            return Err(Error::conflict(
+                "the view holds handles already: a network state is imported into a fresh one",
+            ));
+        }
+        for (kind, held, next) in parsed {
             let ids = table.of(kind);
-            if let Some(Value::Map(section)) = state.get(name) {
-                for (id, entry) in section {
-                    let id = PathComponent::id_of(id).ok_or_else(|| {
-                        Error::invalid_argument(format!("'{id}' spells no {name} id"))
-                    })?;
-                    let field = |key: &str| match entry {
-                        Value::Map(entry) => entry.get(key).cloned(),
-                        _ => None,
-                    };
-                    ids.prior(id, field("request"));
-                    if let Some(Slot::Prior { node, .. }) = ids.slots.get_mut(&id) {
-                        *node = field("node");
-                    }
+            for (id, request, node) in held {
+                ids.prior(id, request);
+                if let Some(Slot::Prior { node: at, .. }) = ids.slots.get_mut(&id) {
+                    *at = node;
                 }
             }
-            if let Some(next) = state.get("next").and_then(|next| match next {
-                Value::Map(next) => next.get(name),
-                _ => None,
-            }) {
-                let next = match next {
-                    Value::Integer(n) => u64::try_from(*n).unwrap_or(0),
-                    Value::Unsigned(n) => *n,
-                    _ => 0,
-                };
-                ids.next = ids.next.max(next);
-            }
+            ids.next = ids.next.max(next);
         }
         Ok(())
     }
@@ -1153,6 +1201,87 @@ mod tests {
         let again = fork.export().await.unwrap();
         assert!(again.get(&p("listeners/0/request")).is_some(), "{again:?}");
         assert!(fork.import(&Value::Null).is_err());
+    }
+
+    /// An id released before the export is never minted again in the
+    /// fork: `next` crosses, not only the ids still held.
+    #[tokio::test]
+    async fn a_released_id_is_not_reused_after_an_import() {
+        let mut live = Resume::new(MemoryNetwork::new());
+        write(&mut live, "tcp/listen", port(0)).await.unwrap();
+        let Some(Value::String(target)) = read(&mut live, "tcp/listeners/0/local").await.unwrap()
+        else {
+            panic!("no local address")
+        };
+        for _ in 0..3 {
+            write(&mut live, "tcp/connect", to(&target)).await.unwrap();
+        }
+        write(&mut live, "tcp/conns/2", Value::Null).await.unwrap();
+        let state = live.export().await.unwrap();
+        assert!(state.get(&p("conns/2")).is_none(), "{state:?}");
+        let mut fork = Resume::new(MemoryNetwork::new());
+        fork.import(&state).unwrap();
+        fork.resume().await;
+        let next = write(&mut fork, "tcp/connect", to("127.0.0.1:9"))
+            .await
+            .unwrap();
+        assert_eq!(next, p("tcp/conns/3"));
+    }
+
+    /// An import is strict and atomic, into a fresh view only.
+    #[tokio::test]
+    async fn an_import_is_strict_atomic_and_fresh() {
+        let mut live = Resume::new(MemoryNetwork::new());
+        write(&mut live, "tcp/listen", port(0)).await.unwrap();
+        write(&mut live, "udp/bind", port(53)).await.unwrap();
+        let good = live.export().await.unwrap();
+        let with = |at: &str, to: Option<Value>| {
+            let mut state = good.clone();
+            let path = p(at);
+            let parts: Vec<&str> = path.iter().collect();
+            let mut node = &mut state;
+            for part in &parts[..parts.len() - 1] {
+                let Value::Map(map) = node else {
+                    panic!("{at}")
+                };
+                node = map.get_mut(*part).unwrap();
+            }
+            let Value::Map(map) = node else {
+                panic!("{at}")
+            };
+            match to {
+                Some(to) => map.insert(parts[parts.len() - 1].to_string(), to),
+                None => map.remove(parts[parts.len() - 1]),
+            };
+            state
+        };
+        let refused = [
+            with("extra", Some(Value::Map(BTreeMap::new()))),
+            with("conns", None),
+            with("next", None),
+            with("next/conns", Some(Value::from("x"))),
+            with("next/listeners", Some(Value::Integer(0))),
+            with("listeners/0/request", None),
+            with("listeners/0/other", Some(Value::Null)),
+            with("sockets/0/request", None),
+            with("sockets/0", Some(Value::from(7))),
+            // A bad id after a good collection: nothing is applied.
+            with("sockets/01", Some(map([("request", Value::Null)]))),
+        ];
+        for state in refused {
+            let fork = Resume::new(MemoryNetwork::new());
+            assert!(
+                matches!(fork.import(&state), Err(Error::InvalidArgument { .. })),
+                "{state:?}"
+            );
+            // Atomic: the refused import left the view fresh.
+            fork.import(&good).unwrap();
+        }
+        // A view that holds anything refuses an import.
+        let fork = Resume::new(MemoryNetwork::new());
+        fork.import(&good).unwrap();
+        assert!(matches!(fork.import(&good), Err(Error::Conflict { .. })));
+        assert!(matches!(live.import(&good), Err(Error::Conflict { .. })));
     }
 
     #[tokio::test]

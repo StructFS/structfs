@@ -859,12 +859,18 @@ where
     /// A restored block's view takes its handles back; they reconcile when
     /// it goes live.
     fn import(&self, state: &Value) -> Result<(), structfs_core_store::Error> {
-        match state.get(&structfs_core_store::path!("state")) {
-            Some(state) => self.0.import(state),
-            None => Err(structfs_core_store::Error::invalid_argument(
-                "a network provider's checkpoint state is {profile, state}",
-            )),
+        let shape = || {
+            structfs_core_store::Error::invalid_argument(
+                "a network provider's checkpoint state is {profile: \"structfs.network\", state}",
+            )
+        };
+        let Value::Map(map) = state else {
+            return Err(shape());
+        };
+        if map.len() != 2 || map.get("profile") != Some(&Value::from("structfs.network")) {
+            return Err(shape());
         }
+        self.0.import(map.get("state").ok_or_else(shape)?)
     }
 }
 
@@ -898,6 +904,33 @@ pub fn parse_bytes(text: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Archive S9: a network view's checkpoint state is taken back only as
+    /// the profile it is, `{profile: "structfs.network", state}`.
+    #[tokio::test]
+    async fn a_network_state_is_imported_only_as_its_profile() {
+        let view = NetResume(Resume::new(structfs_net::MemoryNetwork::new()));
+        let exported = view.export().await.unwrap().unwrap();
+        let other = |profile: &str| {
+            let mut state = exported.clone();
+            if let Value::Map(map) = &mut state {
+                map.insert("profile".into(), Value::from(profile));
+            }
+            state
+        };
+        for refused in [other("something.else"), Value::Null, {
+            let mut state = exported.clone();
+            if let Value::Map(map) = &mut state {
+                map.insert("more".into(), Value::Null);
+            }
+            state
+        }] {
+            let fresh = NetResume(Resume::new(structfs_net::MemoryNetwork::new()));
+            assert!(fresh.import(&refused).is_err(), "{refused:?}");
+        }
+        let fresh = NetResume(Resume::new(structfs_net::MemoryNetwork::new()));
+        fresh.import(&other("structfs.network")).unwrap();
+    }
 
     #[test]
     fn publications_parse() {
