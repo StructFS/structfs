@@ -212,12 +212,64 @@ impl<T> Arm<T> {
 }
 
 /// What a simulated wait is ready on: a virtual instant on the Block's
-/// `iso/time/monotonic` scale (`iso/time/after/{ms}`), or a target tried
-/// once at each evaluation.
+/// `iso/time/monotonic` scale (`iso/time/after/{ms}`), or a target whose
+/// wait is polled at each evaluation.
 #[derive(Clone)]
 enum SimWait {
     At(i64),
-    Poll(WatchTarget, Path),
+    Poll(Arc<PollWait>),
+}
+
+type BoxedWait = std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Error>> + Send>>;
+
+/// A simulated wait on a target: one wait, kept from the first evaluation
+/// that polls it until it completes, polled only at scheduling points with
+/// a waker that asks the scheduler for one. Readiness is sampled only
+/// there; the waker is how live input (the console, a host socket) revives
+/// a quiet schedule.
+struct PollWait {
+    target: WatchTarget,
+    at: Path,
+    execution: Option<crate::ExecutionScope>,
+    wait: Mutex<Option<BoxedWait>>,
+}
+
+impl PollWait {
+    fn new(target: WatchTarget, at: Path, execution: Option<crate::ExecutionScope>) -> Arc<Self> {
+        Arc::new(Self {
+            target,
+            at,
+            execution,
+            wait: Mutex::new(None),
+        })
+    }
+
+    /// Poll the wait once with `waker`: its outcome once it completes
+    /// (after which a later poll starts a new wait), `None` while pending.
+    fn poll(&self, waker: &std::task::Waker) -> Option<Result<(), Error>> {
+        let mut slot = self.wait.lock().unwrap_or_else(|e| e.into_inner());
+        let wait = slot.get_or_insert_with(|| {
+            // Unconstrained: a scheduling decision may run inside a task
+            // whose cooperative budget is spent, and a budget-exhausted
+            // poll wakes its waker at once, which would ask for decisions
+            // without end.
+            Box::pin(tokio::task::unconstrained(wait_for(
+                self.target.clone(),
+                self.at.clone(),
+                self.execution.clone(),
+            )))
+        });
+        match wait
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(waker))
+        {
+            std::task::Poll::Ready(outcome) => {
+                *slot = None;
+                Some(outcome)
+            }
+            std::task::Poll::Pending => None,
+        }
+    }
 }
 
 /// A simulated `iso/timers` timer: its virtual instant and its tag.
@@ -1248,7 +1300,16 @@ impl IsoSurface {
                         .saturating_mul(1_000_000),
                 ),
             ),
-            target => SimWait::Poll(target, at.clone()),
+            target => SimWait::Poll(PollWait::new(target, at.clone(), self.execution.clone())),
+        }
+    }
+
+    /// What simulated waits are polled with: a waker that asks this
+    /// Block's scheduler for a scheduling point (a no-op without one).
+    fn scheduler_waker(&self) -> std::task::Waker {
+        match self.cell.sim() {
+            Some((_, turnstile)) => turnstile.waker(),
+            None => std::task::Waker::noop().clone(),
         }
     }
 
@@ -1600,38 +1661,57 @@ impl IsoSurface {
         })
     }
 
-    /// Whether a simulated wait is ready at virtual `now`, and how: tried
-    /// once, as in a turn. `None` while it is not.
-    fn simulated_ready(&self, wait: &SimWait, now: i64) -> Option<Result<(), Error>> {
+    /// Whether a simulated wait is ready at virtual `now`, and how: an
+    /// instant by the clock; a target's wait polled once with `waker`.
+    /// `None` while it is not.
+    fn simulated_ready(
+        wait: &SimWait,
+        now: i64,
+        waker: &std::task::Waker,
+    ) -> Option<Result<(), Error>> {
         match wait {
             SimWait::At(at) => (now >= *at).then_some(Ok(())),
-            SimWait::Poll(target, at) => {
-                crate::turn::poll_once(wait_for(target.clone(), at.clone(), self.execution.clone()))
-            }
+            SimWait::Poll(wait) => wait.poll(waker),
         }
     }
 
     /// Deliver the `ready` event of every simulated `iso/watches` watch
-    /// ready at `now`, in arming order (spec 16, step 2). Each leaves the
-    /// table as its event is posted, under the table's lock, so a cancel
-    /// still wins as it does for a live watch.
+    /// ready at `now`, in arming order (spec 16, step 2). The waits are
+    /// polled without the table's lock (a store read may call back into
+    /// this surface), and the events are delivered after it is let go
+    /// (delivery wakes the scheduler). Evaluation runs only while the Block
+    /// is idle, so no cancel of its own races it.
     fn fire_ready_watches(&self, now: i64) {
-        let mut table = self.watches.lock().unwrap_or_else(|e| e.into_inner());
-        let ids: Vec<u64> = table.keys().copied().collect();
-        for id in ids {
-            let outcome = match table.get(&id).map(|watch| &watch.task) {
-                Some(Arm::Simulated { what, .. }) => self.simulated_ready(what, now),
-                _ => None,
-            };
-            let Some(outcome) = outcome else { continue };
-            let Some(ArmedWatch {
-                path,
-                tag,
-                task: Arm::Simulated { charge, .. },
-            }) = table.remove(&id)
-            else {
-                continue;
-            };
+        let armed: Vec<(u64, SimWait)> = self
+            .watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(id, watch)| match &watch.task {
+                Arm::Simulated { what, .. } => Some((*id, what.clone())),
+                Arm::Task(_) => None,
+            })
+            .collect();
+        let waker = self.scheduler_waker();
+        let ready: Vec<(u64, Result<(), Error>)> = armed
+            .into_iter()
+            .filter_map(|(id, wait)| Some((id, Self::simulated_ready(&wait, now, &waker)?)))
+            .collect();
+        let fired: Vec<_> = {
+            let mut table = self.watches.lock().unwrap_or_else(|e| e.into_inner());
+            ready
+                .into_iter()
+                .filter_map(|(id, outcome)| match table.remove(&id) {
+                    Some(ArmedWatch {
+                        path,
+                        tag,
+                        task: Arm::Simulated { charge, .. },
+                    }) => Some((id, path, tag, charge, outcome)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (id, path, tag, charge, outcome) in fired {
             let error = outcome.err().map(|error| error_map(&error));
             let _ = self.cell.deliver_event_from(
                 BlockEvent::Ready { tag, path, error },
@@ -1642,25 +1722,32 @@ impl IsoSurface {
     }
 
     /// Deliver the event of every simulated `iso/timers` timer due at
-    /// `now`, earliest first (ties by id) (spec 16, step 4).
+    /// `now`, earliest first (ties by id), after the table's lock is let go
+    /// (spec 16, steps 2 and 4).
     fn fire_due_timers(&self, now: i64) {
-        let mut table = self.timers.lock().unwrap_or_else(|e| e.into_inner());
-        let mut due: Vec<(i64, u64)> = table
-            .iter()
-            .filter_map(|(id, timer)| match timer {
-                Arm::Simulated { what, .. } if what.at <= now => Some((what.at, *id)),
-                _ => None,
-            })
-            .collect();
-        due.sort_unstable();
-        for (_, id) in due {
-            if let Some(Arm::Simulated { what, charge }) = table.remove(&id) {
-                let _ = self.cell.deliver_event_from(
-                    BlockEvent::Timer { tag: what.tag },
-                    charge,
-                    Some(EventOrigin::Timer(id)),
-                );
-            }
+        let fired: Vec<_> = {
+            let mut table = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut due: Vec<(i64, u64)> = table
+                .iter()
+                .filter_map(|(id, timer)| match timer {
+                    Arm::Simulated { what, .. } if what.at <= now => Some((what.at, *id)),
+                    _ => None,
+                })
+                .collect();
+            due.sort_unstable();
+            due.into_iter()
+                .filter_map(|(_, id)| match table.remove(&id) {
+                    Some(Arm::Simulated { what, charge }) => Some((id, what.tag, charge)),
+                    _ => None,
+                })
+                .collect()
+        };
+        for (id, tag, charge) in fired {
+            let _ = self.cell.deliver_event_from(
+                BlockEvent::Timer { tag },
+                charge,
+                Some(EventOrigin::Timer(id)),
+            );
         }
     }
 
@@ -1719,12 +1806,17 @@ impl crate::turnstile::IdleWakes for SimIdle {
     fn evaluate(&self) -> bool {
         let iso = &self.iso;
         let now = iso.virtual_now();
+        // A timer already due (the clock passed it while the Block was
+        // running or parked on a call) fires as the Block goes idle: a
+        // mailbox wake, as an overdue deadline is a wake.
+        iso.fire_due_timers(now);
         let shutdown = iso.cell.shutdown_requested();
+        let waker = iso.scheduler_waker();
         let watches: Vec<Value> = self
             .watches
             .iter()
             .filter(|(_, wait)| match wait {
-                Some(wait) => iso.simulated_ready(wait, now).is_some(),
+                Some(wait) => IsoSurface::simulated_ready(wait, now, &waker).is_some(),
                 None => true,
             })
             .map(|(tag, _)| tag.clone())
@@ -2850,6 +2942,48 @@ mod tests {
         let value = Value::Map(BTreeMap::from([("ms".into(), Value::Integer(1))]));
         let err = iso.write(&path!("timers"), value).await.unwrap_err();
         assert!(matches!(err, Error::Conflict { .. }), "{err}");
+    }
+
+    /// A simulated timer the clock passed while its Block was not idle
+    /// (running, or parked on a call while virtual time advanced) fires as
+    /// the Block goes idle: the evaluation of its wakes delivers it, a
+    /// mailbox wake, without waiting for the scheduler's next advance.
+    #[tokio::test]
+    async fn an_overdue_simulated_timer_fires_when_its_block_goes_idle() {
+        use crate::turnstile::IdleWakes as _;
+        let mut cell = BlockCell::new("test", FailurePolicy::FailFast);
+        cell.attach_simulation("test", crate::turnstile::Turnstile::new(7));
+        let cell = Arc::new(cell);
+        let sources = crate::determinism::Determinism::Simulation { seed: 7 }.sources_for("test");
+        let clock = sources.shared_clock().unwrap();
+        let turns = Arc::new(Turns::new("ticks".into()));
+        let iso = Arc::new(IsoSurface::new(IsoConfig {
+            cell: cell.clone(),
+            log: Arc::new(StderrLog),
+            stdio: Arc::new(ScriptedStdio::interactive()),
+            env: Arc::new(BTreeMap::new()),
+            args: Arc::new(Vec::new()),
+            proc: None,
+            handle: tokio::runtime::Handle::current(),
+            sources,
+            capabilities: Vec::new(),
+            calls: crate::CallBudget::shared(Default::default()),
+            execution: None,
+            turns: Some(turns.clone()),
+        }));
+        iso.write(&path!("timers"), timer(5, "t")).await.unwrap();
+        clock.advance_ns(20_000_000);
+        let idle = iso.simulated_idle(&turns);
+        assert!(idle.evaluate(), "the overdue timer is a wake");
+        let woke = idle.take_woke().unwrap();
+        assert_eq!(woke.get(&path!("mailbox")), Some(&Value::Bool(true)));
+        assert_eq!(
+            cell.pending_events()
+                .into_iter()
+                .map(|event| event.to_value())
+                .collect::<Vec<_>>(),
+            vec![event("timer", "t", None)]
+        );
     }
 
     /// A turn-driven Block under simulation is admitted timers and watches

@@ -777,6 +777,61 @@ async fn a_stopped_block_does_not_freeze_a_simulation() {
     }
 }
 
+/// A turn-driven Block whose first turn writes a wake set holding only an
+/// `iso/console/ready` watch and goes idle; its next turn finishes.
+fn sim_console_waiter() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[
+            "iso/turn/wake",
+            r#"{"watches":[{"path":"iso/console/ready","tag":"tty"}]}"#,
+        ],
+        &format!(
+            r#"(func (export "turn") (param i64) (result i32)
+                 (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+                 (if (i32.eq (global.get $turns) (i32.const 1)) (then {} (return (i32.const 1))))
+                 (i32.const 2))"#,
+            write_lit(1, 2)
+        ),
+    )
+}
+
+/// Live input reaches the scheduler (spec 16, *Turns Under Determinism*:
+/// outside the determinism claim, but never lost). Under `Simulation` a
+/// Block idle on a wake set whose one watch is the console wakes when
+/// input arrives while nothing else runs, and its `woke` names the watch.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_input_wakes_an_idle_block_under_simulation() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let stdio = ScriptedStdio::interactive();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Simulation { seed: 1 })
+            .with_transcripts(TranscriptMode::Record(provider)),
+        stdio.clone(),
+    );
+    let assembly = instantiate(&runtime, dir.path(), &sim_console_waiter(), &[]);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        assembly.public_cell().state(),
+        BlockState::Running,
+        "idle on the console until input comes"
+    );
+    stdio.push("x");
+    tokio::time::timeout(Duration::from_secs(5), assembly.wait_public_terminal())
+        .await
+        .expect("the console input woke the block");
+    let cell = finish(assembly).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    let woken: Vec<_> = wokes(&transcripts)
+        .await
+        .iter()
+        .filter_map(woken_by)
+        .collect();
+    assert_eq!(woken, ["watch"]);
+}
+
 /// Under `Simulation`, a run-driven Block is refused `iso/timers` and
 /// `iso/watches` (`conflict`) exactly as before turn-driven Blocks were
 /// admitted them (spec 09; spec 16, *Turns Under Determinism*).

@@ -43,6 +43,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use crate::determinism::VirtualClock;
+use crate::hash::splitmix64;
 
 /// Why a block released its turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,12 +64,16 @@ pub(crate) enum ParkKind {
 
 /// What an idle turn-driven block waits on, as the scheduler evaluates it
 /// (spec 16, *Turns Under Determinism*). Every method is the runtime's own
-/// check: nothing is recorded or witnessed. None may call back into the
-/// scheduler while holding its own locks.
+/// check: nothing is recorded or witnessed. Each runs inside a scheduling
+/// decision, outside the scheduler's state lock, and may call back into
+/// the scheduler (a delivered event wakes its block, which asks for
+/// another decision); it must not hold a lock of its own while it does,
+/// nor while it polls a store.
 pub(crate) trait IdleWakes: Send + Sync {
-    /// Step 2: check the wakes in order; true when any is satisfied (the
-    /// implementation fixes the turn's `woke` then, and delivers the
-    /// `ready` event of every `iso/watches` watch found ready).
+    /// Step 2: fire the block's due timers, then check the wakes in order;
+    /// true when any is satisfied (the implementation fixes the turn's
+    /// `woke` then, and delivers the `ready` event of every `iso/watches`
+    /// watch found ready).
     fn evaluate(&self) -> bool;
     /// Step 4: the span, in virtual nanoseconds from the block's own now
     /// (peeked), to its earliest pending instant — a wake-set deadline, an
@@ -75,7 +83,6 @@ pub(crate) trait IdleWakes: Send + Sync {
     /// their events).
     fn fire_due(&self);
 }
-use std::sync::{Arc, Mutex};
 
 // The block key the current OS thread is executing, when it is a
 // block thread. Host threads carry `None` and are never scheduled.
@@ -175,9 +182,6 @@ struct TurnState {
     /// Every enrolled block's virtual clock: advanced together.
     clocks: BTreeMap<String, Arc<VirtualClock>>,
 }
-
-use crate::determinism::VirtualClock;
-use crate::hash::splitmix64;
 
 /// The turn token and the seeded schedule.
 pub(crate) struct Turnstile {
@@ -284,7 +288,10 @@ impl Turnstile {
         loop {
             // Step 2: evaluate every idle block's wakes, in key order,
             // outside the state lock (evaluation reads stores and delivers
-            // events, which wake blocks).
+            // events, which wake blocks). Every scheduling point does this,
+            // a run-driven block's yield at each operation included, so the
+            // cost is operations × idle waits; each wait keeps its one
+            // pending read between evaluations, so an evaluation only polls.
             let idle: Vec<(String, Arc<dyn IdleWakes>)> = {
                 let state = self.lock();
                 if state.holder.is_some() {
@@ -376,6 +383,30 @@ impl Turnstile {
     /// children mid-run), so it is always safe to call.
     pub(crate) fn launch(&self) {
         self.decide();
+    }
+
+    /// A scheduling point asked for from outside the schedule: live input
+    /// (the console, a host socket) may have made an idle block's wait
+    /// ready. Readiness is still sampled only by the decision's evaluation,
+    /// so a run that takes no live input is unchanged; live input only
+    /// revives a quiet schedule (it is outside the determinism claim).
+    pub(crate) fn poke(&self) {
+        self.decide();
+    }
+
+    /// A waker that [`Self::poke`]s this scheduler: what an idle block's
+    /// waits are polled with, so their readiness reaches it. It holds the
+    /// scheduler weakly.
+    pub(crate) fn waker(self: &Arc<Self>) -> std::task::Waker {
+        struct Poke(Weak<Turnstile>);
+        impl std::task::Wake for Poke {
+            fn wake(self: Arc<Self>) {
+                if let Some(turnstile) = self.0.upgrade() {
+                    turnstile.poke();
+                }
+            }
+        }
+        std::task::Waker::from(Arc::new(Poke(Arc::downgrade(self))))
     }
 
     /// A block thread entering the schedule: wait for the turn its
