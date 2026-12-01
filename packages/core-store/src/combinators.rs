@@ -83,7 +83,9 @@ impl<S: Reader> Writer for ReadOnly<S> {
 /// its own children only; `Whiteouts` there are inert, and the path reads as
 /// the lower store does. `read_children` and `read_children_page` list the
 /// same names, and pass straight to the lower store where the layer has
-/// nothing.
+/// nothing. Where the layer merges they are built from the lower store's
+/// names and the layer's children, without reading lower values (except to
+/// tell a map keyed exactly `0..n` from an array).
 ///
 /// **Writes** edit the layer and nothing else, with [`MemoryStore`](crate::MemoryStore)'s
 /// conventions:
@@ -342,10 +344,20 @@ enum Kind {
 /// keyed `0..n`. A `Null` root counts as missing, as `MemoryStore` treats it
 /// for writes beneath it.
 fn kind_of<R: Reader + ?Sized>(store: &mut R, at: &Path) -> Result<Kind, Error> {
-    let Some(names) = store.read_children(at)? else {
+    let names = store.read_children(at)?;
+    kind_listed(store, at, names.as_deref())
+}
+
+/// [`kind_of`] given `names`, the store's listing at `at`.
+fn kind_listed<R: Reader + ?Sized>(
+    store: &mut R,
+    at: &Path,
+    names: Option<&[String]>,
+) -> Result<Kind, Error> {
+    let Some(names) = names else {
         return Ok(Kind::Missing);
     };
-    if names.iter().any(|name| !may_address_non_map(name)) || !may_be_non_map(&names) {
+    if names.iter().any(|name| !may_address_non_map(name)) || !may_be_non_map(names) {
         return Ok(Kind::Map);
     }
     Ok(match parsed(store.read(at)?)? {
@@ -1093,6 +1105,7 @@ impl<L> Cascade<L> {
 }
 
 /// `read_children` projected from `read`, as the trait's default does.
+#[cfg(test)]
 fn names_of_read<R: Reader + ?Sized>(
     store: &mut R,
     from: &Path,
@@ -1142,7 +1155,10 @@ impl<L: Reader> Reader for Cascade<L> {
                 Some(_) if cuts.any(&mut self.lower, from)? => Ok(None),
                 names => Ok(names),
             },
-            _ => names_of_read(self, from),
+            (Meet::Alone(depth, node), _) => Ok(node
+                .get_alone(&from.slice(depth, from.len()))
+                .map(|value| crate::children::names_of_value(&value))),
+            (Meet::Merge(node), cuts) => merged_names(&mut self.lower, node, cuts, from),
         }
     }
 
@@ -1153,16 +1169,74 @@ impl<L: Reader> Reader for Cascade<L> {
         limit: usize,
     ) -> Result<Option<crate::ChildPage>, Error> {
         crate::children::check_page_limit(limit)?;
-        if let (Meet::Below(_), cuts) = meet(&self.layer, &mut self.lower, from)? {
-            return match self.lower.read_children_page(from, offset, limit)? {
-                Some(_) if cuts.any(&mut self.lower, from)? => Ok(None),
-                page => Ok(page),
-            };
-        }
-        self.read_children(from)?
+        let names = match meet(&self.layer, &mut self.lower, from)? {
+            (Meet::Below(_), cuts) => {
+                return match self.lower.read_children_page(from, offset, limit)? {
+                    Some(_) if cuts.any(&mut self.lower, from)? => Ok(None),
+                    page => Ok(page),
+                };
+            }
+            (Meet::Alone(depth, node), _) => node
+                .get_alone(&from.slice(depth, from.len()))
+                .map(|value| crate::children::names_of_value(&value)),
+            (Meet::Merge(node), cuts) => merged_names(&mut self.lower, node, cuts, from)?,
+        };
+        names
             .map(|names| crate::children::page_names(names, offset, limit))
             .transpose()
     }
+}
+
+/// The names a read of `at` lists where the layer's `node` (a transparent
+/// map or `Whiteouts`) merges into the lower store, built from the lower
+/// store's names without reading its values (unless its listing cannot
+/// tell a map from an array): the lower names if it holds a map there, less
+/// the layer's deletes, plus the layer's children that show something.
+fn merged_names<L: Reader + ?Sized>(
+    lower: &mut L,
+    node: &LayerNode,
+    cuts: Cuts,
+    at: &Path,
+) -> Result<Option<Vec<String>>, Error> {
+    let Some(children) = node.transparent_children() else {
+        return Ok(None);
+    };
+    let weak = matches!(node, LayerNode::Whiteouts(_));
+    let listed = lower.read_children(at)?;
+    let kind = match listed {
+        Some(_) if cuts.any(lower, at)? => Kind::Missing,
+        _ => kind_listed(lower, at, listed.as_deref())?,
+    };
+    // Raw key -> listed name, in key order as `names_of_value` lists.
+    let mut names = BTreeMap::new();
+    match (kind, listed) {
+        (Kind::Map, Some(listed)) => {
+            for name in listed {
+                let key = PathComponent::key_of(&name)
+                    .map_or_else(|| name.clone(), std::borrow::Cow::into_owned);
+                names.insert(key, name);
+            }
+        }
+        // Whiteouts over anything but a map are inert.
+        (Kind::Atomic, listed) if weak => return Ok(listed),
+        (Kind::Missing, _) if weak => return Ok(None),
+        _ => {}
+    }
+    for (key, child) in children {
+        match child {
+            LayerNode::Delete => {
+                names.remove(key);
+            }
+            // Shows something only where the lower store has the key.
+            LayerNode::Whiteouts(_) => {}
+            _ => {
+                names
+                    .entry(key.clone())
+                    .or_insert_with(|| PathComponent::encode(key).into_string());
+            }
+        }
+    }
+    Ok(Some(names.into_values().collect()))
 }
 
 impl<L: Reader> Cascade<L> {
@@ -2979,6 +3053,43 @@ mod tests {
     }
 
     #[test]
+    fn cascade_lists_and_pages_a_merged_node_from_names_alone() {
+        let mut cascade = counting("k", 0..1000);
+        put(&mut cascade, "conns/k5", "edited"); // transparent map at `conns`
+        put(&mut cascade, "conns/k7", Value::Null);
+        put(&mut cascade, "conns/new", 1i64);
+        take_reads(&mut cascade);
+        let page = cascade
+            .read_children_page(&path!("conns"), 0, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(page.names, vec!["k0".to_string()]);
+        let names = cascade.read_children(&path!("conns")).unwrap().unwrap();
+        assert_eq!(names.len(), 1000);
+        assert!(names.contains(&"new".to_string()) && !names.contains(&"k7".to_string()));
+        // Neither read a lower value.
+        assert_eq!(take_reads(&mut cascade), vec![]);
+        // They list what a read shows.
+        let read = cascade.read(&path!("conns")).unwrap().unwrap();
+        assert_eq!(
+            Some(names),
+            read.as_value().map(crate::children::names_of_value)
+        );
+        // Beneath a node that answers alone, the layer lists alone.
+        put(
+            &mut cascade,
+            "conns/k1",
+            map_of(&[("a", Value::from(1i64))]),
+        );
+        take_reads(&mut cascade);
+        assert_eq!(
+            cascade.read_children(&path!("conns/k1")).unwrap(),
+            Some(vec!["a".to_string()])
+        );
+        assert_eq!(take_reads(&mut cascade), vec![]);
+    }
+
+    #[test]
     fn cascade_merges_raw_records_only_where_untouched() {
         use crate::test_support::RawMapStore;
         let raw = || Record::raw(bytes::Bytes::from_static(b"{}"), crate::Format::JSON);
@@ -3209,6 +3320,22 @@ mod tests {
                 }
             }
             let case = format!("{case}, then {changes:#?}");
+            // Listings and pages name what reads show.
+            for at in &probes {
+                let shown = value_of(&mut cascade, at);
+                let names = shown.as_ref().map(crate::children::names_of_value);
+                assert_eq!(
+                    cascade.read_children(at).unwrap(),
+                    names,
+                    "names at {at}: {case}"
+                );
+                let page = cascade.read_children_page(at, 0, 2).unwrap();
+                assert_eq!(
+                    page.map(|page| page.names),
+                    names.map(|names| names.into_iter().take(2).collect::<Vec<_>>()),
+                    "page at {at}: {case}"
+                );
+            }
             // Whiteouts hold, unless the lower store put something other
             // than a map above one (that shows through whole).
             for gone in &held {
