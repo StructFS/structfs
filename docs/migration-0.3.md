@@ -43,7 +43,8 @@ second.await?;
 This example uses the 0.3 API and no longer compiles: `Cascade` is now an
 overlay mount, `Cascade::new(lower)` over a never-written lower store with a
 persistable layer of edits, and is made detached with
-`Shared::new(cascade)` (see the CHANGELOG's *Unreleased* section). The
+`Shared::new(cascade)` (see the [0.6 migration guide](migration-0.6.md) and
+the CHANGELOG's 0.6.0 section). The
 paragraph below describes the 0.3 behaviour.
 
 `DetachedShared` locks only while constructing an operation. A Cascade starts

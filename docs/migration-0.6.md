@@ -5,7 +5,7 @@ it is, depend on this repository by `path` or `git`). `namecode` is unchanged
 and stays at 0.2.0. The [CHANGELOG](../CHANGELOG.md) lists every change; this
 guide covers only the breaking ones, crate by crate in the CHANGELOG's order.
 Only the `Cascade` change is visible to the compiler; the rest change what
-reads, writes and errors return.
+reads, writes, errors and output return.
 
 ## core-store: `Cascade` is an overlay mount
 
@@ -59,7 +59,12 @@ a previous `next`) and is unaffected.
 | --- | --- |
 | `StreamReadiness` reported `eof` after a reset | `eof` stays unset after a reset; check `reset` for a torn-down receive side |
 | `StreamStore` `tx`, `shutdown` read as absent | Read as their action schema |
-| `OwnedTail` cursor before the retained range or past its end | `Conflict` (a zero-item page stays `InvalidArgument`) |
+| `OwnedTail` cursor before the retained range or past its end (`acknowledge` and reads) → `InvalidArgument` | `Conflict` (a zero-item page stays `InvalidArgument`) |
+| `handles::conformance::check_handle_conventions*` did not check the `outstanding` listing | Also runs `check_listing`: a live handle is listed by a Reference that reads back, a released one is not |
+
+A store certified with the handle conventions suite must list its live
+handles in `outstanding` (as `{"items": [Reference, ...]}`, the form
+`HandleStore` serves) and drop them on release.
 
 ## state
 
@@ -81,17 +86,30 @@ Code matching `Fault::ResourceLimit` to detect an empty batch matches
 | Read of a non-JSON body → Null | The body's text, as a string |
 | A `_N_…` path component sent as its literal spelling | Sent as the key it spells, percent-encoded (`items.json` is reached through its encoded component) |
 | A component spelling no name, `.`, `..`, or a name holding a separator | `InvalidArgument` |
-| A request's `authorization` header beside a default `Authorization` | Overrides it (header names ignore case) |
-| One header named twice in different cases | `InvalidArgument` (`Error::DuplicateHeader`); nothing is sent |
+| A request's `authorization` header beside a default `Authorization` | Overrides it (default headers match ignoring case) |
 
 Callers that relied on a Null read to detect a non-JSON body check for a
 string instead.
+
+## http: every executor
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| A request naming one header twice in different cases (`Accept` and `accept`) sent one of them, chosen by hash order | `InvalidArgument` (`Error::DuplicateHeader`); nothing is sent |
+| `SseFramer::finish` dispatched an unterminated final event (or `Err(InvalidUtf8)` for a stream ending inside a BOM) | Discards it; returns no frames |
+
+The header check lives in `HttpRequest::prepare`, so it applies to the sync
+and background brokers (`write /ctx/http {...}`), `HttpClientStore` and the
+streaming executor alike: spell each header once. A server that ends a
+stream without a blank line after its last event loses that event; if you
+need it, have the server terminate the event (or frame the trailing bytes
+yourself before calling `finish`).
 
 ## sys
 
 | 0.5.0 | 0.6.0 |
 | --- | --- |
-| `ProcStore::rooted(env)` `proc/self/cwd`, `args`, `exe` | cwd `/`, args `[]`, no `exe` (no host path leaks) |
+| `ProcStore::rooted(env)` served the real `proc/self/args` and `exe` (cwd was already `/`) | args `[]`, no `exe` (no host path leaks) |
 | Write to a `read` fs handle | `PermissionDenied`, before any I/O |
 | `at/{offset}` write to an `append` handle | `Conflict`, before any I/O (O_APPEND would silently append it) |
 | A failed handle read (`ResourceLimit`, invalid UTF-8) advanced the cursor | The cursor stays where it was |
@@ -101,8 +119,48 @@ Open the handle with the mode you write with (`write` for positioned writes,
 `append` for appends); use `rooted` only where cwd and arguments should not
 be visible.
 
+## net
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| A `Policy` link matched only its exact written name | Matched by `host_key` (`DB.:5432` reaches the link `db`); linking a name replaces any equal link |
+| A policy-held connection answered `Failed` (or parked while resolving) on any path beneath `ready` | Only `ready/{read,write,both}` are served; other paths read as absent |
+| An option write to a failed connection | `Conflict` |
+| All of `3ff0::/12` classed as documentation | Only `3fff::/20`; wildcard and name rules admit the rest as global |
+| A `{name}` template component never matched a descriptor field name | It does, except where it ends the template (`resolve/type/ready` is watchable) |
+
+Policies that relied on two links differing only in case or a trailing dot
+now see one replace the other; give them distinct names.
+
+## Featherweight: runtime
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| Spawn `grants` that is not a map, or a non-string grant value, was ignored | `InvalidArgument`; absent or Null grants still mean none |
+| `server/responses/01`, `server/cancelled/01` addressed request 1 | `InvalidArgument`; use the canonical decimal `1` |
+| `iso/stdio/stdout`/`stderr` and log messages printed non-strings as Rust `Debug` (`Integer(5)`; the browser host `String(value)`) | Canonical JSON (`5`); strings print as themselves |
+
+Guests that built grants or tokens by hand check their shape and spelling;
+anything parsing a block's stdout for the `Debug` form reads JSON instead.
+
+## Featherweight: WASI
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| `path_open` of a segment named `append`, `at`, `closed` or `len` opened it | `ENOTCAPABLE` |
+
+These words are byte-stream operations beneath a file
+(`featherweight_wasi::RESERVED_NAMES`); `logs/append` with create appended
+to a new file `logs`. Rename such files or directories.
+
 ## Featherweight: `fw`
 
-`fw --replay` with `-p`/`--publish` or `--allow-connect` is a usage error: a
-replay mounts the network unmounted, so these flags have nothing to grant.
-Drop them from replay command lines.
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| `--replay` with `-p`/`--publish` or `--allow-connect` | Usage error: a replay mounts the network unmounted, so these flags have nothing to grant |
+| Two blocks whose keys map to one transcript file (`a b` and `a_b`; `Web` and `web`) shared it | `Conflict` naming both blocks |
+| `--allow-connect` accepted IPv4-embedding IPv6 loopback networks (`[::ffff:127.0.0.0/104]:*` and NAT64, compatible, 6to4 spellings) | Refused, like `127.0.0.0/8` |
+
+Drop the network flags from replay command lines, give blocks keys that
+differ by more than case or punctuation when recording, and drop loopback
+rules: loopback is always the block's own.

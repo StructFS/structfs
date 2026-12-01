@@ -5,6 +5,18 @@
 In this checkout every workspace crate is versioned 0.6.0; none is published
 yet. `namecode` has no changes since 0.2.0 and stays at that version. The
 [migration guide](docs/migration-0.6.md) covers each breaking change below.
+Entries are grouped by crate in the 0.5.0 section's order, and **Breaking**
+marks changes that need caller edits or change observable behaviour.
+
+### Added
+
+- service: `handles::conformance::check_listing` certifies that
+  `outstanding` lists a minted handle by a Reference that reads back at its
+  address and whose target reads, and that a released handle is no longer
+  listed.
+- featherweight-runtime: `ConsoleOutput::write_parked`, an async write that
+  waits its turn on the caller's task instead of parking a thread; a write
+  dropped before its turn gives the turn up.
 
 ### Changed
 
@@ -63,14 +75,19 @@ yet. `namecode` has no changes since 0.2.0 and stays at that version. The
   reset. A `StreamStore`'s write-only `tx` and `shutdown` read as their
   action schema.
 - **Breaking —** an `OwnedTail` cursor before the retained range or past its
-  end is `Conflict` (it depends on the tail's state); a zero-item page stays
+  end is `Conflict` in both `acknowledge` and bounded reads (was
+  `InvalidArgument`; it depends on the tail's state); a zero-item page stays
   `InvalidArgument`.
+- **Breaking —** `handles::conformance::check_handle_conventions` and
+  `check_handle_conventions_at` also run `check_listing`, so a store whose
+  `outstanding` listing omits a live handle, keeps a released one, or links
+  one by a Reference that does not read back now fails the suite.
 
 #### state
 
 - **Breaking — reads.** A page kind the handle does not serve
   (`changes/{n}` on a snapshot handle, `snapshot/{n}` on a watch) reads as
-  absent. An empty batch and a zero-item page are `Fault::Invalid` (were
+  absent (was `PermissionDenied`). An empty batch and a zero-item page are `Fault::Invalid` (were
   `Fault::ResourceLimit`). Reads of a `Session`'s or `OperationHandle`'s
   write-only controls (`input`, `processed`, `presented`, `release`;
   `cancel`, `release`) return their action schema, `status` navigates, and
@@ -78,22 +95,30 @@ yet. `namecode` has no changes since 0.2.0 and stays at that version. The
 
 #### http
 
-- **Breaking — `HttpClientStore` paths, bodies and headers.** A read of a
-  non-JSON body returns its text as a string (was Null). Store path
-  components name URL segments by key (`PathComponent::key_of`,
+- **Breaking — `HttpClientStore` paths, bodies and default headers.** A
+  read of a non-JSON body returns its text as a string (was Null). Store
+  path components name URL segments by key (`PathComponent::key_of`,
   percent-encoded): `items.json` is reached through its encoded component
   (was sent as the literal `_N_…` spelling); a spelling of no name, `.`,
-  `..` or a name holding a separator is `InvalidArgument`. Header names
-  ignore case: a request's `authorization` overrides a default
-  `Authorization`, and a request naming one header twice in different cases
-  is `InvalidArgument` (`Error::DuplicateHeader`) instead of sending either.
-- `SseFramer::finish` discards an event the stream ended inside instead of
-  dispatching it truncated.
+  `..` or a name holding a separator is `InvalidArgument`. Default headers
+  match request headers ignoring case (`with_default_header` too): a
+  request's `authorization` overrides a default `Authorization`.
+- **Breaking — one header, one spelling, in every executor.**
+  `HttpRequest::prepare`, the request builder every executor shares (the
+  sync and background brokers, `HttpClientStore` and the streaming
+  executor), refuses a request naming one header twice in different cases
+  (`Accept` and `accept`) with `InvalidArgument` (the new
+  `Error::DuplicateHeader`); it sent one of them, chosen by hash order.
+- **Breaking —** `SseFramer::finish` returns no frames: an event the stream
+  ended inside (no terminating blank line) is discarded instead of
+  dispatched, and a stream ending partway into a BOM no longer yields
+  `InvalidUtf8`.
 
 #### sys
 
-- **Breaking — rooted `proc/self`.** `ProcStore::rooted(env)` serves cwd
-  `/`, args `[]` and no `exe`, so no host path leaks through `proc/self`.
+- **Breaking — rooted `proc/self`.** `ProcStore::rooted(env)` now also
+  serves args `[]` and no `exe` (cwd was already `/`), so no host path
+  leaks through `proc/self`.
 - **Breaking — fs handles check their mode and keep their cursor.** A
   write to a `read` handle is `PermissionDenied` and an `at/{offset}` write
   to an `append` handle is `Conflict` (O_APPEND would silently append it),
@@ -102,10 +127,49 @@ yet. `namecode` has no changes since 0.2.0 and stays at that version. The
 - **Breaking —** fs `handles/{id}/close` reads as its schema (was
   `PermissionDenied`).
 
+#### net
+
+- **Breaking — policy links and held connections.** `Policy` links match a
+  name by `host_key` in route and resolve (`DB.:5432` reaches the link
+  `db`; was the exact written name), and linking a name replaces any link
+  that compares equal to it. A policy-held connection reads paths beneath
+  `ready` other than `ready/{read,write,both}` as absent (was its `Failed`
+  answer, or parked while resolving). An option write to a failed
+  connection is `Conflict`.
+- **Breaking — address classes and templates.** Only `3fff::/20` classes as
+  documentation (was all of `3ff0::/12`), so wildcard and name rules admit
+  global addresses such as `3ffe::1`. A `{name}` template component matches
+  descriptor field names except where it ends the template, so
+  `resolve/type/ready` has a descriptor and is watchable.
+
 #### Featherweight
 
+- **Breaking —** featherweight-runtime: a spawn request whose `grants` is
+  not a map, or holds a value that is not a string, is `InvalidArgument`
+  (the field or value was ignored and the child spawned with the import
+  unbound). Absent or Null grants still mean none.
+- **Breaking —** featherweight-runtime: `server/responses/{token}`,
+  `server/cancelled/{token}` and `Namespace::request_cancellation` take a
+  token only as its canonical decimal; `01` is `InvalidArgument` (it
+  addressed request 1). The browser host's response write matches.
+- **Breaking —** featherweight-runtime: `iso/stdio/stdout` and `stderr`
+  print a non-string value as its canonical JSON (was Rust `Debug`, such as
+  `Integer(5)`), as does `StderrLog` for log messages; strings print as
+  themselves. The browser host prints the same (was `String(value)`).
+- **Breaking —** featherweight-wasi: `path_open` refuses a path segment
+  that is a byte-stream operation word (`append`, `at`, `closed`, `len`;
+  `RESERVED_NAMES`) with `ENOTCAPABLE`. It passed them through, so
+  `logs/append` with create appended to a new file `logs` instead.
 - **Breaking —** `fw --replay` with `-p` or `--allow-connect` is a usage
   error (the replayed network is unmounted).
+- **Breaking —** `fw` refuses two blocks whose keys map to one transcript
+  file (`a b` and `a_b`, or `Web` and `web`, compared case-insensitively)
+  with a `Conflict` naming both; their logs interleaved in one file.
+- **Breaking —** `fw --allow-connect` judges a network inside an
+  IPv4-embedding IPv6 range (`::ffff:0:0/96`, NAT64, compatible, 6to4) by
+  the IPv4 network it embeds, so `[::ffff:127.0.0.0/104]:*` and its other
+  spellings are refused as loopback, like `127.0.0.0/8` (they were
+  accepted and could admit nothing).
 
 ### Fixed
 
@@ -130,6 +194,29 @@ yet. `namecode` has no changes since 0.2.0 and stays at that version. The
 - path-macro: a literal forwarded to `path!` through a `macro_rules!`
   `$x:expr` fragment was type-checked as a `PathComponent` expression and
   failed to compile; it is validated as a literal.
+- service: a fault's expiry was stamped before taking the handle table
+  lock, so concurrent faults could enter the table out of expiry order and
+  one stay readable past `max_age`; it is stamped under the lock.
+- service: `check_mint_returns_handle_path` and `check_overwrite_conflicts`
+  left their handles live, so a store with a small handle budget failed a
+  later check with a misattributed `Overloaded`; every conformance check
+  releases what it opens.
+- net: `Conn::set_option` released the state lock between reading the
+  control and recording the value, so a connect completing in between
+  applied the old value; it applies and records under one hold.
+- net: a view's reserved drain and linger places skipped `Edge`'s
+  process-wide close caps, so the total grew past `DRAINING_CAP` and
+  `LINGERING_CAP` with the number of views; the caps count every place. A drain that gives up with bytes unsent resets the
+  peer instead of sending a FIN. A connect's options at their defaults are
+  no longer applied (pinning `SO_RCVBUF`/`SO_SNDBUF` turned off kernel
+  autotuning). `connect_timeout` and `resolve_timeout` are each one
+  deadline (were per address, and up to twice for a lookup).
+- net: `Union` left a pair's late-opening second half open when the id was
+  closed or released during the open (the open is now `Cancelled` and the
+  half closed); its observed closed total counted a pair twice; its reply
+  routing evicted the lexicographically smallest datagram source instead
+  of the least recent of the last 64. `Resume` counts the handles it
+  closes or forgets on release.
 - repl: command paths resolve `.` and `..` anywhere (`cd ../..`,
   `read ./x`, `a/../b` were refused), and the paths docs say a slash-less
   path is relative, not the same path. Help links, search results and
@@ -141,24 +228,32 @@ yet. `namecode` has no changes since 0.2.0 and stays at that version. The
 - structfs facade: `net` re-exports `RedirectPolicy` and (with
   `net-blocking`) `BrokerLimits`, and `os` re-exports `confine_path`; the
   facade's own constructors take or return them.
-- featherweight-wasi: `path_open` refuses a path segment that is a
-  byte-stream operation word (`append`, `at`, `closed`, `len`;
-  `RESERVED_NAMES`) with `ENOTCAPABLE`. It passed them through, so
-  `logs/append` with create appended to a new file `logs` instead.
+- featherweight-runtime: while recording, a path an opted-in mount's meta
+  lens left undescribed was asked about again on every operation, doubling
+  the store's load; `MetaLens` remembers such paths (up to 1024 per mount)
+  and permanent refusals.
+- featherweight-runtime: a `stdio/stdout` write through a bounded output
+  (`HostStdio`, `ScriptedStdio`) parked the Tokio worker polling the block,
+  beyond shutdown and deadlines; it waits on the block's task
+  (`ConsoleOutput::write_parked`), cancellable with the block.
+- featherweight-runtime: timers reserved their mailbox event by the bare
+  tag; they reserve the `{op: timer, tag}` envelope the block reads, so the
+  event budget's byte accounting covers it.
+- browser host: a grant refused for a link or reserved name left its switch
+  endpoint registered, so a corrected grant for the same block failed with
+  "the switch already has an endpoint"; reserved names are checked first
+  and a refused link drops the endpoint.
 
 ## 0.5.0 — published
-
-Published for every workspace crate, with `namecode` 0.2.0, as verified
-against the registry on 2026-11-30; see the generated
-[registry status](docs/release-status.md).
 
 0.5 is a breaking release guided by the
 [2026-09-17 code audit](docs/code-audit-2026-09-17.md). The
 [migration guide](docs/migration-0.5.md) has before/after tables for every
 breaking change below.
 
-Every workspace crate is versioned 0.5.0 and `namecode` is versioned 0.2.0.
-Two crates are retired at their published 0.4.0: `structfs-handles` and
+Every workspace crate was published at 0.5.0 and `namecode` at 0.2.0, as
+verified against the registry on 2026-11-30 (see
+[registry status](docs/release-status.md)). Two crates are retired at their published 0.4.0: `structfs-handles` and
 `structfs-profiles` (see *service* and *state* under Changed).
 
 Entries are grouped by crate in the same order in every section: core-store,
