@@ -1,10 +1,9 @@
 # Turns, Checkpoints and Inspection
 
 **Status: Draft — stage 1 (turns) implemented in the reference runtime**
-(*Turns* and *Transcript Additions*, `Live` and `Seeded`; only shutdown
-releases a stop), **and the `Simulation` admissions** (*Turns Under
-Determinism*, without holds). Holds, checkpoints, observation and the
-browser host are later stages (*What Changes From Today*).
+(*Turns*, *Transcript Additions*, *Turns Under Determinism*; only shutdown
+releases a stop). Holds, checkpoints, observation and the browser host are
+later stages (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from
@@ -263,9 +262,11 @@ write iso/turn/wake {
   order (`forbidden`, `invalid_argument`, `resource_limit`). Under
   `Simulation`, a watch whose target is served by a peer Block is refused
   `conflict` ("a peer-served wait cannot be evaluated at a scheduling
-  point"). A refused wake set is the write's answer, and the previous wake
-  set stays in place. At most 64 watches are allowed; more is
-  `invalid_argument`.
+  point"), after the routing check and before the peer is asked for its
+  descriptor. The same refusal applies to an `iso/watches` arm of a
+  turn-driven Block under `Simulation`. A refused wake set is the
+  write's answer, and the previous wake set stays in place. At most 64
+  watches are allowed; more is `invalid_argument`.
 - `deadline.monotonic_ns` is an instant on the Block's own
   `iso/time/monotonic` scale. That scale is the virtual clock under
   determinism, and it continues across a restore (*Time and entropy*). A
@@ -541,16 +542,21 @@ the run so far.
    returns, a call parks, a Block exits) and before the next draw, the
    runtime visits every idle turn-driven Block in ascending transcript-key
    order. For each one it checks, in order: its mailbox (non-empty),
-   shutdown requested, each wake-set watch in wake-set order, and each
-   armed `iso/watches` watch in arming order. A watch is checked by reading
-   its target through the Block's namespace, tried once as in *A turn
-   never waits*. Peer-served targets were refused at the write, so every
-   target is a host or `/iso` path. A Block with any satisfied wake
-   becomes runnable, and its `woke` is fixed then. An `iso/watches` watch
-   found ready delivers its `ready` event to the mailbox at that point.
-   These checks are the runtime's own reads: they are not recorded and not
-   witnessed, as a watch's background read is not today (spec 12, *Class
-   Defaults*, †).
+   shutdown requested, each wake-set watch in wake-set order, its
+   wake-set deadline (at or before its virtual now, read with the peek of
+   step 4), and each armed `iso/watches` watch in arming order. A watch is
+   checked by reading its target through the Block's namespace, tried once
+   as in *A turn never waits*. Peer-served targets were refused at the
+   write, so every target is a host or `/iso` path. An
+   `iso/time/after/{ms}` watch is not read: it is satisfied once the
+   Block's virtual now reaches the instant `ms` after it was armed (for a
+   wake-set watch, after the idle return that armed the wake set). A Block
+   with any satisfied wake becomes runnable, and its `woke` is fixed then,
+   listing every wake satisfied at that evaluation. An `iso/watches` watch
+   found ready delivers its `ready` event to the mailbox at that point,
+   so the same `woke` lists `mailbox: true`. These checks are the
+   runtime's own reads: they are not recorded and not witnessed, as a
+   watch's background read is not today (spec 12, *Class Defaults*, †).
 3. **The seeded draw** picks among runnable Blocks, as today.
 4. **Virtual time advances only when nothing else can happen.** When no
    Block is runnable, none holds the grant, and some idle Block has a
@@ -560,8 +566,14 @@ the run so far.
    does not tick (an ordinary virtual-clock read advances one tick, spec
    12). It takes the smallest span `d` and advances **every Block's**
    virtual clock by `d`, call-parked ones included, so that the instance
-   shares one passage of time. It then fires everything whose span is now
-   zero (timers deliver their events) and returns to step 2.
+   shares one passage of time. (A clock that moves in whole ticks rounds
+   `d` up to one, so the earliest instant is reached; the reference
+   scheduler spans every Block it schedules, across instances.) It then
+   fires everything whose span is now zero (timers deliver their events)
+   and returns to step 2. Only idle Blocks' instants are considered: a
+   timer or `iso/time/after/{ms}` watch of a Block that is runnable or
+   parked on a call fires once that Block is idle again and its instant
+   has passed.
 5. **Deadlock** is exactly as today (spec 12; the reference `turnstile`):
    no Block runnable, no grant held, no deadline pending, and some Block
    parked on a call. An idle Block with only watches that no turn can
