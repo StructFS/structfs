@@ -103,21 +103,27 @@ an assembly that imports `$manage`, so its turn-driven blocks can
 checkpoint their own instance (`write
 services/manage/instances/self/checkpoints {}`); when the run ends every
 checkpoint is written to `DIR/checkpoints/<c>.json`, with its pages and
-blobs under `DIR/pages` and `DIR/blobs`. The checkpoints already in DIR
-are read first and keep their ids, so a run's own ids continue after them,
-and nothing in DIR is ever overwritten (a file holding another checkpoint
-under an id is an error). Each file is written under a temporary name,
-synced and renamed into place, and an item file whose bytes no longer
-match its name is written again. `fw restore DIR ID [--accept MOUNT]`
+blobs under `DIR/pages` and `DIR/blobs`, and a failed capture is
+reported. A run's ids continue past the highest id already in DIR (it
+reads none of DIR's checkpoints), and nothing in DIR is ever overwritten:
+each file is written under a temporary name, synced, and published under
+its own name only if nothing has it (so even two runs exporting into one
+DIR at once cannot replace each other's files; a file holding another
+checkpoint under an id is an error naming it). An item file whose bytes no
+longer match its name is written again, and temporary files a killed
+export left are removed. `fw restore DIR ID [--accept MOUNT]`
 restores checkpoint `ID` in a fresh process from nothing but that
-directory (the definition and artifacts travel with it) and exits with the
+directory (the definition and artifacts travel with it; only that
+checkpoint and its items are read) and exits with the
 public block's code; it reads only the items the checkpoint names, as
 regular files inside DIR within their size bounds, and refuses any whose
 bytes do not hash to its name. A checkpoint value has no hash of its own:
 it is checked strictly, so an edited but well-formed value restores as
 edited. `--verify-pages` checks each block's `written_pages` hint at every
 capture, and `--checkpoint-quota BYTES` bounds what the management store
-holds in memory (default 16 times `--memory-limit`, else 1 GiB). A managed
+holds in memory (default 4 times `--memory-limit`, else 1 GiB: checkpoints
+share the pages they have in common, so a few memories' worth holds many
+checkpoints of a mostly unchanged memory). A managed
 run stops on signals as any run does (below).
 
 ### Stopping

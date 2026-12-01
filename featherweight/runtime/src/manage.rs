@@ -168,6 +168,12 @@ impl ManagementStore {
             .then(|| format!("{collection}/{}", crate::archive::name_of(bytes)))
     }
 
+    /// Whether `name` spells an item name: `sha256_` and 64 lowercase hex
+    /// digits.
+    pub fn item_name(name: &str) -> bool {
+        crate::archive::is_item_name(name)
+    }
+
     /// Import checkpoint `value` as id `id` (spec 16, *Checkpoints are
     /// values*), as a directory of checkpoints is read back: ids are minted
     /// in order, so one below the next id is `conflict`, and the ids taken

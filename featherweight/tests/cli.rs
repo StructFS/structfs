@@ -864,6 +864,9 @@ fn the_checkpoint_flags_bound_a_managed_run_only() {
         ],
     );
     assert_eq!(String::from_utf8_lossy(&bounded.stdout), "AB");
+    // Archive R2-N1: the failed capture is said (and released).
+    let said = String::from_utf8_lossy(&bounded.stderr).into_owned();
+    assert!(said.contains("checkpoint 0 failed"), "{said}");
     success(bounded);
     assert!(!dir.path().join("saved/checkpoints/0.json").exists());
     for flag in [&["--verify-pages"][..], &["--checkpoint-quota", "1G"]] {
@@ -893,11 +896,6 @@ fn a_damaged_item_is_written_again() {
     let broken = run(dir.path(), &["restore", "saved", "0"]);
     assert!(!broken.status.success());
     let again = run(dir.path(), &["run", "saver.json", "--checkpoints", "saved"]);
-    assert!(
-        String::from_utf8_lossy(&again.stderr).contains("checkpoint 0"),
-        "{}",
-        String::from_utf8_lossy(&again.stderr)
-    );
     success(again);
     assert!(
         std::fs::read(saved.join(&page)).unwrap() == bytes,
@@ -906,6 +904,83 @@ fn a_damaged_item_is_written_again() {
     let restored = run(dir.path(), &["restore", "saved", "0"]);
     assert_eq!(String::from_utf8_lossy(&restored.stdout), "B");
     success(restored);
+}
+
+/// Archive R2-S1: a run into a directory reads none of the checkpoints
+/// already there — it only mints its ids past theirs — so what the
+/// directory holds never counts against the run's quota: with room for
+/// one run's checkpoint and not two, a second run still writes its own,
+/// and a restore of it into the same directory imports only it.
+#[test]
+fn a_run_into_a_directory_reads_none_of_its_checkpoints() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_run(dir.path());
+    let quota = ["--checkpoints", "saved", "--checkpoint-quota", "160K"];
+    let mut args = vec!["run", "saver.json"];
+    args.extend_from_slice(&quota);
+    let second = run(dir.path(), &args);
+    assert_eq!(String::from_utf8_lossy(&second.stdout), "AB");
+    success(second);
+    assert!(
+        saved.join("checkpoints/1.json").exists(),
+        "{:?}",
+        files(&saved).keys()
+    );
+    let mut args = vec!["restore", "saved", "1"];
+    args.extend_from_slice(&quota);
+    let restored = run(dir.path(), &args);
+    assert_eq!(String::from_utf8_lossy(&restored.stdout), "B");
+    success(restored);
+}
+
+/// Archive R2-S4: `fw restore` never waits on a FIFO in the directory —
+/// a page or a checkpoint file that is one is refused at once. A writer
+/// opens each FIFO after a delay, so a regression that blocks in `open`
+/// fails on time rather than hanging.
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_the_directory_is_refused_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_run(dir.path());
+    let page = files(&saved)
+        .into_keys()
+        .find(|name| name.starts_with("pages/"))
+        .unwrap();
+    for target in [page.as_str(), "checkpoints/0.json"] {
+        let copy = tempfile::tempdir().unwrap();
+        let into = copy.path().join("saved");
+        for (name, bytes) in files(&saved) {
+            let file = into.join(&name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        let fifo = into.join(target);
+        std::fs::remove_file(&fifo).unwrap();
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a plain mkfifo(2) of a path in our own temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // Opening read-write never blocks, and lets a blocked reader on.
+        let opener = std::thread::spawn({
+            let fifo = fifo.clone();
+            move || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let _held = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&fifo);
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+        let started = std::time::Instant::now();
+        let refused = run(copy.path(), &["restore", "saved", "0"]);
+        let took = started.elapsed();
+        assert!(!refused.status.success(), "{target} was restored");
+        assert!(
+            took < std::time::Duration::from_secs(4),
+            "{target}: refused after {took:?}, waiting on the FIFO"
+        );
+        opener.join().unwrap();
+    }
 }
 
 /// Archive S2, W3: `fw restore` refuses a tampered directory before

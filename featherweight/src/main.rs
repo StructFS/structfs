@@ -90,11 +90,12 @@ struct Cli {
     /// Run the assembly through a management store (Isotope spec 16): an
     /// assembly that imports `$manage` is wired to it, so its blocks can
     /// checkpoint their own instance (`instances/self/checkpoints`). The
-    /// checkpoints already in DIR are read first, keeping their ids (the
-    /// run's own continue after them); when the run ends, every checkpoint
-    /// taken is written to DIR with its pages and blobs, for `fw restore`
-    /// to read in another process. Nothing in DIR is ever overwritten: a
-    /// file holding another checkpoint under an id is an error.
+    /// run's ids continue past the highest id in DIR (whose checkpoints it
+    /// does not read); when the run ends, every checkpoint taken is
+    /// written to DIR with its pages and blobs, for `fw restore` to read in
+    /// another process, and failed captures are reported. Nothing in DIR
+    /// is ever overwritten: a file holding another checkpoint under an id
+    /// is an error naming it.
     #[arg(long, value_name = "DIR", global = true)]
     checkpoints: Option<PathBuf>,
     /// With --checkpoints or `fw restore`: verification mode (Isotope spec
@@ -105,15 +106,23 @@ struct Cli {
     /// With --checkpoints or `fw restore`: the most bytes the management
     /// store's pages, blobs and checkpoint values may hold together (held
     /// in memory), BYTES or with a K, M or G suffix. Past it a checkpoint
-    /// or an item write is refused. Default: 16 times --memory-limit when
-    /// given, else 1 GiB.
+    /// or an item write is refused. Default: 4 times --memory-limit when
+    /// given, else 1 GiB (checkpoints share the pages they have in common,
+    /// so 4 memories' worth holds many checkpoints of a mostly unchanged
+    /// memory, without reaching far past what the blocks hold anyway).
     #[arg(long, value_name = "BYTES", value_parser = network::parse_bytes, global = true)]
     checkpoint_quota: Option<usize>,
 }
 
-/// The management store's quota without --checkpoint-quota: 1 GiB, or 16
-/// blocks' worth of --memory-limit.
+/// The management store's quota without --checkpoint-quota or
+/// --memory-limit: 1 GiB.
 const DEFAULT_CHECKPOINT_QUOTA: u64 = 1 << 30;
+
+/// The quota with --memory-limit: this many memory limits. Checkpoints of
+/// one instance share every page they have in common (incremental
+/// captures name the pages already stored), so a few memories' worth
+/// holds many checkpoints of a mostly unchanged memory.
+const CHECKPOINT_QUOTA_MEMORIES: u64 = 4;
 
 impl Cli {
     /// Whether the run goes through a management store.
@@ -121,10 +130,13 @@ impl Cli {
         self.checkpoints.is_some() || matches!(self.command, Command::Restore { .. })
     }
 
+    /// The management store's quota: --checkpoint-quota, else
+    /// [`CHECKPOINT_QUOTA_MEMORIES`] times --memory-limit, else
+    /// [`DEFAULT_CHECKPOINT_QUOTA`].
     fn checkpoint_quota(&self) -> u64 {
         match (self.checkpoint_quota, self.grants.memory_limit) {
             (Some(bytes), _) => bytes as u64,
-            (None, Some(limit)) => (limit as u64).saturating_mul(16),
+            (None, Some(limit)) => (limit as u64).saturating_mul(CHECKPOINT_QUOTA_MEMORIES),
             (None, None) => DEFAULT_CHECKPOINT_QUOTA,
         }
     }
@@ -822,6 +834,16 @@ fn transcript_mode(modes: &Modes) -> TranscriptMode {
 /// store `fw` runs it through.
 const MANAGE_IMPORT: &str = "manage";
 
+/// Mint the management store's checkpoint ids past every id `dir` holds.
+fn continue_ids(mgmt: &featherweight_runtime::ManagementStore, dir: &std::path::Path) {
+    featherweight::checkpoints::continue_ids(mgmt, dir).unwrap_or_else(|e| {
+        failure(format!(
+            "cannot read the checkpoints in {}: {e}",
+            dir.display()
+        ))
+    });
+}
+
 /// Whether two directories are one (both resolved; an absent one is
 /// compared as written).
 fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
@@ -854,48 +876,43 @@ async fn managed(
         .with_imports(imports)
         .with_verification(cli.verify_pages)
         .with_archive_quota(cli.checkpoint_quota());
-    // The checkpoints already in DIR keep their ids: this run's continue
-    // after them, and its export never writes over theirs.
-    let mut unreadable = std::collections::BTreeMap::new();
-    if let Some(dir) = &cli.checkpoints {
-        let imported = featherweight::checkpoints::import_all(&mut mgmt, dir)
-            .await
-            .unwrap_or_else(|e| {
-                failure(format!(
-                    "cannot read the checkpoints in {}: {e}",
-                    dir.display()
-                ))
-            });
-        for (id, result) in imported {
-            if let Err(e) = result {
-                log(format_args!(
-                    "fw: checkpoint {id} in {} is unreadable and kept as it is: {e}",
-                    dir.display()
-                ));
-                unreadable.insert(id, e);
+    // A restore imports the checkpoint it names (and its items) only: at
+    // its own id when it comes from the directory the run writes to (so
+    // the export finds it there, the same), else at the next id.
+    let restored = match &cli.command {
+        Command::Restore {
+            dir, checkpoint, ..
+        } => {
+            let same = cli
+                .checkpoints
+                .as_ref()
+                .is_some_and(|out| same_dir(out, dir));
+            if !same {
+                if let Some(out) = &cli.checkpoints {
+                    continue_ids(&mgmt, out);
+                }
             }
+            Some(
+                featherweight::checkpoints::import(
+                    &mut mgmt,
+                    dir,
+                    *checkpoint,
+                    same || cli.checkpoints.is_none(),
+                )
+                .await
+                .unwrap_or_else(|e| failure(format!("cannot restore: {e}"))),
+            )
         }
+        _ => None,
+    };
+    // This run's ids continue past every id DIR holds: its export never
+    // writes over theirs (reading none of them).
+    if let Some(dir) = &cli.checkpoints {
+        continue_ids(&mgmt, dir);
     }
     let request = match &cli.command {
-        Command::Restore {
-            dir,
-            checkpoint,
-            accept,
-        } => {
-            let id = match &cli.checkpoints {
-                // Imported already, at its own id.
-                Some(out) if same_dir(out, dir) => match unreadable.get(checkpoint) {
-                    Some(e) => failure(format!("cannot restore: {e}")),
-                    None => *checkpoint,
-                },
-                // Into another directory: a copy, at the next id there.
-                Some(_) => featherweight::checkpoints::import(&mut mgmt, dir, *checkpoint, false)
-                    .await
-                    .unwrap_or_else(|e| failure(format!("cannot restore: {e}"))),
-                None => featherweight::checkpoints::import(&mut mgmt, dir, *checkpoint, true)
-                    .await
-                    .unwrap_or_else(|e| failure(format!("cannot restore: {e}"))),
-            };
+        Command::Restore { accept, .. } => {
+            let id = restored.expect("a restore imported its checkpoint");
             let mut request = std::collections::BTreeMap::from([(
                 "from".to_string(),
                 structfs_core_store::Reference::new(format!("checkpoints/{id}")).to_value(),
@@ -921,12 +938,19 @@ async fn managed(
     let ended = run_until_stopped(&assembly, &mut stop).await;
     if let Some(dir) = &cli.checkpoints {
         match featherweight::checkpoints::export(&mut mgmt, dir).await {
-            Ok(ids) if !ids.is_empty() => log(format_args!(
-                "fw: {} checkpoint(s) written to {}",
-                ids.len(),
-                dir.display()
-            )),
-            Ok(_) => {}
+            Ok(exported) => {
+                // Failed captures are said once, and released.
+                for (id, error) in &exported.failed {
+                    log(format_args!("fw: checkpoint {id} failed: {error}"));
+                }
+                if !exported.written.is_empty() {
+                    log(format_args!(
+                        "fw: {} checkpoint(s) written to {}",
+                        exported.written.len(),
+                        dir.display()
+                    ));
+                }
+            }
             Err(e) => failure(format!("cannot write the checkpoints: {e}")),
         }
     }
@@ -1191,6 +1215,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::transcript_provider;
+
+    /// Archive R2-N5: the management store's quota is --checkpoint-quota,
+    /// else 4 times --memory-limit, else 1 GiB.
+    #[test]
+    fn the_checkpoint_quota_defaults_to_four_memories() {
+        use clap::Parser;
+        let quota = |args: &[&str]| {
+            let mut all = vec!["fw", "run", "a.json", "--checkpoints", "d"];
+            all.extend_from_slice(args);
+            super::Cli::try_parse_from(all).unwrap().checkpoint_quota()
+        };
+        assert_eq!(quota(&[]), 1 << 30);
+        assert_eq!(quota(&["--memory-limit", "64M"]), 4 * (64 << 20));
+        assert_eq!(
+            quota(&["--memory-limit", "64M", "--checkpoint-quota", "1M"]),
+            1 << 20
+        );
+    }
 
     /// Keys that differ only by case (which a filesystem may ignore) or by
     /// a sanitized character never share one transcript file; the key

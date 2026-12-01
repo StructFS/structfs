@@ -11,11 +11,14 @@
 //! Everything goes through a management store's paths: the directory is
 //! just their values on disk.
 //!
-//! - **Ids are kept.** A run with `--checkpoints DIR` first imports the
-//!   checkpoints already in DIR at their own ids ([`import_all`]), so the
-//!   ids it mints continue after them, and an export never writes over a
-//!   file: a checkpoint file already there holding the same value is left
-//!   alone, one holding another is an error.
+//! - **Ids are kept.** A run with `--checkpoints DIR` mints its ids past
+//!   the highest id DIR holds ([`continue_ids`]), reading none of DIR's
+//!   checkpoints; a restore imports only the checkpoint it names, and its
+//!   items. An export never writes over a file: each is published under a
+//!   name nothing has (a hard link, which fails if the name exists, so two
+//!   concurrent exports cannot replace each other's), and a checkpoint
+//!   file already there holding the same value is left alone, one holding
+//!   another is an error naming it.
 //! - **Nothing outside DIR is read.** Only the files a checkpoint's
 //!   checked items name are read (`pages/sha256_<hex>`,
 //!   `blobs/sha256_<hex>`: no other path can be spelled), each a regular
@@ -29,9 +32,10 @@
 //!   still well formed (another global, another page map) restores as
 //!   edited.
 //! - **Crash-consistent.** Each file is written to a temporary name,
-//!   synced and renamed into place, the items before the value naming
-//!   them; an item file found damaged (its bytes not its name's) is
-//!   written again.
+//!   synced and published, the items before the value naming them; an
+//!   item file found damaged (its bytes not its name's) is written again,
+//!   and the temporary files of an export that was killed are removed by
+//!   the next.
 
 use std::io::{Read, Write};
 use std::path::{Path as FsPath, PathBuf};
@@ -257,34 +261,25 @@ pub async fn import(
     }
 }
 
-/// Import every checkpoint in `dir` at its own id, in order: the ids a
-/// run then mints continue after them. One that cannot be imported (an
-/// item damaged or missing, a value malformed) keeps its id all the same
-/// — never minted again, its file never overwritten — and is answered
-/// with why, so a run can still write into the directory (and, naming a
-/// damaged item again, repair it).
-pub async fn import_all(
-    mgmt: &mut ManagementStore,
-    dir: &FsPath,
-) -> Result<Vec<(u64, Result<(), String>)>, String> {
-    let mut imported = Vec::new();
-    for id in ids(dir)? {
-        let result = import(mgmt, dir, id, true).await.map(|_| ());
-        if result.is_err() {
-            mgmt.skip_checkpoint_id(id);
-        }
-        imported.push((id, result));
+/// Make `mgmt` mint its checkpoint ids past every id `dir` holds, without
+/// reading any of them: a run's own ids continue after the directory's,
+/// whatever it holds. The highest id there, if any.
+pub fn continue_ids(mgmt: &ManagementStore, dir: &FsPath) -> Result<Option<u64>, String> {
+    let highest = ids(dir)?.into_iter().max();
+    if let Some(highest) = highest {
+        mgmt.skip_checkpoint_id(highest);
     }
-    Ok(imported)
+    Ok(highest)
 }
 
-/// Write `bytes` to `dir/name` crash-consistently: a temporary file in
-/// `dir`, synced, renamed into place, and the directory synced.
-fn write_atomic(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), String> {
+/// The temporary files' prefix: `.tmp-<pid>-<n>-<name>`.
+const TEMP_PREFIX: &str = ".tmp-";
+
+/// Write `bytes` to a fresh temporary file in `dir`, synced: its path.
+fn write_temp(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let shown = |at: &FsPath, e: std::io::Error| format!("{}: {e}", at.display());
     let temp = dir.join(format!(
-        ".tmp-{}-{}-{name}",
+        "{TEMP_PREFIX}{}-{}-{name}",
         std::process::id(),
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
@@ -296,21 +291,116 @@ fn write_atomic(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), String> {
         file.write_all(bytes)?;
         file.sync_all()
     })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(shown(&temp, e));
+    match written {
+        Ok(()) => Ok(temp),
+        Err(e) => {
+            let _ = std::fs::remove_file(&temp);
+            Err(format!("{}: {e}", temp.display()))
+        }
     }
-    let target = dir.join(name);
-    if let Err(e) = std::fs::rename(&temp, &target) {
-        let _ = std::fs::remove_file(&temp);
-        return Err(shown(&target, e));
-    }
-    // The rename itself survives a crash once the directory is synced
-    // (not every platform can open a directory to sync it).
+}
+
+/// Sync `dir`, so the names published in it survive a crash (not every
+/// platform can open a directory to sync it).
+fn sync_dir(dir: &FsPath) {
     if let Ok(handle) = std::fs::File::open(dir) {
         let _ = handle.sync_all();
     }
+}
+
+/// How a no-replace publish ended.
+enum Published {
+    Written,
+    /// Something already had the name: it is untouched.
+    Existed,
+}
+
+/// Publish `bytes` as `dir/name`, never replacing what is there: written
+/// to a temporary file, synced, then hard-linked to its name (which fails
+/// if the name exists, atomically, so two writers never replace each
+/// other), and the temporary name removed.
+fn publish_new(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<Published, String> {
+    let temp = write_temp(dir, name, bytes)?;
+    let target = dir.join(name);
+    let linked = std::fs::hard_link(&temp, &target);
+    let _ = std::fs::remove_file(&temp);
+    match linked {
+        Ok(()) => {
+            sync_dir(dir);
+            Ok(Published::Written)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Published::Existed),
+        Err(e) => Err(format!("{}: {e}", target.display())),
+    }
+}
+
+/// Replace a damaged item file `dir/name` with its bytes. Any writer of
+/// that name writes the same bytes (the name is their hash), so a rename
+/// over it replaces nothing another writer meant.
+fn replace_item(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let temp = write_temp(dir, name, bytes)?;
+    let target = dir.join(name);
+    if let Err(e) = std::fs::rename(&temp, &target) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("{}: {e}", target.display()));
+    }
+    sync_dir(dir);
     Ok(())
+}
+
+/// Whether `pid` names a process still running (unix; elsewhere, assume
+/// so, and keep its files).
+fn running(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return true;
+        };
+        // SAFETY: signal 0 only checks that the process exists.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        alive || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+/// Remove the temporary files an export of an `fw` no longer running left
+/// in `dir` (one killed mid-write): only names of this module's own
+/// pattern, `.tmp-<pid>-<n>-<name>` with `<name>` an item name or
+/// `<c>.json`.
+fn sweep_temps(dir: &FsPath) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(TEMP_PREFIX))
+        else {
+            continue;
+        };
+        let mut parts = rest.splitn(3, '-');
+        let (Some(pid), Some(n), Some(file)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let ours = n.bytes().all(|b| b.is_ascii_digit())
+            && !n.is_empty()
+            && (ManagementStore::item_name(file)
+                || file
+                    .strip_suffix(".json")
+                    .and_then(structfs_core_store::PathComponent::id_of)
+                    .is_some());
+        let Ok(pid) = pid.parse::<u32>() else {
+            continue;
+        };
+        if ours && pid != std::process::id() && !running(pid) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// `dir/<name>`, created when absent (a real directory, never a symlink).
@@ -323,21 +413,50 @@ fn ensure_collection(dir: &FsPath, name: &str) -> Result<PathBuf, String> {
     Ok(at)
 }
 
+/// What an export did.
+#[derive(Debug, Default)]
+pub struct Exported {
+    /// The checkpoint ids written.
+    pub written: Vec<u64>,
+    /// The failed entries found, with their errors: released from the
+    /// store once reported.
+    pub failed: Vec<(u64, String)>,
+}
+
 /// Write every checkpoint `mgmt` holds, with the pages and blobs it
-/// names, to `dir`; the ids written. An item already there whose bytes
-/// are its name's is left alone (a damaged one is written again); a
-/// checkpoint file already there holding the same value is left alone,
-/// and one holding another is an error — nothing is ever overwritten.
-pub async fn export(mgmt: &mut ManagementStore, dir: &FsPath) -> Result<Vec<u64>, String> {
+/// names, to `dir`, and release the failed entries it finds. An item
+/// already there whose bytes are its name's is left alone (a damaged one
+/// is written again); a checkpoint file is published only where no file
+/// has its name — one already there holding the same value is left alone,
+/// and one holding another is an error naming it — so nothing is ever
+/// overwritten, by this export or a concurrent one. Temporary files a
+/// killed export left are removed first.
+pub async fn export(mgmt: &mut ManagementStore, dir: &FsPath) -> Result<Exported, String> {
+    let mut exported = Exported::default();
     let Some(Value::Map(listing)) = read(mgmt, "checkpoints").await? else {
-        return Ok(Vec::new());
+        return Ok(exported);
     };
-    let mut written = Vec::new();
+    for collection_name in ["checkpoints", "pages", "blobs"] {
+        if let Some(at) = collection(dir, collection_name)? {
+            sweep_temps(&at);
+        }
+    }
     for id in listing.keys() {
         let Some(value) = read(mgmt, &format!("checkpoints/{id}")).await? else {
             continue;
         };
-        // A pending or failed entry is no checkpoint.
+        let number: u64 = id.parse().map_err(|_| format!("checkpoint id {id}"))?;
+        // A failed entry is reported and released; a pending one is no
+        // checkpoint.
+        if let Some(error) = value.get(&structfs_core_store::path!("failed")) {
+            let error = match error {
+                Value::String(error) => error.clone(),
+                other => format!("{other:?}"),
+            };
+            write(mgmt, &format!("checkpoints/{id}"), Value::Null).await?;
+            exported.failed.push((number, error));
+            continue;
+        }
         if value.get(&structfs_core_store::path!("blocks")).is_none() {
             continue;
         }
@@ -351,16 +470,17 @@ pub async fn export(mgmt: &mut ManagementStore, dir: &FsPath) -> Result<Vec<u64>
                 return Err(format!("{item} is missing from the store"));
             };
             let (name, file) = item.split_once('/').expect("an item path");
-            write_atomic(&ensure_collection(dir, name)?, file, &bytes)?;
+            let at = ensure_collection(dir, name)?;
+            if let Published::Existed = publish_new(&at, file, &bytes)? {
+                // There, and damaged (it did not verify): written again.
+                replace_item(&at, file, &bytes)?;
+            }
         }
         let at = ensure_collection(dir, "checkpoints")?;
         let file = at.join(format!("{id}.json"));
-        match std::fs::symlink_metadata(&file) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                write_atomic(&at, &format!("{id}.json"), &encode(&value)?)?;
-                written.push(id.parse().map_err(|_| format!("checkpoint id {id}"))?);
-            }
-            _ => {
+        match publish_new(&at, &format!("{id}.json"), &encode(&value)?)? {
+            Published::Written => exported.written.push(number),
+            Published::Existed => {
                 let there = read_file(&file, ManagementStore::MAX_VALUE_BYTES, false)
                     .and_then(decode)
                     .map_err(|e| {
@@ -379,5 +499,65 @@ pub async fn export(mgmt: &mut ManagementStore, dir: &FsPath) -> Result<Vec<u64>
             }
         }
     }
-    Ok(written)
+    Ok(exported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Archive R2-S3: publishing never replaces a name that exists — two
+    /// exports racing for one id leave the first's file as it was — and
+    /// leaves no temporary file behind.
+    #[test]
+    fn a_publish_never_replaces_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            publish_new(dir.path(), "3.json", b"first").unwrap(),
+            Published::Written
+        ));
+        assert!(matches!(
+            publish_new(dir.path(), "3.json", b"second").unwrap(),
+            Published::Existed
+        ));
+        assert_eq!(std::fs::read(dir.path().join("3.json")).unwrap(), b"first");
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["3.json"]);
+    }
+
+    /// Archive R2-N2: an export removes the temporary files a killed
+    /// export left — of its own pattern, of an `fw` no longer running —
+    /// and nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn stale_temporary_files_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        // A pid no process has (above every platform's pid range).
+        let gone = 2_000_000_000u32;
+        let item = format!("sha256_{}", "0".repeat(64));
+        let stale = [
+            format!(".tmp-{gone}-0-3.json"),
+            format!(".tmp-{gone}-12-{item}"),
+        ];
+        let kept = [
+            format!(".tmp-{}-0-3.json", std::process::id()),
+            format!(".tmp-{gone}-0-notes.txt"),
+            format!(".tmp-{gone}-x-3.json"),
+            ".tmp-other".to_string(),
+            "3.json".to_string(),
+        ];
+        for name in stale.iter().chain(&kept) {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
+        sweep_temps(dir.path());
+        for name in &stale {
+            assert!(!dir.path().join(name).exists(), "{name} kept");
+        }
+        for name in &kept {
+            assert!(dir.path().join(name).exists(), "{name} removed");
+        }
+    }
 }
