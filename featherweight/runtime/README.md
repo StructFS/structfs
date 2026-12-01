@@ -171,9 +171,14 @@ it has one, is a per-turn backstop (reported as
 `ExecutionUsage::wasm_fuel_turn_backstop`, with no whole-run
 `wasm_fuel_limit`). `iso/turn` (`unit`, `wake`, `woke`) is served only to
 turn-driven blocks. Turn-driven blocks run only in a runtime's assemblies
-(an owned execution refuses them), and not yet under
-`Determinism::Simulation`. There is no host setting for the ordinary-turn
-budget yet: it is always the manifest's quantum. Adapters drive no turns.
+(an owned execution refuses them). Under `Determinism::Simulation` each
+turn begins with a fresh grant from the seeded scheduler and its
+operations do not yield; an idle block's wakes (and the `iso/timers` and
+`iso/watches` it is admitted, unlike a run-driven block) are evaluated at
+scheduling points in block-key order, and virtual time advances on every
+block's clock at once, only when no block can run. There is no host
+setting for the ordinary-turn budget yet: it is always the manifest's
+quantum. Adapters drive no turns.
 
 ### How adapters block
 

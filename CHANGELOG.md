@@ -36,6 +36,22 @@ marks changes that need caller edits or change observable behaviour.
   stepping and the Simulation admissions are later stages: a `stopped`
   Block waits for its shutdown, and a turn-driven Block is refused under
   `Determinism::Simulation`.
+- featherweight-runtime: turn-driven Blocks run under
+  `Determinism::Simulation` (spec 16, *Turns Under Determinism*), where
+  they were refused. Each turn begins with a fresh grant from the seeded
+  scheduler, and the operations inside it do not yield. An idle Block parks
+  with the scheduler, which evaluates its wakes at every scheduling point,
+  in ascending transcript-key order before the draw: its mailbox, a
+  shutdown request, its wake set's watches (tried once) and deadline, and
+  its armed `iso/watches`. Such a Block is admitted `iso/timers` and
+  `iso/watches` (a run-driven Block is still refused them, `conflict`),
+  fired by the scheduler rather than by background tasks; a wait on a
+  peer-served path is refused `conflict`. Virtual time advances only when
+  no Block can run: by the smallest span to an idle Block's earliest
+  deadline, timer or `iso/time/after/{ms}` watch, on every Block's clock at
+  once. Inside a turn, `iso/time/after/{ms}` answers absent under
+  `Simulation`. A replayed turn-driven Block evaluates no wakes: each turn
+  follows the last with its next grant.
 - featherweight-runtime: turn lines and stamps on transcripts (spec 16,
   *Transcript Additions*). A transcribed turn-driven Block records a
   `{"op": "turn", "budget", "woke"}` line before each turn and a

@@ -35,7 +35,7 @@
 //! timeout is the host's, not the seed's.
 
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use crate::hash::{fnv1a, splitmix64};
 
@@ -56,9 +56,12 @@ pub enum Determinism {
     /// seed too, so a whole assembly — racy topologies included — is
     /// one reproducible run, and iterating seeds explores schedules
     /// (Antithesis-style). Deadlocks are detected and shut down loudly.
-    /// `iso/timers` and `iso/watches` are refused under simulation (their
-    /// events would arrive from tasks no turn governs); host-driven
-    /// traffic and blocking host stdio are outside the claim.
+    /// A run-driven block is refused `iso/timers` and `iso/watches` (their
+    /// events would arrive from tasks no turn governs); a turn-driven one
+    /// (spec 16, *Turns Under Determinism*) is admitted them and its wake
+    /// set, evaluated by the scheduler at scheduling points, with virtual
+    /// time advanced instance-wide only when nothing else can happen.
+    /// Host-driven traffic and blocking host stdio are outside the claim.
     Simulation { seed: u64 },
 }
 
@@ -72,7 +75,7 @@ impl Determinism {
             },
             Determinism::Seeded { seed } | Determinism::Simulation { seed } => IsoSources {
                 entropy: Some(Mutex::new(seed ^ fnv1a(block.as_bytes()))),
-                clock: Some(VirtualClock::default()),
+                clock: Some(Arc::new(VirtualClock::default())),
             },
         }
     }
@@ -90,10 +93,25 @@ impl Determinism {
 pub(crate) struct IsoSources {
     /// splitmix64 state for `/iso/random`.
     entropy: Option<Mutex<u64>>,
-    clock: Option<VirtualClock>,
+    /// Shared with the deterministic scheduler under `Simulation`, which
+    /// advances every Block's clock together (spec 16).
+    clock: Option<Arc<VirtualClock>>,
 }
 
 impl IsoSources {
+    /// The virtual clock, for the scheduler to peek and advance; `None`
+    /// when time is live.
+    pub(crate) fn shared_clock(&self) -> Option<Arc<VirtualClock>> {
+        self.clock.clone()
+    }
+
+    /// The virtual `iso/time/monotonic` now, read with a **peek** that
+    /// does not tick (spec 16, *Turns Under Determinism*); `None` when
+    /// time is live.
+    pub(crate) fn peek_monotonic(&self) -> Option<i64> {
+        self.clock.as_ref().map(|clock| clock.peek_ns())
+    }
+
     /// The next `n` deterministic bytes, or `None` when entropy is live.
     pub(crate) fn entropy_bytes(&self, n: usize) -> Option<Vec<u8>> {
         let state = self.entropy.as_ref()?;
@@ -164,14 +182,7 @@ impl IsoSources {
         let Some(clock) = &self.clock else {
             return false;
         };
-        let now = clock
-            .tick_ns
-            .saturating_mul(clock.ticks.load(Ordering::SeqCst));
-        if monotonic_ns > now {
-            let span = i128::from(monotonic_ns) - i128::from(now);
-            let ticks = (span + i128::from(clock.tick_ns) - 1) / i128::from(clock.tick_ns);
-            clock.advance(i64::try_from(ticks).unwrap_or(i64::MAX));
-        }
+        clock.advance_ns(monotonic_ns.saturating_sub(clock.peek_ns()));
         true
     }
 
@@ -208,13 +219,28 @@ pub(crate) fn after_too_long() -> structfs_core_store::Error {
 
 /// A clock whose only obligation is to be a function of how often it is
 /// read: it starts at a fixed epoch and advances one tick per read.
-struct VirtualClock {
+pub(crate) struct VirtualClock {
     epoch_ns: i64,
     tick_ns: i64,
     ticks: AtomicI64,
 }
 
 impl VirtualClock {
+    /// Monotonic nanoseconds now, without the tick a read takes.
+    pub(crate) fn peek_ns(&self) -> i64 {
+        self.tick_ns
+            .saturating_mul(self.ticks.load(Ordering::SeqCst))
+    }
+
+    /// Advance by `ns` nanoseconds, rounded up to whole ticks so an
+    /// instant `ns` ahead is reached; nothing for `ns <= 0`.
+    pub(crate) fn advance_ns(&self, ns: i64) {
+        if ns > 0 {
+            let ticks = (i128::from(ns) + i128::from(self.tick_ns) - 1) / i128::from(self.tick_ns);
+            self.advance(i64::try_from(ticks).unwrap_or(i64::MAX));
+        }
+    }
+
     /// Advance by `by` ticks, saturating at `i64::MAX`; returns the tick
     /// count before the advance.
     fn advance(&self, by: i64) -> i64 {

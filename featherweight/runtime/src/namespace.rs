@@ -806,11 +806,33 @@ impl Namespace {
             .is_some_and(BlockTranscript::is_replaying)
     }
 
-    /// An idle turn-driven Block's wait for its wake set (spec 16).
+    /// An idle turn-driven Block's wait for its wake set (spec 16). Under
+    /// `Simulation` the Block parks with the scheduler, which evaluates its
+    /// wakes at scheduling points and grants its next turn (*Turns Under
+    /// Determinism*).
     pub(crate) async fn idle_wait(&self) -> Result<crate::turn::IdleExit, Error> {
-        match &self.turns {
-            Some(turns) => self.iso.idle_wait(turns).await,
-            None => Err(Error::conflict("not a turn-driven block")),
+        let Some(turns) = &self.turns else {
+            return Err(Error::conflict("not a turn-driven block"));
+        };
+        let Some((key, turnstile)) = self.cell.sim() else {
+            return self.iso.idle_wait(turns).await;
+        };
+        let wakes = self.iso.simulated_idle(turns);
+        turnstile.park_idle(key, wakes.clone());
+        turnstile.wait_turn(key).await;
+        wakes
+            .take_woke()
+            .map(crate::turn::IdleExit::Woke)
+            .ok_or_else(|| Error::cancelled("idle wait ended: the block left the schedule"))
+    }
+
+    /// Between two ordinary turns under `Simulation`: the grant ends, and
+    /// the next turn begins only with a fresh one (spec 16, *Turns Under
+    /// Determinism*, 1). A no-op otherwise.
+    pub(crate) async fn end_grant(&self) {
+        if let Some((key, turnstile)) = self.cell.sim() {
+            let (key, turnstile) = (key.clone(), turnstile.clone());
+            turnstile.yield_now(&key).await;
         }
     }
 
@@ -1019,11 +1041,15 @@ impl Namespace {
         }
     }
 
-    /// Under simulation, every boundary operation is a seeded
-    /// interleaving point: yield the turn and let the schedule decide
-    /// who runs next. A no-op outside simulation — the performance path
-    /// pays one None check.
+    /// Under simulation, every boundary operation of a run-driven block
+    /// is a seeded interleaving point: yield the turn and let the schedule
+    /// decide who runs next. A turn-driven block's operations do not yield
+    /// (spec 16, *Turns Under Determinism*, 1): its turns do. A no-op
+    /// outside simulation — the performance path pays one None check.
     async fn sim_yield(&self) {
+        if self.turns.is_some() {
+            return;
+        }
         if let Some((key, turnstile)) = self.cell.sim() {
             let turnstile = turnstile.clone();
             let key = key.clone();

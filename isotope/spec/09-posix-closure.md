@@ -388,11 +388,14 @@ direct read, so a watch carries exactly the authority a read would.
 - **Determinism.** The delivered event is a mailbox input, recorded like
   any other (spec 12). The background read is not separately recorded —
   its result is the event — so under replay watches fire from the
-  transcript, not from live reads. Like timers, watches are refused
-  under deterministic simulation (`conflict`): their events would arrive
-  from waits no scheduling turn governs. A watch on `iso/time/after/{ms}`
-  is a timer: it waits wall-clock time in every mode and never advances a
-  virtual clock.
+  transcript, not from live reads. Like timers, a run-driven Block's
+  watches are refused under deterministic simulation (`conflict`): their
+  events would arrive from waits no scheduling turn governs. A
+  turn-driven Block is admitted both, fired by the scheduler at
+  scheduling points (spec 16, *Turns Under Determinism*). A watch on
+  `iso/time/after/{ms}` is a timer: it waits wall-clock time and never
+  advances a virtual clock, except a turn-driven Block's under
+  simulation, which waits for the scheduler's virtual time.
 
 ### Process control
 

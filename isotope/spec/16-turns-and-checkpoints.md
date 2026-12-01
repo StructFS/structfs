@@ -1,9 +1,10 @@
 # Turns, Checkpoints and Inspection
 
 **Status: Draft — stage 1 (turns) implemented in the reference runtime**
-(*Turns* and *Transcript Additions*, `Live` and `Seeded`; `Simulation` refuses
-turn-driven Blocks, and only shutdown releases a stop). Holds, checkpoints,
-observation and the browser host are later stages (*What Changes From Today*).
+(*Turns* and *Transcript Additions*, `Live` and `Seeded`; only shutdown
+releases a stop), **and the `Simulation` admissions** (*Turns Under
+Determinism*, without holds). Holds, checkpoints, observation and the
+browser host are later stages (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from

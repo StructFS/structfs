@@ -274,6 +274,7 @@ impl CoreWasmBlock {
                 status = Status::Running {
                     remainder: short.map(|short| budget - short),
                 };
+                namespace(store).end_grant().await;
                 continue;
             }
             namespace(store).end_turn(result, stamped).await?;
@@ -291,11 +292,17 @@ impl CoreWasmBlock {
                 }
             }
             status = match result {
-                turn::RUNNING => Status::Running { remainder: None },
+                turn::RUNNING => {
+                    // Under `Simulation` the next turn needs a fresh grant.
+                    namespace(store).end_grant().await;
+                    Status::Running { remainder: None }
+                }
                 turn::IDLE => {
                     if namespace(store).replays_turns() {
                         // Under replay no wake is evaluated: the next
-                        // recorded turn is called at once.
+                        // recorded turn is called at once (under
+                        // `Simulation`, with its next grant).
+                        namespace(store).end_grant().await;
                         Status::Idle(None)
                     } else {
                         match namespace(store).idle_wait().await? {

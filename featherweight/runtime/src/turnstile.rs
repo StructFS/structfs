@@ -24,11 +24,25 @@
 //!
 //! What simulation does not cover, by construction: host-driven
 //! operations (an embedder calling into the assembly is external
-//! input), blocking host stdio, `iso/timers` and `iso/watches` (refused
-//! under simulation), and `proc/outstanding/{id}/wait`. A simulated assembly
-//! should be self-driving.
+//! input), blocking host stdio, a run-driven block's `iso/timers` and
+//! `iso/watches` (refused under simulation), and
+//! `proc/outstanding/{id}/wait`. A simulated assembly should be
+//! self-driving.
+//!
+//! **Turn-driven blocks** (spec 16, *Turns Under Determinism*) are
+//! scheduled by turns. A turn begins only with a fresh grant, and the
+//! operations inside it do not yield; between turns the block yields, and
+//! an idle one parks [`ParkKind::Idle`] with its [`IdleWakes`]. Every
+//! scheduling point — a grant ending, a wake — evaluates the idle blocks'
+//! wakes, in ascending key order, before the seeded draw. When nothing is
+//! runnable and no grant is held, virtual time advances: by the smallest
+//! span from any idle block's virtual now to its earliest deadline, on
+//! every enrolled block's clock at once; then what is due fires and the
+//! wakes are evaluated again. Only with no deadline pending is a
+//! call-parked block a deadlock.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Why a block released its turn.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +51,29 @@ pub(crate) enum ParkKind {
     Mailbox,
     /// Awaiting a peer's response to a call — a dependency.
     Call,
+    /// A turn-driven block between turns, waiting on its wakes (spec 16).
+    /// Only the scheduler's evaluation of its [`IdleWakes`] makes it
+    /// runnable: a mailbox wake asks for an evaluation instead, so the
+    /// turn's `woke` is fixed at a scheduling point.
+    Idle,
+}
+
+/// What an idle turn-driven block waits on, as the scheduler evaluates it
+/// (spec 16, *Turns Under Determinism*). Every method is the runtime's own
+/// check: nothing is recorded or witnessed. None may call back into the
+/// scheduler while holding its own locks.
+pub(crate) trait IdleWakes: Send + Sync {
+    /// Step 2: check the wakes in order; true when any is satisfied (the
+    /// implementation fixes the turn's `woke` then, and delivers the
+    /// `ready` event of every `iso/watches` watch found ready).
+    fn evaluate(&self) -> bool;
+    /// Step 4: the span, in virtual nanoseconds from the block's own now
+    /// (peeked), to its earliest pending instant — a wake-set deadline, an
+    /// `iso/timers` timer, an `iso/time/after/{ms}` watch — if any.
+    fn next_span(&self) -> Option<i64>;
+    /// Step 4, after the advance: fire what is now due (timers deliver
+    /// their events).
+    fn fire_due(&self);
 }
 use std::sync::{Arc, Mutex};
 
@@ -132,14 +169,26 @@ struct TurnState {
     /// to a thread that no longer exists would wedge the schedule.
     gone: BTreeSet<String>,
     grants: BTreeMap<String, Arc<tokio::sync::Notify>>,
+    /// The wakes of each block parked [`ParkKind::Idle`], by key (so
+    /// visited in ascending key order).
+    idle: BTreeMap<String, Arc<dyn IdleWakes>>,
+    /// Every enrolled block's virtual clock: advanced together.
+    clocks: BTreeMap<String, Arc<VirtualClock>>,
 }
 
+use crate::determinism::VirtualClock;
 use crate::hash::splitmix64;
 
 /// The turn token and the seeded schedule.
 pub(crate) struct Turnstile {
     state: Mutex<TurnState>,
     on_deadlock: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    /// Held while a scheduling decision evaluates wakes (outside `state`'s
+    /// lock, since evaluation reads stores and delivers events). One
+    /// decision at a time; a request that finds one running sets `again`,
+    /// and the decider decides once more before it lets go.
+    deciding: Mutex<()>,
+    again: AtomicBool,
 }
 
 impl Turnstile {
@@ -153,8 +202,12 @@ impl Turnstile {
                 parked: BTreeMap::new(),
                 gone: BTreeSet::new(),
                 grants: BTreeMap::new(),
+                idle: BTreeMap::new(),
+                clocks: BTreeMap::new(),
             }),
             on_deadlock: Mutex::new(None),
+            deciding: Mutex::new(()),
+            again: AtomicBool::new(false),
         })
     }
 
@@ -195,6 +248,98 @@ impl Turnstile {
         false
     }
 
+    /// A scheduling point: decide who runs next (spec 16, *Turns Under
+    /// Determinism*, steps 2–5). Decisions are serialized: one requested
+    /// while another runs — from another thread, or from inside it (an
+    /// evaluation delivering an event wakes its block) — makes the running
+    /// one decide again before it lets go, so none is lost.
+    fn decide(&self) {
+        self.again.store(true, Ordering::SeqCst);
+        loop {
+            let guard = match self.deciding.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+                // The decider holding it sees `again` before it lets go.
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
+            let mut wedged = false;
+            while self.again.swap(false, Ordering::SeqCst) {
+                wedged = self.decide_once();
+            }
+            drop(guard);
+            // Outside the decision: the handler fails in-flight calls,
+            // which wakes their callers, which asks for a decision.
+            self.after(wedged);
+            if !self.again.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+    }
+
+    /// One decision. Answers whether the schedule is wedged (deadlock).
+    fn decide_once(&self) -> bool {
+        // Whether the last pass advanced time by nothing: a second such
+        // pass in a row that makes nothing runnable would loop forever.
+        let mut stalled = false;
+        loop {
+            // Step 2: evaluate every idle block's wakes, in key order,
+            // outside the state lock (evaluation reads stores and delivers
+            // events, which wake blocks).
+            let idle: Vec<(String, Arc<dyn IdleWakes>)> = {
+                let state = self.lock();
+                if state.holder.is_some() {
+                    return false;
+                }
+                state
+                    .idle
+                    .iter()
+                    .map(|(key, wakes)| (key.clone(), wakes.clone()))
+                    .collect()
+            };
+            for (key, wakes) in &idle {
+                if wakes.evaluate() {
+                    let mut state = self.lock();
+                    if state.idle.remove(key).is_some() {
+                        state.parked.remove(key);
+                        state.runnable.insert(key.clone());
+                    }
+                }
+            }
+            // Step 3: the seeded draw.
+            let mut state = self.lock();
+            if state.holder.is_some() || !state.runnable.is_empty() {
+                return Self::schedule(&mut state);
+            }
+            // Step 4: nothing can happen but the passage of time.
+            let waiting: Vec<Arc<dyn IdleWakes>> = state.idle.values().cloned().collect();
+            let clocks: Vec<Arc<VirtualClock>> = state.clocks.values().cloned().collect();
+            // Step 5: with no deadline pending, a call-parked block is
+            // waiting on a dependency cycle.
+            let wedged = Self::schedule(&mut state);
+            drop(state);
+            let Some(span) = waiting.iter().filter_map(|wakes| wakes.next_span()).min() else {
+                return wedged;
+            };
+            let span = span.max(0);
+            if span == 0 {
+                if stalled {
+                    tracing::error!("a due wake made no block runnable; the schedule is quiet");
+                    return wedged;
+                }
+                stalled = true;
+            } else {
+                stalled = false;
+            }
+            // One passage of time for every block, call-parked ones too.
+            for clock in &clocks {
+                clock.advance_ns(span);
+            }
+            for wakes in &waiting {
+                wakes.fire_due();
+            }
+        }
+    }
+
     fn after(&self, deadlocked: bool) {
         if deadlocked {
             tracing::error!(
@@ -220,14 +365,17 @@ impl Turnstile {
         state.runnable.insert(key.to_string());
     }
 
+    /// Enroll a block's virtual clock: every enrolled clock advances
+    /// together when virtual time passes (spec 16).
+    pub(crate) fn enroll_clock(&self, key: &str, clock: Arc<VirtualClock>) {
+        self.lock().clocks.insert(key.to_string(), clock);
+    }
+
     /// Make the first scheduling decision once every initial block is
     /// enrolled. A no-op while a turn is held (a spawner instantiating
     /// children mid-run), so it is always safe to call.
     pub(crate) fn launch(&self) {
-        let mut state = self.lock();
-        let wedged = Self::schedule(&mut state);
-        drop(state);
-        self.after(wedged);
+        self.decide();
     }
 
     /// A block thread entering the schedule: wait for the turn its
@@ -247,27 +395,46 @@ impl Turnstile {
                 state.holder = None;
             }
             state.runnable.insert(key.to_string());
-            let wedged = Self::schedule(&mut state);
-            drop(state);
-            self.after(wedged);
         }
+        self.decide();
         self.wait_turn(key).await;
     }
 
     /// Park: the caller is waiting for an event only a turn-holder can
     /// deliver. Releases the turn and schedules the next block.
     /// `kind` says whether this park is a dependency (a call) or mere
-    /// idleness (a mailbox wait) — only the former arms deadlock.
+    /// idleness (a mailbox wait) — only the former arms deadlock. An
+    /// idle turn-driven block parks with [`Self::park_idle`] instead.
     pub(crate) fn park(&self, key: &str, kind: ParkKind) {
-        let mut state = self.lock();
-        if state.holder.as_deref() == Some(key) {
-            state.holder = None;
+        {
+            let mut state = self.lock();
+            if state.holder.as_deref() == Some(key) {
+                state.holder = None;
+            }
+            state.runnable.remove(key);
+            state.parked.insert(key.to_string(), kind);
         }
-        state.runnable.remove(key);
-        state.parked.insert(key.to_string(), kind);
-        let wedged = Self::schedule(&mut state);
-        drop(state);
-        self.after(wedged);
+        self.decide();
+    }
+
+    /// Park an idle turn-driven block on its `wakes` (spec 16): it
+    /// becomes runnable only when a scheduling point's evaluation finds
+    /// one satisfied. The release is itself a scheduling point, so a wake
+    /// already satisfied is found at once.
+    pub(crate) fn park_idle(&self, key: &str, wakes: Arc<dyn IdleWakes>) {
+        {
+            let mut state = self.lock();
+            if state.gone.contains(key) {
+                return;
+            }
+            if state.holder.as_deref() == Some(key) {
+                state.holder = None;
+            }
+            state.runnable.remove(key);
+            state.parked.insert(key.to_string(), ParkKind::Idle);
+            state.idle.insert(key.to_string(), wakes);
+        }
+        self.decide();
     }
 
     /// A response to `key`'s pending call arrived: the dependency is
@@ -287,18 +454,24 @@ impl Turnstile {
     }
 
     fn wake(&self, key: &str, response: bool) {
-        let mut state = self.lock();
-        if state.holder.as_deref() == Some(key) || state.gone.contains(key) {
-            return;
+        {
+            let mut state = self.lock();
+            if state.holder.as_deref() == Some(key) || state.gone.contains(key) {
+                return;
+            }
+            match state.parked.get(key) {
+                Some(ParkKind::Call) if !response => return,
+                // An idle turn-driven block is made runnable only by an
+                // evaluation of its wakes, so its `woke` is fixed at a
+                // scheduling point: ask for one.
+                Some(ParkKind::Idle) => {}
+                _ => {
+                    state.parked.remove(key);
+                    state.runnable.insert(key.to_string());
+                }
+            }
         }
-        if !response && matches!(state.parked.get(key), Some(ParkKind::Call)) {
-            return;
-        }
-        state.parked.remove(key);
-        state.runnable.insert(key.to_string());
-        let wedged = Self::schedule(&mut state);
-        drop(state);
-        self.after(wedged);
+        self.decide();
     }
 
     /// Wait until this block holds the turn (having been made
@@ -323,17 +496,19 @@ impl Turnstile {
     /// Leave the schedule for good. Later wakes for this key are
     /// ignored: nothing is left to run.
     pub(crate) fn exit(&self, key: &str) {
-        let mut state = self.lock();
-        if state.holder.as_deref() == Some(key) {
-            state.holder = None;
+        {
+            let mut state = self.lock();
+            if state.holder.as_deref() == Some(key) {
+                state.holder = None;
+            }
+            state.runnable.remove(key);
+            state.parked.remove(key);
+            state.idle.remove(key);
+            state.clocks.remove(key);
+            state.grants.remove(key);
+            state.gone.insert(key.to_string());
         }
-        state.runnable.remove(key);
-        state.parked.remove(key);
-        state.grants.remove(key);
-        state.gone.insert(key.to_string());
-        let wedged = Self::schedule(&mut state);
-        drop(state);
-        self.after(wedged);
+        self.decide();
     }
 }
 
@@ -400,6 +575,77 @@ mod tests {
         // A response wake recovers the schedule.
         turnstile.wake_response("a/hermit");
         assert_eq!(turnstile.lock().holder.as_deref(), Some("a/hermit"));
+    }
+
+    /// An idle block's wakes: a deadline on its own clock.
+    struct Deadline {
+        clock: Arc<VirtualClock>,
+        at: i64,
+    }
+
+    impl IdleWakes for Deadline {
+        fn evaluate(&self) -> bool {
+            self.clock.peek_ns() >= self.at
+        }
+        fn next_span(&self) -> Option<i64> {
+            Some(self.at - self.clock.peek_ns())
+        }
+        fn fire_due(&self) {}
+    }
+
+    fn enrolled(turnstile: &Turnstile, key: &str) -> Arc<VirtualClock> {
+        let clock = Arc::new(VirtualClock::default());
+        turnstile.enroll(key);
+        turnstile.enroll_clock(key, clock.clone());
+        clock
+    }
+
+    /// Spec 16, *Turns Under Determinism*, step 4: virtual time stands
+    /// still while anything can run, then advances every block's clock by
+    /// the smallest span to an idle block's deadline, and that block runs.
+    /// A call-parked block with a deadline pending is not a deadlock.
+    #[test]
+    fn virtual_time_advances_every_clock_only_when_nothing_can_run() {
+        let turnstile = Turnstile::new(7);
+        let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = fired.clone();
+        turnstile.set_deadlock_handler(move || {
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let caller = enrolled(&turnstile, "a/caller");
+        let sleeper = enrolled(&turnstile, "a/sleeper");
+        let late = enrolled(&turnstile, "a/late");
+        {
+            let mut state = turnstile.lock();
+            state.runnable.remove("a/caller");
+            state.holder = Some("a/caller".to_string());
+        }
+        // Two idle blocks, 30 ms and 10 ms ahead; the caller still runs.
+        for (key, clock, ms) in [("a/late", &late, 30), ("a/sleeper", &sleeper, 10)] {
+            turnstile.park_idle(
+                key,
+                Arc::new(Deadline {
+                    clock: clock.clone(),
+                    at: ms * 1_000_000,
+                }),
+            );
+        }
+        assert_eq!(turnstile.lock().holder.as_deref(), Some("a/caller"));
+        assert_eq!(caller.peek_ns(), 0, "time stands still while one can run");
+        // The caller parks on a call: only time can make progress.
+        turnstile.park("a/caller", ParkKind::Call);
+        assert_eq!(turnstile.lock().holder.as_deref(), Some("a/sleeper"));
+        for clock in [&caller, &sleeper, &late] {
+            assert_eq!(clock.peek_ns(), 10_000_000, "one passage of time");
+        }
+        assert!(!fired.load(std::sync::atomic::Ordering::SeqCst));
+        // The sleeper exits; the late block's deadline is next.
+        turnstile.exit("a/sleeper");
+        assert_eq!(turnstile.lock().holder.as_deref(), Some("a/late"));
+        assert_eq!(caller.peek_ns(), 30_000_000);
+        // With no deadline left, the call-parked block is a deadlock.
+        turnstile.exit("a/late");
+        assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

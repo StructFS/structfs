@@ -229,9 +229,12 @@ background read of its target is **not** separately recorded: its result
 `/iso/server/requests` read that delivered it. On replay the arm is
 answered from the transcript and the event is delivered from it, so a
 replayed watch never reads its target — watches fire from the transcript,
-not from live reads. Under a deterministic scheduler both are refused
-(`conflict`): their events would arrive from waits no turn governs, so
-their arrival order would be the host's rather than the seed's. A
+not from live reads. Under a deterministic scheduler a run-driven
+Block is refused both (`conflict`): their events would arrive from
+waits no turn governs, so their arrival order would be the host's
+rather than the seed's. A turn-driven Block is admitted both, and the
+scheduler fires them at scheduling points, in virtual time (spec 16,
+*Turns Under Determinism*). A
 seeded run without the scheduler runs them live; a watch on
 `iso/time/after/{ms}`, like a timer, waits wall-clock time and never
 advances the virtual clock.
@@ -730,8 +733,10 @@ re-arming:
   re-arming never brings a timer's event earlier than the straight run
   could have delivered it (the ids the remaining timers hold may then be
   swapped among twins).
-- Under a deterministic scheduler timers and watches are refused, so
-  there are none to re-arm.
+- Under a deterministic scheduler a run-driven Block's timers and
+  watches are refused, so it has none to re-arm. A turn-driven Block's
+  are re-armed for the scheduler to fire (spec 16), each timer and
+  `iso/time/after/{ms}` watch its whole span from the handoff.
 
 The terminal mode is reconstructed the same way: the replaying Block
 writes each `/iso/console/tty/mode` payload again, so the runtime knows

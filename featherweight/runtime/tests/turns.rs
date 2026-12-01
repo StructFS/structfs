@@ -388,21 +388,395 @@ async fn the_counter_runs_through_its_idle_phases_to_its_limit() {
     assert_eq!(usage.counters["turns"].value, 12, "{:?}", usage.counters);
 }
 
-/// Spec 16, *Turns Under Determinism*: the Simulation admissions are not
-/// built, so a turn-driven Block is refused under the deterministic
-/// scheduler (`conflict`) rather than left waiting on wakes no turn
-/// governs.
-#[tokio::test(flavor = "multi_thread")]
-async fn turn_driven_blocks_are_refused_under_simulation() {
+// === 4. Simulation ===
+
+/// A core-wasm module whose `data` segments are `literals` (laid out from
+/// offset 1024, each found by its index with `$at`/`$len` below) and whose
+/// exported function is `body`, given `$lit_<i>` and `$len_<i>` constants.
+/// Its manifest is `manifest`.
+fn literal_module(manifest: &str, literals: &[&str], body: &str) -> String {
+    let mut data = String::new();
+    let mut consts = String::new();
+    let mut at = 1024;
+    for (i, text) in std::iter::once(&manifest).chain(literals).enumerate() {
+        let escaped = text.replace('"', "\\22");
+        data.push_str(&format!("(data (i32.const {at}) \"{escaped}\")\n"));
+        consts.push_str(&format!(
+            "(global $lit_{i} i32 (i32.const {at})) (global $len_{i} i32 (i32.const {}))\n",
+            text.len()
+        ));
+        at += text.len().div_ceil(16) * 16 + 16;
+    }
+    format!(
+        r#"(module
+          (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+          (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+          (memory (export "memory") 2)
+          (global $bump (mut i32) (i32.const 65536))
+          (global $turns (mut i32) (i32.const 0))
+          (func (export "block_alloc") (param $len i32) (result i32)
+            (local $p i32)
+            (local.set $p (global.get $bump))
+            (global.set $bump (i32.add (global.get $bump) (i32.add (local.get $len) (i32.const 8))))
+            (local.get $p))
+          {data}
+          {consts}
+          (func (export "manifest") (param $ret i32) (result i32)
+            (i32.store (local.get $ret) (global.get $lit_0))
+            (i32.store (i32.add (local.get $ret) (i32.const 4)) (global.get $len_0))
+            (i32.const 0))
+          {body})"#
+    )
+}
+
+/// `(drop (call $write <path literal i> <data literal j>))`.
+fn write_lit(path: usize, data: usize) -> String {
+    format!(
+        "(drop (call $write (global.get $lit_{path}) (global.get $len_{path}) \
+         (global.get $lit_{data}) (global.get $len_{data}) (i32.const 16)))"
+    )
+}
+
+/// `(drop (call $read <path literal i>))`.
+fn read_lit(path: usize) -> String {
+    format!("(drop (call $read (global.get $lit_{path}) (global.get $len_{path}) (i32.const 16)))")
+}
+
+const TURNS_MANIFEST: &str = r#"{"turn":{"unit":"turns"}}"#;
+
+/// A run-driven Block that arms an `iso/watches` watch and an `iso/timers`
+/// timer, and exits 0. Under `Simulation` both writes are refused
+/// `conflict` (its transcript says so).
+fn sim_runner() -> String {
+    literal_module(
+        "{}",
+        &[
+            "iso/watches",
+            r#"{"path":"iso/time/after/5","tag":"x"}"#,
+            "iso/timers",
+            r#"{"ms":5,"tag":"t"}"#,
+        ],
+        &format!(
+            r#"(func (export "run") (result i32) {} {} (i32.const 0))"#,
+            write_lit(1, 2),
+            write_lit(3, 4)
+        ),
+    )
+}
+
+/// A turn-driven Block admitted what simulation refuses a run-driven one:
+/// its first turn arms an `iso/timers` timer (30 ms) and an `iso/watches`
+/// watch on `iso/time/after/20`, and goes idle with no wake set. Each
+/// later turn drains its mailbox; the third reads `iso/time/monotonic`
+/// and finishes.
+fn sim_arms() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[
+            "iso/timers",
+            r#"{"ms":30,"tag":"t"}"#,
+            "iso/watches",
+            r#"{"path":"iso/time/after/20","tag":"w"}"#,
+            "iso/server/requests/pending",
+            "iso/time/monotonic",
+        ],
+        &format!(
+            r#"(func (export "turn") (param i64) (result i32)
+                 (global.set $bump (i32.const 65536))
+                 (if (i32.eqz (global.get $turns)) (then {} {}))
+                 (if (global.get $turns) (then {}))
+                 (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+                 (if (i32.eq (global.get $turns) (i32.const 3))
+                   (then {} (return (i32.const 2))))
+                 (i32.const 1))"#,
+            write_lit(1, 2),
+            write_lit(3, 4),
+            read_lit(5),
+            read_lit(6)
+        ),
+    )
+}
+
+/// A turn-driven Block whose one turn writes a wake set watching a path a
+/// peer Block serves (`services/peer/count`), and finishes. Under
+/// `Simulation` the write is refused `conflict`.
+fn sim_peer_waker() -> String {
+    literal_module(
+        TURNS_MANIFEST,
+        &[
+            "iso/turn/wake",
+            r#"{"watches":[{"path":"services/peer/count","tag":"p"}]}"#,
+        ],
+        &format!(
+            r#"(func (export "turn") (param i64) (result i32) {} (i32.const 2))"#,
+            write_lit(1, 2)
+        ),
+    )
+}
+
+/// One simulated run of `blocks` (name → wat and args, all started;
+/// `p` wired to `a` when present), recorded: every block's transcript
+/// lines by name, and the session log.
+async fn simulate(
+    seed: u64,
+    blocks: &[(&str, String, &[&str])],
+) -> (BTreeMap<String, Vec<Value>>, Vec<Value>) {
+    let (transcripts, provider) = shared_transcripts();
+    let session = memory_log();
     let dir = tempfile::tempdir().unwrap();
     let runtime = runtime_with(
-        config().with_determinism(Determinism::Simulation { seed: 1 }),
+        config()
+            .with_determinism(Determinism::Simulation { seed })
+            .with_transcripts(TranscriptMode::Record(provider))
+            .with_session_log(session.clone()),
         ScriptedStdio::interactive(),
     );
-    let cell = finish(instantiate(&runtime, dir.path(), &counter_wat(), &["100"])).await;
-    assert_eq!(cell.state(), BlockState::Failed);
-    let error = cell.last_error().unwrap_or_default();
-    assert!(error.contains("deterministic simulation"), "{error}");
+    let mut defs = serde_json::Map::new();
+    for (name, wat, args) in blocks {
+        std::fs::write(
+            dir.path().join(format!("{name}.wasm")),
+            wat::parse_str(wat).unwrap(),
+        )
+        .unwrap();
+        defs.insert(
+            name.to_string(),
+            serde_json::json!({"artifact": format!("{name}.wasm"), "args": args}),
+        );
+    }
+    let wiring: Vec<&str> = if defs.contains_key("p") {
+        vec!["p:/services/peer -> a"]
+    } else {
+        vec![]
+    };
+    let def = serde_json::json!({
+        "assembly": "sim",
+        "blocks": defs,
+        "public": blocks[0].0,
+        "wiring": wiring,
+    });
+    let def = AssemblyDef::from_str(&def.to_string()).unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), dir.path())
+        .unwrap();
+    for (name, _, _) in blocks {
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            assembly.cell(name).unwrap().wait_terminal(),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not finish"));
+    }
+    for (name, _, _) in blocks {
+        let cell = assembly.cell(name).unwrap();
+        assert_eq!(
+            cell.state(),
+            BlockState::Stopped,
+            "{name}: {:?}",
+            cell.last_error()
+        );
+    }
+    assembly.shutdown(Duration::from_secs(2)).await;
+    let logs: Vec<(String, HostStore)> = transcripts
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(key, log)| (key.clone(), log.clone()))
+        .collect();
+    let mut lines = BTreeMap::new();
+    for (key, log) in logs {
+        lines.insert(key, read_log(&log).await.unwrap());
+    }
+    (lines, read_log(&session).await.unwrap())
+}
+
+/// The recorded answer of `block`'s first operation `op` on `at`.
+fn answer_of(lines: &BTreeMap<String, Vec<Value>>, block: &str, op: &str, at: &str) -> Value {
+    lines[&format!("sim/{block}")]
+        .iter()
+        .find(|line| op_of(line) == op && field(line, "path") == Some(Value::from(at)))
+        .and_then(|line| field(line, "answer"))
+        .unwrap_or_else(|| panic!("{block} has no {op} {at}"))
+}
+
+/// Whether a recorded answer is a refusal of type `kind`.
+fn refused(answer: &Value, kind: &str) -> bool {
+    format!("{answer:?}").contains(&format!("\"{kind}\""))
+}
+
+/// The order in which the session log saw the blocks operate.
+fn schedule_of(session: &[Value]) -> Vec<String> {
+    session
+        .iter()
+        .filter_map(|entry| match field(entry, "block") {
+            Some(Value::String(block)) => Some(block),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Spec 16 test 4: two `turn-counter` Blocks under `Simulation { seed }`,
+/// idling on deadlines and a console watch, give identical transcripts and
+/// session logs for one seed, and different schedules for some pair among
+/// eight seeds. A run-driven Block in the same assembly is still refused
+/// `iso/watches` and `iso/timers` (`conflict`), a wake watch on a
+/// peer-served path is refused `conflict`, and a turn-driven Block is
+/// admitted both, fired in virtual time. (The live observation viewer the
+/// spec adds to this test is a later stage.)
+#[tokio::test(flavor = "multi_thread")]
+async fn simulation_admits_turn_wakes_deterministically() {
+    let blocks = |_: u64| -> Vec<(&str, String, &[&str])> {
+        vec![
+            ("a", counter_wat(), &["12000"][..]),
+            ("b", counter_wat(), &["11000", "5"][..]),
+            ("r", sim_runner(), &[][..]),
+            ("p", sim_peer_waker(), &[][..]),
+            ("w", sim_arms(), &[][..]),
+        ]
+    };
+    let (lines, session) = simulate(11, &blocks(11)).await;
+    let (again, session_again) = simulate(11, &blocks(11)).await;
+    assert_eq!(lines, again, "one seed, one set of transcripts");
+    assert_eq!(session, session_again, "one seed, one session log");
+
+    // The run-driven Block is still refused timers and watches.
+    assert!(refused(
+        &answer_of(&lines, "r", "write", "iso/watches"),
+        "conflict"
+    ));
+    assert!(refused(
+        &answer_of(&lines, "r", "write", "iso/timers"),
+        "conflict"
+    ));
+    // A wake watch on a peer's path is refused.
+    let peer = answer_of(&lines, "p", "write", "iso/turn/wake");
+    assert!(refused(&peer, "conflict"), "{peer:?}");
+
+    // The turn-driven Block is admitted both; the watch (20 ms) fires
+    // before the timer (30 ms), each a mailbox wake, and virtual time has
+    // passed the timer's instant when it finishes.
+    let w = &lines["sim/w"];
+    assert!(!refused(
+        &answer_of(&lines, "w", "write", "iso/timers"),
+        "conflict"
+    ));
+    assert!(!refused(
+        &answer_of(&lines, "w", "write", "iso/watches"),
+        "conflict"
+    ));
+    let drained: Vec<String> = w
+        .iter()
+        .filter(|line| field(line, "path") == Some(Value::from("iso/server/requests/pending")))
+        .map(|line| format!("{:?}", field(line, "answer")))
+        .collect();
+    assert_eq!(drained.len(), 2, "{drained:?}");
+    assert!(drained[0].contains("ready"), "{drained:?}");
+    assert!(drained[1].contains("timer"), "{drained:?}");
+    let now = w
+        .iter()
+        .find(|line| field(line, "path") == Some(Value::from("iso/time/monotonic")))
+        .and_then(|line| field(line, "answer/found/parsed"));
+    assert!(
+        matches!(now, Some(Value::Integer(ns)) if ns >= 30_000_000),
+        "{now:?}"
+    );
+    let woken: Vec<_> = operations(w)
+        .unwrap()
+        .filter(|(_, line)| op_of(line) == "turn")
+        .map(|(_, line)| field(&line, "woke/mailbox"))
+        .collect();
+    assert_eq!(
+        woken,
+        [None, Some(Value::Bool(true)), Some(Value::Bool(true))]
+    );
+
+    // Both counters ran to their limits through their idle phases, each
+    // woken by its deadline.
+    for (block, limit) in [("a", 12000), ("b", 11000)] {
+        let wokes: Vec<Value> = operations(&lines[&format!("sim/{block}")])
+            .unwrap()
+            .filter(|(_, line)| op_of(line) == "turn")
+            .filter_map(|(_, line)| field(&line, "woke"))
+            .filter(|woke| field(woke, "reason") == Some(Value::from("wake")))
+            .collect();
+        assert_eq!(wokes.len(), 2, "{block}: {wokes:?}");
+        assert!(wokes.iter().all(|woke| woken_by(woke) == Some("deadline")));
+        let turned = lines[&format!("sim/{block}")]
+            .iter()
+            .rev()
+            .find(|line| op_of(line) == "turned")
+            .cloned()
+            .unwrap();
+        assert_eq!(field(&turned, "stamp"), Some(Value::from(limit as u64)));
+    }
+
+    // Some pair among eight seeds schedules differently.
+    let mut schedules = std::collections::BTreeSet::new();
+    for seed in 0..8 {
+        schedules.insert(schedule_of(&simulate(seed, &blocks(seed)).await.1));
+    }
+    assert!(schedules.len() > 1, "eight seeds, one schedule");
+}
+
+/// Under `Simulation`, a run-driven Block is refused `iso/timers` and
+/// `iso/watches` (`conflict`) exactly as before turn-driven Blocks were
+/// admitted them (spec 09; spec 16, *Turns Under Determinism*).
+#[tokio::test(flavor = "multi_thread")]
+async fn simulation_still_refuses_a_run_driven_blocks_timers_and_watches() {
+    let (lines, _) = simulate(3, &[("r", sim_runner(), &[])]).await;
+    for at in ["iso/watches", "iso/timers"] {
+        let answer = answer_of(&lines, "r", "write", at);
+        assert!(refused(&answer, "conflict"), "{at}: {answer:?}");
+    }
+}
+
+/// Spec 16, *Turns Under Determinism*: under replay no wake is evaluated;
+/// a simulated turn-driven run replays from its transcript, every idle
+/// return followed at once by the next recorded turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_simulated_turn_driven_run_replays() {
+    let (transcripts, provider) = shared_transcripts();
+    let dir = tempfile::tempdir().unwrap();
+    let simulated = || config().with_determinism(Determinism::Simulation { seed: 5 });
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let recorded = finish(instantiate(
+        &runtime,
+        dir.path(),
+        &counter_wat(),
+        &["11000"],
+    ))
+    .await;
+    assert_eq!(
+        recorded.state(),
+        BlockState::Stopped,
+        "{:?}",
+        recorded.last_error()
+    );
+    let before = lines_of(&transcripts).await.len();
+    let runtime = runtime_with(
+        simulated().with_transcripts(TranscriptMode::Replay(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let started = std::time::Instant::now();
+    let replayed = finish(instantiate(
+        &runtime,
+        dir.path(),
+        &counter_wat(),
+        &["11000"],
+    ))
+    .await;
+    assert_eq!(
+        replayed.state(),
+        BlockState::Stopped,
+        "{:?}",
+        replayed.last_error()
+    );
+    assert_eq!(replayed.usage().counters["stamp"].value, 11000);
+    // Nothing was appended, and no wake was waited for.
+    assert_eq!(lines_of(&transcripts).await.len(), before);
+    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 // === Transcripts ===
