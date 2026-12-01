@@ -40,6 +40,43 @@ pub(crate) fn determinism_value(determinism: &crate::Determinism) -> structfs_co
     Value::Map(map)
 }
 
+/// Whether a checkpoint's captured `determinism` names `determinism`.
+///
+/// Compared by meaning, not by `Value` shape: a checkpoint that crossed
+/// Value JSON (an exported directory, the browser host) spells a seed as
+/// `Integer`, while [`determinism_value`] spells it `Unsigned`.
+pub(crate) fn same_determinism(
+    captured: Option<&structfs_core_store::Value>,
+    determinism: &crate::Determinism,
+) -> bool {
+    use structfs_core_store::Value;
+    let Some(Value::Map(captured)) = captured else {
+        return false;
+    };
+    let seed = match captured.get("seed") {
+        None => None,
+        Some(Value::Unsigned(seed)) => Some(*seed),
+        Some(Value::Integer(seed)) => match u64::try_from(*seed) {
+            Ok(seed) => Some(seed),
+            Err(_) => return false,
+        },
+        Some(_) => return false,
+    };
+    let mode = match captured.get("mode") {
+        Some(Value::String(mode)) => mode.as_str(),
+        _ => return false,
+    };
+    if captured.len() != 1 + usize::from(seed.is_some()) {
+        return false;
+    }
+    match (determinism, mode, seed) {
+        (crate::Determinism::Live, "live", None) => true,
+        (crate::Determinism::Seeded { seed: ours }, "seeded", Some(seed)) => *ours == seed,
+        (crate::Determinism::Simulation { seed: ours }, "simulation", Some(seed)) => *ours == seed,
+        _ => false,
+    }
+}
+
 /// Undoes a partial instantiation: every block created (registered, or
 /// started) anywhere in the tree being instantiated — nested assemblies
 /// included — is shut down and deregistered unless the instantiation
@@ -911,5 +948,44 @@ impl RuntimeInner {
             order.extend(prepared.cells.values().cloned());
         }
         order
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Determinism;
+    use structfs_core_store::Value;
+
+    fn spelled(mode: &str, seed: Option<Value>) -> Value {
+        let mut map = BTreeMap::from([("mode".to_string(), Value::from(mode))]);
+        if let Some(seed) = seed {
+            map.insert("seed".to_string(), seed);
+        }
+        Value::Map(map)
+    }
+
+    /// A checkpoint that crossed Value JSON spells its seed `Integer`; it
+    /// still names the seeded runtime it was taken under.
+    #[test]
+    fn a_seed_spelled_either_way_names_the_same_determinism() {
+        let seeded = Determinism::Seeded { seed: 7 };
+        for seed in [Value::Unsigned(7), Value::Integer(7)] {
+            let captured = spelled("seeded", Some(seed));
+            assert!(same_determinism(Some(&captured), &seeded));
+            let simulated = Determinism::Simulation { seed: 7 };
+            assert!(!same_determinism(Some(&captured), &simulated));
+        }
+        assert!(same_determinism(Some(&determinism_value(&seeded)), &seeded));
+        let other = spelled("seeded", Some(Value::Integer(8)));
+        assert!(!same_determinism(Some(&other), &seeded));
+        let negative = spelled("seeded", Some(Value::Integer(-7)));
+        assert!(!same_determinism(Some(&negative), &seeded));
+        let live = spelled("live", None);
+        assert!(same_determinism(Some(&live), &Determinism::Live));
+        assert!(!same_determinism(Some(&live), &seeded));
+        let extra = spelled("live", Some(Value::Integer(0)));
+        assert!(!same_determinism(Some(&extra), &Determinism::Live));
+        assert!(!same_determinism(None, &Determinism::Live));
     }
 }
