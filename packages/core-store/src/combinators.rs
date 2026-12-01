@@ -211,8 +211,12 @@ impl<S: Reader> Writer for ReadOnly<S> {
 ///   follow the copy-up rule instead (a delete that removes nothing there
 ///   records nothing).
 /// - Errors from the lower store propagate, `NoRoute` included. A raw
-///   record the layer must merge into or edit is `UnsupportedFormat`; one it
-///   does not touch passes through unchanged (its links are not inlined).
+///   record the layer must merge into or edit is `UnsupportedFormat`: the
+///   write that would first merge into it is refused (the first write
+///   beneath a lower map reads that map once to check), and a read that
+///   must merge into one (the lower store turned it raw later) fails. One
+///   the layer does not touch passes through unchanged (its links are not
+///   inlined).
 /// - If the lower store turns a node the layer merges into (a transparent
 ///   map) into something other than a map, the cascade shows the layer's
 ///   children there and nothing of the lower store beneath it.
@@ -1253,6 +1257,13 @@ impl<L: Reader> Cascade<L> {
             } else {
                 Err(not_a_key(component))
             };
+        }
+        // The layer is about to merge into the lower map at `bottom` for the
+        // first time; refuse a raw record there now (`UnsupportedFormat`),
+        // not on every read after. `kind_of` may have settled `Map` from its
+        // listing alone.
+        if let Some((bottom, Kind::Map)) = deepest {
+            parsed(self.lower.read(&to.slice(0, bottom))?)?;
         }
         Ok(land(to, value))
     }
@@ -2780,6 +2791,46 @@ mod tests {
             Some(Value::Array(vec![data, Value::from("edited")]))
         );
         crate::conformance::check_read_consistency(&mut cascade, &path!(""), 6);
+    }
+
+    /// A raw-record store that lists `doc`'s children without parsing it.
+    struct ListingRaw(crate::test_support::RawMapStore);
+
+    impl Reader for ListingRaw {
+        fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+            self.0.read(from)
+        }
+        fn read_children(&mut self, from: &Path) -> Result<Option<Vec<String>>, Error> {
+            if *from == path!("doc") {
+                return Ok(Some(vec!["title".into()]));
+            }
+            names_of_read(&mut self.0, from)
+        }
+    }
+
+    #[test]
+    fn cascade_refuses_a_write_beneath_raw_whatever_the_listing() {
+        let mut lower = crate::test_support::RawMapStore::new();
+        lower
+            .write(
+                &path!("doc"),
+                Record::raw(
+                    bytes::Bytes::from_static(br#"{"title":"t"}"#),
+                    crate::Format::JSON,
+                ),
+            )
+            .unwrap();
+        let mut cascade = Cascade::new(ListingRaw(lower));
+        for value in [Value::from(1i64), Value::Null] {
+            let wrote = cascade.write(&path!("doc/extra"), Record::parsed(value));
+            assert!(
+                matches!(wrote, Err(Error::UnsupportedFormat(_))),
+                "{wrote:?}"
+            );
+        }
+        assert!(cascade.layer().is_empty());
+        // `doc` is still readable, raw.
+        assert!(cascade.read(&path!("doc")).unwrap().unwrap().is_raw());
     }
 
     /// A lower store whose root lists `ref` as a link to `a/0`, which `ref`
