@@ -21,6 +21,7 @@ import {
   idOf,
   PARKED,
   readMeta,
+  unserved,
   type NetView,
   type Now,
 } from "./net-store.ts";
@@ -334,6 +335,8 @@ export class ResumeView implements NetView {
 
   now(path: string): Now {
     const parts = path === "" ? [] : path.split("/");
+    const refused = unserved(parts);
+    if (refused !== undefined) throw refused;
     const [first, second] = parts;
     if ((first === "tcp" || first === "udp") && second === "ready") {
       const lens = first;
@@ -384,6 +387,8 @@ export class ResumeView implements NetView {
   }
 
   wait(path: string, signal?: AbortSignal): Promise<StoreValue | undefined> {
+    const refused = unserved(path === "" ? [] : path.split("/"));
+    if (refused !== undefined) return Promise.reject(refused);
     const parts = path.split("/");
     const [first, second, third] = parts;
     const lensWait = (first === "tcp" || first === "udp") && second === "ready" && third === "wait" && parts.length === 3;

@@ -1108,9 +1108,12 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            read(&mut web, &format!("{sock}/recv/from")).await,
-            None,
+        assert!(
+            matches!(
+                web.read_detached(&Path::parse(&format!("{sock}/recv/from")).unwrap())
+                    .await,
+                Err(Error::InvalidArgument { .. })
+            ),
             "recv is consumed whole, not navigated"
         );
         // Unknown destinations drop.

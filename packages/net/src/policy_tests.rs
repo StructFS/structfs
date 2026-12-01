@@ -935,14 +935,22 @@ async fn held_connections_read_and_write_like_any() {
         .await
         .is_some());
     // Only the declared readiness paths park or answer, as on the Engine:
-    // anything else beneath `ready` reads absent at once.
+    // anything else beneath `ready` is refused at once.
     for handle in [&pending, &failed] {
         for path in ["ready", "ready/bogus", "ready/read/x"] {
             let at = format!("{handle}/{path}");
-            let got =
-                tokio::time::timeout(std::time::Duration::from_secs(5), read(&mut guest, &at))
-                    .await;
-            assert_eq!(got.expect("does not park"), None, "{at}");
+            let got = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                read_value(&mut guest, &Path::parse(&at).unwrap()),
+            )
+            .await;
+            assert!(
+                matches!(
+                    got.expect("does not park"),
+                    Err(Error::InvalidArgument { .. })
+                ),
+                "{at}"
+            );
         }
     }
     for (path, value, expect) in [

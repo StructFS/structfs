@@ -57,6 +57,21 @@ for a free port (in-process networks count ephemeral ports up from
 49152); `connect` and `send` to port 0 are `invalid_argument`. A `local` is absent until a connect
 completes, and `reason` appears only on a `failed` connection.
 
+**Absent only where served.** Absent ("nothing yet") is an answer only on
+a path the table serves. A read of any other path is `invalid_argument`
+on every provider: a path below the root, `tcp`, `udp`, a handle
+collection or a connection's `options` that no template shapes
+(`tcp/wait`, `tcp/conns/3/options/ttl`), one beneath a parking or
+consuming path (`tcp/ready/wait/100`, `tcp/listeners/3/accept/x`), and
+one that starts a template without completing it (`tcp/conns/3/rx`,
+`tcp/conns/3/ready`). Beneath any other node a read navigates the node's
+value (`tcp/conns/3/state`, `tcp/ready/conns/3`), absent where the value
+has nothing, and an id fills `{id}` whatever its spelling (a
+non-canonical one names nothing). So a Block that waits on a path the
+profile does not have learns so at once, instead of reading "nothing
+ready" forever. `meta` says which paths park before a Block waits on
+one (*Descriptors*, below).
+
 A connection is a **consuming byte stream** (`docs/patterns/duplex-stream.md`),
 not a seekable one (`docs/patterns/bytestream.md`): `rx/{max}` takes
 bytes away, and there is no offset. It differs from the parking
@@ -77,16 +92,22 @@ handle's node is the connection's state, and Null closes gracefully.
 - **One wait for all.** `tcp/ready` and `udp/ready` are the aggregate
   readiness lenses, the profile's `epoll_wait`: one read, never parking,
   lists every handle with something to do, its entry inline — a
-  connection whose `interest` is met (`read`: bytes, EOF, a reset or a
-  failure; `write`: room or a closed transmit, a reset or a failure;
-  `both`: either; `none`: never — as its `ready/{read,write,both}` would
-  answer now), a listener with an accept pending, a socket with a
+  connection whose `interest` is met (`read`: bytes, an EOF not yet
+  read, a reset or a failure; `write`: room or a closed transmit, a
+  reset or a failure; `both`: either; `none`: never — as its
+  `ready/{read,write,both}` would answer now, but for an EOF the Block
+  has read), a listener with an accept pending, a socket with a
   datagram, and every handle a seek left `reset` or `lost`. UDP write
   readiness stays per socket. `*/ready/wait` parks until the lens lists
   something, so one watch serves a whole server. The lenses are
   level-triggered: a handle stays listed until it has nothing to do, so
   a Block that cannot act on one (an echo with no room to send what it
-  read) writes its `interest` — `epoll_ctl` as a write. An accepted
+  read) writes its `interest` — `epoll_ctl` as a write. An EOF is
+  something to do once: after an `rx` answered it (empty), the
+  connection is no longer listed for reading — its write side still
+  counts, per its `interest` — so a Block that read EOF and waits on
+  `tcp/ready/wait` parks rather than returning at once. Its own
+  `ready/read` still answers at EOF. An accepted
   connection's interest starts `read`; a connecting one's is `write`
   until it is first used once open (`rx`, `tx`, `shutdown` — a use while
   it still connects leaves it `write`), then `read`, unless the Block set
@@ -210,7 +231,7 @@ handle's node is the connection's state, and Null closes gracefully.
 
 | Error | When |
 |---|---|
-| `invalid_argument` | a malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; an oversized datagram |
+| `invalid_argument` | a malformed address, request, option key or value; a zero or non-canonical read size; port 0 for `connect` or `send`; an oversized datagram; a read of a path outside the profile |
 | `conflict` | port taken; write after close or shutdown; I/O on a failed or reset connection, or on a lost handle; overwriting a live handle |
 | `forbidden` (`PermissionDenied`) | refused by policy (no handle is opened); writing a read-only path |
 | `resource_limit` | a handle, connecting, accepted, lookup or buffer budget is exhausted |
@@ -233,6 +254,12 @@ template matches has that descriptor, so a runtime caches one per
 template rather than one per id. A path beneath a described node that no
 template covers reads inside the node's descriptor
 (`meta/tcp/conns/3/readable`).
+
+Every provider and combinator describes every template of the profile,
+each as the profile does: `meta` is the same on all of them. It is how a
+client checks a path before it waits on it — whether it parks
+(`blocking`), takes something away (`consuming`), and what it records as
+(`class`); a path `meta` does not describe is not served (above).
 
 - `blocking`: exactly the per-handle `ready` paths,
   `resolve/{name}/ready`, `tcp/ready/wait` and `udp/ready/wait` (the
@@ -379,7 +406,9 @@ lookup however it starts: a `resolve/{name}` read, its `ready` (and so a
 watch armed on it), a connect or a datagram to a name.
 
 A conformance suite (`structfs_net::conformance::check_network`)
-certifies any provider: store conventions and read consistency, `policy`
+certifies any provider: store conventions and read consistency,
+self-description (`meta` describes every template as the profile does,
+and a read outside the profile is `invalid_argument`), `policy`
 (read-only, a non-blocking `input`), nothing parking outside readiness
 and a connect answering at once, the aggregate lenses and interest, the
 connect state machine, EOF and half-close, the error taxonomy, budgets,

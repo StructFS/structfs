@@ -36,6 +36,41 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+#### net: a read EOF leaves the readiness lens
+
+- **A connection whose EOF the guest has read is no longer listed for
+  reading by `tcp/ready`.** The level-triggered lens listed a connection
+  for as long as it had something to read, its EOF included, so after a
+  guest read EOF every `tcp/ready/wait` returned at once until it wrote
+  `interest: "none"` — a busy loop by default. Now, once an `rx` answers
+  EOF (empty), the read side lists nothing more; the write side still
+  counts per the `interest`, writing `interest` works as before, and the
+  connection's own `ready/read` still answers at EOF. Every provider (and
+  the browser host's port) follows; `conformance::check_network`
+  certifies that a guest that read EOF and waits on `tcp/ready/wait`
+  parks. Spec 15 and the parity fixtures are updated.
+
+#### net: reads outside the profile are refused
+
+- **Breaking — a read of a path the `structfs.network` profile does not
+  serve is `InvalidArgument`, not absent**, on every provider
+  (`MemoryNetwork`, `Switch` endpoints, `Edge`, `Policy`, `Union`,
+  `Resume`) and the browser host's ports. A guest that read
+  `tcp/ready/wait/{ms}` (not a template) got absent from every provider,
+  read it as "nothing ready", and spun. Refused now: a path below the
+  root, `tcp`, `udp`, a handle collection or a connection's `options`
+  that no template shapes; anything beneath a parking or consuming path
+  (`tcp/ready/wait/100`, `tcp/listeners/3/accept/x`,
+  `udp/sockets/3/recv/from`); and a path that starts a template without
+  completing it (`tcp/conns/3/rx`, `tcp/conns/3/ready`). Absent stays the
+  answer on served paths, beneath any other node (`tcp/ready/conns/9`,
+  `tcp/conns/3/nope`) and for unknown or non-canonical ids.
+  `structfs_net::unserved` is the rule. `conformance::check_network` now
+  certifies self-description too (`check_self_description`): `meta`
+  describes every template of `TEMPLATES` exactly as the profile does, by
+  key and by concrete path, and reads outside the profile are refused.
+  Spec 15 states the rule and points clients to `meta` before they wait.
+
 #### core-store
 
 - **Breaking — `Cascade` is an overlay mount.** `Cascade<A, B>` (a writable

@@ -1233,6 +1233,84 @@ pub fn template_of(path: &Path) -> Option<&'static Template> {
     TEMPLATES.iter().find(|t| t.matches(&parts))
 }
 
+/// The nodes whose children are exactly the templates beneath them (the
+/// root is one too): a path below one that no template shapes is not a
+/// path of the profile. Below every other node a path reads inside the
+/// node's value (`tcp/ready/conns/3`, `tcp/conns/3/state`).
+const CLOSED: [&str; 6] = [
+    "tcp",
+    "udp",
+    "tcp/listeners",
+    "tcp/conns",
+    "udp/sockets",
+    "tcp/conns/{id}/options",
+];
+
+/// Whether a component has the shape of a template component: any
+/// component fills `{id}`, `{max}` and `{name}` (a non-canonical id names
+/// nothing, and a bad read size is refused by the read itself), an option
+/// name fills `{key}`.
+fn shapes(template: &str, part: &str) -> bool {
+    match template {
+        "{id}" | "{max}" | "{name}" => true,
+        "{key}" => OPTIONS.iter().any(|(key, _)| *key == part),
+        literal => literal == part,
+    }
+}
+
+/// Whether `parts` are a whole template's shape (`whole`), or a prefix of
+/// one.
+fn shaped(template: &Template, parts: &[&str], whole: bool) -> bool {
+    let components: Vec<&str> = template.path.split('/').collect();
+    let fits = if whole {
+        components.len() == parts.len()
+    } else {
+        components.len() > parts.len()
+    };
+    fits && components.iter().zip(parts).all(|(t, p)| shapes(t, p))
+}
+
+/// Refuse a read of a path the profile does not serve: `None` when it is
+/// one, the `InvalidArgument` to answer when it is not.
+///
+/// A path is served when a template has its shape, or when it lies inside
+/// a described node's value: beneath the deepest template above it, which
+/// must be neither a parking nor a consuming path (those are leaves), nor
+/// a node whose children are only templates (the root, `tcp`, `udp`, the
+/// handle collections, a connection's `options`), and must not start into
+/// a template it does not complete (`tcp/conns/3/rx`, `tcp/conns/3/ready`).
+/// So `tcp/ready/wait/100` and `tcp/wait` are refused rather than read as
+/// absent — an absent answer there would read as "nothing yet" forever —
+/// while absent stays the answer on a served path. A client checks a path
+/// against `meta` before it waits on it.
+pub fn unserved(path: &Path) -> Option<Error> {
+    let parts: Vec<&str> = path.iter().collect();
+    if parts.is_empty() || TEMPLATES.iter().any(|t| shaped(t, &parts, true)) {
+        return None;
+    }
+    let refuse = || {
+        Some(Error::invalid_argument(format!(
+            "'{path}' is not a path of structfs.network (meta describes every path)"
+        )))
+    };
+    for k in (0..parts.len()).rev() {
+        let above = &parts[..k];
+        let template = TEMPLATES.iter().find(|t| shaped(t, above, true));
+        if k > 0 && template.is_none() {
+            continue;
+        }
+        let Some(template) = template else {
+            // Beneath the root, every child is a template.
+            return refuse();
+        };
+        let leaf = template.blocking || template.consuming;
+        let closed = CLOSED.contains(&template.path);
+        let starts_one = TEMPLATES.iter().any(|t| shaped(t, &parts[..=k], false));
+        return (leaf || closed || starts_one).then(refuse).flatten();
+    }
+    refuse()
+}
+
 /// The template for an exact template path (`tcp/conns/{id}`).
 fn template_named(name: &str) -> Option<&'static Template> {
     TEMPLATES.iter().find(|t| t.path == name)
@@ -1295,7 +1373,8 @@ pub(crate) fn docs() -> Value {
             "InvalidArgument",
             Value::from(
                 "malformed address, request, option key or value; a zero or non-canonical \
-                 read size; port 0 for connect or send; an oversized datagram",
+                 read size; port 0 for connect or send; an oversized datagram; a read of a \
+                 path outside the profile (meta describes every path)",
             ),
         ),
         (
@@ -1409,9 +1488,9 @@ pub(crate) fn udp() -> Value {
 }
 
 /// Serve the paths every provider serves the same way: the root, `tcp`,
-/// `udp`, the action schemas, `docs`, `meta`, and absence for every path
-/// outside the profile. `None` for the provider's own paths: `interfaces`,
-/// `resolve` and the three handle collections.
+/// `udp`, the action schemas, `docs` and `meta`. `None` for the provider's
+/// own paths: `interfaces`, `resolve` and the three handle collections.
+/// A path outside the profile is refused before this ([`unserved`]).
 pub(crate) fn read_static(path: &Path) -> Option<Option<Value>> {
     let parts: Vec<&str> = path.iter().collect();
     let rest = |n: usize| path.slice(n, path.len());
@@ -1874,6 +1953,60 @@ mod tests {
             "resolve/blocking",
         ] {
             assert!(template_of(&Path::parse(none).unwrap()).is_none(), "{none}");
+        }
+    }
+
+    #[test]
+    fn reads_outside_the_profile_are_refused_and_served_paths_are_not() {
+        for served in [
+            "",
+            "tcp",
+            "tcp/ready/wait",
+            "tcp/ready/conns/3/readable",
+            "tcp/ready/nope",
+            "tcp/conns/03",
+            "tcp/conns/x",
+            "tcp/conns/3/state",
+            "tcp/conns/3/rx/x",
+            "tcp/conns/3/options/nodelay",
+            "tcp/listen/accepts/port",
+            "resolve/blocking",
+            "resolve/web/addrs/0",
+            "interfaces/eth0/mtu",
+            "meta/tcp/conns/3/ready/read",
+            "meta/nope",
+            "docs/nope",
+            "policy/links/x",
+        ] {
+            assert!(
+                unserved(&Path::parse(served).unwrap()).is_none(),
+                "{served}"
+            );
+        }
+        for outside in [
+            "nope",
+            "tcp/nope",
+            "tcp/wait",
+            "udp/nope",
+            "tcp/ready/wait/100",
+            "udp/ready/wait/x",
+            "resolve/web/ready/x",
+            "tcp/conns/3/rx",
+            "tcp/conns/3/rx/1/x",
+            "tcp/conns/3/ready",
+            "tcp/conns/3/ready/sideways",
+            "tcp/conns/3/options/ttl",
+            "tcp/listeners/3/accept/x",
+            "udp/sockets/3/recv/from",
+            "udp/sockets/3/ready/both",
+        ] {
+            assert!(
+                matches!(
+                    unserved(&Path::parse(outside).unwrap()),
+                    Some(Error::InvalidArgument { .. })
+                ),
+                "{outside}"
+            );
         }
     }
 

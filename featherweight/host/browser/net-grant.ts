@@ -56,6 +56,7 @@ import {
   parseEndpoint,
   parseIp,
   Switch,
+  unserved,
   type Duplex,
   type Limits,
   type NetView,
@@ -209,6 +210,8 @@ export class GrantedView implements NetView {
 
   now(path: string): Now {
     const parts = path === "" ? [] : path.split("/");
+    const refused = unserved(parts);
+    if (refused !== undefined) throw refused;
     if (parts[0] === "policy") return { value: getPath(this.policy(), parts.slice(1)) };
     if (parts[0] === "resolve" && parts.length >= 2) {
       const name = keyOf(parts[1] ?? "");

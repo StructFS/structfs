@@ -522,7 +522,7 @@ export const DOCS: Record<string, unknown> = {
   "description": "TCP and UDP as paths. Writes to listen, connect and bind return handle paths; nothing parks except ready paths, so a single-threaded caller multiplexes by parking on (or watching) ready and then reading without parking. tcp/ready and udp/ready list every handle with something to do, so one park on (or watch of) tcp/ready/wait or udp/ready/wait serves them all.",
   "errors": {
     "Conflict": "port taken; write after close or shutdown; I/O on a failed or reset connection, or a lost handle; overwriting a live handle",
-    "InvalidArgument": "malformed address, request, option key or value; a zero or non-canonical read size; port 0 for connect or send; an oversized datagram",
+    "InvalidArgument": "malformed address, request, option key or value; a zero or non-canonical read size; port 0 for connect or send; an oversized datagram; a read of a path outside the profile (meta describes every path)",
     "NotFound": "a write below an unknown handle, or outside the profile",
     "Overloaded": "full buffer: tx larger than room (or while connecting), send would block",
     "PermissionDenied": "refused by policy; writing a read-only path",

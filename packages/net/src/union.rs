@@ -11,8 +11,8 @@ use structfs_core_store::{
 use crate::observe::{sum_into, Observation, Observe, WeakObservation};
 use crate::schema::{
     action_read, count, handle_of, is_local_host, merge_policy, pending_of, policy_write,
-    read_static, ready_is_empty, ready_value, BindRequest, ConnectRequest, Endpoint, Kind, Lens,
-    ListenRequest, Ready, SendRequest,
+    read_static, ready_is_empty, ready_value, unserved, BindRequest, ConnectRequest, Endpoint,
+    Kind, Lens, ListenRequest, Ready, SendRequest,
 };
 use crate::util::{Held, Pinned};
 use structfs_service::handles::Gate;
@@ -505,6 +505,9 @@ where
     }
 
     async fn read(self, path: Path) -> Result<Option<Value>, Error> {
+        if let Some(refused) = unserved(&path) {
+            return Err(refused);
+        }
         if let Some(value) = read_static(&path) {
             return Ok(value);
         }
@@ -1548,7 +1551,10 @@ mod tests {
         );
         assert!(read(&mut union, "interfaces/eth0").await.is_some());
         assert!(read(&mut union, "interfaces/lo").await.is_some());
-        assert!(read(&mut union, "nowhere").await.is_none());
+        assert!(matches!(
+            read_value(&mut union, &Path::parse("nowhere").unwrap()).await,
+            Err(Error::InvalidArgument { .. })
+        ));
         assert!(matches!(
             write(&mut union, "interfaces", Value::Null).await,
             Err(Error::PermissionDenied { .. })
