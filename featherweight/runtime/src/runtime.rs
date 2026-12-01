@@ -22,7 +22,7 @@ use crate::metering::Metering;
 use crate::namespace::HostStore;
 use crate::native::NativeBlockFactory;
 use crate::session::SessionLog;
-use crate::spawn::{ProcStore, SpawnProtocol};
+use crate::spawn::SpawnProtocol;
 use crate::transcript::TranscriptMode;
 use crate::turnstile::Turnstile;
 
@@ -312,15 +312,17 @@ impl Runtime {
     }
 
     /// The runtime's management surface, as a store (spec 08: the
-    /// management API is StructFS).
+    /// management API is StructFS; spec 16, *The Management Store*).
     ///
-    /// Writing an assembly definition (as a Value) instantiates it and
-    /// returns `outstanding/{id}`; reading the handle returns status;
-    /// reading `outstanding/{id}/wait` parks until terminal; a Null write
-    /// shuts the assembly down. This is the same protocol blocks with the
-    /// `spawn` grant see at `iso/proc`.
-    pub fn management_store(&self, base_dir: &std::path::Path) -> ProcStore {
-        SpawnProtocol::store(
+    /// Its `instances` collection is the protocol blocks with the `spawn`
+    /// grant see at `iso/proc`: writing an assembly definition (as a Value)
+    /// to `instances` instantiates it and returns
+    /// `instances/outstanding/{id}`; reading the handle returns status;
+    /// reading `…/wait` parks until terminal; a Null write shuts the
+    /// assembly down. Each handle also serves the instance's holds and
+    /// turns: `paused`, and `blocks/<b>/{turn, step}`.
+    pub fn management_store(&self, base_dir: &std::path::Path) -> crate::ManagementStore {
+        crate::ManagementStore::new(SpawnProtocol::store(
             Arc::downgrade(&self.inner),
             base_dir.to_path_buf(),
             self.inner.ctx.handle.clone(),
@@ -330,6 +332,6 @@ impl Runtime {
             // The host owns these handles: no assembly's shutdown covers
             // them — release (or shut down) each one.
             None,
-        )
+        ))
     }
 }

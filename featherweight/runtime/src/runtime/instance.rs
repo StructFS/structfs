@@ -23,6 +23,9 @@ pub struct AssemblyInstance {
     /// Assemblies this assembly's blocks spawned through `iso/proc`, so
     /// one shutdown deadline covers them too.
     pub(super) spawned: SpawnedChildren,
+    /// The holds on the instance this assembly belongs to (spec 16): its
+    /// own, or its top-level assembly's when it is nested.
+    pub(crate) holds: Arc<crate::hold::Holds>,
 }
 
 /// The assemblies an assembly's blocks spawned, held weakly: a released

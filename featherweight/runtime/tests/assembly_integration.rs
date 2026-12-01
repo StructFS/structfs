@@ -914,10 +914,10 @@ async fn management_store_runs_assemblies() {
     }))
     .unwrap();
     let handle = mgmt
-        .write_detached(&path!(""), Record::parsed(def))
+        .write_detached(&path!("instances"), Record::parsed(def))
         .await
         .unwrap();
-    assert_eq!(handle.to_string(), "outstanding/0");
+    assert_eq!(handle.to_string(), "instances/outstanding/0");
 
     // Status read: the assembly is starting or already running (the
     // Running transition happens on the driver thread).
@@ -1130,7 +1130,7 @@ async fn management_handles_route_to_the_child_store() {
     }))
     .unwrap();
     let handle = mgmt
-        .write_detached(&path!(""), Record::parsed(request))
+        .write_detached(&path!("instances"), Record::parsed(request))
         .await
         .unwrap();
 
@@ -1447,7 +1447,7 @@ async fn management_surface_rejects_bad_definitions() {
     let mut mgmt = runtime.management_store(&base_dir());
     // Not an assembly definition at all.
     let err = mgmt
-        .write_detached(&path!(""), Record::parsed(Value::from("nonsense")))
+        .write_detached(&path!("instances"), Record::parsed(Value::from("nonsense")))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::InvalidArgument { .. }), "{err}");
@@ -1457,7 +1457,7 @@ async fn management_surface_rejects_bad_definitions() {
     }))
     .unwrap();
     let err = mgmt
-        .write_detached(&path!(""), Record::parsed(unknown))
+        .write_detached(&path!("instances"), Record::parsed(unknown))
         .await
         .unwrap_err();
     assert!(
@@ -1480,7 +1480,7 @@ async fn management_surface_rejects_grants() {
     }))
     .unwrap();
     let err = mgmt
-        .write_detached(&path!(""), Record::parsed(request))
+        .write_detached(&path!("instances"), Record::parsed(request))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::PermissionDenied { .. }));

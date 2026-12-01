@@ -146,6 +146,8 @@ now see one replace the other; give them distinct names.
 | A path beneath an `iso/` section the runtime does not serve (`iso/net/events`) read as absent | `NoRoute` (`no_route`, status -1) for reads, writes and watches |
 | A path inside a fixed-shape `iso/` section that its `meta` templates do not spell (`iso/console/stderr`, `iso/time/never`) read as absent (a write was `PermissionDenied`) | `NoRoute` for reads, writes and watches; `env`, `timers`, `watches` and a granted `proc` still answer absent for a name they do not hold |
 | A read or watch of `iso/proc` without the `proc` grant was absent | `PermissionDenied`, as its writes already were |
+| `Runtime::management_store` answered a `ProcStore`: write a definition to its root, handles at `outstanding/{id}` | A `ManagementStore` (spec 16): write the definition to `instances`; handles at `instances/outstanding/{id}` (the root lists `instances` and `meta`) |
+| A turn-driven Block that returned `3` (stopped) waited for its shutdown | It takes its stop hold, which holds its whole instance; `write <inst>/blocks/<b>/turn {"resume": true}` (or shutdown) releases it |
 
 Guests that built grants or tokens by hand check their shape and spelling;
 anything parsing a block's stdout for the `Debug` form reads JSON instead.

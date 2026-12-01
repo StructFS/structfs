@@ -63,6 +63,8 @@ struct Prepared {
     eager: Vec<Arc<BlockCell>>,
     provider_owner: structfs_service::Owner,
     spawned: super::SpawnedChildren,
+    /// The instance's holds, shared by every level of the tree.
+    holds: Arc<crate::hold::Holds>,
 }
 
 impl Prepared {
@@ -81,6 +83,7 @@ impl Prepared {
                 .map(|(_, child)| child.into_instance(ctx))
                 .collect(),
             spawned: self.spawned,
+            holds: self.holds,
         })
     }
 }
@@ -335,7 +338,11 @@ impl RuntimeInner {
             claims: Vec::new(),
             armed: true,
         };
-        let mut prepared = self.prepare(def.clone(), base_dir, scope, &mut rollback)?;
+        // One instance, one set of holds (spec 16): nested assemblies share
+        // it; an assembly a block spawns is instantiated here as an
+        // instance of its own.
+        let holds = crate::hold::Holds::new();
+        let mut prepared = self.prepare(def.clone(), base_dir, scope, &holds, &mut rollback)?;
         self.check_seek_target(scope)?;
         self.register(&mut prepared, &imports, base_dir)?;
         self.start(&prepared)?;
@@ -414,6 +421,7 @@ impl RuntimeInner {
         def: AssemblyDef,
         base_dir: &std::path::Path,
         scope: &str,
+        holds: &Arc<crate::hold::Holds>,
         rollback: &mut Rollback,
     ) -> Result<Prepared> {
         // A definition built or edited in code skips the parser's checks;
@@ -460,7 +468,7 @@ impl RuntimeInner {
                 // definition's name: two nestings of one definition must
                 // not share transcript identities.
                 let child_scope = format!("{scope}/{name}");
-                let child = self.prepare(child_def, base_dir, &child_scope, rollback)?;
+                let child = self.prepare(child_def, base_dir, &child_scope, holds, rollback)?;
                 cells.insert(name.clone(), child.public.clone());
                 children.push((name.clone(), child));
                 continue;
@@ -476,6 +484,13 @@ impl RuntimeInner {
                 cell.attach_simulation(&key, turnstile.clone());
             }
             let cell = Arc::new(cell);
+            // A native block, or a module without `turn`, is run-driven.
+            let unit = match &driver {
+                Driver::Wasm(driver, _) => driver.turn_unit(),
+                Driver::Native(_) => None,
+            };
+            holds.register(&key, unit, &cell);
+            cell.attach_holds(holds.clone(), key.clone());
             rollback.cells.push(cell.clone());
             cells.insert(name.clone(), cell);
             keys.insert(name.clone(), key);
@@ -496,6 +511,7 @@ impl RuntimeInner {
             eager: Vec::new(),
             provider_owner,
             spawned: Arc::default(),
+            holds: holds.clone(),
         })
     }
 

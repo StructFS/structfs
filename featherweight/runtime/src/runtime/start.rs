@@ -488,6 +488,11 @@ impl Drop for RunGuard {
         // stopped server frees its published host ports at once, not when
         // the assembly is dropped).
         self.block.wiring.stopped();
+        // Its run is over: a step queued for it, or its stop hold, goes
+        // with it (spec 16, *Holds*).
+        if let Some((holds, key)) = self.block.cell.holds() {
+            holds.ended(key);
+        }
         finalize(&self.block, outcome);
     }
 }

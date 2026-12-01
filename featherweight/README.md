@@ -257,8 +257,10 @@ the REPL's network mount serves the same at `observe`.
   property), whose imports the parent binds with wires on the nesting
   block (`svc:/logger -> $logger` or `-> sibling`)
 - **Management as a store**: `Runtime::management_store()` deploys,
-  observes, and shuts down assemblies through the same spawn protocol —
-  no separate management API
+  observes, and shuts down assemblies through the same spawn protocol (its
+  `instances` collection), and holds and steps turn-driven instances
+  (`instances/outstanding/{id}/paused`, `…/blocks/<b>/{turn, step}`,
+  spec 16) — no separate management API
 - **Capability discipline**: unwired paths are denied (reads and writes
   alike); filesystem/network access is granted by wiring, never ambient
 - **The network** (`structfs-net`, spec 15): `$net` as an instanced

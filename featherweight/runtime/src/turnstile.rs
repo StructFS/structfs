@@ -104,6 +104,9 @@ where
     T: Send + 'static,
 {
     let key = current_block();
+    // A turn's identity travels too (spec 16, *Holds*: a hold-taking write
+    // from inside the instance answers at once).
+    let caller = crate::hold::carry();
     tokio::task::spawn_blocking(move || {
         struct Clear;
         impl Drop for Clear {
@@ -113,6 +116,7 @@ where
         }
         set_current_block(key);
         let _clear = Clear;
+        let _caller = caller.install();
         work()
     })
     .await

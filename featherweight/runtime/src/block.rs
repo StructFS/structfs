@@ -10,9 +10,9 @@
 //! The mailbox (requests, signals, timers, watches, response correlation) lives in
 //! `mailbox`; the embedder-facing view in `view`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use structfs_core_store::Value;
@@ -149,6 +149,11 @@ struct CellState {
     /// Simulation only: which block parked awaiting each token, so the
     /// response can make it runnable during the responder's turn.
     callers: BTreeMap<u64, String>,
+    /// Requests made by a turn of this cell's own instance (spec 16,
+    /// *Holds*): while the instance is held, each is owed one serve turn.
+    inside: BTreeSet<u64>,
+    /// Inside Requests already given their serve turn.
+    served: BTreeSet<u64>,
     shutdown: ShutdownFlags,
     interface: Option<Value>,
     last_error: Option<String>,
@@ -185,6 +190,9 @@ pub(crate) struct BlockCell {
     /// wakes report to, under the cell's stable key. `None` outside
     /// simulation.
     sim: Option<(String, Arc<crate::turnstile::Turnstile>)>,
+    /// The holds on this cell's instance, and its transcript key there
+    /// (spec 16, *Holds*). Set once, when the block is registered.
+    holds: OnceLock<(Arc<crate::hold::Holds>, String)>,
 }
 
 /// Admission ceiling for a cell's outbound event queue.
@@ -217,11 +225,14 @@ impl BlockCell {
                 last_error: None,
                 last_failure: None,
                 callers: BTreeMap::new(),
+                inside: BTreeSet::new(),
+                served: BTreeSet::new(),
             }),
             gate: Gate::new(),
             next_token: AtomicU64::new(0),
             started_at: Instant::now(),
             sim: None,
+            holds: OnceLock::new(),
         }
     }
 
@@ -261,6 +272,34 @@ impl BlockCell {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Join this cell to its instance's holds, under its transcript key.
+    pub(crate) fn attach_holds(&self, holds: Arc<crate::hold::Holds>, key: String) {
+        let _ = self.holds.set((holds, key));
+    }
+
+    /// The holds on this cell's instance, and its key there.
+    pub(crate) fn holds(&self) -> Option<&(Arc<crate::hold::Holds>, String)> {
+        self.holds.get()
+    }
+
+    /// Wake whoever waits on this cell's gate to re-check (a hold changed).
+    pub(crate) fn notify_gate(&self) {
+        self.gate.notify();
+    }
+
+    /// Park until `check` answers, re-checked whenever the cell (its
+    /// mailbox, state, shutdown) or its instance's holds change. Immediate
+    /// shutdown ends the wait `cancelled`.
+    pub(crate) async fn wait_gate<T>(
+        &self,
+        check: impl FnMut() -> Option<T>,
+    ) -> Result<T, structfs_core_store::Error> {
+        self.gate
+            .wait_until_cancellable(&self.cancel, check)
+            .await
+            .map_err(|c| c.into_error("block shutdown (immediate)"))
+    }
+
     // === Lifecycle ===
 
     /// Current lifecycle state.
@@ -281,6 +320,8 @@ impl BlockCell {
                     cancel.cancel();
                 }
                 cell.queue.clear();
+                cell.inside.clear();
+                cell.served.clear();
                 std::mem::take(&mut cell.callers)
             } else {
                 BTreeMap::new()
@@ -354,9 +395,14 @@ impl BlockCell {
         self.lock().last_failure.clone()
     }
 
-    /// Nanoseconds since the cell was created (the block's monotonic clock).
+    /// Nanoseconds since the cell was created (the block's monotonic
+    /// clock), less the time its instance stood still while held (spec
+    /// 16, *Time stands still while held*).
     pub(crate) fn monotonic_nanos(&self) -> i64 {
-        self.started_at.elapsed().as_nanos() as i64
+        let held = self
+            .holds()
+            .map_or(std::time::Duration::ZERO, |(holds, _)| holds.stopped_for());
+        self.started_at.elapsed().saturating_sub(held).as_nanos() as i64
     }
 
     // === Shutdown ===

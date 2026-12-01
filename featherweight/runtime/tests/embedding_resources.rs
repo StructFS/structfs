@@ -147,7 +147,7 @@ fn a_spawn_that_compiles_does_not_stall_other_tasks() {
             started.elapsed()
         });
         let handle = store
-            .write_detached(&path!(""), Record::parsed(def))
+            .write_detached(&path!("instances"), Record::parsed(def))
             .await
             .unwrap();
         let spawned_after = started.elapsed();

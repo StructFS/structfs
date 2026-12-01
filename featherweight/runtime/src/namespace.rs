@@ -778,11 +778,20 @@ impl Namespace {
         self.iso
             .fast_forward(profile.entropy_words, profile.clock_ticks);
         if pause {
-            // Held at the landing point. Holds are a later stage: until
-            // then the Block's shutdown, which releases every hold, is the
-            // release, and the Block hands off live then.
-            tracing::info!(block = %self.cell.name, "seek landed; held until shutdown");
-            self.cell.wait_shutdown_requested().await;
+            // Held at the landing point: the instance's management hold is
+            // taken, and the Block hands off live when the last hold is
+            // released (`paused false`) — or at its shutdown, which
+            // releases every hold.
+            match self.cell.holds().cloned() {
+                Some((holds, _)) => {
+                    tracing::info!(block = %self.cell.name, "seek landed; held until released");
+                    holds.pause_now();
+                    let cell = self.cell.clone();
+                    cell.wait_gate(|| (cell.shutdown_requested() || !holds.held()).then_some(()))
+                        .await?;
+                }
+                None => self.cell.wait_shutdown_requested().await,
+            }
         }
         self.hand_off().await;
         Ok(())
