@@ -39,6 +39,11 @@ marks changes that need caller edits or change observable behaviour.
   `turn-caller` variant calls a peer. Checkpoints, pages, blobs, restore,
   `accept`, `checkpointable` and observation are stage 2b; the
   `Simulation` admissions are separate.
+- featherweight-runtime: time stands still while an instance is held (spec
+  16, *Holds*). `iso/time/monotonic` does not move while a hold is
+  established, an `iso/timers` timer keeps its remaining span across a hold
+  and fires only after the release, and an `iso/watches` event is posted
+  only once the instance is released. Wall-clock reads still move.
 - service: `handles::conformance::check_listing` certifies that
   `outstanding` lists a minted handle by a Reference that reads back at its
   address and whose target reads, and that a released handle is no longer

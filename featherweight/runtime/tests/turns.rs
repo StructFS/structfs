@@ -2720,3 +2720,39 @@ async fn the_management_store_is_read_consistent() {
     assert!(matches!(error, Error::NotFound { .. }), "{error}");
     release(&mut mgmt).await;
 }
+
+/// Spec 16, *Holds* (time stands still while held): a timer armed before a
+/// hold keeps its remaining span. It does not fire while the instance is
+/// held, and after the release it waits out the rest of its span, not
+/// none of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timer_keeps_its_remaining_span_across_a_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    // Arm a 300 ms timer and stop; idle on the mailbox once released; end
+    // when the timer's event wakes it.
+    let wat = prober(&[
+        (&[Step::Write("iso/timers", r#"{"ms":300,"tag":"t"}"#)], 3),
+        (&[], 1),
+        (&[], 2),
+    ]);
+    spawn(&mut mgmt, dir.path(), &[("c", &wat, &[])], &[], &[]).await;
+    turn_when(&mut mgmt, "held/c", status_is("stopped")).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let released = std::time::Instant::now();
+    put(
+        &mut mgmt,
+        &block_at("held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    let waited = released.elapsed();
+    assert!(
+        waited >= Duration::from_millis(150),
+        "the timer fired while held ({waited:?} after the release)"
+    );
+    release(&mut mgmt).await;
+}

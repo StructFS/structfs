@@ -282,6 +282,23 @@ impl BlockCell {
         self.holds.get()
     }
 
+    /// Park while this cell's instance is held (spec 16: timers and watches
+    /// are disarmed until the last hold is released, or a shutdown, which
+    /// releases every hold). Immediate shutdown ends the wait `cancelled`.
+    pub(crate) async fn wait_released(&self) -> Result<(), structfs_core_store::Error> {
+        let Some((holds, _)) = self.holds() else {
+            return Ok(());
+        };
+        self.wait_gate(|| (!holds.held() || self.shutdown_requested()).then_some(()))
+            .await
+    }
+
+    /// How long this cell's instance has stood still while held, in all.
+    pub(crate) fn stood_still(&self) -> std::time::Duration {
+        self.holds()
+            .map_or(std::time::Duration::ZERO, |(holds, _)| holds.stopped_for())
+    }
+
     /// Wake whoever waits on this cell's gate to re-check (a hold changed).
     pub(crate) fn notify_gate(&self) {
         self.gate.notify();
