@@ -162,7 +162,7 @@ const descriptor = (
 /// host never grants.
 const META = {
   timers: descriptor(true, true, false, false),
-  "timers/{id}": descriptor(false, true, false, false),
+  "timers/{id}": descriptor(true, true, false, false),
   "server/cancelled/{token}": descriptor(true, false, false, false),
   // Served, and absent: this host records no last error.
   "self/last_error": descriptor(true, false, false, false),
@@ -229,6 +229,9 @@ export interface RearmedArms {
   nextWatch?: number;
   nextTimer?: number;
 }
+
+/// What `iso/timers` lists for a pending timer, and `timers/{id}` reads.
+const ARMED_TIMER = "armed: write Null to cancel";
 
 /// An armed mailbox timer: its span, its tag, and when it fires.
 interface ArmedTimer {
@@ -640,7 +643,7 @@ export class IsoStore implements HostStore {
     const now = performance.now();
     const listing: Record<string, string> = {};
     for (const [id, timer] of this.timers) {
-      if (timer.deadline > now) listing[String(id)] = "armed: write Null to cancel";
+      if (timer.deadline > now) listing[String(id)] = ARMED_TIMER;
     }
     return listing;
   }
@@ -1062,6 +1065,14 @@ export class IsoStore implements HostStore {
     if (path === "iso/stdio/stdin" && this.console.attached) {
       // The console's queue, shared with `console/rx/{max}`.
       return this.console.readLine() ?? undefined;
+    }
+    const timer = path.match(/^iso\/timers\/([^/]+)$/);
+    if (timer !== null) {
+      // A pending timer reads as its listing value (read consistency); a
+      // fired, cancelled or unknown one, or a non-canonical id, is absent.
+      const id = idOf(timer[1] ?? "");
+      const armed = id === undefined ? undefined : this.timers.get(id);
+      return armed !== undefined && armed.deadline > performance.now() ? ARMED_TIMER : undefined;
     }
     const watch = path.match(/^iso\/watches\/([^/]+)(?:\/(path|tag))?$/);
     if (watch !== null) {

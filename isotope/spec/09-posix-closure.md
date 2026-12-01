@@ -280,7 +280,9 @@ terminal raw and reads bytes as typed.
 /iso/timers             # Write {"ms": N, "tag": "..."} -> timers/{id};
                         #   a {"op":"timer","tag":...} event is delivered
                         #   to the mailbox at expiry. Write Null to the
-                        #   returned path to cancel.
+                        #   returned path to cancel. Read: the pending
+                        #   ids, each "armed: write Null to cancel" —
+                        #   which `timers/{id}` reads too while pending.
 ```
 
 `time/after` is synchronous sleep; `timers` is asynchronous wakeup via

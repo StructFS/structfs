@@ -283,6 +283,12 @@ marks changes that need caller edits or change observable behaviour.
   `self/last_error` is served and absent. Both were `no_route` under the
   `iso` routing rule (and absent before it), so a guest's cancellation
   checks depended on the host. The iso parity fixture covers both.
+- featherweight-runtime and browser host: `iso/timers/{id}` reads as its
+  `iso/timers` listing value ("armed: write Null to cancel") while the
+  timer is pending, and absent once fired or cancelled, or at a
+  non-canonical id; its `meta` descriptor says readable. It read absent
+  while the listing named it, which broke read consistency. Both hosts'
+  read-consistency walks now cover `timers`.
 - browser host: mailbox timers (`iso/timers`) are served as natively. A
   `{ms, tag}` write arms one and answers `iso/timers/{id}`, and it fires
   `{"op": "timer", tag}` into the mailbox after `ms`. `iso/timers` lists

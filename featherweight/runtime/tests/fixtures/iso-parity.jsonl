@@ -182,7 +182,7 @@
 {"answer":{"wrote":"iso/timers/0"},"op":"write","path":"iso/timers","wrote":"59d826598470ffb2"}
 {"answer":{"wrote":"iso/timers/1"},"op":"write","path":"iso/timers","wrote":"e38586f4b63c625c"}
 {"answer":{"found":{"parsed":{"0":"armed: write Null to cancel","1":"armed: write Null to cancel"}}},"op":"read","path":"iso/timers"}
-{"answer":"absent","op":"read","path":"iso/timers/0"}
+{"answer":{"found":{"parsed":"armed: write Null to cancel"}},"op":"read","path":"iso/timers/0"}
 {"answer":{"wrote":"iso/timers/00"},"op":"write","path":"iso/timers/00","wrote":"95ad956a0f463cb7"}
 {"answer":{"found":{"parsed":{"0":"armed: write Null to cancel","1":"armed: write Null to cancel"}}},"op":"read","path":"iso/timers"}
 {"answer":{"failed":{"kind":"invalid_argument","message":"timers accept only Null (cancel)"}},"op":"write","path":"iso/timers/0","wrote":"92a337913d030e9a"}
