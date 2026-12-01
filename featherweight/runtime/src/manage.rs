@@ -121,6 +121,20 @@ impl ManagementStore {
             .with_sink_writes(Arc::new(move |path: &Path| own_instance(&own, path)))
     }
 
+    /// The instance a handle path this store answered
+    /// (`instances/outstanding/<i>`) names, while its handle is held: for
+    /// a host that stops it the way it stops any assembly — a graceful
+    /// shutdown request, a deadline, its public block's exit code — before
+    /// releasing the handle.
+    pub fn instance(&self, handle: &Path) -> Option<Arc<crate::AssemblyInstance>> {
+        let rest = match handle.iter().next() {
+            Some(INSTANCES) => handle.slice(1, handle.len()),
+            _ => return None,
+        };
+        crate::spawn::handle_of(&self.inner.instances, &rest)
+            .map(|spawned| spawned.instance().clone())
+    }
+
     /// A page's size in bytes: every `pages/<h>` item is exactly this long.
     pub const PAGE_SIZE: u64 = crate::archive::PAGE_SIZE as u64;
 
@@ -146,12 +160,27 @@ impl ManagementStore {
             .collect())
     }
 
+    /// The store path `bytes` has as an item of `collection` (`pages` or
+    /// `blobs`): `<collection>/sha256_<hex>` of their SHA-256, the name a
+    /// copy of the item must carry. `None` for another collection.
+    pub fn item_path(collection: &str, bytes: &[u8]) -> Option<String> {
+        matches!(collection, "pages" | "blobs")
+            .then(|| format!("{collection}/{}", crate::archive::name_of(bytes)))
+    }
+
     /// Import checkpoint `value` as id `id` (spec 16, *Checkpoints are
     /// values*), as a directory of checkpoints is read back: ids are minted
     /// in order, so one below the next id is `conflict`, and the ids taken
     /// after continue from it. Its items must be present.
     pub fn import_checkpoint(&self, id: u64, value: Value) -> Result<(), Error> {
         self.inner.archive.import_at(Some(id), value).map(|_| ())
+    }
+
+    /// Never mint checkpoint id `id`, or any below it: for an id a
+    /// directory holds that could not be imported, so the store's own
+    /// checkpoints never take it.
+    pub fn skip_checkpoint_id(&self, id: u64) {
+        self.inner.archive.skip_through(id);
     }
 
     /// Name the transcripts a restore's `replay` may read: `provider`

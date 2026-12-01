@@ -391,6 +391,40 @@ fn the_watchdog_ends_a_run_stuck_past_the_deadline() {
     assert!(took < Duration::from_secs(30), "ended after {took:?}");
 }
 
+/// A run through a management store (`--checkpoints`) stops as any run
+/// does: a signal asks the assembly to stop and `fw` exits with the public
+/// block's code; past `--stop-timeout` the stop is forced and `fw` dies of
+/// the signal.
+#[test]
+fn a_managed_run_stops_as_any_run_does() {
+    let dir = tempfile::tempdir().unwrap();
+    assembly(dir.path(), &cooperative(false));
+    let mut fw = Fw::spawn(dir.path(), &["--checkpoints", "saved"]);
+    fw.signal(libc::SIGTERM);
+    let status = fw.exits();
+    assert_eq!(status.code(), Some(7), "{status:?}: {}", fw.stderr());
+
+    let dir = tempfile::tempdir().unwrap();
+    assembly(dir.path(), &stubborn());
+    let mut fw = Fw::spawn(
+        dir.path(),
+        &["--checkpoints", "saved", "--stop-timeout", "2"],
+    );
+    let sent = Instant::now();
+    fw.signal(libc::SIGTERM);
+    let status = fw.exits();
+    let took = sent.elapsed();
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGTERM),
+        "{status:?}: {}",
+        fw.stderr()
+    );
+    assert!(took >= Duration::from_secs(2), "forced after {took:?}");
+    assert!(took < Duration::from_secs(7), "forced after {took:?}");
+    assert!(fw.stderr().contains("stopped forcibly"), "{}", fw.stderr());
+}
+
 /// Only the deadline escalates: a block that never looks at the request
 /// is stopped forcibly once `--stop-timeout` has passed, and `fw` dies of
 /// the signal that began the stop.

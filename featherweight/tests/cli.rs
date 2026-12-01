@@ -765,3 +765,237 @@ fn checkpoints_round_trip_between_fw_processes() {
     let missing = run(elsewhere.path(), &["restore", "saved", "7"]);
     assert!(!missing.status.success());
 }
+
+/// `saver.json` and its artifact in `dir`, and one `fw run --checkpoints
+/// saved` of it: the directory's path.
+fn saved_run(dir: &std::path::Path) -> std::path::PathBuf {
+    std::fs::write(dir.join("c.wasm"), wat::parse_str(SAVER).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("saver.json"),
+        r#"{"assembly":"saver","blocks":{"c":"c.wasm"},"public":"c",
+            "imports":{"manage":"the management store"},
+            "wiring":["c:/services/manage -> $manage"]}"#,
+    )
+    .unwrap();
+    success(run(dir, &["run", "saver.json", "--checkpoints", "saved"]));
+    dir.join("saved")
+}
+
+/// Every file beneath `dir`, by relative path, with its bytes.
+fn files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    for sub in ["checkpoints", "pages", "blobs"] {
+        let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
+            continue;
+        };
+        for file in entries {
+            let file = file.unwrap();
+            out.insert(
+                format!("{sub}/{}", file.file_name().to_string_lossy()),
+                std::fs::read(file.path()).unwrap(),
+            );
+        }
+    }
+    out
+}
+
+/// Spec 16 across processes (archive B1): a directory's checkpoints keep
+/// their ids. A second run into it continues after them, and a restore of
+/// a non-zero id that writes into the same directory overwrites nothing.
+#[test]
+fn checkpoint_ids_continue_and_nothing_is_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_run(dir.path());
+    success(run(
+        dir.path(),
+        &["run", "saver.json", "--checkpoints", "saved"],
+    ));
+    let before = files(&saved);
+    assert!(
+        before.contains_key("checkpoints/0.json"),
+        "{:?}",
+        before.keys()
+    );
+    assert!(
+        before.contains_key("checkpoints/1.json"),
+        "{:?}",
+        before.keys()
+    );
+    let restored = run(
+        dir.path(),
+        &["restore", "saved", "1", "--checkpoints", "saved"],
+    );
+    assert_eq!(String::from_utf8_lossy(&restored.stdout), "B");
+    success(restored);
+    let after = files(&saved);
+    for (name, bytes) in &before {
+        assert_eq!(after.get(name), Some(bytes), "{name} changed");
+    }
+    // No temporary file is left behind.
+    assert!(
+        after.keys().all(|name| !name.contains(".tmp-")),
+        "{after:?}"
+    );
+}
+
+/// Archive S4, N4: `--checkpoint-quota` bounds what a run's management
+/// store holds (a checkpoint past it is refused, and none is written), and
+/// it and `--verify-pages` are refused where no management store runs.
+#[test]
+fn the_checkpoint_flags_bound_a_managed_run_only() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("c.wasm"), wat::parse_str(SAVER).unwrap()).unwrap();
+    std::fs::write(
+        dir.path().join("saver.json"),
+        r#"{"assembly":"saver","blocks":{"c":"c.wasm"},"public":"c",
+            "imports":{"manage":"the management store"},
+            "wiring":["c:/services/manage -> $manage"]}"#,
+    )
+    .unwrap();
+    let bounded = run(
+        dir.path(),
+        &[
+            "run",
+            "saver.json",
+            "--checkpoints",
+            "saved",
+            "--checkpoint-quota",
+            "64K",
+        ],
+    );
+    assert_eq!(String::from_utf8_lossy(&bounded.stdout), "AB");
+    success(bounded);
+    assert!(!dir.path().join("saved/checkpoints/0.json").exists());
+    for flag in [&["--verify-pages"][..], &["--checkpoint-quota", "1G"]] {
+        let mut args = vec!["run", "saver.json"];
+        args.extend_from_slice(flag);
+        let refused = run(dir.path(), &args);
+        assert_eq!(refused.status.code(), Some(2), "{flag:?}");
+    }
+}
+
+/// Archive S6: an item file left damaged (as a crash mid-write once could)
+/// is noticed by its hash: a later run into the directory keeps the
+/// checkpoint naming it as it is, and writes the item again when one of
+/// its own checkpoints names it, so the old checkpoint restores again.
+#[test]
+fn a_damaged_item_is_written_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_run(dir.path());
+    // The page holding the guest's data, the same in every run.
+    let (page, bytes) = files(&saved)
+        .into_iter()
+        .find(|(name, bytes)| {
+            name.starts_with("pages/") && bytes.windows(15).any(|w| w == b"services/manage")
+        })
+        .unwrap();
+    std::fs::write(saved.join(&page), &bytes[..1000]).unwrap();
+    let broken = run(dir.path(), &["restore", "saved", "0"]);
+    assert!(!broken.status.success());
+    let again = run(dir.path(), &["run", "saver.json", "--checkpoints", "saved"]);
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("checkpoint 0"),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    success(again);
+    assert!(
+        std::fs::read(saved.join(&page)).unwrap() == bytes,
+        "not written again"
+    );
+    let restored = run(dir.path(), &["restore", "saved", "0"]);
+    assert_eq!(String::from_utf8_lossy(&restored.stdout), "B");
+    success(restored);
+}
+
+/// Archive S2, W3: `fw restore` refuses a tampered directory before
+/// running anything, and reads nothing outside it — a flipped byte in a
+/// page, a page that is a symlink, an item path out of the directory, an
+/// absolute definition path, an oversized checkpoint file.
+#[test]
+fn a_tampered_checkpoint_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let saved = saved_run(dir.path());
+    // The definition is the blob that is JSON (the other is the artifact).
+    let definition = files(&saved)
+        .into_iter()
+        .find(|(name, bytes)| name.starts_with("blobs/") && bytes.first() == Some(&b'{'))
+        .map(|(name, _)| name)
+        .unwrap();
+    let page = std::fs::read_dir(saved.join("pages"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("x"), vec![1u8; 65536]).unwrap();
+    type Tamper = Box<dyn Fn(&std::path::Path)>;
+    let page_name = page.clone();
+    let definition_path = definition.clone();
+    let tampers: Vec<(&str, Tamper)> = vec![
+        (
+            "a flipped byte",
+            Box::new(move |copy| {
+                let file = copy.join("pages").join(&page_name);
+                let mut bytes = std::fs::read(&file).unwrap();
+                bytes[100] ^= 1;
+                std::fs::write(&file, bytes).unwrap();
+            }),
+        ),
+        ("a symlinked page", {
+            let page = page.clone();
+            let target = outside.path().join("x");
+            Box::new(move |copy| {
+                let file = copy.join("pages").join(&page);
+                std::fs::remove_file(&file).unwrap();
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &file).unwrap();
+            })
+        }),
+        ("an item path out of the directory", {
+            let page = page.clone();
+            Box::new(move |copy| {
+                let file = copy.join("checkpoints/0.json");
+                let text = std::fs::read_to_string(&file).unwrap();
+                let edited = text.replace(&format!("pages/{page}"), "pages/../../x");
+                assert_ne!(edited, text);
+                std::fs::write(&file, edited).unwrap();
+            })
+        }),
+        (
+            "an absolute definition path",
+            Box::new(move |copy| {
+                let file = copy.join("checkpoints/0.json");
+                let text = std::fs::read_to_string(&file).unwrap();
+                let edited = text.replace(&definition_path, "/etc/hosts");
+                assert_ne!(edited, text);
+                std::fs::write(&file, edited).unwrap();
+            }),
+        ),
+        (
+            "an oversized checkpoint file",
+            Box::new(|copy| {
+                let file = copy.join("checkpoints/0.json");
+                let mut text = std::fs::read(&file).unwrap();
+                text.resize(16 * 1024 * 1024 + 1, b' ');
+                std::fs::write(&file, text).unwrap();
+            }),
+        ),
+    ];
+    for (what, tamper) in tampers {
+        let copy = tempfile::tempdir().unwrap();
+        let into = copy.path().join("saved");
+        for (name, bytes) in files(&saved) {
+            let file = into.join(&name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        }
+        tamper(&into);
+        let refused = run(copy.path(), &["restore", "saved", "0"]);
+        assert!(!refused.status.success(), "{what} was restored");
+        assert_eq!(String::from_utf8_lossy(&refused.stdout), "", "{what} ran");
+    }
+}

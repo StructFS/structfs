@@ -89,9 +89,12 @@ struct Cli {
     stop_timeout: u64,
     /// Run the assembly through a management store (Isotope spec 16): an
     /// assembly that imports `$manage` is wired to it, so its blocks can
-    /// checkpoint their own instance (`instances/self/checkpoints`). When
-    /// the run ends, every checkpoint taken is written to DIR with its
-    /// pages and blobs, for `fw restore` to read in another process.
+    /// checkpoint their own instance (`instances/self/checkpoints`). The
+    /// checkpoints already in DIR are read first, keeping their ids (the
+    /// run's own continue after them); when the run ends, every checkpoint
+    /// taken is written to DIR with its pages and blobs, for `fw restore`
+    /// to read in another process. Nothing in DIR is ever overwritten: a
+    /// file holding another checkpoint under an id is an error.
     #[arg(long, value_name = "DIR", global = true)]
     checkpoints: Option<PathBuf>,
     /// With --checkpoints or `fw restore`: verification mode (Isotope spec
@@ -99,6 +102,32 @@ struct Cli {
     /// `written_pages` hint omitted one that changed. O(memory) per capture.
     #[arg(long, global = true)]
     verify_pages: bool,
+    /// With --checkpoints or `fw restore`: the most bytes the management
+    /// store's pages, blobs and checkpoint values may hold together (held
+    /// in memory), BYTES or with a K, M or G suffix. Past it a checkpoint
+    /// or an item write is refused. Default: 16 times --memory-limit when
+    /// given, else 1 GiB.
+    #[arg(long, value_name = "BYTES", value_parser = network::parse_bytes, global = true)]
+    checkpoint_quota: Option<usize>,
+}
+
+/// The management store's quota without --checkpoint-quota: 1 GiB, or 16
+/// blocks' worth of --memory-limit.
+const DEFAULT_CHECKPOINT_QUOTA: u64 = 1 << 30;
+
+impl Cli {
+    /// Whether the run goes through a management store.
+    fn managed(&self) -> bool {
+        self.checkpoints.is_some() || matches!(self.command, Command::Restore { .. })
+    }
+
+    fn checkpoint_quota(&self) -> u64 {
+        match (self.checkpoint_quota, self.grants.memory_limit) {
+            (Some(bytes), _) => bytes as u64,
+            (None, Some(limit)) => (limit as u64).saturating_mul(16),
+            (None, None) => DEFAULT_CHECKPOINT_QUOTA,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -793,9 +822,21 @@ fn transcript_mode(modes: &Modes) -> TranscriptMode {
 /// store `fw` runs it through.
 const MANAGE_IMPORT: &str = "manage";
 
+/// Whether two directories are one (both resolved; an absent one is
+/// compared as written).
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
 /// Run `def` (or, for `fw restore`, the checkpoint) through a management
-/// store until its public block ends, export the checkpoints taken to
-/// `--checkpoints` when given, and answer the exit code.
+/// store as any run is ([`run_until_stopped`]: a stopping signal stops it
+/// gracefully within `--stop-timeout`, then forcibly), export the
+/// checkpoints taken to `--checkpoints` when given, release the instance,
+/// and exit as [`finish`] does: with the public block's code, or dying of
+/// the signal after a forced stop.
 async fn managed(
     runtime: &Runtime,
     cli: &Cli,
@@ -803,24 +844,58 @@ async fn managed(
     mut imports: HashMap<String, featherweight_runtime::HostStore>,
     base_dir: &std::path::Path,
     mut stop: tokio::sync::watch::Receiver<Option<Stopping>>,
-) -> i32 {
-    use structfs_core_store::{DetachedReader, DetachedWriter, Path, Record, Value};
+) -> (Arc<featherweight_runtime::AssemblyInstance>, Ended) {
+    use structfs_core_store::{DetachedWriter, Path, Record, Value};
     let mgmt = runtime.management_store(base_dir);
     if def.imports.contains_key(MANAGE_IMPORT) {
         imports.insert(MANAGE_IMPORT.to_string(), mgmt.host_store());
     }
     let mut mgmt = mgmt
         .with_imports(imports)
-        .with_verification(cli.verify_pages);
+        .with_verification(cli.verify_pages)
+        .with_archive_quota(cli.checkpoint_quota());
+    // The checkpoints already in DIR keep their ids: this run's continue
+    // after them, and its export never writes over theirs.
+    let mut unreadable = std::collections::BTreeMap::new();
+    if let Some(dir) = &cli.checkpoints {
+        let imported = featherweight::checkpoints::import_all(&mut mgmt, dir)
+            .await
+            .unwrap_or_else(|e| {
+                failure(format!(
+                    "cannot read the checkpoints in {}: {e}",
+                    dir.display()
+                ))
+            });
+        for (id, result) in imported {
+            if let Err(e) = result {
+                log(format_args!(
+                    "fw: checkpoint {id} in {} is unreadable and kept as it is: {e}",
+                    dir.display()
+                ));
+                unreadable.insert(id, e);
+            }
+        }
+    }
     let request = match &cli.command {
         Command::Restore {
             dir,
             checkpoint,
             accept,
         } => {
-            let id = featherweight::checkpoints::import(&mut mgmt, dir, *checkpoint)
-                .await
-                .unwrap_or_else(|e| failure(format!("cannot restore: {e}")));
+            let id = match &cli.checkpoints {
+                // Imported already, at its own id.
+                Some(out) if same_dir(out, dir) => match unreadable.get(checkpoint) {
+                    Some(e) => failure(format!("cannot restore: {e}")),
+                    None => *checkpoint,
+                },
+                // Into another directory: a copy, at the next id there.
+                Some(_) => featherweight::checkpoints::import(&mut mgmt, dir, *checkpoint, false)
+                    .await
+                    .unwrap_or_else(|e| failure(format!("cannot restore: {e}"))),
+                None => featherweight::checkpoints::import(&mut mgmt, dir, *checkpoint, true)
+                    .await
+                    .unwrap_or_else(|e| failure(format!("cannot restore: {e}"))),
+            };
             let mut request = std::collections::BTreeMap::from([(
                 "from".to_string(),
                 structfs_core_store::Reference::new(format!("checkpoints/{id}")).to_value(),
@@ -840,19 +915,10 @@ async fn managed(
         )
         .await
         .unwrap_or_else(|e| failure(e));
-    let wait = mgmt.read_detached(&handle.join(&Path::parse("wait").expect("valid")));
-    let status = tokio::select! {
-        status = wait => status,
-        _ = stop.wait_for(Option::is_some) => {
-            // A stop releases the instance: its shutdown, then its status.
-            let _ = mgmt.write_detached(&handle, Record::parsed(Value::Null)).await;
-            Ok(None)
-        }
-    };
-    let status = status
-        .ok()
-        .flatten()
-        .and_then(|record| record.as_value().cloned());
+    let assembly = mgmt
+        .instance(&handle)
+        .unwrap_or_else(|| failure(format!("the management store answered {handle}")));
+    let ended = run_until_stopped(&assembly, &mut stop).await;
     if let Some(dir) = &cli.checkpoints {
         match featherweight::checkpoints::export(&mut mgmt, dir).await {
             Ok(ids) if !ids.is_empty() => log(format_args!(
@@ -867,19 +933,122 @@ async fn managed(
     let _ = mgmt
         .write_detached(&handle, Record::parsed(Value::Null))
         .await;
-    let field = |key: &str| {
-        status
-            .as_ref()
-            .and_then(|s| s.get(&Path::parse(key).ok()?).cloned())
+    (assembly, ended)
+}
+
+/// How a run ended: its shutdown's report, the stop that was forced (if
+/// one was), and how long the shutdown was given.
+struct Ended {
+    report: featherweight_runtime::ShutdownReport,
+    forced: Option<Stopping>,
+    waited: Duration,
+}
+
+/// Run `assembly` until its public block ends, or until a stopping signal
+/// stops it: gracefully until the stop's deadline (`--stop-timeout`),
+/// forcibly after; then shut it down.
+async fn run_until_stopped(
+    assembly: &featherweight_runtime::AssemblyInstance,
+    stop: &mut tokio::sync::watch::Receiver<Option<Stopping>>,
+) -> Ended {
+    let unforced = |report, waited| Ended {
+        report,
+        forced: None,
+        waited,
     };
-    if field("state") == Some(Value::from("failed")) {
-        failure(format!("assembly '{}' failed", def.name));
+    let stopping = tokio::select! {
+        () = assembly.wait_public_terminal() => None,
+        stopping = stop.wait_for(Option::is_some) => stopping.ok().and_then(|s| *s),
+    };
+    let Some(stopping) = stopping else {
+        let report = assembly.shutdown(UNSIGNALLED_SHUTDOWN).await;
+        return unforced(report, UNSIGNALLED_SHUTDOWN);
+    };
+    // Graceful until the deadline: every block is asked to stop, and
+    // the public block has until then to end.
+    assembly.request_shutdown();
+    let Some(deadline) = stopping.deadline.map(tokio::time::Instant::from_std) else {
+        // No deadline: the public block ends when it ends.
+        assembly.wait_public_terminal().await;
+        let report = assembly.shutdown(UNSIGNALLED_SHUTDOWN).await;
+        return unforced(report, UNSIGNALLED_SHUTDOWN);
+    };
+    let ended = tokio::time::timeout_at(deadline, assembly.wait_public_terminal())
+        .await
+        .is_ok();
+    if !ended {
+        // Past the deadline: the stop is forced at once.
+        let report = assembly.shutdown(Duration::ZERO).await;
+        return Ended {
+            report,
+            forced: Some(stopping),
+            waited: Duration::ZERO,
+        };
     }
-    match field("code") {
-        Some(Value::Integer(code)) => u8::try_from(code).map(i32::from).unwrap_or(1),
-        Some(Value::Unsigned(code)) => u8::try_from(code).map(i32::from).unwrap_or(1),
-        _ => 0,
+    // What is left shares the deadline, but has at least a little
+    // time: a public block that ended just in time keeps its code.
+    let left = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .max(MIN_REST_SHUTDOWN);
+    let report = assembly.shutdown(left).await;
+    unforced(report, left)
+}
+
+/// Exit as the run ended: dying of the signal after a forced stop, else
+/// with the public block's code (spec 05) — never 0 after a shutdown that
+/// left work behind.
+fn finish(cli: &Cli, assembly: &featherweight_runtime::AssemblyInstance, ended: Ended) -> ! {
+    let Ended {
+        report,
+        forced,
+        waited,
+    } = ended;
+    if let Some(stopping) = forced {
+        flush_output();
+        log(format_args!(
+            "fw: assembly '{}' did not stop within {} s: stopped forcibly",
+            assembly.name, cli.stop_timeout
+        ));
+        stall_forced_stop_for_tests();
+        exit_of_signal(stopping.signal);
     }
+    // The run's own outcome decides the exit from here: no watchdog.
+    RUN_FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let public = assembly.public_cell();
+    if public.state() == featherweight_runtime::BlockState::Failed {
+        failure(format!(
+            "assembly '{}' failed: {}",
+            assembly.name,
+            public.last_error().unwrap_or_default()
+        ));
+    }
+    if !report.complete() {
+        // The run's outcome stands, but work outlived the shutdown deadline:
+        // say so, and never report such a run as a clean success.
+        let providers = report
+            .providers
+            .iter()
+            .filter(|provider| !provider.is_quiescent())
+            .count();
+        flush_output();
+        log(format_args!(
+            "fw: assembly '{}' did not shut down cleanly: {} block(s) unjoined, \
+             {} provider(s) still busy after {:.1}s",
+            assembly.name,
+            report.remaining.len(),
+            providers,
+            waited.as_secs_f64()
+        ));
+    }
+    // The public block's exit code is the process's (spec 05: what it
+    // declared at iso/shutdown/complete, or its run's return). A code
+    // outside the portable 0..=255 range exits 1, and a non-quiescent
+    // shutdown never exits 0.
+    let code = match public.exit_code() {
+        0 if !report.complete() => 1,
+        code => u8::try_from(code).map(i32::from).unwrap_or(1),
+    };
+    exit(code);
 }
 
 fn main() {
@@ -897,6 +1066,12 @@ fn main() {
     featherweight::raise_open_file_limit();
     let cli = Cli::parse();
     let modes = &cli.modes;
+    if !cli.managed() && (cli.verify_pages || cli.checkpoint_quota.is_some()) {
+        usage_error(
+            "--verify-pages and --checkpoint-quota apply to a run through a management store: \
+             give --checkpoints DIR, or use `fw restore`",
+        );
+    }
 
     let transcripts = transcript_mode(modes);
     let determinism = match (modes.seed, modes.sim) {
@@ -997,96 +1172,20 @@ fn main() {
     // that arrives while it is being instantiated.
     let mut stop = arm_graceful_stop(Duration::from_secs(cli.stop_timeout));
     // Through a management store: checkpoints taken, exported, restored.
-    if cli.checkpoints.is_some() || matches!(cli.command, Command::Restore { .. }) {
-        let code = rt.block_on(managed(&runtime, &cli, &def, imports, &base_dir, stop));
-        RUN_FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
-        exit(code);
+    if cli.managed() {
+        let (assembly, ended) =
+            rt.block_on(managed(&runtime, &cli, &def, imports, &base_dir, stop));
+        finish(&cli, &assembly, ended);
     }
-    let (assembly, report, forced, waited) = rt.block_on(async {
+    let (assembly, ended) = rt.block_on(async {
         let assembly = runtime
             .instantiate_async(&def, imports, &base_dir)
             .await
             .unwrap_or_else(|e| failure(e));
-        let stopping = tokio::select! {
-            () = assembly.wait_public_terminal() => None,
-            stopping = stop.wait_for(Option::is_some) => stopping.ok().and_then(|s| *s),
-        };
-        let Some(stopping) = stopping else {
-            let report = assembly.shutdown(UNSIGNALLED_SHUTDOWN).await;
-            return (assembly, report, None, UNSIGNALLED_SHUTDOWN);
-        };
-        // Graceful until the deadline: every block is asked to stop, and
-        // the public block has until then to end.
-        assembly.request_shutdown();
-        let Some(deadline) = stopping.deadline.map(tokio::time::Instant::from_std) else {
-            // No deadline: the public block ends when it ends.
-            assembly.wait_public_terminal().await;
-            let report = assembly.shutdown(UNSIGNALLED_SHUTDOWN).await;
-            return (assembly, report, None, UNSIGNALLED_SHUTDOWN);
-        };
-        let ended = tokio::time::timeout_at(deadline, assembly.wait_public_terminal())
-            .await
-            .is_ok();
-        if !ended {
-            // Past the deadline: the stop is forced at once.
-            let report = assembly.shutdown(Duration::ZERO).await;
-            return (assembly, report, Some(stopping), Duration::ZERO);
-        }
-        // What is left shares the deadline, but has at least a little
-        // time: a public block that ended just in time keeps its code.
-        let left = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .max(MIN_REST_SHUTDOWN);
-        let report = assembly.shutdown(left).await;
-        (assembly, report, None, left)
+        let ended = run_until_stopped(&assembly, &mut stop).await;
+        (assembly, ended)
     });
-
-    if let Some(stopping) = forced {
-        flush_output();
-        log(format_args!(
-            "fw: assembly '{}' did not stop within {} s: stopped forcibly",
-            assembly.name, cli.stop_timeout
-        ));
-        stall_forced_stop_for_tests();
-        exit_of_signal(stopping.signal);
-    }
-    // The run's own outcome decides the exit from here: no watchdog.
-    RUN_FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
-    let public = assembly.public_cell();
-    if public.state() == featherweight_runtime::BlockState::Failed {
-        failure(format!(
-            "assembly '{}' failed: {}",
-            assembly.name,
-            public.last_error().unwrap_or_default()
-        ));
-    }
-    if !report.complete() {
-        // The run's outcome stands, but work outlived the shutdown deadline:
-        // say so, and never report such a run as a clean success.
-        let providers = report
-            .providers
-            .iter()
-            .filter(|provider| !provider.is_quiescent())
-            .count();
-        flush_output();
-        log(format_args!(
-            "fw: assembly '{}' did not shut down cleanly: {} block(s) unjoined, \
-             {} provider(s) still busy after {:.1}s",
-            assembly.name,
-            report.remaining.len(),
-            providers,
-            waited.as_secs_f64()
-        ));
-    }
-    // The public block's exit code is the process's (spec 05: what it
-    // declared at iso/shutdown/complete, or its run's return). A code
-    // outside the portable 0..=255 range exits 1, and a non-quiescent
-    // shutdown never exits 0.
-    let code = match public.exit_code() {
-        0 if !report.complete() => 1,
-        code => u8::try_from(code).map(i32::from).unwrap_or(1),
-    };
-    exit(code);
+    finish(&cli, &assembly, ended);
 }
 
 #[cfg(test)]

@@ -233,7 +233,6 @@ impl SpawnedAssembly {
     }
 
     /// The spawned instance.
-    #[cfg(test)]
     pub(crate) fn instance(&self) -> &Arc<AssemblyInstance> {
         &self.instance
     }

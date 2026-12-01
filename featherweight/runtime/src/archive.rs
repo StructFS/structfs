@@ -823,6 +823,12 @@ impl Archive {
         self.import_at(None, value)
     }
 
+    /// Never mint `id` or any id below it.
+    pub(crate) fn skip_through(&self, id: u64) {
+        let mut state = self.lock();
+        state.next = state.next.max(id.saturating_add(1));
+    }
+
     /// Import a checkpoint value as id `at` (the next id when `None`):
     /// ids are minted in order, so `at` below the next is `conflict`; the
     /// ids after it continue from it.
