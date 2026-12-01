@@ -101,7 +101,7 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `read_children_page` / `ChildNames` / `ChildPage` are the paged names-only
   projections (`ChildNames` reads `{offset}/{limit}/{target}`, the target
   spelled as one component, and the page's fields beneath it)
-- **Combinators**: `ReadOnly`, `Cascade` (an overlay mount: a live, never-written lower `Reader` under a copy-on-write `Layer` of sets, deletes and opaque or transparent maps; the layer serialises, so overrides and deletes persist), `Shared` (Arc<Mutex>
+- **Combinators**: `ReadOnly`, `Cascade` (an overlay mount: a live, never-written lower `Reader` under a copy-on-write `Layer` of sets, deletes and opaque or transparent maps; `Cascade::persisted` writes the layer to a store path before adopting each change, so overrides and deletes persist), `Shared` (Arc<Mutex>
   handle), `Rooted` (subtree confinement; References it reads are rebased
   onto its root, and one outside the root is `PermissionDenied`), `Masked` (component-wise
   redaction of every read that reaches a masked path — the node, its

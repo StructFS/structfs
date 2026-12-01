@@ -140,9 +140,13 @@ now see one replace the other; give them distinct names.
 | Spawn `grants` that is not a map, or a non-string grant value, was ignored | `InvalidArgument`; absent or Null grants still mean none |
 | `server/responses/01`, `server/cancelled/01` addressed request 1 | `InvalidArgument`; use the canonical decimal `1` |
 | `iso/stdio/stdout`/`stderr` and log messages printed non-strings as Rust `Debug` (`Integer(5)`; the browser host `String(value)`) | Canonical JSON (`5`); strings print as themselves |
+| A path beneath an `iso/` section the runtime does not serve (`iso/net/events`) read as absent | `NoRoute` (`no_route`, status -1) for reads, writes and watches |
+| A read or watch of `iso/proc` without the `proc` grant was absent | `PermissionDenied`, as its writes already were |
 
 Guests that built grants or tokens by hand check their shape and spelling;
 anything parsing a block's stdout for the `Debug` form reads JSON instead.
+A guest that probed a capability by reading under `iso/` treats `no_route`
+as "not served" (absent now always means "nothing yet").
 
 ## Featherweight: WASI
 
