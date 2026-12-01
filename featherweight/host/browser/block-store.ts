@@ -229,7 +229,7 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
         // The terminal mode the prefix left (the replay never touched the
         // live console), set live — and the run's end restores it.
         if (arms.consoleMode !== undefined) iso.setTtyMode(arms.consoleMode);
-        iso.rearm(arms.watches);
+        iso.rearm(arms);
         config.onLive?.();
       };
     }

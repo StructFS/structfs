@@ -14,6 +14,7 @@
 
 import { SeededSources } from "../determinism.ts";
 import { IsoStore } from "../iso-store.ts";
+import { encodeComponent } from "../namecode.ts";
 import { canonicalText, decodePayload } from "../structfs-host.ts";
 import { operations, RecordingStore } from "../transcript.ts";
 
@@ -224,6 +225,39 @@ export const PARITY_OPS: readonly ParityOp[] = [
   read("iso/server/cancelled/01"),
   read("iso/server/cancelled/x"),
   read("iso/self/last_error"),
+  // Mailbox timers (spec 09): an arm, its listing, a padded cancel that
+  // cancels nothing, refusals, the cancel; none fires within the run.
+  write("iso/timers", '{"ms":60000,"tag":"t"}'),
+  write("iso/timers", '{"ms":60000}'),
+  read("iso/timers"),
+  read("iso/timers/0"),
+  write("iso/timers/00", "null"),
+  read("iso/timers"),
+  write("iso/timers/0"),
+  write("iso/timers/0", "null"),
+  write("iso/timers/0", "null"),
+  read("iso/timers"),
+  write("iso/timers"),
+  write("iso/timers", '{"ms":1.0}'),
+  write("iso/timers", '{"ms":-1}'),
+  write("iso/timers", '{"tag":"t"}'),
+  write("iso/timers/1", "null"),
+  read("iso/timers"),
+  // Lens nodes (container-valued templates): each key or index reads
+  // back beneath them; one they do not hold reads absent; beneath a
+  // scalar or a consuming path stays refused.
+  write("iso/self/interface", '{"x":[1,2],"a b":{"c":true}}'),
+  read("iso/self/interface/x/1"),
+  read(`iso/self/interface/${encodeComponent("a b")}/c`),
+  read("iso/self/interface/x/01"),
+  read("iso/self/interface/y"),
+  read("iso/execution/budget/scope"),
+  read("iso/capabilities/0"),
+  read(`iso/meta/${encodeComponent("time/now")}/blocking`),
+  read("iso/meta/x"),
+  read("iso/self/id/x"),
+  read("iso/server/requests/pending/0"),
+  write("iso/self/interface/x"),
 ];
 
 /// Run `ops` against a fresh seeded surface behind this host's boundary

@@ -82,9 +82,9 @@ as natively (`operations(lines)` expands a transcript).
   (`config` and `services/network` when given, `[]` without);
   `execution/budget` is `{"scope":"instance"}` (no call/event/reply
   budgets, no fuel metering); and `meta` describes only the paths this
-  host serves — the native lens minus `timers`, `timers/{id}` and
-  `proc`, which this host does not have (`timers` reads as an empty
-  listing; arming one is refused as not writable). `server/cancelled/{token}`
+  host serves — the native lens minus `proc`, which this host never
+  grants. Mailbox timers (`iso/timers`) arm, fire, list, cancel and
+  re-arm after a seek as natively. `server/cancelled/{token}`
   answers as natively (false while the request is queued or delivered and
   unanswered, true otherwise); `self/last_error` is served and absent, as
   this host records no last error.

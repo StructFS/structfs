@@ -378,6 +378,30 @@ const LENSES: [&str; 6] = [
     "console/tty/size/rev",
 ];
 
+/// The templates whose value is a container that reads take nothing from
+/// and never park: lens nodes. A path beneath one is served — the node is
+/// built, then the rest of the path is `Value::get` in it — so each key
+/// or index the node holds reads back beneath it (read consistency), and
+/// one it does not hold reads absent. (A container a read takes from or
+/// parks on, such as `server/requests/pending`, is not a lens.)
+const CONTAINERS: [&str; 5] = [
+    "self/args",
+    "self/interface",
+    "capabilities",
+    "execution/budget",
+    "meta",
+];
+
+/// The lens node `rel` lies strictly beneath, as its component count.
+fn container_of(rel: &Path) -> Option<usize> {
+    let parts: Vec<&str> = rel.iter().collect();
+    CONTAINERS.iter().find_map(|template| {
+        let spelled: Vec<&str> = template.split('/').collect();
+        (parts.len() > spelled.len() && parts[..spelled.len()] == spelled[..])
+            .then_some(spelled.len())
+    })
+}
+
 /// One meta descriptor: `{readable, writable, blocking, consuming}`.
 /// `consuming` means a read takes something away — a later read cannot
 /// see what this one returned (the mailbox, stdin). A path that is
@@ -624,6 +648,7 @@ impl IsoSurface {
                     .all(|(t, c)| crate::meta::placeholder(t) || t == c)
         };
         parts.len() == 1
+            || container_of(rel).is_some()
             || self
                 .meta_entries()
                 .iter()
@@ -1296,6 +1321,16 @@ impl IsoSurface {
             return Ok(Some(Record::parsed(self.directory())));
         }
         self.route(path)?;
+        // A lens node: build it, then the rest of the path in it.
+        if let Some(depth) = container_of(path) {
+            let node = Box::pin(self.read(&path.slice(0, depth))).await?;
+            let rest = path.slice(depth, path.len());
+            return Ok(node
+                .map(|record| record.into_value(&structfs_core_store::NoCodec))
+                .transpose()?
+                .and_then(|node| node.get(&rest).cloned())
+                .map(Record::parsed));
+        }
         // Process control (granted capability; `route` refused it
         // ungranted): delegate to the handle store.
         if let (Some("proc"), Some(proc)) = (path.iter().next(), &self.proc) {
@@ -1730,6 +1765,77 @@ mod tests {
             execution: None,
         });
         (cell, iso)
+    }
+
+    /// The `/iso` surface as a synchronous [`structfs_core_store::Reader`],
+    /// for the core-store conformance walk (on a multi-thread runtime).
+    struct SyncIso<'a>(&'a IsoSurface);
+
+    impl structfs_core_store::Reader for SyncIso<'_> {
+        fn read(&mut self, at: &Path) -> Result<Option<Record>, Error> {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.0.read(at))
+            })
+        }
+    }
+
+    /// Every lens the surface serves by value passes the core-store
+    /// read-consistency walk: each key or index of a map or array it reads
+    /// reads back the same beneath it — container values such as
+    /// `self/args`, a declared `self/interface`, `capabilities`,
+    /// `execution/budget` and `meta` included. (Listings that describe a
+    /// child that parks, consumes or samples afresh — `server`, `time`,
+    /// `random`, `stdio`, `execution`, `console` — hold descriptions by
+    /// design.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn value_lenses_pass_the_read_consistency_walk() {
+        let env = BTreeMap::from([("HOME".to_string(), "/h".to_string())]);
+        let (_cell, iso) = surface_with(Arc::new(NullStdio), env, vec!["a".into(), "b".into()]);
+        iso.write(
+            &path!("self/interface"),
+            Value::Map(BTreeMap::from([
+                ("x".to_string(), Value::Integer(1)),
+                (
+                    "paths".to_string(),
+                    Value::Array(vec![Value::from("a/b"), Value::Null]),
+                ),
+                ("a b".to_string(), Value::Bool(true)),
+            ])),
+        )
+        .await
+        .unwrap();
+        iso.write(&path!("watches"), watch("iso/time/after/60000", "w"))
+            .await
+            .unwrap();
+        for root in [
+            "self",
+            "capabilities",
+            "execution/budget",
+            "meta",
+            "shutdown",
+            "env",
+            "watches",
+            "console/tty",
+        ] {
+            structfs_core_store::conformance::check_read_consistency(
+                &mut SyncIso(&iso),
+                &Path::parse(root).unwrap(),
+                6,
+            );
+        }
+        assert_eq!(
+            read_value(&iso, &path!("self/args/1")).await,
+            Some(Value::from("b"))
+        );
+        assert_eq!(
+            read_value(&iso, &path!("self/interface/paths/0")).await,
+            Some(Value::from("a/b"))
+        );
+        // Beneath a scalar or a parking or consuming path stays refused.
+        for at in ["self/id/x", "server/requests/pending/0", "time/after/5/x"] {
+            let err = iso.read(&Path::parse(at).unwrap()).await.unwrap_err();
+            assert!(matches!(err, Error::NoRoute { .. }), "{at}: {err}");
+        }
     }
 
     #[tokio::test]
@@ -3395,10 +3501,11 @@ mod tests {
             "random/bytes/4/x",
             "self/bogus",
             "server/requests/bogus",
+            "server/requests/pending/0",
             "shutdown/bogus",
+            "shutdown/requested/x",
             "stdio/stdbogus",
-            "meta/x",
-            "capabilities/0",
+            "time/now/x",
         ] {
             let rel = Path::parse(at).unwrap();
             let full = path!("iso").join(&rel);
@@ -3437,6 +3544,15 @@ mod tests {
         assert_eq!(read_value(&iso, &at("console/rx/8")).await, bytes(""));
         // A node on the way to a template is served (as it was).
         assert_eq!(read_value(&iso, &path!("time/after")).await, None);
+        // Beneath a lens node (a container a read neither parks on nor
+        // takes from), a key the node does not hold reads absent.
+        assert_eq!(
+            read_value(&iso, &path!("capabilities/0")).await,
+            Some(Value::from("services/kv"))
+        );
+        assert_eq!(read_value(&iso, &path!("capabilities/1")).await, None);
+        assert_eq!(read_value(&iso, &path!("meta/x")).await, None);
+        assert_eq!(read_value(&iso, &path!("self/interface/x")).await, None);
         let err = iso
             .write(&path!("time/now"), Value::from("x"))
             .await

@@ -7,8 +7,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { SeededSources } from "../determinism.ts";
+import { encodeComponent } from "../namecode.ts";
 import { IsoStore, sleepSync } from "../iso-store.ts";
 import { RawJson, status, StoreError } from "../structfs-host.ts";
+import { PrefixArms } from "../transcript.ts";
 
 const refused = (code: number, message: string) => (error: unknown) =>
   error instanceof StoreError && error.code === code && error.message === message;
@@ -115,7 +117,9 @@ test("non-iso paths are unwired; unserved iso sections are no_route", () => {
     "iso/console/tty/size/bogus",
     "iso/time/never",
     "iso/self/bogus",
-    "iso/capabilities/0",
+    "iso/self/id/x",
+    "iso/server/requests/pending/0",
+    "iso/time/after/5/x",
   ]) {
     assert.throws(() => iso.read(path), noRoute(path));
     assert.throws(() => iso.write(path, 1), noRoute(path));
@@ -131,6 +135,49 @@ test("non-iso paths are unwired; unserved iso sections are no_route", () => {
   assert.equal(iso.read("iso/watches/7"), undefined);
   assert.equal(iso.read("iso/console/tty/rows"), undefined);
   assert.equal(iso.read("iso/console/tty/tty"), false);
+});
+
+/// The core-store read-consistency walk (`conformance::check_read_consistency`),
+/// for this host: every key or index of a map or array read from `root`
+/// reads back the same beneath it, at its one address.
+const checkReadConsistency = (iso: IsoStore, root: string, depth: number): void => {
+  const node = iso.read(root);
+  assert.notEqual(node, undefined, `${root} must be readable`);
+  if (depth === 0 || node === null || typeof node !== "object") return;
+  if (node instanceof Uint8Array || node instanceof RawJson) return;
+  const children: [string, unknown][] = Array.isArray(node)
+    ? node.map((value, index) => [String(index), value])
+    : Object.entries(node).map(([key, value]) => [encodeComponent(key), value]);
+  for (const [component, value] of children) {
+    const at = `${root}/${component}`;
+    assert.deepEqual(iso.read(at), value, `read(${at}) differs from its listing`);
+    checkReadConsistency(iso, at, depth - 1);
+  }
+};
+
+test("value lenses pass the read-consistency walk, as natively", () => {
+  const iso = new IsoStore({ args: ["a", "b"], env: { HOME: "/h" }, capabilities: ["services/kv"] });
+  iso.write("iso/self/interface", { x: 1, paths: ["a/b", null], "a b": true });
+  iso.write("iso/watches", { path: "iso/time/after/60000", tag: "w" });
+  for (const root of [
+    "iso/self",
+    "iso/capabilities",
+    "iso/execution/budget",
+    "iso/meta",
+    "iso/shutdown",
+    "iso/env",
+    "iso/watches",
+    "iso/console/tty",
+  ]) {
+    checkReadConsistency(iso, root, 6);
+  }
+  assert.equal(iso.read("iso/self/args/1"), "b");
+  assert.equal(iso.read("iso/self/interface/paths/0"), "a/b");
+  assert.equal(iso.read("iso/capabilities/0"), "services/kv");
+  // A key the node does not hold reads absent, as a lens field does.
+  assert.equal(iso.read("iso/capabilities/1"), undefined);
+  assert.equal(iso.read("iso/self/args/01"), undefined);
+  assert.equal(iso.read("iso/meta/x"), undefined);
 });
 
 test("a time/after watch fires once, in deadline order, from the batch mailbox", () => {
@@ -283,4 +330,127 @@ test("time/now is millisecond ISO 8601 UTC with a Z, live and seeded", () => {
   const seeded = new IsoStore({ sources: new SeededSources(42, "b") });
   assert.match(String(seeded.read("iso/time/now")), canonical);
   assert.equal(seeded.read("iso/time/now"), "2000-01-01T00:00:00.001Z");
+});
+
+// Mailbox timers (spec 09), ported from the native surface's tests.
+
+test("timers deliver to the mailbox", () => {
+  const iso = new IsoStore();
+  assert.equal(iso.write("iso/timers", { ms: 5, tag: "flush" }), "iso/timers/0");
+  // Pending: listed, and nothing delivered yet.
+  assert.deepEqual(iso.read("iso/timers"), { "0": "armed: write Null to cancel" });
+  assert.deepEqual(iso.read("iso/server/requests/pending"), []);
+  // Parks until it fires; a fired timer is no longer listed.
+  assert.deepEqual(iso.read("iso/server/requests"), { op: "timer", tag: "flush" });
+  assert.deepEqual(iso.read("iso/timers"), {});
+  // No tag is a null tag.
+  iso.write("iso/timers", { ms: 0 });
+  sleepSync(2);
+  assert.deepEqual(iso.read("iso/server/requests/pending"), [{ op: "timer", tag: null }]);
+});
+
+test("a cancelled timer never fires; only the canonical id cancels", () => {
+  const iso = new IsoStore();
+  const timer = iso.write("iso/timers", { ms: 60000, tag: "tick" });
+  assert.equal(iso.write("iso/timers/00", null), "iso/timers/00");
+  assert.ok(Object.hasOwn(iso.read("iso/timers") as object, "0"), "a padded id cancelled");
+  assert.equal(iso.write(timer, null), timer);
+  assert.deepEqual(iso.read("iso/timers"), {});
+  // Idempotent, and an id that never was is a no-op.
+  iso.write(timer, null);
+  iso.write("iso/timers/9", null);
+  assert.deepEqual(iso.read("iso/server/requests/pending"), []);
+  // The batch queue, with nothing armed or queued, answers the shutdown.
+  assert.equal(iso.read("iso/server/requests"), null);
+});
+
+test("timer refusals match the native surface", () => {
+  const iso = new IsoStore();
+  const invalid = (message: string) => refused(status.INVALID_ARGUMENT, message);
+  for (const value of ["x", [1], null, new Uint8Array([1])]) {
+    assert.throws(() => iso.write("iso/timers", value), invalid("timers: expected {ms, tag}"));
+  }
+  for (const ms of [undefined, -1, "5", true]) {
+    assert.throws(() => iso.write("iso/timers", { ms }), invalid("timers: missing ms"));
+  }
+  assert.throws(() => iso.write("iso/timers/0", 1), invalid("timers accept only Null (cancel)"));
+  // A timer id is not readable; one never armed reads absent.
+  assert.equal(iso.read("iso/timers/0"), undefined);
+  // Exact past 2^53, as natively (a u64 span).
+  assert.equal(iso.write("iso/timers", { ms: new RawJson("18446744073709551615") }), "iso/timers/0");
+});
+
+test("under simulation timers and watches are refused as Conflict", () => {
+  const iso = new IsoStore({ simulated: true });
+  const conflict = (what: string) =>
+    refused(
+      status.CONFLICT,
+      `iso ${what}: ${what === "timers" ? "mailbox timers" : "watches"} are not supported under ` +
+        "deterministic simulation: their delivery order would be wall-clock, not seeded",
+    );
+  assert.throws(() => iso.write("iso/timers", { ms: 1 }), conflict("timers"));
+  assert.throws(
+    () => iso.write("iso/watches", { path: "iso/time/after/1", tag: "t" }),
+    conflict("watches"),
+  );
+});
+
+test("a seek re-arms the prefix's timers and watches, ids continuing past it", () => {
+  const arms = new PrefixArms();
+  const wrote = (path: string, data: unknown, written: string | undefined) =>
+    arms.observe({ op: "write", path, data: data as never, ...(written === undefined ? {} : { written }) });
+  const read = (path: string, found: unknown) =>
+    arms.observe({ op: "read", path, ...(found === undefined ? {} : { found: found as never }) });
+  const far = "iso/time/after/60000";
+  wrote("iso/timers", { ms: 60000, tag: "t" }, "iso/timers/0");
+  wrote("iso/timers", { ms: 60000, tag: "kept" }, "iso/timers/1");
+  wrote("iso/timers", { ms: 60000, tag: "gone" }, "iso/timers/2");
+  // A refused arm mints nothing.
+  wrote("iso/timers", { ms: 1 }, undefined);
+  for (const [tag, id] of [["a", 0], ["twin", 1], ["twin", 2], ["drop", 3], ["kept", 4]] as const) {
+    wrote("iso/watches", { path: tag === "kept" ? "iso/time/after/1" : far, tag }, `iso/watches/${id}`);
+  }
+  // A padded id cancels nothing; canonical ones cancel.
+  wrote("iso/watches/03", null, "iso/watches/03");
+  wrote("iso/watches/3", null, "iso/watches/3");
+  wrote("iso/timers/2", null, "iso/timers/2");
+  read("iso/server/requests", { op: "ready", path: far, tag: "a" });
+  read("iso/server/requests/pending", [
+    { op: "ready", path: far, tag: "twin" },
+    { op: "timer", tag: "t" },
+    { op: "ready", path: "iso/time/after/1", tag: "nothing" },
+    { op: "signal", tag: "kept" },
+    "noise",
+  ]);
+  read("iso/time/now", "x");
+  read("iso/server/requests", undefined);
+  assert.deepEqual([...arms.watches.keys()], [2, 4]);
+  assert.deepEqual([...arms.timers.keys()], [1]);
+  assert.deepEqual([arms.nextWatch, arms.nextTimer], [5, 3]);
+
+  const iso = new IsoStore();
+  iso.rearm(arms);
+  const watches = iso.read("iso/watches") as Record<string, { tag: unknown }>;
+  assert.equal(watches["2"]?.tag, "twin");
+  assert.equal(watches["4"]?.tag, "kept");
+  assert.ok(Object.hasOwn(iso.read("iso/timers") as object, "1"));
+  // New ids continue past every id the prefix minted.
+  assert.equal(iso.write("iso/watches", { path: far, tag: "n" }), "iso/watches/5");
+  assert.equal(iso.write("iso/timers", { ms: 60000, tag: "n" }), "iso/timers/3");
+
+  // Under simulation nothing is re-armed (a warning), as natively.
+  const logged: unknown[] = [];
+  const simulated = new IsoStore({ simulated: true, onLog: (_level, value) => logged.push(value) });
+  simulated.rearm(arms);
+  assert.deepEqual(simulated.read("iso/timers"), {});
+  assert.equal(logged.length, 1);
+});
+
+test("a fired timer is the shortest of its tag", () => {
+  const arms = new PrefixArms();
+  for (const [id, ms] of [[0, 60000], [1, 10]] as const) {
+    arms.observe({ op: "write", path: "iso/timers", data: { ms, tag: "deadline" }, written: `iso/timers/${id}` });
+  }
+  arms.observe({ op: "read", path: "iso/server/requests", found: { op: "timer", tag: "deadline" } });
+  assert.deepEqual([...arms.timers], [[0, { ms: 60000n, tag: "deadline" }]]);
 });

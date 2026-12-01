@@ -94,10 +94,21 @@ The same rule holds inside a section. Most sections have a fixed shape,
 which `read("/iso/meta")` spells as templates: `console`, `time`,
 `random`, `self`, `shutdown`, `server`, `stdio`, `log`, `execution`,
 `capabilities` and `meta`. A path in one of them that is not the section,
-a template, a node on the way to a template (`/iso/time/after`), or a
-field of the `console/tty` node or its `size`, is refused with
-`no_route` in the same way (`/iso/console/stderr`, `/iso/time/never`). A
-read of a renamed path therefore fails rather than reading as quiet. The
+a template, a node on the way to a template (`/iso/time/after`), a
+field of the `console/tty` node or its `size`, or a path beneath a lens
+node, is refused with `no_route` in the same way (`/iso/console/stderr`,
+`/iso/time/never`). A read of a renamed path therefore fails rather than
+reading as quiet.
+
+A lens node is a template whose value is a container that a read neither
+parks on nor takes from: `self/args`, `self/interface`, `capabilities`,
+`execution/budget` and `meta`. Beneath one, the node is built and the
+rest of the path looked up in it, so each key (at its one address) or
+index the node holds reads back beneath it, as read consistency
+requires (`/iso/self/args/0`, `/iso/self/interface/x`,
+`/iso/meta/_N_timenow__ea3d`). A key it does not hold reads absent. A
+path beneath a scalar template (`/iso/self/id/x`), or beneath a parking
+or consuming one (`/iso/server/requests/pending/0`), is still refused. The
 open sections are `env`, `timers`, `watches` and a granted `proc`. Their
 children are named by data, so a name a section does not hold reads
 absent (`/iso/env/UNSET`, `/iso/watches/7`). A field of `console/tty`
