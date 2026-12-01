@@ -76,6 +76,7 @@ pub mod execution;
 pub use execution::ExecutionScope;
 pub mod admission;
 pub use admission::{CallBudget, CallBudgetSnapshot, CallLimits, CallMetrics, CallUsage};
+pub(crate) mod archive;
 pub mod assembly;
 pub mod block;
 pub mod console;

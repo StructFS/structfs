@@ -333,16 +333,19 @@ impl Runtime {
     /// assembly down. Each handle also serves the instance's holds and
     /// turns: `paused`, and `blocks/<b>/{turn, step}`.
     pub fn management_store(&self, base_dir: &std::path::Path) -> crate::ManagementStore {
-        crate::ManagementStore::new(SpawnProtocol::store(
-            Arc::downgrade(&self.inner),
-            base_dir.to_path_buf(),
-            self.inner.ctx.handle.clone(),
-            // The host has no block namespace; grants are a spawner
-            // concept.
-            None,
-            // The host owns these handles: no assembly's shutdown covers
-            // them — release (or shut down) each one.
-            None,
-        ))
+        crate::ManagementStore::new(
+            SpawnProtocol::store(
+                Arc::downgrade(&self.inner),
+                base_dir.to_path_buf(),
+                self.inner.ctx.handle.clone(),
+                // The host has no block namespace; grants are a spawner
+                // concept.
+                None,
+                // The host owns these handles: no assembly's shutdown covers
+                // them — release (or shut down) each one.
+                None,
+            ),
+            crate::archive::Archive::new(),
+        )
     }
 }

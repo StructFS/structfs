@@ -3452,8 +3452,8 @@ impl Reader for Blocking<'_> {
 
 /// Spec 16, *The Management Store*: every listed path reads back and every
 /// Reference resolves (`store` and `wait` are not listed; `endpoints` names
-/// `store` as a string); `meta` describes every path; an unrouted
-/// checkpoint path is absent; Null releases holds.
+/// `store` as a string); `meta` describes every path; the root lists the
+/// archive's collections; Null releases holds.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_management_store_is_read_consistent() {
     let dir = tempfile::tempdir().unwrap();
@@ -3473,7 +3473,18 @@ async fn the_management_store_is_read_consistent() {
         field(&handle, "blocks/path"),
         Some(Value::from("instances/outstanding/0/blocks"))
     );
-    assert_eq!(get(&mut mgmt, "checkpoints").await, None);
+    // The archive: nothing taken yet.
+    for collection in ["checkpoints", "pages", "blobs"] {
+        assert_eq!(
+            get(&mut mgmt, collection).await,
+            Some(Value::Map(BTreeMap::new())),
+            "{collection}"
+        );
+        assert_eq!(
+            field(&root, &format!("{collection}/path")),
+            Some(Value::from(collection))
+        );
+    }
     // A write-only path reads as its schema, which is its descriptor.
     let step = get(&mut mgmt, &block_at("held/c", "step")).await.unwrap();
     let described = get(&mut mgmt, &format!("meta/{}", block_at("held/c", "step")))

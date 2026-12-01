@@ -720,6 +720,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2",
  "structfs-core-store",
  "structfs-json-store",
  "structfs-ll-store",

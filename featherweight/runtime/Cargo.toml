@@ -47,6 +47,9 @@ rand = "0.9"
 thiserror = { workspace = true }
 uuid = { workspace = true }
 tracing = { workspace = true }
+# Checkpoints (spec 16): pages and blobs are named by their SHA-256 (already
+# in the graph through Wasmtime).
+sha2 = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 # The host terminal behind `iso/console/tty`: raw mode (saved and restored

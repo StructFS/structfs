@@ -32,24 +32,35 @@ use structfs_core_store::{
     Reference, Value,
 };
 
+use crate::archive::Archive;
 use crate::namespace::HostStore;
 use crate::spawn::ProcStore;
 
 /// Where the spawn collection is mounted.
 pub(crate) const INSTANCES: &str = "instances";
 
+/// The archive's three collections (spec 16, *The page and blob stores*).
+const ARCHIVED: [&str; 3] = ["checkpoints", "pages", "blobs"];
+
+/// What one management store serves: its instances and its archive.
+pub(crate) struct Surface {
+    instances: ProcStore,
+    archive: Arc<Archive>,
+}
+
 /// The runtime's management store (`Runtime::management_store`): a
 /// detached store whose `instances` collection spawns and drives
-/// assemblies. Clones share one store.
+/// assemblies, and whose `checkpoints`, `pages` and `blobs` hold the
+/// checkpoints taken of them. Clones share one store.
 #[derive(Clone)]
 pub struct ManagementStore {
-    inner: Arc<ProcStore>,
+    inner: Arc<Surface>,
 }
 
 impl ManagementStore {
-    pub(crate) fn new(instances: ProcStore) -> Self {
+    pub(crate) fn new(instances: ProcStore, archive: Arc<Archive>) -> Self {
         Self {
-            inner: Arc::new(instances),
+            inner: Arc::new(Surface { instances, archive }),
         }
     }
 
@@ -58,7 +69,34 @@ impl ManagementStore {
     /// it (the management surface has no namespace to grant from). To wire
     /// this store into its own instances, offer [`Self::host_store`].
     pub fn with_imports(self, imports: HashMap<String, HostStore>) -> Self {
-        self.inner.protocol().set_host_imports(imports);
+        self.inner.instances.protocol().set_host_imports(imports);
+        self
+    }
+
+    /// Bound the bytes the store's pages and blobs hold together (16 GiB
+    /// by default). Writing an item past it, or a capture that would, is
+    /// `resource_limit` (spec 16, *The page and blob stores*).
+    pub fn with_archive_quota(self, bytes: u64) -> Self {
+        self.inner.archive.set_limits(|limits| limits.quota = bytes);
+        self
+    }
+
+    /// Bound the checkpoints the store holds (1024 by default; pending and
+    /// failed entries do not count). Taking or importing one past it is
+    /// `resource_limit` (spec 16, *Retention*).
+    pub fn with_max_checkpoints(self, checkpoints: usize) -> Self {
+        self.inner
+            .archive
+            .set_limits(|limits| limits.max_checkpoints = checkpoints);
+        self
+    }
+
+    /// Verification mode (spec 16, *Incremental capture and the trusted
+    /// hint*): every capture also hashes every page and fails (`conflict`)
+    /// when a Block's `written_pages` hint omitted a page that changed.
+    /// It costs O(memory) per capture.
+    pub fn with_verification(self, verify: bool) -> Self {
+        self.inner.archive.set_verify(verify);
         self
     }
 
@@ -117,12 +155,17 @@ fn resolve_self(instances: &ProcStore, rest: Path) -> Option<Path> {
 /// A Block's name for its own instance beneath `instances`.
 pub(crate) const SELF: &str = "self";
 
-fn read(instances: &ProcStore, from: &Path) -> DetachedFuture<Option<Record>> {
+fn read(surface: &Surface, from: &Path) -> DetachedFuture<Option<Record>> {
+    let instances = &surface.instances;
     let Some(first) = from.iter().next() else {
         return ready(Ok(Some(Record::parsed(root()))));
     };
     let rest = from.slice(1, from.len());
     match first {
+        first if ARCHIVED.contains(&first) => ready(
+            crate::archive::read(&surface.archive, first, &rest)
+                .map(|found| found.map(Record::parsed)),
+        ),
         INSTANCES => {
             let Some(rest) = resolve_self(instances, rest) else {
                 return ready(Ok(None));
@@ -158,8 +201,17 @@ fn read(instances: &ProcStore, from: &Path) -> DetachedFuture<Option<Record>> {
     }
 }
 
-fn write(instances: &ProcStore, to: &Path, data: Record) -> DetachedFuture<Path> {
+fn write(surface: &Surface, to: &Path, data: Record) -> DetachedFuture<Path> {
+    let instances = &surface.instances;
     match to.iter().next() {
+        Some(first) if ARCHIVED.contains(&first) => {
+            let written = data
+                .into_value(&structfs_core_store::NoCodec)
+                .and_then(|value| {
+                    crate::archive::write(&surface.archive, first, &to.slice(1, to.len()), value)
+                });
+            ready(written)
+        }
         Some(INSTANCES) => {
             let Some(rest) = resolve_self(instances, to.slice(1, to.len())) else {
                 return ready(Err(Error::not_found(to.clone())));
@@ -187,12 +239,15 @@ fn write(instances: &ProcStore, to: &Path, data: Record) -> DetachedFuture<Path>
     }
 }
 
-/// The root: its children, as References.
+/// The root: its children, as References (a page is never inlined).
 fn root() -> Value {
-    Value::Map(BTreeMap::from([
-        (INSTANCES.to_string(), Reference::new(INSTANCES).to_value()),
-        ("meta".to_string(), Reference::new("meta").to_value()),
-    ]))
+    Value::Map(
+        [INSTANCES, "meta"]
+            .into_iter()
+            .chain(ARCHIVED)
+            .map(|child| (child.to_string(), Reference::new(child).to_value()))
+            .collect(),
+    )
 }
 
 impl DetachedReader for ManagementStore {
@@ -208,10 +263,10 @@ impl DetachedWriter for ManagementStore {
 }
 
 /// [`ManagementStore::host_store`]: the store, held weakly.
-struct WeakManagement(Weak<ProcStore>);
+struct WeakManagement(Weak<Surface>);
 
 impl WeakManagement {
-    fn upgrade(&self) -> Result<Arc<ProcStore>, Error> {
+    fn upgrade(&self) -> Result<Arc<Surface>, Error> {
         self.0
             .upgrade()
             .ok_or_else(|| Error::overloaded("the management store is gone"))
@@ -221,7 +276,7 @@ impl WeakManagement {
 impl DetachedReader for WeakManagement {
     fn read_detached(&mut self, from: &Path) -> DetachedFuture<Option<Record>> {
         match self.upgrade() {
-            Ok(instances) => read(&instances, from),
+            Ok(surface) => read(&surface, from),
             Err(error) => ready(Err(error)),
         }
     }
@@ -230,7 +285,7 @@ impl DetachedReader for WeakManagement {
 impl DetachedWriter for WeakManagement {
     fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
         match self.upgrade() {
-            Ok(instances) => write(&instances, to, data),
+            Ok(surface) => write(&surface, to, data),
             Err(error) => ready(Err(error)),
         }
     }
@@ -518,6 +573,61 @@ const TEMPLATES: &[Template] = &[
              is established, and release; answers when the turn returns",
         )
     },
+    Template {
+        writable: true,
+        accepts: Some("a checkpoint value: imports it (every page and blob it names present)"),
+        returns: Some("checkpoints/{id}"),
+        ..node(
+            "checkpoints",
+            None,
+            "Checkpoint values by id (pending and failed entries included); write a value to \
+             import it",
+        )
+    },
+    Template {
+        writable: true,
+        accepts: Some("null: release the checkpoint (or a failed entry)"),
+        ..node(
+            "checkpoints/{id}",
+            None,
+            "A checkpoint value, {\"pending\": true}, or {\"failed\": <error>}; immutable",
+        )
+    },
+    Template {
+        writable: true,
+        accepts: Some("65536 Bytes, not all zero"),
+        returns: Some("pages/{hash}"),
+        ..node(
+            "pages",
+            None,
+            "Memory pages by SHA-256 (sha256_<hex>), content-addressed and write-once",
+        )
+    },
+    Template {
+        writable: true,
+        accepts: Some(
+            "its 65536 Bytes (whose hash is its name), or null to delete it unreferenced",
+        ),
+        returns: Some("pages/{hash}"),
+        ..node("pages/{hash}", None, "One memory page: 65536 Bytes")
+    },
+    Template {
+        writable: true,
+        accepts: Some("Bytes, up to the host's blob limit"),
+        returns: Some("blobs/{hash}"),
+        ..node(
+            "blobs",
+            None,
+            "Definitions and artifacts by SHA-256 (sha256_<hex>), content-addressed and \
+             write-once",
+        )
+    },
+    Template {
+        writable: true,
+        accepts: Some("its Bytes (whose hash is its name), or null to delete it unreferenced"),
+        returns: Some("blobs/{hash}"),
+        ..node("blobs/{hash}", None, "One definition or artifact: Bytes")
+    },
     node(
         "meta",
         OBSERVATION,
@@ -582,6 +692,7 @@ fn matches(path: &str, parts: &[&str]) -> bool {
         && template.iter().zip(parts).all(|(t, p)| match *t {
             "{id}" => PathComponent::id_of(p).is_some(),
             "{name}" => PathComponent::key_of(p).is_some(),
+            "{hash}" => crate::archive::is_item_name(p),
             literal => literal == *p,
         })
 }
@@ -731,6 +842,7 @@ mod tests {
         .unwrap();
         let opened = mgmt
             .inner
+            .instances
             .protocol()
             .open(HandleCx::new(0, CancelToken::new()), def)
             .await
@@ -775,6 +887,7 @@ mod tests {
         .unwrap();
         let opened = mgmt
             .inner
+            .instances
             .protocol()
             .open(HandleCx::new(0, CancelToken::new()), def)
             .await
@@ -799,8 +912,8 @@ mod tests {
         )
         .await
         .unwrap();
-        let handle =
-            crate::spawn::handle_of(&mgmt.inner, &path!("outstanding/0")).expect("the handle");
+        let handle = crate::spawn::handle_of(&mgmt.inner.instances, &path!("outstanding/0"))
+            .expect("the handle");
         handle.instance().request_shutdown();
         assert_eq!(
             get(&mut mgmt, "instances/outstanding/0/paused").await,
