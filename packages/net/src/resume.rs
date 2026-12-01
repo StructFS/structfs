@@ -76,16 +76,29 @@ struct Ids {
 }
 
 impl Ids {
-    /// The guest id for inner handle `inner`, minting one on first sight.
-    fn guest(&mut self, inner: u64) -> u64 {
+    /// The guest id for inner handle `inner`, minting one on first sight:
+    /// `resource_limit` once the id space is exhausted (never a wrap onto
+    /// an id held).
+    fn guest(&mut self, inner: u64) -> Result<u64, Error> {
         if let Some(guest) = self.guest_of.get(&inner) {
-            return *guest;
+            return Ok(*guest);
         }
         let guest = self.next;
-        self.next += 1;
+        self.next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| Error::resource_limit("the view's handle ids are exhausted"))?;
         self.guest_of.insert(inner, guest);
         self.slots.insert(guest, Slot::Live(inner));
-        guest
+        Ok(guest)
+    }
+
+    /// Whether another id can be minted.
+    fn can_mint(&self) -> Result<(), Error> {
+        match self.next.checked_add(1) {
+            Some(_) => Ok(()),
+            None => Err(Error::resource_limit("the view's handle ids are exhausted")),
+        }
     }
 
     fn release(&mut self, guest: u64) {
@@ -574,13 +587,18 @@ impl<N: DetachedStore + Clone + Sync + 'static> Resume<N> {
                 }
                 held.push((id, request, entry.get("node").cloned()));
             }
+            // An export writes `next` as a non-negative i64: anything past
+            // it would not round-trip, and could exhaust the ids at once.
             let next = match nexts.get(name) {
                 Some(Value::Integer(n)) => u64::try_from(*n).ok(),
-                Some(Value::Unsigned(n)) => Some(*n),
+                Some(Value::Unsigned(n)) if i64::try_from(*n).is_ok() => Some(*n),
                 _ => None,
             };
             let Some(next) = next.filter(|next| held.iter().all(|(id, ..)| id < next)) else {
-                return bad(format!("next/{name}: an integer past every {name} id held"));
+                return bad(format!(
+                    "next/{name}: an integer past every {name} id held, at most {}",
+                    i64::MAX
+                ));
             };
             parsed.push((kind, held, next));
         }
@@ -641,8 +659,9 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             let ids = table.of(*kind);
             let out = ready.get_mut(section).expect("the lens's sections");
             for (id, entry) in &inner[section] {
-                if let Some(id) = PathComponent::id_of(id) {
-                    out.insert(ids.guest(id).to_string(), entry.clone());
+                // An entry no id is left for is not the guest's to see.
+                if let Some(Ok(id)) = PathComponent::id_of(id).map(|id| ids.guest(id)) {
+                    out.insert(id.to_string(), entry.clone());
                 }
             }
             for (guest, slot) in &ids.slots {
@@ -717,7 +736,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
         let ids = table.of(kind);
         if let Some(Value::Map(inner)) = inner {
             for id in inner.keys().filter_map(|id| PathComponent::id_of(id)) {
-                ids.guest(id);
+                ids.guest(id)?;
             }
         }
         let held: Vec<u64> = ids
@@ -750,10 +769,10 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             Some(Slot::Live(inner)) => {
                 let answer = self.inner.value(&kind.path(inner).join(&rest)).await?;
                 if kind == Kind::Listener && sub == ["accept"] {
-                    return Ok(answer
-                        .as_ref()
-                        .and_then(|link| Kind::Conn.id_of_link(link))
-                        .map(|conn| Kind::Conn.link(self.lock().conns.guest(conn))));
+                    return match answer.as_ref().and_then(|link| Kind::Conn.id_of_link(link)) {
+                        Some(conn) => Ok(Some(Kind::Conn.link(self.lock().conns.guest(conn)?))),
+                        None => Ok(None),
+                    };
                 }
                 Ok(answer)
             }
@@ -798,12 +817,14 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             _ => None,
         };
         if let Some(kind) = opens {
+            // Nothing is opened that no id is left for.
+            self.lock().of(kind).can_mint()?;
             let written = self.inner.write(&path, value.clone()).await?;
             return match kind.id_of_path(&written) {
                 Some(inner) => {
                     let mut table = self.lock();
                     let ids = table.of(kind);
-                    let guest = ids.guest(inner);
+                    let guest = ids.guest(inner)?;
                     ids.requests.insert(guest, value);
                     Ok(kind.path(guest))
                 }
@@ -1226,6 +1247,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next, p("tcp/conns/3"));
+    }
+
+    /// Archive R2-S2: a crafted `next` cannot overflow the ids — one past
+    /// what an export writes is refused — and an exhausted id space is
+    /// `resource_limit`, never a panic or a wrap onto a held id.
+    #[tokio::test]
+    async fn handle_ids_never_overflow() {
+        let live = Resume::new(MemoryNetwork::new());
+        let good = live.export().await.unwrap();
+        let next = |n: Value| {
+            let mut state = good.clone();
+            if let Value::Map(map) = &mut state {
+                if let Some(Value::Map(next)) = map.get_mut("next") {
+                    next.insert("conns".into(), n);
+                }
+            }
+            state
+        };
+        for refused in [
+            Value::Unsigned(u64::MAX),
+            Value::Unsigned(i64::MAX as u64 + 1),
+        ] {
+            let fork = Resume::new(MemoryNetwork::new());
+            assert!(
+                matches!(
+                    fork.import(&next(refused.clone())),
+                    Err(Error::InvalidArgument { .. })
+                ),
+                "{refused:?}"
+            );
+        }
+        // The largest an export writes: the next connection takes it.
+        let mut fork = Resume::new(MemoryNetwork::new());
+        fork.import(&next(Value::Integer(i64::MAX))).unwrap();
+        fork.resume().await;
+        write(&mut fork, "tcp/listen", port(0)).await.unwrap();
+        let Some(Value::String(target)) = read(&mut fork, "tcp/listeners/0/local").await.unwrap()
+        else {
+            panic!("no local address")
+        };
+        let at = write(&mut fork, "tcp/connect", to(&target)).await.unwrap();
+        assert_eq!(at.to_string(), format!("tcp/conns/{}", i64::MAX));
+        // Exhausted: refused, nothing opened.
+        fork.lock().conns.next = u64::MAX;
+        assert!(matches!(
+            write(&mut fork, "tcp/connect", to(&target)).await,
+            Err(Error::ResourceLimit { .. })
+        ));
+        assert_eq!(fork.lock().conns.next, u64::MAX);
+        // Nothing was opened inside that the guest could not be given.
+        read(&mut fork, "tcp/conns").await.unwrap();
     }
 
     /// An import is strict and atomic, into a fresh view only.
