@@ -1,9 +1,12 @@
 # Turns, Checkpoints and Inspection
 
-**Status: Draft — stage 1 (turns) implemented in the reference runtime**
-(*Turns* and *Transcript Additions*, `Live` and `Seeded`; `Simulation` refuses
-turn-driven Blocks, and only shutdown releases a stop). Holds, checkpoints,
-observation and the browser host are later stages (*What Changes From Today*).
+**Status: Draft — stages 1 and 2a implemented in the reference runtime**
+(stage 1: *Turns* and *Transcript Additions*, `Live` and `Seeded`; stage 2a:
+*Holds*, step, *The Management Store* without checkpoints, pages, blobs,
+restore, `accept`, `checkpointable` and `observe`, and the parts of
+*Controlling turns* that need no checkpoint). `Simulation` refuses
+turn-driven Blocks. Checkpoints, observation and the browser host are later
+stages (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from
@@ -1283,7 +1286,12 @@ write <inst>/paused false                        # release the management hold
 - A Block that returns `3` takes its stop hold, and `turn.status` reads
   `stopped`. `write <inst>/blocks/<b>/turn {"resume": true}` releases the
   stop hold, and a `step` runs one turn without releasing it.
-- Reads of `turn`, the handle and `paused` are class `observation`.
+- Reads of `turn`, the handle and `paused` are class `observation`. A
+  descriptor declares one `class` for a path's reads and writes alike, and
+  a hold-taking write's acknowledgement is recorded (*Sinks*), so the
+  descriptors of the writable paths (`paused`, `turn`, `step`) declare no
+  class: a Block's reads of them are recorded as `input`, which only
+  records more than needed.
 
 ## Observation
 
