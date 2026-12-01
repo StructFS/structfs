@@ -463,7 +463,7 @@ impl Spawner {
         // A seeded continuation is only the original's under the same seed.
         let mode = crate::runtime::determinism_value(runtime.ctx().determinism());
         let captured = value.get(&path!("determinism")).cloned();
-        if captured.as_ref() != Some(&mode) {
+        if !crate::runtime::same_determinism(captured.as_ref(), runtime.ctx().determinism()) {
             return Err(Error::conflict(format!(
                 "the checkpoint was taken under determinism {captured:?}, and this runtime's \
                  is {mode:?}"

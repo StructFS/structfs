@@ -37,7 +37,7 @@ mod start;
 pub use config::{RuntimeConfig, StdioProvider};
 pub use instance::AssemblyInstance;
 pub(crate) use instance::{register_spawned, SpawnedChildren};
-pub(crate) use instantiate::{determinism_value, Source};
+pub(crate) use instantiate::{determinism_value, same_determinism, Source};
 pub use loader::{ArtifactLoader, WasmBlockDriver};
 pub use request::AssemblyRequest;
 pub use shutdown::ShutdownReport;
