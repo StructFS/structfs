@@ -36,10 +36,17 @@ The guest provides:
 ```
 
 - `block_alloc(len)` returns a pointer to `len` bytes of guest memory
-  the host may write into during the current call. It is the guest's
-  single obligation beyond the entry points; a bump allocator suffices.
-- `manifest` fills the ret record with the JSON manifest bytes
-  (spec 01) and returns status 0.
+  the host may write into during the current call, **aligned to 8
+  bytes**. It is the guest's single obligation beyond the entry points;
+  a bump allocator suffices if it rounds its cursor up to 8. Hosts may
+  rely on that alignment only to place a ret record (see below); they
+  copy payloads byte-wise and assume nothing else about the buffer.
+  The host calls it only with `len > 0`.
+- `manifest` fills the ret record it is passed with `{ptr, len}` of the
+  JSON manifest bytes (spec 01) and returns status 0. The guest fills
+  this record itself, pointing at bytes in its own memory (static bytes
+  are fine); the host calls no `block_alloc` for the manifest payload and
+  copies it out before making any other call.
 - `run` is the block's main; its return value is the exit code used
   only if the block did not write `iso/shutdown/complete` (which takes
   precedence, as for every binding).
@@ -54,16 +61,26 @@ The guest provides:
 offset 0: u32 ptr    offset 4: u32 len
 ```
 
-The host fills it by calling `block_alloc(len)`, copying the payload,
-and storing `{ptr, len}`. Ownership of the buffer passes to the guest;
-the host retains no pointers after the call returns. What the payload
-is depends on the status:
+Who provides the record, and who fills it, depends on the call:
+
+- **`read` and `write`** (imports): the guest provides the record. The
+  host fills it by calling `block_alloc(len)`, copying the payload, and
+  storing `{ptr, len}`; an empty payload stores `{0, 0}` without calling
+  `block_alloc`. Ownership of the buffer passes to the guest; the host
+  retains no pointers after the call returns.
+- **`manifest`** (export): the host provides the record, taking its 8
+  bytes from `block_alloc(8)` (8-aligned, so 4-aligned as a record
+  must be); the guest fills it. The record and the bytes it points at
+  stay the guest's; the host neither frees nor reuses them, so a host
+  that goes on to run the same instance leaves those 8 bytes allocated.
+
+What the payload is depends on the status:
 
 | status | ret payload |
 |---|---|
 | `0` (read) | the data bytes, in the block's declared serialization |
 | `0` (write) | the result path, UTF-8, in the caller's namespace |
-| `0` (manifest) | the manifest JSON bytes |
+| `0` (manifest) | the manifest JSON bytes, placed by the guest |
 | `1` (absent) | none — ret is zeroed |
 | `< 0` (error) | a UTF-8 diagnostic message |
 
@@ -119,6 +136,33 @@ them.)
    revisions use a new import module name; the two-function surface is
    expected to be stable.
 
+## Declared memory
+
+A block's manifest (spec 01) may declare the most linear memory it needs,
+in bytes:
+
+```json
+{ "serialization": "application/json", "memory": { "max": 134217728 } }
+```
+
+`memory` is an object; its `max` is a positive integer number of bytes.
+Hosts admit the declared need against the instance's budget — the
+runtime's configured ceiling (in `fw`, `--memory-limit`; 4 GiB, the whole
+wasm32 address space, by default), or a per-run policy's tighter one:
+
+- a need within the budget caps each of the block's linear memories at
+  that need (its initial size included: a module whose initial memory
+  exceeds it cannot instantiate, and growth past it fails);
+- a need above the budget refuses instantiation with a typed
+  `resource_limit` error (status `-8` where it crosses the boundary) whose
+  diagnostic names both numbers;
+- a block that declares nothing gets 64 MiB (or the budget, when lower).
+
+A malformed `memory` (not an object, or a `max` that is not a positive
+integer) is a manifest error. The declaration is the binding-neutral part
+of the manifest: the reference runtime applies it to the component
+binding too, to every core memory a component instantiates.
+
 ## Relation to the other bindings
 
 Identical semantics to the native trait binding and the component
@@ -144,6 +188,7 @@ declare function structfs_read(p: usize, pl: i32, ret: usize): i32;
 @external("structfs", "write")
 declare function structfs_write(p: usize, pl: i32, d: usize, dl: i32, ret: usize): i32;
 
+// heap.alloc aligns to 16, which satisfies block_alloc's 8.
 export function block_alloc(len: i32): usize { return heap.alloc(len); }
 
 // Copy out and free the host-filled buffer. An empty payload has no

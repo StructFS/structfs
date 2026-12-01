@@ -34,6 +34,22 @@ marks changes that need caller edits or change observable behaviour.
   `replay_key` checked before replay. Specs 08, 11, 12 and 13 cross-reference
   it, and spec 13's "Resumable execution and inspection" points to it.
 
+### Added
+
+#### Featherweight
+
+- **The core binding's imports are public.**
+  `core_wasm::add_to_linker` / `add_to_linker_async` add the
+  `structfs.read`/`structfs.write` imports (spec 11) to an adapter's own
+  Wasmtime linker, over a `core_wasm::CoreImports` (store, codec, format;
+  optionally `metered` and `governed`) found in the store data by a
+  function the adapter passes. A `WasmBlockDriver` that runs the core
+  binding with its own loop (turns rather than one `run()` call) keeps the
+  runtime's range checks, 64 MiB transfer cap, `block_alloc` delivery,
+  typed status codes, meter samples and cancellation check instead of
+  rewriting them. Like the `adapter` hooks, the API names the re-exported
+  Wasmtime's types.
+
 ### Changed
 
 #### net: a read EOF leaves the readiness lens
@@ -355,6 +371,51 @@ marks changes that need caller edits or change observable behaviour.
   public block that is a nested assembly, and the runtime library's own
   `null` default are unchanged. Such a block now also reads `fw`'s real
   stdin rather than EOF.
+
+#### Isotope spec 11 (block_alloc alignment, the manifest's ret record)
+
+- **`block_alloc` returns 8-aligned buffers, and the `manifest` ret record
+  is the host's to provide and the guest's to fill.** Spec 11 said nothing
+  about alignment, while both reference hosts pass `block_alloc(8)` to
+  `manifest` as a 4-aligned ret record; and its prose had the host fill
+  every ret record, while `manifest` has the guest fill it. The binding
+  now requires 8-byte alignment of `block_alloc` (hosts rely on it only
+  to place that record; payloads are copied byte-wise) and states who
+  provides and fills each record. `featherweight-guest`'s `block_alloc`
+  allocated with alignment 1 (8 only by its allocator's habit); it now
+  allocates with alignment 8 and frees received buffers with that layout.
+
+#### Featherweight (raw records)
+
+- **A namespace decodes raw records.** `Namespace::write` with
+  `Record::raw(bytes, application/cbor)` failed with
+  `UnsupportedFormat(application/cbor)` on `iso/` paths, although the
+  standard transports read CBOR. The namespace now decodes a raw record in
+  the format it names with `MultiCodec::standard()` (JSON, CBOR,
+  FlexBuffers, tagged Value JSON) before the transcript or any store sees
+  it. Another format is `UnsupportedFormat` naming it; bytes that do not
+  decode are the codec's decode error.
+
+#### Featherweight (declared memory)
+
+- **Breaking — a block declares its linear memory; engines hold a
+  ceiling.** A manifest may declare `"memory": {"max": BYTES}` (spec 11,
+  *Declared memory*). Both bindings admit it against the engine's
+  ceiling at preparation — a need above it refuses instantiation with a
+  typed `resource_limit` error naming both numbers — and cap the block's
+  memories at it; a block declaring nothing keeps 64 MiB. The ceiling
+  defaults to 4 GiB (`adapter::DEFAULT_MEMORY_CEILING`), so a block whose
+  initial memory exceeds 64 MiB (a container) starts under `fw`'s
+  defaults once it declares its need, beside small blocks that keep
+  64 MiB. `CoreWasmEngine::with_limits` and `ComponentEngine::with_limits`
+  now take that ceiling, and `fw --memory-limit` sets it: an undeclared
+  block no longer gets the raised limit, so a block that relied on
+  `--memory-limit` alone declares `memory.max` instead.
+  `ExecutionPolicy::with_memory_bytes` still grants an undeclared block its
+  limit, and is the run's ceiling for a declared one.
+  `CoreWasmBlock::declared_memory` reports the declaration;
+  `adapter::declared_memory` and `adapter::admit_memory` are the shared
+  rule for adapters.
 
 ## 0.5.0 — published
 

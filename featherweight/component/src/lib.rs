@@ -119,28 +119,32 @@ fn wasm(operation: &'static str) -> impl Fn(wasmtime::Error) -> RuntimeError {
 pub struct ComponentEngine {
     engine: Engine,
     _ticker: adapter::EpochTicker,
-    /// Per-store linear-memory ceiling, applied to every core memory a
-    /// component instantiates.
-    memory_limit: usize,
+    /// The most linear memory a component's manifest may declare (spec 11,
+    /// *Declared memory*, shared by both bindings).
+    memory_ceiling: usize,
 }
 
 impl ComponentEngine {
     /// An engine with the default 10 ms epoch tick and the core binding's
-    /// default 64 MiB per-memory ceiling.
+    /// memory defaults: each core memory gets what the manifest declares,
+    /// up to a 4 GiB ceiling, or 64 MiB when it declares nothing.
     pub fn new() -> Result<Arc<Self>> {
         Self::with_epoch_interval(adapter::DEFAULT_EPOCH_INTERVAL)
     }
 
     /// An engine whose ticker interrupts cancelled guests every `interval`.
     pub fn with_epoch_interval(interval: std::time::Duration) -> Result<Arc<Self>> {
-        Self::with_limits(interval, adapter::DEFAULT_MEMORY_LIMIT)
+        Self::with_limits(interval, adapter::DEFAULT_MEMORY_CEILING)
     }
 
     /// An engine whose ticker interrupts cancelled guests every `interval`
-    /// and whose stores cap each linear memory at `memory_limit` bytes
-    /// (growth past it traps the guest).
-    pub fn with_limits(interval: std::time::Duration, memory_limit: usize) -> Result<Arc<Self>> {
-        if memory_limit == 0 {
+    /// and which admits a component's declared memory against
+    /// `memory_ceiling` bytes (a component declaring more is refused at
+    /// preparation). Each core memory is capped at the declared need, or
+    /// at 64 MiB (the ceiling, when lower) for a component declaring none;
+    /// growth past the cap traps the guest.
+    pub fn with_limits(interval: std::time::Duration, memory_ceiling: usize) -> Result<Arc<Self>> {
+        if memory_ceiling == 0 {
             return Err(RuntimeError::EngineConfig(
                 "memory limit must be positive".into(),
             ));
@@ -153,7 +157,7 @@ impl ComponentEngine {
         Ok(Arc::new(Self {
             engine,
             _ticker: ticker,
-            memory_limit,
+            memory_ceiling,
         }))
     }
 
@@ -182,8 +186,14 @@ impl ComponentEngine {
     pub fn prepare(self: &Arc<Self>, bytes: &[u8]) -> Result<PreparedComponent> {
         let component = Component::new(&self.engine, bytes).map_err(wasm("component"))?;
         let linker = self.linker::<NoOpStore, NoCodec>()?;
-        let state =
-            WasmBlockState::limited(NoOpStore, NoCodec, Format::OCTET_STREAM, self.memory_limit);
+        // Up to the ceiling: what the component declares is not known
+        // until its manifest is read.
+        let state = WasmBlockState::limited(
+            NoOpStore,
+            NoCodec,
+            Format::OCTET_STREAM,
+            self.memory_ceiling,
+        );
         let mut store = Store::new(&self.engine, state);
         store.limiter(|state| &mut state.limits);
         store.set_fuel(MANIFEST_FUEL).map_err(wasm("fuel"))?;
@@ -194,11 +204,19 @@ impl ComponentEngine {
             .featherweight_block_block()
             .call_manifest(&mut store)
             .map_err(wasm("manifest"))?;
+        let memory = self.admit_memory(&manifest)?;
         Ok(PreparedComponent {
             engine: self.clone(),
             component,
             manifest,
+            memory,
         })
+    }
+
+    /// Each core memory's cap for a component with this manifest: its
+    /// declared need, admitted against the ceiling, or the 64 MiB default.
+    fn admit_memory(&self, manifest: &[u8]) -> Result<usize> {
+        adapter::admit_memory(adapter::declared_memory(manifest)?, self.memory_ceiling)
     }
 }
 
@@ -209,6 +227,8 @@ pub struct PreparedComponent {
     engine: Arc<ComponentEngine>,
     component: Component,
     manifest: Vec<u8>,
+    /// Each core memory's cap (the admitted declared need, or 64 MiB).
+    memory: usize,
 }
 
 impl PreparedComponent {
@@ -235,10 +255,10 @@ impl PreparedComponent {
         C: Codec + Send + Sync + 'static,
     {
         let linker = self.engine.linker::<S, C>()?;
-        let state = WasmBlockState::limited(root, codec, format, self.engine.memory_limit);
+        let state = WasmBlockState::limited(root, codec, format, self.memory);
         let mut store = Store::new(&self.engine.engine, state);
         store.limiter(|state| &mut state.limits);
-        usage.configure_wasm(fuel, Some(self.engine.memory_limit));
+        usage.configure_wasm(fuel, Some(self.memory));
         adapter::arm_store(&mut store, fuel, false, move || {
             if cancel.is_cancelled() {
                 Err("guest interrupted: immediate shutdown".to_string())
@@ -533,6 +553,36 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// Components share the core binding's declared-memory admission: the
+    /// manifest's `memory.max` caps each core memory, a need above the
+    /// ceiling is a typed `resource_limit`, and none declared is 64 MiB.
+    #[tokio::test]
+    async fn declared_memory_is_admitted_against_the_ceiling() {
+        let ceiling = 96 << 20;
+        let engine =
+            ComponentEngine::with_limits(adapter::DEFAULT_EPOCH_INTERVAL, ceiling).unwrap();
+        assert_eq!(
+            engine
+                .admit_memory(br#"{"memory":{"max":83886080}}"#)
+                .unwrap(),
+            80 << 20
+        );
+        assert_eq!(
+            engine.admit_memory(br#"{"name":"x"}"#).unwrap(),
+            adapter::DEFAULT_MEMORY_LIMIT
+        );
+        let err = engine
+            .admit_memory(br#"{"memory":{"max":134217728}}"#)
+            .unwrap_err();
+        assert!(
+            matches!(&err, RuntimeError::Store(e)
+                if featherweight_runtime::ErrorKind::of(e)
+                    == featherweight_runtime::ErrorKind::ResourceLimit),
+            "{err}"
+        );
+        assert!(err.to_string().contains(&ceiling.to_string()), "{err}");
     }
 
     #[tokio::test]

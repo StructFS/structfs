@@ -8,15 +8,26 @@
 //!
 //! Result delivery: the host calls the guest's `block_alloc`, copies the
 //! payload into the returned buffer, and stores `{ptr, len}` (two
-//! little-endian u32s) at the caller-provided ret pointer. Calls are
-//! stateless; the typed error taxonomy crosses as negative status codes
-//! ([`crate::protocol::ErrorKind::status`]).
+//! little-endian u32s) at the caller-provided ret pointer. For the
+//! `manifest` export the roles turn around: the host takes the record from
+//! `block_alloc(8)` (which the binding requires to be 8-aligned) and the
+//! guest fills it. Calls are stateless; the typed error taxonomy crosses
+//! as negative status codes ([`crate::protocol::ErrorKind::status`]).
 //!
 //! There is one engine model: a [`CoreWasmEngine`] compiles and inspects
 //! an artifact once ([`CoreWasmEngine::prepare`]), and every run of the
 //! resulting [`CoreWasmBlock`] gets a fresh Wasmtime store. The import
 //! bodies are written once (in `imports`) and instantiated for the
-//! synchronous and the asynchronous linker.
+//! synchronous and the asynchronous linker. They are public
+//! ([`add_to_linker`], [`add_to_linker_async`], over [`CoreImports`]), so
+//! an adapter's driver can run this binding with its own run loop.
+//!
+//! Memory: a block's manifest may declare the most linear memory it needs
+//! (`"memory": {"max": <bytes>}`, spec 11 *Declared memory*). It is
+//! admitted against the engine's ceiling at preparation (a need above it
+//! is a `resource_limit` error naming both) and against a run policy's
+//! tighter ceiling at each run; an undeclared need gets 64 MiB
+//! ([`crate::adapter::DEFAULT_MEMORY_LIMIT`]).
 
 use std::sync::Arc;
 
@@ -34,6 +45,7 @@ use crate::{ExecutionMeter, ExecutionOutcome, ExecutionPolicy, GrowthFailure};
 
 mod imports;
 
+pub use imports::{add_to_linker, add_to_linker_async, CoreImports};
 use imports::{async_linker, checked_range, sync_linker, CoreState};
 
 /// A no-op store for use during manifest retrieval.
@@ -82,7 +94,8 @@ pub struct CoreWasmEngine {
     handle: tokio::runtime::Handle,
     _ticker: adapter::EpochTicker,
     compilation: Arc<tokio::sync::Semaphore>,
-    memory_limit: usize,
+    /// The most linear memory a block may declare (and a run policy grant).
+    memory_ceiling: usize,
     sessions: Arc<tokio::sync::Semaphore>,
 }
 
@@ -98,28 +111,33 @@ impl CoreWasmEngine {
     /// One engine and one 10 ms epoch ticker; at most `compile_parallelism`
     /// compilations run concurrently. No guest memory is shared.
     ///
-    /// At most 10,000 runs hold a store at once (64 MiB linear-memory
-    /// ceiling each); a run that finds every slot taken waits for one,
-    /// cancellably and within its deadline — observe the pressure with
-    /// [`CoreWasmEngine::available_sessions`]. Use
-    /// [`CoreWasmEngine::with_limits`] for other caps; a runtime's built-in
-    /// `.wasm` loader uses these defaults unless given an engine with
-    /// `RuntimeConfig::with_core_engine`.
+    /// At most 10,000 runs hold a store at once; a run that finds every
+    /// slot taken waits for one, cancellably and within its deadline —
+    /// observe the pressure with [`CoreWasmEngine::available_sessions`].
+    /// Each store gets the linear memory its block's manifest declares, up
+    /// to a 4 GiB ceiling ([`adapter::DEFAULT_MEMORY_CEILING`]), or 64 MiB
+    /// when it declares none. Use [`CoreWasmEngine::with_limits`] for other
+    /// caps; a runtime's built-in `.wasm` loader uses these defaults unless
+    /// given an engine with `RuntimeConfig::with_core_engine`.
     pub fn new(compile_parallelism: usize) -> Result<Arc<Self>> {
-        Self::with_limits(compile_parallelism, 10_000, adapter::DEFAULT_MEMORY_LIMIT)
+        Self::with_limits(compile_parallelism, 10_000, adapter::DEFAULT_MEMORY_CEILING)
     }
 
-    /// Bound active stores and per-store linear memory. Waiting for a store
-    /// slot is cancellable; the HTTP edge must separately bound admission.
+    /// Bound active stores and per-store linear memory: `memory_ceiling`
+    /// is the most a block's manifest may declare (a block that declares
+    /// more is refused at preparation) and a run policy may grant; a block
+    /// that declares nothing gets 64 MiB, or the ceiling when lower.
+    /// Waiting for a store slot is cancellable; the HTTP edge must
+    /// separately bound admission.
     pub fn with_limits(
         compile_parallelism: usize,
         max_sessions: usize,
-        memory_limit: usize,
+        memory_ceiling: usize,
     ) -> Result<Arc<Self>> {
         Self::with_epoch_interval(
             compile_parallelism,
             max_sessions,
-            memory_limit,
+            memory_ceiling,
             adapter::DEFAULT_EPOCH_INTERVAL,
         )
     }
@@ -130,10 +148,10 @@ impl CoreWasmEngine {
     pub fn with_epoch_interval(
         compile_parallelism: usize,
         max_sessions: usize,
-        memory_limit: usize,
+        memory_ceiling: usize,
         epoch_interval: std::time::Duration,
     ) -> Result<Arc<Self>> {
-        if max_sessions == 0 || memory_limit == 0 {
+        if max_sessions == 0 || memory_ceiling == 0 {
             return Err(RuntimeError::EngineConfig(
                 "session and memory limits must be positive".into(),
             ));
@@ -152,7 +170,7 @@ impl CoreWasmEngine {
             handle: tokio::runtime::Handle::current(),
             _ticker: ticker,
             compilation: Arc::new(tokio::sync::Semaphore::new(compile_parallelism)),
-            memory_limit,
+            memory_ceiling,
             sessions: Arc::new(tokio::sync::Semaphore::new(max_sessions)),
         }))
     }
@@ -216,28 +234,35 @@ impl CoreWasmEngine {
         let module =
             Module::new(&self.engine, bytes).map_err(|e| RuntimeError::wasm("module", e))?;
         let manifest = self.inspect(&module)?;
+        // A need above the ceiling is refused here, before any block of
+        // the assembly starts.
+        let declared_memory = adapter::declared_memory(&manifest)?;
+        adapter::admit_memory(declared_memory, self.memory_ceiling)?;
         Ok(CoreWasmBlock {
             engine: self.clone(),
             module,
             manifest,
+            declared_memory,
             session: None,
         })
     }
 
     /// Instantiate once over a no-op store and call the guest's `manifest`
     /// export (spec 01), fuel-bounded. Also checks the `run` export exists.
+    /// The instance may use up to the engine's ceiling: what the block
+    /// declares is not known until its manifest is read.
+    ///
+    /// The host takes the ret record's 8 bytes from the guest's
+    /// `block_alloc` (8-aligned, spec 11); the guest fills it, pointing at
+    /// manifest bytes of its own.
     fn inspect(&self, module: &Module) -> Result<Vec<u8>> {
         let linker = sync_linker::<NoOpStore, NoCodec>(&self.engine)?;
         let mut store = Store::new(
             &self.engine,
             CoreState {
-                store: NoOpStore,
-                codec: NoCodec,
-                format: Format::OCTET_STREAM,
-                limits: self.store_limits(self.memory_limit, GrowthFailure::Trap),
-                meter: None,
+                imports: CoreImports::new(NoOpStore, NoCodec, Format::OCTET_STREAM),
+                limits: self.store_limits(self.memory_ceiling, GrowthFailure::Trap),
                 memory: None,
-                execution: None,
             },
         );
         store.limiter(|state| &mut state.limits);
@@ -303,6 +328,8 @@ pub struct CoreWasmBlock {
     engine: Arc<CoreWasmEngine>,
     module: Module,
     manifest: Vec<u8>,
+    /// The manifest's `memory.max`, admitted against the engine ceiling.
+    declared_memory: Option<usize>,
     session: Option<Arc<CoreWasmSession>>,
 }
 
@@ -347,20 +374,38 @@ impl CoreWasmBlock {
         &self.manifest
     }
 
+    /// The linear memory the block's manifest declares it needs
+    /// (`memory.max`, spec 11), if any.
+    pub fn declared_memory(&self) -> Option<usize> {
+        self.declared_memory
+    }
+
+    /// The run's linear-memory limit. A policy's `memory_bytes` must be
+    /// positive and within the engine ceiling; it is the run's ceiling
+    /// for a declared need (one above it is a `resource_limit` error) and
+    /// the run's limit for a block that declares none. Without a policy
+    /// limit, a declared need gets what it declares and an undeclared one
+    /// 64 MiB (or the engine ceiling, when lower).
+    fn run_memory(&self, policy: &ExecutionPolicy) -> Result<usize> {
+        let ceiling = self.engine.memory_ceiling;
+        match (self.declared_memory, policy.memory_bytes) {
+            (_, Some(bytes)) if bytes == 0 || bytes > ceiling => Err(RuntimeError::Policy(
+                "memory limit must be positive and cannot exceed engine ceiling".into(),
+            )),
+            (None, Some(bytes)) => Ok(bytes),
+            (declared, bytes) => adapter::admit_memory(declared, bytes.unwrap_or(ceiling)),
+        }
+    }
+
     /// Wait for an execution slot (the session's, or the engine's) and
-    /// validate the policy. Returns the slot and the memory ceiling.
+    /// validate the policy. Returns the slot and the memory limit.
     async fn admit(
         &self,
         policy: &ExecutionPolicy,
         cancel: &CancelToken,
     ) -> Result<(tokio::sync::OwnedSemaphorePermit, usize)> {
         policy.ensure_active(cancel)?;
-        let memory = policy.memory_bytes.unwrap_or(self.engine.memory_limit);
-        if memory == 0 || memory > self.engine.memory_limit {
-            return Err(RuntimeError::Policy(
-                "memory limit must be positive and cannot exceed engine ceiling".into(),
-            ));
-        }
+        let memory = self.run_memory(policy)?;
         let slots = match &self.session {
             // Session reservations are already owned; use the session's
             // local slots.
@@ -397,14 +442,13 @@ impl CoreWasmBlock {
         } = run;
         meter.configure_wasm(policy.fuel, Some(memory));
         let limits = self.engine.store_limits(memory, policy.growth_failure);
+        let fuel = policy.fuel.unwrap_or(u64::MAX);
         let state = CoreState {
-            store: host,
-            codec,
-            format,
+            imports: CoreImports::new(host, codec, format)
+                .metered(meter.clone(), fuel)
+                .governed(policy, cancel),
             limits,
-            meter: Some((meter.clone(), policy.fuel.unwrap_or(u64::MAX))),
             memory: None,
-            execution: Some((policy, cancel)),
         };
         (Store::new(&self.engine.engine, state), meter)
     }
@@ -416,6 +460,7 @@ impl CoreWasmBlock {
         store.limiter(|state| &mut state.limits);
         let (policy, cancel) = store
             .data()
+            .imports
             .execution
             .clone()
             .ok_or_else(|| RuntimeError::Policy("store has no execution policy".into()))?;
@@ -435,7 +480,7 @@ impl CoreWasmBlock {
         meter: ExecutionMeter,
     ) -> ExecutionOutcome<S> {
         let accounted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some((policy, cancel)) = &store.data().execution {
+            if let Some((policy, cancel)) = &store.data().imports.execution {
                 if !host_panicked {
                     if let Err(error) = policy.ensure_active(cancel) {
                         result = Err(error);
@@ -444,6 +489,7 @@ impl CoreWasmBlock {
             }
             let initial = store
                 .data()
+                .imports
                 .meter
                 .as_ref()
                 .map_or(u64::MAX, |(_, fuel)| *fuel);
@@ -454,7 +500,7 @@ impl CoreWasmBlock {
             }
         }));
         let _ = &mut store;
-        let host = store.into_data().store;
+        let host = store.into_data().imports.into_store();
         meter.finish();
         ExecutionOutcome {
             result,

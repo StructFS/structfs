@@ -71,9 +71,58 @@ pub fn start_ticker(engine: &wasmtime::Engine, interval: Duration) -> Result<Epo
     })))
 }
 
-/// The default per-store linear-memory ceiling every binding applies:
-/// 64 MiB, the core binding's default.
+/// The linear memory every binding grants a block whose manifest declares
+/// no need (spec 11, *Declared memory*): 64 MiB, or the engine's ceiling
+/// when that is lower.
 pub const DEFAULT_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// The default memory ceiling of the runtime's own engines: the most a
+/// manifest may declare before instantiation is refused. 4 GiB, the whole
+/// wasm32 address space (`usize::MAX` on a 32-bit host). An operator lowers
+/// or raises it per engine (`fw --memory-limit`).
+pub const DEFAULT_MEMORY_CEILING: usize = (u32::MAX as usize).saturating_add(1);
+
+/// The linear memory a block's manifest declares it needs: the `memory`
+/// object's `max`, in bytes (spec 11, *Declared memory*). `None` when the
+/// manifest declares none. A `memory` that is not an object, or a `max`
+/// that is not a positive integer, is a [`RuntimeError::Manifest`].
+pub fn declared_memory(manifest: &[u8]) -> Result<Option<usize>> {
+    let manifest: serde_json::Value = serde_json::from_slice(manifest)
+        .map_err(|e| RuntimeError::Manifest(format!("manifest is not JSON: {e}")))?;
+    let Some(memory) = manifest.get("memory") else {
+        return Ok(None);
+    };
+    let memory = memory
+        .as_object()
+        .ok_or_else(|| RuntimeError::Manifest("`memory` must be an object".into()))?;
+    let Some(max) = memory.get("max") else {
+        return Ok(None);
+    };
+    max.as_u64()
+        .filter(|bytes| *bytes > 0)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .map(Some)
+        .ok_or_else(|| {
+            RuntimeError::Manifest(format!(
+                "`memory.max` must be a positive integer of bytes, not {max}"
+            ))
+        })
+}
+
+/// Admit a block's memory need against `ceiling` (the engine's, or a run
+/// policy's tighter one): the declared need when it fits, otherwise a
+/// typed `resource_limit` error naming both numbers; an undeclared need
+/// gets [`DEFAULT_MEMORY_LIMIT`], capped at the ceiling.
+pub fn admit_memory(declared: Option<usize>, ceiling: usize) -> Result<usize> {
+    match declared {
+        None => Ok(DEFAULT_MEMORY_LIMIT.min(ceiling)),
+        Some(need) if need <= ceiling => Ok(need),
+        Some(need) => Err(structfs_core_store::Error::resource_limit(format!(
+            "the block declares {need} bytes of linear memory; the ceiling is {ceiling} bytes"
+        ))
+        .into()),
+    }
+}
 
 /// The resource limiter every binding installs on its stores
 /// (`store.limiter(|state| &mut state.limits)`): each linear memory is
@@ -133,6 +182,56 @@ mod tests {
         let engine = wasmtime::Engine::default();
         let err = start_ticker(&engine, Duration::ZERO).err().unwrap();
         assert!(err.to_string().contains("must be positive"), "{err}");
+    }
+
+    #[test]
+    fn declared_memory_is_the_manifest_memory_max() {
+        assert_eq!(declared_memory(br#"{"serialization":"x"}"#).unwrap(), None);
+        assert_eq!(declared_memory(br#"{"memory":{}}"#).unwrap(), None);
+        assert_eq!(
+            declared_memory(br#"{"memory":{"max":134217728}}"#).unwrap(),
+            Some(128 << 20)
+        );
+        for bad in [
+            &br#"{"memory":5}"#[..],
+            br#"{"memory":{"max":0}}"#,
+            br#"{"memory":{"max":-1}}"#,
+            br#"{"memory":{"max":"1G"}}"#,
+            b"not json",
+        ] {
+            assert!(
+                matches!(declared_memory(bad), Err(RuntimeError::Manifest(_))),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn memory_is_admitted_against_the_ceiling() {
+        let ceiling = 256 << 20;
+        assert_eq!(admit_memory(None, ceiling).unwrap(), DEFAULT_MEMORY_LIMIT);
+        assert_eq!(admit_memory(None, 1 << 20).unwrap(), 1 << 20);
+        assert_eq!(admit_memory(Some(100 << 20), ceiling).unwrap(), 100 << 20);
+        assert_eq!(admit_memory(Some(ceiling), ceiling).unwrap(), ceiling);
+        let err = admit_memory(Some(ceiling + 1), ceiling).unwrap_err();
+        assert_eq!(
+            crate::ErrorKind::of(match &err {
+                RuntimeError::Store(e) => e,
+                other => panic!("{other}"),
+            }),
+            crate::ErrorKind::ResourceLimit
+        );
+        let message = err.to_string();
+        assert!(message.contains(&(ceiling + 1).to_string()), "{message}");
+        assert!(message.contains(&ceiling.to_string()), "{message}");
+    }
+
+    #[test]
+    fn the_default_ceiling_spans_the_wasm32_address_space() {
+        const { assert!(DEFAULT_MEMORY_CEILING > DEFAULT_MEMORY_LIMIT) };
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(DEFAULT_MEMORY_CEILING, 1 << 32);
     }
 
     #[test]

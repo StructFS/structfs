@@ -557,6 +557,12 @@ fn route_context(ctx: &RtCtx) -> structfs_service::CallContext {
 
 /// A block's namespace. Async operations suspend without owning a thread.
 ///
+/// A write may carry a raw record (`Record::raw(bytes, format)`): the
+/// namespace decodes it in the format it names with the standard
+/// transports (JSON, CBOR, FlexBuffers, tagged Value JSON) before any
+/// store sees it. Any other format is `UnsupportedFormat`; bytes that do
+/// not decode are the codec's decode error.
+///
 /// The synchronous [`Reader`]/[`Writer`] facade exists for native blocks,
 /// which the runtime runs on the blocking pool; calling it from async code
 /// panics, as any blocking bridge would.
@@ -913,9 +919,28 @@ impl structfs_core_store::AsyncReader for Namespace {
     }
 }
 
+/// Stores beneath a namespace take values, so a raw record written to it
+/// is decoded first, in the format it names, with the standard transports
+/// the core binding speaks (`MultiCodec::standard`: JSON, CBOR,
+/// FlexBuffers, tagged Value JSON). A format none of them reads is
+/// [`Error::UnsupportedFormat`]; bytes that do not decode are the codec's
+/// own decode error. A parsed record passes through.
+fn parsed(record: Record) -> Result<Record, Error> {
+    if record.is_raw() {
+        let codec = structfs_serde_store::MultiCodec::standard();
+        Ok(Record::parsed(record.into_value(&codec)?))
+    } else {
+        Ok(record)
+    }
+}
+
 #[async_trait::async_trait]
 impl structfs_core_store::AsyncWriter for Namespace {
     async fn write_async(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
+        // Decoded before anything else sees it: the transcript digests,
+        // and every store receives, the same value whichever form the
+        // writer chose.
+        let data = parsed(data)?;
         let class = self.prepare(to).await;
         if class == Some(Class::Observation) {
             // Outside the recording: served live, recorded or replayed.

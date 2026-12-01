@@ -216,14 +216,21 @@ pub mod sdk {
         ) -> i32;
     }
 
-    /// The guest's one obligation: hand the host writable memory.
+    /// What `block_alloc` aligns its buffers to (spec 11): hosts may
+    /// place an 8-byte ret record in one (the `manifest` call's).
+    const ALLOC_ALIGN: usize = 8;
+
+    fn alloc_layout(len: usize) -> std::alloc::Layout {
+        std::alloc::Layout::from_size_align(len, ALLOC_ALIGN).unwrap()
+    }
+
+    /// The guest's one obligation: hand the host writable memory, 8-aligned.
     #[no_mangle]
     pub extern "C" fn block_alloc(len: i32) -> *mut u8 {
         if len <= 0 {
             return std::ptr::null_mut();
         }
-        let layout = std::alloc::Layout::from_size_align(len as usize, 1).unwrap();
-        unsafe { std::alloc::alloc(layout) }
+        unsafe { std::alloc::alloc(alloc_layout(len as usize)) }
     }
 
     /// Take ownership of a host-filled ret buffer.
@@ -231,9 +238,16 @@ pub mod sdk {
         if ret.len == 0 {
             Vec::new()
         } else {
-            // Reclaim the buffer block_alloc handed out (size == len,
-            // align 1 — compatible with Vec<u8>'s layout).
-            unsafe { Vec::from_raw_parts(ret.ptr as *mut u8, ret.len as usize, ret.len as usize) }
+            // Copy out of the buffer block_alloc handed out, then free it
+            // with the layout it was allocated with (align 8 is not
+            // Vec<u8>'s, so the buffer cannot become the Vec).
+            let len = ret.len as usize;
+            let ptr = ret.ptr as *mut u8;
+            unsafe {
+                let bytes = std::slice::from_raw_parts(ptr, len).to_vec();
+                std::alloc::dealloc(ptr, alloc_layout(len));
+                bytes
+            }
         }
     }
 
