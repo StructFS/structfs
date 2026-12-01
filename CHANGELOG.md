@@ -10,6 +10,44 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-runtime: observation (spec 16 stage 3, *Observation*). A
+  read of `<inst>/blocks/<b>/observe/<path>` on the management store is an
+  observation Request to the Block (writes there are `permission_denied`;
+  `blocks/<b>` names the path in `endpoints`, never as a Reference, and
+  `meta` describes it, class `observation`). The Block takes it only in an
+  **observation turn** — `turn(0)`, `woke` `observe`, run at its next
+  boundary (between turns, replayed ones included; idle, without waking
+  it; held; at a pausing seek) — at `iso/server/observe` or
+  `observe/pending`, and answers at `iso/server/observe/responses/{token}`
+  (all three in `iso/meta`); a Request its turn leaves unanswered fails
+  `deadline_exceeded` when the turn ends. Observation turns are outside
+  the run: on no transcript and no session log
+  (`RuntimeConfig::with_observation_log` witnesses them apart), confined
+  (`permission_denied` but `iso/turn/*`, the Requests and host paths
+  declaring class `observation`; peer calls refused), with memory pinned
+  (`memory.grow` returns -1) and every ret record and `block_alloc`
+  result inside the manifest's new `observation_arena` (`{first, pages}`,
+  checked at load); mutable globals and the arena are put back after
+  each. On a held instance the turn is rolled back from a rollback base
+  (an unminted incremental capture; a full one for an instance never
+  captured; a fork's checkpoint), restoring what `written_pages`
+  reports, the arena and the host's writes (every page compared without
+  a hint), and verification fails an observation whose hint
+  under-reported (`conflict`); it needs a checkpointable Block. On a
+  running instance it is a live view: a trap, or (verified) a write
+  outside the arena, fails the Block. A Block is refused observation
+  (`permission_denied`); a run-driven, unstarted or ended one has no
+  observation turns (`conflict`). A Seeded idle wait an observation
+  breaks keeps counting from where it began. Measured in release
+  (`observation_cost_at_one_gib`, ignored): in-place observation of a
+  held 1 GiB instance about 8 ms, a fork of a 1 GiB checkpoint ready to
+  observe in about 135 ms. The `turn-counter` fixture serves `count`,
+  `hash`, `pages` and `probe` from its arena, page 6.
+- featherweight: `fw restore DIR ID --observe [BLOCK=]PATH` (repeatable)
+  inspects a checkpoint instead of running it: restored held, each path
+  read on the Block's observation path, one JSON line printed per read,
+  the fork released. `fw --record DIR` also writes the observation log,
+  `DIR/observation.jsonl`.
 - featherweight-runtime: checkpoints (spec 16 stage 2b, *Checkpoints*).
   The management store serves `checkpoints`, `pages` and `blobs` beside
   `instances`: pages and blobs are content-addressed (`sha256_<hex>`),

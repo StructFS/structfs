@@ -203,6 +203,24 @@ pages and blobs read and write as plain values, so a checkpoint moves to
 another store or process. A resumable mount carries its state across
 through `SeekResume::export` and `import`.
 
+### Observation
+
+A read of `instances/outstanding/<i>/blocks/<b>/observe/<path>` is an
+observation Request (spec 16, *Observation*): the block answers it in an
+**observation turn** — `turn(0)` with `woke` `observe`, at its next
+boundary, reading `iso/server/observe/pending` and writing the
+`respond_to` it names — that no transcript or session log records
+(`RuntimeConfig::with_observation_log` witnesses it apart). It is
+confined: everything but `iso/turn/*`, the observation Requests and host
+paths of class `observation` is `permission_denied`, memory cannot grow,
+and every answer lands in the manifest's `observation_arena`
+(`{"first": p, "pages": n}`). On a held instance its writes are rolled
+back (from `written_pages`, or by comparing every page);
+`ManagementStore::with_verification` checks that hint, and on a running
+instance (a live view) checks that nothing outside the arena changed.
+Restore a checkpoint `"start": "held"` and observe the fork to inspect
+the past.
+
 ### How adapters block
 
 A driver whose guest makes synchronous namespace calls must run that work
