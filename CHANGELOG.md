@@ -26,17 +26,27 @@ marks changes that need caller edits or change observable behaviour.
   primary over a fallback, with an in-memory set of hidden fallback paths)
   is replaced by `Cascade<L>`: a live lower `Reader` that is never written,
   under a copy-on-write `Layer` the cascade holds. The layer is a tree of
-  `LayerNode`s (`Set` for atomic values, `Delete` whiteouts, and opaque or
-  transparent `Map`s) and is serde-serialisable, so overrides *and* deletes
-  survive a restart: in 0.5.0 the hidden set was never persisted, and a
-  deleted default came back when the cascade was rebuilt. A whole-map write
+  `LayerNode`s (`Set` for atomic values, `Delete` whiteouts, opaque or
+  transparent `Map`s, and `Whiteouts` maps that only hold deletes) and is a
+  value (`Layer::to_value`/`Layer::from_value`, a documented stable
+  encoding, and serde). `Cascade::persisted(lower, store, at)` keeps it at
+  a path in any store: restored from there, and written there by every
+  write or `revert` that changes it before the cascade adopts it (a failed
+  store write fails the call and changes nothing), so overrides *and*
+  deletes survive a restart, durably over a `BackedStore` with
+  `Durability::Synced`. In 0.5.0 the hidden set was never persisted, and a
+  deleted default came back when the cascade was rebuilt. A delete holds even beneath a parent the
+  lower store lacks, so a path deleted before the lower store has it stays
+  deleted once it does; such a delete still reads as `MemoryStore`'s (no
+  parent appears). A whole-map write
   is opaque (keys the lower store gains beneath it later stay hidden), a
   deep write is transparent (they show), and a write through an atomic
   lower value (an array element) copies that value into the layer first.
   Lower links whose target the layer touches are inlined in merged
   listings. `Layer::apply` squashes a layer onto a snapshot,
   `Layer::write_to` commits it into a store, and `Cascade::revert` drops
-  the layer's edits beneath a path. The detached impls over a
+  the layer's edits beneath a path (it returns `Result<bool, Error>`, since
+  a persisted revert can fail). The detached impls over a
   `DetachedShared` fallback are gone; wrap the cascade in `Shared` for
   detached access (`DetachedShared` itself stays).
 
@@ -46,12 +56,12 @@ marks changes that need caller edits or change observable behaviour.
   config.write(&path!("font"), Record::parsed(Value::Null))?;
   let (overrides, defaults) = config.into_inner();
 
-  // Now: the layer holds sets and deletes, and persists.
-  let mut config = Cascade::new(defaults);
-  config.write(&path!("font"), Record::parsed(Value::Null))?;
-  let saved = serde_json::to_string(config.layer())?;
-  let (_layer, defaults) = config.into_parts();
-  let config = Cascade::with_layer(defaults, serde_json::from_str(&saved)?);
+  // Now: the layer holds sets and deletes, and persists in a store.
+  let saved = BackedStore::open(
+      JsonFileBacking::new("overrides.json").with_durability(Durability::Synced),
+  )?;
+  let mut config = Cascade::persisted(defaults, saved, path!("layers/config"))?;
+  config.write(&path!("font"), Record::parsed(Value::Null))?; // synced first
   ```
 
   A primary store holding existing overrides migrates by writing each of

@@ -617,6 +617,78 @@ mod tests {
     }
 
     #[test]
+    fn a_persisted_cascade_restarts_with_its_overrides_and_deletes() {
+        use structfs_core_store::Cascade;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("state/overrides.json");
+        let saved = || {
+            BackedStore::open(JsonFileBacking::new(&file).with_durability(Durability::Synced))
+                .unwrap()
+        };
+        let defaults = || {
+            let mut store = MemoryStore::new();
+            for (at, value) in [("theme", "dark"), ("font", "mono"), ("lang", "en")] {
+                store
+                    .write(
+                        &Path::parse(at).unwrap(),
+                        Record::parsed(Value::from(value)),
+                    )
+                    .unwrap();
+            }
+            store
+        };
+        let read = |cascade: &mut Cascade<MemoryStore>, at: &str| {
+            cascade
+                .read(&Path::parse(at).unwrap())
+                .unwrap()
+                .map(|record| record.as_value().unwrap().clone())
+        };
+        let at = path!("layers/config");
+        let layer = {
+            let mut config = Cascade::persisted(defaults(), saved(), at.clone()).unwrap();
+            for (to, value) in [
+                ("theme", Value::from("light")),
+                ("font", Value::Null),
+                // A delete beneath a path the defaults lack yet.
+                ("plugins/foo", Value::Null),
+                ("blob", Value::Bytes(vec![0, 255])),
+            ] {
+                config
+                    .write(&Path::parse(to).unwrap(), Record::parsed(value))
+                    .unwrap();
+            }
+            config.layer().clone()
+        };
+        // The file holds the layer's value, beside anything else.
+        let mut reopened = saved();
+        reopened
+            .write(&path!("other"), Record::parsed(Value::from(1i64)))
+            .unwrap();
+        assert_eq!(
+            reopened.read(&at).unwrap().unwrap().as_value(),
+            Some(&layer.to_value())
+        );
+
+        let mut lower = defaults();
+        lower
+            .write(&path!("plugins/foo"), Record::parsed(Value::from("on")))
+            .unwrap();
+        let mut config = Cascade::persisted(lower, reopened, at.clone()).unwrap();
+        assert_eq!(config.layer(), &layer);
+        assert_eq!(read(&mut config, "theme"), Some(Value::from("light")));
+        assert_eq!(read(&mut config, "font"), None);
+        assert_eq!(read(&mut config, "lang"), Some(Value::from("en")));
+        assert_eq!(read(&mut config, "plugins"), Some(Value::map()));
+        assert_eq!(read(&mut config, "blob"), Some(Value::Bytes(vec![0, 255])));
+        // Reverting is persisted too; an emptied layer deletes its value.
+        assert!(config.revert(&path!("")).unwrap());
+        drop(config);
+        let mut reopened = saved();
+        assert!(reopened.read(&at).unwrap().is_none());
+        assert!(reopened.read(&path!("other")).unwrap().is_some());
+    }
+
+    #[test]
     fn null_delete_is_persisted() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("store.json");
