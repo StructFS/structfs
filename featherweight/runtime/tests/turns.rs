@@ -1104,3 +1104,90 @@ async fn a_split_landing_keeps_the_recorded_turn_boundaries() {
         }
     }
 }
+
+/// Record a counter that stops at its breakpoint at 11000 and is released
+/// by its shutdown: its transcript lines.
+async fn record_a_stop(dir: &std::path::Path) -> (Transcripts, Arc<TranscriptProvider>) {
+    let (transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let assembly = instantiate(&record, dir, &counter_wat(), &["12000"]);
+    let at = Value::Map(BTreeMap::from([("at".to_string(), Value::Integer(11000))]));
+    tokio::time::timeout(Duration::from_secs(5), assembly.write(path!("break"), at))
+        .await
+        .unwrap()
+        .unwrap();
+    let cell = assembly.public_cell();
+    stamp_reaches(&cell, 11000).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cell.state(), BlockState::Running, "held at the breakpoint");
+    assert!(assembly.shutdown(Duration::from_secs(5)).await.complete());
+    let cell = assembly.public_cell();
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    (transcripts, provider)
+}
+
+/// Wait until the Block's `stamp` counter reads `stamp`.
+async fn stamp_reaches(cell: &BlockView, stamp: u64) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while cell.usage().counters.get("stamp").map_or(0, |c| c.value) != stamp {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the stamp never reached {stamp}"));
+}
+
+/// Spec 16, *The export*: a stopped Block gets no ordinary turns until its
+/// stop hold is released. A seek that goes live just after a replayed
+/// `stopped` turn — by operation count, or landing at the stop's stamp —
+/// keeps the hold; only the Block's shutdown releases it here.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seek_past_a_stop_keeps_the_stop_hold() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = record_a_stop(dir.path()).await;
+    let lines = lines_of(&transcripts).await;
+    let ops: Vec<Value> = operations(&lines).unwrap().map(|(_, line)| line).collect();
+    let stopped = ops
+        .iter()
+        .position(|l| op_of(l) == "turned" && field(l, "result") == Some(Value::Integer(3)))
+        .expect("a stopped turn");
+    let horizon = stopped as u64 + 1;
+
+    let seeks = [
+        TranscriptMode::Seek {
+            provider: provider.clone(),
+            to: Arc::new(move |_: &str| Some(horizon)),
+        },
+        TranscriptMode::SeekStamp {
+            provider: provider.clone(),
+            target: "turns/c".into(),
+            stamp: 11000,
+            pause: false,
+            to: Arc::new(|_: &str| None),
+        },
+    ];
+    for (i, mode) in seeks.into_iter().enumerate() {
+        let seek = runtime_with(
+            config().with_transcripts(mode),
+            ScriptedStdio::interactive(),
+        );
+        let assembly = instantiate(&seek, dir.path(), &counter_wat(), &["12000"]);
+        let cell = assembly.public_cell();
+        stamp_reaches(&cell, 11000).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let stamp = cell.usage().counters.get("stamp").map_or(0, |c| c.value);
+        assert_eq!(
+            (cell.state(), stamp),
+            (BlockState::Running, 11000),
+            "seek {i} ran on past the stop without a release"
+        );
+        // Released, it runs on to its end.
+        assert!(assembly.shutdown(Duration::from_secs(5)).await.complete());
+        let cell = assembly.public_cell();
+        assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+        assert_eq!(cell.usage().counters["stamp"].value, 12000, "seek {i}");
+    }
+}

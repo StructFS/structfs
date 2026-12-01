@@ -50,8 +50,10 @@ enum Status {
     /// The last turn returned `1`; the wake that ended its wait, once one
     /// did (a replay takes `woke` from the transcript instead).
     Idle(Option<structfs_core_store::Value>),
-    /// The last turn returned `3` and its stop hold was released.
-    Stopped,
+    /// The last turn returned `3`. `held` until its stop hold is released
+    /// (a stop replayed in a seek's prefix still holds when the seek goes
+    /// live).
+    Stopped { held: bool },
 }
 
 impl Status {
@@ -62,7 +64,7 @@ impl Status {
             Status::Start => turn::woke("start"),
             // A continuation, however the Block got here: after `running`,
             // and after a stop hold is released.
-            Status::Running { .. } | Status::Stopped => turn::woke("budget"),
+            Status::Running { .. } | Status::Stopped { .. } => turn::woke("budget"),
             Status::Idle(Some(woke)) => woke.clone(),
             // Only a replay idles without a wake, and it takes `woke` from
             // its transcript.
@@ -190,13 +192,23 @@ impl CoreWasmBlock {
                     (budget, woke)
                 }
                 NextTurn::Live => {
-                    // A seek that handed off at an idle boundary waits for
-                    // its wake set now: its prefix evaluated none.
-                    if let Status::Idle(None) = status {
-                        status = match namespace(store).idle_wait().await? {
-                            IdleExit::Woke(woke) => Status::Idle(Some(woke)),
-                            IdleExit::Interleaved(never) => match never {},
-                        };
+                    match &mut status {
+                        // A seek that handed off at an idle boundary waits
+                        // for its wake set now: its prefix evaluated none.
+                        Status::Idle(None) => {
+                            status = match namespace(store).idle_wait().await? {
+                                IdleExit::Woke(woke) => Status::Idle(Some(woke)),
+                                IdleExit::Interleaved(never) => match never {},
+                            };
+                        }
+                        // One that handed off at a replayed stop keeps the
+                        // stop hold: the Block gets no ordinary turn until
+                        // it is released (in this stage, by its shutdown).
+                        Status::Stopped { held } if *held => {
+                            cell.wait_shutdown_requested().await;
+                            *held = false;
+                        }
+                        _ => {}
                     }
                     // The remainder of a split turn, then the quantum.
                     let budget = match &mut status {
@@ -293,10 +305,12 @@ impl CoreWasmBlock {
                 turn::STOPPED => {
                     // The stop hold. Holds are a later stage: until then
                     // only a shutdown (which releases every hold) ends it.
-                    if !namespace(store).replays_turns() {
+                    // Replayed, it holds until the seek (if any) goes live.
+                    let replayed = namespace(store).replays_turns();
+                    if !replayed {
                         cell.wait_shutdown_requested().await;
                     }
-                    Status::Stopped
+                    Status::Stopped { held: replayed }
                 }
                 other => {
                     return Err(RuntimeError::wasm(
