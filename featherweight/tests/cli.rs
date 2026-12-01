@@ -734,7 +734,16 @@ fn checkpoints_round_trip_between_fw_processes() {
             "wiring":["c:/services/manage -> $manage"]}"#,
     )
     .unwrap();
-    let first = run(dir.path(), &["run", "saver.json", "--checkpoints", "saved"]);
+    let first = run(
+        dir.path(),
+        &[
+            "run",
+            "saver.json",
+            "--checkpoints",
+            "saved",
+            "--verify-pages",
+        ],
+    );
     assert_eq!(String::from_utf8_lossy(&first.stdout), "AB");
     success(first);
     let saved = dir.path().join("saved");

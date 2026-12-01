@@ -94,6 +94,11 @@ struct Cli {
     /// pages and blobs, for `fw restore` to read in another process.
     #[arg(long, value_name = "DIR", global = true)]
     checkpoints: Option<PathBuf>,
+    /// With --checkpoints or `fw restore`: verification mode (Isotope spec
+    /// 16): every capture also hashes every page and fails when a block's
+    /// `written_pages` hint omitted one that changed. O(memory) per capture.
+    #[arg(long, global = true)]
+    verify_pages: bool,
 }
 
 #[derive(Args)]
@@ -804,7 +809,9 @@ async fn managed(
     if def.imports.contains_key(MANAGE_IMPORT) {
         imports.insert(MANAGE_IMPORT.to_string(), mgmt.host_store());
     }
-    let mut mgmt = mgmt.with_imports(imports);
+    let mut mgmt = mgmt
+        .with_imports(imports)
+        .with_verification(cli.verify_pages);
     let request = match &cli.command {
         Command::Restore {
             dir,
