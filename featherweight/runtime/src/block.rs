@@ -423,6 +423,13 @@ impl BlockCell {
         ]))
     }
 
+    /// Park until a shutdown (of either mode) is requested of this cell.
+    pub(crate) async fn wait_shutdown_requested(&self) {
+        self.gate
+            .wait_until(|| self.lock().shutdown.requested.then_some(()))
+            .await
+    }
+
     /// Park until this cell reaches a terminal state.
     pub(crate) async fn wait_terminal(&self) {
         self.gate

@@ -168,6 +168,7 @@ to a new file `logs`. Rename such files or directories.
 | Two blocks whose keys map to one transcript file (`a b` and `a_b`; `Web` and `web`) shared it | `Conflict` naming both blocks |
 | `--allow-connect` accepted IPv4-embedding IPv6 loopback networks (`[::ffff:127.0.0.0/104]:*` and NAT64, compatible, 6to4 spellings) | Refused, like `127.0.0.0/8` |
 | SIGTERM, SIGINT or SIGHUP killed `fw` at once | A graceful assembly shutdown (`iso/shutdown/requested`); repeats never escalate; `--stop-timeout SECS` (default 10) forces it; SIGQUIT still exits at once |
+| A `stdio/stdin` read or `console/ready` waited on input through a shutdown request; `console/rx/{max}` answered absent | Once shutdown is requested they answer EOF (`rx` empty) when nothing is queued |
 | `fw run`'s public block with no `stdio` got `null` | `host`; say `"stdio": "null"` to keep it silent |
 
 Drop the network flags from replay command lines, give blocks keys that

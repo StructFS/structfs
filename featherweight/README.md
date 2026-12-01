@@ -102,9 +102,12 @@ signal never escalates (a supervisor resending SIGTERM does not turn the
 stop into a kill); it only logs how long the stop has left. The deadline
 does: `--stop-timeout SECS` (10 by default) after the first signal, the
 assembly is stopped forcibly and `fw` dies of that signal, so shells,
-`make` and `timeout` see it killed. SIGQUIT (`Ctrl-\`) ends `fw` at once,
-the escape hatch for a block that ignores the request — the demo shell
-does while it waits for a line. Every way out flushes the blocks' output
+`make` and `timeout` see it killed. The request also ends a block's
+input: a `stdio/stdin` read or `console/ready` waiting on it answers EOF
+(and `console/rx/{max}` with nothing queued, empty), so a block waiting
+for a line — the demo shell at its prompt — stops at once. SIGQUIT
+(`Ctrl-\`) ends `fw` at once, the escape hatch for a block that ignores
+the request while parked elsewhere. Every way out flushes the blocks' output
 and cooks the terminal first; a signal `fw` was started ignoring
 (`nohup`, a shell's `&`) stays ignored.
 

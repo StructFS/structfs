@@ -357,9 +357,13 @@ marks changes that need caller edits or change observable behaviour.
   escalation: past it the assembly is shut down immediately and `fw` dies
   of the signal. SIGQUIT still ends `fw` at once. Output is flushed and
   the terminal cooked on every path; signals ignored at startup stay
-  ignored. A block that never looks at the request (the demo shell
-  waiting for a line) now ends on SIGTERM/SIGINT after the stop timeout
-  rather than at once.
+  ignored. A shutdown request also ends a block's input: a
+  `stdio/stdin` read or `console/ready` waiting on it answers EOF, and
+  `console/rx/{max}` with nothing queued answers empty (EOF) instead of
+  absent; input already queued is still read first. So the demo shell,
+  waiting for a line, exits 0 at once on Ctrl-C or SIGTERM. A block that
+  parks elsewhere and never looks at the request ends at the stop
+  timeout.
 
 #### featherweight (`fw`): `fw run`'s public block prints by default
 

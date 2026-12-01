@@ -108,10 +108,6 @@ struct Setup {
     /// Signals `fw` starts ignoring, as `nohup` or a shell's `&` leave
     /// them.
     ignoring: &'static [libc::c_int],
-    /// `--stop-timeout`: the demo shell parks on its input and never
-    /// looks at `iso/shutdown/requested`, so a stopping signal ends it
-    /// only at this deadline — kept short, so the tests do not wait.
-    stop_timeout: &'static str,
 }
 
 impl Default for Setup {
@@ -122,7 +118,6 @@ impl Default for Setup {
             piped_output: false,
             controlling: false,
             ignoring: &[],
-            stop_timeout: "1",
         }
     }
 }
@@ -169,13 +164,12 @@ fn collect(
 /// ending signals at their defaults but for the `ignoring` ones, ignored.
 fn fw_command(setup: Setup) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fw"));
+    command.arg("shell");
     let Setup {
         controlling,
         ignoring,
-        stop_timeout,
         ..
     } = setup;
-    command.args(["shell", "--stop-timeout", stop_timeout]);
     // SAFETY: only async-signal-safe calls (setsid, ioctl, signal,
     // getrlimit/setrlimit) between fork and exec; nothing allocates.
     unsafe {
@@ -388,7 +382,23 @@ impl Fw {
             self.text()
         );
     }
+
+    /// Wait for a graceful stop: the shell, asked to stop while waiting
+    /// for a line, sees its input end and exits 0 within `within` of
+    /// `since` — never at the 10 s stop timeout — with the terminal cooked.
+    fn stops_promptly(&mut self, since: Instant, within: Duration) {
+        let status = self.exits();
+        let took = since.elapsed();
+        assert_eq!(status.code(), Some(0), "{status:?}: {}", self.text());
+        assert!(took < within, "stopped after {took:?}: {}", self.text());
+        assert_eq!(self.mode(), Mode::Cooked, "{status:?}");
+    }
 }
+
+/// How soon a graceful stop of the waiting shell ends `fw`: well inside
+/// the default stop timeout (10 s). Generous beside the suite's heavy
+/// tests; a stop the deadline forced would take 10 s.
+const PROMPTLY: Duration = Duration::from_secs(3);
 
 impl Drop for Fw {
     fn drop(&mut self) {
@@ -422,15 +432,20 @@ fn the_terminal_is_raw_while_held_and_cooked_after_a_clean_exit() {
     assert_eq!(fw.mode(), Mode::Cooked);
 }
 
-/// A signal that ends `fw` while a block holds the terminal raw: the
-/// terminal is cooked, and `fw` dies of the signal. SIGTERM, SIGHUP and
-/// SIGINT ask the shell to stop, which parked on its input it never sees:
-/// the stop timeout forces the stop. SIGQUIT ends `fw` at once.
+/// A signal while a block holds the terminal raw: the terminal is cooked
+/// again. SIGTERM, SIGHUP and SIGINT ask the assembly to stop: the
+/// shell's wait for a line ends as EOF, and it exits 0 at once (with the
+/// default stop timeout). SIGQUIT ends `fw` at once, dying of it.
 fn a_signal_cooks_the_terminal(signal: Signal) {
     let mut fw = Fw::spawn(Setup::default());
     fw.raw();
+    let sent = Instant::now();
     fw.signal(signal);
-    fw.dies_of(signal);
+    if signal == Signal::QUIT {
+        fw.dies_of(signal);
+    } else {
+        fw.stops_promptly(sent, PROMPTLY);
+    }
 }
 
 #[test]
@@ -454,16 +469,18 @@ fn sigquit_cooks_the_terminal() {
 }
 
 /// Ctrl-C typed at a cooked controlling terminal is SIGINT to `fw`, its
-/// foreground process group: it dies of it (once the stop timeout forces
-/// the stop of a shell parked on its input), the terminal cooked.
+/// foreground process group: a graceful stop, which ends the shell's wait
+/// for a line — `fw` exits 0 within a second or so, the terminal cooked,
+/// never waiting out the stop timeout.
 #[test]
-fn ctrl_c_at_a_cooked_terminal_ends_fw_with_sigint() {
+fn ctrl_c_at_a_cooked_terminal_stops_fw_promptly() {
     let mut fw = Fw::spawn(Setup {
         controlling: true,
         ..Setup::default()
     });
+    let typed = Instant::now();
     fw.types("\x03");
-    fw.dies_of(Signal::INT);
+    fw.stops_promptly(typed, PROMPTLY);
 }
 
 /// Raw, the same key is input: the shell reads it as a command, and `fw`
@@ -551,11 +568,10 @@ fn ignored_signals_stay_ignored() {
     assert_eq!(fw.mode(), Mode::Cooked);
 }
 
-/// Without a terminal nothing changes: what was written is out, and `fw`
-/// dies of the signal (once the stop timeout forces the stop of a shell
-/// parked on its input).
+/// Without a terminal, likewise: the shell waiting on a pipe that stays
+/// open is asked to stop, its read ends as EOF, and `fw` exits 0 promptly.
 #[test]
-fn a_signal_ends_a_run_without_a_terminal_as_before() {
+fn a_signal_stops_a_run_without_a_terminal_promptly() {
     let mut child = fw_command(Setup::default())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -583,6 +599,7 @@ fn a_signal_ends_a_run_without_a_terminal_as_before() {
     }
     let text = String::from_utf8_lossy(&output.lock().unwrap()).into_owned();
     assert!(text.contains("\"tty\": false"), "{text}");
+    let sent = Instant::now();
     rustix::process::kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -594,8 +611,10 @@ fn a_signal_ends_a_run_without_a_terminal_as_before() {
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    let took = sent.elapsed();
     drop(stdin);
-    assert_eq!(status.signal(), Some(Signal::TERM.as_raw()), "{status:?}");
+    assert_eq!(status.code(), Some(0), "{status:?}");
+    assert!(took < PROMPTLY, "stopped after {took:?}");
 }
 
 /// `tty/size` is the pty's window size; a `TIOCSWINSZ` change wakes a
@@ -683,8 +702,6 @@ fn a_vanished_controlling_terminal_stops_fw_gracefully() {
     let mut fw = Fw::spawn(Setup {
         piped_output: true,
         controlling: true,
-        // Long enough that the input's end, not the deadline, ends the run.
-        stop_timeout: "10",
         ..Setup::default()
     });
     fw.raw();
