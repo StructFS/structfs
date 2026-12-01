@@ -757,6 +757,18 @@ async fn a_changed_stamp_diverges() {
     );
     assert!(error.contains("returned"), "{error}");
 
+    // A turned line's stamp is checked as an entry's is.
+    let mut restamped = lines.clone();
+    restamped[turned] = edited(&lines[turned], "stamp", Value::Integer(999));
+    let cell = replay_edited(restamped, &["3000"]).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let error = cell.last_error().unwrap();
+    assert!(
+        error.contains(&format!("diverged at entry {turned}")),
+        "{error}"
+    );
+    assert!(error.contains("stamp 999"), "{error}");
+
     // Unedited, it replays.
     let cell = replay_edited(lines, &["3000"]).await;
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
@@ -1189,5 +1201,481 @@ async fn a_seek_past_a_stop_keeps_the_stop_hold() {
         let cell = assembly.public_cell();
         assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
         assert_eq!(cell.usage().counters["stamp"].value, 12000, "seek {i}");
+    }
+}
+
+/// Spec 16, *Ordinary and interleaved turns*: once a stop hold is
+/// released, the next ordinary turn is a continuation — its `woke` reads
+/// `budget`, not `wake`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_stop_continues_with_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, _) = record_a_stop(dir.path()).await;
+    let lines = lines_of(&transcripts).await;
+    let ops: Vec<Value> = operations(&lines).unwrap().map(|(_, line)| line).collect();
+    let stopped = ops
+        .iter()
+        .position(|l| op_of(l) == "turned" && field(l, "result") == Some(Value::Integer(3)))
+        .expect("a stopped turn");
+    let next = &ops[stopped + 1];
+    assert_eq!(op_of(next), "turn");
+    assert_eq!(field(next, "woke"), Some(reason("budget")), "{next:?}");
+}
+
+// === What a turn reads ===
+
+/// One operation of a [`prober`] turn.
+enum Step<'a> {
+    /// Read the path; its status is kept for the report.
+    Read(&'a str),
+    /// Write the JSON text to the path; its status is kept.
+    Write(&'a str, &'a str),
+    /// Read the path and write its answer, as is, to `iso/self/interface`.
+    Keep(&'a str),
+}
+
+/// A turn-driven guest that runs `turns` one per turn — each its steps,
+/// then its result — and, in the turn that returns 2, first writes the
+/// statuses it kept to `iso/stdio/stdout` as one string, a letter each
+/// (`A` + 10 + status: `F` deadline_exceeded, `K` ok, `L` absent).
+fn prober(turns: &[(&[Step], i32)]) -> String {
+    let mut data = String::new();
+    let mut at = 1024usize;
+    let mut place = |text: &str| {
+        let offset = at;
+        let escaped = text.replace('\\', "\\5c").replace('"', "\\22");
+        data.push_str(&format!("  (data (i32.const {offset}) \"{escaped}\")\n"));
+        at += text.len() + 1;
+        (offset, text.len())
+    };
+    let stdout = place("iso/stdio/stdout");
+    let interface = place("iso/self/interface");
+    let manifest = place(r#"{"turn":{"unit":"steps"}}"#);
+    let mut code = String::new();
+    for (n, (steps, result)) in turns.iter().enumerate() {
+        code.push_str(&format!(
+            "    (if (i32.eq (global.get $n) (i32.const {n})) (then\n"
+        ));
+        for step in *steps {
+            match step {
+                Step::Read(path) => {
+                    let (p, l) = place(path);
+                    code.push_str(&format!(
+                        "      (call $note (call $rd (i32.const {p}) (i32.const {l})))\n"
+                    ));
+                }
+                Step::Write(path, json) => {
+                    let (p, l) = place(path);
+                    let (d, dl) = place(json);
+                    code.push_str(&format!(
+                        "      (call $note (call $wr (i32.const {p}) (i32.const {l}) \
+                         (i32.const {d}) (i32.const {dl})))\n"
+                    ));
+                }
+                Step::Keep(path) => {
+                    let (p, l) = place(path);
+                    let (ip, il) = interface;
+                    code.push_str(&format!(
+                        "      (drop (call $rd (i32.const {p}) (i32.const {l})))\n      \
+                         (memory.copy (i32.const 40000) (i32.load (i32.const 16)) \
+                         (i32.load (i32.const 20)))\n      \
+                         (drop (call $wr (i32.const {ip}) (i32.const {il}) (i32.const 40000) \
+                         (i32.load (i32.const 20))))\n"
+                    ));
+                }
+            }
+        }
+        if *result == 2 {
+            let (sp, sl) = stdout;
+            code.push_str(&format!(
+                "      (i32.store8 (i32.add (i32.const 30001) (global.get $k)) (i32.const 34))\n      \
+                 (drop (call $wr (i32.const {sp}) (i32.const {sl}) (i32.const 30000) \
+                 (i32.add (global.get $k) (i32.const 2))))\n"
+            ));
+        }
+        code.push_str(&format!(
+            "      (global.set $n (i32.add (global.get $n) (i32.const 1)))\n      \
+             (return (i32.const {result}))))\n"
+        ));
+    }
+    let (mp, ml) = manifest;
+    format!(
+        r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $n (mut i32) (i32.const 0))
+  (global $k (mut i32) (i32.const 0))
+  (global $bump (mut i32) (i32.const 65536))
+  (data (i32.const 30000) "\22")
+{data}
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (i32.add (local.get $len) (i32.const 8))))
+    (local.get $p))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const {mp}))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {ml}))
+    (i32.const 0))
+  (func $rd (param $p i32) (param $l i32) (result i32)
+    (global.set $bump (i32.const 65536))
+    (call $read (local.get $p) (local.get $l) (i32.const 16)))
+  (func $wr (param $p i32) (param $l i32) (param $d i32) (param $dl i32) (result i32)
+    (global.set $bump (i32.const 98304))
+    (call $write (local.get $p) (local.get $l) (local.get $d) (local.get $dl) (i32.const 24)))
+  (func $note (param $status i32)
+    (i32.store8 (i32.add (i32.const 30001) (global.get $k))
+      (i32.add (i32.const 75) (local.get $status)))
+    (global.set $k (i32.add (global.get $k) (i32.const 1))))
+  (func (export "turn") (param i64) (result i32)
+{code}    (unreachable)))"#
+    )
+}
+
+/// A host store with a meta lens, for reads inside a turn: `wait`
+/// (blocking, `expired: deadline_exceeded`) and `slow` (blocking, the
+/// default expiry) never answer; `gone` (blocking) answers absent at once,
+/// as a released handle does; `now` (not blocking) answers at once.
+struct Lensed {
+    waited: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn descriptor(blocking: bool, expired: Option<&str>) -> Value {
+    let mut map = BTreeMap::from([
+        ("readable".to_string(), Value::Bool(true)),
+        ("blocking".to_string(), Value::Bool(blocking)),
+        ("consuming".to_string(), Value::Bool(false)),
+    ]);
+    if let Some(expired) = expired {
+        map.insert("expired".to_string(), Value::from(expired));
+    }
+    Value::Map(map)
+}
+
+impl structfs_core_store::DetachedReader for Lensed {
+    fn read_detached(
+        &mut self,
+        from: &Path,
+    ) -> structfs_core_store::DetachedFuture<Option<Record>> {
+        let parts: Vec<&str> = from.iter().collect();
+        let meta = |name: &str| match name {
+            "wait" => Some(descriptor(true, Some("deadline_exceeded"))),
+            "slow" | "gone" => Some(descriptor(true, None)),
+            "now" => Some(descriptor(false, None)),
+            _ => None,
+        };
+        let found = match parts.as_slice() {
+            ["meta"] => Some(Value::Map(
+                ["wait", "slow", "gone", "now"]
+                    .iter()
+                    .map(|name| (name.to_string(), meta(name).unwrap()))
+                    .collect(),
+            )),
+            ["meta", name] => meta(name),
+            ["wait"] | ["slow"] => {
+                self.waited
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Box::pin(std::future::pending());
+            }
+            ["now"] => Some(Value::from("now")),
+            _ => None,
+        };
+        Box::pin(async move { Ok(found.map(Record::parsed)) })
+    }
+}
+
+impl structfs_core_store::DetachedWriter for Lensed {
+    fn write_detached(
+        &mut self,
+        to: &Path,
+        _: Record,
+    ) -> structfs_core_store::DetachedFuture<Path> {
+        let to = to.clone();
+        Box::pin(async move { Ok(to) })
+    }
+}
+
+/// A peer that declares `wait` blocking in its own meta lens and counts
+/// the `wait` reads it is sent.
+struct Waiter {
+    sent: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl featherweight_runtime::NativeBlock for Waiter {
+    fn run(&mut self, ns: &mut featherweight_runtime::Namespace) -> Result<(), Error> {
+        let sent = self.sent.clone();
+        featherweight_runtime::native::serve_only_requests(ns, |_ns, request| {
+            let parts: Vec<&str> = request.path.iter().collect();
+            match parts.as_slice() {
+                ["meta"] => featherweight_runtime::protocol::ok_value(Value::Map(BTreeMap::from(
+                    [("wait".to_string(), descriptor(true, None))],
+                ))),
+                ["meta", "wait"] => {
+                    featherweight_runtime::protocol::ok_value(descriptor(true, None))
+                }
+                ["wait"] => {
+                    sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    featherweight_runtime::protocol::ok_value(Value::Bool(true))
+                }
+                _ => featherweight_runtime::protocol::ok_absent(),
+            }
+        })
+    }
+}
+
+/// An assembly of a prober `c` with the lensed host store at
+/// `services/host` and a `Waiter` peer at `services/peer`.
+struct Probed {
+    runtime: Runtime,
+    imports: HashMap<String, HostStore>,
+    waited: Arc<std::sync::atomic::AtomicUsize>,
+    sent: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn probed(config: RuntimeConfig, stdio: ScriptedStdio) -> Probed {
+    let waited = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut config = config;
+    let counted = sent.clone();
+    config.register_builtin(
+        "waiter",
+        Arc::new(move || {
+            Box::new(Waiter {
+                sent: counted.clone(),
+            }) as Box<dyn featherweight_runtime::NativeBlock>
+        }),
+    );
+    let host = featherweight_runtime::async_host_store(Lensed {
+        waited: waited.clone(),
+    })
+    .with_meta_lens();
+    Probed {
+        runtime: runtime_with(config, stdio),
+        imports: HashMap::from([("host".to_string(), host)]),
+        waited,
+        sent,
+    }
+}
+
+fn instantiate_probed(
+    probed: &Probed,
+    dir: &std::path::Path,
+    wat: &str,
+    wired: bool,
+) -> Arc<AssemblyInstance> {
+    std::fs::write(dir.join("c.wasm"), wat::parse_str(wat).unwrap()).unwrap();
+    let def = if wired {
+        serde_json::json!({
+            "assembly": "turns",
+            "blocks": {"c": "c.wasm", "peer": "builtin:waiter"},
+            "public": "c",
+            "imports": {"host": "a lensed host store"},
+            "wiring": ["c:/services/host -> $host", "c:/services/peer -> peer"],
+        })
+    } else {
+        serde_json::json!({"assembly": "turns", "blocks": {"c": "c.wasm"}, "public": "c"})
+    };
+    let def = AssemblyDef::from_str(&def.to_string()).unwrap();
+    let imports = if wired {
+        probed.imports.clone()
+    } else {
+        HashMap::new()
+    };
+    probed.runtime.instantiate(&def, imports, dir).unwrap()
+}
+
+/// Spec 16, *A turn never waits on a declared wait*: inside a turn a host
+/// store's declared-blocking read is tried once and answers its
+/// descriptor's `expired` answer (`deadline_exceeded` for `wait`, absent
+/// by default for `slow`); a peer's declared-blocking read is not sent and
+/// answers absent; a non-blocking read is an ordinary call.
+#[tokio::test(flavor = "multi_thread")]
+async fn blocking_wired_reads_answer_their_expired_answer_in_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let stdio = ScriptedStdio::interactive();
+    let probed = probed(config(), stdio.clone());
+    let wat = prober(&[(
+        &[
+            Step::Read("services/host/wait"),
+            Step::Read("services/host/slow"),
+            Step::Read("services/peer/wait"),
+            Step::Read("services/host/now"),
+        ],
+        2,
+    )]);
+    let started = std::time::Instant::now();
+    let cell = finish(instantiate_probed(&probed, dir.path(), &wat, true)).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    // deadline_exceeded (-5), absent, absent, ok.
+    assert_eq!(stdio.output(), "FLLK");
+    // Each host wait was tried once; the peer was sent no `wait`.
+    assert_eq!(probed.waited.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(probed.sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Standard streams with no console: every `read_line` is counted.
+struct LineCounter {
+    reads: Arc<std::sync::atomic::AtomicUsize>,
+    out: Arc<Mutex<String>>,
+}
+
+impl Stdio for LineCounter {
+    fn read_line(&self) -> Option<String> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some("a line".into())
+    }
+
+    fn write_out(&self, text: &str) {
+        self.out.lock().unwrap().push_str(text);
+    }
+
+    fn write_err(&self, _: &str) {}
+}
+
+/// Spec 16 (pinned reading 5): without a console, `iso/stdio/stdin`
+/// cannot be tried without taking a line, so inside a turn it answers
+/// absent and no line is read (none is lost).
+#[tokio::test(flavor = "multi_thread")]
+async fn stdin_without_a_console_answers_absent_in_a_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let out = Arc::new(Mutex::new(String::new()));
+    let stdio = LineCounter {
+        reads: reads.clone(),
+        out: out.clone(),
+    };
+    let shared: Arc<dyn Stdio> = Arc::new(stdio);
+    let runtime =
+        Runtime::new(config().with_stdio_provider(Arc::new(move |_: &str| Some(shared.clone()))));
+    let wat = prober(&[(&[Step::Read("iso/stdio/stdin")], 2)]);
+    let cell = finish(instantiate(&runtime, dir.path(), &wat, &[])).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    assert_eq!(out.lock().unwrap().as_str(), "L");
+    // Give a stray blocking read time to show.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+/// Spec 16 (pinned reading 7): a wake-set watch whose wait fails, or whose
+/// target the live namespace refuses when the Block goes idle, counts as
+/// fired: `woke` lists its tag, and the Block is not left asleep.
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_and_refused_wake_watches_count_as_fired() {
+    let wake = r#"{"watches":[{"path":"services/host/gone","tag":"g"}]}"#;
+    let wat = prober(&[
+        (&[Step::Write("iso/turn/wake", wake)], 1),
+        (&[Step::Keep("iso/turn/woke")], 2),
+    ]);
+    let woken_by_g = |cell: &BlockView| {
+        let woke = cell.interface().expect("the second turn kept its woke");
+        assert_eq!(
+            field(&woke, "reason"),
+            Some(Value::from("wake")),
+            "{woke:?}"
+        );
+        assert_eq!(
+            field(&woke, "watches"),
+            Some(Value::Array(vec![Value::from("g")])),
+            "{woke:?}"
+        );
+    };
+
+    // Live: `gone` answers absent, so the watch's wait fails at once.
+    let dir = tempfile::tempdir().unwrap();
+    let (_transcripts, provider) = shared_transcripts();
+    let probe = probed(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate_probed(&probe, dir.path(), &wat, true)).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    woken_by_g(&cell);
+
+    // A seek that goes live at the idle boundary, in an assembly that no
+    // longer wires `services/host`: the wake set the prefix wrote names a
+    // target the live namespace refuses.
+    let probe = probed(
+        config().with_transcripts(TranscriptMode::Seek {
+            provider,
+            // The first turn: its turn line, the wake-set write, its turned
+            // line.
+            to: Arc::new(|_: &str| Some(3)),
+        }),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate_probed(&probe, dir.path(), &wat, false)).await;
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    woken_by_g(&cell);
+}
+
+/// A quantum-1 guest that echoes every `iso/random/int` it draws to
+/// standard output, one per turn, for 40 turns.
+const DRAWER: &str = r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $stamp (export "turn_stamp") (mut i64) (i64.const 0))
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 65536))
+  (data (i32.const 1024) "iso/random/int")    ;; 14
+  (data (i32.const 1040) "iso/stdio/stdout")  ;; 16
+  (data (i32.const 1100) "{\22turn\22:{\22unit\22:\22ticks\22,\22quantum\22:1}}") ;; 37
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1100))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 37))
+    (i32.const 0))
+  (func (export "turn") (param i64) (result i32)
+    (local $n i32)
+    (if (i64.ge_u (global.get $stamp) (i64.const 40)) (then (return (i32.const 2))))
+    (global.set $stamp (i64.add (global.get $stamp) (i64.const 1)))
+    (drop (call $read (i32.const 1024) (i32.const 14) (i32.const 16)))
+    (local.set $n (i32.load (i32.const 20)))
+    (i32.store8 (i32.const 4096) (i32.const 34))
+    (memory.copy (i32.const 4097) (i32.load (i32.const 16)) (local.get $n))
+    (i32.store8 (i32.add (i32.const 4097) (local.get $n)) (i32.const 92))
+    (i32.store8 (i32.add (i32.const 4098) (local.get $n)) (i32.const 110))
+    (i32.store8 (i32.add (i32.const 4099) (local.get $n)) (i32.const 34))
+    (drop (call $write (i32.const 1040) (i32.const 16) (i32.const 4096)
+      (i32.add (local.get $n) (i32.const 4)) (i32.const 24)))
+    (i32.const 0)))"#;
+
+/// Spec 16, *Seek to a unit* (and spec 12's seek): a landing fast-forwards
+/// seeded sources past the replayed prefix, so the live continuation draws
+/// exactly what the recording drew after the stamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landing_fast_forwards_seeded_sources() {
+    let run = |mode: TranscriptMode| async move {
+        let dir = tempfile::tempdir().unwrap();
+        let stdio = ScriptedStdio::interactive();
+        let runtime = runtime_with(
+            config()
+                .with_determinism(Determinism::Seeded { seed: 11 })
+                .with_transcripts(mode),
+            stdio.clone(),
+        );
+        let cell = finish(instantiate(&runtime, dir.path(), DRAWER, &[])).await;
+        assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+        stdio.output()
+    };
+    let (_transcripts, provider) = shared_transcripts();
+    let recorded = run(TranscriptMode::Record(provider.clone())).await;
+    let draws: Vec<&str> = recorded.lines().collect();
+    assert_eq!(draws.len(), 40);
+    for stamp in [0u64, 1, 17, 39] {
+        let out = run(TranscriptMode::SeekStamp {
+            provider: provider.clone(),
+            target: "turns/c".into(),
+            stamp,
+            pause: false,
+            to: Arc::new(|_: &str| None),
+        })
+        .await;
+        let live: Vec<&str> = out.lines().collect();
+        assert_eq!(live, draws[stamp as usize..], "stamp {stamp}");
     }
 }

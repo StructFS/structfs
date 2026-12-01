@@ -220,6 +220,131 @@ fn seeks_land_at_a_unit() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
 }
 
+/// A run-driven public block that reads `count` from counters `c` and `d`
+/// until each has finished (its read fails), so both run and are called
+/// while they run.
+const POLLER: &str = r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $bump (mut i32) (i32.const 65536))
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (global.set $bump (i32.const 65536)) (global.get $bump))
+  (data (i32.const 1024) "services/c/count")
+  (data (i32.const 1056) "services/d/count")
+  (data (i32.const 1100) "{\22serialization\22:\22application/json\22}")
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1100))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 36))
+    (i32.const 0))
+  (func (export "run") (result i32)
+    ;; Start d, so both count at once.
+    (drop (call $read (i32.const 1056) (i32.const 16) (i32.const 16)))
+    (loop $c (br_if $c (i32.ge_s (call $read (i32.const 1024) (i32.const 16) (i32.const 16))
+                               (i32.const 0))))
+    (loop $d (br_if $d (i32.ge_s (call $read (i32.const 1056) (i32.const 16) (i32.const 16))
+                               (i32.const 0))))
+    (i32.const 0)))"#;
+
+/// The session log at `file`.
+fn session_at(file: &Path) -> Vec<featherweight_runtime::SessionEntry> {
+    let mut log =
+        structfs_json_store::LogStore::open(structfs_json_store::JsonlFileBacking::new(file))
+            .unwrap();
+    featherweight_runtime::transcript::read_log_sync(&mut log)
+        .unwrap()
+        .into_iter()
+        .map(|item| structfs_serde_store::from_value(item).unwrap())
+        .collect()
+}
+
+/// Spec 16, *Seek to a unit*, other Blocks: `--at BLOCK@N` lands the
+/// target where its transcript says stamp N is, and replays every other
+/// block exactly as far as the session log puts it at the target's last
+/// operation before the landing — checked against the seek's own session
+/// log, whose replayed witnesses link transcript entries.
+#[test]
+fn a_seek_to_a_unit_places_every_other_block() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter.wat"),
+        dir.path().join("counter.wasm"),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("poller.wasm"), POLLER).unwrap();
+    std::fs::write(
+        dir.path().join("counters.json"),
+        r#"{"assembly":"counted","blocks":{
+            "main":"poller.wasm",
+            "c":{"artifact":"counter.wasm","args":["3000"]},
+            "d":{"artifact":"counter.wasm","args":["2000"]}},
+          "public":"main",
+          "wiring":["main:/services/c -> c","main:/services/d -> d"]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("recording")).unwrap();
+    success(run(
+        dir.path(),
+        &[
+            "run",
+            "counters.json",
+            "--seed",
+            "3",
+            "--record",
+            "recording",
+        ],
+    ));
+    let recorded = session_at(&dir.path().join("recording/session.jsonl"));
+    let mut c_log =
+        structfs_json_store::LogStore::open(structfs_json_store::JsonlFileBacking::new(
+            dir.path().join("recording/counted/c.transcript.jsonl"),
+        ))
+        .unwrap();
+    let c_lines = featherweight_runtime::transcript::read_log_sync(&mut c_log).unwrap();
+    for stamp in [1500u64, 2000, 2950] {
+        let seeked = dir.path().join(format!("seek-{stamp}.jsonl"));
+        let at = format!("counted/c@{stamp}");
+        success(run(
+            dir.path(),
+            &[
+                "run",
+                "counters.json",
+                "--seed",
+                "3",
+                "--seek",
+                "recording",
+                "--at",
+                &at,
+                "--session",
+                seeked.to_str().unwrap(),
+            ],
+        ));
+        // Where each block should have handed off.
+        let landing = featherweight_runtime::transcript::unit_horizon(&c_lines, stamp).unwrap();
+        let seq = recorded
+            .iter()
+            .filter(|e| e.block == "counted/c" && !e.observation)
+            .nth(landing as usize - 1)
+            .unwrap()
+            .seq;
+        let expected = featherweight_runtime::SessionEntry::cursors_at(&recorded, seq).unwrap();
+        // Where each did: its witnesses that consumed a transcript entry.
+        let seek = session_at(&seeked);
+        for block in ["counted/c", "counted/d", "counted/main"] {
+            let replayed = seek
+                .iter()
+                .filter(|e| e.block == block && e.entry.is_some())
+                .count() as u64;
+            let wanted = match block {
+                "counted/c" => landing,
+                _ => expected.get(block).copied().unwrap_or(0),
+            };
+            assert_eq!(replayed, wanted, "{at}: {block}");
+            // Every block had run by then: the check is not vacuous.
+            assert!(wanted > 0, "{at}: {block} had not run");
+        }
+    }
+}
+
 #[test]
 fn flags_are_position_free_and_documented() {
     let dir = tempfile::tempdir().unwrap();
