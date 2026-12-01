@@ -11,6 +11,7 @@ import { MetaLens, type Mount } from "./meta-lens.ts";
 import { Namespace } from "./namespace.ts";
 import { tapStore, type SessionEvent } from "./session.ts";
 import type { Turns } from "./turns.ts";
+import { WOULD_WAIT, type TriedRead } from "./net-store.ts";
 import { status, StoreError, type HostStore, type StoreValue } from "./structfs-host.ts";
 import {
   fromJsonl,
@@ -204,6 +205,17 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
       lens,
       arm: (id, at) => network.watch(id, at.slice(NETWORK_MOUNT.length + 1), at),
       cancel: (id) => network.unwatch(id),
+      // A wake-set target tried once before an idle wait (spec 16).
+      ready: (at) => {
+        const tried = (network.store as { tryRead?: (path: string) => TriedRead }).tryRead;
+        if (tried === undefined) return false;
+        try {
+          return tried.call(network.store, at.slice(NETWORK_MOUNT.length + 1)) !== WOULD_WAIT;
+        } catch {
+          // A refused or failed target counts as fired, as natively.
+          return true;
+        }
+      },
     };
   }
   const iso = new IsoStore(options);

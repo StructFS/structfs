@@ -14,7 +14,7 @@ import { Worker } from "node:worker_threads";
 
 import { BrowserConsole, NullConsole } from "../console.ts";
 import { SeededSources, seededIdleUntil } from "../determinism.ts";
-import { IsoStore } from "../iso-store.ts";
+import { IsoStore, sleepSync } from "../iso-store.ts";
 import { MetaLens } from "../meta-lens.ts";
 import { Namespace } from "../namespace.ts";
 import { prepareBlock, type BlockRun } from "../run-block.ts";
@@ -39,7 +39,7 @@ import {
 } from "../turns.ts";
 import { WorkerHost } from "../worker-host.ts";
 import { ByteRing, createRing } from "../byte-ring.ts";
-import { BrowserNetwork, NetServer } from "../net-grant.ts";
+import { BrowserNetwork, GrantedView, NetServer } from "../net-grant.ts";
 import { WOULD_WAIT, type TriedRead } from "../net-store.ts";
 import { decodeValueJsonBytes } from "../value-json.ts";
 
@@ -638,8 +638,99 @@ test("a seek past a recorded clock advance fast-forwards the clock by it", async
   assert.equal(sought.built.sources?.peekMonotonicNs(), straight.built.sources?.peekMonotonicNs());
 });
 
+const MS = 1_000_000n;
+
+/// A seeded turn-driven surface, idle with `wake` written: the `woke` its
+/// idle wait answers, and the virtual time it advanced (also what it left
+/// for the transcript).
+function seededIdle(
+  wake: Record<string, unknown>,
+  options: { console?: NullConsole; mailbox?: (timeoutMs?: number) => unknown } = {},
+): { woke: Record<string, unknown>; advanced: bigint; unrecorded: bigint } {
+  const turns = new Turns("ticks");
+  const sources = new SeededSources(7, "idle");
+  const iso = new IsoStore({ turns, sources, console: options.console ?? new QuietConsole(), ...options.mailbox !== undefined ? { mailbox: options.mailbox } : {} });
+  const now = sources.peekMonotonicNs();
+  iso.write("iso/turn/wake", wake);
+  const woke = iso.idleWait() as Record<string, unknown>;
+  return { woke, advanced: sources.peekMonotonicNs() - now, unrecorded: sources.takeUnrecordedNs() };
+}
+
+test("a Seeded idle woken by an input mid-span advances by the wall time waited", () => {
+  // A request arrives about 3 ms into a 60 ms span.
+  let start: number | undefined;
+  let sent = false;
+  const due = (): boolean => start !== undefined && performance.now() - start >= 3;
+  const { woke, advanced, unrecorded } = seededIdle(
+    { deadline: { monotonic_ns: 60_000_000 } },
+    {
+      mailbox: (timeoutMs) => {
+        start ??= performance.now();
+        if (sent) return undefined;
+        if (!due() && (timeoutMs ?? 0) > 0) sleepSync(Math.max(1, 3 - (performance.now() - (start ?? 0))));
+        if (!due()) return undefined;
+        sent = true;
+        return { op: "read", path: "count", respond_to: "iso/server/responses/0" };
+      },
+    },
+  );
+  assert.equal(woke["mailbox"], true);
+  assert.equal(woke["deadline"], false);
+  // Whole ticks of the wall time waited, below the deadline.
+  assert.ok(advanced >= 3n * MS && advanced < 60n * MS, `advanced ${advanced}`);
+  assert.equal(advanced % MS, 0n);
+  assert.equal(unrecorded, advanced);
+});
+
+test("a Seeded idle with a time/after watch alone waits it out and reaches it", () => {
+  const { woke, advanced, unrecorded } = seededIdle({ watches: [{ path: "iso/time/after/5", tag: "t" }] });
+  assert.deepEqual(woke, { deadline: false, mailbox: false, reason: "wake", shutdown: false, watches: ["t"] });
+  assert.equal(advanced, 5n * MS);
+  assert.equal(unrecorded, 5n * MS);
+});
+
+test("a Seeded idle with an input already ready advances nothing", () => {
+  const { woke, advanced, unrecorded } = seededIdle(
+    { deadline: { monotonic_ns: 60_000_000 }, watches: [{ path: "iso/console/ready", tag: "tty" }] },
+    { console: new NullConsole() },
+  );
+  assert.deepEqual(woke, { deadline: false, mailbox: false, reason: "wake", shutdown: false, watches: ["tty"] });
+  assert.equal(advanced, 0n);
+  assert.equal(unrecorded, 0n);
+});
+
+test("a Seeded idle whose routed wake target is ready now advances nothing", () => {
+  const jobs: HostStore = {
+    read: (path) =>
+      path === "meta"
+        ? {}
+        : path.startsWith("meta/")
+          ? { readable: true, blocking: true, consuming: false, template: "jobs/{id}/wait" }
+          : undefined,
+    write: (path) => path,
+  };
+  const lens = new MetaLens([{ prefix: "services/jobs", store: jobs }]);
+  const armed: number[] = [];
+  const turns = new Turns("ticks");
+  const sources = new SeededSources(7, "idle");
+  const iso = new IsoStore({
+    turns,
+    sources,
+    console: new QuietConsole(),
+    watchRoute: { lens, arm: (id) => armed.push(id), cancel: () => {}, ready: () => true },
+  });
+  iso.write("iso/turn/wake", {
+    deadline: { monotonic_ns: 60_000_000 },
+    watches: [{ path: "services/jobs/jobs/1/wait", tag: "job" }],
+  });
+  const woke = iso.idleWait();
+  assert.deepEqual(woke, { deadline: false, mailbox: false, reason: "wake", shutdown: false, watches: ["job"] });
+  assert.equal(sources.peekMonotonicNs(), 0n);
+  // Tried, not armed.
+  assert.deepEqual(armed, []);
+});
+
 test("seededIdleUntil moves the clock as natively", () => {
-  const MS = 1_000_000n;
   const until = seededIdleUntil;
   // An input wake: the wall time waited, floored to whole ticks.
   assert.equal(until(10n * MS, 60n * MS, 7n * MS + 400_000n, false), 17n * MS);
@@ -914,9 +1005,13 @@ test("an operation off a repeat line's stamp progression is its own line", () =>
 test("the network's once read answers at once, and the next one in order", async () => {
   const network = new BrowserNetwork();
   const view = network.view("probe");
-  // Nothing is ready: the aggregate wait would park.
+  // Nothing is ready: the aggregate wait would park — through the
+  // resumable view and the granted view beneath it alike.
   assert.equal(view.tryRead("tcp/ready/wait"), WOULD_WAIT);
   assert.deepEqual(view.tryRead("tcp/ready"), { value: view.read("tcp/ready") });
+  const granted = view.inner as GrantedView;
+  assert.equal(granted.tryRead("tcp/ready/wait"), WOULD_WAIT);
+  assert.deepEqual(granted.tryRead("tcp/ready"), { value: granted.read("tcp/ready") });
   const ring = new ByteRing(createRing());
   const server = new NetServer(view, ring, () => {});
   const answer = async (): Promise<Record<string, unknown>> => {

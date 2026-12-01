@@ -27,11 +27,11 @@
 import { ByteRing } from "./byte-ring.ts";
 import type { NetRequest } from "./net-grant.ts";
 import { WOULD_WAIT, type TriedRead } from "./net-store.ts";
+import { status, StoreError, type ErrorDetail, type HostStore, type StoreValue } from "./structfs-host.ts";
+import { decodeValueJsonBytes, encodeValueJson } from "./value-json.ts";
 
 /// The server's answer to a `once` read that would wait.
 const PARKED_ANSWER = Symbol("parked");
-import { status, StoreError, type ErrorDetail, type HostStore, type StoreValue } from "./structfs-host.ts";
-import { decodeValueJsonBytes, encodeValueJson } from "./value-json.ts";
 
 /// How long the server may take to start an operation, by default.
 export const ANSWER_MS = 30_000;

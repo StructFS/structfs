@@ -24,13 +24,6 @@ import { readFile, writeFile } from "node:fs/promises";
 import { Worker } from "node:worker_threads";
 
 import { BrowserConsole, NullConsole } from "../console.ts";
-
-/// A console nobody types into: never ready, never at EOF.
-class QuietConsole extends NullConsole {
-  override readiness(): { readable: number; eof: boolean } {
-    return { readable: 0, eof: false };
-  }
-}
 import { IsoStore } from "../iso-store.ts";
 import { BrowserNetwork } from "../net-grant.ts";
 import { WorkerHost } from "../worker-host.ts";
@@ -38,6 +31,13 @@ import { instantiate } from "../structfs-host.ts";
 import { RecordingStore } from "../transcript.ts";
 import { prepareBlock } from "../run-block.ts";
 import { opsJson, PARITY_OPS, parityJsonl, recordParity } from "./parity.ts";
+
+/// A console nobody types into: never ready, never at EOF.
+class QuietConsole extends NullConsole {
+  override readiness(): { readable: number; eof: boolean } {
+    return { readable: 0, eof: false };
+  }
+}
 
 const wasm = await readFile(
   new URL("./fixtures/transcript-probe.wasm", import.meta.url),

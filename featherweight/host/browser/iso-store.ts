@@ -118,6 +118,10 @@ export interface WatchRoute {
   arm(id: number, at: string): void;
   /// Stop waiting for watch `id`.
   cancel(id: number): void;
+  /// Whether a read of namespace path `at` would answer now (tried once,
+  /// never waiting; a refusal counts as ready): an idle wait's check of
+  /// its wake set before it waits (spec 16).
+  ready?(at: string): boolean;
 }
 
 /// Park the calling thread for `ms` milliseconds. The /iso surface runs
@@ -1356,6 +1360,9 @@ export class IsoStore implements HostStore {
         const target = this.watchTarget(path);
         if (target.kind === "routed") {
           this.checkRouted(path);
+          // Tried once first, as natively every watch is polled before
+          // the wait: a target ready now is a ready input, not a wait.
+          if (this.watchRoute?.ready?.(path) === true) return { kind: "ready" as const };
           this.watchRoute?.arm(wakeWatchId(generation, i), path);
         }
         return target;
@@ -1383,6 +1390,7 @@ export class IsoStore implements HostStore {
       if (target === undefined || afters[i] !== undefined) return false;
       switch (target.kind) {
         case "refused":
+        case "ready":
           return true;
         case "routed":
           return this.wakeFired.has(i);
@@ -1399,14 +1407,19 @@ export class IsoStore implements HostStore {
     // a Seeded idle never spins ahead of its inputs. Live, the deadline is
     // on this host's monotonic scale.
     const span = virtualStart !== undefined && earliest !== undefined ? earliest - virtualStart : undefined;
-    const wallDeadline =
-      span !== undefined
-        ? start + Number(span > 0n ? span : 0n) / 1e6
-        : virtualStart === undefined && deadline !== undefined
-          ? start + Number(deadline - BigInt(Math.round(performance.now() * 1e6))) / 1e6
-          : undefined;
     // An input already ready wakes the Block at once, advancing nothing.
     const ready = inputReady();
+    // The wait is measured from here — after the watches are armed and
+    // the ready check, as natively — on the fine `performance.now()`
+    // scale; its wall deadline is on the clock both threads share.
+    const waitedFrom = performance.now();
+    const startWait = sharedClock();
+    const wallDeadline =
+      span !== undefined
+        ? startWait + Number(span > 0n ? span : 0n) / 1e6
+        : virtualStart === undefined && deadline !== undefined
+          ? startWait + Number(deadline - BigInt(Math.round(waitedFrom * 1e6))) / 1e6
+          : undefined;
     let timedOut = span !== undefined && span <= 0n;
     this.wakeWatching = targets.some((target) => target.kind === "console");
     if (this.wakeWatching) this.syncWatching();
@@ -1440,7 +1453,10 @@ export class IsoStore implements HostStore {
       // The virtual clock moves by the wait (spec 16, *Clock advances*);
       // the advance rides on the next operation line.
       if (virtualStart !== undefined && earliest !== undefined) {
-        const waited = timedOut ? 2n ** 63n - 1n : BigInt(Math.round((sharedClock() - start) * 1e6));
+        // A wait that reached its wall deadline is the time wake firing,
+        // even when an input ended it at the same moment.
+        if (!ready && wallDeadline !== undefined && sharedClock() >= wallDeadline) timedOut = true;
+        const waited = timedOut ? 2n ** 63n - 1n : BigInt(Math.round((performance.now() - waitedFrom) * 1e6));
         this.sources?.advanceMonotonicTo(seededIdleUntil(virtualStart, earliest, waited, ready));
       }
       const virtualNow = virtualStart === undefined ? undefined : this.sources?.peekMonotonicNs();

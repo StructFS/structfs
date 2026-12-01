@@ -528,7 +528,8 @@ block.built.recording?.jsonl();           // turn lines, stamps, compat record
 - **Seeded idle waits** (spec 16, *Turns Under Determinism*), as
   natively (`determinism.ts` `seededIdleUntil`): the deadline and the
   `time/after/{ms}` watches are time wakes on the virtual clock. An input
-  already ready wakes the Block at once and moves nothing; otherwise it
+  already ready (a routed target is tried once, `NetClient.tryRead`)
+  wakes the Block at once and moves nothing; otherwise it
   waits in wall time for at most the span to its earliest time wake —
   lasting it fires that wake, the clock reaching its instant (rounded up
   to a tick); an input sooner advances the clock by the wall time waited,

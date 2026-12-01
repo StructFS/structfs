@@ -86,9 +86,10 @@ export interface TranscriptEntry {
   stamp?: number | RawJson;
   /// Virtual time (ns) the block's clock advanced since the previous line
   /// that no operation accounts for (spec 16, *Clock advances*): written by
-  /// the native host's deterministic scheduler and virtual wake-set
-  /// deadlines, never by this host. Part of the line's identity; replay
-  /// ignores it, and a seek's preamble profile adds it.
+  /// the native host's deterministic scheduler, and by either host's Seeded
+  /// idle waits (here `RecordingStore`'s `advance` source). Part of the
+  /// line's identity; replay ignores it, and a seek's preamble profile adds
+  /// it.
   advance_ns?: number | RawJson | bigint;
 }
 
