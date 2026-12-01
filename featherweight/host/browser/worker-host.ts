@@ -53,6 +53,10 @@ export interface WorkerHostOptions {
   /// then hand off to live execution; the guest keeps its replayed
   /// state and serves live requests from the channel.
   seek?: number | true;
+  /// With `replay`, instead of `seek`: a seek to a unit (spec 16) — a
+  /// turn-driven guest replays turn by turn to the first boundary at
+  /// `stamp`, then hands off; with `pause`, held there until `shutdown`.
+  seekStamp?: { stamp: bigint; pause?: boolean };
   /// Session forensics (spec 12): every boundary operation the guest
   /// makes is witnessed into this log under `block`. Share one log
   /// across several hosts and the main thread's arrival order is the
@@ -179,7 +183,8 @@ export class WorkerHost {
     // so a console already in use refuses the start before anything else
     // is created.
     let consoleInit: ConsoleInit | undefined;
-    if (options.console !== undefined && !(options.replay !== undefined && options.seek === undefined)) {
+    const wholeReplay = options.replay !== undefined && options.seek === undefined && options.seekStamp === undefined;
+    if (options.console !== undefined && !wholeReplay) {
       try {
         consoleInit = options.console.attach(() => host.sender.send({ $console: true }));
       } catch (error) {
@@ -201,8 +206,7 @@ export class WorkerHost {
     // is created (nothing on the switch, no port published), as `fw
     // --replay` mounts the network unmounted. A seek needs one, to hand
     // off to.
-    const networked =
-      options.network !== undefined && !(options.replay !== undefined && options.seek === undefined);
+    const networked = options.network !== undefined && !wholeReplay;
     if (networked && options.network !== undefined) {
       const name = block ?? "block";
       const grant = options.network.grant ?? {};
@@ -343,6 +347,7 @@ export class WorkerHost {
     if (options.record !== undefined) init.record = options.record;
     if (options.replay !== undefined) init.replay = options.replay;
     if (options.seek !== undefined) init.seek = options.seek;
+    if (options.seekStamp !== undefined) init.seekStamp = options.seekStamp;
     if (options.session !== undefined) init.session = options.block ?? "block";
     if (options.determinism !== undefined) init.determinism = options.determinism;
     if (consoleInit !== undefined) init.console = consoleInit;
@@ -409,6 +414,8 @@ export class WorkerHost {
   async shutdown(options: { immediate?: boolean } = {}): Promise<number> {
     if (!this.closed) {
       Atomics.store(this.shutdownWord, 0, 1);
+      // A turn-driven block held (a stop, a paused seek) waits on the word.
+      Atomics.notify(this.shutdownWord, 0);
       this.sender.send(null);
       if (options.immediate === true) this.console?.cancelWaits();
     }

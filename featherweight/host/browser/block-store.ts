@@ -10,6 +10,8 @@ import { IsoStore, type IsoStoreOptions } from "./iso-store.ts";
 import { MetaLens, type Mount } from "./meta-lens.ts";
 import { Namespace } from "./namespace.ts";
 import { tapStore, type SessionEvent } from "./session.ts";
+import type { Turns } from "./turns.ts";
+import { WOULD_WAIT, type TriedRead } from "./net-store.ts";
 import { status, StoreError, type HostStore, type StoreValue } from "./structfs-host.ts";
 import {
   fromJsonl,
@@ -80,6 +82,18 @@ export interface BlockStoreConfig {
   onReplayedOutput?: (stream: "tx" | "err", bytes: Uint8Array) => void;
   /// A seek reached its horizon (after the live world reconciled).
   onLive?: () => void;
+  /// A turn-driven Block's turn state (spec 16, turns.ts): `iso/turn` is
+  /// served, its reads of `iso/turn/woke` bypass the transcript and the
+  /// session (the turn line holds the answer), and declared-blocking
+  /// reads inside a turn never wait.
+  turns?: Turns;
+  /// The Block's `turn_stamp` at each operation (spec 16): stamps every
+  /// recorded entry, and is checked against a replayed one.
+  stamp?: () => bigint | undefined;
+  /// With `replay`: a seek to a unit (spec 16, *Seek to a unit*) — replay
+  /// turn by turn to the first boundary at `stamp`, then hand off (after
+  /// holding there, with `pause`, until released). Not with `seek`.
+  seekStamp?: { stamp: bigint; pause?: boolean };
 }
 
 /// The stream an output write's path is, if it is one.
@@ -141,6 +155,9 @@ export interface BlockStore {
   store: HostStore;
   recording?: RecordingStore;
   replaying?: ReplayingStore;
+  /// The seeded sources, under determinism (a unit seek's landing
+  /// fast-forwards them).
+  sources?: SeededSources;
 }
 
 /// Compose a block's boundary store.
@@ -175,6 +192,8 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   if (config.onStdio !== undefined) options.onStdio = config.onStdio;
   if (config.onLog !== undefined) options.onLog = config.onLog;
   if (config.console !== undefined) options.console = config.console;
+  if (config.turns !== undefined) options.turns = config.turns;
+  if (config.shuttingDown !== undefined) options.shuttingDown = config.shuttingDown;
   const network = config.network;
   const mounts: Mount[] = [];
   if (config.config !== undefined) mounts.push({ prefix: CONFIG_MOUNT, store: new ConfigStore(config.config) });
@@ -186,14 +205,29 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
       lens,
       arm: (id, at) => network.watch(id, at.slice(NETWORK_MOUNT.length + 1), at),
       cancel: (id) => network.unwatch(id),
+      // A wake-set target tried once before an idle wait (spec 16).
+      ready: (at) => {
+        const tried = (network.store as { tryRead?: (path: string) => TriedRead }).tryRead;
+        if (tried === undefined) return false;
+        try {
+          return tried.call(network.store, at.slice(NETWORK_MOUNT.length + 1)) !== WOULD_WAIT;
+        } catch {
+          // A refused or failed target counts as fired, as natively.
+          return true;
+        }
+      },
     };
   }
   const iso = new IsoStore(options);
   const namespace = new Namespace(iso, mounts);
+  const turns = config.turns;
+  if (turns !== undefined) namespace.turnView = { inTurn: () => turns.inTurn, lens };
 
   const built: BlockStore = { iso, namespace, lens, store: namespace };
+  if (sources !== undefined) built.sources = sources;
   if (entries !== undefined) {
     const replayOptions: ReplayOptions = { lens };
+    if (config.stamp !== undefined) replayOptions.stamp = config.stamp;
     if (config.shuttingDown !== undefined) replayOptions.shuttingDown = config.shuttingDown;
     const replayedOutput = config.onReplayedOutput;
     if (replayedOutput !== undefined) {
@@ -203,14 +237,18 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
         if (stream !== undefined && bytes !== undefined) replayedOutput(stream, bytes);
       };
     }
-    if (seek !== undefined) {
+    if (config.seekStamp !== undefined) {
+      if (seek !== undefined) throw new Error("a seek is by operation count or by stamp, not both");
+      replayOptions.unit = config.seekStamp;
+    }
+    if (seek !== undefined || config.seekStamp !== undefined) {
       // A seek: the network is resumable (spec 12, *Seek*). The prefix's
       // operations beneath it are shown to the view, and at the horizon
       // it reconciles (connections reset; listeners and sockets re-bound,
       // or lost) before the prefix's watches re-arm under the ids the
       // block holds.
       replayOptions.live = namespace;
-      if (seek !== true) replayOptions.until = seek;
+      if (seek !== true && seek !== undefined) replayOptions.until = seek;
       const arms = new PrefixArms();
       const beneath = (path: string): string | undefined =>
         path === NETWORK_MOUNT ? "" : path.startsWith(`${NETWORK_MOUNT}/`) ? path.slice(NETWORK_MOUNT.length + 1) : undefined;
@@ -241,6 +279,11 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
     const recording: RecordingOptions = { lens };
     if (config.recordEffects !== undefined) recording.recordEffects = config.recordEffects;
     if (config.format !== undefined) recording.format = config.format;
+    if (config.stamp !== undefined) recording.stamp = config.stamp;
+    if (sources !== undefined) {
+      const seeded = sources;
+      recording.advance = () => seeded.takeUnrecordedNs();
+    }
     built.recording = new RecordingStore(namespace, recording);
     built.store = built.recording;
   }
@@ -253,6 +296,16 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
       config.witness ?? (() => {}),
       built.recording ?? built.replaying,
     );
+  }
+  if (turns !== undefined) {
+    // `iso/turn/woke` is not an operation (spec 16): its answer is the
+    // turn line's, so it is served from the turn state in every mode —
+    // recorded nowhere, replayed from nothing, witnessed by no one.
+    const inner = built.store;
+    built.store = {
+      read: (path) => (path === "iso/turn/woke" || path.startsWith("iso/turn/woke/") ? iso.read(path) : inner.read(path)),
+      write: (path, value) => inner.write(path, value),
+    };
   }
   return built;
 }

@@ -26,8 +26,12 @@
 
 import { ByteRing } from "./byte-ring.ts";
 import type { NetRequest } from "./net-grant.ts";
+import { WOULD_WAIT, type TriedRead } from "./net-store.ts";
 import { status, StoreError, type ErrorDetail, type HostStore, type StoreValue } from "./structfs-host.ts";
 import { decodeValueJsonBytes, encodeValueJson } from "./value-json.ts";
+
+/// The server's answer to a `once` read that would wait.
+const PARKED_ANSWER = Symbol("parked");
 
 /// How long the server may take to start an operation, by default.
 export const ANSWER_MS = 30_000;
@@ -135,6 +139,7 @@ export class NetClient implements HostStore {
       answer = this.frame(undefined);
     }
     if (answer === undefined) throw unavailable();
+    if ("parked" in answer) return PARKED_ANSWER;
     if ("ok" in answer) return answer["ok"] as StoreValue;
     if ("absent" in answer) return undefined;
     const error = answer["error"] as { code: number; message: string; detail: ErrorDetail };
@@ -142,7 +147,10 @@ export class NetClient implements HostStore {
   }
 
   private ask(
-    request: { op: "read"; path: string } | { op: "write"; path: string; data: string } | { op: "resume" },
+    request:
+      | { op: "read"; path: string; once?: true }
+      | { op: "write"; path: string; data: string }
+      | { op: "resume" },
   ): StoreValue | undefined {
     if (this.broken) throw unavailable();
     this.seq = (this.seq + 1) % SEQ_LIMIT;
@@ -153,6 +161,14 @@ export class NetClient implements HostStore {
 
   read(path: string): StoreValue | undefined {
     return this.ask({ op: "read", path });
+  }
+
+  /// A read tried once (spec 16, *A turn never waits on a declared
+  /// wait*): the server answers what the path holds now, or that the read
+  /// would wait (`WOULD_WAIT`), without waiting.
+  tryRead(path: string): TriedRead {
+    const answer = this.ask({ op: "read", path, once: true });
+    return answer === PARKED_ANSWER ? WOULD_WAIT : { value: answer };
   }
 
   write(path: string, value: StoreValue): string {

@@ -4,8 +4,8 @@
 (stage 1: *Turns*, *Transcript Additions* and *Turns Under Determinism*;
 stage 2a: *Holds*, step, *The Management Store* without checkpoints, pages,
 blobs, restore, `accept`, `checkpointable` and `observe`, and the parts of
-*Controlling turns* that need no checkpoint). Checkpoints, observation and
-the browser host are later stages (*What Changes From Today*).
+*Controlling turns* that need no checkpoint). The browser host has stage
+1 but *Turns Under Determinism*; the rest is later (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from

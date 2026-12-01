@@ -32,6 +32,8 @@ const TICK_NS = 1_000_000n; // 1ms per read
 export class SeededSources {
   private readonly entropy: { value: bigint };
   private ticks = 0n;
+  /// Ticks advanced that no transcript line records yet.
+  private unrecorded = 0n;
 
   /// The sources for `block` (its assembly-scoped transcript key) under
   /// `seed` — the same stream the native runtime derives.
@@ -113,6 +115,34 @@ export class SeededSources {
     this.advance((BigInt(ms) * 1_000_000n) / TICK_NS);
   }
 
+  /// The virtual `iso/time/monotonic` now, peeked: without the tick a
+  /// read takes (spec 16).
+  peekMonotonicNs(): bigint {
+    return TICK_NS * this.ticks;
+  }
+
+  /// A turn-driven Block's Seeded idle wait (spec 16, *Turns Under
+  /// Determinism*): the clock advanced (without a read's tick, in whole
+  /// ticks rounded up, never back) to at least `monotonicNs`. No operation
+  /// accounts for the advance, so it is counted for the transcript to
+  /// record on the next operation line (`takeUnrecordedNs`) — the native
+  /// `advance_monotonic_to`.
+  advanceMonotonicTo(monotonicNs: bigint): void {
+    const ns = monotonicNs - this.peekMonotonicNs();
+    if (ns <= 0n) return;
+    const ticks = (ns + TICK_NS - 1n) / TICK_NS;
+    this.advance(ticks);
+    this.unrecorded += ticks;
+  }
+
+  /// The virtual time advanced that no transcript line records yet, in
+  /// nanoseconds, now taken (spec 16, *Clock advances*).
+  takeUnrecordedNs(): bigint {
+    const ns = this.unrecorded * TICK_NS;
+    this.unrecorded = 0n;
+    return ns;
+  }
+
   /// Fast-forward past a replayed prefix (spec 12 seek): `words`
   /// entropy draws (a jump, modulo 2^64 as natively) and `ticks` clock
   /// reads (saturating).
@@ -124,6 +154,28 @@ export class SeededSources {
 }
 
 const I64_MAX = 2n ** 63n - 1n;
+
+/// Where a Seeded idle wait leaves a Block's virtual clock (spec 16,
+/// *Turns Under Determinism*; the native `seeded_idle_until`): the
+/// instant to advance it to. `now` is the virtual now at the idle return,
+/// `earliest` the instant of its earliest time wake, `waited` the wall
+/// nanoseconds the wait lasted, and `ready` whether an input was already
+/// ready, so the Block did not wait.
+///
+/// - A time wake already due (`earliest <= now`) is reached as it stands.
+/// - A ready input leaves the clock at `now`.
+/// - A wait that lasted the whole span is the time wake firing, whatever
+///   ended it: the clock reaches `earliest`.
+/// - An input that woke the Block sooner advances it by the wall time
+///   waited, in whole ticks, kept below `earliest`.
+export function seededIdleUntil(now: bigint, earliest: bigint, waited: bigint, ready: boolean): bigint {
+  const span = earliest - now;
+  if (span <= 0n) return earliest;
+  if (ready) return now;
+  if (waited >= span) return earliest;
+  const whole = waited < 0n ? 0n : (waited / TICK_NS) * TICK_NS;
+  return now + whole;
+}
 
 const saturate = (n: bigint): bigint => (n > I64_MAX ? I64_MAX : n);
 

@@ -8,6 +8,9 @@
 // - console-js-recorded.jsonl: a live run of the console probe
 //   (console-probe.wat) in a worker against a scripted page console,
 //   recorded in tagged lines.
+// - turns-js-recorded.jsonl: a seeded run of the turn-driven counter
+//   (turn-counter.wat, spec 16), recorded; byte-identical to the native
+//   turns-recorded.jsonl, and replayed natively.
 // - iso-parity-ops.json and iso-parity.jsonl: the shared /iso parity
 //   fixture (test/parity.ts), a seeded run of a fixed operation list.
 //   Both hosts run the committed op list against their own surface and
@@ -20,13 +23,21 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { Worker } from "node:worker_threads";
 
-import { BrowserConsole } from "../console.ts";
+import { BrowserConsole, NullConsole } from "../console.ts";
 import { IsoStore } from "../iso-store.ts";
 import { BrowserNetwork } from "../net-grant.ts";
 import { WorkerHost } from "../worker-host.ts";
 import { instantiate } from "../structfs-host.ts";
 import { RecordingStore } from "../transcript.ts";
+import { prepareBlock } from "../run-block.ts";
 import { opsJson, PARITY_OPS, parityJsonl, recordParity } from "./parity.ts";
+
+/// A console nobody types into: never ready, never at EOF.
+class QuietConsole extends NullConsole {
+  override readiness(): { readable: number; eof: boolean } {
+    return { readable: 0, eof: false };
+  }
+}
 
 const wasm = await readFile(
   new URL("./fixtures/transcript-probe.wasm", import.meta.url),
@@ -76,12 +87,34 @@ if (consoleCode !== 0) {
   throw new Error(`the console probe failed its operation #${consoleCode} on a live run`);
 }
 
+// The turn-driven counter (spec 16), recorded seeded in a batch run as
+// featherweight-runtime's tests/turns_cross_host.rs records it (spec 12
+// lines); the native tests replay it.
+const counter = await prepareBlock(await readFile(new URL("./fixtures/turn-counter.wasm", import.meta.url)), {
+  record: true,
+  args: ["12000"],
+  determinism: { seed: 7, block: "cross-host/counter" },
+});
+const counterCode = counter.run();
+if (counterCode !== 0) throw new Error(`the turn counter exited ${counterCode} on a live run`);
+// Again with a console nobody types into: each idle phase waits out its
+// deadline (the Seeded idle rule's time wake, recorded as `advance_ns`).
+const waited = await prepareBlock(await readFile(new URL("./fixtures/turn-counter.wasm", import.meta.url)), {
+  record: true,
+  args: ["12000"],
+  determinism: { seed: 7, block: "cross-host/counter" },
+  console: new QuietConsole(),
+});
+if (waited.run() !== 0) throw new Error("the waiting turn counter failed on a live run");
+
 // Written beside this host's tests and, byte-identically, beside the
 // native runtime's (the release gate compares the two directories).
 for (const [name, text] of [
   ["js-recorded.jsonl", recording.jsonl()],
   ["net-js-recorded.jsonl", network.transcript() ?? ""],
   ["console-js-recorded.jsonl", consoleProbe.transcript() ?? ""],
+  ["turns-js-recorded.jsonl", counter.built.recording?.jsonl() ?? ""],
+  ["turns-waited-js-recorded.jsonl", waited.built.recording?.jsonl() ?? ""],
   ["iso-parity.jsonl", parityJsonl(parity)],
   ["iso-parity-ops.json", opsJson(PARITY_OPS)],
 ] as const) {

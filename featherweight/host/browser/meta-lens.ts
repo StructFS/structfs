@@ -28,6 +28,9 @@ export interface Descriptor {
   blocking?: boolean;
   consuming?: boolean;
   class?: Class;
+  /// What a read of a `blocking` path answers inside a turn when it would
+  /// wait (spec 16): absent by default. Not pinned (a replay reads none).
+  expired?: "absent" | "deadline_exceeded";
 }
 
 /// A pinned descriptor as the transcript holds it.
@@ -76,6 +79,8 @@ function descriptorOf(value: StoreValue): { descriptor: Descriptor; template?: s
   if (typeof map["consuming"] === "boolean") descriptor.consuming = map["consuming"];
   const cls = map["class"];
   if (cls === "input" || cls === "effect" || cls === "observation") descriptor.class = cls;
+  const expired = map["expired"];
+  if (expired === "absent" || expired === "deadline_exceeded") descriptor.expired = expired;
   const out: { descriptor: Descriptor; template?: string } = { descriptor };
   if (typeof map["template"] === "string") out.template = map["template"];
   return out;

@@ -360,6 +360,10 @@ interface GuestExports {
   block_alloc(len: number): number;
   manifest(retPtr: number): number;
   run(): number;
+  /// Spec 16: a turn-driven module's `turn(budget: i64) -> i32` (driven
+  /// by turns.ts instead of `run`), and its running count.
+  turn?: (budget: bigint) => number;
+  turn_stamp?: { value: unknown };
 }
 
 export interface GuestManifest {
@@ -374,6 +378,14 @@ export interface Guest {
   manifest(): GuestManifest;
   run(): number;
   exports: GuestExports;
+  /// Whether the module exports `turn` (spec 16): it is then driven in
+  /// turns (turns.ts `driveTurns`), never through `run`.
+  exportsTurn: boolean;
+  /// Call `turn(budget)`: its result.
+  turn(budget: bigint): number;
+  /// The `turn_stamp` global now (spec 16, *The stamp*), when the module
+  /// exports it: what stamps each transcript entry and turned line.
+  stamp(): bigint | undefined;
 }
 
 const encoder = new TextEncoder();
@@ -565,5 +577,18 @@ export async function instantiate(
   /// The block's main; returns the guest's exit code.
   const run = (): number => exports.run();
 
-  return { manifest, run, exports };
+  const exportsTurn = typeof exports.turn === "function";
+  const turn = (budget: bigint): number => {
+    if (exports.turn === undefined) throw new Error("the module does not export `turn`");
+    return exports.turn(BigInt.asIntN(64, budget));
+  };
+  // A stamp is the guest's i64 global; a negative one is no stamp, as
+  // natively.
+  const stampGlobal = exports.turn_stamp;
+  const stamp = (): bigint | undefined => {
+    const value = stampGlobal?.value;
+    return typeof value === "bigint" && value >= 0n ? value : undefined;
+  };
+
+  return { manifest, run, exports, exportsTurn, turn, stamp };
 }

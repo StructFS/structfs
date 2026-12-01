@@ -21,9 +21,11 @@ import {
   idOf,
   PARKED,
   readMeta,
+  triedRead,
   unserved,
   type NetView,
   type Now,
+  type TriedRead,
 } from "./net-store.ts";
 import { status, StoreError, type StoreValue } from "./structfs-host.ts";
 
@@ -384,6 +386,11 @@ export class ResumeView implements NetView {
     const now = this.now(path);
     if ("parked" in now) throw new StoreError(status.OVERLOADED, `${path} is not ready (wait on it)`);
     return now.value;
+  }
+
+  /// A read tried once (spec 16): its answer now, or `WOULD_WAIT`.
+  tryRead(path: string): TriedRead {
+    return triedRead(this.now(path));
   }
 
   wait(path: string, signal?: AbortSignal): Promise<StoreValue | undefined> {
