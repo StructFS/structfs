@@ -221,8 +221,18 @@ impl ComponentEngine {
         store.limiter(|state| &mut state.limits);
         store.set_fuel(MANIFEST_FUEL).map_err(wasm("fuel"))?;
         store.set_epoch_deadline(u64::MAX / 2);
-        let instance = BlockWorld::instantiate(&mut store, &component, &linker)
-            .map_err(wasm("instantiate"))?;
+        let instance = match BlockWorld::instantiate(&mut store, &component, &linker) {
+            Ok(instance) => instance,
+            // Its memories each fit the ceiling (checked above) but not
+            // together: the same typed refusal as the other admissions.
+            Err(e) => {
+                return Err(store
+                    .data()
+                    .limits
+                    .refusal()
+                    .unwrap_or_else(|| wasm("instantiate")(e)))
+            }
+        };
         // All its core memories at their initial sizes, as measured.
         let started = store.data().limits.memory_used();
         let manifest = instance
@@ -733,6 +743,32 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains(&(64 * PAGE).to_string()), "{message}");
         assert!(message.contains(&(48 * PAGE).to_string()), "{message}");
+    }
+
+    /// Memories that each fit the ceiling but together exceed it are
+    /// refused at prepare with the same typed `resource_limit`, naming
+    /// both numbers, declared or not; a sum exactly at the ceiling fits.
+    #[tokio::test]
+    async fn a_components_summed_initial_memory_above_the_ceiling_is_typed() {
+        let engine = ComponentEngine::with_memory_budget(
+            adapter::DEFAULT_EPOCH_INTERVAL,
+            adapter::MemoryBudget::new(48 * PAGE, 16 * PAGE).unwrap(),
+        )
+        .unwrap();
+        let declares = format!(r#"{{"memory":{{"max":{}}}}}"#, 48 * PAGE);
+        for manifest in ["{}", declares.as_str()] {
+            let err = engine
+                .prepare(&two_memory_component(manifest, 32, 32, 0, 0))
+                .err()
+                .unwrap();
+            assert!(resource_limit(&err), "{err}");
+            let message = err.to_string();
+            assert!(message.contains(&(64 * PAGE).to_string()), "{message}");
+            assert!(message.contains(&(48 * PAGE).to_string()), "{message}");
+        }
+        engine
+            .prepare(&two_memory_component(&declares, 32, 16, 0, 0))
+            .unwrap();
     }
 
     /// The `manifest` call runs under the initial memories plus the

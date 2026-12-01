@@ -505,7 +505,9 @@ marks changes that need caller edits or change observable behaviour.
   refused at preparation, typed and naming both numbers, rather than
   failing at instantiation; manifest inspection runs under the initial
   memory plus the undeclared grant, not the ceiling, and its failures
-  keep their cause. `ExecutionPolicy::with_memory_bytes` only tightens: it is the
+  keep their cause; a component whose memories each fit the ceiling but
+  together exceed it gets the same typed refusal
+  (`BlockLimiter::refusal`). `ExecutionPolicy::with_memory_bytes` only tightens: it is the
   run's ceiling for a declared need and caps an undeclared block's grant.
   `CoreWasmBlock::declared_memory` reports the declaration;
   `adapter::declared_memory`, `adapter::MemoryBudget`,

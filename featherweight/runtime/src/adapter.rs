@@ -265,6 +265,8 @@ pub struct BlockLimiter {
     memory: usize,
     used: usize,
     pending: usize,
+    /// The total the last refused growth would have reached.
+    refused: Option<usize>,
     trap: bool,
     instances: usize,
     memories: usize,
@@ -280,6 +282,7 @@ impl BlockLimiter {
             memory: memory_bytes,
             used: 0,
             pending: 0,
+            refused: None,
             trap: trap_on_grow_failure,
             instances: 1_000,
             memories: 100,
@@ -318,6 +321,28 @@ impl BlockLimiter {
         self.used
     }
 
+    /// The total the store's memories would have reached at the last
+    /// growth this limiter refused for exceeding its bound, if any. An
+    /// instantiation that fails with this set failed on memory: report it
+    /// with [`BlockLimiter::refusal`].
+    pub fn refused_total(&self) -> Option<usize> {
+        self.refused
+    }
+
+    /// A refusal during instantiation as the typed `resource_limit` the
+    /// other admission refusals are, naming the memories' total and this
+    /// limiter's bound.
+    pub fn refusal(&self) -> Option<RuntimeError> {
+        self.refused.map(|total| {
+            structfs_core_store::Error::resource_limit(format!(
+                "the block's initial linear memory is at least {total} bytes; \
+                 it is admitted {} bytes",
+                self.memory
+            ))
+            .into()
+        })
+    }
+
     fn refuse(&self, what: String) -> wasmtime::Result<bool> {
         if self.trap {
             Err(wasmtime::Error::msg(what))
@@ -343,6 +368,7 @@ impl wasmtime::ResourceLimiter for BlockLimiter {
             ));
         }
         if total > self.memory {
+            self.refused = Some(total);
             return self.refuse(format!(
                 "forcing trap when growing memory to {desired} bytes: the block's memories \
                  would hold {total} bytes; it is admitted {} bytes",
@@ -556,8 +582,13 @@ mod tests {
         let page = 65_536;
         let mut limiter = BlockLimiter::new(3 * page, false);
         assert!(limiter.memory_growing(0, 2 * page, None).unwrap());
+        assert!(limiter.refusal().is_none());
         // A second memory of two pages would make four in all.
         assert!(!limiter.memory_growing(0, 2 * page, None).unwrap());
+        assert_eq!(limiter.refused_total(), Some(4 * page));
+        let refusal = limiter.refusal().unwrap().to_string();
+        assert!(refusal.contains(&(4 * page).to_string()), "{refusal}");
+        assert!(refusal.contains(&(3 * page).to_string()), "{refusal}");
         assert!(limiter.memory_growing(0, page, None).unwrap());
         assert_eq!(limiter.memory_used(), 3 * page);
         assert!(!limiter.memory_growing(page, 2 * page, None).unwrap());
