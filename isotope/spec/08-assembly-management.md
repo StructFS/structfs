@@ -35,6 +35,9 @@ Assembly management happens under `/iso/assemblies/`:
 └── ...
 ```
 
+Spec 16 (`16-turns-and-checkpoints.md`, draft) proposes adding
+`instances`, `checkpoints` and `pages` beside `versions`.
+
 ## Deploying an Assembly
 
 Write the Assembly definition to create a new version:

@@ -43,6 +43,8 @@ The guest provides:
 - `run` is the block's main; its return value is the exit code used
   only if the block did not write `iso/shutdown/complete` (which takes
   precedence, as for every binding).
+- Draft: an optional `turn(budget)` export, driven in place of `run`,
+  is proposed in spec 16 (`16-turns-and-checkpoints.md`).
 
 ## The ret record
 

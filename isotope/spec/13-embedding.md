@@ -176,6 +176,11 @@ interpreter-internal queues remain separately bounded by their owners.
 
 ## Resumable execution and inspection
 
+**Status:** [spec 16](16-turns-and-checkpoints.md) (draft) proposes this
+interface: an optional `turn` export, checkpoints as values in the
+management store, and inspection through paused forks. Until it is
+accepted and built, the paragraphs below describe this release.
+
 This release defines no resumable-execution or checkpoint interface. An
 ordinary suspended async import is not snapshot-safe; a future adapter
 extension would have to document its control schema, safe points, state

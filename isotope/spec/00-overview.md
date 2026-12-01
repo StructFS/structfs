@@ -105,6 +105,7 @@ The Isotope specification defines:
 13. **Embedding** — Hosting, admission, capability discovery and service schemas (see `13-embedding.md`)
 14. **Application Capability Profiles** — State, operations, streams, interactive sessions, configuration (see `14-capability-profiles.md`)
 15. **The Network Profile** — TCP and UDP as a granted store: providers, composition, seek handoff (see `15-network.md`)
+16. **Turns, Checkpoints and Inspection** (draft) — Turn-driven execution, checkpoints as values, inspection through forks (see `16-turns-and-checkpoints.md`)
 
 ## Non-Goals
 
