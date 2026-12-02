@@ -364,9 +364,11 @@ marks changes that need caller edits or change observable behaviour.
   `syncfs` caveats (FUSE before Linux 5.14, kernels before 5.8, a
   collection on another filesystem) are documented. Checkpoint files are still
   synced and published with a no-replace hard link, so a checkpoint file
-  is never durable before every item it names; a crash can leave an item
-  torn under its name, which every reader refuses by its hash and the
-  next export writes again. On a 1 GiB checkpoint on macOS (APFS), `fw
+  is never durable before every item it names; a crash or a killed
+  export can leave an item torn under its name, which every reader
+  refuses by its hash. The next export, under DIR's lock, verifies every
+  item file there on a few threads, removes those that fail (named by a
+  checkpoint or not), and writes again the ones its checkpoints name. On a 1 GiB checkpoint on macOS (APFS), `fw
   run --checkpoints` went from 137.8 s to 4.4 s (the export itself
   1.8 s); `featherweight/tests/checkpoint_cost.rs` measures it.
 

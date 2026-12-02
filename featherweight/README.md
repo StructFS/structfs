@@ -120,10 +120,10 @@ own full sync, before its link); elsewhere a full sync per file. (On
 FUSE before Linux 5.14, kernels before 5.8, or with `DIR/pages` or
 `DIR/blobs` on another filesystem, `syncfs` can miss an item: a crash
 then loses the checkpoint — its restore is refused — but never restores
-it wrong.) A crash can leave an
-item file torn under its name: every reader refuses it by its hash, and
-the next export writes it again (an item file whose bytes no longer match
-its name is replaced through a synced temporary file). Temporary files a
+it wrong.) A crash or a killed export can leave an item file torn under
+its name: every reader refuses it by its hash, and the next export into
+DIR verifies every item file there (in parallel), removes those that
+fail, and writes again the ones its checkpoints name. Temporary files a
 killed export left are removed. A restore reads and verifies the items on
 a few threads, hashing each once. `fw restore DIR ID [--accept MOUNT]`
 restores checkpoint `ID` in a fresh process from nothing but that

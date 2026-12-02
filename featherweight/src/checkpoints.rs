@@ -49,11 +49,14 @@
 //!     (`F_FULLFSYNC`), always issued before its link;
 //!   - elsewhere: a full sync per item and of the directories.
 //!
-//!   A crash can leave an item torn under its name, which every reader
-//!   refuses by its hash and the next export writes again; an item file
-//!   found damaged (its bytes not its name's) is replaced through a synced
-//!   temporary file, and the temporary files of an export that was killed
-//!   are removed by the next.
+//!   A crash, or a killed export, can leave an item torn under its name,
+//!   which every reader refuses by its hash. The next export, holding the
+//!   lock, verifies every item file in DIR (in parallel) and removes those
+//!   that fail, whether or not a checkpoint names them, then writes again
+//!   the ones its checkpoints name; an item file it cannot read in place is
+//!   replaced through a synced temporary file, and the temporary files of
+//!   an export that was killed are removed too. A re-export into a DIR
+//!   therefore hashes everything DIR holds once.
 //!
 //!   Where `syncfs` is weaker than an `fsync` per file, a crash can lose
 //!   a checkpoint just published: it is refused on restore (an item fails
@@ -587,6 +590,52 @@ fn sweep_temps(dir: &FsPath, _held: &DirLock) {
     }
 }
 
+/// Verify every item file under its final name in DIR's `collection`
+/// (`pages` or `blobs`), on a few threads, and remove those an export
+/// killed mid-write (or a crash) left torn: regular files, read within
+/// the collection's bound, whose bytes fail verification against their
+/// name. Anything else (another name, a symlink, a file it cannot read
+/// or past the bound) is left alone. Called holding the directory's
+/// lock ([`DirLock`]), so no writer is writing any of them. The item
+/// paths (`<collection>/<name>`) that verified.
+fn sweep_torn(
+    dir: &FsPath,
+    collection_name: &str,
+    _held: &DirLock,
+) -> std::collections::BTreeSet<String> {
+    let verified = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let Ok(Some(at)) = collection(dir, collection_name) else {
+        return verified.into_inner().unwrap_or_default();
+    };
+    let Ok(entries) = std::fs::read_dir(&at) else {
+        return verified.into_inner().unwrap_or_default();
+    };
+    let names: Vec<String> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| ManagementStore::item_name(name))
+        .collect();
+    let (max, _) = bound(collection_name);
+    let _ = in_parallel(&names, |name| {
+        let file = at.join(name);
+        let regular = std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file());
+        let Some(bytes) = regular.then(|| read_file(&file, max, false).ok()).flatten() else {
+            return Ok(());
+        };
+        let item = format!("{collection_name}/{name}");
+        if VerifiedItem::new(&item, bytes).is_ok() {
+            verified
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(item);
+        } else {
+            let _ = std::fs::remove_file(&file);
+        }
+        Ok(())
+    });
+    verified.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
 /// `dir/<name>`, created when absent (a real directory, never a symlink).
 fn ensure_collection(dir: &FsPath, name: &str) -> Result<PathBuf, String> {
     if let Some(at) = collection(dir, name)? {
@@ -716,6 +765,10 @@ async fn export_with(
             sweep_temps(&at, held);
         }
     }
+    // Every item there verified once (in parallel), torn ones removed:
+    // the ones this export names and finds here are kept.
+    let mut there = sweep_torn(dir, "pages", held);
+    there.extend(sweep_torn(dir, "blobs", held));
     // First every item of every checkpoint, then the barrier, then the
     // checkpoint files.
     let mut publish = Vec::new();
@@ -749,7 +802,7 @@ async fn export_with(
             let at = ensure_collection(dir, name)?;
             let target = at.join(file);
             let shown = |e: std::io::Error| format!("{}: {e}", target.display());
-            if read_item(dir, &item).is_ok() {
+            if there.contains(&item) {
                 steps.keep_item(&target).map_err(shown)?;
                 continue;
             }
@@ -1242,6 +1295,54 @@ mod tests {
             std::fs::write(&file, &whole).unwrap();
         }
         import_fresh(work.path(), &dir).await.unwrap();
+    }
+
+    /// An export killed mid-write leaves item files torn under their final
+    /// names, which no checkpoint names: the next export's sweep removes
+    /// exactly those that fail verification (short, or full length with
+    /// other bytes), keeps those that verify (and reports them), and
+    /// leaves other names, symlinks and oversized files alone.
+    #[test]
+    fn torn_items_under_their_names_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = DirLock::take(dir.path()).unwrap();
+        let pages = dir.path().join("pages");
+        std::fs::create_dir(&pages).unwrap();
+        let page = |byte: u8| {
+            let mut page = vec![0u8; ManagementStore::PAGE_SIZE as usize];
+            page[7] = byte;
+            page
+        };
+        let name = |bytes: &[u8]| {
+            ManagementStore::item_path("pages", bytes)
+                .unwrap()
+                .strip_prefix("pages/")
+                .unwrap()
+                .to_string()
+        };
+        let (good, short, stale) = (page(1), page(2), page(3));
+        std::fs::write(pages.join(name(&good)), &good).unwrap();
+        std::fs::write(pages.join(name(&short)), &short[..1000]).unwrap();
+        std::fs::write(pages.join(name(&stale)), page(4)).unwrap();
+        let oversized = name(&page(5));
+        std::fs::write(pages.join(&oversized), vec![1u8; 70_000]).unwrap();
+        std::fs::write(pages.join("notes.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(pages.join("notes.txt"), pages.join(name(&page(6)))).unwrap();
+
+        let verified = sweep_torn(dir.path(), "pages", &held);
+        assert_eq!(
+            verified.into_iter().collect::<Vec<_>>(),
+            [format!("pages/{}", name(&good))]
+        );
+        assert!(pages.join(name(&good)).exists());
+        assert!(!pages.join(name(&short)).exists());
+        assert!(!pages.join(name(&stale)).exists());
+        assert!(pages.join(&oversized).exists());
+        assert!(pages.join("notes.txt").exists());
+        #[cfg(unix)]
+        assert!(pages.join(name(&page(6))).symlink_metadata().is_ok());
+        assert!(sweep_torn(dir.path(), "blobs", &held).is_empty());
     }
 
     /// Once one item fails, the other threads stop before their next one
