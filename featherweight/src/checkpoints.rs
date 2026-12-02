@@ -283,31 +283,66 @@ pub fn definition(dir: &FsPath, id: u64) -> Result<AssemblyDef, String> {
 /// The most threads an import reads and verifies items on.
 const IMPORT_THREADS: usize = 8;
 
-/// Copy every item `items` names from `dir` into `mgmt`: read and
-/// verified against its name on a few threads (each item hashed once),
-/// and stored as verified. The first item that fails, in order, is the
-/// error.
-fn import_items(mgmt: &ManagementStore, dir: &FsPath, items: &[String]) -> Result<(), String> {
+/// Run `each` over `items` on up to [`IMPORT_THREADS`] threads, a
+/// contiguous chunk each. Once one fails, the others stop before their
+/// next item; the error is the first, in item order, of those found.
+fn in_parallel<T: Sync>(
+    items: &[T],
+    each: impl Fn(&T) -> Result<(), String> + Sync,
+) -> Result<(), String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     let threads = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .clamp(1, IMPORT_THREADS);
     let chunk = items.len().div_ceil(threads).max(1);
+    let stop = AtomicBool::new(false);
+    let (each, stop) = (&each, &stop);
     std::thread::scope(|scope| {
         let workers: Vec<_> = items
             .chunks(chunk)
             .map(|chunk| {
                 scope.spawn(move || {
                     for item in chunk {
-                        mgmt.put_verified(verified_item(dir, item)?)
-                            .map_err(|e| format!("write {item}: {e}"))?;
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Err(e) = each(item) {
+                            stop.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
                     }
-                    Ok::<(), String>(())
+                    Ok(())
                 })
             })
             .collect();
         workers
             .into_iter()
-            .try_for_each(|worker| worker.join().expect("an import thread panicked"))
+            .try_for_each(|worker| worker.join().expect("a worker thread panicked"))
+    })
+}
+
+/// Run `work` on the async runtime's blocking threads when there is one,
+/// so it holds no worker (a `current_thread` runtime's only one
+/// included); inline otherwise.
+async fn blocking<R: Send + 'static>(work: impl FnOnce() -> R + Send + 'static) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => runtime
+            .spawn_blocking(work)
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic())),
+        Err(_) => work(),
+    }
+}
+
+/// Copy every item `items` names from `dir` into `mgmt`: read and
+/// verified against its name on a few threads (each item hashed once),
+/// and stored as verified. The first item that fails, in order, is the
+/// error, and the threads stop once one fails.
+fn import_items(mgmt: &ManagementStore, dir: &FsPath, items: &[String]) -> Result<(), String> {
+    in_parallel(items, |item| {
+        mgmt.put_verified(verified_item(dir, item)?)
+            .map(|_| ())
+            .map_err(|e| format!("write {item}: {e}"))
     })
 }
 
@@ -321,7 +356,8 @@ pub async fn import(
     keep_id: bool,
 ) -> Result<u64, String> {
     let (value, items) = value(dir, id)?;
-    import_items(mgmt, dir, &items)?;
+    let (store, from) = (mgmt.clone(), dir.to_path_buf());
+    blocking(move || import_items(&store, &from, &items)).await?;
     if keep_id {
         mgmt.import_checkpoint(id, value)
             .map_err(|e| format!("checkpoint {id}: {e}"))?;
@@ -1206,6 +1242,36 @@ mod tests {
             std::fs::write(&file, &whole).unwrap();
         }
         import_fresh(work.path(), &dir).await.unwrap();
+    }
+
+    /// Once one item fails, the other threads stop before their next one
+    /// instead of reading and hashing the rest of their chunks.
+    #[test]
+    fn parallel_work_stops_at_the_first_failure() {
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let items: Vec<usize> = (0..800).collect();
+        let failed = in_parallel(&items, |item| {
+            if *item == 0 {
+                return Err("item 0".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        });
+        assert_eq!(failed.unwrap_err(), "item 0");
+        let done = done.into_inner();
+        assert!(done < 100, "{done} items after the failure");
+    }
+
+    /// An import's reading and hashing runs off the async runtime's
+    /// workers: on a `current_thread` runtime, another task still runs
+    /// while it works (here, the task it waits for).
+    #[tokio::test(flavor = "current_thread")]
+    async fn blocking_work_leaves_the_runtime_free() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tokio::spawn(async move { tx.send(()).unwrap() });
+        let waited = blocking(move || rx.recv_timeout(std::time::Duration::from_secs(5))).await;
+        assert!(waited.is_ok(), "the other task never ran");
     }
 
     /// Archive R2-N2, R3-N3: an export (holding the directory's lock, so

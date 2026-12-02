@@ -381,7 +381,10 @@ marks changes that need caller edits or change observable behaviour.
   again and refuses exactly what a write of the bytes to that path
   refuses. `VerifiedItem::new` takes `impl Into<Arc<[u8]>>`, and the
   store keeps that very buffer: `fw` reads each item file straight into
-  an `Arc<[u8]>`, so an import copies no page after reading it. A cold restore of 1 GiB went from 7.2 s to 0.7 s.
+  an `Arc<[u8]>`, so an import copies no page after reading it. The
+  threads run from the async runtime's blocking pool (`spawn_blocking`),
+  so `checkpoints::import` holds no runtime worker, and they stop at the
+  first item that fails. A cold restore of 1 GiB went from 7.2 s to 0.7 s.
 
 #### net: a read EOF leaves the readiness lens
 
