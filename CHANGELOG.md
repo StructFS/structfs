@@ -424,6 +424,14 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+- browser host: an idle instance is woken, never polled. It polled every
+  20 ms while its wake set (or an armed watch) named its console or a
+  granted store, since neither reached an instance driven on the page's
+  thread; zaqaru's containers always wait on both. `ManagementOptions.console`'s
+  provider is now handed a `wake` (`(key, wake) => …`) to give the page's
+  console as its nudge (`BrowserConsole.attach(wake)`), a network watch
+  posts its firing and wakes the instance, and a wakeup that comes while
+  it is busy is kept for its next wait. `IdleWait.polled` is gone.
 - browser host: **Breaking** a stopped Block shut down outside an
   instance ends at its gate. `driveTurns` (a worker's or batch run's
   turn-driven Block) released a stop hold, and a pausing seek's landing,

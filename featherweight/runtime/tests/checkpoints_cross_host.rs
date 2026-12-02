@@ -326,10 +326,37 @@ fn net() -> String {
     )
 }
 
+/// `turn-sleeper`: its first turn waits on its console alone (a wake set
+/// with no deadline) and idles; the turn it wakes in finishes. An idle
+/// instance driven on the page's thread wakes on the console's own nudge.
+fn sleeper() -> String {
+    let wake = r#"{"watches":[{"path":"iso/console/ready","tag":"tty"}]}"#;
+    scripted(&[(&[Op::Write("iso/turn/wake", wake)], 1)], 2)
+}
+
+/// `turn-net-waiter`: its first turn listens on port 80 and waits on
+/// `tcp/ready/wait` alone, and idles; the turn a connection wakes it in
+/// finishes. An instance's routed wake watch posts its firing and wakes it.
+fn net_waiter() -> String {
+    let wake = r#"{"watches":[{"path":"services/net/tcp/ready/wait","tag":"net"}]}"#;
+    scripted(
+        &[(
+            &[
+                Op::Write("services/net/tcp/listen", r#"{"port":80}"#),
+                Op::Write("iso/turn/wake", wake),
+            ],
+            1,
+        )],
+        2,
+    )
+}
+
 /// The guests the browser host's checkpoint tests run, by fixture name.
 fn guests() -> Vec<(&'static str, String)> {
     vec![
         ("turn-net.wasm", net()),
+        ("turn-sleeper.wasm", sleeper()),
+        ("turn-net-waiter.wasm", net_waiter()),
         ("turn-counter-nohint.wasm", counter_nohint()),
         ("turn-counter-underreporting.wasm", counter_underreporting()),
         ("turn-zeroer.wasm", ZEROER.to_string()),

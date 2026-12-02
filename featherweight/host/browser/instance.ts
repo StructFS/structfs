@@ -239,13 +239,6 @@ export function yieldVia(kind: YieldKind): Promise<void> {
 /// Wait for the next task: the instance yields between turns.
 export const nextTask = (): Promise<void> => yieldVia(yieldKind());
 
-/// How often an idle instance polls a wake set that can become ready
-/// without a wakeup it sees: a console's input or a granted store's watch,
-/// whose nudges reach a worker's mailbox channel, not an instance driven
-/// on the page's thread. Every other wake — a Request, a hold, a step, a
-/// shutdown, a deadline, a timer — wakes it exactly.
-const IDLE_POLL_MS = 20;
-
 export class Instance {
   readonly id: number;
   readonly assembly: string;
@@ -304,6 +297,9 @@ export class Instance {
   private readonly netWatches: Map<number, AbortController>;
   private idle: IdleWait | undefined;
   private wakeUp: (() => void) | undefined;
+  /// Signalled while the drive loop was not waiting: its next wait ends at
+  /// once (no wakeup is lost).
+  private signalled = false;
   private readonly waiters = new Map<number, { op: string; path: string; resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
   private readonly ended: Promise<void>;
   private ending!: () => void;
@@ -556,15 +552,33 @@ export class Instance {
     return this.paused === "taken" || this.stopHold || this.actions.length > 0 || this.acting > 0 || this.unaccepted.size > 0;
   }
 
-  /// Wake the drive loop (something changed).
+  /// Wake the drive loop (something changed); one not waiting now ends its
+  /// next wait at once.
   private signal(): void {
     const wake = this.wakeUp;
     this.wakeUp = undefined;
-    wake?.();
+    if (wake === undefined) {
+      this.signalled = true;
+      return;
+    }
+    wake();
+  }
+
+  /// The Block's console changed while it waits on it (the page's nudge:
+  /// `ManagementOptions.console`'s `wake`): the console may nudge again,
+  /// and the instance looks.
+  consoleChanged(): void {
+    if (this.terminal()) return;
+    this.built.iso.consoleNudged();
+    this.signal();
   }
 
   /// Wait until signalled, or `ms` passes.
   private changed(ms?: number): Promise<void> {
+    if (this.signalled) {
+      this.signalled = false;
+      return Promise.resolve();
+    }
     return new Promise((resolve) => {
       const timer = ms === undefined ? undefined : setTimeout(() => this.signal(), ms);
       this.wakeUp = () => {
@@ -641,9 +655,9 @@ export class Instance {
           this.idle ??= this.built.iso.beginIdle();
           const woke = this.idle.poll();
           if (woke === undefined) {
-            const ms = this.idle.waitMs();
-            const poll = this.idle.polled() ? IDLE_POLL_MS : undefined;
-            await this.changed(ms === undefined ? poll : Math.min(ms, poll ?? ms));
+            // Until something falls due, or a wakeup: a Request, a hold, a
+            // step, a shutdown, the console's nudge, a routed watch firing.
+            await this.changed(this.idle.waitMs());
             continue;
           }
           this.idle = undefined;

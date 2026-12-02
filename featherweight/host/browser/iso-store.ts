@@ -139,11 +139,6 @@ export interface IdleWait {
   /// Disarm the wait without ending it (a hold): the clock stays where it
   /// stood.
   cancel(): void;
-  /// Whether something it waits on can become ready without a wakeup this
-  /// surface sees (a console, or a granted store's watch, whose nudges
-  /// reach a worker's mailbox channel, not a caller polling the wait): the
-  /// caller must poll it.
-  polled(): boolean;
 }
 
 /// Park the calling thread for `ms` milliseconds. The /iso surface runs
@@ -1840,10 +1835,13 @@ export class IsoStore implements HostStore {
         return next === undefined ? undefined : Math.max(1, Math.ceil(next - sharedClock()));
       },
       cancel,
-      polled: (): boolean =>
-        targets.some((target) => target.kind === "console" || target.kind === "routed") ||
-        [...this.watches.values()].some((watch) => watch.deadline === undefined),
     };
+  }
+
+  /// The page's console nudged a caller that waits on it without a
+  /// mailbox (an instance, instance.ts): it may nudge again.
+  consoleNudged(): void {
+    this.console.nudged();
   }
 
   read(path: string): StoreValue | undefined {

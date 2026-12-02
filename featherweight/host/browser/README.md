@@ -703,10 +703,13 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   `setTimeout` (which browsers clamp to 4 ms). Each artifact is compiled
   once per store (`compilations` counts) and its shape read once, however
   many instances spawn or restore it. An idle instance sleeps until its
-  next deadline or a wakeup (a Request, a hold, a step, a shutdown); it
-  polls every 20 ms only while it waits on a console or a granted store's
-  watch, whose nudges reach a worker's mailbox channel and not an
-  instance driven on the page's thread.
+  next deadline or a wakeup — a Request, a hold, a step, a shutdown, its
+  console's nudge, a network watch firing — and is never polled: the
+  `console` option's provider is handed a `wake` to give the page's
+  console as its nudge (`new GuestConsole(browserConsole.attach(wake),
+  post)`), and a network watch posts its firing to the Block's mailbox and
+  wakes it. A wakeup that comes while the instance is busy is kept for its
+  next wait.
 - **Edges against native**: a float global reading NaN refuses the
   capture (`conflict`; JavaScript reads every NaN as the canonical one),
   and so does a mutable v128 global; the network is the only resumable
@@ -734,7 +737,8 @@ reconciled as the original's fork was.
 The guests the checkpoint and hold tests run (the counter's hint
 variants, a data-segment zeroer, effects writers, a timer armer, a
 trapping Block, one managing its own instance, a NaN global, a declared
-memory, a network holder) and the checkpointability cases with their native reasons
+memory, a network holder, and guests idle on their console or their
+network alone) and the checkpointability cases with their native reasons
 (`checkpointable-cases.json`, also checked natively) are published as
 binaries by the same Rust test's ignored `regenerate_checkpoint_fixtures`.
 

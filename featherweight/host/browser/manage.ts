@@ -86,8 +86,12 @@ export interface ManagementOptions {
   /// The import name a definition wires to reach this store itself (its
   /// guest view, `instances/self` its own instance).
   manageImport?: string;
-  /// The console each instance's Block gets (by transcript key).
-  console?: (key: string) => ConsoleSide | undefined;
+  /// The console each instance's Block gets (by transcript key). `wake`
+  /// is how it wakes an idle instance waiting on it: hand it to the page's
+  /// console as its nudge (`new GuestConsole(browserConsole.attach(wake),
+  /// …)`). An idle instance is never polled, so a console that changes
+  /// without calling `wake` is seen only when something else wakes it.
+  console?: (key: string, wake: () => void) => ConsoleSide | undefined;
   /// Verification mode (spec 16): every capture hashes every page and
   /// checks the Block's `written_pages` hint.
   verify?: boolean;
@@ -595,7 +599,9 @@ export class ManagementStore {
       determinism: this.determinism,
     };
     if (this.options.record === true) options.record = true;
-    const console = this.options.console?.(key);
+    // Its console wakes it when it changes (bound once the instance is).
+    let woken: Instance | undefined;
+    const console = this.options.console?.(key, () => woken?.consoleChanged());
     if (console !== undefined) options.console = console;
     if (extra.restore !== undefined) options.restore = extra.restore;
     if (extra.replay !== undefined) options.replay = extra.replay;
@@ -620,6 +626,7 @@ export class ManagementStore {
       if (made !== undefined) (made.drop ?? (() => made.view.release()))();
       throw error;
     }
+    woken = instance;
     this.handles.set(id, instance);
     // The quota grows with the memories instances declare only where the
     // embedder opted in, and never past its ceiling.
