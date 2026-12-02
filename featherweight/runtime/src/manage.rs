@@ -15,7 +15,9 @@
 //! │       └── blocks/<b>/
 //! │           ├── turn             {status, held, unit | run_driven, stamp?, turns, wake?,
 //! │           │                     checkpointable, reason?, step?}
-//! │           └── step             write {"budget": n}: one turn
+//! │           ├── step             write {"budget": n}: one turn
+//! │           ├── endpoints        {observe: <path>}: unlisted paths, as strings
+//! │           └── observe/…        observation reads (not listed)
 //! ├── checkpoints/<c>              checkpoint values (`crate::archive`)
 //! ├── pages/sha256_<hex>           memory pages
 //! ├── blobs/sha256_<hex>           definitions and artifacts
@@ -27,8 +29,11 @@
 //! so they stay valid wherever it is mounted. Writing `{"from": …}` to
 //! `instances` restores a checkpoint as a fresh instance.
 //!
-//! Observation (`blocks/<b>/observe`) is a later stage: it is not routed
-//! yet.
+//! A read of `blocks/<b>/observe/<path>` is an observation Request to the
+//! Block (spec 16, *Observation*), answered in an unrecorded observation
+//! turn: rolled back on a held instance, a live view on a running one.
+//! Its reads have effects, so it is reachable only through the `endpoints`
+//! string, never a listed Reference.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Weak};
@@ -570,6 +575,13 @@ pub(crate) fn read_handle(
             let key = PathComponent::key_of(name)?.into_owned();
             let turn = holds.turn_value(&key)?;
             let at = format!("outstanding/{id}/blocks/{name}");
+            // `observe` reads run observation turns: named as a string,
+            // never listed as a Reference (spec 16, *No side-effecting
+            // References*).
+            let endpoints = Value::Map(BTreeMap::from([(
+                "observe".to_string(),
+                Value::String(format!("{INSTANCES}/{at}/observe")),
+            )]));
             Some(match rest {
                 [] => Some(Value::Map(BTreeMap::from([
                     (
@@ -580,9 +592,11 @@ pub(crate) fn read_handle(
                         "step".to_string(),
                         Reference::new(format!("{at}/step")).to_value(),
                     ),
+                    ("endpoints".to_string(), endpoints),
                 ]))),
                 ["turn", rest @ ..] => navigate(turn, rest),
                 ["step", rest @ ..] => navigate(step_schema(), rest),
+                ["endpoints", rest @ ..] => navigate(endpoints, rest),
                 _ => None,
             })
         }
@@ -621,6 +635,17 @@ pub(crate) async fn write_handle(
             holds.accept(accepted.into_iter().collect());
             sub.clone()
         }),
+        // Observation is read-only (spec 16): whatever a write did would be
+        // rolled back on a held instance, and must change nothing on a
+        // running one.
+        ["blocks", name, "observe", ..] => {
+            match PathComponent::key_of(name).and_then(|key| holds.turn_value(&key)) {
+                None => Err(Error::not_found(sub.clone())),
+                Some(_) => Err(Error::permission_denied(
+                    "observation is read-only: a write to observe/... is refused",
+                )),
+            }
+        }
         ["blocks", name, verb @ ("turn" | "step")] => {
             let Some(key) = PathComponent::key_of(name).map(|key| key.into_owned()) else {
                 return Some(Err(Error::invalid_argument(format!(
@@ -712,6 +737,12 @@ const fn node(
 }
 
 const OBSERVATION: Option<&str> = Some("observation");
+
+/// What `blocks/{name}/observe/…` does (spec 16, *Observation*).
+const OBSERVE: &str = "Observation: a read of observe/<path> is an observation Request for \
+     <path> to the Block, answered in an unrecorded observation turn at its next boundary \
+     (rolled back on a held instance; a live view on a running one); writes are refused \
+     permission_denied";
 
 const TEMPLATES: &[Template] = &[
     Template {
@@ -805,7 +836,22 @@ const TEMPLATES: &[Template] = &[
     node(
         "instances/outstanding/{id}/blocks/{name}",
         OBSERVATION,
-        "One Block: {turn, step}",
+        "One Block: {turn, step, endpoints}",
+    ),
+    node(
+        "instances/outstanding/{id}/blocks/{name}/endpoints",
+        OBSERVATION,
+        "Paths whose reads have effects, as strings: {observe}",
+    ),
+    node(
+        "instances/outstanding/{id}/blocks/{name}/observe",
+        OBSERVATION,
+        OBSERVE,
+    ),
+    node(
+        "instances/outstanding/{id}/blocks/{name}/observe/{path}",
+        OBSERVATION,
+        OBSERVE,
     ),
     Template {
         writable: true,
@@ -940,12 +986,18 @@ impl Template {
     }
 }
 
-/// Whether `parts` match the template `path`.
+/// Whether `parts` match the template `path`. A last `{path}` matches one
+/// component or more (an observed path).
 fn matches(path: &str, parts: &[&str]) -> bool {
     if path.is_empty() {
         return parts.is_empty();
     }
-    let template: Vec<&str> = path.split('/').collect();
+    let mut template: Vec<&str> = path.split('/').collect();
+    if template.last() == Some(&"{path}") {
+        template.pop();
+        return parts.len() > template.len()
+            && matches(&template.join("/"), &parts[..template.len()]);
+    }
     template.len() == parts.len()
         && template.iter().zip(parts).all(|(t, p)| match *t {
             "{id}" => PathComponent::id_of(p).is_some(),
@@ -1281,6 +1333,154 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(refused, Error::Conflict { .. }), "{refused}");
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
+    /// Review R2-S1: an instance's shutdown requests every Block's shutdown
+    /// before it ends the instance's holds, so a held Block that wakes to
+    /// the holds' end finds its own shutdown requested, and stops. The seam
+    /// widens the window between the two: a Block ending in it would be
+    /// terminal before its request, which then never comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_shutdown_requests_every_block_before_ending_the_holds() {
+        let (_runtime, mut mgmt, _dir, _turn) = stopped(crate::Determinism::Live).await;
+        let handle = crate::spawn::handle_of(&mgmt.inner.instances, &path!("outstanding/0"))
+            .expect("the handle");
+        let cell = handle.instance().public_cell();
+        let window = std::time::Duration::from_millis(300);
+        crate::runtime::BETWEEN_CELLS_AND_HOLDS.with(|seam| seam.set(window));
+        handle.instance().request_shutdown();
+        crate::runtime::BETWEEN_CELLS_AND_HOLDS.with(|seam| seam.set(Default::default()));
+        tokio::time::timeout(std::time::Duration::from_secs(10), cell.wait_terminal())
+            .await
+            .expect("the block never ended");
+        assert_eq!(
+            cell.state(),
+            crate::BlockState::Stopped,
+            "{:?}",
+            cell.last_error()
+        );
+        assert!(
+            cell.shutdown_requested(),
+            "the block ended before its shutdown was requested"
+        );
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
+    /// Review R2-S1: a Block that ends at its gate because its held
+    /// instance's holds ended stopped, even when its own shutdown was never
+    /// requested (here the holds end alone).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_block_ended_at_its_gate_by_a_held_shutdown_stopped() {
+        let (_runtime, mut mgmt, _dir, _turn) = stopped(crate::Determinism::Live).await;
+        let handle = crate::spawn::handle_of(&mgmt.inner.instances, &path!("outstanding/0"))
+            .expect("the handle");
+        let cell = handle.instance().public_cell();
+        handle.holds().shut_down();
+        tokio::time::timeout(std::time::Duration::from_secs(10), cell.wait_terminal())
+            .await
+            .expect("the block never ended");
+        assert!(!cell.shutdown_requested());
+        assert_eq!(
+            cell.state(),
+            crate::BlockState::Stopped,
+            "{:?}",
+            cell.last_error()
+        );
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
+    /// Review R3-N1 (spec 16, *One batch per boundary*): an idle boundary
+    /// whose wake fell due while it served its batch runs the Block before
+    /// it serves a Request posted during that batch. The `turn-counter`
+    /// idles with a 300 ms Live deadline; its observation turn spins far
+    /// longer, so the deadline is past when the batch ends. The second
+    /// Request, posted while the first's turn runs, then sees the count of
+    /// a later turn. Served before the due wake (no `Namespace::idle_due`),
+    /// or with the wake not seen as due on its first poll (the Live
+    /// past-deadline answer in `IsoStore::idle_wait`), it reads the same
+    /// count as the first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_wake_due_after_a_batch_runs_before_the_next_one() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/turn-counter.wat");
+        let wat = std::fs::read_to_string(fixture).unwrap();
+        let slow = "(func $observe (result i32)\n    (local $p i32) (local $end i32) (local $path i32) (local $pn i32) (local $tok i32)";
+        assert!(wat.contains(slow));
+        let wat = wat.replace(
+            slow,
+            &format!(
+                "{slow}\n    (block $spun (loop $spin (br_if $spun (i32.ge_u (local.get $p) \
+                 (i32.const 1500000000))) (local.set $p (i32.add (local.get $p) (i32.const 1))) \
+                 (br $spin)))\n    (local.set $p (i32.const 0))"
+            ),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("c.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+        // An interactive console: its `iso/console/ready` watch stays
+        // quiet, so only the deadline ends the counter's idle waits.
+        let stdio = crate::ScriptedStdio::interactive();
+        let runtime = crate::Runtime::new(
+            crate::RuntimeConfig::new(tokio::runtime::Handle::current()).with_stdio_provider(
+                Arc::new(move |_: &str| Some(Arc::new(stdio.clone()) as Arc<dyn crate::Stdio>)),
+            ),
+        );
+        let mut mgmt = runtime.management_store(dir.path());
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "one",
+            "blocks": {"c": {"artifact": "c.wasm", "args": ["1000000000", "300"]}},
+            "public": "c",
+        }))
+        .unwrap();
+        put(&mut mgmt, "instances", def).await.unwrap();
+        let block = format!("instances/outstanding/0/blocks/{}", block_name("one/c"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        // A fresh idle: one seen at a stamp after the first idle seen, so
+        // its 300 ms wait has only just begun.
+        let mut first_idle = None;
+        loop {
+            let turn = get(&mut mgmt, &format!("{block}/turn")).await.unwrap();
+            if turn.get(&path!("status")) == Some(&Value::from("idle")) {
+                let stamp = turn.get(&path!("stamp")).cloned();
+                match &first_idle {
+                    None => first_idle = Some(stamp),
+                    Some(seen) if *seen != stamp => break,
+                    Some(_) => {}
+                }
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never idle");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let observe = |mgmt: &ManagementStore| {
+            let (mut mgmt, at) = (mgmt.clone(), format!("{block}/observe/count"));
+            tokio::spawn(async move { get(&mut mgmt, &at).await })
+        };
+        let first = observe(&mgmt);
+        // The first Request's batch is being served.
+        let handle = crate::spawn::handle_of(&mgmt.inner.instances, &path!("outstanding/0"))
+            .expect("the handle");
+        let cell = handle.instance().public_cell().0;
+        while !cell.observing() {
+            assert!(tokio::time::Instant::now() < deadline, "never observed");
+            tokio::task::yield_now().await;
+        }
+        let second = observe(&mgmt);
+        let count = |answer: Option<Value>| match answer {
+            Some(Value::Integer(n)) => n,
+            other => panic!("not a count: {other:?}"),
+        };
+        let first = count(first.await.unwrap());
+        let second = count(second.await.unwrap());
+        assert!(
+            second > first,
+            "served before the due wake: {first} then {second}"
+        );
         put(&mut mgmt, "instances/outstanding/0", Value::Null)
             .await
             .unwrap();

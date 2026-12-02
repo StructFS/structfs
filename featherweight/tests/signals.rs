@@ -453,3 +453,113 @@ fn the_stop_timeout_forces_the_stop() {
     assert!(stderr.contains("already stopping"), "{stderr}");
     assert!(stderr.contains("stopped forcibly"), "{stderr}");
 }
+
+/// The runtime's `turn-counter` fixture (Isotope spec 16), checkpointing
+/// its own instance in its first turn, and whose observation turns never
+/// end (a guest stuck serving a view).
+fn stuck_observer() -> String {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter.wat");
+    let wat = std::fs::read_to_string(fixture).unwrap();
+    let data = r#"(data (i32.const 1840) "services/peer/count")"#;
+    let init = "  (func $init\n";
+    let observe = "(func $observe (result i32)\n    (local $p i32) (local $end i32) (local $path i32) (local $pn i32) (local $tok i32)";
+    assert!(wat.contains(data) && wat.contains(init) && wat.contains(observe));
+    wat.replace(
+        data,
+        &format!(
+            "{data}\n  (data (i32.const 1880) \"services/manage/instances/self/checkpoints\")\n  \
+             (data (i32.const 1928) \"{{}}\")"
+        ),
+    )
+    .replace(
+        init,
+        &format!(
+            "{init}    (drop (call $wr (i32.const 1880) (i32.const 42) (i32.const 1928) \
+             (i32.const 2)))\n"
+        ),
+    )
+    .replace(
+        observe,
+        &format!("{observe}\n    (loop $forever (br $forever))"),
+    )
+}
+
+/// `fw restore --observe` stops on a signal as any run does, promptly: a
+/// signal during the reads — here one that never answers, its block stuck
+/// in its observation turn — ends them, the fork is stopped, and `fw` dies
+/// of the signal long before `--stop-timeout` or the watchdog.
+#[test]
+fn an_inspection_stops_on_a_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("counter.wasm"), stuck_observer()).unwrap();
+    std::fs::write(
+        dir.path().join("counter.json"),
+        r#"{"assembly":"counted","blocks":{"c":{"artifact":"counter.wasm","args":["2000"]}},
+            "public":"c","imports":{"manage":"the management store"},
+            "wiring":["c:/services/manage -> $manage"]}"#,
+    )
+    .unwrap();
+    let saved = Command::new(env!("CARGO_BIN_EXE_fw"))
+        .current_dir(dir.path())
+        .args(["run", "counter.json", "--checkpoints", "saved"])
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{saved:?}");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fw"));
+    command
+        .current_dir(dir.path())
+        .args([
+            "restore",
+            "saved",
+            "0",
+            "--observe",
+            "count",
+            "--stop-timeout",
+            "60",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // SAFETY: only async-signal-safe calls between fork and exec.
+    unsafe {
+        command.pre_exec(|| {
+            for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let stdout = collect(
+        child.stdout.take().unwrap(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let stderr = collect(
+        child.stderr.take().unwrap(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let mut fw = Fw {
+        child,
+        stdout,
+        stderr,
+        stdout_paused: Arc::new(AtomicBool::new(false)),
+    };
+    // The read is under way (the fork restored, its observation turn spun).
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(fw.child.try_wait().unwrap().is_none(), "{}", fw.stderr());
+    let sent = Instant::now();
+    fw.signal(libc::SIGINT);
+    let status = fw.exits();
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGINT),
+        "{status:?}: {}",
+        fw.stderr()
+    );
+    assert!(
+        sent.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        sent.elapsed()
+    );
+}

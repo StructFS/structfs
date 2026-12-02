@@ -21,6 +21,7 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 mod mailbox;
+mod observe;
 mod view;
 
 pub(crate) use mailbox::BlockEvent;
@@ -196,6 +197,9 @@ pub(crate) struct BlockCell {
     /// The holds on this cell's instance, and its transcript key there
     /// (spec 16, *Holds*). Set once, when the block is registered.
     holds: OnceLock<(Arc<crate::hold::Holds>, String)>,
+    /// Observation Requests (spec 16, *Observation*), taken only in
+    /// observation turns.
+    observations: Mutex<observe::Observations>,
 }
 
 /// Admission ceiling for a cell's outbound event queue.
@@ -237,6 +241,7 @@ impl BlockCell {
             monotonic_base: std::sync::atomic::AtomicI64::new(0),
             sim: None,
             holds: OnceLock::new(),
+            observations: Mutex::default(),
         }
     }
 
@@ -348,6 +353,10 @@ impl BlockCell {
                 BTreeMap::new()
             }
         };
+        if state.is_terminal() {
+            // No observation turn will come either.
+            self.close_observations("its run is over");
+        }
         self.gate.notify();
         // Simulated callers parked on those responses see the dropped
         // sender only if the schedule runs them again.

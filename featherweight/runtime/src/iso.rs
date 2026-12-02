@@ -1086,6 +1086,17 @@ impl IsoSurface {
             ("server/requests/pending", true, false, false, true),
             ("server/responses/{token}", false, true, false, false),
             ("server/cancelled/{token}", true, false, false, false),
+            // The observation path (spec 16): delivered only in
+            // observation turns, absent otherwise; never parks.
+            ("server/observe", true, false, false, true),
+            ("server/observe/pending", true, false, false, true),
+            (
+                "server/observe/responses/{token}",
+                false,
+                true,
+                false,
+                false,
+            ),
             ("self/id", true, false, false, false),
             ("self/last_error", true, false, false, false),
             ("shutdown/mode", true, false, false, false),
@@ -2008,11 +2019,38 @@ impl IsoSurface {
                 *wait = None;
             }
         }
+        // Under `Live` an `iso/time/after/{ms}` watch is due at the wall
+        // instant `ms` past the first wait after the idle return, fixed
+        // then: a wait an observation turn broke resumes with it, so a
+        // viewer never delays the wake (spec 16).
+        if start.is_none() {
+            let now = tokio::time::Instant::now();
+            let instants = turns.live_after_instants(|| {
+                watches
+                    .iter()
+                    .map(|(at, _)| match self.watch_target(at) {
+                        Ok(WatchTarget::After(ms)) => {
+                            Some(now + std::time::Duration::from_millis(ms))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for (wait, at) in waits.iter_mut().zip(instants) {
+                if let Some(at) = at {
+                    *wait = Some(Box::pin(tokio::time::sleep_until(at)));
+                }
+            }
+        }
         // The earliest virtual time wake (deadline or `time/after`).
         let earliest = start.and(afters.iter().flatten().copied().chain(deadline).min());
         // An input already ready wakes the Block at once, advancing nothing.
         let ready = self.ready_inputs(&mut waits, &mut fired);
-        let waited_from = tokio::time::Instant::now();
+        // A wait an observation turn broke off resumes from where it began.
+        let waited_from = match start {
+            Some(now) => turns.idle_started(now, tokio::time::Instant::now()),
+            None => tokio::time::Instant::now(),
+        };
         // Wall time stands in for the virtual span to the earliest time
         // wake (spec 16, *Turns Under Determinism*): a Seeded idle never
         // spins ahead of its inputs.
@@ -2027,7 +2065,11 @@ impl IsoSurface {
             }),
             None => None,
         };
-        let mut timed_out = span == Some(0);
+        // A deadline already past answers at once, as a Seeded span of 0
+        // does (a sleep to it would wait for the timer's next tick).
+        let mut timed_out = span == Some(0)
+            || (start.is_none()
+                && wall_deadline.is_some_and(|at| at <= tokio::time::Instant::now()));
         if !ready && !timed_out {
             let any_watch = std::future::poll_fn(|cx| {
                 for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {
@@ -2057,6 +2099,8 @@ impl IsoSurface {
                 () = sleep => timed_out = true,
             }
         }
+        // The wait ended: the next counts afresh.
+        turns.idle_ended();
         // The virtual clock moves by the wait (spec 16, *Clock advances*).
         if let (Some(now), Some(at)) = (start, earliest) {
             let waited = if timed_out {
@@ -2589,6 +2633,12 @@ impl IsoSurface {
                     .map(BlockEvent::to_value)
                     .collect(),
             )),
+            // === the observation path (spec 16) ===
+            // Observation Requests, taken only in an observation turn.
+            (2, "server") if &path[1] == "observe" => self.cell.take_observation(),
+            (3, "server") if &path[1] == "observe" && &path[2] == "pending" => {
+                Some(Value::Array(self.cell.take_observations()))
+            }
             // === self ===
             // Every readable child, by value: each entry reads back the
             // same beneath `self/` (read consistency).
@@ -2880,6 +2930,13 @@ impl IsoSurface {
             ["server", "responses", token] => {
                 let token = response_token(token)?;
                 self.cell.respond(token, value);
+                Ok(path.clone())
+            }
+            // An observation token's answer (spec 16); one the Block was not
+            // given in this observation turn is acknowledged and dropped.
+            ["server", "observe", "responses", token] => {
+                let token = response_token(token)?;
+                self.cell.respond_observation(token, value);
                 Ok(path.clone())
             }
             ["self", "interface"] => {

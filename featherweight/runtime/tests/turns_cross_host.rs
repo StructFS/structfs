@@ -196,11 +196,12 @@ fn the_turn_fixture_binaries_are_current() {
     );
 }
 
-/// The stopper stops, its shutdown releases the stop hold, and the turn
-/// after reads its shutdown requested and finishes — what the browser
-/// host's tests hold it to as well.
+/// The stopper stops, and its shutdown ends it where it stands: its stop
+/// hold holds its instance, and a held instance shut down runs no turn
+/// (spec 16, *Holds*). (The browser host, a later stage, still releases
+/// the stop into a turn that sees the shutdown.)
 #[tokio::test(flavor = "multi_thread")]
-async fn a_released_stop_sees_its_shutdown_requested() {
+async fn a_stopped_block_shut_down_ends_at_its_gate() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("stopper.wasm"),
@@ -222,6 +223,8 @@ async fn a_released_stop_sees_its_shutdown_requested() {
     let cell = assembly.public_cell();
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
     assert_eq!(cell.exit_code(), 0);
+    // One turn, the one that stopped: none ran after the shutdown.
+    assert_eq!(cell.usage().counters["turns"].value, 1);
 }
 
 /// Live and seeded, the counter records exactly the committed recording.

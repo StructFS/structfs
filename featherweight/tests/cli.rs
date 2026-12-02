@@ -61,6 +61,11 @@ fn cli_loads_prepared_code_and_records_replays_and_seeks() {
         ],
     ));
     assert!(dir.path().join("recording/session.jsonl").exists());
+    // Observation turns are witnessed apart (spec 16): none ran here.
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("recording/observation.jsonl")).unwrap_or_default(),
+        ""
+    );
     // Keeping effect payloads changes nothing a replay reads.
     std::fs::create_dir(dir.path().join("with-effects")).unwrap();
     success(run(
@@ -764,6 +769,249 @@ fn checkpoints_round_trip_between_fw_processes() {
     success(second);
     let missing = run(elsewhere.path(), &["restore", "saved", "7"]);
     assert!(!missing.status.success());
+}
+
+/// The runtime's `turn-counter` fixture (Isotope spec 16), which also
+/// checkpoints its own instance in its first turn (through the management
+/// store it is wired at `services/manage`).
+fn self_checkpointing_counter() -> String {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("runtime/tests/fixtures/turn-counter.wat");
+    let wat = std::fs::read_to_string(fixture).unwrap();
+    let data = r#"(data (i32.const 1840) "services/peer/count")"#;
+    let init = "  (func $init\n";
+    assert!(wat.contains(data) && wat.contains(init));
+    wat.replace(
+        data,
+        &format!(
+            "{data}\n  (data (i32.const 1880) \"services/manage/instances/self/checkpoints\")\n  \
+             (data (i32.const 1928) \"{{}}\")"
+        ),
+    )
+    .replace(
+        init,
+        &format!(
+            "{init}    (drop (call $wr (i32.const 1880) (i32.const 42) (i32.const 1928) \
+             (i32.const 2)))\n"
+        ),
+    )
+}
+
+/// Isotope spec 16, *Inspecting the past: forks*, through `fw`: `fw
+/// restore DIR ID --observe [BLOCK=]PATH` restores the checkpoint held,
+/// reads each path on the block's observation path in order, prints one
+/// JSON line per read, releases the fork and exits 0 — nothing runs.
+#[test]
+fn fw_restore_observes_a_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("counter.wasm"),
+        wat::parse_str(self_checkpointing_counter()).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("counter.json"),
+        r#"{"assembly":"counted","blocks":{"c":{"artifact":"counter.wasm","args":["2000"]}},
+            "public":"c","imports":{"manage":"the management store"},
+            "wiring":["c:/services/manage -> $manage"]}"#,
+    )
+    .unwrap();
+    success(run(
+        dir.path(),
+        &["run", "counter.json", "--checkpoints", "saved"],
+    ));
+    std::fs::create_dir(dir.path().join("rec")).unwrap();
+    let observed = run(
+        dir.path(),
+        &[
+            "restore",
+            "saved",
+            "0",
+            "--observe",
+            "count",
+            "--observe",
+            "c=pages",
+            "--observe",
+            "nothing",
+            "--observe",
+            "x=count",
+            "--record",
+            "rec",
+        ],
+    );
+    let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&observed.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        lines[..3],
+        [
+            serde_json::json!({"path": "count", "value": 1000}),
+            serde_json::json!({"path": "c=pages", "value": [1000, 992, 768, 0]}),
+            serde_json::json!({"path": "nothing", "present": false}),
+        ]
+    );
+    let error = lines[3]["error"].as_str().unwrap();
+    assert!(error.contains("a path from the top assembly"), "{error}");
+    // One read failed (no block `x`): exit 1.
+    assert_eq!(observed.status.code(), Some(1));
+    // Nothing ran: the session log holds no turn (the fork, shut down held,
+    // ended at its gate) ...
+    let session = std::fs::read_to_string(dir.path().join("rec/session.jsonl")).unwrap_or_default();
+    assert_eq!(session.trim(), "", "the inspected fork ran");
+    // ... and the observation log holds what the observation turns did.
+    let observations = std::fs::read_to_string(dir.path().join("rec/observation.jsonl")).unwrap();
+    for needle in [
+        "iso/server/observe/pending",
+        "iso/server/observe/responses/",
+    ] {
+        assert!(observations.contains(needle), "{needle}: {observations}");
+    }
+
+    // An empty PATH, and --checkpoints beside --observe, are usage errors.
+    for args in [
+        &["restore", "saved", "0", "--observe", "c="][..],
+        &[
+            "restore",
+            "saved",
+            "0",
+            "--observe",
+            "count",
+            "--checkpoints",
+            "out",
+        ],
+    ] {
+        assert_eq!(run(dir.path(), args).status.code(), Some(2), "{args:?}");
+    }
+    assert!(!dir.path().join("out").exists());
+}
+
+/// A turn-driven guest that grows to 1 GiB, writes every page (each
+/// distinct), checkpoints its own instance and finishes; it answers every
+/// observation Request `7` from its arena, page 1.
+const GIB_SAVER: &str = r#"(module
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 2 16384)
+  (global $n (export "n") (mut i32) (i32.const 0))
+  (global $arena (export "arena") (mut i32) (i32.const 0))
+  (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22turns\22},\22memory\22:{\22max\22:1073741824},\22observation_arena\22:{\22first\22:1,\22pages\22:1}}")
+  (data (i32.const 1200) "iso/server/observe/pending")
+  (data (i32.const 1240) "\22respond_to\22:\22")
+  (data (i32.const 1260) "{\22present\22:true,\22result\22:\22ok\22,\22value\22:7}")
+  (data (i32.const 1320) "services/manage/instances/self/checkpoints")
+  (data (i32.const 1370) "{}")
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 95))
+    (i32.const 0))
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (if (i32.eqz (global.get $arena)) (then (return (i32.const 512))))
+    (local.set $p (global.get $arena))
+    (global.set $arena (i32.and (i32.add (i32.add (local.get $p) (local.get $len)) (i32.const 7))
+                                (i32.const -8)))
+    (local.get $p))
+  (func $observe
+    (local $p i32) (local $end i32) (local $tok i32) (local $tn i32)
+    (global.set $arena (i32.const 66560))
+    (if (call $read (i32.const 1200) (i32.const 26) (i32.const 65536)) (then (return)))
+    (local.set $p (i32.load (i32.const 65536)))
+    (local.set $end (i32.add (local.get $p) (i32.load (i32.const 65540))))
+    (block $done
+      (loop $scan
+        (br_if $done (i32.ge_u (i32.add (local.get $p) (i32.const 14)) (local.get $end)))
+        (if (i32.and
+              (i64.eq (i64.load (local.get $p)) (i64.load (i32.const 1240)))
+              (i32.eq (i32.load (i32.add (local.get $p) (i32.const 8)))
+                      (i32.load (i32.const 1248))))
+          (then
+            (local.set $tok (i32.add (local.get $p) (i32.const 14)))
+            (local.set $tn (i32.const 0))
+            (block $q (loop $c
+              (br_if $q (i32.eq (i32.load8_u (i32.add (local.get $tok) (local.get $tn)))
+                                (i32.const 34)))
+              (local.set $tn (i32.add (local.get $tn) (i32.const 1)))
+              (br $c)))
+            (drop (call $write (local.get $tok) (local.get $tn) (i32.const 1260) (i32.const 40)
+              (i32.const 65544)))))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br $scan))))
+  (func (export "turn") (param $budget i64) (result i32)
+    (local $page i32)
+    (if (i64.eqz (local.get $budget)) (then (call $observe) (return (i32.const 1))))
+    (global.set $n (i32.add (global.get $n) (i32.const 1)))
+    (if (i32.gt_u (global.get $n) (i32.const 1)) (then (return (i32.const 2))))
+    (drop (memory.grow (i32.const 16382)))
+    (memory.fill (i32.const 131072) (i32.const 90) (i32.const 1073610752))
+    (local.set $page (i32.const 2))
+    (loop $each
+      (i32.store (i32.mul (local.get $page) (i32.const 65536)) (local.get $page))
+      (local.set $page (i32.add (local.get $page) (i32.const 1)))
+      (br_if $each (i32.lt_u (local.get $page) (i32.const 16384))))
+    (drop (call $write (i32.const 1320) (i32.const 42) (i32.const 1370) (i32.const 2)
+      (i32.const 16)))
+    (i32.const 0)))"#;
+
+/// Spec 16's cost gate, measured across processes (a cold restore, which
+/// the gate does not define): one `fw` checkpoints a 1 GiB instance to a
+/// directory, and a second restores it from nothing but that directory —
+/// reading and verifying 16,384 page files — and observes it. Prints the
+/// second process's wall time; run it in release:
+/// `cargo test --release -p featherweight --test cli -- --ignored
+/// a_cold_restore_of_one_gib --nocapture`.
+#[test]
+#[ignore = "a benchmark: writes 1 GiB of page files; run by hand in release"]
+fn a_cold_restore_of_one_gib() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("gib.wasm"),
+        wat::parse_str(GIB_SAVER).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("gib.json"),
+        r#"{"assembly":"gib","blocks":{"c":"gib.wasm"},"public":"c",
+            "imports":{"manage":"the management store"},
+            "wiring":["c:/services/manage -> $manage"]}"#,
+    )
+    .unwrap();
+    let started = std::time::Instant::now();
+    success(run(
+        dir.path(),
+        &[
+            "run",
+            "gib.json",
+            "--checkpoints",
+            "saved",
+            "--checkpoint-quota",
+            "3G",
+        ],
+    ));
+    let saved = started.elapsed();
+    let started = std::time::Instant::now();
+    let observed = run(
+        dir.path(),
+        &[
+            "restore",
+            "saved",
+            "0",
+            "--observe",
+            "x",
+            "--checkpoint-quota",
+            "3G",
+        ],
+    );
+    let cold = started.elapsed();
+    assert_eq!(
+        String::from_utf8_lossy(&observed.stdout).trim(),
+        r#"{"path":"x","value":7}"#
+    );
+    success(observed);
+    println!(
+        "1 GiB checkpoint written to a directory by one fw: {saved:?}; restored from it and \
+         observed by a second fw (process start, import and verify, restore, observe): {cold:?}"
+    );
 }
 
 /// `saver.json` and its artifact in `dir`, and one `fw run --checkpoints

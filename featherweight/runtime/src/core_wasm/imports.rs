@@ -57,6 +57,32 @@ pub struct CoreImports<S, C> {
     /// The memory pages replies were written into since the last capture
     /// took them, when a turn-driven Block's driver tracks them.
     pub(super) host_written: Option<std::collections::BTreeSet<u32>>,
+    /// While an observation turn runs (spec 16, *The observation arena*):
+    /// its arena, and the bytes the host wrote into it.
+    pub(super) observing: Option<Observing>,
+}
+
+/// An observation turn's imports: every ret record and every `block_alloc`
+/// result must lie inside the arena (an import outside it is refused
+/// `permission_denied`, its answer not delivered), and the host's writes
+/// are kept by byte range.
+pub(crate) struct Observing {
+    pub(crate) arena: std::ops::Range<usize>,
+    pub(crate) wrote: Vec<std::ops::Range<usize>>,
+}
+
+impl Observing {
+    pub(crate) fn new(arena: std::ops::Range<usize>) -> Self {
+        Self {
+            arena,
+            wrote: Vec::new(),
+        }
+    }
+
+    /// Whether `len` bytes at `at` lie inside the arena.
+    fn holds(&self, at: usize, len: usize) -> bool {
+        at >= self.arena.start && at.saturating_add(len) <= self.arena.end
+    }
 }
 
 impl<S, C> CoreImports<S, C> {
@@ -74,18 +100,24 @@ impl<S, C> CoreImports<S, C> {
             stamp: None,
             stamp_global: None,
             host_written: None,
+            observing: None,
         }
     }
 
     /// Note that a reply wrote `len` bytes at `at` (tracked only when a
-    /// driver asked for it).
+    /// driver asked for it): by byte range in an observation turn, by page
+    /// otherwise.
     pub(super) fn host_wrote(&mut self, at: usize, len: usize) {
-        let Some(pages) = &mut self.host_written else {
-            return;
-        };
         if len == 0 {
             return;
         }
+        if let Some(observing) = &mut self.observing {
+            observing.wrote.push(at..at + len);
+            return;
+        }
+        let Some(pages) = &mut self.host_written else {
+            return;
+        };
         let page = crate::archive::PAGE_SIZE;
         for index in at / page..=(at + len - 1) / page {
             pages.insert(index as u32);
@@ -337,6 +369,15 @@ fn guest_path<T>(
         .and_then(|text| Path::parse(text).map_err(|e| e.to_string())))
 }
 
+/// In an observation turn, an import whose ret record lies outside the
+/// arena is refused before it is dispatched (spec 16): nothing is written.
+fn outside_arena<S, C>(imports: &CoreImports<S, C>, ret_ptr: i32) -> bool {
+    imports
+        .observing
+        .as_ref()
+        .is_some_and(|observing| !observing.holds(ret_ptr as u32 as usize, 8))
+}
+
 fn ret_record(ptr: u32, len: u32) -> [u8; 8] {
     let mut record = [0u8; 8];
     record[..4].copy_from_slice(&ptr.to_le_bytes());
@@ -371,6 +412,17 @@ macro_rules! deliver {
                     payload.len()
                 )));
             }
+            // In an observation turn the answer lands in the arena, or not
+            // at all (spec 16): the ret record (inside it) reads empty.
+            if $get($caller.data_mut())
+                .observing
+                .as_ref()
+                .is_some_and(|observing| !observing.holds(ptr as u32 as usize, payload.len()))
+            {
+                memory.write(&mut $caller, ret_ptr, &ret_record(0, 0))?;
+                $get($caller.data_mut()).host_wrote(ret_ptr, 8);
+                return Ok(status::PERMISSION_DENIED);
+            }
             memory.write(&mut $caller, ptr as u32 as usize, &payload)?;
             ptr as u32
         };
@@ -391,6 +443,9 @@ macro_rules! read_import {
         sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
         record_stamp(&mut $caller, $get);
+        if outside_arena($get($caller.data_mut()), $ret_ptr) {
+            return Ok(status::PERMISSION_DENIED);
+        }
         let reply = match guest_path(&mut $caller, $path_ptr, $path_len)? {
             Err(message) => Reply::invalid_path(message),
             Ok(path) => {
@@ -410,6 +465,9 @@ macro_rules! write_import {
         sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
         record_stamp(&mut $caller, $get);
+        if outside_arena($get($caller.data_mut()), $ret_ptr) {
+            return Ok(status::PERMISSION_DENIED);
+        }
         let reply = match guest_path(&mut $caller, $path_ptr, $path_len)? {
             Err(message) => Reply::invalid_path(message),
             Ok(path) => {

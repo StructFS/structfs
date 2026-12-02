@@ -40,6 +40,7 @@ pub struct RuntimeConfig {
     pub(super) effect_payloads: bool,
     pub(super) determinism: Determinism,
     pub(super) session: Option<HostStore>,
+    pub(super) observations: Option<HostStore>,
     pub(super) core_engine: Option<Arc<CoreWasmEngine>>,
     pub(super) builtins: HashMap<String, Arc<dyn NativeBlockFactory>>,
     pub(super) loaders: Vec<Arc<dyn ArtifactLoader>>,
@@ -63,6 +64,7 @@ impl RuntimeConfig {
             effect_payloads: false,
             determinism: Determinism::Live,
             session: None,
+            observations: None,
             core_engine: None,
             builtins: HashMap::new(),
             loaders: Vec::new(),
@@ -184,6 +186,16 @@ impl RuntimeConfig {
     /// timeline). Orthogonal to transcripts and determinism — mix freely.
     pub fn with_session_log(mut self, store: HostStore) -> Self {
         self.session = Some(store);
+        self
+    }
+
+    /// Attach an observation log (spec 16, *A separate witness*): every
+    /// operation of every Block's observation turns, which no transcript
+    /// and no session log sees, witnessed in the session log's entry shape
+    /// on its own timeline (its own `seq`). Attaching a viewer, or not,
+    /// leaves the session log and every transcript byte-identical.
+    pub fn with_observation_log(mut self, store: HostStore) -> Self {
+        self.observations = Some(store);
         self
     }
 

@@ -209,6 +209,20 @@ enum Command {
         /// Repeatable.
         #[arg(long, value_name = "MOUNT")]
         accept: Vec<String>,
+        /// Inspect the checkpoint instead of running it (spec 16,
+        /// *Inspecting the past: forks*): restore it held, read PATH on
+        /// BLOCK's observation path (`observe/PATH`, an unrecorded
+        /// observation turn, rolled back), print one JSON line per read —
+        /// `{"path", "value"}`, `{"path", "present": false}` when absent,
+        /// or `{"path", "error"}` (exit 1) — and release it: shut down
+        /// held, the fork runs nothing. BLOCK (a path from the top
+        /// assembly) defaults to the public block; PATH is not empty.
+        /// Repeatable; reads run in order. A stopping signal ends the
+        /// reads at once.
+        /// An inspection takes no checkpoints, so --checkpoints is refused
+        /// with it.
+        #[arg(long, value_name = "[BLOCK=]PATH", conflicts_with = "checkpoints")]
+        observe: Vec<String>,
     },
 }
 
@@ -913,6 +927,10 @@ async fn managed(
     if let Some(dir) = &cli.checkpoints {
         continue_ids(&mgmt, dir);
     }
+    let observing = match &cli.command {
+        Command::Restore { observe, .. } => observe.clone(),
+        _ => Vec::new(),
+    };
     let request = match &cli.command {
         Command::Restore { accept, .. } => {
             let id = restored.expect("a restore imported its checkpoint");
@@ -924,6 +942,10 @@ async fn managed(
                 "accept".to_string(),
                 Value::Array(accept.iter().map(|m| Value::from(m.as_str())).collect()),
             );
+            // Inspected, a fork acts on nothing: held until released.
+            if !observing.is_empty() {
+                request.insert("start".to_string(), Value::from("held"));
+            }
             Value::Map(request)
         }
         _ => def.to_value(),
@@ -938,6 +960,24 @@ async fn managed(
     let assembly = mgmt
         .instance(&handle)
         .unwrap_or_else(|| failure(format!("the management store answered {handle}")));
+    if !observing.is_empty() {
+        let inspected = inspect(&mut mgmt, &handle, def, &observing, &mut stop).await;
+        // The fork was held throughout: shut down held, it runs nothing
+        // (spec 16). A stop that came during the reads ends it at once.
+        let grace = match inspected {
+            Ok(_) => UNSIGNALLED_SHUTDOWN,
+            Err(_) => Duration::ZERO,
+        };
+        assembly.shutdown(grace).await;
+        let _ = mgmt
+            .write_detached(&handle, Record::parsed(Value::Null))
+            .await;
+        RUN_FINISHED.store(true, std::sync::atomic::Ordering::SeqCst);
+        match inspected {
+            Ok(failed) => exit(i32::from(failed)),
+            Err(stopping) => exit_of_signal(stopping.signal),
+        }
+    }
     let ended = run_until_stopped(&assembly, &mut stop).await;
     if let Some(dir) = &cli.checkpoints {
         let held = dir_lock.expect("the checkpoint directory's lock is taken at start-up");
@@ -962,6 +1002,123 @@ async fn managed(
         .write_detached(&handle, Record::parsed(Value::Null))
         .await;
     (assembly, ended)
+}
+
+/// `--observe [BLOCK=]PATH` split: the block (the public one when none is
+/// named) and a path, never empty (a usage error, exit 2, before anything
+/// is restored).
+fn observe_target<'a>(read: &'a str, public: &'a str) -> (&'a str, &'a str) {
+    let (block, path) = match read.split_once('=') {
+        Some((block, path)) => (block, path),
+        None => (public, read),
+    };
+    if path.is_empty() {
+        usage_error(format!(
+            "--observe {read}: PATH is empty (it names what the block is asked to read)"
+        ));
+    }
+    (block, path)
+}
+
+/// `fw restore --observe`: read each `[BLOCK=]PATH` on the held fork
+/// `handle` names, at `<handle>/blocks/<b>/observe/PATH` (spec 16), and
+/// print one JSON line per read: `{"path", "value"}`, `{"path", "present":
+/// false}` when absent, or `{"path", "error"}`. Whether any read failed —
+/// or the stop a signal began meanwhile, which ends the reads at once.
+async fn inspect(
+    mgmt: &mut featherweight_runtime::ManagementStore,
+    handle: &structfs_core_store::Path,
+    def: &AssemblyDef,
+    reads: &[String],
+    stop: &mut tokio::sync::watch::Receiver<Option<Stopping>>,
+) -> Result<bool, Stopping> {
+    use structfs_core_store::{DetachedReader, Path, PathComponent, Value};
+    // A stop a signal began, as soon as it begins.
+    let mut stopped = {
+        let mut stop = stop.clone();
+        Box::pin(async move {
+            let stopping = match stop.wait_for(Option::is_some).await {
+                Ok(stopping) => *stopping,
+                Err(_) => None,
+            };
+            match stopping {
+                Some(stopping) => stopping,
+                None => std::future::pending().await,
+            }
+        })
+    };
+    // The fork's Blocks by transcript key, without any `#n` instance count.
+    let listing = mgmt
+        .read_detached(&handle.join(&Path::parse("blocks").expect("valid")))
+        .await;
+    let names: Result<Vec<String>, String> = match listing {
+        Ok(Some(record)) => match record.as_value() {
+            Some(Value::Map(map)) => Ok(map.keys().cloned().collect()),
+            other => Err(format!("the fork's blocks read as {other:?}")),
+        },
+        Ok(None) => Err("the fork lists no blocks".to_string()),
+        Err(e) => Err(format!("cannot list the fork's blocks: {e}")),
+    };
+    let names = names.unwrap_or_else(|e| failure(e));
+    let named = |block: &str| {
+        let key = format!("{}/{block}", def.name);
+        names.iter().find(|name| {
+            PathComponent::key_of(name).is_some_and(|found| {
+                let found = found.as_ref();
+                found == key
+                    || found
+                        .strip_prefix(&key)
+                        .and_then(|rest| rest.strip_prefix('#'))
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+        })
+    };
+    let mut failed = false;
+    for read in reads {
+        let (block, path) = observe_target(read, &def.public);
+        let line = match (named(block), Path::parse(path)) {
+            (None, _) => Err(format!(
+                "the checkpoint holds no block '{block}' (BLOCK is a path from the top \
+                 assembly, '{}')",
+                def.name
+            )),
+            (_, Err(e)) => Err(format!("bad path '{path}': {e}")),
+            (Some(name), Ok(at)) => {
+                let observed = handle
+                    .join(&Path::from_components(vec![
+                        "blocks".to_string(),
+                        name.clone(),
+                        "observe".to_string(),
+                    ]))
+                    .join(&at);
+                let answer = tokio::select! {
+                    answer = mgmt.read_detached(&observed) => answer,
+                    stopping = &mut stopped => return Err(stopping),
+                };
+                match answer {
+                    Ok(found) => found
+                        .map(|record| {
+                            record
+                                .into_value(&structfs_serde_store::MultiCodec::standard())
+                                .and_then(structfs_serde_store::value_to_json)
+                                .map_err(|e| e.to_string())
+                        })
+                        .transpose(),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+        };
+        let line = match line {
+            Ok(Some(value)) => serde_json::json!({"path": read, "value": value}),
+            Ok(None) => serde_json::json!({"path": read, "present": false}),
+            Err(error) => {
+                failed = true;
+                serde_json::json!({"path": read, "error": error})
+            }
+        };
+        println!("{line}");
+    }
+    Ok(failed)
 }
 
 /// How a run ended: its shutdown's report, the stop that was forced (if
@@ -1145,6 +1302,12 @@ fn main() {
             dir.clone(),
         ),
     };
+    // `--observe` is checked before anything is restored.
+    if let Command::Restore { observe, .. } = &cli.command {
+        for read in observe {
+            observe_target(read, &def.public);
+        }
+    }
     let grant = NetworkGrant::new(cli.grants.publish.clone(), cli.grants.allow_connect.clone());
     grant
         .check(&def, &base_dir)
@@ -1176,6 +1339,18 @@ fn main() {
         match LogStore::open(JsonlFileBacking::new(&file)) {
             Ok(log) => config = config.with_session_log(host_store(log)),
             Err(e) => failure(format!("cannot open session log {}: {e}", file.display())),
+        }
+    }
+    // Observation turns are witnessed apart (spec 16): DIR/observation.jsonl.
+    if let Some(dir) = &modes.record {
+        let file = dir.join("observation.jsonl");
+        let _ = std::fs::remove_file(&file);
+        match LogStore::open(JsonlFileBacking::new(&file)) {
+            Ok(log) => config = config.with_observation_log(host_store(log)),
+            Err(e) => failure(format!(
+                "cannot open observation log {}: {e}",
+                file.display()
+            )),
         }
     }
     register_builtins(&mut config);

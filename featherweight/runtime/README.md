@@ -162,7 +162,9 @@ its manifest must then declare `turn.unit` (and a manifest that declares
 `invalid_argument` at preparation). The runtime calls `turn` in a loop,
 each budget the manifest's `turn.quantum` (default 1,000,000): `0`
 continues, `1` waits on the wake set the block wrote to `iso/turn/wake`
-(watches, a deadline, and always its mailbox and a shutdown request), `2`
+(watches, a deadline, and always its mailbox and a shutdown request; a
+deadline already past answers at once, under `Live` as under `Seeded`, so
+a guest that keeps re-arming one turns at full speed), `2`
 ends the run, and `3` holds the block until a shutdown releases it. Inside
 a turn no declared-blocking read waits: `/iso` waits answer absent, a host
 store's blocking path is polled once (its descriptor's `expired` says what
@@ -202,6 +204,28 @@ their transcripts (`ManagementStore::with_transcripts`). Checkpoints,
 pages and blobs read and write as plain values, so a checkpoint moves to
 another store or process. A resumable mount carries its state across
 through `SeekResume::export` and `import`.
+
+### Observation
+
+A read of `instances/outstanding/<i>/blocks/<b>/observe/<path>` is an
+observation Request (spec 16, *Observation*): the block answers it in an
+**observation turn** — `turn(0)` with `woke` `observe`, at its next
+boundary, reading `iso/server/observe/pending` and writing the
+`respond_to` it names — that no transcript or session log records
+(`RuntimeConfig::with_observation_log` witnesses it apart). It is
+confined: everything but `iso/turn/*`, the observation Requests and host
+paths of class `observation` is `permission_denied`, memory cannot grow,
+and every answer lands in the manifest's `observation_arena`
+(`{"first": p, "pages": n}`). On a held instance its writes are rolled
+back (from `written_pages`, or by comparing every page);
+`ManagementStore::with_verification` checks that hint, and on a running
+instance (a live view) checks that nothing outside the arena changed.
+Only a checkpointable block is observed. A running block's boundary
+serves one batch, the Requests pending as it began; one posted meanwhile
+waits for the block's next turn, so viewers cannot starve it. Restore a checkpoint `"start":
+"held"` and observe the fork to inspect the past; releasing the fork (or
+shutting down any held instance) runs nothing: its blocks end at their
+gates.
 
 ### How adapters block
 

@@ -135,6 +135,20 @@ share the pages they have in common, so a few memories' worth holds many
 checkpoints of a mostly unchanged memory). A managed
 run stops on signals as any run does (below).
 
+`fw restore DIR ID --observe [BLOCK=]PATH` (repeatable) inspects a
+checkpoint instead of running it (spec 16, *Inspecting the past*): the
+checkpoint is restored held, each `PATH` is read on `BLOCK`'s observation
+path (the public block by default) in an unrecorded observation turn that
+is rolled back, and one JSON line is printed per read — `{"path",
+"value"}`, `{"path", "present": false}` when absent, or `{"path",
+"error"}` (exit code 1 then). Nothing runs: the fork is shut down held,
+and a held instance shut down ends at its gates (with `--record`, its
+session log stays empty). An empty `PATH`, or `--checkpoints` beside
+`--observe`, is a usage error (exit 2); a stopping signal ends the reads
+at once, and `fw` dies of it. `fw --record DIR` also writes
+`DIR/observation.jsonl`, the observation log: what observation turns did,
+which no transcript or session log holds.
+
 ### Stopping
 
 SIGTERM, SIGINT (Ctrl-C at a cooked terminal) and SIGHUP stop the

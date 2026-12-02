@@ -304,6 +304,19 @@ impl HandleProtocol for SpawnProtocol {
                 }
                 return Ok(Some(Record::parsed(public.status_value())));
             }
+            if management && sub.len() >= 3 && &sub[0] == "blocks" && &sub[2] == "observe" {
+                // An observation Request (spec 16, *The observation path*):
+                // a read with effects, so never listed, only named.
+                let Some(key) = structfs_core_store::PathComponent::key_of(&sub[1]) else {
+                    return Err(Error::not_found(sub));
+                };
+                return handle
+                    .instance
+                    .holds
+                    .observe(&key, sub.slice(3, sub.len()), &handle.cancel)
+                    .await
+                    .map(|found| found.map(Record::parsed));
+            }
             if management {
                 if let Some(found) =
                     crate::manage::read_handle(&handle.instance.holds, handle.id, &sub)
@@ -396,6 +409,16 @@ impl Spawner {
             })?;
         if let Some(registry) = &self.registry {
             crate::runtime::register_spawned(registry, &instance);
+        }
+        // In-place observation keeps its rollback base in the management
+        // store's page store (spec 16).
+        if let Some(archive) = self
+            .archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            instance.holds.set_archive(archive);
         }
         Ok(SpawnedAssembly {
             instance,
@@ -560,7 +583,7 @@ impl Spawner {
                 &self.base_dir,
                 false,
                 crate::runtime::Source {
-                    archive: Some(archive),
+                    archive: Some(archive.clone()),
                     plan: Some(plan),
                 },
             )
@@ -573,6 +596,7 @@ impl Spawner {
                 }
                 other => Error::store("proc", "restore", other.to_string()),
             })?;
+        instance.holds.set_archive(archive);
         // A held fork starts with its management hold taken, and acts on
         // nothing until it is released with its effects accepted.
         if held {

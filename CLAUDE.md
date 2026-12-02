@@ -232,7 +232,8 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `manage.rs`; spec 16 stages 2a and 2b): `Runtime::management_store` is a
   `ManagementStore` (`instances` spawns or, given `{"from": …}`, restores;
   handles serve `paused`, `accept`, `checkpoints` and
-  `blocks/<b>/{turn, step}`). Holds are counted per instance (management,
+  `blocks/<b>/{turn, step, endpoints}`; `observe/…` is named, never
+  listed). Holds are counted per instance (management,
   stop holds, steps, captures); while held no ordinary turn starts, and a
   Block called by its own instance's turn gets one serve turn (`turn(0)`),
   its unanswered Request failing `conflict`. Writes from inside the
@@ -252,7 +253,32 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   guest-chosen values are held encoded (`checkpoint::guest_out`). `fw run
   --checkpoints DIR` / `fw restore DIR ID` carry them between processes
   (`featherweight::checkpoints`: ids kept, nothing overwritten, items
-  verified). Observation is the next stage
+  verified)
+- **Observation** (spec 16 stage 3; `block/observe.rs`,
+  `core_wasm/turns.rs`): `read <inst>/blocks/<b>/observe/<path>` posts an
+  observation Request, taken only in an observation turn (`turn(0)`, woke
+  `observe`) at `iso/server/observe[/pending]`, answered at
+  `iso/server/observe/responses/{token}`. Its operations are on no
+  transcript or session log (`RuntimeConfig::with_observation_log`; `fw
+  --record`'s `observation.jsonl`) and confined (`permission_denied` but
+  `iso/turn/*`, the Requests and observation-class host reads; memory
+  pinned; ret records and `block_alloc` inside the manifest's
+  `observation_arena`); globals, the stamp slot, arena and `woke` put
+  back; the turn runs as its Block's (`hold::in_turn_of`). Held: rolled
+  back from a base (`checkpoint::RollbackBase`; hint, arena, host writes;
+  verification checks the hint byte-exactly; the base-owned pages no base
+  names go with it, `Archive::release_base_owned`; uploads never).
+  Running: a live view (trap or, verified, a write outside the arena fails
+  the Block). Refused from a Block, and for a non-checkpointable one.
+  A running Block's boundary serves one batch, the Requests pending as it
+  began (`observe_batch`); later ones wait for the next turn. Untaken
+  Requests are offered again within the batch while turns make progress.
+  An idle wait an observation breaks keeps its instants
+  (`Turns::idle_started`, `live_after_instants`). A held instance shut
+  down runs nothing: every cell's shutdown is requested, then its holds
+  end (`Holds::ended_held`), and its Blocks end `Stopped` at their gates,
+  serving no pending observation. `fw restore DIR ID
+  --observe [BLOCK=]PATH` reads a checkpoint through a held fork
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus
   `DetachedReader`/`DetachedWriter` (futures that don't borrow the store,
   for concurrent in-flight operations) and the erased `SharedReader`/

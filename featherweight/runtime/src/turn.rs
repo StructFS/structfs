@@ -85,6 +85,34 @@ pub(crate) fn manifest_replay_key(manifest: &[u8]) -> Result<Option<String>, Str
     }
 }
 
+/// The manifest's `observation_arena` (spec 16, *The observation path*),
+/// if it declares one: `{"first": p, "pages": n}`, `n` positive pages from
+/// page `p`, inside a 32-bit memory. As a byte range.
+pub(crate) fn manifest_arena(manifest: &[u8]) -> Result<Option<std::ops::Range<usize>>, String> {
+    let manifest = manifest_json(manifest)?;
+    let Some(arena) = manifest.get("observation_arena") else {
+        return Ok(None);
+    };
+    const PAGES: u64 = 65536;
+    let field = |name: &str| arena.get(name).and_then(serde_json::Value::as_u64);
+    match (
+        arena.as_object().map(|map| map.len()),
+        field("first"),
+        field("pages"),
+    ) {
+        (Some(2), Some(first), Some(pages))
+            if pages > 0 && first.checked_add(pages).is_some_and(|end| end <= PAGES) =>
+        {
+            let page = crate::archive::PAGE_SIZE;
+            Ok(Some(first as usize * page..(first + pages) as usize * page))
+        }
+        _ => Err(format!(
+            "`observation_arena` must be {{\"first\": p, \"pages\": n}}, n positive pages \
+             within a 32-bit memory, not {arena}"
+        )),
+    }
+}
+
 /// `{"reason": <reason>}`: the `woke` of a turn no wake began.
 pub(crate) fn woke(reason: &str) -> Value {
     Value::Map(BTreeMap::from([(
@@ -116,22 +144,14 @@ impl Wakes {
     }
 }
 
-/// How an idle Block's wait ends. Stage 1 knows only wakes; the
-/// interleaved turns a held instance owes (serve turns, spec 16 *Holds*)
-/// and pending observation Requests (*Observation*) end the wait too once
-/// they exist, without changing the Block's scheduling state — they plug
-/// in as [`Interleaved`] variants.
+/// How an idle Block's wait ends: a wake fired. The interleaved turns an
+/// idle Block is given (serve turns, spec 16 *Holds*; observation turns,
+/// *Observation*) end its wait from outside it, without changing its
+/// scheduling state: its driver's gate runs them and waits again.
 pub(crate) enum IdleExit {
     /// A wake fired: the next ordinary turn begins with this `woke`.
     Woke(Value),
-    /// An interleaved turn is due (none yet).
-    #[allow(dead_code)]
-    Interleaved(Interleaved),
 }
-
-/// The interleaved turns an idle wait can be broken for. Uninhabited until
-/// holds (serve turns) and observation (observe turns) are built.
-pub(crate) enum Interleaved {}
 
 /// A wake set as `iso/turn/wake` holds it: the value written (normalized)
 /// and its parts.
@@ -222,6 +242,16 @@ struct TurnState {
     /// so a wait broken by a hold (or a checkpoint and restore) resumes
     /// with the same instants rather than measuring the spans again.
     after_at: Option<Vec<Option<i64>>>,
+    /// Under the virtual clock, when (in wall time) the idle wait from the
+    /// virtual instant held here began: a wait an observation turn broke
+    /// resumes counting from then, so a viewer never stretches a Block's
+    /// waits (a hold, which stops time, starts it afresh).
+    idle_since: Option<(i64, tokio::time::Instant)>,
+    /// Under `Live`, the wall-clock instant each wake-set watch on
+    /// `iso/time/after/{ms}` is due, fixed at the first wait after the idle
+    /// return: a wait an observation turn broke resumes with the same
+    /// instants, so a viewer never delays the wake.
+    live_after: Option<Vec<Option<tokio::time::Instant>>>,
 }
 
 impl Turns {
@@ -233,6 +263,8 @@ impl Turns {
                 woke: woke("start"),
                 wake: None,
                 after_at: None,
+                idle_since: None,
+                live_after: None,
             }),
         }
     }
@@ -240,7 +272,50 @@ impl Turns {
     /// The idle return arms the wake set afresh: its time wakes are fixed
     /// again at their next evaluation.
     pub(crate) fn rearm_wake(&self) {
-        self.lock().after_at = None;
+        let mut state = self.lock();
+        state.after_at = None;
+        state.idle_since = None;
+        state.live_after = None;
+    }
+
+    /// Under `Live`, the wall-clock instants of the wake set's
+    /// `iso/time/after/{ms}` watches, fixing them with `fix` when they are
+    /// not yet.
+    pub(crate) fn live_after_instants(
+        &self,
+        fix: impl FnOnce() -> Vec<Option<tokio::time::Instant>>,
+    ) -> Vec<Option<tokio::time::Instant>> {
+        let mut state = self.lock();
+        if state.live_after.is_none() {
+            state.live_after = Some(fix());
+        }
+        state.live_after.clone().unwrap_or_default()
+    }
+
+    /// When the virtual-clock idle wait from virtual instant `start` began:
+    /// `now`, unless a wait from the same instant was broken off (by an
+    /// observation turn) and resumes.
+    pub(crate) fn idle_started(
+        &self,
+        start: i64,
+        now: tokio::time::Instant,
+    ) -> tokio::time::Instant {
+        let mut state = self.lock();
+        match state.idle_since {
+            Some((from, at)) if from == start => at,
+            _ => {
+                state.idle_since = Some((start, now));
+                now
+            }
+        }
+    }
+
+    /// The idle wait ended (a wake, or a hold, which stops time): the next
+    /// one counts afresh.
+    pub(crate) fn idle_ended(&self) {
+        let mut state = self.lock();
+        state.idle_since = None;
+        state.live_after = None;
     }
 
     /// The fixed instants of the wake set's time wakes, fixing them with
@@ -282,6 +357,17 @@ impl Turns {
         self.lock().in_turn = false;
     }
 
+    /// Why the current (or last) turn began.
+    pub(crate) fn woke(&self) -> Value {
+        self.lock().woke.clone()
+    }
+
+    /// Put back the `woke` an interleaved observation turn replaced: it
+    /// leaves nothing of the Block's turn state changed.
+    pub(crate) fn set_woke(&self, woke: Value) {
+        self.lock().woke = woke;
+    }
+
     /// Whether a turn is in flight.
     pub(crate) fn in_turn(&self) -> bool {
         self.lock().in_turn
@@ -297,6 +383,7 @@ impl Turns {
         let mut state = self.lock();
         state.wake = wake;
         state.after_at = None;
+        state.live_after = None;
     }
 
     /// `iso/turn`: `{unit, wake?, woke}`.
@@ -370,6 +457,28 @@ mod tests {
         ] {
             assert!(
                 manifest_turn(bad).is_err(),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn observation_arenas_are_page_ranges() {
+        assert_eq!(manifest_arena(b"{}").unwrap(), None);
+        assert_eq!(
+            manifest_arena(br#"{"observation_arena": {"first": 6, "pages": 1}}"#).unwrap(),
+            Some(6 * 65536..7 * 65536)
+        );
+        for bad in [
+            &br#"{"observation_arena": 6}"#[..],
+            br#"{"observation_arena": {"first": 6}}"#,
+            br#"{"observation_arena": {"first": 6, "pages": 0}}"#,
+            br#"{"observation_arena": {"first": 65535, "pages": 2}}"#,
+            br#"{"observation_arena": {"first": 1, "pages": 1, "x": 1}}"#,
+        ] {
+            assert!(
+                manifest_arena(bad).is_err(),
                 "{}",
                 String::from_utf8_lossy(bad)
             );

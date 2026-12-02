@@ -150,6 +150,11 @@ impl RtCtx {
             log,
             block: block.transcript_key.clone(),
         });
+        // Observation turns are witnessed apart (spec 16).
+        let observations = self.observations.clone().map(|log| SessionWitness {
+            log,
+            block: block.transcript_key.clone(),
+        });
         let iso = IsoConfig {
             cell: block.cell.clone(),
             log: self.log.clone(),
@@ -191,7 +196,13 @@ impl RtCtx {
             }
         }
         let identity = self.turnstile.as_ref().map(|_| sim_key.clone());
-        let run = run_block(self.clone(), block.clone(), iso, transcript, session);
+        let run = run_block(
+            self.clone(),
+            block.clone(),
+            iso,
+            transcript,
+            (session, observations),
+        );
         // The task is spawned while the task mutex is held (the guard is
         // bound first: an assignment evaluates its right-hand side before
         // its place), so shutdown can never observe a started block
@@ -216,6 +227,9 @@ impl RtCtx {
         Ok(())
     }
 }
+
+/// A block's session-log witness and its observation-log witness.
+type Witnesses = (Option<SessionWitness>, Option<SessionWitness>);
 
 /// A transcript store opened for one block, awaiting its load.
 enum TranscriptSource {
@@ -300,7 +314,7 @@ async fn run_block(
     block: Arc<BlockRuntime>,
     iso: IsoConfig,
     transcript: Option<TranscriptSource>,
-    session: Option<SessionWitness>,
+    session: Witnesses,
 ) {
     // Armed before the first await: however the run ends — returning,
     // panicking, or the task being dropped mid-wait — the block leaves the
@@ -325,7 +339,7 @@ async fn drive(
     block: &Arc<BlockRuntime>,
     iso: IsoConfig,
     transcript: Option<TranscriptSource>,
-    session: Option<SessionWitness>,
+    session: Witnesses,
 ) -> std::result::Result<(), String> {
     let mut transcript = match transcript {
         Some(source) => Some(
@@ -445,8 +459,9 @@ async fn run_namespace(
     block: &Arc<BlockRuntime>,
     iso: IsoConfig,
     transcript: Option<BlockTranscript>,
-    session: Option<SessionWitness>,
+    session: Witnesses,
 ) -> std::result::Result<(), String> {
+    let (session, observations) = session;
     let mut namespace = Namespace::new(
         ctx.clone(),
         Arc::new(IsoSurface::new(iso)),
@@ -456,6 +471,7 @@ async fn run_namespace(
         transcript,
         session,
     );
+    namespace.set_observation_log(observations);
     if let Some(restore) = &block.restore {
         namespace.set_plan(restore.clone());
     }
@@ -569,7 +585,11 @@ fn finalize(block: &BlockRuntime, result: std::result::Result<(), String>) {
     match result {
         Ok(()) => block.cell.set_state(BlockState::Stopped),
         Err(message) => {
-            if block.cell.shutdown_requested() {
+            // A Block that ended at its gate because its held instance was
+            // shut down stopped (spec 16), whatever order it learned of the
+            // shutdown in.
+            let ended_held = typed.as_deref().is_some_and(crate::hold::is_ended_held);
+            if block.cell.shutdown_requested() || ended_held {
                 // Errors while tearing down (cancelled parked reads) are
                 // intentional termination, not failure.
                 block.cell.clear_failure();

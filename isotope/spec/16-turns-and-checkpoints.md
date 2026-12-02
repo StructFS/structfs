@@ -1,14 +1,16 @@
 # Turns, Checkpoints and Inspection
 
-**Status: Draft — stages 1, 2a and 2b implemented in the reference runtime**
+**Status: Draft — stages 1, 2a, 2b and 3 implemented in the reference runtime**
 (stage 1: *Turns*, *Transcript Additions* and *Turns Under Determinism*;
 stage 2a: *Holds*, step, *The Management Store* and the parts of
 *Controlling turns* that need no checkpoint; stage 2b: *Checkpoints* —
 taking, the page and blob stores, incremental capture, restoring,
-`accept`, `checkpointable`, checkpoints as values, through `fw` too).
-*Observation* (`observe`) is the next stage. The browser host has stage
-1 but *Turns Under Determinism*, and holds, the management store and
-checkpoints (one turn-driven Block per instance); observation and the
+`accept`, `checkpointable`, checkpoints as values, through `fw` too;
+stage 3: *Observation* — the observation path, confined observation
+turns, the arena, in-place rollback, forks and live views, with `fw
+restore --observe` and `fw --record`'s observation log). The browser host
+has stage 1 but *Turns Under Determinism*, and holds, the management store
+and checkpoints (one turn-driven Block per instance); observation and the
 `Simulation` scheduler are later (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
@@ -351,8 +353,15 @@ loop:
 ```
 
 - **Shutdown.** Graceful shutdown (spec 05) sets `iso/shutdown/requested`
-  and wakes an idle Block. Shutdown releases every hold. The runtime keeps
-  calling `turn` until it returns `2` or the shutdown escalates. Immediate
+  and wakes an idle Block. Holds end with the instance (*Holds*). An
+  instance that is not held keeps having `turn` called until it returns
+  `2` or the shutdown escalates. An instance that **is held** when it is
+  shut down runs nothing more: each Block ends where it stands, at its
+  gate, with no ordinary turn and without going live (so a held fork, a
+  pausing seek or a stopped Block shut down acts on nothing, and serves
+  no observation pending then: it fails `conflict`). Each Block's
+  shutdown is requested before the holds end, and a Block that ends so
+  is `Stopped`, never `Failed`. Immediate
   shutdown at a boundary drops the instance without calling into the
   guest. A turn in progress is interrupted by epoch, as a run is today.
 - **Zero-budget turns.** `turn(0)` executes no units. The runtime calls it
@@ -538,10 +547,18 @@ Checkpoints, steps, observation on a paused instance, and the management
   finished replays nothing and does not count; one started later, during
   a hold, replays its prefix and then waits at its gate. A seek's target
   stops counting once it lands.
-- **The instance's shutdown releases every hold**, for good: `paused`
-  reads `false`, no stop hold is taken after it, and `paused true` and
-  `step` are `conflict`. One Block's shutdown (a failed sibling's, a
-  nested assembly's) releases nothing.
+- **Holds end with the instance's shutdown**, for good: `paused` reads
+  `false`, no stop hold is taken after it, and `paused true` and `step`
+  are `conflict`. Ending a hold this way **releases nothing into a
+  turn**: an instance held when it is shut down (by any means: a host's
+  shutdown, `write <inst> null`, a stopping signal to `fw`) runs no
+  ordinary turn and goes live into nothing. Each Block ends where it
+  stands, at its gate; one mid-turn finishes that turn and then ends at
+  its gate. One Block's shutdown (a failed sibling's, a nested
+  assembly's) releases nothing either, and while its instance is held
+  that Block also ends at its gate. Only `paused false`, `turn
+  {"resume": true}`, a step, or accepting a fork's effects let a held
+  instance run.
 - **A capture is answered wherever a held Block waits**: at its next
   boundary, at a landed pausing seek, and after a serve turn that
   finished it. A capture waiting on a Block that ends (or on an instance
@@ -1622,19 +1639,57 @@ dedicated path, which is spec 12's second sanctioned mechanism (*The
 Server Protocol Split*):
 
 ```
-/iso/server/observe            # Read: the next observation Request (consuming; absent when none)
-/iso/server/observe/pending    # Read: every pending observation Request (consuming)
+/iso/server/observe                      # Read: the next observation Request (consuming; absent when none)
+/iso/server/observe/pending              # Read: every pending observation Request (consuming)
+/iso/server/observe/responses/{token}    # Write: the answer to an observation Request
 ```
 
 An observation Request has the shape of a Server Protocol Request (spec
-07) with an observation token in `respond_to`. The Block answers it by
-writing to that path, as for any Request.
+07) with an observation token in `respond_to`,
+`iso/server/observe/responses/{token}`. The Block answers it by writing
+to that path, as for any Request. The three paths are described in
+`iso/meta` (none parks; the reads are consuming).
 
 Observation Requests are delivered only in **observation turns**:
-`turn(0)` calls whose `woke` reason is `observe`. The runtime runs one at
-a Block's next boundary when observation Requests are pending. If the
-Block is idle, it runs one at once, without waking it in the recorded
-sense.
+`turn(0)` calls whose `woke` reason is `observe`. Outside one, the reads
+answer absent (an empty list) and a response is acknowledged and
+dropped, as for a token the Block was never given. The runtime runs one at
+a Block's next boundary when observation Requests are pending: between
+two turns (replayed turns included), at a held Block's gate, and at a
+pausing seek's landing. If the Block is idle, it runs one at once,
+without waking it in the recorded sense: an idle wait it breaks is
+resumed after the observation turn with the same instants, so a viewer
+never delays a wake. Under `Seeded` the wall-clock wait counts from where
+it began; under `Live` a wake set's `iso/time/after/{ms}` watches are due
+at wall instants fixed by the first wait after the idle return (a
+deadline is an instant either way). A deadline already past when the
+wait begins answers it at once, under `Live` as under `Seeded`, so a
+guest that keeps re-arming a past deadline turns at full speed. A hold, which stops time, starts the
+wait afresh at its release, however the wait was broken. Under
+`Simulation` the Block is granted the observation turn without a draw.
+
+**One batch per boundary.** At each boundary of a running Block (between
+two turns, and at an idle return whose wake is already due) the runtime
+serves one **batch**: the observation Requests pending when it begins
+serving them. A Request posted while the batch is served waits for the
+next boundary, which comes after the Block's next turn, so viewers that
+post again as soon as they are answered cannot keep a running Block from
+its turns: at most one batch runs per turn. Where the Block waits anyway
+(idle with no wake due, held, stopped alone, or parked at a pausing
+seek's landing) Requests are served as they come, a batch at a time.
+
+Each observation turn is offered the Requests of its batch still pending
+when it begins. Their answers are delivered when the turn ends, so one whose turn traps,
+or fails verification (below), fails however the Block answered it. A
+Request the turn took and did not answer fails at once with
+`deadline_exceeded` when the turn ends: nothing could answer it later (the
+turn's writes are rolled back, or its arena restored), so it is never
+redelivered and no requester waits on it. A Request the turn did not take
+was never delivered: it is offered again, in another observation turn of
+the same batch, as long as each turn takes or answers at least one
+Request (a Block serving `iso/server/observe` one at a time serves them
+all), and fails `deadline_exceeded` after a turn that takes none, so a
+Block that never takes one costs one turn per Request.
 
 - **Invisible to recording and replay.** An observation turn writes no
   turn or turned line. **Every** operation it makes is invisible to the
@@ -1648,19 +1703,31 @@ sense.
   mode, replay included.
 - **A separate witness.** Observation turns are not witnessed in the
   session log. Their operations go to a separate **observation log**
-  (`fw --record`'s `observation.jsonl`, same entry shape, own `seq`).
-  Attaching a viewer, or not, therefore leaves the session log and every
-  transcript byte-identical.
+  (`fw --record`'s `observation.jsonl`, same entry shape, own `seq`),
+  every one of them: its reads of `iso/turn/woke` too, which in an
+  ordinary turn are no operation. Attaching a viewer, or not, therefore
+  leaves the session log and every transcript byte-identical.
 - **Confined.** In an observation turn, every other operation is refused
   `permission_denied` ("operation not permitted in an observation turn"),
-  except reads of paths whose descriptors declare `observation`. So an
-  observation turn cannot consume input, write an effect or call a peer.
-  Memory growth is refused: the runtime holds the memory limit at its
-  current size for the turn, so `memory.grow` returns `-1`, and a guest
-  that traps on failed growth traps.
+  except reads of host-store paths whose descriptors declare
+  `observation` (read live, in every mode, and never pinned). Beneath
+  `/iso` only `iso/turn/*` and `iso/server/observe*` are served, even
+  where spec 12 classes a path `observation`. So an observation turn
+  cannot consume input, write an effect, call a peer, or observe a Block
+  (its own Block least of all: it is a turn of the instance, and an
+  observation from a Block is refused, below). Memory growth is refused:
+  the runtime holds the memory limit at its current size for the turn,
+  so `memory.grow` returns `-1`, and a guest that traps on failed growth
+  traps.
 - **Globals are restored, always.** After every observation turn, on any
   instance, the runtime restores every mutable global to its value before
-  the turn. This is cheap and covers `__stack_pointer` and `turn_stamp`.
+  the turn, and the `turn_stamp` it keeps for transcripts and checkpoints.
+  This is cheap and covers `__stack_pointer` and `turn_stamp`. A host can
+  reach only exported globals, so only a **checkpointable** Block (every
+  mutable global exported, no table written) is observed at all, on a
+  running instance too: one that is not is refused `conflict`, naming the
+  reason, since what its observation turn changed could not all be put
+  back.
 - **The observation arena.** A manifest MAY declare
   `"observation_arena": {"first": p, "pages": n}`, a range of `n` pages
   starting at page `p` that the Block's observation handlers use as
@@ -1700,8 +1767,8 @@ sense.
   Block, because the rollback follows. On a running instance it fails the
   Block, because nothing can vouch for its state.
 - **Unanswered Requests.** An observation Request the Block consumed but
-  did not answer by its deadline is dropped. Its requester gets
-  `deadline_exceeded`, and it is never redelivered.
+  did not answer in its observation turn is dropped when the turn ends.
+  Its requester gets `deadline_exceeded`, and it is never redelivered.
 
 The management side reaches the path at `<inst>/blocks/<b>/observe/<path>`.
 A **read** there becomes an observation Request for `<path>` to Block
@@ -1709,8 +1776,16 @@ A **read** there becomes an observation Request for `<path>` to Block
 `permission_denied`, because whatever it did would be rolled back on a
 held instance and must change nothing on a running one. These paths are
 reachable **only from the management side**, never from a guest
-namespace. The precedent is the network `Observer` (spec 15,
-*Observation*). Their descriptors declare class `observation`.
+namespace: a read made by a Block (one wired the management store,
+`instances/self/…` included) is refused `permission_denied` at once, so
+no turn ever waits on an observation — of itself, or of an instance whose
+hold its own turn keeps from being established. The precedent is the
+network `Observer` (spec 15, *Observation*). Their descriptors declare
+class `observation`, `meta` describing `observe` and every path beneath
+it. A Block with no observation turns is refused `conflict`, naming why:
+a run-driven Block, one not yet started (a lazy Block nothing has
+called), and one whose run is over (Requests pending when it ends fail the
+same way).
 
 `iso/execution/budget` (spec 13) describes the host, and spec 12 already
 leaves it outside the determinism claim. Fuel spent in serve and
@@ -1739,36 +1814,58 @@ For each observation on a held instance, the runtime:
    committed capture, plus every page in the runtime's dirty union (*Lost
    bits are kept*) written to the page store. This is an incremental
    capture, internal and unminted. Its items carry provisional references
-   until the instance's last hold is released. A second observation at the
-   same boundary reuses the base, so it costs nothing here. **For an
+   until the runtime calls into the Block again (a step, a serve turn, its
+   first ordinary turn after the release, or a capture's `written_pages`
+   call), when the base no longer describes it. **The base goes with its
+   pages**: a page a base puts in the page store is **base-owned** until
+   anything else puts, selects or commits it (an upload with `write
+   pages`, a capture, an import, a checkpoint). When a base is dropped,
+   each base-owned page it names that nothing names then (no other base,
+   no checkpoint, no capture or import in progress) is deleted, whichever
+   base stored it, so a debugger's loop of steps and observations leaves
+   nothing behind, nor do two Blocks' bases sharing a page. A page a
+   capture adopted, or a user uploaded, before or after, stays. A capture's
+   staged image whose commit is still on its way stays staged. A second
+   observation at the same boundary reuses the base, so it costs
+   nothing here. **For an
    instance never captured, the first base is a full capture**: every page
    is hashed, which is O(memory) (16,384 pages for zaqaru at 1 GiB). **A
    fork's base** is the checkpoint it was restored from, with an empty
    dirty union. The guest's tracking agrees, because the capture's
    `written_pages` call reset it in the image that was captured;
 3. records the Block's globals and `/iso` state;
-4. runs observation turns until the Request is answered or its deadline
-   passes;
-5. finds the pages the turns wrote, and restores exactly those pages from
+4. runs one observation turn, offered the Request (*The observation
+   path*);
+5. finds the pages the turn wrote, and restores exactly those pages from
    the base:
-   - with `written_pages`: the pages it reports, plus the pages the
-     runtime's imports wrote into;
-   - without it: the runtime hashes every page and compares each against
+   - with `written_pages`: the pages it reports (asked again after the
+     turn), the arena, plus the pages the runtime's imports wrote into;
+   - without it, or after a trap: the runtime compares every page against
      the base, which is O(memory) per observation. A module without the
      export can be observed in place, but at that cost;
 
    It then restores the globals and `/iso` state, except that the answered
-   observation Requests stay consumed.
+   observation Requests stay consumed. (The turn's `written_pages` call
+   reset the guest's tracking, and the rollback restores the tracking as
+   the base holds it, so the dirty union gains nothing.)
 
 With the hint, the cost is the pages the observation turns touched, plus,
 for the first observation after the Block last ran, the pages it wrote
 since the last capture. The original instance is then exactly as it was,
 by construction, provided the hint is complete. That is the same trust a
-checkpoint places in the hint. Verification mode hashes every page before
-and after and fails the observation (`conflict`) if they differ.
+checkpoint places in the hint. Verification mode checks the hint: it
+compares every page with the base after the turn, and a page that
+changed which the hint did not report fails the observation (`conflict`,
+"written_pages under-reported page `i`") unless every byte that changed
+in it is one the runtime's own imports wrote (deliveries and ret records,
+which no hint reports). The page is restored all the same, so the
+instance is as it was either way. (Comparing after the rollback alone
+would check nothing: the arena and the imports' pages are restored
+whatever the hint says.)
 
-Observation on a held instance needs every observed Block to be
-checkpointable. Otherwise it is `conflict`, with the reason.
+Observation needs the observed Block to be checkpointable, on a held
+instance and a running one alike (*Globals are restored, always*).
+Otherwise it is `conflict`, with the reason.
 
 ### Inspecting the past: forks
 
@@ -1782,6 +1879,11 @@ read  instances/outstanding/1/blocks/container/observe/processes/1/regs
 write instances/outstanding/1 null
 ```
 
+Discarding the fork runs nothing: it is held when it is released, so its
+Blocks end at their gates and it never goes live (*Holds*, *Holds end
+with the instance's shutdown*). The same holds for every held instance,
+however it is shut down.
+
 A fork costs a full restore: instantiation, growing memory to `size`, and
 copying every non-zero page. That is O(memory) in time, and one more copy
 of the image in memory beside the original and the page store. At 1 GiB
@@ -1790,6 +1892,12 @@ browser it is a second full wasm memory. Use forks for points in the
 past, and in-place observation for now. Combined with a seek by unit that
 pauses (*Seek to a unit*), a debugger reaches any instant with at most one
 restore and observes it in place from then on.
+
+`fw` does this for a checkpoint directory: `fw restore DIR ID --observe
+[BLOCK=]PATH …` restores the checkpoint held, reads each path on the
+Block's observation path in order, prints one JSON line per read, and
+shuts the fork down held, so nothing runs (with `--record`, the session
+log stays empty). A stopping signal ends the reads at once.
 
 ### Live views
 
@@ -1889,7 +1997,16 @@ Node checks it needs:
 - instances with holds;
 - the management store with pages and blobs hashed by SubtleCrypto;
 - capture, restore and in-place observation;
-- the transcript lines above in `transcript.ts`.
+- the transcript lines above in `transcript.ts`;
+- the held-shutdown rule (*Driving*, *Shutdown*) everywhere. Its
+  instances (`instance.ts`) follow it: shut down held, they end where
+  they stand. Its bare turn driver (`driveTurns` in `turns.ts`, a Block
+  run without an instance) is a **known divergence**: shut down, it
+  still releases a stopped Block's stop hold into a turn, where the
+  reference runtime ends the Block at its gate
+  (`a_stopped_block_shut_down_ends_at_its_gate` in
+  `featherweight/runtime/tests/turns_cross_host.rs`). The browser's next
+  stage fixes it.
 
 This is zaqaru's ask 7. Acceptance is staged for it (below).
 
@@ -1922,21 +2039,35 @@ This chapter is done when zaqaru's checks pass on hosts built on
 featherweight, with zaqaru's tape and `crates/host` deleted. Acceptance is
 staged:
 
-- **Stage 1, Rust (`fw` and `featherweight-runtime`).** The fixture tests
-  below pass, and zaqaru's Rust equivalents pass under `fw`:
+- **Stage 1, Rust (`featherweight-runtime`, and `fw` for the second
+  process).** The fixture tests below pass, and zaqaru's Rust
+  equivalents pass. They are tests that embed `featherweight-runtime`
+  through its management store, as zaqaru's own host does (`fw` has no
+  management surface to step a fork or take a checkpoint from outside,
+  open questions 6 and 14), and `fw restore` for the second-process
+  check:
   - a Hubris run is checkpointed three times;
   - from each checkpoint, about 1,850 board reads through `observe` match
     the live run's;
-  - 12 of 12 seeks by retired instruction land exactly;
-  - a Jupyter image is booted, checkpointed and exported to a directory,
-    then restored by a second `fw` process, which runs `kernel_info`,
-    `1 + 1` = 2, a file save and read, and a session shutdown.
+  - 12 seeks by unit land exactly: each to a `turn_stamp` (zaqaru's
+    retired instructions) at which the live run read the board, and each
+    seek's board read matches that live read. zaqaru's 12 seeks today are
+    by board time; an instant at which the Block was idle is named by no
+    stamp, so seeks to those wait on open question 15 (a guest clock);
+  - a Jupyter image is booted and checkpointed by a first process that
+    embeds `featherweight-runtime` and exports the checkpoint to a
+    directory with `featherweight::checkpoints::export`; a second `fw`
+    process restores it (`fw restore`) and runs `kernel_info`, `1 + 1` =
+    2, a file save and read, and a session shutdown. (A checkpoint taken
+    by `fw` itself waits on open question 14.)
 - **Stage 2, the browser host (zaqaru's ask 7).** The Node scripts pass on
   `featherweight/host/browser`:
   1. `demo/hubris/replay.mjs`: from each checkpoint, the board reads
      (`observe` on a held instance, or on a held seek) match the live
-     run, and every seek lands exactly on the instant asked for (12 of 12
-     today). Hubris's telemetry writes go through a sink and do not block
+     run, and 12 seeks by unit land exactly: each to a `turn_stamp` at
+     which the live run read the board, matching that read. Seeks to
+     instants at which the Block was idle wait on open question 15, as in
+     stage 1. Hubris's telemetry writes go through a sink and do not block
      the checkpoints.
   2. The Jupyter restore-from-snapshot check: `web/preboot.mjs` boots to
      listening, takes a checkpoint, and persists it with its pages and
@@ -1969,6 +2100,21 @@ If the in-place figure fails, the qualifier alternative on this section
 the in-process fast path (*page storage shared with the engine*) becomes
 required rather than optional.
 
+The reference runtime's synthetic measurement
+(`featherweight-runtime`'s `observation_cost_at_one_gib`, release, a guest
+grown from 2 pages to 1 GiB with every page distinct, whose observation
+turn writes three pages besides its arena) passes both: in-place
+observation 8–9 ms (5 pages rolled back per observation; about 65 µs
+again at the same boundary), a fork ready to observe in about 180 ms,
+with about 3.5 GiB resident for the original, the fork and the page
+store. A **cold restore**, which the gate does not define, is measured
+too (`featherweight`'s `a_cold_restore_of_one_gib`, release): a second
+`fw` process that restores a 1 GiB checkpoint from its directory (reading
+and verifying 16,384 page files) and observes it takes about 7.3 s;
+writing that directory took the first `fw` about 140 s, most of it
+syncing each page file. The Hubris and Jupyter measurements remain stage
+1's.
+
 ### The fixture guest
 
 Inside this workspace, define `turn-counter`: a hand-written core-wasm
@@ -1990,7 +2136,13 @@ into `featherweight/host/browser/test/fixtures/`) with:
   its mailbox before ticking. A `step` after a `running` or `stopped`
   return is a continuation, and it does neither. In
   observation turns it serves `iso/server/observe/pending` (`count`,
-  `hash`, `pages`) and nothing else, using only page 6, which it declares
+  `hash`, `pages`, and `probe`: the statuses of a write to
+  `iso/console/tx`, a read of `iso/random/int`, a read of a peer's path
+  and a `memory.grow`, for test 12) and nothing else, and returns `2`
+  (which an observation turn's result never means, for test 24). It tells
+  an observation turn from a serve turn by reading `iso/turn/woke`
+  through the arena, which a serve turn's read leaves as it found it. It
+  uses only page 6, which it declares
   as its observation arena (`"observation_arena": {"first": 6, "pages":
   1}`) and never touches in ordinary turns. Its `block_alloc` is a bump
   allocator over page 6 while the turn reason is `observe` (reset at each
@@ -2010,7 +2162,9 @@ into `featherweight/host/browser/test/fixtures/`) with:
   variant that never reports page 6 (`turn-counter-badhint.wat`). The
   fixture tracks the pages it writes in a bitmap in page 0, so its
   `written_pages` always reports page 0 (the call writes the report
-  there). The reference tests derive the variants from the fixture by
+  there), and it always reports page 6 too: its observation turns write
+  the arena and must not write the bitmap, so the hint over-reports it
+  (the badhint variant drops exactly that). The reference tests derive the variants from the fixture by
   substitution rather than keeping copies; test 8's under-reporting
   variant omits page 2, which ordinary turns write;
 - a breakpoint: a write of `{"at": N}` to its store's `break` makes the
@@ -2230,12 +2384,12 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     `deadline_exceeded`. That keeps every existing transcript and fixture
     valid. No consumer in zaqaru's asks needs it yet.
 14. **Releasing an `fw --pause`.** `fw` mounts no management store, so
-    nothing in it can write `paused false`: a pausing seek there hands off
-    only at shutdown, which releases every hold. Exposing the management
-    store through `fw` (a control socket, a REPL mount at `/ctx/manage`,
-    open question 6) is a separate design question. *Recommendation:*
-    decide it with open question 6, before stage 2's Rust acceptance
-    checks need a seek they can release.
+    nothing in it can write `paused false`: a pausing seek there never
+    hands off, since a held instance shut down runs nothing (*Holds*).
+    Exposing the management store through `fw` (a control socket, a REPL
+    mount at `/ctx/manage`, open question 6) is a separate design
+    question. *Recommendation:* decide it with open question 6, before
+    stage 2's Rust acceptance checks need a seek they can release.
 15. **Breakpoints on a guest-defined clock.** zaqaru's viewer seeks by
     board time as well as by retired instruction (`stopAtBoard({time})`
     in `demo/hubris/replay.mjs`): the instant asked for is in a clock the
@@ -2246,6 +2400,20 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     exported stamp (a guest clock the runtime reads like `turn_stamp`), or
     a breakpoint the management side writes into a held Block without a
     working Request. Not specified in this version.
+16. **A viewer and `Live` time wakes** (resolved). An observation turn
+    breaks an idle Block's wait, which used to restart a `Live` wake
+    set's `iso/time/after/{ms}` watch, so a viewer pulling more often than
+    every `ms` starved the wake. *Resolved:* a `Live` wake set's
+    `time/after` instants are fixed in wall time by the first wait after
+    the idle return, as `wake_after` is under the virtual clock, and a
+    resumed wait keeps them (*The observation path*). A hold still starts
+    the wait afresh at its release.
+17. **`iso/server`'s listing.** The reference `/iso` surface describes the
+    observation paths in `iso/meta`, but `read iso/server` still lists
+    only `requests` and `responses`, which the browser host's parity
+    fixtures pin. *Recommendation:* add `observe` to the listing when the
+    browser host gains observation (stage 2 of the acceptance), and
+    regenerate the parity fixtures then.
 
 ## Relation to Other Chapters
 

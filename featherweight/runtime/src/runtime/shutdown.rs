@@ -24,6 +24,21 @@ impl ShutdownReport {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test seam: how long a shutdown waits between requesting its cells'
+    /// shutdowns and ending its holds — widening the window in which a
+    /// held Block may wake before its own request, were the order
+    /// reversed. Set on the thread that requests the shutdown.
+    pub(crate) static BETWEEN_CELLS_AND_HOLDS: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+fn between_cells_and_holds() {
+    #[cfg(test)]
+    std::thread::sleep(BETWEEN_CELLS_AND_HOLDS.with(std::cell::Cell::get));
+}
+
 /// A driver task's join handle, out of its slot only while it is awaited.
 /// Whatever interrupts the wait — the deadline, or the shutdown future
 /// being dropped — puts the handle back, so a later shutdown can still
@@ -69,15 +84,18 @@ impl AssemblyInstance {
     /// tree and, recursively, in the assemblies its blocks spawned (at any
     /// depth). A stopped block keeps the mode it stopped under.
     pub(super) fn request_shutdown_mode(&self, mode: ShutdownMode) {
-        // The instance's shutdown releases every hold on it (spec 16); a
-        // single Block's shutdown (a failed sibling's, a nested assembly's)
-        // releases nothing.
-        self.holds.shut_down();
+        // Every cell's shutdown is requested first: a Block of a held
+        // instance that wakes then ends at its gate as shut down (a stop),
+        // never before its own request (spec 16).
         for cell in self.all_cells() {
             // Checked and requested under one lock: a block finishing in
             // between keeps the mode it stopped under.
             cell.request_shutdown_unless_terminal(mode);
         }
+        between_cells_and_holds();
+        // Then the instance's holds end (spec 16); a single Block's
+        // shutdown (a failed sibling's, a nested assembly's) ends none.
+        self.holds.shut_down();
         for child in self.spawned_children() {
             child.request_shutdown_mode(mode);
         }
@@ -116,6 +134,11 @@ impl AssemblyInstance {
             for cell in &cells {
                 cell.request_shutdown(ShutdownMode::Graceful);
             }
+            between_cells_and_holds();
+            // Holds end with the instance (spec 16): one held now runs
+            // nothing more, its Blocks ending at their gates — each after
+            // its own shutdown was requested, above.
+            self.holds.shut_down();
             for child in &spawned {
                 child.request_shutdown();
             }

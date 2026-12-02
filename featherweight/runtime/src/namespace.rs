@@ -364,6 +364,11 @@ impl structfs_service::Service for RoutedTarget {
 fn unsupported_operation() -> Error {
     Error::invalid_argument("unsupported service operation kind")
 }
+
+/// What an observation turn may not do (spec 16, *Confined*).
+fn not_observable() -> Error {
+    Error::permission_denied("operation not permitted in an observation turn")
+}
 pub(crate) fn routed_mount(
     admission: Arc<RtCtx>,
     prefix: Path,
@@ -720,6 +725,9 @@ pub struct Namespace {
     restored: Option<Restored>,
     /// A restored Block's checkpoint state, until its driver applies it.
     plan: Option<RestoreOf>,
+    /// The observation log (spec 16, *A separate witness*): what the
+    /// Block's observation turns did, on its own timeline.
+    observation_log: Option<SessionWitness>,
 }
 
 /// A restore, and one Block's state in it.
@@ -805,7 +813,14 @@ impl Namespace {
             written: std::collections::BTreeMap::new(),
             restored: None,
             plan: None,
+            observation_log: None,
         }
+    }
+
+    /// Witness the Block's observation turns in `log` (spec 16, *A
+    /// separate witness*).
+    pub(crate) fn set_observation_log(&mut self, log: Option<SessionWitness>) {
+        self.observation_log = log;
     }
 
     /// The Block returned idle: its wake set's time wakes are measured from
@@ -1168,6 +1183,23 @@ impl Namespace {
             .ok_or_else(|| Error::cancelled("idle wait ended: the block left the schedule"))
     }
 
+    /// The idle Block's wake set, if it has fired already: an idle wait
+    /// polled once, never parked. `None` while it has not, and under
+    /// `Simulation` (whose wakes the scheduler grants). An observation
+    /// batch at an idle boundary yields to a wake due (spec 16).
+    pub(crate) fn idle_due(&self) -> Option<Result<crate::turn::IdleExit, Error>> {
+        let turns = self.turns.as_ref()?;
+        if self.cell.sim().is_some() {
+            return None;
+        }
+        let mut wait = std::pin::pin!(self.iso.idle_wait(turns));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(wait.as_mut(), &mut cx) {
+            std::task::Poll::Ready(woke) => Some(woke),
+            std::task::Poll::Pending => None,
+        }
+    }
+
     /// [`Self::idle_wait`] that also ends — answering `None` — when `held`
     /// holds: the instance became held, which disarms the wake set (spec 16,
     /// *Holds*). Under `Simulation` that is a management action, granted
@@ -1331,6 +1363,79 @@ impl Namespace {
         let client = self.routed.with_context(self.route_context());
         let read = client.read(from);
         Some(crate::turn::poll_once(read).unwrap_or_else(|| descriptor.expired_answer(from)))
+    }
+
+    /// A read in an observation turn (spec 16, *The observation path*):
+    /// outside the run, so recorded, replayed and witnessed by no
+    /// transcript or session log — only the observation log. Confined:
+    /// `iso/turn/*`, the observation Requests (`iso/server/observe`,
+    /// `observe/pending`) and host-store paths whose descriptors declare
+    /// class `observation` are served; everything else is refused
+    /// `permission_denied`, peer calls included.
+    async fn observe_read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        let parts: Vec<&str> = from.iter().collect();
+        let result = match parts.as_slice() {
+            ["iso", "turn", ..]
+            | ["iso", "server", "observe"]
+            | ["iso", "server", "observe", "pending"] => {
+                self.iso.read(&from.slice(1, from.len())).await
+            }
+            [first, ..] if *first != "iso" => match self.observable(from).await {
+                Some(blocking) => {
+                    let client = self.routed.with_context(self.route_context());
+                    let read = client.read(from);
+                    match blocking {
+                        // Tried once, as in any turn: an observation turn
+                        // never waits.
+                        true => crate::turn::poll_once(read).unwrap_or(Ok(None)),
+                        false => match self.ctx.execution_scope() {
+                            Some(scope) => scope.run(read).await,
+                            None => read.await,
+                        },
+                    }
+                }
+                None => Err(not_observable()),
+            },
+            _ => Err(not_observable()),
+        };
+        self.witness_observing("read", from, crate::session::read_outcome(&result))
+            .await;
+        result
+    }
+
+    /// A write in an observation turn: only an answer to an observation
+    /// token; everything else is refused `permission_denied`.
+    async fn observe_write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
+        let parts: Vec<&str> = to.iter().collect();
+        let result = match parts.as_slice() {
+            ["iso", "server", "observe", "responses", _] => self.write_live(to, data).await,
+            _ => Err(not_observable()),
+        };
+        self.witness_observing("write", to, crate::session::write_outcome(&result))
+            .await;
+        result
+    }
+
+    /// Whether an observation turn may read `at`: a host-store path whose
+    /// descriptor declares class `observation` (and does not say it is
+    /// write-only), and whether its descriptor says it parks. The
+    /// descriptor is read without pinning it, so a viewer never changes
+    /// what a recording pins.
+    async fn observable(&self, at: &Path) -> Option<bool> {
+        let route = self.wiring.lens_route(at)?;
+        if !route.to_host() {
+            return None;
+        }
+        let descriptor = self.meta.peek(at).await?;
+        (descriptor.class == Some(Class::Observation) && descriptor.readable != Some(false))
+            .then_some(descriptor.blocking == Some(true))
+    }
+
+    /// Witness one operation of an observation turn in the observation log.
+    async fn witness_observing(&self, op: &str, at: &Path, outcome: String) {
+        if let Some(log) = &self.observation_log {
+            log.log.witness(&log.block, op, at, outcome, None).await;
+        }
     }
 
     async fn write_live(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
@@ -1538,7 +1643,18 @@ impl structfs_core_store::AsyncReader for Namespace {
         // recorded nowhere, replayed from nothing, witnessed by no one.
         let parts: Vec<&str> = from.iter().take(3).collect();
         if self.turns.is_some() && parts == ["iso", "turn", "woke"] {
-            return self.iso.read(&from.slice(1, from.len())).await;
+            let result = self.iso.read(&from.slice(1, from.len())).await;
+            // An observation turn's every operation is on the observation
+            // log, this one included.
+            if self.cell.observing() {
+                self.witness_observing("read", from, crate::session::read_outcome(&result))
+                    .await;
+            }
+            return result;
+        }
+        // An observation turn's operations are outside the run (spec 16).
+        if self.cell.observing() {
+            return self.observe_read(from).await;
         }
         if self.prepare(from).await == Some(Class::Observation) {
             // Outside the recording: served live, recorded or replayed.
@@ -1613,6 +1729,10 @@ impl structfs_core_store::AsyncWriter for Namespace {
         // and every store receives, the same value whichever form the
         // writer chose.
         let data = parsed(data)?;
+        // An observation turn's operations are outside the run (spec 16).
+        if self.cell.observing() {
+            return self.observe_write(to, data).await;
+        }
         let class = self.prepare(to).await;
         if class == Some(Class::Observation) {
             // Outside the recording: served live, recorded or replayed.

@@ -30,12 +30,27 @@
 ;; It tracks the pages it writes itself (page 0, its state, every turn;
 ;; pages 2 to 5 as it ticks; page 7 when it reads `woke`) in a bitmap at
 ;; 2700, and exports `written_pages` (spec 16, *Incremental capture and the
-;; trusted hint*): the bitmap, copied to 2704, then cleared. The pages
-;; replies land in (page 1, and the ret records in page 0) are the host's
-;; to count. Variants: `turn-counter-nohint.wat` exports no
-;; `written_pages`; `turn-counter-badhint.wat` never reports page 6.
+;; trusted hint*): the bitmap, copied to 2704, then cleared. Page 0 (the
+;; report lives there) and page 6 (its observation arena) are always
+;; reported. The pages replies land in (page 1, and the ret records in
+;; page 0) are the host's to count.
 ;;
-;; Observation is a later stage.
+;; Observation (spec 16, *Observation*): page 6 is its observation arena,
+;; never touched in ordinary turns. A zero-budget turn first reads `woke`
+;; through the arena (its `block_alloc` bumps the exported `arena` global
+;; while it is set, and the ret record lies in page 6); in an observation
+;; turn — `woke` reads `observe`, or the read is refused, which only an
+;; observation turn does — it serves `iso/server/observe/pending` from the
+;; arena alone and returns 2, which an observation turn's result never
+;; means: `count`, `hash`, `pages` (the counters in pages 2 to 5) and
+;; `probe` (the statuses of a write to `iso/console/tx`, a read of
+;; `iso/random/int`, a read of `services/peer/count` and `memory.grow 1`).
+;; In a serve turn it zeroes what the read left in page 6 and goes on.
+;;
+;; The tests derive variants by substitution: without `written_pages`
+;; (nohint), never reporting page 6 (badhint), writing page 7 in
+;; observation turns (leaky), and keeping its ordinary `block_alloc` in
+;; them (heapalloc).
 (module
   (import "structfs" "read"
     (func $read (param i32 i32 i32) (result i32)))
@@ -44,6 +59,8 @@
   (memory (export "memory") 8)
   (global $ticks (export "turn_stamp") (mut i64) (i64.const 0))
   (global (export "__stack_pointer") (mut i32) (i32.const 65536))
+  ;; While non-zero, `block_alloc` bumps it through the arena.
+  (global $arena (export "arena") (mut i32) (i32.const 0))
 
   ;; State in page 0: 512 hash, 520 limit, 528 breakpoint (-1: none),
   ;; 536 deadline span in ms, 544 the allocation pointer, 2048 the last
@@ -72,9 +89,14 @@
     "{\22present\22:true,\22result\22:\22ok\22,\22value\22:")  ;; 38
   (data (i32.const 1360) "{\22path\22:\22break\22,\22result\22:\22ok\22}")  ;; 30
   (data (i32.const 1392) "{\22present\22:false,\22result\22:\22ok\22}")    ;; 31
-  (data (i32.const 1424)
-    "{\22serialization\22:\22application/json\22,\22turn\22:{\22unit\22:\22ticks\22,\22quantum\22:1000},\22replay_key\22:\22turn-counter/1\22}") ;; 105
   (data (i32.const 1536) "iso/self/args/2")               ;; 15
+  (data (i32.const 1600)
+    "{\22serialization\22:\22application/json\22,\22turn\22:{\22unit\22:\22ticks\22,\22quantum\22:1000},\22replay_key\22:\22turn-counter/1\22,\22observation_arena\22:{\22first\22:6,\22pages\22:1}}") ;; 147
+  (data (i32.const 1760) "{\22reason\22:\22observe\22}")  ;; 20
+  (data (i32.const 1784) "iso/server/observe/pending")    ;; 26
+  (data (i32.const 1816) "iso/console/tx")                ;; 14
+  (data (i32.const 1832) "\22x\22")                       ;; 3
+  (data (i32.const 1840) "services/peer/count")           ;; 19
 
   ;; Note that the page whose bit is $bit was written.
   (func $mark (param $bit i32)
@@ -83,22 +105,31 @@
 
   ;; The pages written since the last call: the bitmap, reported at 2704,
   ;; and the tracking cleared. Page 0 is always reported: the report and
-  ;; the tracking live there, so this call writes it.
+  ;; the tracking live there, so this call writes it. So is page 6, the
+  ;; observation arena, which only observation turns write.
   (func (export "written_pages") (result i32)
     (i32.store8 (i32.const 2704)
-      (i32.or (i32.load8_u (i32.const 2700)) (i32.const 1)))
+      (i32.or (i32.load8_u (i32.const 2700)) (i32.const 65)))
     (i32.store8 (i32.const 2700) (i32.const 0))
     (i32.const 2704))
 
   (func (export "manifest") (param $ret i32) (result i32)
-    (i32.store (local.get $ret) (i32.const 1424))
-    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 105))
+    (i32.store (local.get $ret) (i32.const 1600))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 147))
     (i32.const 0))
 
   ;; Replies land in page 1: reads at 65536, writes at 98304, so a write's
-  ;; acknowledgement never overwrites the read being served.
+  ;; acknowledgement never overwrites the read being served. While the
+  ;; `arena` global is set, they land in the observation arena instead.
   (func (export "block_alloc") (param $len i32) (result i32)
     (local $ptr i32)
+    (if (global.get $arena)
+      (then
+        (local.set $ptr (global.get $arena))
+        (global.set $arena
+          (i32.and (i32.add (i32.add (local.get $ptr) (local.get $len)) (i32.const 7))
+                   (i32.const -8)))
+        (return (local.get $ptr))))
     (local.set $ptr (i32.load (i32.const 544)))
     (i32.store (i32.const 544)
       (i32.and (i32.add (i32.add (local.get $ptr) (local.get $len)) (i32.const 7))
@@ -166,12 +197,16 @@
 
   ;; Write $v in decimal at $dst; its length.
   (func $itoa (param $v i64) (param $dst i32) (result i32)
+    (call $itoa_at (local.get $v) (local.get $dst) (i32.const 632)))
+
+  ;; $itoa, its digits put together just below $scratch.
+  (func $itoa_at (param $v i64) (param $dst i32) (param $scratch i32) (result i32)
     (local $u i64) (local $at i32) (local $n i32) (local $neg i32)
     (local.set $u (local.get $v))
     (if (i64.lt_s (local.get $v) (i64.const 0))
       (then (local.set $neg (i32.const 1))
             (local.set $u (i64.sub (i64.const 0) (local.get $v)))))
-    (local.set $at (i32.const 632))
+    (local.set $at (local.get $scratch))
     (loop $digit
       (local.set $at (i32.sub (local.get $at) (i32.const 1)))
       (i32.store8 (local.get $at)
@@ -181,7 +216,7 @@
     (if (local.get $neg)
       (then (local.set $at (i32.sub (local.get $at) (i32.const 1)))
             (i32.store8 (local.get $at) (i32.const 45))))
-    (local.set $n (i32.sub (i32.const 632) (local.get $at)))
+    (local.set $n (i32.sub (local.get $scratch) (local.get $at)))
     (memory.copy (local.get $dst) (local.get $at) (local.get $n))
     (local.get $n))
 
@@ -325,9 +360,127 @@
     (local.set $last (i32.load (i32.const 2604)))
     (i32.or (i32.eqz (local.get $last)) (i32.eq (local.get $last) (i32.const 3))))
 
+  ;; === Observation turns: page 6 (393216..458752) only ===
+  ;; 393216.. ret records; 393344 the answer being built; 393700 the end of
+  ;; the digits' scratch; 393728.. what `block_alloc` hands out.
+
+  ;; Whether this zero-budget turn is an observation turn. `woke` is read
+  ;; through the arena, the only place an observation turn delivers to; a
+  ;; serve turn's read leaves page 6 as it found it.
+  (func $observing (result i32)
+    (local $p i32) (local $n i32) (local $yes i32)
+    (global.set $arena (i32.const 393728))
+    (if (i32.eqz (call $read (i32.const 1024) (i32.const 13) (i32.const 393216)))
+      (then
+        (local.set $p (i32.load (i32.const 393216)))
+        (local.set $n (i32.load (i32.const 393220)))
+        (local.set $yes (call $match (local.get $p) (i32.add (local.get $p) (local.get $n))
+          (i32.const 1760) (i32.const 20)))
+        (memory.fill (local.get $p) (i32.const 0) (local.get $n)))
+      ;; Refused: only an observation turn refuses it.
+      (else (local.set $yes (i32.const 1))))
+    (if (i32.eqz (local.get $yes))
+      (then (i64.store (i32.const 393216) (i64.const 0))
+            (global.set $arena (i32.const 0))))
+    (local.get $yes))
+
+  ;; An answer begun in the arena: the present prefix; the next address.
+  (func $obs_begin (result i32)
+    (memory.copy (i32.const 393344) (i32.const 1320) (i32.const 38))
+    (i32.const 393382))
+
+  ;; Append $v in decimal at $at; the next address.
+  (func $obs_num (param $v i64) (param $at i32) (result i32)
+    (i32.add (local.get $at) (call $itoa_at (local.get $v) (local.get $at) (i32.const 393700))))
+
+  ;; Append the byte $b at $at; the next address.
+  (func $obs_byte (param $b i32) (param $at i32) (result i32)
+    (i32.store8 (local.get $at) (local.get $b))
+    (i32.add (local.get $at) (i32.const 1)))
+
+  ;; Close the answer ending at $at and send it to the token.
+  (func $obs_send (param $tok i32) (param $tn i32) (param $at i32)
+    (local.set $at (call $obs_byte (i32.const 125) (local.get $at)))
+    (drop (call $write (local.get $tok) (local.get $tn) (i32.const 393344)
+      (i32.sub (local.get $at) (i32.const 393344)) (i32.const 393232))))
+
+  ;; Serve one observation Request: its path, its respond_to.
+  (func $observed (param $path i32) (param $pn i32) (param $tok i32) (param $tn i32)
+    (local $c i32) (local $at i32)
+    (local.set $c (if (result i32) (local.get $pn)
+      (then (i32.load8_u (local.get $path))) (else (i32.const 0))))
+    (if (i32.eq (local.get $c) (i32.const 99)) ;; count
+      (then (call $obs_send (local.get $tok) (local.get $tn)
+              (call $obs_num (global.get $ticks) (call $obs_begin)))
+            (return)))
+    (if (i32.eq (local.get $c) (i32.const 104)) ;; hash
+      (then (call $obs_send (local.get $tok) (local.get $tn)
+              (call $obs_num (i64.load (i32.const 512)) (call $obs_begin)))
+            (return)))
+    (if (i32.and (i32.eq (local.get $c) (i32.const 112)) (i32.gt_u (local.get $pn) (i32.const 1)))
+      (then
+        (if (i32.eq (i32.load8_u (i32.add (local.get $path) (i32.const 1))) (i32.const 97))
+          (then ;; pages: the counters in pages 2 to 5
+            (local.set $at (call $obs_byte (i32.const 91) (call $obs_begin)))
+            (local.set $at (call $obs_num (i64.load (i32.const 131072)) (local.get $at)))
+            (local.set $at (call $obs_byte (i32.const 44) (local.get $at)))
+            (local.set $at (call $obs_num (i64.load (i32.const 196608)) (local.get $at)))
+            (local.set $at (call $obs_byte (i32.const 44) (local.get $at)))
+            (local.set $at (call $obs_num (i64.load (i32.const 262144)) (local.get $at)))
+            (local.set $at (call $obs_byte (i32.const 44) (local.get $at)))
+            (local.set $at (call $obs_num (i64.load (i32.const 327680)) (local.get $at)))
+            (local.set $at (call $obs_byte (i32.const 93) (local.get $at)))
+            (call $obs_send (local.get $tok) (local.get $tn) (local.get $at))
+            (return)))
+        (if (i32.eq (i32.load8_u (i32.add (local.get $path) (i32.const 1))) (i32.const 114))
+          (then ;; probe: what an observation turn may not do
+            (local.set $at (call $obs_byte (i32.const 91) (call $obs_begin)))
+            (local.set $at (call $obs_num (i64.extend_i32_s
+              (call $write (i32.const 1816) (i32.const 14) (i32.const 1832) (i32.const 3)
+                (i32.const 393240))) (local.get $at)))
+            (local.set $at (call $obs_byte (i32.const 44) (local.get $at)))
+            (local.set $at (call $obs_num (i64.extend_i32_s
+              (call $read (i32.const 1096) (i32.const 14) (i32.const 393248))) (local.get $at)))
+            (local.set $at (call $obs_byte (i32.const 44) (local.get $at)))
+            (local.set $at (call $obs_num (i64.extend_i32_s
+              (call $read (i32.const 1840) (i32.const 19) (i32.const 393256))) (local.get $at)))
+            (local.set $at (call $obs_byte (i32.const 44) (local.get $at)))
+            (local.set $at (call $obs_num (i64.extend_i32_s (memory.grow (i32.const 1)))
+              (local.get $at)))
+            (local.set $at (call $obs_byte (i32.const 93) (local.get $at)))
+            (call $obs_send (local.get $tok) (local.get $tn) (local.get $at))
+            (return)))))
+    (drop (call $write (local.get $tok) (local.get $tn) (i32.const 1392) (i32.const 31)
+      (i32.const 393232))))
+
+  ;; An observation turn: drain `iso/server/observe/pending` and serve
+  ;; each Request, writing nothing outside the arena. It returns 2.
+  (func $observe (result i32)
+    (local $p i32) (local $end i32) (local $path i32) (local $pn i32) (local $tok i32)
+    (if (call $read (i32.const 1784) (i32.const 26) (i32.const 393224))
+      (then (return (i32.const 2))))
+    (local.set $p (i32.load (i32.const 393224)))
+    (local.set $end (i32.add (local.get $p) (i32.load (i32.const 393228))))
+    (block $done
+      (loop $scan
+        (br_if $done (i32.ge_u (local.get $p) (local.get $end)))
+        (if (call $match (local.get $p) (local.get $end) (i32.const 1296) (i32.const 8))
+          (then (local.set $path (i32.add (local.get $p) (i32.const 8)))
+                (local.set $pn (call $quoted (local.get $path) (local.get $end)))))
+        (if (call $match (local.get $p) (local.get $end) (i32.const 1280) (i32.const 14))
+          (then (local.set $tok (i32.add (local.get $p) (i32.const 14)))
+                (call $observed (local.get $path) (local.get $pn)
+                  (local.get $tok) (call $quoted (local.get $tok) (local.get $end)))))
+        (local.set $p (i32.add (local.get $p) (i32.const 1)))
+        (br $scan)))
+    (i32.const 2))
+
   (func (export "turn") (param $budget i64) (result i32)
     (local $result i32)
-    ;; Every turn writes its state in page 0.
+    ;; An observation turn writes nothing but its arena.
+    (if (i64.eqz (local.get $budget))
+      (then (if (call $observing) (then (return (call $observe))))))
+    ;; Every other turn writes its state in page 0.
     (call $mark (i32.const 1))
     (local.set $result (call $ticking (local.get $budget)))
     ;; An interleaved (zero-budget) turn's result is not the Block's last
