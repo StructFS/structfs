@@ -407,6 +407,52 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+#### fw: exporting checkpoints flushes the drive once, not twice per page
+
+- **A checkpoint directory's pages and blobs are made durable by one
+  barrier per export.** `fw run --checkpoints DIR` wrote every page and
+  blob to a temporary file, fully synced it, hard-linked it to its name
+  and fully synced its directory: on macOS, where a full sync is
+  `F_FULLFSYNC`, two drive-cache flushes per 64 KiB page, about 140 s to
+  export 1 GiB. Items are now written straight to their names (an item
+  there already that verifies is kept; one that does not is replaced
+  through a synced temporary file, as before) and made durable together
+  before the first checkpoint file is published: one `syncfs` on Linux
+  and Android (a full sync of every item and directory where it fails);
+  on Apple platforms a plain `fsync` per item and directory, the single
+  `F_FULLFSYNC` being the first checkpoint file's own full sync, before
+  its link; elsewhere a full sync per item and of the directories. The
+  platform primitives live in `checkpoints/sync.rs` (std and libc only,
+  checked for Linux, Android, Windows and iOS on their own); the
+  `syncfs` caveats (FUSE before Linux 5.14, kernels before 5.8, a
+  collection on another filesystem) are documented. Checkpoint files are still
+  synced and published with a no-replace hard link, so a checkpoint file
+  is never durable before every item it names; a crash or a killed
+  export can leave an item torn under its name, which every reader
+  refuses by its hash. An export reads and verifies, on a few threads,
+  only the items its own checkpoints name (keeping intact ones, replacing
+  torn ones), never the directory's other items, so its cost follows
+  what it exports; a torn file nothing it exports names stays a harmless
+  orphan. On a 1 GiB checkpoint on macOS (APFS), `fw
+  run --checkpoints` went from 137.8 s to 4.4 s (the export itself
+  1.8 s); `featherweight/tests/checkpoint_cost.rs` measures it.
+
+#### fw: a cold restore hashes each page once, on a few threads
+
+- **A restore hashes each page once, on a few threads.** `fw restore`
+  verified each page file against its name, then the management store
+  hashed it again as it stored it, all on one thread. Items are now read
+  and verified on up to eight threads and stored as verified: the runtime
+  exports `VerifiedItem` (made only by hashing bytes to an item path) and
+  `ManagementStore::put_verified`, which stores one without hashing it
+  again and refuses exactly what a write of the bytes to that path
+  refuses. `VerifiedItem::new` takes `impl Into<Arc<[u8]>>`, and the
+  store keeps that very buffer: `fw` reads each item file straight into
+  an `Arc<[u8]>`, so an import copies no page after reading it. The
+  threads run from the async runtime's blocking pool (`spawn_blocking`),
+  so `checkpoints::import` holds no runtime worker, and they stop at the
+  first item that fails. A cold restore of 1 GiB went from 7.2 s to 0.7 s.
+
 #### net: a read EOF leaves the readiness lens
 
 - **A connection whose EOF the guest has read is no longer listed for
@@ -696,6 +742,14 @@ marks changes that need caller edits or change observable behaviour.
   core-store's `check_read_consistency` over the surface's value lenses.
 
 ### Fixed
+
+- **fw: re-exporting a captured checkpoint into its directory no longer
+  fails as "another checkpoint".** `featherweight::checkpoints::export`
+  compared a checkpoint file already under the id with the store's value
+  by Rust equality, and a captured value's `Unsigned` fields read back
+  from Value JSON as `Integer`; a second export of the same store, or a
+  retry after one that failed partway, refused the identical file. It now
+  compares by Value v1 equality (`Value::semantic_eq`).
 
 - **Breaking — featherweight-runtime: a `Seeded` idle waits in wall time
   for its time wakes, and clock advances ride on operation lines** (spec
