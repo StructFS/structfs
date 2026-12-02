@@ -371,6 +371,18 @@ enum Op<'a> {
 /// `{"reason":"budget"}` it returns `0` doing nothing else (the same turn
 /// comes next): it runs until something else (a restore) calls it.
 fn scripted_ops(turns: &[(&[Op], i32, bool)], extra: &str) -> String {
+    scripted_ops_with(turns, extra, false)
+}
+
+fn scripted_ops_with(turns: &[(&[Op], i32, bool)], extra: &str, stamped: bool) -> String {
+    let (stamp, spend) = match stamped {
+        true => (
+            "\n  (global $stamp (export \"turn_stamp\") (mut i64) (i64.const 0))",
+            "    (global.set $stamp (i64.add (global.get $stamp) (local.get $budget)))\n",
+        ),
+        false => ("", ""),
+    };
+    let extra = format!("{extra}{stamp}");
     let mut data = String::new();
     let mut next = 1024usize;
     let mut place = |text: &str| {
@@ -441,10 +453,22 @@ fn scripted_ops(turns: &[(&[Op], i32, bool)], extra: &str) -> String {
   (func $wr (param $p i32) (param $l i32) (param $d i32) (param $dl i32)
     (global.set $bump (i32.const 65536))
     (drop (call $write (local.get $p) (local.get $l) (local.get $d) (local.get $dl) (i32.const 24))))
-  (func (export "turn") (param i64) (result i32)
+  (func $script (param i64) (result i32)
 {code}    (i32.const 1))
+  (func (export "turn") (param $budget i64) (result i32)
+    (local $result i32)
+    (local.set $result (call $script (local.get $budget)))
+{spend}    (local.get $result))
   {extra})"#
     )
+}
+
+/// [`scripted_ops`], exporting `turn_stamp`: each turn spends its whole
+/// budget, after its operations (so they are stamped where it began).
+/// Not split invariant: seek it, or restore it `until`, only to stamps at
+/// turn boundaries.
+fn scripted_stamped(turns: &[(&[Op], i32, bool)]) -> String {
+    scripted_ops_with(turns, "", true)
 }
 
 fn none() -> serde_json::Value {
@@ -1087,7 +1111,11 @@ async fn a_restore_until_inside_a_turn_splits_it() {
     let (fork, key) = fork_until(&mut mgmt, before, serde_json::json!({"stamp": 3500}))
         .await
         .unwrap();
-    let split = landed_image(&mut mgmt, fork, &key, 3500).await;
+    let id = landed(&mut mgmt, fork, &key, 3500).await;
+    let split = image(&mut mgmt, id, &key).await;
+    // Inside a turn the fork stands at no point of the transcript: its
+    // checkpoint holds no cursor, so no replay continues from it.
+    assert_eq!(field(&entry(&mut mgmt, id, &key).await, "cursor"), None);
     let landed = count_and_hash(&mut mgmt, fork, &key).await;
     assert_eq!(landed.0, 3500);
 
@@ -1532,7 +1560,10 @@ async fn a_held_fork_accepts_effects_later() {
 
 /// A Block's view of the network, resumable: a seek's feed, and a
 /// checkpoint's export and import.
-struct NetView(structfs_net::Resume<structfs_net::MemoryNetwork>);
+/// A Block's network view; with `false`, it keeps no state across a
+/// checkpoint (its `export` answers none), so only what a replay showed it
+/// reconciles.
+struct NetView(structfs_net::Resume<structfs_net::MemoryNetwork>, bool);
 
 impl featherweight_runtime::SeekResume for NetView {
     /// A replay that hands off shows its view what it replayed (as `fw`'s
@@ -1563,7 +1594,11 @@ impl featherweight_runtime::SeekResume for NetView {
 
     fn export(&self) -> structfs_core_store::DetachedFuture<Option<Value>> {
         let export = self.0.export();
-        Box::pin(async move { Ok(Some(export.await?)) })
+        let exports = self.1;
+        Box::pin(async move {
+            let state = export.await?;
+            Ok(exports.then_some(state))
+        })
     }
 
     fn import(&self, state: &Value) -> Result<(), Error> {
@@ -1576,13 +1611,18 @@ type Views = Arc<Mutex<HashMap<String, structfs_net::Resume<structfs_net::Memory
 /// An instanced network import: each Block gets its own view of its own
 /// in-memory network, kept in `views` by transcript key.
 fn network(views: &Views) -> HostStore {
+    network_with(views, true)
+}
+
+/// [`network`], its views exporting their state or not.
+fn network_with(views: &Views, exports: bool) -> HostStore {
     let views = views.clone();
     featherweight_runtime::instanced_host_store(move |_, key| {
         let view = structfs_net::Resume::new(structfs_net::MemoryNetwork::new());
         views.lock().unwrap().insert(key.to_string(), view.clone());
         Ok(featherweight_runtime::resumable_host_store(
             view.clone(),
-            Arc::new(NetView(view)),
+            Arc::new(NetView(view, exports)),
         ))
     })
 }
@@ -2033,6 +2073,750 @@ async fn timers_cross_an_until_as_in_the_straight_run() {
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(echoed(&outs, &key, 2).await, straight);
     release(&mut mgmt, fork).await;
+}
+
+/// A recording runtime (`config`, its transcripts by key) and its
+/// management store, which offers `imports` and reads those transcripts.
+fn recording(
+    dir: &std::path::Path,
+    config: RuntimeConfig,
+    imports: HashMap<String, HostStore>,
+    stdio: ScriptedStdio,
+) -> (Runtime, ManagementStore) {
+    let (_, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config.with_transcripts(TranscriptMode::Record(provider.clone())),
+        stdio,
+    );
+    let mgmt = runtime
+        .management_store(dir)
+        .with_imports(imports)
+        .with_transcripts(provider);
+    (runtime, mgmt)
+}
+
+/// A Block's turn report once it has returned `n` turns and is stopped.
+fn stopped_after(n: u64) -> impl Fn(&Value) -> bool {
+    move |turn: &Value| {
+        number(field(turn, "turns")) == n && field(turn, "status") == Some(Value::from("stopped"))
+    }
+}
+
+/// Release Block `key`'s stop hold.
+async fn resume_stop(mgmt: &mut ManagementStore, inst: u64, key: &str) {
+    put(
+        mgmt,
+        &block_at(inst, key, "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+}
+
+/// Release instance `inst`'s management hold.
+async fn unpause(mgmt: &mut ManagementStore, inst: u64) {
+    put(
+        mgmt,
+        &format!("instances/outstanding/{inst}/paused"),
+        serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+}
+
+/// Step Block `key` one turn of `budget`.
+async fn step(mgmt: &mut ManagementStore, inst: u64, key: &str, budget: u64) {
+    put(
+        mgmt,
+        &block_at(inst, key, "step"),
+        serde_json::json!({ "budget": budget }),
+    )
+    .await
+    .unwrap();
+}
+
+/// Block `key`'s `cursor` in checkpoint `id`.
+async fn cursor_of(mgmt: &mut ManagementStore, id: u64, key: &str) -> u64 {
+    number(field(&entry(mgmt, id, key).await, "cursor/operations"))
+}
+
+/// What Block `key`'s `out` log holds now (nothing, before it exists).
+async fn echoes_now(outs: &Outs, key: &str) -> Vec<Value> {
+    let log = outs.lock().unwrap().get(key).cloned();
+    match log {
+        Some(log) => read_log(&log).await.unwrap(),
+        None => Vec::new(),
+    }
+}
+
+/// Restore checkpoint `id` with `rest`, its Block `key` replaying the
+/// transcript `key` until `until`.
+async fn restore_until(
+    mgmt: &mut ManagementStore,
+    id: u64,
+    key: &str,
+    until: serde_json::Value,
+    held: bool,
+) -> Result<(u64, String), Error> {
+    let mut request = serde_json::json!({
+        "replay": {key: {"transcript": key, "until": until}},
+    });
+    if held {
+        request["start"] = serde_json::json!("held");
+    }
+    let fork = restore(mgmt, id, request).await?;
+    Ok((fork, only_block(mgmt, fork).await))
+}
+
+/// Spec 16, *Restoring*: an operation `until` inside a recorded turn of a
+/// turn-driven Block is refused at the restore write (`conflict`), naming
+/// the turn boundaries before and after it; one exactly at a boundary is
+/// accepted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operation_until_inside_a_turn_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, mut mgmt) = recording(
+        dir.path(),
+        config(),
+        HashMap::new(),
+        ScriptedStdio::interactive(),
+    );
+    let wat = scripted_ops(
+        &[
+            (&[], 3, false),
+            (
+                &[
+                    Op::Write("iso/timers", r#"{"ms":300,"tag":"a"}"#),
+                    Op::Write("iso/timers", r#"{"ms":300,"tag":"b"}"#),
+                    Op::Write("iso/timers/1", "null"),
+                ],
+                3,
+                false,
+            ),
+        ],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(1)).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    resume_stop(&mut mgmt, inst, "held/c").await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(2)).await;
+    let after = checkpoint(&mut mgmt, inst).await.unwrap();
+    release(&mut mgmt, inst).await;
+    let (b, a) = (
+        cursor_of(&mut mgmt, before, "held/c").await,
+        cursor_of(&mut mgmt, after, "held/c").await,
+    );
+    // Before the cancel, inside the turn that arms and cancels.
+    let refused = fork_until(&mut mgmt, before, serde_json::json!({"operations": a - 2}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message }
+            if message.contains(&format!("operation {b} before it"))
+                && message.contains(&format!("operation {a} after it"))),
+        "{refused}"
+    );
+    let (fork, _) = fork_until(&mut mgmt, before, serde_json::json!({"operations": a}))
+        .await
+        .unwrap();
+    release(&mut mgmt, fork).await;
+}
+
+/// Spec 16, *What a checkpoint holds*: the timer ids a held fork holds
+/// but has not armed are taken, so a timer a step arms before it goes live
+/// is numbered past them, and both are captured. For a fork landed at an
+/// `until`, the ids are those its replay minted; for a held restore, its
+/// checkpoint's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_go_live_numbers_past_the_waiting_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, mut mgmt) = recording(
+        dir.path(),
+        config(),
+        HashMap::new(),
+        ScriptedStdio::interactive(),
+    );
+    let wat = scripted_ops(
+        &[
+            (&[], 3, false),
+            (
+                &[Op::Write("iso/timers", r#"{"ms":600000,"tag":"A"}"#)],
+                3,
+                false,
+            ),
+            (
+                &[Op::Write("iso/timers", r#"{"ms":600000,"tag":"B"}"#)],
+                3,
+                false,
+            ),
+        ],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(1)).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    resume_stop(&mut mgmt, inst, "held/c").await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(2)).await;
+    let armed = checkpoint(&mut mgmt, inst).await.unwrap();
+    release(&mut mgmt, inst).await;
+    let until = cursor_of(&mut mgmt, armed, "held/c").await;
+    let tags = |entry: &Value| match field(entry, "iso/timers") {
+        Some(Value::Map(timers)) => timers
+            .iter()
+            .map(|(id, timer)| (id.clone(), field(timer, "tag").unwrap()))
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    let both = vec![
+        ("0".to_string(), Value::from("A")),
+        ("1".to_string(), Value::from("B")),
+    ];
+
+    // Landed at the `until`: A was armed by the replay.
+    let (fork, key) = fork_until(&mut mgmt, before, serde_json::json!({"operations": until}))
+        .await
+        .unwrap();
+    turn_when(&mut mgmt, fork, &key, stopped_after(2)).await;
+    step(&mut mgmt, fork, &key, 1).await;
+    let id = checkpoint(&mut mgmt, fork).await.unwrap();
+    let captured = entry(&mut mgmt, id, &key).await;
+    assert_eq!(tags(&captured), both, "landed: {captured:?}");
+    assert_eq!(number(field(&captured, "iso/next_timer")), 2);
+    release(&mut mgmt, fork).await;
+
+    // Restored held: A was armed in its checkpoint.
+    let held = restore(&mut mgmt, armed, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let key = only_block(&mut mgmt, held).await;
+    turn_when(&mut mgmt, held, &key, |_| true).await;
+    step(&mut mgmt, held, &key, 1).await;
+    let id = checkpoint(&mut mgmt, held).await.unwrap();
+    let captured = entry(&mut mgmt, id, &key).await;
+    assert_eq!(tags(&captured), both, "held: {captured:?}");
+    assert_eq!(number(field(&captured, "iso/next_timer")), 2);
+    release(&mut mgmt, held).await;
+}
+
+/// Spec 16, *Restoring*: a checkpoint of a fork landed at an `until` holds
+/// the cursor the straight run held there, so a restore of it can replay
+/// on to a later `until` (here 4234, then 5000). A checkpoint without a
+/// cursor (its instance was not recorded) is refused `replay`
+/// (`conflict`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landed_fork_checkpoints_its_cursor_and_chains_another_until() {
+    let dir = tempfile::tempdir().unwrap();
+    let Stepped {
+        _runtime,
+        mut mgmt,
+        before,
+        after,
+        ..
+    } = record_stepped(dir.path()).await;
+    let (fork, key) = fork_until(&mut mgmt, before, serde_json::json!({"stamp": 4234}))
+        .await
+        .unwrap();
+    let id = landed(&mut mgmt, fork, &key, 4234).await;
+    assert_eq!(
+        cursor_of(&mut mgmt, id, &key).await,
+        cursor_of(&mut mgmt, after, "held/c").await
+    );
+    let (chained, chained_key) = restore_until(
+        &mut mgmt,
+        id,
+        "held/c",
+        serde_json::json!({"stamp": 5000}),
+        true,
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, chained, &chained_key, |turn| {
+        field(turn, "stamp") == Some(Value::Unsigned(5000))
+    })
+    .await;
+    release(&mut mgmt, chained).await;
+    release(&mut mgmt, fork).await;
+
+    let (_, provider) = shared_transcripts();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_transcripts(provider);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "plain",
+        &[("c", &counter_wat(), &["12000", "5", "3000"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "plain/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    assert_eq!(
+        field(&entry(&mut mgmt, id, "plain/c").await, "cursor"),
+        None
+    );
+    let refused = restore(
+        &mut mgmt,
+        id,
+        serde_json::json!({"replay": {"plain/c": "plain/c"}}),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("no transcript cursor")),
+        "{refused}"
+    );
+    release(&mut mgmt, inst).await;
+}
+
+/// Spec 16, *Restoring*: under `Simulation`, a checkpoint holding a clock
+/// advance not yet on the transcript, restored with `until`, lands with
+/// the straight run's clock: the advance is counted once, though the
+/// first replayed line carries it too. Its clock reads after the landing
+/// are the straight run's.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_until_counts_a_pending_clock_advance_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let stdio = ScriptedStdio::interactive();
+    let outs: Outs = Arc::default();
+    let (_runtime, mut mgmt) = recording(
+        dir.path(),
+        config().with_determinism(Determinism::Simulation { seed: 5 }),
+        HashMap::from([("out".to_string(), out_import(&outs))]),
+        stdio.clone(),
+    );
+    let wake = r#"{"watches":[{"path":"iso/console/ready","tag":"tty"}]}"#;
+    let wat = scripted_stamped(&[
+        (&[Op::Write("iso/turn/wake", wake)], 1, false),
+        (&[], 3, false),
+        (&[Op::Echo("iso/time/monotonic")], 2, false),
+    ]);
+    let a = spawn(
+        &mut mgmt,
+        dir.path(),
+        "a",
+        &[("c", &wat, &[], none())],
+        &["c:/services/out -> $out"],
+        &["out"],
+    )
+    .await;
+    turn_when(&mut mgmt, a, "a/c", status_is("idle")).await;
+    // Another instance's idle deadlines pass time for every Block.
+    let b = spawn(
+        &mut mgmt,
+        dir.path(),
+        "b",
+        &[("c", &counter_wat(), &["15000", "10"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, b, "b/c", status_is("finished")).await;
+    release(&mut mgmt, b).await;
+    let pending = checkpoint(&mut mgmt, a).await.unwrap();
+    assert!(
+        number(field(
+            &entry(&mut mgmt, pending, "a/c").await,
+            "iso/sources/advance_ns"
+        )) > 0,
+        "no advance pending"
+    );
+    stdio.push("x");
+    turn_when(&mut mgmt, a, "a/c", stopped_after(2)).await;
+    let stop = checkpoint(&mut mgmt, a).await.unwrap();
+    let operations = cursor_of(&mut mgmt, stop, "a/c").await;
+    let stamp = number(field(&entry(&mut mgmt, stop, "a/c").await, "stamp"));
+    resume_stop(&mut mgmt, a, "a/c").await;
+    let straight = echoed(&outs, "a/c", 1).await;
+    release(&mut mgmt, a).await;
+
+    // An operation horizon and a stamp: the same boundary.
+    for until in [
+        serde_json::json!({ "operations": operations }),
+        serde_json::json!({ "stamp": stamp }),
+    ] {
+        let (fork, key) = restore_until(&mut mgmt, pending, "a/c", until.clone(), true)
+            .await
+            .unwrap();
+        turn_when(&mut mgmt, fork, &key, stopped_after(2)).await;
+        let landed = checkpoint(&mut mgmt, fork).await.unwrap();
+        assert_eq!(
+            sources(&mut mgmt, landed, &key).await,
+            sources(&mut mgmt, stop, "a/c").await,
+            "{until}"
+        );
+        unpause(&mut mgmt, fork).await;
+        resume_stop(&mut mgmt, fork, &key).await;
+        assert_eq!(echoed(&outs, &key, 1).await, straight, "{until}");
+        release(&mut mgmt, fork).await;
+    }
+}
+
+/// Spec 16, *Holds*: a held fork's step that cancels a timer its
+/// checkpoint holds, still waiting to be armed, cancels it: released, the
+/// fork never gets its event (cancel wins).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_before_go_live_cancels_a_waiting_timer() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let outs: Outs = Arc::default();
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_imports(HashMap::from([("out".to_string(), out_import(&outs))]));
+    let wat = scripted_ops(
+        &[
+            (
+                &[Op::Write("iso/timers", r#"{"ms":300,"tag":"t"}"#)],
+                3,
+                false,
+            ),
+            (&[Op::Write("iso/timers/0", "null")], 3, false),
+            (&[], 1, false),
+            (&[Op::Echo("iso/server/requests/pending")], 1, false),
+        ],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &["c:/services/out -> $out"],
+        &["out"],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(1)).await;
+    let armed = checkpoint(&mut mgmt, inst).await.unwrap();
+    release(&mut mgmt, inst).await;
+    let fork = restore(&mut mgmt, armed, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let key = only_block(&mut mgmt, fork).await;
+    turn_when(&mut mgmt, fork, &key, |_| true).await;
+    // The step cancels timer 0, which waits in the fork's restored arms.
+    step(&mut mgmt, fork, &key, 1).await;
+    unpause(&mut mgmt, fork).await;
+    resume_stop(&mut mgmt, fork, &key).await;
+    // Long past the timer's span: it never fired, so the Block idles on.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(echoes_now(&outs, &key).await, Vec::<Value>::new());
+    release(&mut mgmt, fork).await;
+}
+
+/// Spec 16, *Restoring*: a restore whose replay writes to a wired peer
+/// (a non-resumable host mount) before its `until` is accepted at the
+/// write, and its Block then fails (`conflict`) as a seek's would.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_until_past_a_peer_write_fails_the_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let outs: Outs = Arc::default();
+    let (_runtime, mut mgmt) = recording(
+        dir.path(),
+        config(),
+        HashMap::from([("out".to_string(), out_import(&outs))]),
+        ScriptedStdio::interactive(),
+    );
+    let wat = scripted_ops(
+        &[
+            (&[], 3, false),
+            (&[Op::Write("services/out/append", r#"{"x":1}"#)], 3, false),
+        ],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &["c:/services/out -> $out"],
+        &["out"],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(1)).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    resume_stop(&mut mgmt, inst, "held/c").await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(2)).await;
+    let after = checkpoint(&mut mgmt, inst).await.unwrap();
+    release(&mut mgmt, inst).await;
+    let until = cursor_of(&mut mgmt, after, "held/c").await;
+    let (fork, _) = restore_until(
+        &mut mgmt,
+        before,
+        "held/c",
+        serde_json::json!({ "operations": until }),
+        false,
+    )
+    .await
+    .unwrap();
+    let status = tokio::time::timeout(
+        Duration::from_secs(20),
+        mgmt.read_detached(&at(&format!("instances/outstanding/{fork}/wait"))),
+    )
+    .await
+    .expect("the fork's Block ended")
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        field(status.as_value().unwrap(), "state"),
+        Some(Value::from("failed")),
+        "{status:?}"
+    );
+    release(&mut mgmt, fork).await;
+}
+
+/// Spec 16, *Restoring*: a resumable mount the Block first used in the
+/// replayed prefix (its checkpoint holds no state of it) reconciles with
+/// what the replay showed it when the fork goes live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mount_first_used_in_the_replay_reconciles_at_release() {
+    let dir = tempfile::tempdir().unwrap();
+    let views: Views = Arc::default();
+    let (_runtime, mut mgmt) = recording(
+        dir.path(),
+        config(),
+        HashMap::from([("net".to_string(), network_with(&views, false))]),
+        ScriptedStdio::interactive(),
+    );
+    let wat = scripted_ops(
+        &[
+            (&[], 3, false),
+            (
+                &[
+                    Op::Write("services/net/tcp/listen", r#"{"port":80}"#),
+                    Op::Write("services/net/tcp/connect", r#"{"to":"127.0.0.1:80"}"#),
+                ],
+                3,
+                false,
+            ),
+        ],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &["c:/services/net -> $net"],
+        &["net"],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(1)).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    assert_eq!(
+        field(
+            &entry(&mut mgmt, before, "held/c").await,
+            "providers/services/net"
+        ),
+        None
+    );
+    resume_stop(&mut mgmt, inst, "held/c").await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(2)).await;
+    let after = checkpoint(&mut mgmt, inst).await.unwrap();
+    release(&mut mgmt, inst).await;
+    let until = cursor_of(&mut mgmt, after, "held/c").await;
+    let (fork, key) = fork_until(
+        &mut mgmt,
+        before,
+        serde_json::json!({ "operations": until }),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, fork, &key, stopped_after(2)).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(net_read(&views, &key, "tcp/listeners/0").await, None);
+    unpause(&mut mgmt, fork).await;
+    resume_stop(&mut mgmt, fork, &key).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while net_read(&views, &key, "tcp/listeners/0/state").await != Some(Value::from("listening")) {
+        assert!(tokio::time::Instant::now() < deadline, "never reconciled");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        net_read(&views, &key, "tcp/conns/0/state").await,
+        Some(Value::from("reset"))
+    );
+    release(&mut mgmt, fork).await;
+}
+
+/// Spec 16, *Restoring*: a stamp `until` for a Block whose checkpoint
+/// holds no stamp, and any `until` for a Block the checkpoint holds no
+/// state of (one never started), are refused (`conflict`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restore_refuses_an_until_without_a_stamp_or_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_runtime, mut mgmt) = recording(
+        dir.path(),
+        config(),
+        HashMap::new(),
+        ScriptedStdio::interactive(),
+    );
+    let stop: &[(&[(&str, &str)], i32)] = &[(&[], 3)];
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[
+            ("c", &scripted(stop, ""), &[], none()),
+            ("p", &scripted(&[], ""), &[], none()),
+        ],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    release(&mut mgmt, inst).await;
+    for (key, until, why) in [
+        ("held/c", serde_json::json!({"stamp": 1}), "holds no stamp"),
+        (
+            "held/p",
+            serde_json::json!({"operations": 0}),
+            "holds no state",
+        ),
+    ] {
+        let refused = restore_until(&mut mgmt, id, key, until, true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, Error::Conflict { message } if message.contains(why)),
+            "{key}: {refused}"
+        );
+    }
+}
+
+/// Spec 16, *Holds*: a fork shut down while held at its `until` runs
+/// nothing more: its Block ends at its gate and never goes live.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fork_shut_down_at_its_landing_runs_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let outs: Outs = Arc::default();
+    let (_runtime, mut mgmt) = recording(
+        dir.path(),
+        config(),
+        HashMap::from([("out".to_string(), out_import(&outs))]),
+        ScriptedStdio::interactive(),
+    );
+    let wat = scripted_ops(
+        &[
+            (&[], 3, false),
+            (&[], 3, false),
+            (&[Op::Echo("iso/turn/woke")], 1, false),
+        ],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &["c:/services/out -> $out"],
+        &["out"],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(1)).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    resume_stop(&mut mgmt, inst, "held/c").await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(2)).await;
+    let after = checkpoint(&mut mgmt, inst).await.unwrap();
+    release(&mut mgmt, inst).await;
+    let until = cursor_of(&mut mgmt, after, "held/c").await;
+    let (fork, key) = fork_until(
+        &mut mgmt,
+        before,
+        serde_json::json!({ "operations": until }),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, fork, &key, stopped_after(2)).await;
+    release(&mut mgmt, fork).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(echoes_now(&outs, &key).await, Vec::<Value>::new());
+}
+
+/// Spec 16, *What a checkpoint holds*: a pausing seek's capture at its
+/// landing holds the timers its replayed prefix armed, which wait for its
+/// handoff.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pausing_seek_is_captured_with_its_prefix_arms() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, provider) = shared_transcripts();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = record.management_store(dir.path());
+    let wat = scripted_stamped(&[
+        (
+            &[Op::Write("iso/timers", r#"{"ms":600000,"tag":"L"}"#)],
+            3,
+            false,
+        ),
+        (&[], 3, false),
+    ]);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    let turn = turn_when(&mut mgmt, inst, "held/c", stopped_after(1)).await;
+    let stamp = number(field(&turn, "stamp"));
+    resume_stop(&mut mgmt, inst, "held/c").await;
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(2)).await;
+    release(&mut mgmt, inst).await;
+
+    let seek = runtime_with(
+        config().with_transcripts(TranscriptMode::SeekStamp {
+            provider,
+            target: "held/c".into(),
+            stamp,
+            pause: true,
+            to: Arc::new(|_: &str| None),
+        }),
+        ScriptedStdio::interactive(),
+    );
+    let mut seeking = seek.management_store(dir.path());
+    let inst = spawn(
+        &mut seeking,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut seeking, inst, "held/c", stopped_after(1)).await;
+    let id = checkpoint(&mut seeking, inst).await.unwrap();
+    let captured = entry(&mut seeking, id, "held/c").await;
+    assert_eq!(
+        field(&captured, "iso/timers/0/tag"),
+        Some(Value::from("L")),
+        "{captured:?}"
+    );
+    assert_eq!(number(field(&captured, "iso/next_timer")), 1);
+    release(&mut seeking, inst).await;
 }
 
 // === Clock advances ===

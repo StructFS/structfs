@@ -1879,9 +1879,15 @@ impl IsoSurface {
         self.reserve_arms(&mut arms)?;
         // Its ids are taken now: a timer or watch armed before it goes live
         // (a step of a held fork) is numbered past the restored ones.
+        self.reserve_ids(&arms);
+        Ok(arms)
+    }
+
+    /// Take the timer and watch ids `arms` minted, before they are armed:
+    /// new ones are numbered past them.
+    pub(crate) fn reserve_ids(&self, arms: &PrefixArms) {
         self.next_timer.fetch_max(arms.next_timer, Ordering::SeqCst);
         self.next_watch.fetch_max(arms.next_watch, Ordering::SeqCst);
-        Ok(arms)
     }
 
     /// Reserve, now, the event each restored timer, watch and unread event
@@ -2497,6 +2503,37 @@ pub(crate) struct PrefixArms {
 }
 
 impl PrefixArms {
+    /// A live write the Block made before these arms were armed (a step
+    /// of a held fork): a cancel (`iso/timers/<id>` or `iso/watches/<id>`)
+    /// of one of them cancels it here, with any event of it not yet read,
+    /// as it would have cancelled it armed (cancel wins).
+    pub(crate) fn cancel(&mut self, at: &Path) {
+        let components: Vec<&str> = at.iter().collect();
+        let id = |id: &str| structfs_core_store::PathComponent::id_of(id);
+        let origin = match components.as_slice() {
+            ["iso", "timers", n] => {
+                let Some(n) = id(n) else { return };
+                self.timers.remove(&n);
+                self.timer_charges.remove(&n);
+                EventOrigin::Timer(n)
+            }
+            ["iso", "watches", n] => {
+                let Some(n) = id(n) else { return };
+                self.watches.remove(&n);
+                self.watch_charges.remove(&n);
+                self.due.remove(&n);
+                EventOrigin::Watch(n)
+            }
+            _ => return,
+        };
+        while let Some(i) = self.unread.iter().position(|(o, _)| *o == origin) {
+            self.unread.remove(i);
+            if i < self.unread_charges.len() {
+                self.unread_charges.remove(i);
+            }
+        }
+    }
+
     /// One replayed read and the transcript's answer.
     pub(crate) fn observe_read(&mut self, at: &Path, answer: &Result<Option<Record>, Error>) {
         let components: Vec<&str> = at.iter().collect();

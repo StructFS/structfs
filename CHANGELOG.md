@@ -21,8 +21,13 @@ marks changes that need caller edits or change observable behaviour.
   nothing until released, so it is observable in place there; a
   `running` one goes live. Any other entry or `until` shape is
   `invalid_argument`; an `until` before the checkpoint's cursor or stamp,
-  past the transcript's end, or for a Block without checkpoint state is
-  `conflict` at the restore write.
+  past the transcript's end, for a Block without checkpoint state, or (an
+  operation horizon) inside a recorded turn is `conflict` at the restore
+  write, the last naming the turn boundaries around it. A prefix that
+  writes to a wired peer fails the Block (`conflict`), at load or at the
+  landing. A checkpoint of a landed fork holds its transcript cursor, so
+  `until`s chain; a `replay` of a Block whose checkpoint holds no cursor
+  is `conflict`. **Breaking:** that used to replay from operation 0.
 - featherweight-runtime: observation (spec 16 stage 3, *Observation*). A
   read of `<inst>/blocks/<b>/observe/<path>` on the management store is an
   observation Request to the Block (writes there are `permission_denied`;
@@ -763,7 +768,9 @@ marks changes that need caller edits or change observable behaviour.
   are now captured as armed, the waiting unread events first in mailbox
   order, so a fork of that checkpoint behaves as the first fork did. A
   restore also takes its restored timer and watch ids at once, so one
-  armed by a step before the fork goes live cannot reuse them.
+  armed by a step before the fork goes live cannot reuse them, and a
+  step's cancel of a timer or watch still waiting to be armed cancels it
+  (before, it acknowledged the cancel and the timer fired anyway).
 - **featherweight-guest: the binding's imports and exports exist only on
   wasm32.** Natively the SDK declared its `structfs` imports as plain
   `read` and `write`, which linked to the C library's (newer rustc rejects

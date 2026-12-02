@@ -728,6 +728,17 @@ pub struct Namespace {
     /// The observation log (spec 16, *A separate witness*): what the
     /// Block's observation turns did, on its own timeline.
     observation_log: Option<SessionWitness>,
+    /// A restored Block whose replay handed off at its `until`: its place
+    /// in the transcript there, which a checkpoint taken before it runs a
+    /// live turn holds as `cursor`. `None` once it has (its state is then
+    /// no point of the transcript), or when the landing split a turn.
+    landed_cursor: Option<u64>,
+    /// [`Self::land`] decided `landed_cursor` already.
+    landing_known: bool,
+    /// The clock advance a restored Block's checkpoint held pending, in
+    /// ticks: the first replayed line carries it too, so a fast-forward
+    /// past the replay counts it once, not twice.
+    forward_credit: u64,
 }
 
 /// A restore, and one Block's state in it.
@@ -819,6 +830,9 @@ impl Namespace {
             restored: None,
             plan: None,
             observation_log: None,
+            landed_cursor: None,
+            landing_known: false,
+            forward_credit: 0,
         }
     }
 
@@ -874,7 +888,11 @@ impl Namespace {
         }
         Ok(NamespaceCapture {
             iso,
-            cursor: self.transcript.as_ref().and_then(BlockTranscript::cursor),
+            cursor: self
+                .transcript
+                .as_ref()
+                .and_then(BlockTranscript::cursor)
+                .or(self.landed_cursor),
             providers,
             effects: self.effects().await,
         })
@@ -919,6 +937,12 @@ impl Namespace {
         let arms = match &mut self.prefix_arms {
             Some(prefix) => {
                 *prefix = arms;
+                // The advance the checkpoint held pending is in its clock
+                // already, and the first replayed line carries it again:
+                // the fast-forward counts it once.
+                let pending = self.iso.take_unrecorded_passage();
+                self.forward_credit = u64::try_from(pending).unwrap_or(0)
+                    / crate::determinism::TICK_NS.unsigned_abs();
                 crate::iso::PrefixArms::default()
             }
             None => arms,
@@ -928,7 +952,8 @@ impl Namespace {
             .as_mut()
             .and_then(BlockTranscript::take_forward)
         {
-            self.iso.fast_forward(words, ticks);
+            self.iso
+                .fast_forward(words, ticks.saturating_sub(self.forward_credit));
         }
         self.restored = Some(Restored {
             providers,
@@ -1086,6 +1111,10 @@ impl Namespace {
     /// says: its turn line, recorded (a replay consumed it already) and
     /// witnessed.
     pub(crate) async fn begin_turn(&mut self, budget: u64, woke: &Value) -> Result<(), Error> {
+        // A live turn moves the Block off the transcript's landing point.
+        if matches!(self.transcript, Some(BlockTranscript::HandedOff)) {
+            self.landed_cursor = None;
+        }
         self.record_passage().await?;
         let entry = match &mut self.transcript {
             Some(transcript) if transcript.is_replaying() => transcript.last_line(),
@@ -1140,10 +1169,23 @@ impl Namespace {
     /// Answers whether the Block is to wait here, held, before it hands off
     /// ([`Self::finish_landing`]): its driver waits, answering what the
     /// management side asks of it meanwhile (a capture).
-    pub(crate) async fn land(&mut self) -> Result<bool, Error> {
+    ///
+    /// `split`: the landing split a recorded turn, so the Block stands
+    /// inside it, at no boundary of the transcript.
+    pub(crate) async fn land(&mut self, split: bool) -> Result<bool, Error> {
         let Some(transcript) = &mut self.transcript else {
             return Ok(false);
         };
+        // A restored Block's place in the transcript, for a checkpoint
+        // taken here: none inside a split turn (a replay cannot continue
+        // from inside a turn).
+        if self.restored.is_some() {
+            self.landed_cursor = match split {
+                true => None,
+                false => transcript.position(),
+            };
+            self.landing_known = true;
+        }
         let wiring = self.wiring.clone();
         let pause = transcript.pauses();
         let profile = transcript.land(|at| wiring.resumable(at).is_some());
@@ -1153,8 +1195,10 @@ impl Namespace {
                  effect the live world will not hold"
             )));
         }
-        self.iso
-            .fast_forward(profile.entropy_words, profile.clock_ticks);
+        self.iso.fast_forward(
+            profile.entropy_words,
+            profile.clock_ticks.saturating_sub(self.forward_credit),
+        );
         if pause {
             // Held at the landing point: the instance's management hold was
             // taken when it was instantiated (so no other Block runs a live
@@ -1642,6 +1686,11 @@ impl Namespace {
     /// Hand a seek off to live execution now.
     async fn hand_off(&mut self) {
         {
+            // A restored Block's place in the transcript, where an operation
+            // horizon handed it off (a stamp's landing decided it already).
+            if self.restored.is_some() && !std::mem::take(&mut self.landing_known) {
+                self.landed_cursor = self.transcript.as_ref().and_then(BlockTranscript::position);
+            }
             self.transcript = Some(BlockTranscript::HandedOff);
             // The landing set the clock; the scheduler's time passes for
             // it again from here.
@@ -1655,6 +1704,10 @@ impl Namespace {
             // reconciles and arms nothing at its landing.
             if let Some(restored) = &mut self.restored {
                 if let Some(arms) = self.prefix_arms.take() {
+                    // The ids the replay minted are taken now: a timer or
+                    // watch a step arms before it goes live is numbered past
+                    // them.
+                    self.iso.reserve_ids(&arms);
                     restored.arms = arms;
                 }
                 restored.replayed = true;
@@ -1844,6 +1897,7 @@ impl structfs_core_store::AsyncWriter for Namespace {
             }
             _ => {}
         }
+        let cancels = data.as_value().is_some_and(Value::is_null);
         let result = match self.ctx.execution_scope() {
             Some(scope) => scope.run(self.write_live(to, data)).await,
             None => self.write_live(to, data).await,
@@ -1851,6 +1905,13 @@ impl structfs_core_store::AsyncWriter for Namespace {
         // A write the store refused changed nothing there: no effect.
         if result.is_ok() {
             self.note_effect(to, class);
+            // A cancel before the Block went live (a step of a held fork)
+            // cancels a restored timer or watch still waiting to be armed.
+            if cancels {
+                if let Some(restored) = &mut self.restored {
+                    restored.arms.cancel(to);
+                }
+            }
         }
         // Pins an arm's watchability check learned, too.
         self.flush_pins().await?;

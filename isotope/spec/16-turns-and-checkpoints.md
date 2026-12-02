@@ -1219,7 +1219,9 @@ Per Block:
     (their spans as restored) and unread events it was restored with,
     its restored unread events first in `unread`, as going live posts
     them first; so is a pausing seek's prefix at its landing. A fork of
-    that capture, released, gets what releasing the first fork gets;
+    that capture, released, gets what releasing the first fork gets. A
+    cancel the Block writes before it goes live (in a step) cancels one
+    of them, with its unread event, as it would cancel it armed;
   - the terminal mode and the declared interface payload;
   - `clock`: `monotonic_ns`, the Block's `iso/time/monotonic` at the
     boundary;
@@ -1441,30 +1443,54 @@ write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
   management store can read: the host names the transcripts its
   management store may open (the reference
   `ManagementStore::with_transcripts`, a provider from name to store), and
-  a store that opens none refuses `replay` (`permission_denied`). A Block
+  a store that opens none refuses `replay` (`permission_denied`, once the
+  entry is well-formed). A Block
   named there continues **in replay** from its checkpoint's `cursor`: the
   transcript's first `cursor` operations are the checkpoint's state and
-  are passed over (their class records kept). Blocks not named run live.
+  are passed over (their class records kept; a cursor inside a repeat
+  line leaves the rest of the line to replay). A Block whose checkpoint
+  holds no `cursor` (its instance was not recorded, or it ran live after
+  a landing) is no point of any transcript, so naming it is `conflict`.
+  Blocks not named run live.
   Each entry is the transcript's name, or `{"transcript": <name>,
   "until": <until>}`, per Block:
   - Without `until`, the Block replays to the transcript's end.
   - `until` is `{"operations": n}`, an operation horizon counted from the
     transcript's start as `cursor` is, or `{"stamp": n}`, landed at as in
     *Seek to a unit* (the first boundary at stamp `n`, a recorded turn
-    that crosses it split). The Block hands off live there, as a seek
-    does: a prefix that writes to a wired peer is refused, and its seeded
-    sources continue from the checkpoint's, fast-forwarded past what it
-    replayed. Other Blocks' horizons are their own `until`s; none is
-    derived from another's.
+    that crosses it split). An operation horizon is a boundary of the
+    Block's turns: one that falls inside a recorded turn (after its turn
+    line, before its turned line) is `conflict`, naming the nearest turn
+    boundaries before and after it, because the rest of that turn would
+    run live, whether the fork is held or not. It is never rounded; a
+    stamp is how a fork lands inside a turn. The Block hands off live
+    there, as a seek does. Its seeded sources continue from the
+    checkpoint's, fast-forwarded past what it replayed; a clock advance
+    the checkpoint held pending (`sources.advance_ns`) is already in its
+    clock and is carried by the first replayed line too, so it counts
+    once. The timer and watch ids the replay minted are taken at the
+    landing, as a restore takes its checkpoint's. Other Blocks' horizons
+    are their own `until`s; none is derived from another's.
+  - A prefix that writes to a wired peer (other than through a resumable
+    mount) is refused, as a seek's is, but not at the restore write: only
+    the Block's namespace says which mounts are resumable. The restore
+    write succeeds and the Block fails (`conflict`): when its transcript
+    loads, for an operation horizon, and at its landing, for a stamp.
+  - A checkpoint of a fork at its landing holds `cursor` as the
+    checkpoint's cursor plus the operations replayed, so a restore of it
+    can replay on to a later `until`. It holds none once the Block has
+    run a live turn (a step included), or when the landing split a turn
+    (a replay cannot continue from inside a turn).
   - Any other entry or `until` shape (a negative or non-integer `n`, both
     keys, another key) is `invalid_argument`. An `until` before the
     checkpoint's own `cursor` (or `stamp`), past the transcript's end (a
     stamp the transcript never reaches, as rule 4 of *Seek to a unit*),
     for a Block whose checkpoint holds no stamp, or for a Block the
-    checkpoint holds no state of (it starts fresh), is `conflict`. Each
-    is refused at the restore write, before anything runs; a run that
-    still fails to reach its stamp (it stops or finishes short) fails the
-    Block with that `conflict`, as a seek does.
+    checkpoint holds no state of (it starts fresh), is `conflict`, and so
+    is an operation horizon inside a turn (above). Each is refused at the
+    restore write, before anything runs; a run that still fails to reach
+    its stamp (it stops or finishes short) fails the Block with that
+    `conflict`, as a seek does.
   - Handing off is not going live. A fork restored `running` goes live
     at the handoff. A fork restored `held` stays held there: its replay
     runs while it is held (replayed turns pass no gate), and at `until`
@@ -2385,7 +2411,21 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     checkpoint of a held fork that has not gone live holds the timers,
     watches and unread events it was restored with, and a fork of it,
     released, gets the same `woke` and the same events in the same order
-    as the first fork.
+    as the first fork. `a_step_before_go_live_numbers_past_the_waiting_ids`,
+    `a_step_before_go_live_cancels_a_waiting_timer` and
+    `a_pausing_seek_is_captured_with_its_prefix_arms` cover the waiting
+    arms' ids, cancels and a seek's capture.
+32. The `until` rules of *Restoring*, each by a test named for it:
+    `an_operation_until_inside_a_turn_is_refused`,
+    `a_landed_fork_checkpoints_its_cursor_and_chains_another_until`,
+    `an_until_counts_a_pending_clock_advance_once` (under `Simulation`),
+    `an_until_past_a_peer_write_fails_the_block`,
+    `a_mount_first_used_in_the_replay_reconciles_at_release`,
+    `a_restore_refuses_an_until_without_a_stamp_or_state` and
+    `a_fork_shut_down_at_its_landing_runs_nothing`; and, for a cursor
+    inside a repeat line, the transcript unit tests
+    `an_operation_until_after_a_cursor_inside_a_repeat_line` and
+    `a_stamp_until_lands_inside_a_repeat_line_after_a_cursor_in_it`.
 
 ## Open Questions
 

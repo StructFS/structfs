@@ -763,6 +763,15 @@ impl Replay {
     /// transcript, before anything runs: before the checkpoint's own
     /// cursor or stamp, or past the transcript's end, is `conflict`.
     pub(crate) async fn check(&self, key: &str, block: Option<&BlockPlan>) -> Result<(), Error> {
+        // A Block replays on from its checkpoint's cursor: one without a
+        // cursor (it was not recording, or it ran live after a landing)
+        // has no place in a transcript to continue from.
+        if block.is_some_and(|block| block.cursor.is_none()) {
+            return Err(Error::conflict(format!(
+                "replay.{key}: the checkpoint holds no transcript cursor for that block (its \
+                 state is not a point of any transcript), so it cannot continue in replay"
+            )));
+        }
         let Some(until) = self.until else {
             return Ok(());
         };
@@ -788,6 +797,20 @@ impl Replay {
                     return Err(refused(format!(
                         "operation {n} is past the transcript's end: it holds only {total} \
                          operations"
+                    )));
+                }
+                // An operation horizon is a boundary: inside a recorded
+                // turn, the rest of the turn would run live, held or not.
+                // A stamp lands inside a turn precisely (it splits it).
+                if let Some((before, after)) = crate::transcript::turn_around(&lines, n)? {
+                    let after = match after {
+                        Some(after) => format!("operation {after}"),
+                        None => "none (the transcript ends inside the turn)".to_string(),
+                    };
+                    return Err(refused(format!(
+                        "operation {n} falls inside a recorded turn: the nearest turn \
+                         boundaries are operation {before} before it and {after} after it (an \
+                         `until` stamp lands inside a turn)"
                     )));
                 }
             }

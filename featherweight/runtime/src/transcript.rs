@@ -409,6 +409,37 @@ pub(crate) fn operation_count(lines: &[Value]) -> Result<u64, Error> {
     Ok(ops)
 }
 
+/// Whether operation count `n` falls inside a recorded turn (after its
+/// turn line, before its turned line): `None` when it is a boundary, or
+/// the nearest boundaries before and after it (`None` after: the
+/// transcript ends inside the turn). A transcript with no turn lines (a
+/// run-driven Block's) has a boundary everywhere.
+pub(crate) fn turn_around(lines: &[Value], n: u64) -> Result<Option<(u64, Option<u64>)>, Error> {
+    let mut open = false;
+    let mut before = 0u64;
+    for (i, (_, line)) in (0u64..).zip(operations(lines)?) {
+        if !open {
+            if i == n {
+                return Ok(None);
+            }
+            before = i;
+        }
+        match line.get(&path!("op")) {
+            Some(Value::String(op)) if op == TURN_RECORD => open = true,
+            Some(Value::String(op)) if op == TURNED_RECORD => {
+                open = false;
+                if i + 1 > n {
+                    return Ok(Some((before, Some(i + 1))));
+                }
+            }
+            _ => {}
+        }
+    }
+    // `n` at the end (or past it, refused elsewhere): inside a turn only
+    // when the last one never returned.
+    Ok(open.then_some((before, None)))
+}
+
 /// How many of a turn-driven Block's recorded operations come before the
 /// point a seek to `stamp` lands at (spec 16, *Seek to a unit*), read from
 /// its transcript `lines` alone — what places every other Block's horizon
@@ -1157,6 +1188,9 @@ pub(crate) enum BlockTranscript {
         /// consumed, to fast-forward its seeded sources by once its
         /// checkpoint's sources are in ([`Self::take_forward`]).
         forward: Option<(u64, u64)>,
+        /// A restored Block's replay: the checkpoint's cursor, and the
+        /// operations loaded past it ([`Self::position`]).
+        origin: Option<(u64, u64)>,
     },
     /// A seek that reached its horizon: the block runs live, the
     /// transcript inert.
@@ -1568,7 +1602,24 @@ impl BlockTranscript {
             usize::try_from(rest).unwrap_or(usize::MAX),
             Ordering::SeqCst,
         );
+        if let BlockTranscript::Replaying { origin, .. } = &mut loaded {
+            *origin = Some((cursor, rest));
+        }
         Ok(loaded)
+    }
+
+    /// A restored Block's place in its transcript: the checkpoint's cursor
+    /// plus the operations replayed since (what a checkpoint taken where
+    /// its replay handed off holds as `cursor`).
+    pub(crate) fn position(&self) -> Option<u64> {
+        match self {
+            BlockTranscript::Replaying {
+                origin: Some((cursor, loaded)),
+                left,
+                ..
+            } => Some(cursor + loaded.saturating_sub(left.load(Ordering::SeqCst) as u64)),
+            _ => None,
+        }
     }
 
     /// What a restored Block's replay to an operation horizon consumed,
@@ -1707,7 +1758,9 @@ fn next_boundary(entries: &VecDeque<Line>, horizon: u64) -> u64 {
         if cycle.is_empty() {
             continue;
         }
-        // A repeat line's operations, without expanding it.
+        // A repeat line's operations, without expanding it. (Only a
+        // freshly loaded transcript is rounded, so none is partly
+        // consumed.)
         for j in 0..count {
             if ops >= horizon && !open {
                 return ops;
@@ -1769,14 +1822,23 @@ fn truncate_prefix(entries: &mut VecDeque<Line>, horizon: u64) -> u64 {
             cut = i;
             break;
         }
-        let more = line.operations();
-        if let Line::Repeat { count, .. } = line {
-            *count = (*count).min(horizon - ops);
+        // A repeat line a skip left partly consumed stands for its
+        // operations from `at` on.
+        let take = line.operations().min(horizon - ops);
+        if let Line::Repeat { count, at, .. } = line {
+            *count = *at + take;
         }
-        ops += more.min(horizon - ops);
+        ops += take;
     }
     entries.truncate(cut);
     ops
+}
+
+/// How many of a repeat line's operations `at..count` its cycle entry `r`
+/// (of `period`) answers.
+fn answered(r: u64, period: u64, at: u64, count: u64) -> u64 {
+    let upto = |n: u64| n / period + u64::from(r < n % period);
+    upto(count) - upto(at)
 }
 
 /// What a prefix consumed and touched ([`BlockTranscript::preamble_profile`]).
@@ -1793,14 +1855,18 @@ fn profile_of(entries: &VecDeque<Line>, resumes: impl Fn(&Path) -> bool) -> Prea
         let operations = entries.iter().flat_map(|line| match line {
             Line::Op(index, entry) => vec![(*index, entry, 1)],
             Line::Repeat {
-                line, cycle, count, ..
+                line,
+                cycle,
+                count,
+                at,
+                ..
             } => {
+                // Only its operations from `at` on (a skip consumed the
+                // rest).
                 let period = cycle.len() as u64;
                 (0u64..)
                     .zip(cycle)
-                    .map(|(r, entry)| {
-                        (*line, entry, count / period + u64::from(r < count % period))
-                    })
+                    .map(|(r, entry)| (*line, entry, answered(r, period, *at, *count)))
                     .filter(|(_, _, times)| *times > 0)
                     .collect()
             }
@@ -1961,6 +2027,7 @@ impl BlockTranscript {
             compat,
             unit: None,
             forward: None,
+            origin: None,
         })
     }
 
@@ -2537,6 +2604,7 @@ mod tests {
             compat: None,
             unit: None,
             forward: None,
+            origin: None,
         };
         let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.
@@ -3382,6 +3450,164 @@ mod tests {
             let seek = BlockTranscript::seeking(log, None).await.unwrap();
             assert_eq!(seek.preamble_profile(|_| false).entropy_words, words);
         }
+    }
+
+    /// A found read of `at`, for the restore tests below.
+    fn found_read(at: &str) -> (Path, Result<Option<Record>, Error>) {
+        (
+            Path::parse(at).unwrap(),
+            Ok(Some(Record::parsed(Value::from(7)))),
+        )
+    }
+
+    /// Spec 16, *Restoring*: a restore's cursor inside a repeat line
+    /// leaves it partly consumed. An operation `until` then cuts at the
+    /// horizon counted from the cursor, wherever it falls, and the
+    /// fast-forward counts only the operations replayed.
+    #[tokio::test]
+    async fn an_operation_until_after_a_cursor_inside_a_repeat_line() {
+        let mut reads: Vec<_> = (0..20).map(|_| found_read("iso/random/int")).collect();
+        reads.push(found_read("iso/self/id"));
+        let (_, log) = record_reads(&reads).await;
+        assert!(read_log(&log).await.unwrap().iter().any(is_repeat_record));
+        for (until, words) in [(8u64, 2u64), (16, 10), (21, 14)] {
+            let mut replay = BlockTranscript::replaying_from(
+                log.clone(),
+                6,
+                Some(crate::checkpoint::Until::Operations(until)),
+                |_| false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(replay.remaining() as u64, until - 6, "until {until}");
+            assert_eq!(replay.take_forward(), Some((words, 0)), "until {until}");
+            for (at, _) in &reads[6..until as usize] {
+                assert!(!replay.handoff_ready(), "until {until}");
+                replay.replay_read(at).unwrap();
+            }
+            assert!(replay.handoff_ready(), "until {until}");
+            assert_eq!(replay.position(), Some(until));
+        }
+    }
+
+    /// Spec 16, *Restoring*: a stamp `until` after a cursor inside a
+    /// repeat line (of period 2, the cursor at an odd phase) lands inside
+    /// the line: the landing's profile counts what was replayed from the
+    /// cursor, in the line's phase.
+    #[tokio::test]
+    async fn a_stamp_until_lands_inside_a_repeat_line_after_a_cursor_in_it() {
+        let mut reads = Vec::new();
+        for _ in 0..10 {
+            reads.extend([found_read("iso/random/int"), found_read("iso/time/now")]);
+        }
+        reads.push(found_read("iso/self/id"));
+        let (_, log) = record_reads(&reads).await;
+        assert!(read_log(&log).await.unwrap().iter().any(is_repeat_record));
+        let mut replay = BlockTranscript::replaying_from(
+            log,
+            5,
+            Some(crate::checkpoint::Until::Stamp(1)),
+            |_| false,
+        )
+        .await
+        .unwrap();
+        // Operations 5..10: time, random, time, random, time.
+        for (at, _) in &reads[5..10] {
+            replay.replay_read(at).unwrap();
+        }
+        assert_eq!(replay.position(), Some(10));
+        let profile = replay.land(|_| false);
+        assert_eq!((profile.entropy_words, profile.clock_ticks), (2, 3));
+    }
+
+    /// Spec 16, *Restoring*: a restore's replay that writes to a wired
+    /// peer before its `until` is refused as a seek's is: an operation
+    /// horizon when the transcript loads, a stamp at its landing.
+    #[tokio::test]
+    async fn an_until_past_a_peer_write_is_refused() {
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        let mut transcript = BlockTranscript::recording(log.clone(), false);
+        let (at, answer) = found_read("iso/self/id");
+        transcript.record_read(&at, &answer).await.unwrap();
+        transcript
+            .record_write(
+                &path!("services/kv/x"),
+                digest(&Record::parsed(Value::from(1))),
+                None,
+                &Ok(path!("x")),
+            )
+            .await
+            .unwrap();
+        transcript.record_read(&at, &answer).await.unwrap();
+        transcript.tail().unwrap().finish().await.unwrap();
+        let until = |n| Some(crate::checkpoint::Until::Operations(n));
+        let refused = BlockTranscript::replaying_from(log.clone(), 0, until(2), |_| false)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            matches!(&refused, Error::Conflict { message } if message.contains("writes to 'services/kv/x'")),
+            "{refused}"
+        );
+        // Before the write, and through a resumable mount, it is sound.
+        BlockTranscript::replaying_from(log.clone(), 0, until(1), |_| false)
+            .await
+            .unwrap();
+        BlockTranscript::replaying_from(log.clone(), 0, until(3), |_| true)
+            .await
+            .unwrap();
+        let mut stamp = BlockTranscript::replaying_from(
+            log,
+            0,
+            Some(crate::checkpoint::Until::Stamp(1)),
+            |_| false,
+        )
+        .await
+        .unwrap();
+        stamp.replay_read(&at).unwrap();
+        stamp
+            .replay_write(
+                &path!("services/kv/x"),
+                digest(&Record::parsed(Value::from(1))),
+            )
+            .unwrap();
+        let landed = stamp.land(|_| false);
+        assert_eq!(
+            landed.peer_write.map(|(_, at)| at),
+            Some(path!("services/kv/x"))
+        );
+    }
+
+    /// Whether an operation count falls inside a recorded turn, and the
+    /// boundaries around it.
+    #[test]
+    fn turn_around_names_the_boundaries_of_a_turn() {
+        let op = |op: &str| {
+            Value::Map(std::collections::BTreeMap::from([(
+                "op".to_string(),
+                Value::from(op),
+            )]))
+        };
+        let read = Value::Map(std::collections::BTreeMap::from([
+            ("op".to_string(), Value::from("read")),
+            ("path".to_string(), Value::from("iso/self/id")),
+        ]));
+        // 0 turn, 1 read, 2 turned | 3 turn, 4 read (never returns)
+        let lines = [
+            op("turn"),
+            read.clone(),
+            op("turned"),
+            op("turn"),
+            read.clone(),
+        ];
+        assert_eq!(turn_around(&lines, 0).unwrap(), None);
+        assert_eq!(turn_around(&lines, 1).unwrap(), Some((0, Some(3))));
+        assert_eq!(turn_around(&lines, 2).unwrap(), Some((0, Some(3))));
+        assert_eq!(turn_around(&lines, 3).unwrap(), None);
+        assert_eq!(turn_around(&lines, 4).unwrap(), Some((3, None)));
+        assert_eq!(turn_around(&lines, 5).unwrap(), Some((3, None)));
+        // No turn lines: a boundary everywhere.
+        assert_eq!(turn_around(&[read.clone(), read], 1).unwrap(), None);
     }
 
     /// The encoder's decisions alone: a run starts on the third cycle, at

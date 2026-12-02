@@ -637,7 +637,9 @@ impl CoreWasmBlock {
         hold: &Held,
         refuse: Option<&str>,
     ) -> Result<()> {
-        if !namespace(store).land().await? {
+        // Landed with a split turn's remainder to run: inside that turn.
+        let split = matches!(status, Status::Running { remainder: Some(_) });
+        if !namespace(store).land(split).await? {
             return Ok(());
         }
         if let Some((holds, _)) = hold {
