@@ -458,8 +458,9 @@ fn the_stop_timeout_forces_the_stop() {
 /// its own instance in its first turn, and whose observation turns never
 /// end (a guest stuck serving a view).
 fn stuck_observer() -> String {
-    let fixture =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter.wat");
+    // The crate's own copy (see `cli.rs`'s `turn_counter`): the runtime's
+    // fixtures are not packaged with `fw`.
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/turn-counter.wat");
     let wat = std::fs::read_to_string(fixture).unwrap();
     let data = r#"(data (i32.const 1840) "services/peer/count")"#;
     let init = "  (func $init\n";
