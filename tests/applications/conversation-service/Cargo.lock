@@ -432,6 +432,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_norway",
+ "sha2",
  "structfs-core-store",
  "structfs-serde-store",
  "structfs-service",
@@ -439,7 +440,9 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "wasmparser 0.254.0",
  "wasmtime",
+ "wat",
 ]
 
 [[package]]

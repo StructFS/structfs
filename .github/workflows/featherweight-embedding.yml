@@ -24,7 +24,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: cargo fetch --locked
+      # check-release.sh ends with the browser host's Node tests.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '25.9.0'
+      # The workspace's and every standalone consumer's locked dependencies
+      # (their lockfiles resolve versions the workspace's does not), and the
+      # browser host's npm packages: the release check itself is offline.
+      - run: scripts/prepare-release.sh
       - run: scripts/check-release.sh
   browser-host:
     runs-on: ubuntu-latest
