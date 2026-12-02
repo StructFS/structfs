@@ -1309,6 +1309,11 @@ mod tests {
         use structfs_core_store::{Codec, Format};
         let fixtures =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures");
+        // The fixtures live in the workspace, beside the runtime crate; a
+        // packaged `featherweight` crate has none, and has nothing to check.
+        if !fixtures.join("checkpoint-net-recorded.json").exists() {
+            return;
+        }
         for name in ["checkpoint-net-recorded.json", "checkpoint-net-js.json"] {
             let bytes = std::fs::read(fixtures.join(name)).unwrap();
             let export = structfs_serde_store::MultiCodec::standard()

@@ -492,10 +492,11 @@ fn links_unsupported(error: &std::io::Error) -> bool {
     }
     #[cfg(unix)]
     {
-        matches!(
-            error.raw_os_error(),
-            Some(libc::EPERM | libc::ENOTSUP | libc::EOPNOTSUPP | libc::EXDEV)
-        )
+        // Not one pattern: ENOTSUP and EOPNOTSUPP are the same value on
+        // Linux, which makes one of them an unreachable pattern there.
+        error.raw_os_error().is_some_and(|code| {
+            [libc::EPERM, libc::ENOTSUP, libc::EOPNOTSUPP, libc::EXDEV].contains(&code)
+        })
     }
     #[cfg(not(unix))]
     {
