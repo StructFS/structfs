@@ -263,12 +263,17 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   --record`'s `observation.jsonl`) and confined (`permission_denied` but
   `iso/turn/*`, the Requests and observation-class host reads; memory
   pinned; ret records and `block_alloc` inside the manifest's
-  `observation_arena`); globals, arena and `woke` put back. Held: rolled
+  `observation_arena`); globals, the stamp slot, arena and `woke` put
+  back; the turn runs as its Block's (`hold::in_turn_of`). Held: rolled
   back from a base (`checkpoint::RollbackBase`; hint, arena, host writes;
-  verification checks the hint byte-exactly). Running: a live view (trap
-  or, verified, a write outside the arena fails the Block). Refused from a
-  Block. `fw restore DIR ID --observe [BLOCK=]PATH` reads a checkpoint
-  through a held fork
+  verification checks the hint byte-exactly; its pages deleted with it).
+  Running: a live view (trap or, verified, a write outside the arena fails
+  the Block). Refused from a Block, and for a non-checkpointable one.
+  Untaken Requests are offered again while turns make progress. An idle
+  wait an observation breaks keeps its instants (`Turns::idle_started`,
+  `live_after_instants`). A held instance shut down runs nothing: its
+  Blocks end at their gates (`Holds::ended_held`). `fw restore DIR ID
+  --observe [BLOCK=]PATH` reads a checkpoint through a held fork
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus
   `DetachedReader`/`DetachedWriter` (futures that don't borrow the store,
   for concurrent in-flight operations) and the erased `SharedReader`/

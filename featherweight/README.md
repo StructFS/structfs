@@ -140,8 +140,12 @@ checkpoint instead of running it (spec 16, *Inspecting the past*): the
 checkpoint is restored held, each `PATH` is read on `BLOCK`'s observation
 path (the public block by default) in an unrecorded observation turn that
 is rolled back, and one JSON line is printed per read — `{"path",
-"value"}`, `value` null when absent, or `{"path", "error"}` (exit code 1
-then). Nothing runs; the fork is released. `fw --record DIR` also writes
+"value"}`, `{"path", "present": false}` when absent, or `{"path",
+"error"}` (exit code 1 then). Nothing runs: the fork is shut down held,
+and a held instance shut down ends at its gates (with `--record`, its
+session log stays empty). An empty `PATH`, or `--checkpoints` beside
+`--observe`, is a usage error (exit 2); a stopping signal ends the reads
+at once, and `fw` dies of it. `fw --record DIR` also writes
 `DIR/observation.jsonl`, the observation log: what observation turns did,
 which no transcript or session log holds.
 

@@ -36,18 +36,37 @@ marks changes that need caller edits or change observable behaviour.
   under-reported (`conflict`); it needs a checkpointable Block. On a
   running instance it is a live view: a trap, or (verified) a write
   outside the arena, fails the Block. A Block is refused observation
-  (`permission_denied`); a run-driven, unstarted or ended one has no
-  observation turns (`conflict`). A Seeded idle wait an observation
-  breaks keeps counting from where it began. Measured in release
+  (`permission_denied`, the observation turn's own reads included); a
+  run-driven, unstarted, ended or non-checkpointable one is refused
+  (`conflict`), live views included. A Request a turn did not take is
+  offered again while turns make progress. An idle wait an observation
+  breaks keeps its instants (Seeded counts from where it began; Live
+  fixes `time/after` instants at the idle return), so a viewer never
+  delays a wake. The observation turn's `turn_stamp` is put back, and a
+  rollback base's pages are deleted with it. Measured in release
   (`observation_cost_at_one_gib`, ignored): in-place observation of a
-  held 1 GiB instance about 8 ms, a fork of a 1 GiB checkpoint ready to
-  observe in about 135 ms. The `turn-counter` fixture serves `count`,
+  held 1 GiB instance about 8–9 ms (5 pages rolled back per
+  observation), a fork of a 1 GiB checkpoint, grown from 2 pages, ready
+  to observe in about 180 ms. The `turn-counter` fixture serves `count`,
   `hash`, `pages` and `probe` from its arena, page 6.
+- featherweight-runtime (spec 16, *Holds*; holds are new in this
+  release): shutting down an instance that is held — a host's shutdown, `write <inst> null`, a
+  stopping signal to `fw` — runs nothing more. Its Blocks end where they
+  stand, at their gates, without an ordinary turn and without going live
+  (a held fork, a pausing seek, a stopped Block). Holds still end with
+  the instance (`paused` reads `false`); release a hold (`paused false`,
+  `turn {"resume": true}`) to let a held instance run.
+  `AssemblyInstance::shutdown` now ends the instance's holds as
+  `request_shutdown` does.
 - featherweight: `fw restore DIR ID --observe [BLOCK=]PATH` (repeatable)
   inspects a checkpoint instead of running it: restored held, each path
-  read on the Block's observation path, one JSON line printed per read,
-  the fork released. `fw --record DIR` also writes the observation log,
-  `DIR/observation.jsonl`.
+  read on the Block's observation path, one JSON line printed per read
+  (`{"path", "present": false}` when absent), the fork shut down held, so
+  nothing runs. A stopping signal ends the reads at once; an empty PATH,
+  or `--checkpoints` with it, is a usage error. `fw --record DIR` also
+  writes the observation log, `DIR/observation.jsonl`. An ignored
+  release benchmark, `a_cold_restore_of_one_gib`, measures a second `fw`
+  restoring a 1 GiB checkpoint from its directory (about 7.3 s).
 - featherweight-runtime: checkpoints (spec 16 stage 2b, *Checkpoints*).
   The management store serves `checkpoints`, `pages` and `blobs` beside
   `instances`: pages and blobs are content-addressed (`sha256_<hex>`),
