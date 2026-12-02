@@ -247,6 +247,11 @@ struct TurnState {
     /// resumes counting from then, so a viewer never stretches a Block's
     /// waits (a hold, which stops time, starts it afresh).
     idle_since: Option<(i64, tokio::time::Instant)>,
+    /// Under `Live`, the wall-clock instant each wake-set watch on
+    /// `iso/time/after/{ms}` is due, fixed at the first wait after the idle
+    /// return: a wait an observation turn broke resumes with the same
+    /// instants, so a viewer never delays the wake.
+    live_after: Option<Vec<Option<tokio::time::Instant>>>,
 }
 
 impl Turns {
@@ -259,6 +264,7 @@ impl Turns {
                 wake: None,
                 after_at: None,
                 idle_since: None,
+                live_after: None,
             }),
         }
     }
@@ -269,6 +275,21 @@ impl Turns {
         let mut state = self.lock();
         state.after_at = None;
         state.idle_since = None;
+        state.live_after = None;
+    }
+
+    /// Under `Live`, the wall-clock instants of the wake set's
+    /// `iso/time/after/{ms}` watches, fixing them with `fix` when they are
+    /// not yet.
+    pub(crate) fn live_after_instants(
+        &self,
+        fix: impl FnOnce() -> Vec<Option<tokio::time::Instant>>,
+    ) -> Vec<Option<tokio::time::Instant>> {
+        let mut state = self.lock();
+        if state.live_after.is_none() {
+            state.live_after = Some(fix());
+        }
+        state.live_after.clone().unwrap_or_default()
     }
 
     /// When the virtual-clock idle wait from virtual instant `start` began:
@@ -292,7 +313,9 @@ impl Turns {
     /// The idle wait ended (a wake, or a hold, which stops time): the next
     /// one counts afresh.
     pub(crate) fn idle_ended(&self) {
-        self.lock().idle_since = None;
+        let mut state = self.lock();
+        state.idle_since = None;
+        state.live_after = None;
     }
 
     /// The fixed instants of the wake set's time wakes, fixing them with
@@ -360,6 +383,7 @@ impl Turns {
         let mut state = self.lock();
         state.wake = wake;
         state.after_at = None;
+        state.live_after = None;
     }
 
     /// `iso/turn`: `{unit, wake?, woke}`.

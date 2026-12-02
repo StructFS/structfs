@@ -196,6 +196,9 @@ struct State {
     /// has stood still in all.
     stopped_since: Option<Instant>,
     stopped_for: Duration,
+    /// The instance was held when its shutdown was requested: its Blocks
+    /// end where they stand, at their gates, and run nothing more.
+    ended_held: bool,
 }
 
 impl State {
@@ -297,6 +300,7 @@ impl Holds {
                 accepted: BTreeSet::new(),
                 stopped_since: None,
                 stopped_for: Duration::ZERO,
+                ended_held: false,
             }),
             cells: Mutex::new(Vec::new()),
             gate: structfs_service::handles::Gate::new(),
@@ -470,12 +474,18 @@ impl Holds {
         self.lock().blocks.contains_key(key)
     }
 
-    /// A shutdown of the instance was requested: it releases every hold
-    /// (spec 16), and none is held again.
+    /// A shutdown of the instance was requested: holds end with the
+    /// instance (spec 16), and none is held again. An instance held when
+    /// it is shut down runs nothing more: its Blocks end where they stand
+    /// at their gates ([`Self::ended_held`]), never released into an
+    /// ordinary turn.
     pub(crate) fn shut_down(&self) {
         // Orders no Block will take any more are withdrawn: the capture
         // fails (`conflict`) rather than waiting on them.
         let withdrawn = self.change(|state| {
+            if !state.shutdown {
+                state.ended_held = state.held();
+            }
             state.shutdown = true;
             state.paused = Paused::Released;
             state.stops.clear();
@@ -484,6 +494,12 @@ impl Holds {
         });
         drop(withdrawn);
         self.stopping.cancel();
+    }
+
+    /// Whether the instance was held when it was shut down: a Block at its
+    /// gate ends there, running no turn and going live into nothing.
+    pub(crate) fn ended_held(&self) -> bool {
+        self.lock().ended_held
     }
 
     /// How long the instance has stood still (held and established) in all.
@@ -1196,11 +1212,14 @@ impl Holds {
         if cell.state() == crate::block::BlockState::Created {
             return refused("it has not started");
         }
+        // Live views included: what an observation turn did is put back by
+        // the means a checkpoint uses, and only a checkpointable module's
+        // state is all reachable (its unexported globals and tables are not).
+        self.observable(key)?;
         if !self.held() {
             // A live view (spec 16, *Live views*): at the next boundary.
             return cell.post_observation(path)?.answer().await;
         }
-        self.observable_in_place(key)?;
         self.change(|state| state.actions += 1);
         let _release = Release(self);
         let _serial = self.actions.lock().await;
@@ -1212,9 +1231,10 @@ impl Holds {
         }
     }
 
-    /// Why `key` cannot be observed in place, if it cannot: its observation
-    /// turn is rolled back by the means a checkpoint uses (spec 16).
-    fn observable_in_place(&self, key: &str) -> Result<(), Error> {
+    /// Why `key` cannot be observed, if it cannot: its observation turn is
+    /// put back by the means a checkpoint uses (spec 16), so a module that
+    /// is not checkpointable is refused, held or running.
+    fn observable(&self, key: &str) -> Result<(), Error> {
         let state = self.lock();
         match state
             .blocks
@@ -1222,7 +1242,7 @@ impl Holds {
             .and_then(|info| info.loaded.uncheckpointable.clone())
         {
             Some(reason) => Err(Error::conflict(format!(
-                "cannot observe block '{key}' in place: it is not checkpointable: {reason}"
+                "cannot observe block '{key}': it is not checkpointable: {reason}"
             ))),
             None => Ok(()),
         }

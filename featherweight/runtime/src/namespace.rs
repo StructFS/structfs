@@ -1626,7 +1626,14 @@ impl structfs_core_store::AsyncReader for Namespace {
         // recorded nowhere, replayed from nothing, witnessed by no one.
         let parts: Vec<&str> = from.iter().take(3).collect();
         if self.turns.is_some() && parts == ["iso", "turn", "woke"] {
-            return self.iso.read(&from.slice(1, from.len())).await;
+            let result = self.iso.read(&from.slice(1, from.len())).await;
+            // An observation turn's every operation is on the observation
+            // log, this one included.
+            if self.cell.observing() {
+                self.witness_observing("read", from, crate::session::read_outcome(&result))
+                    .await;
+            }
+            return result;
         }
         // An observation turn's operations are outside the run (spec 16).
         if self.cell.observing() {

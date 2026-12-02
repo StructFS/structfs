@@ -78,6 +78,55 @@ fn counter_heapalloc() -> String {
     wat.replace(arena, "    (if (i32.const 0)\n      (then")
 }
 
+/// The counter's last answer, for anything else it is asked.
+const OBSERVED_ELSE: &str = "    (drop (call $write (local.get $tok) (local.get $tn) (i32.const 1392) (i32.const 31)\n      (i32.const 393232))))";
+
+/// The counter with a two-page arena (pages 6 and 7) whose observation
+/// turns, once they have answered, write a byte of page 7 — a page of its
+/// arena that neither its hint nor the host's deliveries name, so only the
+/// runtime's arena restore puts it back — and which answers `leak` with
+/// that byte as the turn found it (review W2).
+fn counter_arena_writer() -> String {
+    let wat = counter_wat();
+    let arena = r#"\22observation_arena\22:{\22first\22:6,\22pages\22:1}"#;
+    let end = "        (br $scan)))\n    (i32.const 2))";
+    assert!(wat.contains(arena) && wat.contains(OBSERVED_ELSE));
+    assert_eq!(wat.matches(end).count(), 1);
+    wat.replace(arena, &arena.replace("pages\\22:1", "pages\\22:2"))
+        .replace(
+            end,
+            "        (br $scan)))\n    (i32.store8 (i32.const 458800) (i32.const 1))\n    \
+             (i32.const 2))",
+        )
+        .replace(
+            OBSERVED_ELSE,
+            &format!(
+                "    (if (i32.eq (local.get $c) (i32.const 108)) (then
+      (call $obs_send (local.get $tok) (local.get $tn)
+        (call $obs_num (i64.load8_u (i32.const 458800)) (call $obs_begin)))
+      (return)))
+{OBSERVED_ELSE}"
+            ),
+        )
+}
+
+/// The counter, also answering `report` in its observation turns: the
+/// byte its `written_pages` last reported at 2704 (review N1).
+fn counter_reporting() -> String {
+    let wat = counter_wat();
+    assert!(wat.contains(OBSERVED_ELSE));
+    wat.replace(
+        OBSERVED_ELSE,
+        &format!(
+            "    (if (i32.eq (local.get $c) (i32.const 114)) (then
+      (call $obs_send (local.get $tok) (local.get $tn)
+        (call $obs_num (i64.load8_u (i32.const 2704)) (call $obs_begin)))
+      (return)))
+{OBSERVED_ELSE}"
+        ),
+    )
+}
+
 fn config() -> RuntimeConfig {
     RuntimeConfig::new(tokio::runtime::Handle::current())
 }
@@ -2282,6 +2331,12 @@ async fn observation_in_place_rolls_back() {
             observe(&mut mgmt, inst, "held/c", "count").await.unwrap(),
             Some(Value::Integer(3007))
         );
+        // And the step's own writes survive that observation (its base is
+        // the step's boundary, not the one before).
+        assert_eq!(
+            observe(&mut mgmt, inst, "held/c", "pages").await.unwrap(),
+            Some(counters_at(3007))
+        );
         release(&mut mgmt, inst).await;
     }
 
@@ -2504,7 +2559,16 @@ async fn references_never_have_effects() {
         get(&mut mgmt, &format!("{observe_at}/count")).await,
         Some(Value::Integer(3000))
     );
-    assert!(!read_log(&observations).await.unwrap().is_empty());
+    let witnessed = read_log(&observations).await.unwrap();
+    // Every operation of the turn, its read of `iso/turn/woke` included.
+    for path in ["iso/turn/woke", "iso/server/observe/pending"] {
+        assert!(
+            witnessed
+                .iter()
+                .any(|entry| field(entry, "path") == Some(Value::from(path))),
+            "{path}: {witnessed:?}"
+        );
+    }
     assert_eq!(ops_of(&transcripts, "held/c").await, recorded);
     release(&mut mgmt, inst).await;
 }
@@ -2674,16 +2738,296 @@ async fn viewers_leave_recordings_and_replays_alone() {
     release(&mut mgmt, inst).await;
 }
 
-/// A turn-driven guest with 1 GiB of memory (spec 16, *Acceptance
-/// Criteria*, the cost gate). Its first turn writes every page (each one
-/// distinct) and stops; every later turn writes 16 pages and stops. It
-/// tracks the pages it writes (`written_pages`, page 0 and its arena
-/// always reported), and in a zero-budget turn — it is given no other —
+// === Observation: the review round ===
+
+/// The counter spawned as `held/c` with `args`, through a fresh runtime and
+/// management store (`verify`ing), transcripts recorded.
+async fn counter_instance(
+    wat: &str,
+    args: &[&str],
+    verify: bool,
+) -> (
+    Runtime,
+    ManagementStore,
+    tempfile::TempDir,
+    Transcripts,
+    u64,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider)),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_verification(verify);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", wat, args, none())],
+        &[],
+        &[],
+    )
+    .await;
+    (runtime, mgmt, dir, transcripts, inst)
+}
+
+/// The turn lines `key`'s transcript holds.
+async fn turn_lines(transcripts: &Transcripts, key: &str) -> usize {
+    ops_of(transcripts, key)
+        .await
+        .iter()
+        .filter(|line| field(line, "op") == Some(Value::from("turn")))
+        .count()
+}
+
+/// Review W2: a page of the arena that only the arena restore covers (the
+/// hint does not name it, no delivery lands in it) is put back after an
+/// observation turn — held, from the base, and running, from the copy taken
+/// before the turn: the next observation finds it as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arena_page_is_put_back_held_and_live() {
+    for (args, status) in [
+        (&["100000", "600000", "3000"][..], "stopped"),
+        (&["1000000000"][..], "running"),
+    ] {
+        let (_runtime, mut mgmt, _dir, _, inst) =
+            counter_instance(&counter_arena_writer(), args, false).await;
+        turn_when(&mut mgmt, inst, "held/c", status_is(status)).await;
+        for _ in 0..2 {
+            assert_eq!(
+                observe(&mut mgmt, inst, "held/c", "leak").await.unwrap(),
+                Some(Value::Integer(0)),
+                "{status}: the arena kept an observation turn's write"
+            );
+        }
+        release(&mut mgmt, inst).await;
+    }
+}
+
+/// Review S1: an observation turn that moves `turn_stamp` (rolled back as
+/// a global) leaves the stamp a checkpoint at the same boundary holds.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_leaves_the_stamp_alone() {
+    let wat = counter_wat();
+    assert!(wat.contains(OBSERVE_LOCALS));
+    let wat = wat.replace(
+        OBSERVE_LOCALS,
+        &format!("{OBSERVE_LOCALS}\n    (global.set $ticks (i64.const 999999))"),
+    );
+    let (_runtime, mut mgmt, _dir, _, inst) =
+        counter_instance(&wat, &["100000", "600000", "3000"], false).await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    observe(&mut mgmt, inst, "held/c", "count").await.unwrap();
+    let after = checkpoint(&mut mgmt, inst).await.unwrap();
+    let stamp = |entry: &Value| field(entry, "stamp");
+    assert_eq!(
+        stamp(&entry(&mut mgmt, before, "held/c").await),
+        Some(Value::Unsigned(3000))
+    );
+    assert_eq!(
+        stamp(&entry(&mut mgmt, after, "held/c").await),
+        Some(Value::Unsigned(3000))
+    );
+    release(&mut mgmt, inst).await;
+}
+
+/// Review S2: a debugger loop of steps and observations leaves no pages
+/// behind: each rollback base's pages go with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollback_bases_leave_no_pages_behind() {
+    let (_runtime, mut mgmt, _dir, _, inst) =
+        counter_instance(&counter_wat(), &["100000", "600000", "3000"], false).await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let step = block_at(inst, "held/c", "step");
+    let mut counts = Vec::new();
+    for _ in 0..6 {
+        put(&mut mgmt, &step, serde_json::json!({"budget": 7}))
+            .await
+            .unwrap();
+        observe(&mut mgmt, inst, "held/c", "count").await.unwrap();
+        counts.push(names(&mut mgmt, "pages").await.len());
+    }
+    // The last base goes when the Block next runs.
+    put(&mut mgmt, &step, serde_json::json!({"budget": 7}))
+        .await
+        .unwrap();
+    assert!(counts.iter().all(|n| *n <= 6), "{counts:?}");
+    assert!(names(&mut mgmt, "pages").await.is_empty());
+    release(&mut mgmt, inst).await;
+}
+
+/// Review S3: an observation turn's read of its own Block's observation
+/// path (a management store wired with its meta lens declares it class
+/// `observation`) is refused at once: it never waits on itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_turn_cannot_observe_itself() {
+    let me = format!(
+        "services/manage/instances/outstanding/0/blocks/{}/observe/count",
+        PathComponent::encode("held/c")
+    );
+    let wat = counter_wat();
+    assert!(wat.contains(OBSERVE_LOCALS));
+    let wat = wat
+        .replace(
+            "(memory (export \"memory\") 8)",
+            &format!("(memory (export \"memory\") 8)\n  (data (i32.const 60000) \"{me}\")"),
+        )
+        .replace(
+            OBSERVE_LOCALS,
+            &format!(
+                "{OBSERVE_LOCALS}\n    (drop (call $read (i32.const 60000) (i32.const {}) \
+                 (i32.const 393264)))",
+                me.len()
+            ),
+        );
+    let dir = tempfile::tempdir().unwrap();
+    let observations = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+    let runtime = runtime_with(
+        config().with_observation_log(observations.clone()),
+        ScriptedStdio::interactive(),
+    );
+    let mgmt = runtime.management_store(dir.path());
+    let mut mgmt = mgmt.clone().with_imports(HashMap::from([(
+        "manage".to_string(),
+        mgmt.host_store().with_meta_lens(),
+    )]));
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &["100000", "600000", "3000"], none())],
+        &["c:/services/manage -> $manage"],
+        &["manage"],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    assert_eq!(
+        observe(&mut mgmt, inst, "held/c", "count").await.unwrap(),
+        Some(Value::Integer(3000))
+    );
+    let log = read_log(&observations).await.unwrap();
+    assert!(
+        log.iter().any(
+            |entry| field(entry, "path") == Some(Value::String(me.clone()))
+                && field(entry, "outcome") == Some(Value::from("failed:permission_denied"))
+        ),
+        "{log:?}"
+    );
+    release(&mut mgmt, inst).await;
+}
+
+/// Review S6: a module that is not checkpointable (here, an unexported
+/// mutable global) is never observed, a live view included: what an
+/// observation turn did could not all be put back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_module_that_is_not_checkpointable_is_never_observed() {
+    let wat = counter_wat().replace(
+        "(memory (export \"memory\") 8)",
+        "(memory (export \"memory\") 8)\n  (global $hidden (mut i32) (i32.const 0))",
+    );
+    let (_runtime, mut mgmt, _dir, _, inst) = counter_instance(&wat, &["1000000000"], false).await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("running")).await;
+    let refused = observe(&mut mgmt, inst, "held/c", "count")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::Conflict { message } if message.contains("not checkpointable")),
+        "{refused}"
+    );
+    release(&mut mgmt, inst).await;
+}
+
+/// Review N1: a capture calls into the guest (its `written_pages` rewrites
+/// the tracking report), so an observation after it takes a fresh base:
+/// the report it reads is the capture's, and stays so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_capture_drops_the_rollback_base() {
+    let (_runtime, mut mgmt, _dir, _, inst) =
+        counter_instance(&counter_reporting(), &["100000", "600000", "3000"], false).await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "step"),
+        serde_json::json!({"budget": 7}),
+    )
+    .await
+    .unwrap();
+    // The base's own call reported the step's pages besides 0 and 6.
+    let first = observe(&mut mgmt, inst, "held/c", "report").await.unwrap();
+    assert_ne!(first, Some(Value::Integer(65)), "{first:?}");
+    checkpoint(&mut mgmt, inst).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            observe(&mut mgmt, inst, "held/c", "report").await.unwrap(),
+            Some(Value::Integer(65))
+        );
+    }
+    release(&mut mgmt, inst).await;
+}
+
+/// Review F1 (spec 16, *Holds*): shutting down a held instance runs
+/// nothing — its Blocks end at their gates. A held fork released (`write
+/// <inst> null`) runs no turn, and neither does a held instance the
+/// runtime shuts down.
+#[tokio::test(flavor = "multi_thread")]
+async fn shutting_down_a_held_instance_runs_nothing() {
+    let (runtime, mut mgmt, _dir, transcripts, inst) =
+        counter_instance(&counter_wat(), &["100000", "600000", "3000"], false).await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let fork = restore(&mut mgmt, id, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        observe(&mut mgmt, fork, "held/c#2", "count").await.unwrap(),
+        Some(Value::Integer(3000))
+    );
+    release(&mut mgmt, fork).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(turn_lines(&transcripts, "held/c#2").await, 0);
+
+    // The original, held by its stop and paused, shut down by the runtime.
+    put(
+        &mut mgmt,
+        &format!("instances/outstanding/{inst}/paused"),
+        serde_json::json!(true),
+    )
+    .await
+    .unwrap();
+    let before = turn_lines(&transcripts, "held/c").await;
+    let instance = mgmt
+        .instance(&at(&format!("instances/outstanding/{inst}")))
+        .unwrap();
+    instance.shutdown(Duration::from_secs(5)).await;
+    assert_eq!(turn_lines(&transcripts, "held/c").await, before);
+    // Its holds ended with it.
+    assert_eq!(
+        get(&mut mgmt, &format!("instances/outstanding/{inst}/paused")).await,
+        Some(Value::Bool(false))
+    );
+    assert_eq!(
+        instance.public_cell().state(),
+        featherweight_runtime::BlockState::Stopped
+    );
+    release(&mut mgmt, inst).await;
+    drop(runtime);
+}
+
+/// A turn-driven guest grown to 1 GiB of memory (spec 16, *Acceptance
+/// Criteria*, the cost gate). Its first turn grows its memory from 2 pages,
+/// writes every page (each one distinct) and stops; every later turn
+/// writes 16 pages and stops. It tracks the pages it writes
+/// (`written_pages`, page 0 and its arena always reported), and in a
+/// zero-budget turn — it is given no other — writes three pages and
 /// answers every observation Request `7` from its arena, page 1.
 const GIB_GUEST: &str = r#"(module
   (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
   (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
-  (memory (export "memory") 16384)
+  (memory (export "memory") 2 16384)
   (global $n (export "n") (mut i32) (i32.const 0))
   (global $arena (export "arena") (mut i32) (i32.const 0))
   (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22turns\22},\22memory\22:{\22max\22:1073741824},\22observation_arena\22:{\22first\22:1,\22pages\22:1}}")
@@ -2714,6 +3058,14 @@ const GIB_GUEST: &str = r#"(module
     (i32.const 16384))
   (func $observe
     (local $p i32) (local $end i32) (local $tok i32) (local $tn i32)
+    ;; A few pages written besides its arena (held, they are rolled back):
+    ;; the gate's "the observation turn writes a few pages".
+    (local.set $p (i32.const 200))
+    (loop $few
+      (i32.store (i32.mul (local.get $p) (i32.const 65536)) (i32.const -1))
+      (call $mark (local.get $p))
+      (local.set $p (i32.add (local.get $p) (i32.const 1)))
+      (br_if $few (i32.lt_u (local.get $p) (i32.const 203))))
     (global.set $arena (i32.const 66560))
     (if (call $read (i32.const 1200) (i32.const 26) (i32.const 65536)) (then (return)))
     (local.set $p (i32.load (i32.const 65536)))
@@ -2742,6 +3094,8 @@ const GIB_GUEST: &str = r#"(module
     (if (i64.eqz (local.get $budget)) (then (call $observe) (return (i32.const 1))))
     (if (i32.eqz (global.get $n))
       (then
+        ;; Grown to 1 GiB, as a real image grows (a fork grows too).
+        (drop (memory.grow (i32.const 16382)))
         ;; Every page from 2 on: distinct, and written.
         (memory.fill (i32.const 131072) (i32.const 90) (i32.const 1073610752))
         (local.set $page (i32.const 2))
@@ -2821,14 +3175,33 @@ async fn observation_cost_at_one_gib() {
     assert_eq!(seen, Some(Value::Integer(7)));
     let best = in_place.iter().min().unwrap();
     let worst = in_place.iter().max().unwrap();
+    let observations = in_place.len() as u64 + 1;
+    let rolled_back = mgmt
+        .instance(&at(&format!("instances/outstanding/{inst}")))
+        .and_then(|instance| instance.cell("c"))
+        .map(|cell| cell.usage().counters["observation_pages_rolled_back"].value)
+        .unwrap();
+    // Resident memory now: the original, the fork and the page store.
+    let resident = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .ok()
+        .and_then(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .map_or("unknown".to_string(), |kib| format!("{} MiB", kib / 1024));
     println!(
         "in-place observation of a held 1 GiB instance, 16 pages written since its last \
          capture: best {best:?}, worst {worst:?} (target < 50 ms); at the same boundary \
-         again: {reused:?}"
+         again: {reused:?}; {:.1} pages rolled back per observation",
+        rolled_back as f64 / observations as f64
     );
     println!(
-        "fork of a 1 GiB checkpoint: restored {restored:?}, ready to observe {ready:?} \
-         (target < 2 s)"
+        "fork of a 1 GiB checkpoint (grown from 2 pages): restored {restored:?}, ready to \
+         observe {ready:?} (target < 2 s); resident memory {resident}"
     );
     release(&mut mgmt, fork).await;
     release(&mut mgmt, inst).await;

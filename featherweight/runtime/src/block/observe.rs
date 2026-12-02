@@ -10,10 +10,13 @@
 //! observation turn nothing is delivered: a read answers absent, and a
 //! response to a token the Block was not given is acknowledged and dropped.
 //!
-//! Each Request is offered in one observation turn. One the turn did not
-//! take, or took and did not answer, fails `deadline_exceeded` when the
-//! turn ends: nothing could answer it later (the turn's memory is rolled
-//! back, or its arena restored), so it is never redelivered.
+//! A Request taken and not answered by the turn that took it fails
+//! `deadline_exceeded` when that turn ends: nothing could answer it later
+//! (the turn's memory is rolled back, or its arena restored), so it is
+//! never redelivered. One a turn did not take is offered again, in another
+//! observation turn, as long as each turn takes or answers something; it
+//! fails `deadline_exceeded` after a turn that took nothing, so a Block
+//! that never takes one costs one turn.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -210,6 +213,10 @@ impl BlockCell {
         observations.observing = false;
         let offered = std::mem::take(&mut observations.offered);
         let mut taken = std::mem::take(&mut observations.taken);
+        // A turn that took (or answered) something made progress: what it
+        // did not take is offered again, in another observation turn at
+        // the same boundary. One that took nothing never will.
+        let progress = !taken.is_empty() || !observations.answered.is_empty();
         for (token, response) in std::mem::take(&mut observations.answered) {
             match failed {
                 Some(_) => {
@@ -227,6 +234,9 @@ impl BlockCell {
                 Error::deadline_exceeded("the block took the observation and did not answer it")
             });
             observations.fail(token, error);
+        }
+        if progress && failed.is_none() {
+            return;
         }
         for token in offered {
             if observations.replies.contains_key(&token) {
@@ -319,6 +329,36 @@ mod tests {
             Err(Error::DeadlineExceeded { .. })
         ));
         assert!(!cell.observations_pending());
+    }
+
+    /// Review S4: a Block that takes one Request per observation turn
+    /// (`iso/server/observe`) serves every pending one, a turn each; a
+    /// Request is failed for being untaken only after a turn took nothing.
+    #[tokio::test]
+    async fn untaken_requests_are_offered_again_while_turns_make_progress() {
+        let cell = Arc::new(BlockCell::new("c", FailurePolicy::FailFast));
+        let first = cell.post_observation(path!("a")).unwrap();
+        let second = cell.post_observation(path!("b")).unwrap();
+        for answer in [1, 2] {
+            cell.begin_observing();
+            let request = cell.take_observation().unwrap();
+            let token = match request.get(&path!("respond_to")) {
+                Some(Value::String(to)) => to.rsplit('/').next().unwrap().parse().unwrap(),
+                other => panic!("{other:?}"),
+            };
+            cell.respond_observation(token, ok(answer));
+            cell.end_observing(None);
+        }
+        assert_eq!(first.answer().await.unwrap(), Some(Value::Integer(1)));
+        assert_eq!(second.answer().await.unwrap(), Some(Value::Integer(2)));
+        // A turn that takes nothing ends the offers.
+        let third = cell.post_observation(path!("c")).unwrap();
+        cell.begin_observing();
+        cell.end_observing(None);
+        assert!(matches!(
+            third.answer().await,
+            Err(Error::DeadlineExceeded { .. })
+        ));
     }
 
     #[tokio::test]

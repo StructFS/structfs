@@ -113,6 +113,9 @@ impl AssemblyInstance {
             let escalate_at = start + deadline.saturating_duration_since(start) / 2;
             let cells = self.all_cells();
             let spawned = self.spawned_children();
+            // Holds end with the instance (spec 16): one held now runs
+            // nothing more, its Blocks ending at their gates.
+            self.holds.shut_down();
             for cell in &cells {
                 cell.request_shutdown(ShutdownMode::Graceful);
             }

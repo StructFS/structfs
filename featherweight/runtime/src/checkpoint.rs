@@ -105,6 +105,8 @@ pub(crate) struct CaptureJob {
     archive: Arc<Archive>,
     guard: Mutex<Option<Provisional>>,
     committed: Mutex<Option<bool>>,
+    /// The pages it put in the page store that were not there before.
+    stored: Mutex<Vec<String>>,
 }
 
 impl CaptureJob {
@@ -113,6 +115,7 @@ impl CaptureJob {
             archive: archive.clone(),
             guard: Mutex::new(Some(Provisional::new(archive))),
             committed: Mutex::new(None),
+            stored: Mutex::default(),
         })
     }
 
@@ -234,6 +237,8 @@ pub(crate) struct Tracker {
     /// The rollback base of in-place observations at this boundary (spec
     /// 16): reused by every observation until the Block runs again.
     pub(crate) base: Option<RollbackBase>,
+    /// The pages in-place observations have rolled back, in all.
+    pub(crate) rolled_back: u64,
 }
 
 impl Tracker {
@@ -294,13 +299,18 @@ impl RollbackBase {
         archive: &Arc<Archive>,
     ) -> Result<Self, Error> {
         let job = CaptureJob::new(archive);
-        capture_pages(data, tracker, hint, host, &job)?;
-        let image = tracker
-            .staged
-            .as_ref()
-            .map(|(_, image)| image.clone())
-            .unwrap_or_default();
-        Ok(Self { job, image })
+        // A capture staged and not yet known to have committed stays
+        // staged: the base commits nothing, and must not settle it (which
+        // would forget its image while its commit is still on the way).
+        let staged = tracker.staged.take();
+        let taken = capture_pages(data, tracker, hint, host, &job);
+        let image = tracker.staged.take().map(|(_, image)| image);
+        tracker.staged = staged;
+        taken?;
+        Ok(Self {
+            job,
+            image: image.unwrap_or_default(),
+        })
     }
 
     /// Page `page`'s bytes in the base; `None` for a zero page.
@@ -374,6 +384,28 @@ impl RollbackBase {
             }
         }
         Ok(())
+    }
+}
+
+/// A base goes with its pages: its provisional references are released,
+/// and every page it put in the page store that nothing else names now (no
+/// checkpoint, no capture or import in progress) is deleted, so a debugger
+/// loop of steps and observations never fills the store (spec 16).
+impl Drop for RollbackBase {
+    fn drop(&mut self) {
+        drop(
+            self.job
+                .guard
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take(),
+        );
+        let stored =
+            std::mem::take(&mut *self.job.stored.lock().unwrap_or_else(|e| e.into_inner()));
+        for name in stored {
+            // Refused (`conflict`) for a page something names: it stays.
+            let _ = self.job.archive().delete(Kind::Page, &name);
+        }
     }
 }
 
@@ -474,6 +506,10 @@ pub(crate) fn capture_pages(
                     job.archive().put_hashed_page(name.clone(), content, guard)
                 })?? {
                     counts.stored += 1;
+                    job.stored
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(name.clone());
                 }
                 name
             }
@@ -997,6 +1033,48 @@ mod tests {
         assert_eq!(counts.hashed, 16);
         assert_eq!(counts.stored, 16);
         assert_eq!(page_count(&value), size as usize);
+    }
+
+    /// Review N2: a rollback base taken while a capture's commit is still
+    /// on its way leaves that capture staged, so the next capture after it
+    /// commits is incremental from it, not from scratch.
+    #[test]
+    fn a_base_leaves_a_pending_capture_staged() {
+        let archive = Archive::new();
+        let mut tracker = Tracker::default();
+        let size = 64;
+        let data = memory(&(0..size).map(|p| (p, 1)).collect::<Vec<_>>(), size);
+        let first = CaptureJob::new(&archive);
+        capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &first,
+        )
+        .unwrap();
+        // An observation's base, before the capture has committed.
+        let base = RollbackBase::take(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::new()),
+            BTreeSet::new(),
+            &archive,
+        )
+        .unwrap();
+        drop(base);
+        let id = archive.reserve(None).unwrap();
+        first.commit(id, committable(&archive)).unwrap();
+        let second = CaptureJob::new(&archive);
+        let (_, counts) = capture_pages(
+            &data,
+            &mut tracker,
+            Some(BTreeSet::from([3])),
+            BTreeSet::new(),
+            &second,
+        )
+        .unwrap();
+        assert_eq!(counts.hashed, 1, "the committed capture was forgotten");
     }
 
     #[test]

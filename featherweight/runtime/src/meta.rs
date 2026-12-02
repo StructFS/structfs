@@ -503,7 +503,8 @@ impl MetaLens {
     /// The descriptor of `at`, pinned or read live, **changing nothing**:
     /// nothing is pinned, cached or noted for the transcript. What an
     /// observation turn decides by (spec 16), so a viewer never changes
-    /// what a recording pins. Replaying, only pins answer.
+    /// what a recording pins. It reads live in every mode, replay included,
+    /// as observation turns are served live in every mode.
     pub(crate) async fn peek(&self, at: &Path) -> Option<Descriptor> {
         let route = self.wiring.lens_route(at)?;
         if !route.lensed() {
@@ -513,9 +514,6 @@ impl MetaLens {
             Some(Described::Found { descriptor, .. }) => return Some(descriptor),
             Some(_) => return None,
             None => {}
-        }
-        if self.state().mode == Mode::Replaying {
-            return None;
         }
         let client = route.client(&self.ctx).with_context(self.context.clone());
         let found = client.read(&path!("meta").join(&route.rest)).await.ok()??;

@@ -2019,6 +2019,29 @@ impl IsoSurface {
                 *wait = None;
             }
         }
+        // Under `Live` an `iso/time/after/{ms}` watch is due at the wall
+        // instant `ms` past the first wait after the idle return, fixed
+        // then: a wait an observation turn broke resumes with it, so a
+        // viewer never delays the wake (spec 16).
+        if start.is_none() {
+            let now = tokio::time::Instant::now();
+            let instants = turns.live_after_instants(|| {
+                watches
+                    .iter()
+                    .map(|(at, _)| match self.watch_target(at) {
+                        Ok(WatchTarget::After(ms)) => {
+                            Some(now + std::time::Duration::from_millis(ms))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            });
+            for (wait, at) in waits.iter_mut().zip(instants) {
+                if let Some(at) = at {
+                    *wait = Some(Box::pin(tokio::time::sleep_until(at)));
+                }
+            }
+        }
         // The earliest virtual time wake (deadline or `time/after`).
         let earliest = start.and(afters.iter().flatten().copied().chain(deadline).min());
         // An input already ready wakes the Block at once, advancing nothing.

@@ -145,6 +145,14 @@ fn unit_refused(target: u64, now: u64) -> RuntimeError {
     )))
 }
 
+/// The end of a Block whose instance was shut down while held: it stops at
+/// its gate, where it stood.
+fn ended_held() -> RuntimeError {
+    RuntimeError::Store(StoreError::cancelled(
+        "the instance was shut down while held: the block ends at its gate",
+    ))
+}
+
 /// A seek to a unit of a Block that exports no `turn_stamp`.
 fn unexported(target: u64) -> RuntimeError {
     RuntimeError::Store(StoreError::conflict(format!(
@@ -638,6 +646,10 @@ impl CoreWasmBlock {
                 refuse,
             )
             .await?;
+            // Shut down while held: no hand-off, no turn.
+            if holds.ended_held() {
+                return Err(ended_held());
+            }
         }
         namespace(store).finish_landing().await;
         Ok(())
@@ -735,6 +747,19 @@ impl CoreWasmBlock {
             }
         };
         loop {
+            // An instance shut down while held runs nothing more: its
+            // Blocks end here, at their gates, never released into an
+            // ordinary turn (nor gone live).
+            if holds.ended_held() || (cell.shutdown_requested() && holds.held()) {
+                return Err(ended_held());
+            }
+            // Time stands still while held: an idle wait begins afresh at
+            // the release, however it was broken (spec 16).
+            if holds.held() {
+                if let Some(turns) = namespace(store).turns() {
+                    turns.idle_ended();
+                }
+            }
             if cell.observations_pending() {
                 return Ok(Gate::Observe);
             }
@@ -840,14 +865,17 @@ impl CoreWasmBlock {
             refuse(StoreError::conflict("the block exports no memory"));
             return Ok(());
         };
+        // What the turn did is put back by the means a checkpoint uses, held
+        // or running: a module whose state is not all reachable (an
+        // unexported mutable global, a table) cannot be observed.
+        if let Err(reason) = &self.checkpointable {
+            refuse(StoreError::conflict(format!(
+                "cannot observe: the block is not checkpointable: {reason}"
+            )));
+            return Ok(());
+        }
         if held {
             // In place: rolled back by the means a checkpoint uses.
-            if let Err(reason) = &self.checkpointable {
-                refuse(StoreError::conflict(format!(
-                    "cannot observe in place: the block is not checkpointable: {reason}"
-                )));
-                return Ok(());
-            }
             let Some(archive) = &archive else {
                 refuse(StoreError::conflict(
                     "cannot observe in place: the instance has no page store",
@@ -869,6 +897,10 @@ impl CoreWasmBlock {
         let saved_arena = memory.data(&*store).get(arena.clone()).map(<[u8]>::to_vec);
         let saved_globals = crate::checkpoint::saved_globals(store, guest.instance);
         let saved_woke = turns.woke();
+        // The stamp the imports keep: a checkpoint's `stamp` comes from it,
+        // so it is put back with the globals.
+        let slot = namespace(store).stamp_slot();
+        let saved_stamp = slot.get();
         // Live verification: every page outside the arena, before.
         let before = (!held && verify).then(|| outside_arena(memory.data(&*store), &arena));
         cell.begin_observing();
@@ -882,9 +914,17 @@ impl CoreWasmBlock {
             store.data_mut().imports.refueled(remaining, fuel);
         }
         turns.begin(turn::woke("observe"));
-        let called = guest.turn.call_async(&mut *store, 0).await;
+        let call = guest.turn.call_async(&mut *store, 0);
+        // Its operations know their caller, as an ordinary turn's do: a
+        // read it makes of an observation path is refused (no turn waits on
+        // an observation, of itself least of all).
+        let called = match hold {
+            Some((holds, key)) => hold::in_turn_of(holds.clone(), key.clone(), call).await,
+            None => call.await,
+        };
         turns.end();
         turns.set_woke(saved_woke);
+        slot.set(saved_stamp);
         store.data_mut().limits.pin_memory(false);
         let observing = store.data_mut().imports.observing.take();
         // A trap fails the Requests (`other`, carrying its message).
@@ -1080,6 +1120,14 @@ impl CoreWasmBlock {
         let restored = base.restore(memory.data_mut(&mut *store), &pages);
         tracker.base = Some(base);
         restored?;
+        // Pages rolled back, in all: a driver counter (spec 16's cost gate
+        // measures it).
+        tracker.rolled_back += pages.len() as u64;
+        let _ = namespace(store).block_cell().usage.counter(
+            "observation_pages_rolled_back",
+            "pages",
+            tracker.rolled_back,
+        );
         match under {
             Some(page) => Err(StoreError::conflict(format!(
                 "written_pages under-reported page {page}"
@@ -1142,13 +1190,13 @@ impl CoreWasmBlock {
             .host_written
             .replace(Default::default())
             .unwrap_or_default();
-        let (pages, _) = crate::checkpoint::capture_pages(
-            memory.data(&*store),
-            tracker,
-            hint,
-            host,
-            &order.job,
-        )?;
+        let pages =
+            crate::checkpoint::capture_pages(memory.data(&*store), tracker, hint, host, &order.job);
+        // The capture called into the guest (`written_pages` rewrote its
+        // tracking): an observation's base no longer describes it. Dropped
+        // after the capture selected its pages, so those it shares stay.
+        tracker.base = None;
+        let (pages, _) = pages?;
         let globals = crate::checkpoint::capture_globals(store, instance)?;
         let captured = namespace(store).capture().await?;
         let turns = namespace(store).turns();
