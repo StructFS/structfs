@@ -60,14 +60,12 @@ fn counter_nohint() -> String {
 
 /// The counter, but its hint never reports page 2 (which every tick
 /// writes): an under-reporting hint verification catches (spec 16 test 8).
+/// The counter always reports page 0 and page 6, its observation arena.
 fn counter_underreporting() -> String {
     let wat = counter_wat();
-    let report = "(i32.or (i32.load8_u (i32.const 2700)) (i32.const 1))";
+    let report = "(i32.or (i32.load8_u (i32.const 2700)) (i32.const 65))";
     assert!(wat.contains(report));
-    wat.replace(
-        report,
-        "(i32.and (i32.or (i32.load8_u (i32.const 2700)) (i32.const 1)) (i32.const 0xfb))",
-    )
+    wat.replace(report, &format!("(i32.and {report} (i32.const 0xfb))"))
 }
 
 /// A guest whose data segment fills page 1, which its first turn zeroes,

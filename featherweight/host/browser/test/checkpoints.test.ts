@@ -222,7 +222,8 @@ test("a module's shape: its mutable globals, and what makes it not checkpointabl
   assert.equal(shape.reason, undefined);
   assert.deepEqual(
     shape.globals.map((g) => `${g.name}:${g.type}`).sort(),
-    ["__stack_pointer:i32", "turn_stamp:i64"],
+    // `arena`: the bump pointer of its observation arena (spec 16).
+    ["__stack_pointer:i32", "arena:i32", "turn_stamp:i64"],
   );
   // `turn-stopper` keeps its turn count in a global it does not export.
   const stopper = moduleShape(new Uint8Array(await fixture("turn-stopper.wasm")));
