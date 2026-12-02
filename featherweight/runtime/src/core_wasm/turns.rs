@@ -744,33 +744,14 @@ impl CoreWasmBlock {
             if std::mem::take(needs_grant) {
                 namespace(store).end_grant().await;
             }
-            loop {
-                // An observation turn ends an idle wait without waking the
-                // Block (spec 16); it idles again after. A runnable Block
-                // whose boundary served its batch runs first, and so does
-                // an idle one whose wake is due.
-                if cell.observations_pending() {
-                    if !observed {
-                        return Ok(Gate::Observe);
-                    }
-                    if let Status::Idle(None) = status {
-                        match namespace(store).idle_due() {
-                            Some(woke) => *status = Status::Idle(Some(Self::idle(woke?))),
-                            None => return Ok(Gate::Observe),
-                        }
-                    }
-                }
-                let Status::Idle(None) = status else {
-                    return Ok(Gate::Run);
-                };
-                let c = cell.clone();
-                let woke = namespace(store)
-                    .idle_wait_or_held(Arc::new(move || c.observations_pending()))
-                    .await?;
-                if let Some(woke) = woke {
-                    *status = Status::Idle(Some(Self::idle(woke)));
-                }
-            }
+            // Without instance holds there is no management store, so
+            // nothing posts an observation (only `Holds::observe` does):
+            // the Block runs, or idles until its wake set fires.
+            let Status::Idle(None) = status else {
+                return Ok(Gate::Run);
+            };
+            *status = Status::Idle(Some(Self::idle(namespace(store).idle_wait().await?)));
+            return Ok(Gate::Run);
         };
         loop {
             // An instance shut down while held runs nothing more: its

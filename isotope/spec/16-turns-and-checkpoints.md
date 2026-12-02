@@ -1662,7 +1662,9 @@ resumed after the observation turn with the same instants, so a viewer
 never delays a wake. Under `Seeded` the wall-clock wait counts from where
 it began; under `Live` a wake set's `iso/time/after/{ms}` watches are due
 at wall instants fixed by the first wait after the idle return (a
-deadline is an instant either way). A hold, which stops time, starts the
+deadline is an instant either way). A deadline already past when the
+wait begins answers it at once, under `Live` as under `Seeded`, so a
+guest that keeps re-arming a past deadline turns at full speed. A hold, which stops time, starts the
 wait afresh at its release, however the wait was broken. Under
 `Simulation` the Block is granted the observation turn without a draw.
 

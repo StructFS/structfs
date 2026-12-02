@@ -1396,6 +1396,96 @@ mod tests {
             .unwrap();
     }
 
+    /// Review R3-N1 (spec 16, *One batch per boundary*): an idle boundary
+    /// whose wake fell due while it served its batch runs the Block before
+    /// it serves a Request posted during that batch. The `turn-counter`
+    /// idles with a 300 ms Live deadline; its observation turn spins far
+    /// longer, so the deadline is past when the batch ends. The second
+    /// Request, posted while the first's turn runs, then sees the count of
+    /// a later turn. Served before the due wake (no `Namespace::idle_due`),
+    /// or with the wake not seen as due on its first poll (the Live
+    /// past-deadline answer in `IsoStore::idle_wait`), it reads the same
+    /// count as the first.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_idle_wake_due_after_a_batch_runs_before_the_next_one() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/turn-counter.wat");
+        let wat = std::fs::read_to_string(fixture).unwrap();
+        let slow = "(func $observe (result i32)\n    (local $p i32) (local $end i32) (local $path i32) (local $pn i32) (local $tok i32)";
+        assert!(wat.contains(slow));
+        let wat = wat.replace(
+            slow,
+            &format!(
+                "{slow}\n    (block $spun (loop $spin (br_if $spun (i32.ge_u (local.get $p) \
+                 (i32.const 1500000000))) (local.set $p (i32.add (local.get $p) (i32.const 1))) \
+                 (br $spin)))\n    (local.set $p (i32.const 0))"
+            ),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("c.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+        // An interactive console: its `iso/console/ready` watch stays
+        // quiet, so only the deadline ends the counter's idle waits.
+        let stdio = crate::ScriptedStdio::interactive();
+        let runtime = crate::Runtime::new(
+            crate::RuntimeConfig::new(tokio::runtime::Handle::current()).with_stdio_provider(
+                Arc::new(move |_: &str| Some(Arc::new(stdio.clone()) as Arc<dyn crate::Stdio>)),
+            ),
+        );
+        let mut mgmt = runtime.management_store(dir.path());
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "one",
+            "blocks": {"c": {"artifact": "c.wasm", "args": ["1000000000", "300"]}},
+            "public": "c",
+        }))
+        .unwrap();
+        put(&mut mgmt, "instances", def).await.unwrap();
+        let block = format!("instances/outstanding/0/blocks/{}", block_name("one/c"));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        // A fresh idle: one seen at a stamp after the first idle seen, so
+        // its 300 ms wait has only just begun.
+        let mut first_idle = None;
+        loop {
+            let turn = get(&mut mgmt, &format!("{block}/turn")).await.unwrap();
+            if turn.get(&path!("status")) == Some(&Value::from("idle")) {
+                let stamp = turn.get(&path!("stamp")).cloned();
+                match &first_idle {
+                    None => first_idle = Some(stamp),
+                    Some(seen) if *seen != stamp => break,
+                    Some(_) => {}
+                }
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never idle");
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        let observe = |mgmt: &ManagementStore| {
+            let (mut mgmt, at) = (mgmt.clone(), format!("{block}/observe/count"));
+            tokio::spawn(async move { get(&mut mgmt, &at).await })
+        };
+        let first = observe(&mgmt);
+        // The first Request's batch is being served.
+        let handle = crate::spawn::handle_of(&mgmt.inner.instances, &path!("outstanding/0"))
+            .expect("the handle");
+        let cell = handle.instance().public_cell().0;
+        while !cell.observing() {
+            assert!(tokio::time::Instant::now() < deadline, "never observed");
+            tokio::task::yield_now().await;
+        }
+        let second = observe(&mgmt);
+        let count = |answer: Option<Value>| match answer {
+            Some(Value::Integer(n)) => n,
+            other => panic!("not a count: {other:?}"),
+        };
+        let first = count(first.await.unwrap());
+        let second = count(second.await.unwrap());
+        assert!(
+            second > first,
+            "served before the due wake: {first} then {second}"
+        );
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn every_template_describes_itself_and_matches_its_paths() {
         let meta = read_meta(&path!("")).unwrap();

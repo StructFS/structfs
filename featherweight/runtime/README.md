@@ -162,7 +162,9 @@ its manifest must then declare `turn.unit` (and a manifest that declares
 `invalid_argument` at preparation). The runtime calls `turn` in a loop,
 each budget the manifest's `turn.quantum` (default 1,000,000): `0`
 continues, `1` waits on the wake set the block wrote to `iso/turn/wake`
-(watches, a deadline, and always its mailbox and a shutdown request), `2`
+(watches, a deadline, and always its mailbox and a shutdown request; a
+deadline already past answers at once, under `Live` as under `Seeded`, so
+a guest that keeps re-arming one turns at full speed), `2`
 ends the run, and `3` holds the block until a shutdown releases it. Inside
 a turn no declared-blocking read waits: `/iso` waits answer absent, a host
 store's blocking path is polled once (its descriptor's `expired` says what
