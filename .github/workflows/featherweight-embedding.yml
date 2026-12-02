@@ -30,13 +30,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # The tests run the wasm guests (kv.wasm, kernel.wasm) that
+      # browser_host_test.sh builds, offline, before it typechecks and tests.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - run: cargo fetch --locked
       - uses: actions/setup-node@v4
         with:
           node-version: '25.9.0'
       - run: npm ci
         working-directory: featherweight/host/browser
-      - run: npm run check && npm test
-        working-directory: featherweight/host/browser
+      - run: scripts/browser_host_test.sh
   specification-site:
     runs-on: ubuntu-latest
     steps:
