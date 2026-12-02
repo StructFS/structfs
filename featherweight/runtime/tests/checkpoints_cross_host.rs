@@ -383,13 +383,50 @@ fn counter_netprobe() -> String {
     wat.replace(peer, r#"(data (i32.const 1840) "services/net/policy")"#)
 }
 
-/// `turn-counter-strayret`: its `probe`'s read of `iso/random/int` puts
-/// its ret record outside the arena (at 4096, in page 0).
+/// `turn-counter-strayret`: its `probe`'s read of `iso/random/int` and its
+/// write to `iso/console/tx` put their ret records outside the arena (at
+/// 4096 and 4104, in page 0).
 fn counter_strayret() -> String {
     let wat = counter_wat();
-    let ret = "(i32.const 1096) (i32.const 14) (i32.const 393248)";
-    assert_eq!(wat.matches(ret).count(), 1);
-    wat.replace(ret, "(i32.const 1096) (i32.const 14) (i32.const 4096)")
+    let read = "(i32.const 1096) (i32.const 14) (i32.const 393248)";
+    let write = "(i32.const 393240)";
+    assert_eq!(wat.matches(read).count(), 1);
+    assert_eq!(wat.matches(write).count(), 1);
+    wat.replace(read, "(i32.const 1096) (i32.const 14) (i32.const 4096)")
+        .replace(write, "(i32.const 4104)")
+}
+
+/// `turn-observe-one`: stops in its first ordinary turn; each observation
+/// turn takes one Request (`iso/server/observe`, through its arena, page
+/// 1) and answers none, so a batch of several spans several turns.
+fn observe_one() -> String {
+    let manifest = r#"{"turn":{"unit":"steps"},"observation_arena":{"first":1,"pages":1}}"#;
+    format!(
+        r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $bump (export "bump") (mut i32) (i32.const 65544))
+  (data (i32.const 1024) "{}")
+  (data (i32.const 1200) "iso/server/observe")
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (i32.add (local.get $len) (i32.const 8))))
+    (local.get $p))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {}))
+    (i32.const 0))
+  (func (export "turn") (param $budget i64) (result i32)
+    (if (i64.eqz (local.get $budget)) (then
+      (global.set $bump (i32.const 65544))
+      (drop (call $read (i32.const 1200) (i32.const 18) (i32.const 65536)))
+      (return (i32.const 1))))
+    (i32.const 3)))
+"#,
+        manifest.replace('"', "\\22"),
+        manifest.len()
+    )
 }
 
 /// `turn-net-waiter`: its first turn listens on port 80 and waits on
@@ -532,6 +569,7 @@ fn guests() -> Vec<(&'static str, String)> {
         ("turn-counter-grower.wasm", counter_grower()),
         ("turn-counter-netprobe.wasm", counter_netprobe()),
         ("turn-counter-strayret.wasm", counter_strayret()),
+        ("turn-observe-one.wasm", observe_one()),
         ("turn-after-sleeper.wasm", after_sleeper()),
         ("turn-sleeper-twice.wasm", sleeper_twice()),
         ("turn-net.wasm", net()),

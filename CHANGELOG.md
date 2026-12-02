@@ -49,7 +49,8 @@ marks changes that need caller edits or change observable behaviour.
   refused here; now only a state no mount takes is. A `providers` entry is
   fw's `$net` envelope, `{profile: "structfs.network", state}` (anything
   else is `invalid_argument`), so a checkpoint fw writes restores here and
-  the reverse. An instance's host port is claimed when its listener binds
+  the reverse (fw's own `$net` view imports both hosts' fixture state and
+  exports it unchanged: `the_cross_host_network_checkpoints_are_fws_shape`). An instance's host port is claimed when its listener binds
   (`view(…, {claimAtBind: true})`): a fork granted the port its live
   original holds runs, and its listener reads `lost`, as natively. View
   ids are bounded (`resource_limit` before anything opens, as natively),

@@ -354,6 +354,13 @@ export class Instance {
   /// anyway (idle with no wake due, or held).
   private observed = false;
   private idle: IdleWait | undefined;
+  /// How many idle waits the instance has begun: one per idle return,
+  /// plus one each time a hold made a wait begin afresh. An observation
+  /// served while idle resumes the wait, never begins another.
+  idleWaitsBegun = 0;
+  /// How many batches of observations were served while the Block idled
+  /// with no wake due (its wait resumed after each).
+  idleBatchesServed = 0;
   private wakeUp: (() => void) | undefined;
   /// Signalled while the drive loop was not waiting: its next wait ends at
   /// once (no wakeup is lost). Belt and braces today: every path back to a
@@ -764,13 +771,17 @@ export class Instance {
           continue;
         }
         if (gate === "wait") {
-          this.idle ??= this.built.iso.beginIdle();
+          if (this.idle === undefined) {
+            this.idle = this.built.iso.beginIdle();
+            this.idleWaitsBegun += 1;
+          }
           const woke = this.idle.poll();
           if (woke === undefined) {
             // Idle with no wake due: observations are served as they come,
             // without waking it — its wait resumes with the same instants,
             // so a viewer never delays a wake.
             if (this.observations.hasPending()) {
+              this.idleBatchesServed += 1;
               await this.observeBatch();
               continue;
             }

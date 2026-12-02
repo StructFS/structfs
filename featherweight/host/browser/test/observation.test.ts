@@ -664,6 +664,35 @@ test("a held shutdown while a base is hashed serves the batch no live view", asy
   assert.equal(ended, undefined);
 });
 
+test("a held shutdown between a batch's turns serves the rest of the batch no live view", async () => {
+  // `turn-observe-one` takes one Request per observation turn, so a batch
+  // of two spans two turns. The instance is shut down during the first
+  // (from the observation log's witness of the turn's own take): the
+  // second must not run, as a live view of a Block ended at its gate.
+  let shut: (() => void) | undefined;
+  const mgmt = store({
+    observationLog: () => {
+      const once = shut;
+      shut = undefined;
+      once?.();
+    },
+  });
+  const inst = await spawn(mgmt, "turn-observe-one.wasm", []);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  shut = () => void release(mgmt, inst);
+  const instance = mgmt.instance(inst);
+  assert.ok(instance !== undefined);
+  // Both in one batch: the first through the store (an action of its own,
+  // as a held observation is), the second posted beside it.
+  const first = observe(mgmt, inst, "held/c", "a");
+  const second = instance.observations.post("b", "held/c");
+  // The first was taken in place and left unanswered.
+  assert.equal((await refusal(first)).code, status.DEADLINE_EXCEEDED);
+  const refused = await refusal(second);
+  assert.equal(refused.code, status.CONFLICT, refused.message);
+  assert.match(refused.message, /shut down while held/);
+});
+
 test("the pin is let go: an ordinary turn after an observation grows memory", async () => {
   const mgmt = store();
   const inst = await spawn(mgmt, "turn-counter-grower.wasm", HELD);
@@ -676,31 +705,32 @@ test("the pin is let go: an ordinary turn after an observation grows memory", as
 });
 
 test("a viewer never delays a time wake: an idle wait it breaks is resumed", async () => {
-  const run = async (viewed: boolean): Promise<number> => {
-    const mgmt = store();
-    const started = performance.now();
-    const inst = await spawn(mgmt, "turn-after-sleeper.wasm", []);
-    let done = false;
-    const viewer = (async () => {
-      while (viewed && !done) {
-        // Faster than every 100 ms: a restarted wait would never end.
-        await mgmt.read(blockAt(inst, "held/c", "observe/count")).catch(() => undefined);
-        await sleep(5);
-      }
-    })();
-    const ended = await Promise.race([
-      mgmt.read(`instances/outstanding/${inst}/wait`),
-      sleep(5000).then(() => "starved"),
-    ]);
-    done = true;
-    await viewer;
-    assert.deepEqual(ended, { name: "c", state: "stopped", code: 0 }, `viewed ${viewed}`);
-    await release(mgmt, inst);
-    return performance.now() - started;
-  };
-  const unviewed = await run(false);
-  const viewed = await run(true);
-  assert.ok(viewed < unviewed * 3 + 500, `viewed ${viewed} ms, unviewed ${unviewed} ms`);
+  // The sleeper idles three times, on `iso/time/after/100` alone. A viewer
+  // pulls throughout; every observation turn it gets breaks an idle wait,
+  // which must resume, not begin again — so exactly three waits begin,
+  // however the pulls fall (a restarted wait also never ends while the
+  // viewer pulls faster than 100 ms).
+  const mgmt = store();
+  const inst = await spawn(mgmt, "turn-after-sleeper.wasm", []);
+  const instance = mgmt.instance(inst);
+  assert.ok(instance !== undefined);
+  let done = false;
+  const viewer = (async () => {
+    while (!done) {
+      await mgmt.read(blockAt(inst, "held/c", "observe/count")).catch(() => undefined);
+      await sleep(5);
+    }
+  })();
+  const ended = await Promise.race([
+    mgmt.read(`instances/outstanding/${inst}/wait`),
+    sleep(20_000).then(() => "starved"),
+  ]);
+  done = true;
+  await viewer;
+  assert.deepEqual(ended, { name: "c", state: "stopped", code: 0 });
+  assert.equal(instance.idleWaitsBegun, 3);
+  assert.ok(instance.idleBatchesServed > 0, "no observation was served while it idled");
+  await release(mgmt, inst);
 });
 
 test("observation turns read only observation-class host paths: a peer's, the network's", async () => {
@@ -759,9 +789,10 @@ test("a live view puts the running Block's globals back", async () => {
   await release(mgmt, inst);
 });
 
-test("an observation turn's ret record outside the arena is refused before the read", async () => {
-  // Verified, a running Block whose observation turn wrote outside its
-  // arena fails: the refused read wrote nothing.
+test("an observation turn's ret record outside the arena is refused before the read or write", async () => {
+  // `turn-counter-strayret` puts its probe's read and write ret records
+  // outside the arena. Verified, a running Block whose observation turn
+  // wrote outside its arena fails: the refused imports wrote nothing.
   const mgmt = store({ verify: true });
   const inst = await spawn(mgmt, "turn-counter-strayret.wasm", ["1000000000"]);
   await turnWhen(mgmt, inst, "held/c", statusIs("running"));

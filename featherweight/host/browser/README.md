@@ -687,6 +687,23 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   `Number.MAX_SAFE_INTEGER` and then refused (`resource_limit`, before
   anything opens); an imported `next` past that is `invalid_argument`
   here, where natively it may reach `i64::MAX`.
+- **Endpoint names**: an instance's Block is on the switch under its
+  transcript key, spelled one to one (`net-grant.ts` `endpointName`):
+  lowercase ASCII letters and digits stay as they are, and every other
+  byte of the key's UTF-8 — `/`, `#`, `-`, `_`, uppercase, anything
+  non-ASCII — becomes `_` and two lowercase hex digits. So:
+
+  | Transcript key | Endpoint name |
+  |---|---|
+  | `held/c` | `held_2fc` |
+  | `held/c#2` | `held_2fc_232` |
+  | `held/c-2` | `held_2fc_2d2` |
+  | `Web/api` | `_57eb_2fapi` |
+
+  It is the name a peer dials to reach the Block, and the host part of
+  `PageConnection.local` (`held_2fc_232:80`). No two keys share a name,
+  even compared case-blind, and a key (always `<assembly>/<block>`) never
+  spells an address or `localhost`.
 - **Failures**: a step whose turn traps fails the Block, as any turn that
   traps does: the instance reads `failed`, and holds and checkpoints are
   refused (`conflict`).

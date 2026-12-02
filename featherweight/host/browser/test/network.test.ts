@@ -121,7 +121,15 @@ test("an instance's endpoint name is its key's, one to one", () => {
   // Each a name the switch takes, distinct even compared case-blind.
   const network = new BrowserNetwork();
   for (const name of names) network.view(name);
-  assert.equal(endpointName("held/c#2"), "held_2fc_232");
+  // README's table, *Endpoint names*.
+  for (const [key, name] of [
+    ["held/c", "held_2fc"],
+    ["held/c#2", "held_2fc_232"],
+    ["held/c-2", "held_2fc_2d2"],
+    ["Web/api", "_57eb_2fapi"],
+  ]) {
+    assert.equal(endpointName(key as string), name);
+  }
 });
 
 test("a refused link or reserved name leaves the block's name free", () => {
