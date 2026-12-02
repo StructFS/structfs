@@ -80,8 +80,13 @@ export interface InstanceOptions {
   key: string;
   /// The fully resolved definition a checkpoint holds.
   definition: Record<string, unknown>;
-  /// The module's bytes and its blob's name.
+  /// The module's bytes, its blob's name, and the module compiled from
+  /// them (compiled once per artifact; manage.ts caches it).
   artifact: Uint8Array;
+  artifactName: string;
+  module: WebAssembly.Module;
+  /// The module's shape (wasm-module.ts), read once per artifact.
+  shape: ModuleShape;
   args?: string[];
   env?: Record<string, string>;
   /// Host stores wired into the Block's namespace (its imports).
@@ -114,6 +119,16 @@ interface Action {
   fail(error: unknown): void;
 }
 
+/// A step's turn failed (it trapped): the Block fails with `error`.
+class TurnFailed extends Error {
+  readonly error: unknown;
+
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error));
+    this.error = error;
+  }
+}
+
 /// What a capture asks of the instance (manage.ts mints the checkpoint).
 export interface CaptureRequest {
   archive: Archive;
@@ -137,11 +152,69 @@ function answerOf(op: string, path: string, response: unknown): StoreValue | und
   return map["present"] === false ? undefined : (map["value"] as StoreValue);
 }
 
-/// Wait for the next macrotask: the instance yields between turns.
-const nextTask = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+/// How the instance yields between turns: never through `setTimeout`,
+/// which a browser clamps to 4 ms once nested (so a Block of 1 ms turns
+/// would run a fifth of the time). `scheduler.postTask` where the host has
+/// it, then `setImmediate` (Node), then a `MessageChannel` message.
+export type YieldKind = "postTask" | "setImmediate" | "message";
 
-/// The longest an idle instance sleeps before polling its wake set again
-/// (a console or routed target has no other way to reach it here).
+interface PostTaskScheduler {
+  postTask(callback: () => void): Promise<unknown>;
+}
+
+/// The mechanism this host yields through.
+export function yieldKind(): YieldKind {
+  const scheduler = (globalThis as { scheduler?: Partial<PostTaskScheduler> }).scheduler;
+  if (typeof scheduler?.postTask === "function") return "postTask";
+  if (typeof (globalThis as { setImmediate?: unknown }).setImmediate === "function") return "setImmediate";
+  return "message";
+}
+
+/// The channel `message` yields use, made on first use.
+let channel: { post(): Promise<void> } | undefined;
+
+function messageChannel(): { post(): Promise<void> } {
+  const ports = new MessageChannel();
+  const waiting: (() => void)[] = [];
+  (ports.port1 as unknown as { onmessage: () => void }).onmessage = () => {
+    waiting.shift()?.();
+    if (waiting.length === 0) {
+      // Closed once nothing waits: an open port would keep a host (Node)
+      // alive for good.
+      ports.port1.close();
+      channel = undefined;
+    }
+  };
+  return {
+    post: () =>
+      new Promise((resolve) => {
+        waiting.push(resolve);
+        ports.port2.postMessage(null);
+      }),
+  };
+}
+
+/// Yield to the host's other tasks once, through `kind`.
+export function yieldVia(kind: YieldKind): Promise<void> {
+  switch (kind) {
+    case "postTask":
+      return (globalThis as unknown as { scheduler: PostTaskScheduler }).scheduler.postTask(() => {}).then(() => {});
+    case "setImmediate":
+      return new Promise((resolve) => (globalThis as unknown as { setImmediate(f: () => void): void }).setImmediate(resolve));
+    case "message":
+      channel ??= messageChannel();
+      return channel.post();
+  }
+}
+
+/// Wait for the next task: the instance yields between turns.
+export const nextTask = (): Promise<void> => yieldVia(yieldKind());
+
+/// How often an idle instance polls a wake set that can become ready
+/// without a wakeup it sees: a console's input or a granted store's watch,
+/// whose nudges reach a worker's mailbox channel, not an instance driven
+/// on the page's thread. Every other wake — a Request, a hold, a step, a
+/// shutdown, a deadline, a timer — wakes it exactly.
 const IDLE_POLL_MS = 20;
 
 export class Instance {
@@ -151,8 +224,12 @@ export class Instance {
   readonly key: string;
   readonly definition: Record<string, unknown>;
   readonly artifact: Uint8Array;
+  readonly artifactName: string;
   readonly determinism: Determinism;
   readonly shape: ModuleShape;
+  /// The linear memory the manifest declares at most (`memory.max`,
+  /// bytes), if it declares one.
+  readonly memoryMax: number | undefined;
   readonly spec: TurnSpec;
   readonly replayKey: string | undefined;
   private readonly guest: Guest;
@@ -201,13 +278,17 @@ export class Instance {
     this.key = options.key;
     this.definition = options.definition;
     this.artifact = options.artifact;
+    this.artifactName = options.artifactName;
     this.determinism = options.determinism;
-    this.shape = moduleShape(options.artifact);
+    this.shape = options.shape;
     this.guest = guest;
     this.built = built;
     this.spec = spec;
     this.turns = turns;
-    this.replayKey = manifestReplayKey(guest.manifest());
+    const manifest = guest.manifest();
+    this.replayKey = manifestReplayKey(manifest);
+    const max = (manifest.memory as { max?: unknown } | undefined)?.max;
+    this.memoryMax = typeof max === "number" ? max : undefined;
     this.unaccepted = new Set(options.unaccepted ?? []);
     this.accepted = new Set(options.accepted ?? []);
     if (options.held === true) this.paused = "taken";
@@ -237,7 +318,7 @@ export class Instance {
       read: (path) => (target as HostStore).read(path),
       write: (path, value) => (target as HostStore).write(path, value),
     };
-    const guest = await instantiate(options.artifact as Uint8Array<ArrayBuffer>, forward);
+    const guest = await instantiate(options.module, forward);
     const manifest = guest.manifest();
     const spec = turnDeclaration(manifest, guest.exportsTurn);
     if (spec === undefined) {
@@ -373,6 +454,12 @@ export class Instance {
           try {
             await action.run();
           } catch (error) {
+            if (error instanceof TurnFailed) {
+              // A step's turn trapped: the Block has failed, as any turn
+              // that traps fails it.
+              action.fail(error.error);
+              throw error.error;
+            }
             action.fail(error);
           } finally {
             this.acting -= 1;
@@ -415,7 +502,8 @@ export class Instance {
           const woke = this.idle.poll();
           if (woke === undefined) {
             const ms = this.idle.waitMs();
-            await this.changed(Math.min(ms ?? IDLE_POLL_MS, IDLE_POLL_MS));
+            const poll = this.idle.polled() ? IDLE_POLL_MS : undefined;
+            await this.changed(ms === undefined ? poll : Math.min(ms, poll ?? ms));
             continue;
           }
           this.idle = undefined;
@@ -558,6 +646,7 @@ export class Instance {
 
   /// Why the instance cannot be held, if it cannot.
   private holdable(): void {
+    if (this.state === "failed") throw conflict(`the instance cannot be held: block '${this.key}' failed`);
     if (this.shutDown) throw conflict("the instance cannot be held: it is shutting down");
   }
 
@@ -663,7 +752,7 @@ export class Instance {
           run: async () => {
             this.stepPending = false;
             this.steppable();
-            this.runTurn(budget);
+            this.stepTurn(budget);
           },
           fail: (error) => {
             this.stepPending = false;
@@ -677,12 +766,23 @@ export class Instance {
       this.act({
         run: async () => {
           this.steppable();
-          this.runTurn(budget);
+          this.stepTurn(budget);
           resolve();
         },
         fail: reject,
       });
     });
+  }
+
+  /// A step's turn: one that traps fails the Block (`TurnFailed`, which
+  /// the drive loop turns into the instance's failure), whereas a step
+  /// refused before its turn only fails the step.
+  private stepTurn(budget: bigint): void {
+    try {
+      this.runTurn(budget);
+    } catch (error) {
+      throw new TurnFailed(error);
+    }
   }
 
   private steppable(): void {

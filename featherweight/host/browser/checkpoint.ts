@@ -15,6 +15,7 @@ import {
   itemLink,
   itemOf,
   integerOf,
+  isZero,
   nameOf,
   notFound,
   PAGE_SIZE,
@@ -156,7 +157,8 @@ export interface PageCounts {
   stored: number;
 }
 
-const zero = (bytes: Uint8Array): boolean => bytes.every((b) => b === 0);
+/// How many pages a capture hashes at once.
+const HASH_BATCH = 64;
 
 /// Capture `data` as pages (spec 16, *Incremental capture and the trusted
 /// hint*). `hint` is what `written_pages` reported now (`undefined`
@@ -184,14 +186,33 @@ export async function capturePages(
     last === undefined || !(hinted && !tracker.dirty.has(page) && page < last.size);
   const counts: PageCounts = { hashed: 0, stored: 0 };
   const pages = new Map<number, string>();
-  const bytes = (page: number): Uint8Array => data.subarray(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+  // Each page hashed is copied first, and stored as that copy: nothing the
+  // memory does while a hash is awaited reaches the store. Hashes are
+  // taken in batches.
+  const copy = (page: number): Uint8Array => data.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+  const copies = new Map<number, Uint8Array>();
+  const hashedNames = new Map<number, string | undefined>();
+  const wanted: number[] = [];
+  for (let page = 0; page < size; page += 1) if (hashes(page)) wanted.push(page);
+  for (let at = 0; at < wanted.length; at += HASH_BATCH) {
+    await Promise.all(
+      wanted.slice(at, at + HASH_BATCH).map(async (page) => {
+        const content = copy(page);
+        if (isZero(content)) {
+          hashedNames.set(page, undefined);
+          return;
+        }
+        copies.set(page, content);
+        hashedNames.set(page, await nameOf(content));
+      }),
+    );
+  }
   for (let page = 0; page < size; page += 1) {
     const previous = last?.pages.get(page);
     let name: string | undefined;
     if (hashes(page)) {
       counts.hashed += 1;
-      const content = bytes(page);
-      name = zero(content) ? undefined : await nameOf(content);
+      name = hashedNames.get(page);
       // Verification: a page the hint said was unchanged must be.
       if (!changed(page) && name !== previous) {
         throw new StoreError(status.CONFLICT, `written_pages under-reported page ${page}`, { kind: "conflict" });
@@ -204,10 +225,11 @@ export async function capturePages(
     if (!reused) {
       // New, or a reused page someone deleted since: hashed and stored
       // again, under the name its bytes have now.
-      const content = bytes(page);
-      if (!hashes(page)) {
+      let content = copies.get(page);
+      if (content === undefined) {
+        content = copy(page);
         counts.hashed += 1;
-        if (zero(content)) continue;
+        if (isZero(content)) continue;
         name = await nameOf(content);
       }
       if (job.archive.insert("pages", name, content, job.guard)) counts.stored += 1;
@@ -229,8 +251,17 @@ const bits = new DataView(new ArrayBuffer(8));
 
 /// A global's value, type-tagged so it is exact (`f32`/`f64` as IEEE bits).
 /// A v128 global cannot be read from JavaScript, and a reference cannot be
-/// captured at all: either refuses the capture.
+/// captured at all: either refuses the capture. So does a float global that
+/// reads NaN: JavaScript reads every NaN as the canonical one, so its
+/// payload would be captured wrong.
 function globalValue(name: string, type: ExportedGlobal["type"], value: unknown): Record<string, unknown> {
+  if ((type === "f32" || type === "f64") && Number.isNaN(value)) {
+    throw new StoreError(
+      status.CONFLICT,
+      `cannot checkpoint: the mutable global '${name}' is a NaN, whose payload this host cannot read`,
+      { kind: "conflict" },
+    );
+  }
   switch (type) {
     case "i32":
       return { i32: Number(value) | 0 };

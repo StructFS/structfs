@@ -37,6 +37,10 @@ declare namespace WebAssembly {
     bytes: BufferSource,
     imports?: Imports,
   ): Promise<{ instance: Instance; module: Module }>;
+  function instantiate(module: Module, imports?: Imports): Promise<Instance>;
+  function compile(bytes: BufferSource): Promise<Module>;
+  /// A compiled module (`instanceof`).
+  const Module: { prototype: Module; new (bytes: BufferSource): Module };
 }
 
 /// The worker-scope messaging surface (browser workers only; in Node

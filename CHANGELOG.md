@@ -31,7 +31,15 @@ marks changes that need caller edits or change observable behaviour.
   18, 21, 22 and 29 are ported (`test/checkpoints.test.ts`). The turn
   driver is also exposed a turn at a time (`TurnDriver`), the idle wait
   as a poll (`IsoStore.beginIdle`), and class records mark sinks
-  `readable: false`, as natively.
+  `readable: false`, as natively. A held instance's timers and timed
+  watches run on its own clock, which stands still while held; a step
+  whose turn traps fails the Block; checkpointability is decided from
+  decoded code with the native reasons (`checkpointable-cases.json`);
+  unread events keep the mailbox's order; a checkpoint holding provider
+  state is refused; the default archive quota is 1 GiB (or 4 × the
+  largest declared memory); instances yield without `setTimeout`, compile
+  each artifact once, and poll an idle wait only for console and routed
+  watches.
 
 - featherweight-runtime: checkpoints (spec 16 stage 2b, *Checkpoints*).
   The management store serves `checkpoints`, `pages` and `blobs` beside

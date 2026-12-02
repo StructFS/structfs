@@ -34,6 +34,7 @@ import {
   Archive,
   checkpointItems,
   idOf,
+  unsignedOf,
   itemLink,
   itemOf,
   navigate,
@@ -48,6 +49,7 @@ import { Instance, type CaptureRequest, type Determinism, type InstanceOptions }
 import type { Mount } from "./meta-lens.ts";
 import { encodeComponent, keyOf } from "./namecode.ts";
 import { canonicalText, parsePath, status, StoreError, type HostStore, type StoreValue } from "./structfs-host.ts";
+import { moduleShape, type ModuleShape } from "./wasm-module.ts";
 
 /// Where the spawn collection is mounted.
 const INSTANCES = "instances";
@@ -183,6 +185,14 @@ function parseDefinition(value: unknown): Definition {
   return { assembly, block, artifact: blob.name, args: args as string[], env, wires, resolved };
 }
 
+const I64_MAX = 2n ** 63n - 1n;
+
+/// The archive's quota when the embedder sets none: the pages, blobs and
+/// checkpoint values live in the page's heap, which a tab exhausts long
+/// before the native 16 GiB. 1 GiB, or 4 × the largest linear memory an
+/// instance's manifest declares (`memory.max`), whichever is more.
+export const BROWSER_QUOTA = 1024 * 1024 * 1024;
+
 /// What a restore adds to an instance's making.
 interface Extra {
   restore?: InstanceOptions["restore"];
@@ -222,8 +232,9 @@ function mounts(value: StoreValue): string[] {
 /// `{"budget": n}`, n a positive integer.
 function stepBudget(value: StoreValue): bigint {
   const budget = isMap(value) && Object.keys(value).length === 1 ? value["budget"] : undefined;
-  const n = typeof budget === "number" && Number.isSafeInteger(budget) ? BigInt(budget) : undefined;
-  if (n === undefined || n <= 0n) throw invalid(`step takes ${STEP_ACCEPTS}; got ${canonicalText(value)}`);
+  const n = unsignedOf(budget);
+  // Up to i64::MAX, as natively: a turn's budget is an i64.
+  if (n === undefined || n <= 0n || n > I64_MAX) throw invalid(`step takes ${STEP_ACCEPTS}; got ${canonicalText(value)}`);
   return n;
 }
 
@@ -252,7 +263,7 @@ export class ManagementStore {
     this.options = options;
     this.determinism = options.determinism ?? { mode: "live" };
     if (options.verify === true) this.archive.verify = true;
-    if (options.quota !== undefined) this.archive.limits.quota = options.quota;
+    this.archive.limits.quota = options.quota ?? BROWSER_QUOTA;
     if (options.maxCheckpoints !== undefined) this.archive.limits.maxCheckpoints = options.maxCheckpoints;
   }
 
@@ -472,6 +483,12 @@ export class ManagementStore {
     throw notFound(`${at}/${sub.join("/")}`);
   }
 
+  /// Shut every instance down (at its next boundary) and release its
+  /// handle: the store's end. Its checkpoints, pages and blobs stay.
+  close(): void {
+    for (const [id, instance] of [...this.handles]) this.release(id, instance);
+  }
+
   /// Shut an instance down (at its next boundary) and release its handle.
   /// Its checkpoints stay.
   private release(id: number, instance: Instance): void {
@@ -502,9 +519,28 @@ export class ManagementStore {
   }
 
   /// Instantiate `parsed` under a fresh handle id.
+  /// Each artifact compiled once, with its shape, by blob name: a spawn or
+  /// restore of an artifact compiled already reuses its module (a viewer
+  /// restores many checkpoints of one large module).
+  private readonly compiled = new Map<string, { module: WebAssembly.Module; shape: ModuleShape }>();
+  /// How many artifacts this store has compiled.
+  compilations = 0;
+
+  private async compile(name: string, bytes: Uint8Array): Promise<{ module: WebAssembly.Module; shape: ModuleShape }> {
+    let found = this.compiled.get(name);
+    if (found === undefined) {
+      const module = await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
+      this.compilations += 1;
+      found = { module, shape: moduleShape(bytes) };
+      this.compiled.set(name, found);
+    }
+    return found;
+  }
+
   private async instantiate(parsed: Definition, extra: Extra): Promise<Instance> {
     const artifact = this.archive.get("blobs", parsed.artifact);
     if (artifact === undefined) throw notFound(`blobs/${parsed.artifact}`);
+    const { module, shape } = await this.compile(parsed.artifact, artifact);
     const imports = this.options.imports ?? {};
     const id = this.nextHandle;
     const mountList: Mount[] = parsed.wires.map(([prefix, name]) => {
@@ -525,6 +561,9 @@ export class ManagementStore {
       key,
       definition: parsed.resolved,
       artifact,
+      artifactName: parsed.artifact,
+      module,
+      shape,
       args: parsed.args,
       env: parsed.env,
       mounts: mountList,
@@ -541,6 +580,10 @@ export class ManagementStore {
     this.nextHandle += 1;
     const instance = await Instance.create(options);
     this.handles.set(id, instance);
+    // The default quota grows with the memories instances declare.
+    if (this.options.quota === undefined && instance.memoryMax !== undefined) {
+      this.archive.limits.quota = Math.max(this.archive.limits.quota, 4 * instance.memoryMax);
+    }
     return instance;
   }
 
@@ -576,6 +619,17 @@ export class ManagementStore {
         for (const effect of Array.isArray(entry["effects"]) ? entry["effects"] : []) {
           if (typeof effect === "string") effects.add(effect);
         }
+      }
+      // A resumable provider's state cannot be reconciled here (this
+      // host offers instances no resumable mount): refused rather than
+      // dropped, so no fork wakes holding handles that name nothing.
+      const providers = new Set<string>();
+      for (const entry of Object.values(blocks)) {
+        const held = entry["providers"];
+        if (isMap(held)) for (const mount of Object.keys(held)) providers.add(mount);
+      }
+      if (providers.size > 0) {
+        throw conflict(`this host resumes no providers: ${[...providers].sort().join(", ")}`);
       }
       if (!held) {
         const unaccepted = [...effects].sort().find((mount) => !accept.has(mount));
@@ -667,7 +721,11 @@ export class ManagementStore {
       new TextEncoder().encode(canonicalText(instance.definition)),
       job.guard,
     );
-    const artifact = await archive.putSelected("blobs", instance.artifact, job.guard);
+    // The artifact's name is known: re-selected, never re-hashed (stored
+    // again only when it was deleted since).
+    const artifact = archive.select("blobs", instance.artifactName, job.guard)
+      ? instance.artifactName
+      : await archive.putSelected("blobs", instance.artifact, job.guard);
     const entry = { ...(part ?? { status: "created" }), ...instance.entryFields(artifact) };
     const id = request.id ?? archive.reserve(instance.id);
     const parent = archive.parentOf(instance.id, id);

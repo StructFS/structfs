@@ -135,6 +135,11 @@ export interface IdleWait {
   /// Disarm the wait without ending it (a hold): the clock stays where it
   /// stood.
   cancel(): void;
+  /// Whether something it waits on can become ready without a wakeup this
+  /// surface sees (a console, or a granted store's watch, whose nudges
+  /// reach a worker's mailbox channel, not a caller polling the wait): the
+  /// caller must poll it.
+  polled(): boolean;
 }
 
 /// Park the calling thread for `ms` milliseconds. The /iso surface runs
@@ -298,6 +303,18 @@ interface Unread {
   event: Record<string, unknown>;
   entry: Record<string, unknown>;
 }
+
+/// A timed watch or timer, by when it falls due.
+interface Due {
+  kind: "watch" | "timer";
+  id: number;
+  deadline: number;
+}
+
+/// The mailbox's order for what falls due: by deadline; on a tie, a
+/// watch before a timer, then the lower id.
+const deadlineOrder = (a: Due, b: Due): number =>
+  a.deadline - b.deadline || (a.kind === b.kind ? 0 : a.kind === "watch" ? -1 : 1) || a.id - b.id;
 
 /// What a restore re-arms when the Block goes live (`IsoStore.restore`).
 export interface RestoredArms extends RearmedArms {
@@ -751,7 +768,7 @@ export class IsoStore implements HostStore {
 
   /// Arm timer `id` for its whole span from now.
   private startTimer(id: number, ms: bigint, tag: unknown): void {
-    this.timers.set(id, { ms, tag, deadline: sharedClock() + Number(ms) });
+    this.timers.set(id, { ms, tag, deadline: this.now() + Number(ms) });
   }
 
   /// `write iso/timers/{id} null`: cancel a timer (idempotent). Cancel
@@ -769,7 +786,7 @@ export class IsoStore implements HostStore {
 
   /// `iso/timers`: the pending timers by id.
   private timerListing(): Record<string, string> {
-    const now = sharedClock();
+    const now = this.now();
     const listing: Record<string, string> = {};
     for (const [id, timer] of this.timers) {
       if (timer.deadline >= now) listing[String(id)] = ARMED_TIMER;
@@ -807,7 +824,7 @@ export class IsoStore implements HostStore {
     this.watches.set(id, {
       path: target,
       tag: request["tag"] ?? null,
-      deadline: sharedClock() + Number(kind.ms),
+      deadline: this.now() + Number(kind.ms),
     });
     return `iso/watches/${id}`;
   }
@@ -923,7 +940,7 @@ export class IsoStore implements HostStore {
       if (parts[0] === "iso") {
         const ms = /^iso\/time\/after\/(\d+)$/.exec(path)?.[1];
         if (ms === undefined || BigInt(ms) > MAX_AFTER_MS) continue;
-        this.watches.set(id, { path, tag, deadline: sharedClock() + Number(ms) });
+        this.watches.set(id, { path, tag, deadline: this.now() + Number(ms) });
         continue;
       }
       const described = this.watchRoute?.lens.describe(path);
@@ -1017,26 +1034,29 @@ export class IsoStore implements HostStore {
   /// and how to fire it (one-shot, so it leaves its table as its event is
   /// made).
   private nextDue(): { deadline: number; fire: () => unknown } | undefined {
-    let first: { deadline: number; fire: () => unknown } | undefined;
+    const first = this.dueInOrder()[0];
+    if (first === undefined) return undefined;
+    return {
+      deadline: first.deadline,
+      fire: () => {
+        if (first.kind === "watch") return this.fire(first.id, this.watches.get(first.id) as ArmedWatch);
+        const timer = this.timers.get(first.id) as ArmedTimer;
+        this.timers.delete(first.id);
+        return { op: "timer", tag: timer.tag };
+      },
+    };
+  }
+
+  /// Every timed watch and timer, in the order the mailbox delivers them
+  /// once they fall due (`deadlineOrder`): what `nextDue` takes first, and
+  /// the order a checkpoint's `unread` holds.
+  private dueInOrder(): Due[] {
+    const due: Due[] = [];
     for (const [id, watch] of this.watches) {
-      const deadline = watch.deadline;
-      if (deadline === undefined) continue;
-      if (first === undefined || deadline < first.deadline) {
-        first = { deadline, fire: () => this.fire(id, watch) };
-      }
+      if (watch.deadline !== undefined) due.push({ kind: "watch", id, deadline: watch.deadline });
     }
-    for (const [id, timer] of this.timers) {
-      if (first === undefined || timer.deadline < first.deadline) {
-        first = {
-          deadline: timer.deadline,
-          fire: () => {
-            this.timers.delete(id);
-            return { op: "timer", tag: timer.tag };
-          },
-        };
-      }
-    }
-    return first;
+    for (const [id, timer] of this.timers) due.push({ kind: "timer", id, deadline: timer.deadline });
+    return due.sort(deadlineOrder);
   }
 
   /// A routed watch's firing, from the mailbox: its one event when it is
@@ -1120,7 +1140,7 @@ export class IsoStore implements HostStore {
     const due = this.nextDue();
     // Fallen due once its deadline is strictly past: an event sent at any
     // later instant was sent after it (a listed timer has not fired).
-    const fallen = due !== undefined && due.deadline < sharedClock() ? due : undefined;
+    const fallen = due !== undefined && due.deadline < this.now() ? due : undefined;
     const held = this.peek(0);
     if (fallen !== undefined && (held === undefined || fallen.deadline < held.at)) {
       return { event: fallen.fire(), shutdown: false };
@@ -1185,7 +1205,7 @@ export class IsoStore implements HostStore {
       const next = this.nextInOrder();
       if (next !== undefined) return next.shutdown ? this.shutDown() : next.event;
       const due = this.nextDue();
-      const wait = due === undefined ? undefined : Math.max(0, Math.ceil(due.deadline - sharedClock()));
+      const wait = due === undefined ? undefined : Math.max(0, Math.ceil(due.deadline - this.now()));
       if (this.mailbox !== undefined) {
         this.peek(wait);
         continue;
@@ -1281,6 +1301,15 @@ export class IsoStore implements HostStore {
     this.frozenShared = sharedClock();
   }
 
+  /// The instant timers and timed watches are armed and judged on (a
+  /// `sharedClock` reading): it stands still while the Block is held, so a
+  /// step sees the clock as it stopped, and a timer armed then is due as
+  /// far past the release as its span (spec 16, *Time stands still while
+  /// held*).
+  private now(): number {
+    return this.frozenAt !== undefined ? this.frozenShared : sharedClock();
+  }
+
   /// The last hold was released: the clock moves again from where it
   /// stood, and every timer and timed watch not yet due is due as far
   /// ahead as it was when the hold came.
@@ -1306,34 +1335,47 @@ export class IsoStore implements HostStore {
   /// guest-chosen fields are as the guest chose them (checkpoint.ts holds
   /// them).
   capture(): Record<string, unknown> {
-    const now = this.frozenAt !== undefined ? this.frozenShared : sharedClock();
+    const now = this.now();
     const timers: Record<string, unknown> = {};
-    const unread: { at: number; entry: Record<string, unknown> }[] = [];
     for (const [id, timer] of this.timers) {
       if (timer.deadline >= now) {
         timers[String(id)] = { remaining_ms: Math.ceil(timer.deadline - now), tag: timer.tag };
-      } else {
-        unread.push({ at: timer.deadline, entry: { timer: id, tag: timer.tag } });
       }
     }
     const watches: Record<string, unknown> = {};
     for (const [id, watch] of this.watches) {
-      if (watch.deadline !== undefined && watch.deadline < now) {
-        unread.push({ at: watch.deadline, entry: { watch: id, path: watch.path, tag: watch.tag } });
-      } else {
+      if (watch.deadline === undefined || watch.deadline >= now) {
         watches[String(id)] = { path: watch.path, tag: watch.tag };
       }
     }
-    unread.sort((a, b) => a.at - b.at);
+    // The events delivered but not read, in exactly the order the mailbox
+    // would deliver them (`nextInOrder`): reposted ones first; then every
+    // timer and timed watch fallen due, by `deadlineOrder`, with a routed
+    // watch's firing already taken from the mailbox placed after those
+    // that fell due before it was sent.
     const events: Record<string, unknown>[] = this.reposted.map(({ entry }) => entry);
-    // A routed watch's firing taken from the mailbox, not yet read.
-    if (this.held?.watch !== undefined) {
-      const event = this.held.event as Record<string, unknown>;
-      const entry: Record<string, unknown> = { watch: this.held.watch, path: event["path"], tag: event["tag"] };
-      if (event["error"] !== undefined) entry["error"] = event["error"];
-      events.push(entry);
+    const fallen = this.dueInOrder()
+      .filter((due) => due.deadline < now)
+      .map((due) => {
+        if (due.kind === "timer") return { at: due.deadline, entry: { timer: due.id, tag: this.timers.get(due.id)?.tag } };
+        const watch = this.watches.get(due.id) as ArmedWatch;
+        return { at: due.deadline, entry: { watch: due.id, path: watch.path, tag: watch.tag } };
+      });
+    const held = this.held;
+    let heldEntry: Record<string, unknown> | undefined;
+    if (held?.watch !== undefined) {
+      const event = held.event as Record<string, unknown>;
+      heldEntry = { watch: held.watch, path: event["path"], tag: event["tag"] };
+      if (event["error"] !== undefined) heldEntry["error"] = event["error"];
     }
-    events.push(...unread.map(({ entry }) => entry));
+    for (const { at, entry } of fallen) {
+      if (heldEntry !== undefined && held !== undefined && !(at < held.at)) {
+        events.push(heldEntry);
+        heldEntry = undefined;
+      }
+      events.push(entry as Record<string, unknown>);
+    }
+    if (heldEntry !== undefined) events.push(heldEntry);
     return {
       timers,
       watches,
@@ -1555,7 +1597,7 @@ export class IsoStore implements HostStore {
     if (this.reposted.length > 0) return true;
     const held = this.peek(0);
     if (held !== undefined && held.event !== null) return true;
-    const now = sharedClock();
+    const now = this.now();
     for (const timer of this.timers.values()) if (timer.deadline < now) return true;
     for (const watch of this.watches.values()) {
       if (watch.deadline !== undefined && watch.deadline < now) return true;
@@ -1785,6 +1827,9 @@ export class IsoStore implements HostStore {
         return next === undefined ? undefined : Math.max(1, Math.ceil(next - sharedClock()));
       },
       cancel,
+      polled: (): boolean =>
+        targets.some((target) => target.kind === "console" || target.kind === "routed") ||
+        [...this.watches.values()].some((watch) => watch.deadline === undefined),
     };
   }
 
@@ -1814,14 +1859,14 @@ export class IsoStore implements HostStore {
       // fired, cancelled or unknown one, or a non-canonical id, is absent.
       const id = idOf(timer[1] ?? "");
       const armed = id === undefined ? undefined : this.timers.get(id);
-      return armed !== undefined && armed.deadline >= sharedClock() ? ARMED_TIMER : undefined;
+      return armed !== undefined && armed.deadline >= this.now() ? ARMED_TIMER : undefined;
     }
     const watch = path.match(/^iso\/watches\/([^/]+)(?:\/(path|tag))?$/);
     if (watch !== null) {
       const id = idOf(watch[1] ?? "");
       const armed = id === undefined ? undefined : this.watches.get(id);
       // Fired (a timed watch past its deadline): gone, as natively.
-      if (armed === undefined || (armed.deadline !== undefined && armed.deadline < sharedClock())) {
+      if (armed === undefined || (armed.deadline !== undefined && armed.deadline < this.now())) {
         return undefined;
       }
       const node = { path: armed.path, tag: armed.tag } as Record<string, unknown>;
@@ -1934,7 +1979,7 @@ export class IsoStore implements HostStore {
         // table as it posted): unlisted, though a cancel still withdraws
         // its event until the block reads it.
         const listing: Record<string, unknown> = {};
-        const now = sharedClock();
+        const now = this.now();
         for (const [id, armed] of this.watches) {
           if (armed.deadline !== undefined && armed.deadline < now) continue;
           listing[String(id)] = { path: armed.path, tag: armed.tag };

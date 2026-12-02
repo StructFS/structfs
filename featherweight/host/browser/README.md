@@ -641,17 +641,47 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   events posted first, timers and watches re-armed when it goes live;
   `start: "held"`, `accept` and `replay` (from the checkpoint's cursor,
   through `transcripts`) as natively.
-- **Edges against native**: the checkpointability checks that need the
-  code decoded — a table-changing instruction, `data.drop`, a start
-  function that calls an import — are not made (`wasm-module.ts` reads the
-  module's structure only); an f32/f64 global's NaN payload is read
-  through JavaScript, so it is the canonical NaN, and a mutable v128
-  global refuses the capture (`conflict`); no resumable providers (the
-  network mount is not offered to instances, so `providers` is `{}`);
-  the guest view refuses what would wait (`store`, `wait`, spawning,
-  restoring, writing items: hashing is asynchronous here); `pages` and
-  `blobs` list whole (no paged child names); a released instance is shut
-  down at its next boundary.
+- **Time while held**: timers and timed watches are armed and judged on
+  the Block's own clock, which stands still while the instance is held: a
+  step sees the clock as it stopped (nothing falls due during a pause), a
+  timer armed in a held step is due its whole span after the release, and
+  a checkpoint's `remaining_ms` is measured on that clock. Unread events
+  are captured in exactly the order the mailbox delivers them (by
+  deadline; a watch before a timer on a tie, then the lower id; a routed
+  firing already taken from the mailbox after what fell due before it was
+  sent) and posted again in that order.
+- **Failures**: a step whose turn traps fails the Block, as any turn that
+  traps does: the instance reads `failed`, and holds and checkpoints are
+  refused (`conflict`).
+- **Checkpointability** is decided as natively, from the code: every
+  operator is decoded (`wasm-module.ts`; the core set and the bulk-memory,
+  reference-type, SIMD, threads, tail-call, typed-reference and exception
+  proposals), so a table change, `data.drop`, `elem.drop` and a start
+  function reaching an import or calling indirectly are refused with the
+  native reasons. An opcode it does not know (the GC proposal's) makes the
+  module not checkpointable. `checkpointable-cases.json` holds both hosts
+  to the same reason per case.
+- **The quota**: pages, blobs and checkpoint values live in the page's
+  heap, so the default quota is 1 GiB, or 4 × the largest `memory.max` an
+  instance's manifest declares (`BROWSER_QUOTA`); `quota` sets it.
+- **Throughput**: an instance yields between turns through
+  `scheduler.postTask`, `setImmediate` or a `MessageChannel`, never
+  `setTimeout` (which browsers clamp to 4 ms). Each artifact is compiled
+  once per store (`compilations` counts) and its shape read once, however
+  many instances spawn or restore it. An idle instance sleeps until its
+  next deadline or a wakeup (a Request, a hold, a step, a shutdown); it
+  polls every 20 ms only while it waits on a console or a granted store's
+  watch, whose nudges reach a worker's mailbox channel and not an
+  instance driven on the page's thread.
+- **Edges against native**: a float global reading NaN refuses the
+  capture (`conflict`; JavaScript reads every NaN as the canonical one),
+  and so does a mutable v128 global; no resumable providers (the network
+  mount is not offered to instances), so a checkpoint whose `providers`
+  is not empty is refused (`conflict`, naming the mounts) rather than
+  restored without reconciling them; the guest view refuses what would
+  wait (`store`, `wait`, spawning, restoring, writing items: hashing is
+  asynchronous here); `pages` and `blobs` list whole (no paged child
+  names); a released instance is shut down at its next boundary.
 
 `checkpoint-recorded.json` (written by featherweight-runtime's
 `tests/checkpoints_cross_host.rs`) is a seeded counter checkpointed idle
@@ -659,9 +689,12 @@ natively and exported as Value JSON with its pages, blobs and the answers
 a fork gives; it restores here (`test/checkpoints.test.ts`), and this
 host's export of the same run (`checkpoint-js.json`, by
 `test/record-fixture.ts`) is byte-identical to it and restores natively.
-The guests the checkpoint tests run (the counter's hint variants, a
-data-segment zeroer, an effects writer) are published as binaries by the
-same Rust test's ignored `regenerate_checkpoint_fixtures`.
+The guests the checkpoint and hold tests run (the counter's hint
+variants, a data-segment zeroer, effects writers, a timer armer, a
+trapping Block, one managing its own instance, a NaN global, a declared
+memory) and the checkpointability cases with their native reasons
+(`checkpointable-cases.json`, also checked natively) are published as
+binaries by the same Rust test's ignored `regenerate_checkpoint_fixtures`.
 
 ## Run it
 

@@ -31,9 +31,23 @@ export const SEED = 7;
 
 export const fixture = (name: string): Promise<Buffer> => readFile(new URL(`./fixtures/${name}`, import.meta.url));
 
+/// Every store a test opened (`opened`), closed at the end of its file
+/// (`closeAll`), so an instance a failed test left running never keeps
+/// the test process alive.
+const stores: ManagementStore[] = [];
+
+export const opened = (store: ManagementStore): ManagementStore => {
+  stores.push(store);
+  return store;
+};
+
+export const closeAll = (): void => {
+  for (const store of stores.splice(0)) store.close();
+};
+
 /// A management store as the cross-host run's: seeded, quiet consoles.
 export const seededStore = (seed = SEED, options: ConstructorParameters<typeof ManagementStore>[0] = {}): ManagementStore =>
-  new ManagementStore({ determinism: { mode: "seeded", seed }, console: () => new QuietConsole(), ...options });
+  opened(new ManagementStore({ determinism: { mode: "seeded", seed }, console: () => new QuietConsole(), ...options }));
 
 /// Put `wasm` in `mgmt`'s blobs: its path.
 export const blob = (mgmt: ManagementStore, wasm: Uint8Array): Promise<string> =>

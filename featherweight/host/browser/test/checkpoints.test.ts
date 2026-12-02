@@ -8,7 +8,7 @@
 // (featherweight-runtime's `tests/checkpoints_cross_host.rs`).
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { after, test } from "node:test";
 
 import { Archive, holdsReference, nameOf, PAGE_SIZE, Provisional } from "../archive.ts";
 import { guestIn, guestOut } from "../checkpoint.ts";
@@ -22,7 +22,9 @@ import {
   blob,
   blockAt,
   checkpointOf,
+  closeAll,
   definition,
+  opened,
   exportCounter,
   fixture,
   instanceOf,
@@ -38,7 +40,9 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
 
 /// A live store with a quiet console per instance.
 const liveStore = (options: ConstructorParameters<typeof ManagementStore>[0] = {}): ManagementStore =>
-  new ManagementStore({ console: () => new QuietConsole(), ...options });
+  opened(new ManagementStore({ console: () => new QuietConsole(), ...options }));
+
+after(closeAll);
 
 /// Spawn `wasm` with `args` as `held/c`: its instance id.
 async function spawn(

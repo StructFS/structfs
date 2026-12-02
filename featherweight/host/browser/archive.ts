@@ -138,7 +138,22 @@ export const notFound = (path: string): StoreError =>
 
 /// The canonical decimal id `text` names (`PathComponent::id_of`).
 export const idOf = (text: string): number | undefined =>
-  /^(0|[1-9]\d{0,14})$/.test(text) ? Number(text) : undefined;
+  /^(0|[1-9]\d{0,15})$/.test(text) && Number(text) <= MAX_ID ? Number(text) : undefined;
+
+/// The largest id the store mints, and the largest `idOf` reads: every
+/// safe integer, so each id minted is one a path can name.
+export const MAX_ID = Number.MAX_SAFE_INTEGER;
+
+/// Whether `bytes` are all zero: a page at a time, eight bytes a step.
+export function isZero(bytes: Uint8Array): boolean {
+  const words = bytes.byteOffset % 8 === 0 ? Math.floor(bytes.length / 8) : 0;
+  if (words > 0) {
+    const view = new BigUint64Array(bytes.buffer, bytes.byteOffset, words);
+    for (let i = 0; i < words; i += 1) if (view[i] !== 0n) return false;
+  }
+  for (let i = words * 8; i < bytes.length; i += 1) if (bytes[i] !== 0) return false;
+  return true;
+}
 
 /// The item a field the spec defines as an item Reference names.
 function itemField(value: unknown, kind: Kind, what: string): string {
@@ -389,7 +404,7 @@ export class Archive {
     if (kind === "pages" && bytes.length !== PAGE_SIZE) {
       throw invalid(`a page is exactly ${PAGE_SIZE} bytes, not ${bytes.length}`);
     }
-    if (kind === "pages" && bytes.every((b) => b === 0)) {
+    if (kind === "pages" && isZero(bytes)) {
       throw invalid("an all-zero page is never stored: a page absent from a memory map is zero");
     }
     if (kind === "blobs" && bytes.length > this.limits.maxBlobBytes) {
@@ -402,8 +417,9 @@ export class Archive {
     return hashed;
   }
 
-  /// Store `bytes`, already admitted as `name`; a provisional reference
-  /// for `guard` when given. Whether it was new.
+  /// Store `bytes`, already admitted as `name` (the caller's own copy, or
+  /// one it does not change); a provisional reference for `guard` when
+  /// given. Whether it was new.
   insert(kind: Kind, name: string, bytes: Uint8Array, guard?: Provisional): boolean {
     const items = this.items(kind);
     const fresh = !items.has(name);
@@ -412,7 +428,7 @@ export class Archive {
         throw resourceLimit(`the archive's quota of ${this.limits.quota} bytes is full`);
       }
       this.stored += bytes.length;
-      items.set(name, { bytes: bytes.slice(), refs: 0, provisional: 0 });
+      items.set(name, { bytes, refs: 0, provisional: 0 });
     }
     if (guard !== undefined) {
       const item = items.get(name);
@@ -425,15 +441,19 @@ export class Archive {
   /// `write pages <Bytes>` / `write blobs <Bytes>` (`named`: written to the
   /// item's own path): its name. Something already present changes nothing.
   async put(kind: Kind, bytes: Uint8Array, named?: string): Promise<string> {
-    const name = await this.admit(kind, bytes, named);
-    this.insert(kind, name, bytes);
+    // Copied before it is hashed: a caller reusing its buffer while the
+    // hash is awaited never stores bytes under another's name.
+    const own = bytes.slice();
+    const name = await this.admit(kind, own, named);
+    this.insert(kind, name, own);
     return name;
   }
 
   /// Store an item a capture selected, with a provisional reference.
   async putSelected(kind: Kind, bytes: Uint8Array, guard: Provisional): Promise<string> {
-    const name = await this.admit(kind, bytes);
-    this.insert(kind, name, bytes, guard);
+    const own = bytes.slice();
+    const name = await this.admit(kind, own);
+    this.insert(kind, name, own, guard);
     return name;
   }
 
@@ -581,20 +601,12 @@ export class Archive {
   /// checked strictly. Every item it names must be present (`not_found`,
   /// naming the first missing one).
   import(value: StoreValue): number {
-    return this.importAt(undefined, value);
-  }
-
-  /// Import a checkpoint value as id `at` (the next id when undefined).
-  importAt(at: number | undefined, value: StoreValue): number {
     const items = checkpointItems(value);
     const size = valueSize(value);
     this.bounded();
-    if (at !== undefined && at < this.next) {
-      throw conflict(`checkpoint id ${at} is taken: the store mints from ${this.next}`);
-    }
     const missing = [...items].sort().find((item) => this.itemAt(item) === undefined);
     if (missing !== undefined) throw notFound(missing);
-    const id = at ?? this.next;
+    const id = this.next;
     const after = nextAfter(id);
     this.charge(size);
     for (const item of items) {
@@ -730,7 +742,7 @@ export class Archive {
 
 /// The id minted after `id`: `resource_limit` when the ids are exhausted.
 function nextAfter(id: number): number {
-  if (id >= Number.MAX_SAFE_INTEGER) throw resourceLimit("the store's checkpoint ids are exhausted");
+  if (id >= MAX_ID) throw resourceLimit("the store's checkpoint ids are exhausted");
   return id + 1;
 }
 

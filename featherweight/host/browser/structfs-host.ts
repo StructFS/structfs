@@ -465,7 +465,7 @@ export function admitDeclaredMemory(
 /// read parks (Atomics.wait) makes run() a resident server — see
 /// worker.ts.
 export async function instantiate(
-  wasmBytes: BufferSource,
+  wasmBytes: BufferSource | WebAssembly.Module,
   store: HostStore,
   options: InstantiateOptions = {},
 ): Promise<Guest> {
@@ -570,7 +570,12 @@ export async function instantiate(
     },
   };
 
-  const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
+  // A module compiled already (one artifact's many instances) is
+  // instantiated as it is; bytes are compiled first.
+  const instance =
+    wasmBytes instanceof WebAssembly.Module
+      ? await WebAssembly.instantiate(wasmBytes as WebAssembly.Module, imports)
+      : (await WebAssembly.instantiate(wasmBytes as BufferSource, imports)).instance;
   exports = instance.exports as unknown as GuestExports;
   const globals = (): Map<string, WebAssembly.Global> => {
     const found = new Map<string, WebAssembly.Global>();
