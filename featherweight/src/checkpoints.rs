@@ -38,16 +38,33 @@
 //!   edited.
 //! - **Crash-consistent.** A checkpoint file is never durable before
 //!   every item it names. An export writes its items straight to their
-//!   names, then makes them durable together with one barrier (Linux:
-//!   one `syncfs`; macOS: an `fsync` per item and directory, then one
-//!   drive-cache flush; elsewhere a full sync per item), and only then
-//!   publishes each checkpoint file: written to a temporary name, synced,
-//!   hard-linked to its name and its directory synced. A crash can leave
-//!   an item torn under its name, which every reader refuses by its hash
-//!   and the next export writes again; an item file found damaged (its
-//!   bytes not its name's) is replaced through a synced temporary file,
-//!   and the temporary files of an export that was killed are removed by
-//!   the next.
+//!   names, then makes them durable together with one barrier, and only
+//!   then publishes each checkpoint file: written to a temporary name,
+//!   fully synced, hard-linked to its name and its directory synced. The
+//!   barrier (`sync`):
+//!   - Linux and Android: one `syncfs(2)` of DIR's filesystem (a full
+//!     sync of every item and directory where it fails);
+//!   - Apple platforms: an `fsync(2)` per item and directory; the single
+//!     drive-cache flush is the first checkpoint file's own full sync
+//!     (`F_FULLFSYNC`), always issued before its link;
+//!   - elsewhere: a full sync per item and of the directories.
+//!
+//!   A crash can leave an item torn under its name, which every reader
+//!   refuses by its hash and the next export writes again; an item file
+//!   found damaged (its bytes not its name's) is replaced through a synced
+//!   temporary file, and the temporary files of an export that was killed
+//!   are removed by the next.
+//!
+//!   Where `syncfs` is weaker than an `fsync` per file, a crash can lose
+//!   a checkpoint just published: it is refused on restore (an item fails
+//!   its hash or is missing), never restored wrong. That is the case for
+//!   DIR on FUSE before Linux 5.14, or under a FUSE server without
+//!   `FUSE_SYNCFS` (`syncfs` returns without flushing the server); on
+//!   kernels before 5.8, where `syncfs` reports no writeback error (an
+//!   item's `EIO` goes unseen); and where `DIR/pages` or `DIR/blobs` is a
+//!   mount point of another filesystem, which the barrier on DIR does not
+//!   cover (on Apple platforms, likewise another device than the
+//!   checkpoint file's).
 //! - **Imports hash once.** A restore reads and verifies its items on a
 //!   few threads and stores each as verified ([`VerifiedItem`]), so no
 //!   page is hashed twice.
@@ -56,6 +73,8 @@ use std::io::{Read, Write};
 use std::path::{Path as FsPath, PathBuf};
 
 use featherweight_runtime::{AssemblyDef, ManagementStore, VerifiedItem};
+
+mod sync;
 use structfs_core_store::{
     Codec, DetachedReader, DetachedWriter, Format, Path, Record, Reference, Value,
 };
@@ -364,8 +383,14 @@ impl DirLock {
 /// The temporary files' prefix: `.tmp-<pid>-<n>-<name>`.
 const TEMP_PREFIX: &str = ".tmp-";
 
-/// Write `bytes` to a fresh temporary file in `dir`, synced: its path.
-fn write_temp(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+/// Write `bytes` to a fresh temporary file in `dir`, fully synced: its
+/// path.
+fn write_temp(
+    dir: &FsPath,
+    name: &str,
+    bytes: &[u8],
+    sys: &mut dyn sync::Sys,
+) -> Result<PathBuf, String> {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temp = dir.join(format!(
         "{TEMP_PREFIX}{}-{}-{name}",
@@ -378,7 +403,7 @@ fn write_temp(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<PathBuf, String>
             .create_new(true)
             .open(&temp)?;
         file.write_all(bytes)?;
-        file.sync_all()
+        sys.full_sync(&file, &temp)
     })();
     match written {
         Ok(()) => Ok(temp),
@@ -386,14 +411,6 @@ fn write_temp(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<PathBuf, String>
             let _ = std::fs::remove_file(&temp);
             Err(format!("{}: {e}", temp.display()))
         }
-    }
-}
-
-/// Sync `dir`, so the names published in it survive a crash (not every
-/// platform can open a directory to sync it).
-fn sync_dir(dir: &FsPath) {
-    if let Ok(handle) = std::fs::File::open(dir) {
-        let _ = handle.sync_all();
     }
 }
 
@@ -409,7 +426,7 @@ enum Published {
 /// if the name exists, atomically), and the temporary name removed.
 #[cfg(test)]
 fn publish_new(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<Published, String> {
-    publish_new_with(dir, name, bytes, |from, to| std::fs::hard_link(from, to))
+    publish_new_with(dir, name, bytes, &mut Disk::<sync::Os>::default())
 }
 
 /// Whether `error` says the filesystem makes no hard links (FAT, exFAT,
@@ -435,7 +452,10 @@ fn links_unsupported(error: &std::io::Error) -> bool {
     }
 }
 
-/// [`publish_new`] through `link`. Where the filesystem makes no hard
+/// Publish `bytes` as `dir/name` through `steps`: written to a temporary
+/// file and fully synced (always before the link: on Apple platforms this
+/// sync is the drive-cache flush the export's barrier relies on), then
+/// linked to its name, no-replace. Where the filesystem makes no hard
 /// links, it publishes by checking the name is free and renaming the
 /// temporary file to it — no-replace too, since the directory's lock
 /// ([`DirLock`]) leaves no other writer.
@@ -443,11 +463,11 @@ fn publish_new_with(
     dir: &FsPath,
     name: &str,
     bytes: &[u8],
-    mut link: impl FnMut(&FsPath, &FsPath) -> std::io::Result<()>,
+    steps: &mut impl Steps,
 ) -> Result<Published, String> {
-    let temp = write_temp(dir, name, bytes)?;
+    let temp = write_temp(dir, name, bytes, steps.sys())?;
     let target = dir.join(name);
-    let linked = match link(&temp, &target) {
+    let linked = match steps.link(&temp, &target) {
         Err(e) if links_unsupported(&e) => match std::fs::symlink_metadata(&target) {
             Ok(_) => Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists)),
             Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
@@ -460,7 +480,7 @@ fn publish_new_with(
     let _ = std::fs::remove_file(&temp);
     match linked {
         Ok(()) => {
-            sync_dir(dir);
+            sync::dir(steps.sys(), dir);
             Ok(Published::Written)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Published::Existed),
@@ -471,14 +491,19 @@ fn publish_new_with(
 /// Replace a damaged item file `dir/name` with its bytes. Any writer of
 /// that name writes the same bytes (the name is their hash), so a rename
 /// over it replaces nothing another writer meant.
-fn replace_item(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<(), String> {
-    let temp = write_temp(dir, name, bytes)?;
+fn replace_item(
+    dir: &FsPath,
+    name: &str,
+    bytes: &[u8],
+    sys: &mut dyn sync::Sys,
+) -> Result<(), String> {
+    let temp = write_temp(dir, name, bytes, sys)?;
     let target = dir.join(name);
     if let Err(e) = std::fs::rename(&temp, &target) {
         let _ = std::fs::remove_file(&temp);
         return Err(format!("{}: {e}", target.display()));
     }
-    sync_dir(dir);
+    sync::dir(sys, dir);
     Ok(())
 }
 
@@ -554,63 +579,30 @@ trait Steps {
     fn barrier(&mut self, dirs: &[PathBuf]) -> std::io::Result<()>;
     /// Publish a synced checkpoint file: a hard link, no-replace.
     fn link(&mut self, from: &FsPath, to: &FsPath) -> std::io::Result<()>;
+    /// The syscalls the sync steps issue.
+    fn sys(&mut self) -> &mut dyn sync::Sys;
 }
 
-/// The platform's [`Steps`]:
-/// - Linux: items are written with no flush; the barrier is one
-///   `syncfs(2)` of DIR's filesystem (falling back to an fsync of every
-///   item and directory where it fails).
-/// - macOS: each item is `fsync(2)`ed as it is written (handing its bytes
-///   to the drive, without std's per-file F_FULLFSYNC); the barrier
-///   fsyncs the directories, then flushes the drive's cache once
-///   (F_FULLFSYNC).
-/// - Elsewhere: each item is fully synced as it is written, and the
-///   barrier syncs the directories.
+/// The platform's [`Steps`], through `S`'s syscalls (the operating
+/// system's by default): each item gets its own sync as it is written or
+/// kept ([`sync::item`]), and the barrier is [`sync::barrier`].
 #[derive(Default)]
-struct Disk {
-    /// The items written or kept, for Linux's fallback.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct Disk<S = sync::Os> {
+    sys: S,
+    /// The items written or kept, for a barrier that syncs each.
     items: Vec<PathBuf>,
 }
 
-/// `fsync(2)`: on macOS this hands `file`'s written bytes to the drive
-/// without flushing the drive's cache (std's `sync_all` is F_FULLFSYNC
-/// there, which does both).
-#[cfg(target_os = "macos")]
-fn fsync(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: fsync(2) on a descriptor `file` owns.
-    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
-}
-
-/// Sync an item file written earlier, or this export's, per platform.
-fn sync_item(file: &std::fs::File) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = file;
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        fsync(file)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        file.sync_all()
-    }
-}
-
-impl Steps for Disk {
+impl<S: sync::Sys> Steps for Disk<S> {
     fn write_item(&mut self, file: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
         let mut opened = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(file)?;
-        if let Err(e) = opened.write_all(bytes).and_then(|()| sync_item(&opened)) {
+        let synced = opened
+            .write_all(bytes)
+            .and_then(|()| sync::item(&mut self.sys, &opened, file));
+        if let Err(e) = synced {
             drop(opened);
             let _ = std::fs::remove_file(file);
             return Err(e);
@@ -620,57 +612,23 @@ impl Steps for Disk {
     }
 
     fn keep_item(&mut self, file: &FsPath) -> std::io::Result<()> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            let mut options = std::fs::OpenOptions::new();
-            // fsync(2) takes a read-only descriptor; Windows' flush wants
-            // a writable one.
-            options.read(true).write(cfg!(not(unix)));
-            sync_item(&options.open(file)?)?;
+        if sync::ITEM_SYNCS {
+            sync::item(&mut self.sys, &sync::open(file)?, file)?;
         }
         self.items.push(file.to_path_buf());
         Ok(())
     }
 
     fn barrier(&mut self, dirs: &[PathBuf]) -> std::io::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::io::AsRawFd;
-            let Some(root) = dirs.first() else {
-                return Ok(());
-            };
-            let handle = std::fs::File::open(root)?;
-            // SAFETY: syncfs(2) on a descriptor `handle` owns.
-            if unsafe { libc::syncfs(handle.as_raw_fd()) } == 0 {
-                return Ok(());
-            }
-            for file in self.items.iter().chain(dirs) {
-                std::fs::File::open(file)?.sync_all()?;
-            }
-            Ok(())
-        }
-        #[cfg(target_os = "macos")]
-        {
-            for at in dirs {
-                fsync(&std::fs::File::open(at)?)?;
-            }
-            match dirs.first() {
-                // F_FULLFSYNC: the drive's cache, flushed once.
-                Some(root) => std::fs::File::open(root)?.sync_all(),
-                None => Ok(()),
-            }
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        {
-            for at in dirs {
-                sync_dir(at);
-            }
-            Ok(())
-        }
+        sync::barrier(&mut self.sys, &self.items, dirs)
     }
 
     fn link(&mut self, from: &FsPath, to: &FsPath) -> std::io::Result<()> {
         std::fs::hard_link(from, to)
+    }
+
+    fn sys(&mut self) -> &mut dyn sync::Sys {
+        &mut self.sys
     }
 }
 
@@ -693,7 +651,7 @@ pub async fn export(
     dir: &FsPath,
     held: &DirLock,
 ) -> Result<Exported, String> {
-    export_with(mgmt, dir, held, &mut Disk::default()).await
+    export_with(mgmt, dir, held, &mut Disk::<sync::Os>::default()).await
 }
 
 /// [`export`] through `steps`.
@@ -756,7 +714,7 @@ async fn export_with(
                 Ok(()) => {}
                 // There, and damaged (it did not verify): written again.
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    replace_item(&at, file, &bytes)?;
+                    replace_item(&at, file, &bytes, steps.sys())?;
                 }
                 Err(e) => return Err(shown(e)),
             }
@@ -776,9 +734,7 @@ async fn export_with(
     let at = ensure_collection(dir, "checkpoints")?;
     for (id, number, value) in publish {
         let file = at.join(format!("{id}.json"));
-        let published = publish_new_with(&at, &format!("{id}.json"), &encode(&value)?, |a, b| {
-            steps.link(a, b)
-        })?;
+        let published = publish_new_with(&at, &format!("{id}.json"), &encode(&value)?, steps)?;
         match published {
             Published::Written => exported.written.push(number),
             Published::Existed => {
@@ -836,27 +792,55 @@ mod tests {
     #[test]
     fn a_publish_without_hard_links_never_replaces_a_file() {
         let dir = tempfile::tempdir().unwrap();
-        let unsupported =
-            |_: &FsPath, _: &FsPath| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
+        let mut unsupported = NoLinks {
+            disk: Disk::default(),
+            error: || std::io::Error::from(std::io::ErrorKind::Unsupported),
+        };
         assert!(matches!(
-            publish_new_with(dir.path(), "3.json", b"first", unsupported).unwrap(),
+            publish_new_with(dir.path(), "3.json", b"first", &mut unsupported).unwrap(),
             Published::Written
         ));
         assert!(matches!(
-            publish_new_with(dir.path(), "3.json", b"second", unsupported).unwrap(),
+            publish_new_with(dir.path(), "3.json", b"second", &mut unsupported).unwrap(),
             Published::Existed
         ));
         assert_eq!(std::fs::read(dir.path().join("3.json")).unwrap(), b"first");
         #[cfg(unix)]
         {
-            let eperm =
-                |_: &FsPath, _: &FsPath| Err(std::io::Error::from_raw_os_error(libc::EPERM));
+            let mut eperm = NoLinks {
+                disk: Disk::default(),
+                error: || std::io::Error::from_raw_os_error(libc::EPERM),
+            };
             assert!(matches!(
-                publish_new_with(dir.path(), "4.json", b"x", eperm).unwrap(),
+                publish_new_with(dir.path(), "4.json", b"x", &mut eperm).unwrap(),
                 Published::Written
             ));
         }
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// [`Disk`] on a filesystem whose hard links fail with `error`.
+    struct NoLinks {
+        disk: Disk,
+        error: fn() -> std::io::Error,
+    }
+
+    impl Steps for NoLinks {
+        fn write_item(&mut self, file: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
+            self.disk.write_item(file, bytes)
+        }
+        fn keep_item(&mut self, file: &FsPath) -> std::io::Result<()> {
+            self.disk.keep_item(file)
+        }
+        fn barrier(&mut self, dirs: &[PathBuf]) -> std::io::Result<()> {
+            self.disk.barrier(dirs)
+        }
+        fn link(&mut self, _: &FsPath, _: &FsPath) -> std::io::Result<()> {
+            Err((self.error)())
+        }
+        fn sys(&mut self) -> &mut dyn sync::Sys {
+            self.disk.sys()
+        }
     }
 
     /// Archive R3-S2: one writer per directory — a second lock on it is
@@ -950,12 +934,68 @@ mod tests {
         }
     }
 
+    /// One log of steps and syscalls, in the order they were taken.
+    type Log = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// The operating system's syscalls, each recorded (`fsync`, `full`,
+    /// `syncfs`, and the file's last two path components).
+    struct RecordedSys {
+        log: Log,
+    }
+
+    impl RecordedSys {
+        fn note(&self, what: &str, path: &FsPath) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{what} {}", in_dir(path)));
+        }
+    }
+
+    impl sync::Sys for RecordedSys {
+        #[cfg(target_vendor = "apple")]
+        fn fsync(&mut self, file: &std::fs::File, path: &FsPath) -> std::io::Result<()> {
+            self.note("fsync", path);
+            sync::Os.fsync(file, path)
+        }
+        fn full_sync(&mut self, file: &std::fs::File, path: &FsPath) -> std::io::Result<()> {
+            self.note("full", path);
+            sync::Os.full_sync(file, path)
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        fn syncfs(&mut self, file: &std::fs::File, path: &FsPath) -> std::io::Result<()> {
+            self.note("syncfs", path);
+            sync::Os.syncfs(file, path)
+        }
+    }
+
     /// [`Disk`], each step recorded (an item or checkpoint file by its
-    /// path in DIR).
-    #[derive(Default)]
+    /// path in DIR, the barrier with the names of the directories it is
+    /// handed) in one log with the syscalls it issues.
     struct Recorder {
-        disk: Disk,
-        log: Vec<String>,
+        disk: Disk<RecordedSys>,
+        log: Log,
+    }
+
+    impl Recorder {
+        fn new() -> Self {
+            let log = Log::default();
+            Self {
+                disk: Disk {
+                    sys: RecordedSys { log: log.clone() },
+                    items: Vec::new(),
+                },
+                log,
+            }
+        }
+
+        fn note(&self, step: String) {
+            self.log.lock().unwrap().push(step);
+        }
+
+        fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
     }
 
     fn in_dir(file: &FsPath) -> String {
@@ -971,20 +1011,27 @@ mod tests {
 
     impl Steps for Recorder {
         fn write_item(&mut self, file: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
-            self.log.push(format!("write {}", in_dir(file)));
+            self.note(format!("write {}", in_dir(file)));
             self.disk.write_item(file, bytes)
         }
         fn keep_item(&mut self, file: &FsPath) -> std::io::Result<()> {
-            self.log.push(format!("keep {}", in_dir(file)));
+            self.note(format!("keep {}", in_dir(file)));
             self.disk.keep_item(file)
         }
         fn barrier(&mut self, dirs: &[PathBuf]) -> std::io::Result<()> {
-            self.log.push("barrier".to_string());
+            let names: Vec<_> = dirs
+                .iter()
+                .map(|dir| dir.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            self.note(format!("barrier {}", names.join(",")));
             self.disk.barrier(dirs)
         }
         fn link(&mut self, from: &FsPath, to: &FsPath) -> std::io::Result<()> {
-            self.log.push(format!("link {}", in_dir(to)));
+            self.note(format!("link {}", in_dir(to)));
             self.disk.link(from, to)
+        }
+        fn sys(&mut self) -> &mut dyn sync::Sys {
+            self.disk.sys()
         }
     }
 
@@ -993,6 +1040,70 @@ mod tests {
         log.iter()
             .position(|s| s == step)
             .unwrap_or_else(|| panic!("no {step} in {log:?}"))
+    }
+
+    /// The syscall an item gets of its own as it is written or kept, on
+    /// this platform (none where the barrier is a `syncfs`).
+    fn item_sync() -> Option<&'static str> {
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            None
+        } else if cfg!(target_vendor = "apple") {
+            Some("fsync")
+        } else {
+            Some("full")
+        }
+    }
+
+    /// The syscalls the barrier issues on this platform, for DIR (`dir`)
+    /// and its `pages` and `blobs`.
+    fn barrier_syncs(dir: &FsPath) -> Vec<String> {
+        let dirs = [dir.to_path_buf(), dir.join("pages"), dir.join("blobs")];
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            vec![format!("syncfs {}", in_dir(dir))]
+        } else {
+            let how = if cfg!(target_vendor = "apple") {
+                "fsync"
+            } else {
+                "full"
+            };
+            dirs.iter()
+                .map(|at| format!("{how} {}", in_dir(at)))
+                .collect()
+        }
+    }
+
+    /// Check one export's `log` (which `verb`ed every one of `items`) for
+    /// the order crash consistency rests on:
+    /// - each item is written or kept, and given its own sync, before the
+    ///   one barrier, which is handed DIR, `pages` and `blobs`;
+    /// - the barrier's syncs follow it;
+    /// - the checkpoint file is fully synced under its temporary name (on
+    ///   Apple platforms, the drive-cache flush) after them, and only then
+    ///   linked to its name.
+    fn check_order(log: &[String], items: &[String], verb: &str, dir: &FsPath) {
+        let barriers = log.iter().filter(|s| s.starts_with("barrier")).count();
+        assert_eq!(barriers, 1, "{log:?}");
+        let barrier = at(log, "barrier saved,pages,blobs");
+        for item in items {
+            let step = at(log, &format!("{verb} {item}"));
+            assert!(step < barrier, "{log:?}");
+            if let Some(how) = item_sync() {
+                let synced = at(log, &format!("{how} {item}"));
+                assert!(step < synced && synced < barrier, "{item}: {log:?}");
+            }
+        }
+        let link = at(log, "link checkpoints/0.json");
+        let mut last = barrier;
+        for sync in barrier_syncs(dir) {
+            let synced = at(log, &sync);
+            assert!(last < synced, "{sync}: {log:?}");
+            last = synced;
+        }
+        let flushed = log
+            .iter()
+            .position(|s| s.starts_with("full checkpoints/.tmp-") && s.ends_with("-0.json"))
+            .unwrap_or_else(|| panic!("no full sync of the checkpoint file: {log:?}"));
+        assert!(last < flushed && flushed < link, "{log:?}");
     }
 
     /// The export's order, which its crash consistency rests on: every
@@ -1011,7 +1122,7 @@ mod tests {
         let dir = work.path().join("saved");
         let held = DirLock::take(&dir).unwrap();
         for (round, verb) in [(0, "write"), (1, "keep"), (2, "keep")] {
-            let mut steps = Recorder::default();
+            let mut steps = Recorder::new();
             let (_runtime, mut from) = if round != 1 {
                 (None, mgmt.clone())
             } else {
@@ -1021,15 +1132,8 @@ mod tests {
             let exported = export_with(&mut from, &dir, &held, &mut steps)
                 .await
                 .unwrap();
-            let log = steps.log;
             assert_eq!(exported.written, if round == 0 { vec![0] } else { vec![] });
-            assert_eq!(log.iter().filter(|s| *s == "barrier").count(), 1, "{log:?}");
-            let barrier = at(&log, "barrier");
-            for item in &items {
-                assert!(at(&log, &format!("{verb} {item}")) < barrier, "{log:?}");
-            }
-            assert_eq!(barrier, items.len(), "{log:?}");
-            assert!(at(&log, "link checkpoints/0.json") > barrier, "{log:?}");
+            check_order(&steps.log(), &items, verb, &dir);
         }
     }
 
@@ -1052,16 +1156,13 @@ mod tests {
         let refused = import_fresh(work.path(), &dir).await.unwrap_err();
         assert!(refused.contains(page.as_str()), "{refused}");
 
-        let mut steps = Recorder::default();
+        let mut steps = Recorder::new();
         export_with(&mut again, &dir, &held, &mut steps)
             .await
             .unwrap();
         assert_eq!(std::fs::read(dir.join(page)).unwrap(), whole);
-        assert!(
-            !steps.log.contains(&format!("keep {page}")),
-            "{:?}",
-            steps.log
-        );
+        let log = steps.log();
+        assert!(!log.contains(&format!("keep {page}")), "{log:?}");
         assert_eq!(import_fresh(work.path(), &dir).await.unwrap(), 0);
     }
 

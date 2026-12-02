@@ -355,9 +355,14 @@ marks changes that need caller edits or change observable behaviour.
   there already that verifies is kept; one that does not is replaced
   through a synced temporary file, as before) and made durable together
   before the first checkpoint file is published: one `syncfs` on Linux
-  (an fsync of every item and directory where it fails); on macOS a plain
-  `fsync` per item and directory, then a single `F_FULLFSYNC`; elsewhere
-  a full sync per item and of the directories. Checkpoint files are still
+  and Android (a full sync of every item and directory where it fails);
+  on Apple platforms a plain `fsync` per item and directory, the single
+  `F_FULLFSYNC` being the first checkpoint file's own full sync, before
+  its link; elsewhere a full sync per item and of the directories. The
+  platform primitives live in `checkpoints/sync.rs` (std and libc only,
+  checked for Linux, Android, Windows and iOS on their own); the
+  `syncfs` caveats (FUSE before Linux 5.14, kernels before 5.8, a
+  collection on another filesystem) are documented. Checkpoint files are still
   synced and published with a no-replace hard link, so a checkpoint file
   is never durable before every item it names; a crash can leave an item
   torn under its name, which every reader refuses by its hash and the

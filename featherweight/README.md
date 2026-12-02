@@ -113,9 +113,14 @@ holding another checkpoint under an id is an error naming it). A
 checkpoint file is never durable before the pages and blobs it names:
 those are written straight to their own names (their names are their
 hashes) and made durable together by one barrier before the first
-checkpoint file is published — one `syncfs` on Linux; on macOS an
-`fsync` per file and directory, then a single drive-cache flush
-(`F_FULLFSYNC`); elsewhere a full sync per file. A crash can leave an
+checkpoint file is published — one `syncfs` on Linux and Android; on
+macOS and other Apple platforms an `fsync` per file and directory, with
+a single drive-cache flush (`F_FULLFSYNC`, the first checkpoint file's
+own full sync, before its link); elsewhere a full sync per file. (On
+FUSE before Linux 5.14, kernels before 5.8, or with `DIR/pages` or
+`DIR/blobs` on another filesystem, `syncfs` can miss an item: a crash
+then loses the checkpoint — its restore is refused — but never restores
+it wrong.) A crash can leave an
 item file torn under its name: every reader refuses it by its hash, and
 the next export writes it again (an item file whose bytes no longer match
 its name is replaced through a synced temporary file). Temporary files a
