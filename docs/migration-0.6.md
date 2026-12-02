@@ -168,6 +168,16 @@ is replayed as absent. The new answer appears only live, which includes a
 `--seek` continuation past its horizon: a guest that polled an unserved
 path may behave differently from the handoff on.
 
+## Featherweight: the browser host
+
+| Before | 0.6.0 |
+| --- | --- |
+| `driveTurns` (a worker's or batch run's turn-driven Block) released a stop hold, or a pausing seek's landing, into one more turn at the Block's shutdown | The Block ends at its gate, `Stopped`, code 0, with no further turn and no hand-off, as natively |
+| `ManagementOptions.console` was `(key) => ConsoleSide`; an idle instance waiting on its console was polled every 20 ms | `(key, wake) => ConsoleSide`; **pass `wake` to the page's console as its nudge** (`new GuestConsole(browserConsole.attach(wake), post)`), or input never wakes an idle instance (a provider ignoring `wake` still type-checks) |
+| `IdleWait.polled()` said whether an idle wait had to be polled | Removed: an idle wait is never polled |
+| A fork restored running from a checkpoint captured stopped went live (timers, watches, the network) only once its stop hold was released | It goes live at once, as natively; only the management hold or a held restore's holds keep it from going live |
+| A checkpoint whose `providers` was not empty was refused at its restore | The network's state is restored when the Block wires the network import (`ManagementOptions.network`), in fw's envelope `{profile: "structfs.network", state}`; any other entry is refused |
+
 ## Featherweight: WASI
 
 | 0.5.0 | 0.6.0 |

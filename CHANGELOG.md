@@ -29,6 +29,60 @@ marks changes that need caller edits or change observable behaviour.
   `until`s chain; a `replay` of a Block whose checkpoint holds no cursor
   (its instance was not recorded, or it ran live after a landing) is
   `conflict`, since its state is no point of any transcript.
+- browser host: observation (spec 16, *Observation*), for instances, as
+  natively. A read of `<inst>/blocks/<b>/observe/<path>` is an
+  observation Request (`observe.ts`), taken only in an unrecorded
+  observation turn at `iso/server/observe` or `observe/pending` and
+  answered at `iso/server/observe/responses/{token}` (now in `iso/meta`);
+  `blocks/<b>` names it in `endpoints`, `meta` describes it (class
+  `observation`), writes are `permission_denied`, and a Block's own read
+  of it is refused. One batch per boundary of a running Block; served as
+  they come where it waits, an idle wait resumed, not restarted.
+  Confined (`observationStore`) and confined to the manifest's
+  `observation_arena` (checked at load); `memory.grow` pinned to -1 by
+  running a checkpointable module rewritten (`pinnable`: each grow calls
+  an appended function gated on an appended global, `PIN_GLOBAL`, whose
+  name begins with NUL; a module that grows a 64-bit memory, exports that
+  name, or whose rewrite does not compile runs as given and is not
+  checkpointable, with the reason). A restore sets only the module's own
+  mutable globals: a checkpoint naming any other is refused, as natively.
+  Globals and the arena put back; on a held instance the turn rolled back
+  from a rollback base (base-owned pages deleted when it goes), verified
+  against the hint under `verify`; on a running one a trap, or a verified
+  write outside the arena, fails the Block. Off the transcript and the
+  session log (`ManagementOptions.session`), witnessed in
+  `observationLog`. Spec tests 11, 12, 27 and 28 and the observe halves
+  of 24 and 25 are ported (`test/observation.test.ts`), with the native
+  review's cases.
+- browser host: the network for instances (spec 15; spec 16,
+  `providers`). `ManagementOptions.network` (`instanceNetwork(browserNetwork,
+  grant?)`) is an instanced import, as fw's `$net`: each Block wiring it
+  (`net` by default) gets a `ResumeView` of its own, a resumable mount
+  whose watches wait on the view and post into the Block's mailbox. A
+  checkpoint holds its handles as `providers` (`ResumeView.export`, the
+  native `Resume::export` shape), a restore imports them before the
+  Block's first operation and reconciles them when the fork goes live
+  (connections `reset`, listeners re-bound at the ports seen, or `lost`),
+  and the page reaches a Block's published port with
+  `BrowserNetwork.connect`. Restoring a checkpoint with `providers` was
+  refused here; now only a state no mount takes is. A `providers` entry is
+  fw's `$net` envelope, `{profile: "structfs.network", state}` (anything
+  else is `invalid_argument`), so a checkpoint fw writes restores here and
+  the reverse (fw's own `$net` view imports both hosts' fixture state and
+  exports it unchanged: `the_cross_host_network_checkpoints_are_fws_shape`). An instance's host port is claimed when its listener binds
+  (`view(…, {claimAtBind: true})`): a fork granted the port its live
+  original holds runs, and its listener reads `lost`, as natively. View
+  ids are bounded (`resource_limit` before anything opens, as natively),
+  and each Block's endpoint name is its key's, one to one
+  (`endpointName`: `held/c` is `held_2fc`). Spec test 16 is ported, and a
+  network checkpoint (`checkpoint-net-recorded.json`,
+  `checkpoint-net-js.json`) is byte-identical on both hosts and restores
+  on each.
+- structfs-net: a `Resume` handle lost at a restore keeps the request
+  that opened it, so the fork's export holds it, imports, and the next
+  restore tries the re-bind again (an export of a fork whose listener was
+  `lost` was refused at its import). The browser host's `ResumeView` does
+  the same.
 - featherweight-runtime: observation (spec 16 stage 3, *Observation*). A
   read of `<inst>/blocks/<b>/observe/<path>` on the management store is an
   observation Request to the Block (writes there are `permission_denied`;
@@ -425,6 +479,32 @@ marks changes that need caller edits or change observable behaviour.
   Wasmtime's types.
 
 ### Changed
+
+- browser host: **Breaking** an idle instance is woken, never polled. It
+  polled every 20 ms while its wake set (or an armed watch) named its
+  console or a granted store, since neither reached an instance driven on
+  the page's thread; zaqaru's containers always wait on both.
+  `ManagementOptions.console`'s provider is now handed a `wake` (`(key,
+  wake) => …`), and **must pass it to the page's console as its nudge**
+  (`new GuestConsole(browserConsole.attach(wake), …)`): a provider that
+  ignores it (`attach(() => {})`, as every one did) still type-checks, but
+  its instance is no longer woken by console input. A network watch posts
+  its firing and wakes the instance, and a wakeup that comes while it is
+  busy is kept for its next wait. `IdleWait.polled` is removed.
+- browser host: **Breaking** a restored running Block goes live while its
+  stop hold holds it, as natively: a fork restored running from a
+  checkpoint captured stopped reconciles its network and arms its timers
+  and watches at once (they wait for its release no more). Only the
+  management hold, or a held restore's holds, keep a fork from going
+  live.
+- browser host: **Breaking** a stopped Block shut down outside an
+  instance ends at its gate. `driveTurns` (a worker's or batch run's
+  turn-driven Block) released a stop hold, and a pausing seek's landing,
+  into one more turn when the Block was shut down; now it waits there for
+  the shutdown and ends the Block where it stands, `Stopped`, code 0,
+  with no further turn and no hand-off, as the reference runtime does
+  (spec 16, *Driving*, *Shutdown*; `a_stopped_block_shut_down_ends_at_its_gate`).
+  Spec 16 no longer lists it as a known divergence.
 
 #### fw: exporting checkpoints flushes the drive once, not twice per page
 

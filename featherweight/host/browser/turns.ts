@@ -17,10 +17,12 @@
 // | `2` finished | the run ends, as `run` returning would |
 // | `3` stopped | the Block's stop hold: no ordinary turn until it is released |
 //
-// `driveTurns` releases a stop hold (and a pausing seek's landing) only by
-// the Block's shutdown, through its `release` hook; an instance
-// (instance.ts) drives the same `TurnDriver` a turn at a time and takes
-// holds between turns. Observation is a later stage.
+// `driveTurns` waits out a stop hold (and a pausing seek's landing) until
+// the Block's shutdown, through its `release` hook, and then ends the
+// Block where it stands, at its gate, with no further turn — as natively
+// a held instance shut down runs nothing (spec 16, *Driving*, *Shutdown*);
+// an instance (instance.ts) drives the same `TurnDriver` a turn at a time
+// and takes holds between turns.
 
 import { canonicalText, parsePath, status, StoreError, type StoreValue } from "./structfs-host.ts";
 import type { PreambleProfile, RecordingStore, ReplayingStore } from "./transcript.ts";
@@ -83,12 +85,36 @@ export function manifestReplayKey(manifest: Record<string, unknown>): string | u
   return key;
 }
 
+/// The manifest's `observation_arena` (spec 16, *The observation path*),
+/// if it declares one: `{"first": p, "pages": n}`, `n` positive pages from
+/// page `p`, inside a 32-bit memory; as a byte range `[start, end)`.
+export function manifestArena(manifest: Record<string, unknown>): [number, number] | undefined {
+  if (!Object.hasOwn(manifest, "observation_arena")) return undefined;
+  const arena = manifest["observation_arena"];
+  const field = (name: string): number | undefined => {
+    const n = (arena as Record<string, unknown>)[name];
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+  };
+  if (arena !== null && typeof arena === "object" && !Array.isArray(arena) && Object.keys(arena).length === 2) {
+    const first = field("first");
+    const pages = field("pages");
+    if (first !== undefined && pages !== undefined && pages > 0 && first + pages <= 65536) {
+      return [first * 65536, (first + pages) * 65536];
+    }
+  }
+  throw invalidManifest(
+    `\`observation_arena\` must be {"first": p, "pages": n}, n positive pages within a 32-bit memory, not ${canonicalText(arena as StoreValue)}`,
+  );
+}
+
 /// A module's turn declaration, checked against its exports (spec 16,
 /// *The manifest*): a module that exports `turn` must declare
 /// `turn.unit`, and a manifest that declares `turn` must belong to a module
-/// that exports it. A malformed `replay_key` is refused too.
+/// that exports it. A malformed `replay_key` or `observation_arena` is
+/// refused too.
 export function turnDeclaration(manifest: Record<string, unknown>, exportsTurn: boolean): TurnSpec | undefined {
   manifestReplayKey(manifest);
+  manifestArena(manifest);
   const turn = manifestTurn(manifest);
   if (turn !== undefined && !exportsTurn) {
     throw invalidManifest("the manifest declares `turn` but the module does not export it");
@@ -296,9 +322,11 @@ export interface DriveOptions {
   /// An idle Block's wait for its wake set (live): the `woke` of the turn
   /// it begins. `IsoStore.idleWait`.
   idleWait: () => unknown;
-  /// Wait until a hold is released: a stop hold, or a seek paused at its
-  /// landing. In this stage only the Block's shutdown releases one; by
-  /// default the wait ends at once.
+  /// Wait until the Block's shutdown, while a stop hold (or a seek paused
+  /// at its landing) holds it: outside an instance nothing else releases
+  /// one. The Block then ends at its gate, with no further turn (spec 16,
+  /// *Driving*, *Shutdown*). Without it, a pausing seek's landing does not
+  /// wait (an instance waits between turns instead).
   release?: () => void;
   /// A seek to a unit landed: fast-forward seeded sources past what the
   /// prefix consumed.
@@ -369,10 +397,10 @@ export function driveTurns(options: DriveOptions): number {
         driver.woken(options.idleWait());
         continue;
       case "release":
-        // Its stop hold, released.
+        // Its stop hold holds it until its shutdown, which releases
+        // nothing into a turn: the Block ends here, at its gate.
         release();
-        driver.released();
-        continue;
+        return 0;
       case "turn":
         if (driver.turn() === FINISHED) return 0;
     }
@@ -397,6 +425,9 @@ export class TurnDriver {
   state: Status = { kind: "start" };
   /// Turns run (the driver counter).
   count = 0;
+  /// A pausing seek's landing was held until the Block's shutdown: it
+  /// ends at its gate, never handed off.
+  private ended = false;
 
   constructor(options: DriveOptions) {
     this.options = options;
@@ -421,8 +452,14 @@ export class TurnDriver {
     // evaluating its argument).
     const profile = replaying.land();
     this.options.landed?.(profile);
-    // Held at the landing point until released.
-    if (pause) (this.options.release ?? (() => {}))();
+    // Held at the landing point until the Block's shutdown, which hands
+    // nothing off: it ends there.
+    const release = this.options.release;
+    if (pause && release !== undefined) {
+      release();
+      this.ended = true;
+      return;
+    }
     replaying.handOff();
   }
 
@@ -435,12 +472,14 @@ export class TurnDriver {
     if (cancelled?.() === true) {
       throw new StoreError(status.CANCELLED, "block shutdown (immediate)", { kind: "cancelled" });
     }
+    if (this.ended) return "end";
     const horizon = replaying?.stampHorizon();
     if (horizon !== undefined) {
       const now = guest.stamp();
       if (now === undefined) throw unexported(horizon);
       if (now > horizon) throw unitRefused(horizon, now);
       if (now === horizon) this.land();
+      if (this.ended) return "end";
     }
     if (this.replays()) {
       const replay = replaying as ReplayingStore;

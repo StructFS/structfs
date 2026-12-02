@@ -11,7 +11,9 @@
 // checkpoints that name it, plus one for each capture, import or restore
 // in progress that selected it (a `Provisional`), so a concurrent release
 // never deletes an item out from under one. An unreferenced item stays
-// until it is deleted (`null`) or the store ends.
+// until it is deleted (`null`) or the store ends — but one an in-place
+// observation's rollback base put there, and nothing else touched since,
+// goes with the last base that names it.
 //
 // The archive itself is synchronous; only hashing is not (SubtleCrypto
 // answers a promise), so a write of an item is hashed first, then stored.
@@ -320,6 +322,11 @@ interface Item {
   refs: number;
   /// Captures, imports and restores in progress that selected it.
   provisional: number;
+  /// Put here by an in-place observation's rollback base, and touched by
+  /// nothing else since (no upload, capture, import or checkpoint): the
+  /// bases delete it once none names it (spec 16, *Inspecting a held
+  /// instance in place*).
+  baseOwned: boolean;
 }
 
 /// One entry of `checkpoints`.
@@ -356,9 +363,12 @@ export class Provisional {
   readonly items: string[] = [];
   private released = false;
   private readonly archive: Archive;
+  /// A rollback base's: what it puts in the store is base-owned.
+  readonly base: boolean;
 
-  constructor(archive: Archive) {
+  constructor(archive: Archive, base = false) {
     this.archive = archive;
+    this.base = base;
   }
 
   /// Give the references back (once).
@@ -428,7 +438,11 @@ export class Archive {
         throw resourceLimit(`the archive's quota of ${this.limits.quota} bytes is full`);
       }
       this.stored += bytes.length;
-      items.set(name, { bytes, refs: 0, provisional: 0 });
+      items.set(name, { bytes, refs: 0, provisional: 0, baseOwned: guard?.base === true });
+    } else if (guard?.base !== true) {
+      // An upload or a capture of the same bytes: no base's any more.
+      const item = items.get(name);
+      if (item !== undefined) item.baseOwned = false;
     }
     if (guard !== undefined) {
       const item = items.get(name);
@@ -463,8 +477,19 @@ export class Archive {
     const item = this.items(kind).get(name);
     if (item === undefined) return false;
     item.provisional += 1;
+    if (!guard.base) item.baseOwned = false;
     guard.items.push(`${kind}/${name}`);
     return true;
+  }
+
+  /// Delete `name` if it is base-owned and nothing names it now: what a
+  /// dropped rollback base leaves behind. An item anything else put,
+  /// selected or named stays.
+  releaseBaseOwned(kind: Kind, name: string): void {
+    const item = this.items(kind).get(name);
+    if (item === undefined || !item.baseOwned || item.refs > 0 || item.provisional > 0) return;
+    this.items(kind).delete(name);
+    this.stored = Math.max(0, this.stored - item.bytes.length);
   }
 
   /// An item's bytes.
@@ -580,7 +605,10 @@ export class Archive {
       this.charge(size);
       for (const at of items) {
         const item = this.itemAt(at);
-        if (item !== undefined) item.refs += 1;
+        if (item !== undefined) {
+          item.refs += 1;
+          item.baseOwned = false;
+        }
       }
       const from = this.checkpoints.get(id)?.from;
       this.checkpoints.set(id, { kind: "held", from, value: cloneValue(value), items, size });
@@ -611,7 +639,10 @@ export class Archive {
     this.charge(size);
     for (const item of items) {
       const found = this.itemAt(item);
-      if (found !== undefined) found.refs += 1;
+      if (found !== undefined) {
+        found.refs += 1;
+        found.baseOwned = false;
+      }
     }
     this.next = after;
     this.checkpoints.set(id, { kind: "held", from: undefined, value: cloneValue(value), items, size });

@@ -68,9 +68,9 @@ export async function prepareBlock(
         idleWait: () => built.iso.idleWait(),
         idleReturned: () => built.iso.fixWake(),
         landed: (profile) => built.sources?.fastForward(profile.entropyWords, profile.clockTicks),
-        // Only a shutdown releases a hold in this stage: a batch run has
-        // no one to ask for one, so a hold is released at once, as a
-        // shutdown — which the Block then sees requested.
+        // Outside an instance only a shutdown ends a hold: a batch run has
+        // no one to ask for one, so a held Block is shut down at once, and
+        // ends at its gate.
         release: () => built.iso.requestShutdown(),
         ...options.drive,
       };

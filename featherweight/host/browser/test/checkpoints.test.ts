@@ -10,7 +10,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 
-import { Archive, holdsReference, nameOf, PAGE_SIZE, Provisional } from "../archive.ts";
+import { Archive, cloneValue, holdsReference, nameOf, PAGE_SIZE, Provisional } from "../archive.ts";
 import { guestIn, guestOut } from "../checkpoint.ts";
 import { ManagementStore } from "../manage.ts";
 import { canonicalText, StoreError, status, type HostStore, type StoreValue } from "../structfs-host.ts";
@@ -26,14 +26,21 @@ import {
   definition,
   opened,
   exportCounter,
+  exportNetwork,
   fixture,
   instanceOf,
   links,
+  memoryNetworks,
+  netAnswers,
+  netDefinition,
+  netRead,
   QuietConsole,
   seededStore,
   statusIs,
   turnWhen,
+  type Views,
 } from "./checkpoint-export.ts";
+import { BrowserNetwork, instanceNetwork } from "../net-grant.ts";
 
 const counter = (): Promise<Buffer> => fixture("turn-counter.wasm");
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -593,4 +600,148 @@ test("23. this host's checkpoint is the committed one, and the native one", asyn
   const text = await exportCounter();
   assert.equal(text, (await fixture("checkpoint-js.json")).toString());
   assert.equal(text, (await fixture("checkpoint-recorded.json")).toString());
+});
+
+// === 16. The network ===
+
+/// Spec 16 test 16, as featherweight-runtime's `restore_reconciles_the_network`:
+/// `turn-net` holds a listener and a connection on its own `MemoryNetwork`.
+/// After a `running` restore the connection reads `reset`, the listener is
+/// re-bound at its port, and new ids follow the held ones; a `held` restore
+/// reconciles nothing until released.
+test("16. restore reconciles the network", async () => {
+  const views: Views = new Map();
+  const mgmt = liveStore({ network: memoryNetworks(views) });
+  const artifact = await blob(mgmt, await fixture("turn-net.wasm"));
+  const inst = instanceOf(await mgmt.write("instances", netDefinition(artifact)));
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  assert.notEqual(netRead(views, "held/c", "tcp/conns/0"), undefined);
+  const id = await checkpoint(mgmt, inst);
+  const captured = await entry(mgmt, id, "held/c");
+  const providers = captured["providers"] as Record<string, Record<string, unknown>>;
+  assert.deepEqual(Object.keys(providers), ["services/net"]);
+  // In fw's `$net` envelope: the profile it holds, and the view's state.
+  assert.equal(providers["services/net"]?.["profile"], "structfs.network");
+  assert.notEqual(providers["services/net"]?.["state"], undefined);
+  // A resumable mount is no effect.
+  assert.deepEqual(captured["effects"], []);
+
+  const fork = await restore(mgmt, id);
+  // The fork is stopped (its stop hold), but live: reconciled.
+  const until = performance.now() + 10_000;
+  while (netRead(views, "held/c#2", "tcp/listeners/0/state") !== "listening") {
+    assert.ok(performance.now() < until, "never reconciled");
+    await sleep(2);
+  }
+  assert.equal(((await mgmt.read(blockAt(fork, "held/c#2", "turn"))) as Record<string, unknown>)["status"], "stopped");
+  assert.equal(netRead(views, "held/c#2", "tcp/listeners/0/local"), "0.0.0.0:80");
+  assert.equal(netRead(views, "held/c#2", "tcp/conns/0/state"), "reset");
+  assert.equal(views.get("held/c#2")?.write("tcp/connect", { to: "127.0.0.1:80" }), "tcp/conns/1");
+
+  // Held: nothing reconciles until the release.
+  const held = await restore(mgmt, id, { start: "held" });
+  await turnWhen(mgmt, held, "held/c#3", () => true);
+  await sleep(50);
+  assert.equal(netRead(views, "held/c#3", "tcp/listeners/0"), undefined);
+  // Released, its stop hold keeps it held; resumed, it goes live.
+  await mgmt.write(`instances/outstanding/${held}/paused`, false);
+  await sleep(20);
+  assert.equal(netRead(views, "held/c#3", "tcp/listeners/0"), undefined);
+  await mgmt.write(blockAt(held, "held/c#3", "turn"), { resume: true });
+  const resumed = performance.now() + 10_000;
+  while (netRead(views, "held/c#3", "tcp/listeners/0/state") !== "listening") {
+    assert.ok(performance.now() < resumed, "never reconciled");
+    await sleep(2);
+  }
+  // A bare state (or another profile) is refused at the restore.
+  for (const forged of [providers["services/net"]?.["state"], { profile: "other", state: {} }]) {
+    const value = cloneValue(await mgmt.read(`checkpoints/${id}`)) as Record<string, Record<string, Record<string, unknown>>>;
+    (value["blocks"]?.["held/c"] as Record<string, unknown>)["providers"] = { "services/net": forged };
+    const imported = checkpointOf(await mgmt.write("checkpoints", value as StoreValue));
+    const refused = await refusal(mgmt.write("instances", { from: { path: `checkpoints/${imported}` } }));
+    assert.equal(refused.code, status.INVALID_ARGUMENT, refused.message);
+    await mgmt.write(`checkpoints/${imported}`, null);
+  }
+  for (const at of [held, fork, inst]) await release(mgmt, at);
+});
+
+test("23. a network checkpoint taken natively restores here, and this host's is the native one", async () => {
+  const native = (await fixture("checkpoint-net-recorded.json")).toString();
+  for (const text of [native, (await fixture("checkpoint-net-js.json")).toString()]) {
+    const exported = decodeValueJson(text.trim()) as Record<string, unknown>;
+    const views: Views = new Map();
+    const mgmt = seededStore(7, { network: memoryNetworks(views) });
+    for (const [item, bytes] of Object.entries(exported["items"] as Record<string, StoreValue>)) {
+      assert.equal(await mgmt.write(item.split("/")[0] as string, bytes), item);
+    }
+    const id = checkpointOf(await mgmt.write("checkpoints", exported["checkpoint"]));
+    // A fresh store: its first instance is the fork, keyed `held/c`.
+    const got = await netAnswers(mgmt, views, id, "held/c");
+    assert.equal(canonicalText(got), canonicalText(exported["network"]));
+    assert.equal(got["conn"], "reset");
+  }
+  const text = await exportNetwork();
+  assert.equal(text, (await fixture("checkpoint-net-js.json")).toString());
+  assert.equal(text, native);
+});
+
+/// The page reaches a Block's published port through the network the
+/// instances are granted (`instanceNetwork`), and a restored Block's
+/// listener there once its fork goes live — zaqaru's Jupyter check's
+/// path to its server.
+test("the page reaches a restored Block's published port", async () => {
+  const network = new BrowserNetwork();
+  const publish = { publish: [{ guest: 80, host: "127.0.0.1:8080" }] };
+  const granted = instanceNetwork(network, () => publish);
+  const views: Views = new Map();
+  const mgmt = liveStore({
+    network: {
+      ...granted,
+      view: (key) => {
+        const view = granted.view(key);
+        views.set(key, view);
+        return view;
+      },
+    },
+  });
+  const artifact = await blob(mgmt, await fixture("turn-net.wasm"));
+  const inst = instanceOf(await mgmt.write("instances", netDefinition(artifact)));
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  await network.whenListening(8080);
+  const id = await checkpoint(mgmt, inst);
+  // A running fork granted the port its live original's listener holds
+  // runs, as natively: its re-bind fails, and its listener reads `lost`.
+  const rival = await restore(mgmt, id);
+  const until = performance.now() + 10_000;
+  const rivalTurn = blockAt(rival, "held/c#2", "turn");
+  while (((await mgmt.read(rivalTurn)) as Record<string, unknown>)["status"] !== "stopped") {
+    assert.ok(performance.now() < until);
+    await sleep(2);
+  }
+  // Its go-live reconciled the listener: lost, the port still the original's.
+  while (views.get("held/c#2")?.read("tcp/listeners/0/state") !== "lost") {
+    assert.ok(performance.now() < until, "the rival's listener was never lost");
+    await sleep(2);
+  }
+  const original = network.connect(8080);
+  assert.equal(original.local, "held_2fc:80");
+  await original.close();
+  await release(mgmt, rival);
+  // The original goes, and its port with it.
+  await release(mgmt, inst);
+  await sleep(10);
+  assert.throws(() => network.connect(8080), (error: unknown) => error instanceof StoreError && error.code === status.CONFLICT);
+  // A held fork listens on nothing.
+  const held = await restore(mgmt, id, { start: "held" });
+  await turnWhen(mgmt, held, "held/c#3", () => true);
+  await sleep(20);
+  assert.throws(() => network.connect(8080));
+  await release(mgmt, held);
+  // A running one re-binds its published port, and the page reaches it.
+  const fork = await restore(mgmt, id);
+  await network.whenListening(8080, AbortSignal.timeout(10_000));
+  const connection = network.connect(8080);
+  assert.equal(connection.local, "held_2fc_234:80");
+  await connection.close();
+  await release(mgmt, fork);
 });

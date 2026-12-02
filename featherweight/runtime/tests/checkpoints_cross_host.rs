@@ -6,7 +6,11 @@
 //! restores it, and its own export of the same run
 //! (`checkpoint-js.json`, written by its `test/record-fixture.ts`) restores
 //! here. Both answer the counter's `count` and `hash` as the original
-//! would.
+//! would. A second pair holds network state: `turn-net` checkpointed
+//! holding a listener and a connection on its own `MemoryNetwork` (its
+//! `providers`, `checkpoint-net-recorded.json` and the browser's
+//! `checkpoint-net-js.json`, byte-identical), each restored running on the
+//! other host and reconciled as the original's fork was.
 //!
 //! The browser host compiles no text format, so the guests its checkpoint
 //! tests run are published here as binaries too: the counter's
@@ -20,8 +24,8 @@
 //! then `node test/record-fixture.ts` in the browser host. Both fixture
 //! directories must stay byte-identical (`the_cross_host_fixtures_are_mirrored`).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use featherweight_runtime::{
@@ -305,9 +309,272 @@ fn selfmanage() -> String {
     scripted(&[(&[], 0), (&ops, 0)], 0)
 }
 
+/// `turn-net`: wired the network at `services/net`, its first turn listens
+/// on port 80 and connects to it, and stops; every later turn idles with
+/// no wake set (spec 16 test 16, and the network checkpoint both hosts
+/// export).
+fn net() -> String {
+    scripted(
+        &[(
+            &[
+                Op::Write("services/net/tcp/listen", r#"{"port":80}"#),
+                Op::Write("services/net/tcp/connect", r#"{"to":"127.0.0.1:80"}"#),
+            ],
+            3,
+        )],
+        1,
+    )
+}
+
+/// `turn-sleeper`: its first turn waits on its console alone (a wake set
+/// with no deadline) and idles; the turn it wakes in finishes. An idle
+/// instance driven on the page's thread wakes on the console's own nudge.
+fn sleeper() -> String {
+    let wake = r#"{"watches":[{"path":"iso/console/ready","tag":"tty"}]}"#;
+    scripted(&[(&[Op::Write("iso/turn/wake", wake)], 1)], 2)
+}
+
+/// `turn-sleeper-twice`: as `turn-sleeper`, but the turn its console wakes
+/// it in reads what was typed and idles on the console again; the next
+/// wake finishes. Its second wake comes only if the console nudges again.
+fn sleeper_twice() -> String {
+    let wake = r#"{"watches":[{"path":"iso/console/ready","tag":"tty"}]}"#;
+    scripted(
+        &[
+            (&[Op::Write("iso/turn/wake", wake)], 1),
+            (&[Op::Read("iso/console/rx/64")], 1),
+        ],
+        2,
+    )
+}
+
+/// `turn-after-sleeper`: its wake set is `iso/time/after/100` alone; it
+/// idles three times, and finishes in the turn after the third wake. A
+/// viewer pulling faster than every 100 ms must not keep it idle (native
+/// review B1: an idle wait an observation breaks is resumed).
+fn after_sleeper() -> String {
+    let wake = r#"{"watches":[{"path":"iso/time/after/100","tag":"t"}]}"#;
+    scripted(
+        &[(&[Op::Write("iso/turn/wake", wake)], 1), (&[], 1), (&[], 1)],
+        2,
+    )
+}
+
+/// `turn-counter-grower`: every ordinary turn first grows its memory by
+/// nothing, trapping if the grow is refused: an observation's pin left
+/// set would fail its next turn.
+fn counter_grower() -> String {
+    let wat = counter_wat();
+    let at = "    ;; Every other turn writes its state in page 0.\n";
+    assert!(wat.contains(at));
+    wat.replace(
+        at,
+        &format!("{at}    (if (i32.lt_s (memory.grow (i32.const 0)) (i32.const 0)) (then unreachable))\n"),
+    )
+}
+
+/// `turn-counter-netprobe`: its `probe` reads `services/net/policy`, a
+/// network path of class `input`, where the counter reads its peer's
+/// `count`.
+fn counter_netprobe() -> String {
+    let wat = counter_wat();
+    let peer = r#"(data (i32.const 1840) "services/peer/count")"#;
+    assert!(wat.contains(peer));
+    wat.replace(peer, r#"(data (i32.const 1840) "services/net/policy")"#)
+}
+
+/// `turn-counter-strayret`: its `probe`'s read of `iso/random/int` and its
+/// write to `iso/console/tx` put their ret records outside the arena (at
+/// 4096 and 4104, in page 0).
+fn counter_strayret() -> String {
+    let wat = counter_wat();
+    let read = "(i32.const 1096) (i32.const 14) (i32.const 393248)";
+    let write = "(i32.const 393240)";
+    assert_eq!(wat.matches(read).count(), 1);
+    assert_eq!(wat.matches(write).count(), 1);
+    wat.replace(read, "(i32.const 1096) (i32.const 14) (i32.const 4096)")
+        .replace(write, "(i32.const 4104)")
+}
+
+/// `turn-observe-one`: stops in its first ordinary turn; each observation
+/// turn takes one Request (`iso/server/observe`, through its arena, page
+/// 1) and answers none, so a batch of several spans several turns.
+fn observe_one() -> String {
+    let manifest = r#"{"turn":{"unit":"steps"},"observation_arena":{"first":1,"pages":1}}"#;
+    format!(
+        r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $bump (export "bump") (mut i32) (i32.const 65544))
+  (data (i32.const 1024) "{}")
+  (data (i32.const 1200) "iso/server/observe")
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (i32.add (local.get $len) (i32.const 8))))
+    (local.get $p))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {}))
+    (i32.const 0))
+  (func (export "turn") (param $budget i64) (result i32)
+    (if (i64.eqz (local.get $budget)) (then
+      (global.set $bump (i32.const 65544))
+      (drop (call $read (i32.const 1200) (i32.const 18) (i32.const 65536)))
+      (return (i32.const 1))))
+    (i32.const 3)))
+"#,
+        manifest.replace('"', "\\22"),
+        manifest.len()
+    )
+}
+
+/// `turn-net-waiter`: its first turn listens on port 80 and waits on
+/// `tcp/ready/wait` alone, and idles; the turn a connection wakes it in
+/// finishes. An instance's routed wake watch posts its firing and wakes it.
+fn net_waiter() -> String {
+    let wake = r#"{"watches":[{"path":"services/net/tcp/ready/wait","tag":"net"}]}"#;
+    scripted(
+        &[(
+            &[
+                Op::Write("services/net/tcp/listen", r#"{"port":80}"#),
+                Op::Write("iso/turn/wake", wake),
+            ],
+            1,
+        )],
+        2,
+    )
+}
+
+// === Observation's variants (as featherweight-runtime's tests/checkpoints.rs
+// derives them) ===
+
+/// What the counter's `written_pages` reports: its bitmap, page 0 and page
+/// 6 (its observation arena).
+const REPORT: &str = "(i32.or (i32.load8_u (i32.const 2700)) (i32.const 65))";
+
+/// `turn-counter-badhint`: its hint never reports page 6, the arena its
+/// observation turns write (spec 16, *The fixture guest*).
+fn counter_badhint() -> String {
+    let wat = counter_wat();
+    assert!(wat.contains(REPORT));
+    wat.replace(REPORT, &format!("(i32.and {REPORT} (i32.const 0xbf))"))
+}
+
+/// The locals line of the counter's observation turn, where its variants
+/// change it.
+const OBSERVE_LOCALS: &str =
+    "(func $observe (result i32)\n    (local $p i32) (local $end i32) (local $path i32) (local $pn i32) (local $tok i32)";
+
+/// `turn-counter-leaky`: its observation turns also write page 7, outside
+/// the arena.
+fn counter_leaky() -> String {
+    let wat = counter_wat();
+    assert!(wat.contains(OBSERVE_LOCALS));
+    wat.replace(
+        OBSERVE_LOCALS,
+        &format!("{OBSERVE_LOCALS}\n    (i32.store8 (i32.const 458800) (i32.const 1))"),
+    )
+}
+
+/// `turn-counter-heapalloc`: its `block_alloc` stays the ordinary one in
+/// observation turns.
+fn counter_heapalloc() -> String {
+    let wat = counter_wat();
+    let arena = "    (if (global.get $arena)\n      (then";
+    assert!(wat.contains(arena));
+    wat.replace(arena, "    (if (i32.const 0)\n      (then")
+}
+
+/// The counter's last answer, for anything else it is asked.
+const OBSERVED_ELSE: &str = "    (drop (call $write (local.get $tok) (local.get $tn) (i32.const 1392) (i32.const 31)\n      (i32.const 393232))))";
+
+/// `turn-counter-arena-writer`: a two-page arena (pages 6 and 7) whose
+/// observation turns, once they have answered, write a byte of page 7 —
+/// which neither its hint nor the host's deliveries name, so only the
+/// arena restore puts it back — and which answers `leak` with that byte as
+/// the turn found it.
+fn counter_arena_writer() -> String {
+    let wat = counter_wat();
+    let arena = r#"\22observation_arena\22:{\22first\22:6,\22pages\22:1}"#;
+    let end = "        (br $scan)))\n    (i32.const 2))";
+    assert!(wat.contains(arena) && wat.contains(OBSERVED_ELSE));
+    assert_eq!(wat.matches(end).count(), 1);
+    wat.replace(arena, &arena.replace("pages\\22:1", "pages\\22:2"))
+        .replace(
+            end,
+            "        (br $scan)))\n    (i32.store8 (i32.const 458800) (i32.const 1))\n    \
+             (i32.const 2))",
+        )
+        .replace(
+            OBSERVED_ELSE,
+            &format!(
+                "    (if (i32.eq (local.get $c) (i32.const 108)) (then
+      (call $obs_send (local.get $tok) (local.get $tn)
+        (call $obs_num (i64.load8_u (i32.const 458800)) (call $obs_begin)))
+      (return)))
+{OBSERVED_ELSE}"
+            ),
+        )
+}
+
+/// `turn-counter-reporting`: also answers `report` in its observation
+/// turns: the byte its `written_pages` last reported at 2704.
+fn counter_reporting() -> String {
+    let wat = counter_wat();
+    assert!(wat.contains(OBSERVED_ELSE));
+    wat.replace(
+        OBSERVED_ELSE,
+        &format!(
+            "    (if (i32.eq (local.get $c) (i32.const 114)) (then
+      (call $obs_send (local.get $tok) (local.get $tn)
+        (call $obs_num (i64.load8_u (i32.const 2704)) (call $obs_begin)))
+      (return)))
+{OBSERVED_ELSE}"
+        ),
+    )
+}
+
+/// `turn-counter-stamper`: its observation turns move `turn_stamp` (a
+/// global put back after the turn).
+fn counter_stamper() -> String {
+    let wat = counter_wat();
+    assert!(wat.contains(OBSERVE_LOCALS));
+    wat.replace(
+        OBSERVE_LOCALS,
+        &format!("{OBSERVE_LOCALS}\n    (global.set $ticks (i64.const 999999))"),
+    )
+}
+
+/// `turn-selfobserve`: wired its own management store at
+/// `services/manage`, its second turn reads its own `observe/count`
+/// (refused at once: observation is the management side's), and it
+/// finishes.
+fn selfobserve() -> String {
+    let block = PathComponent::encode("held/c").to_string();
+    let observe = format!("services/manage/instances/self/blocks/{block}/observe/count");
+    scripted(&[(&[], 0), (&[Op::Read(&observe)], 2)], 2)
+}
+
 /// The guests the browser host's checkpoint tests run, by fixture name.
 fn guests() -> Vec<(&'static str, String)> {
     vec![
+        ("turn-counter-badhint.wasm", counter_badhint()),
+        ("turn-counter-leaky.wasm", counter_leaky()),
+        ("turn-counter-heapalloc.wasm", counter_heapalloc()),
+        ("turn-counter-arena-writer.wasm", counter_arena_writer()),
+        ("turn-counter-reporting.wasm", counter_reporting()),
+        ("turn-counter-stamper.wasm", counter_stamper()),
+        ("turn-selfobserve.wasm", selfobserve()),
+        ("turn-counter-grower.wasm", counter_grower()),
+        ("turn-counter-netprobe.wasm", counter_netprobe()),
+        ("turn-counter-strayret.wasm", counter_strayret()),
+        ("turn-observe-one.wasm", observe_one()),
+        ("turn-after-sleeper.wasm", after_sleeper()),
+        ("turn-sleeper-twice.wasm", sleeper_twice()),
+        ("turn-net.wasm", net()),
+        ("turn-sleeper.wasm", sleeper()),
+        ("turn-net-waiter.wasm", net_waiter()),
         ("turn-counter-nohint.wasm", counter_nohint()),
         ("turn-counter-underreporting.wasm", counter_underreporting()),
         ("turn-zeroer.wasm", ZEROER.to_string()),
@@ -717,6 +984,241 @@ async fn export_counter() -> Value {
     ]))
 }
 
+// === A checkpoint with network state (spec 16, `providers`) ===
+
+/// A Block's view of the network, resumable: a checkpoint's export and
+/// import, and the reconcile at a restore's going live.
+struct NetView(structfs_net::Resume<structfs_net::MemoryNetwork>);
+
+impl featherweight_runtime::SeekResume for NetView {
+    fn replayed(&self, _: featherweight_runtime::Replayed<'_>) {}
+
+    fn resume(&self) -> structfs_core_store::DetachedFuture<()> {
+        let resume = self.0.resume();
+        Box::pin(async move {
+            resume.await;
+            Ok(())
+        })
+    }
+
+    /// The state in fw's `$net` envelope (featherweight/src/network.rs
+    /// `NetView`), `{profile: "structfs.network", state}`, so an fw
+    /// checkpoint and a browser one share one shape.
+    fn export(&self) -> structfs_core_store::DetachedFuture<Option<Value>> {
+        let export = self.0.export();
+        Box::pin(async move {
+            Ok(Some(Value::Map(BTreeMap::from([
+                ("profile".to_string(), Value::from("structfs.network")),
+                ("state".to_string(), export.await?),
+            ]))))
+        })
+    }
+
+    fn import(&self, state: &Value) -> Result<(), structfs_core_store::Error> {
+        let shape = || {
+            structfs_core_store::Error::invalid_argument(
+                "a network provider's checkpoint state is {profile: \"structfs.network\", state}",
+            )
+        };
+        let Value::Map(map) = state else {
+            return Err(shape());
+        };
+        if map.len() != 2 || map.get("profile") != Some(&Value::from("structfs.network")) {
+            return Err(shape());
+        }
+        self.0.import(map.get("state").ok_or_else(shape)?)
+    }
+}
+
+type Views = Arc<Mutex<HashMap<String, structfs_net::Resume<structfs_net::MemoryNetwork>>>>;
+
+/// An instanced network import: each Block its own view of its own
+/// in-memory network, kept in `views` by transcript key (the browser
+/// host's `test/checkpoint-export.ts` wires the same).
+fn network(views: &Views) -> featherweight_runtime::HostStore {
+    let views = views.clone();
+    featherweight_runtime::instanced_host_store(move |_, key| {
+        let view = structfs_net::Resume::new(structfs_net::MemoryNetwork::new());
+        views.lock().unwrap().insert(key.to_string(), view.clone());
+        Ok(featherweight_runtime::resumable_host_store(
+            view.clone(),
+            Arc::new(NetView(view)),
+        ))
+    })
+}
+
+const NET_DEFINITION: &str = r#"{"assembly": "held",
+  "blocks": {"c": {"artifact": "net.wasm"}},
+  "public": "c",
+  "imports": {"net": "the network"},
+  "wiring": ["c:/services/net -> $net"]}"#;
+
+/// What Block `key`'s view reads at `at`.
+async fn net_read(views: &Views, key: &str, at: &str) -> Option<Value> {
+    let mut view = views.lock().unwrap()[key].clone();
+    view.read_detached(&Path::parse(at).unwrap())
+        .await
+        .unwrap()
+        .map(|record| record.as_value().unwrap().clone())
+}
+
+/// A running fork of checkpoint `id` (its Block `key`), once reconciled:
+/// what its listener and connection read, and where its next connect
+/// lands.
+async fn net_answers(
+    mgmt: &mut ManagementStore,
+    views: &Views,
+    id: u64,
+    key: &str,
+) -> BTreeMap<String, Value> {
+    let request = json(&format!(r#"{{"from": {{"path": "checkpoints/{id}"}}}}"#));
+    let fork = put(mgmt, "instances", request).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = views.lock().unwrap().contains_key(key);
+        if found
+            && net_read(views, key, "tcp/listeners/0/state").await == Some(Value::from("listening"))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never reconciled");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut out = BTreeMap::new();
+    for (name, at) in [
+        ("listener", "tcp/listeners/0/state"),
+        ("local", "tcp/listeners/0/local"),
+        ("conn", "tcp/conns/0/state"),
+    ] {
+        out.insert(name.to_string(), net_read(views, key, at).await.unwrap());
+    }
+    let mut view = views.lock().unwrap()[key].clone();
+    let next = view
+        .write_detached(
+            &Path::parse("tcp/connect").unwrap(),
+            Record::parsed(json(r#"{"to": "127.0.0.1:80"}"#)),
+        )
+        .await
+        .unwrap();
+    out.insert("next".to_string(), Value::from(next.to_string()));
+    put(mgmt, &fork.to_string(), Value::Null).await;
+    out
+}
+
+/// `turn-net` checkpointed stopped, holding a listener and a connection:
+/// the export — the checkpoint value (its `providers` the view's state),
+/// every page and blob it names, and what a running fork's network reads.
+async fn export_network() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("net.wasm"), wat::parse_str(net()).unwrap()).unwrap();
+    let runtime = runtime();
+    let views: Views = Arc::default();
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_imports(HashMap::from([("net".to_string(), network(&views))]));
+    let inst = put(&mut mgmt, "instances", json(NET_DEFINITION)).await;
+    let turn = format!("{inst}/blocks/{}/turn", PathComponent::encode("held/c"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = get(&mut mgmt, &turn)
+            .await
+            .and_then(|t| t.get(&Path::parse("status").unwrap()).cloned());
+        if status == Some(Value::from("stopped")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never stopped");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let taken = put(
+        &mut mgmt,
+        &format!("{inst}/checkpoints"),
+        Value::Map(BTreeMap::new()),
+    )
+    .await;
+    let value = get(&mut mgmt, &taken.to_string()).await.unwrap();
+    let mut items = Vec::new();
+    collect_links(&value, &mut items);
+    let mut bytes = BTreeMap::new();
+    for item in &items {
+        bytes.insert(item.clone(), get(&mut mgmt, item).await.unwrap());
+    }
+    let id = taken
+        .to_string()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // The original is released first: the fork's view is its own anyway.
+    put(&mut mgmt, &inst.to_string(), Value::Null).await;
+    let network = net_answers(&mut mgmt, &views, id, "held/c#2").await;
+    Value::Map(BTreeMap::from([
+        ("checkpoint".to_string(), value),
+        ("items".to_string(), Value::Map(bytes)),
+        (
+            "network".to_string(),
+            Value::Map(network.into_iter().collect()),
+        ),
+    ]))
+}
+
+/// The network run's checkpoint here is the committed one, byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_network_run_checkpoints_the_committed_export() {
+    let committed = std::fs::read(fixtures_dir().join("checkpoint-net-recorded.json")).unwrap();
+    let mut text = encode(&export_network().await);
+    text.push(b'\n');
+    assert_eq!(
+        String::from_utf8(text).unwrap(),
+        String::from_utf8(committed).unwrap(),
+        "the network run's checkpoint drifted from checkpoint-net-recorded.json"
+    );
+}
+
+/// Each host's network checkpoint imports into a fresh store, restores
+/// running, and reconciles as the original's fork did: its listener
+/// re-bound at the port it saw, its connection `reset`, new ids past the
+/// held ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn either_hosts_network_checkpoint_restores_here() {
+    for fixture in ["checkpoint-net-recorded.json", "checkpoint-net-js.json"] {
+        let export = decode(&std::fs::read(fixtures_dir().join(fixture)).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let views: Views = Arc::default();
+        let mut mgmt = runtime
+            .management_store(dir.path())
+            .with_imports(HashMap::from([("net".to_string(), network(&views))]));
+        let Some(Value::Map(items)) = export.get(&Path::parse("items").unwrap()).cloned() else {
+            panic!("{fixture}: no items")
+        };
+        for (item, bytes) in items {
+            let (collection, _) = item.split_once('/').unwrap();
+            put(&mut mgmt, collection, bytes).await;
+        }
+        let value = export
+            .get(&Path::parse("checkpoint").unwrap())
+            .cloned()
+            .unwrap();
+        let imported = put(&mut mgmt, "checkpoints", value).await;
+        let id = imported
+            .to_string()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // A fresh store: its first instance is the fork, keyed `held/c`.
+        let got = net_answers(&mut mgmt, &views, id, "held/c").await;
+        let Some(Value::Map(want)) = export.get(&Path::parse("network").unwrap()).cloned() else {
+            panic!("{fixture}: no network answers")
+        };
+        assert_eq!(got, want, "{fixture}");
+        assert_eq!(got["conn"], Value::from("reset"), "{fixture}");
+        assert_eq!(got["listener"], Value::from("listening"), "{fixture}");
+    }
+}
+
 fn encode(value: &Value) -> Vec<u8> {
     structfs_serde_store::MultiCodec::standard()
         .encode(value, &Format::VALUE_JSON)
@@ -739,6 +1241,9 @@ async fn regenerate_checkpoint_fixtures() {
     let mut text = encode(&export_counter().await);
     text.push(b'\n');
     publish("checkpoint-recorded.json", &text);
+    let mut text = encode(&export_network().await);
+    text.push(b'\n');
+    publish("checkpoint-net-recorded.json", &text);
     let mut cases = encode(&cases_value());
     cases.push(b'\n');
     publish("checkpointable-cases.json", &cases);

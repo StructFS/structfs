@@ -9,6 +9,7 @@ import { SeededSources } from "./determinism.ts";
 import { IsoStore, type IsoStoreOptions } from "./iso-store.ts";
 import { MetaLens, type Mount } from "./meta-lens.ts";
 import { Namespace } from "./namespace.ts";
+import type { Observations } from "./observe.ts";
 import { tapStore, type SessionEvent } from "./session.ts";
 import type { Turns } from "./turns.ts";
 import { WOULD_WAIT, type TriedRead } from "./net-store.ts";
@@ -101,6 +102,56 @@ export interface BlockStoreConfig {
   /// cursor (spec 16, *Restoring*): the first `from` operations are passed
   /// over.
   replayFrom?: number;
+  /// The Block's observation Requests (spec 16, *Observation*;
+  /// observe.ts): while an observation turn runs, every operation is
+  /// outside the run — served live and confined (`observationStore`),
+  /// recorded, replayed and witnessed by nothing but `onObservation`.
+  observations?: Observations;
+  /// The observation log (spec 16, *A separate witness*): every operation
+  /// of an observation turn, under `block`.
+  onObservation?: (event: SessionEvent) => void;
+}
+
+/// What an observation turn may not do (spec 16, *Confined*).
+const notObservable = (): StoreError =>
+  new StoreError(status.PERMISSION_DENIED, "operation not permitted in an observation turn", {
+    kind: "permission_denied",
+  });
+
+/// What an observation turn's operations reach (spec 16, *Confined*):
+/// beneath `/iso` only `iso/turn/*` and the observation Requests, and host
+/// paths whose descriptors declare class `observation` (read live, never
+/// pinned, tried once where they park); every write but an observation
+/// response, and everything else, refused `permission_denied`.
+export function observationStore(iso: HostStore, lens: MetaLens): HostStore {
+  return {
+    read(path: string): StoreValue | undefined {
+      const parts = path.split("/");
+      if (parts[0] === "iso") {
+        if (parts[1] === "turn") return iso.read(path);
+        if (path === "iso/server/observe" || path === "iso/server/observe/pending") return iso.read(path);
+        throw notObservable();
+      }
+      const routed = lens.route(path);
+      const descriptor = routed === undefined ? undefined : lens.peek(path);
+      if (routed === undefined || descriptor?.class !== "observation" || descriptor.readable === false) {
+        throw notObservable();
+      }
+      const rest = routed.rest.join("/");
+      if (descriptor.blocking === true) {
+        // Tried once, as in any turn: an observation turn never waits.
+        const tried = (routed.mount.store as { tryRead?: (path: string) => TriedRead }).tryRead;
+        if (tried === undefined) return undefined;
+        const now = tried.call(routed.mount.store, rest);
+        return now === WOULD_WAIT ? undefined : now.value;
+      }
+      return routed.mount.store.read(rest);
+    },
+    write(path: string, value: StoreValue): string {
+      if (/^iso\/server\/observe\/responses\/[^/]+$/.test(path)) return iso.write(path, value);
+      throw notObservable();
+    },
+  };
 }
 
 /// The stream an output write's path is, if it is one.
@@ -201,27 +252,45 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   if (config.console !== undefined) options.console = config.console;
   if (config.turns !== undefined) options.turns = config.turns;
   if (config.shuttingDown !== undefined) options.shuttingDown = config.shuttingDown;
+  if (config.observations !== undefined) options.observations = config.observations;
   const network = config.network;
   const mounts: Mount[] = [];
   if (config.config !== undefined) mounts.push({ prefix: CONFIG_MOUNT, store: new ConfigStore(config.config) });
   if (network !== undefined) {
-    mounts.push({ prefix: NETWORK_MOUNT, store: network.store, resumable: network.resume !== undefined });
+    mounts.push({
+      prefix: NETWORK_MOUNT,
+      store: network.store,
+      resumable: network.resume !== undefined,
+      watch: (id, rest, at) => network.watch(id, rest, at),
+      unwatch: (id) => network.unwatch(id),
+    });
   }
   // Host stores wired into the namespace (an instance's imports).
   for (const mount of config.mounts ?? []) mounts.push(mount);
   const lens = new MetaLens(mounts, entries === undefined && record === true ? "recording" : "live");
   if (mounts.length > 0) options.capabilities = mounts.map((mount) => mount.prefix);
-  if (network !== undefined) {
+  if (mounts.some((mount) => mount.watch !== undefined)) {
+    // Watches on a mount that waits on its paths: each is armed with the
+    // mount it routes to; a cancel reaches every such mount (one that never
+    // armed the id ignores it).
     options.watchRoute = {
       lens,
-      arm: (id, at) => network.watch(id, at.slice(NETWORK_MOUNT.length + 1), at),
-      cancel: (id) => network.unwatch(id),
+      watches: (at) => lens.route(at)?.mount.watch !== undefined,
+      arm: (id, at) => {
+        const routed = lens.route(at);
+        routed?.mount.watch?.(id, routed.rest.join("/"), at);
+      },
+      cancel: (id) => {
+        for (const mount of mounts) mount.unwatch?.(id);
+      },
       // A wake-set target tried once before an idle wait (spec 16).
       ready: (at) => {
-        const tried = (network.store as { tryRead?: (path: string) => TriedRead }).tryRead;
-        if (tried === undefined) return false;
+        const routed = lens.route(at);
+        const store = routed?.mount.store;
+        const tried = (store as { tryRead?: (path: string) => TriedRead } | undefined)?.tryRead;
+        if (store === undefined || tried === undefined) return false;
         try {
-          return tried.call(network.store, at.slice(NETWORK_MOUNT.length + 1)) !== WOULD_WAIT;
+          return tried.call(store, (routed as { rest: string[] }).rest.join("/")) !== WOULD_WAIT;
         } catch {
           // A refused or failed target counts as fired, as natively.
           return true;
@@ -317,6 +386,20 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
     built.store = {
       read: (path) => (path === "iso/turn/woke" || path.startsWith("iso/turn/woke/") ? iso.read(path) : inner.read(path)),
       write: (path, value) => inner.write(path, value),
+    };
+  }
+  const observations = config.observations;
+  if (observations !== undefined) {
+    // An observation turn's operations are outside the run (spec 16):
+    // none reaches the recorder, the replayer or the session tap; each is
+    // witnessed in the observation log, `iso/turn/woke` included.
+    const inner = built.store;
+    const confined = observationStore(iso, lens);
+    const witness = config.onObservation;
+    const observed = witness === undefined ? confined : tapStore(confined, options.block ?? "block", witness);
+    built.store = {
+      read: (path) => (observations.observing ? observed.read(path) : inner.read(path)),
+      write: (path, value) => (observations.observing ? observed.write(path, value) : inner.write(path, value)),
     };
   }
   return built;

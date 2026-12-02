@@ -9,9 +9,9 @@ taking, the page and blob stores, incremental capture, restoring,
 stage 3: *Observation* — the observation path, confined observation
 turns, the arena, in-place rollback, forks and live views, with `fw
 restore --observe` and `fw --record`'s observation log). The browser host
-has stage 1 but *Turns Under Determinism*, and holds, the management store
-and checkpoints (one turn-driven Block per instance); observation and the
-`Simulation` scheduler are later (*What Changes From Today*).
+has stage 1 but *Turns Under Determinism*, holds, the management store,
+checkpoints (network state included) and observation, one turn-driven
+Block per instance; `Simulation` is later (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from
@@ -2071,13 +2071,22 @@ Node checks it needs:
 - the transcript lines above in `transcript.ts`;
 - the held-shutdown rule (*Driving*, *Shutdown*) everywhere. Its
   instances (`instance.ts`) follow it: shut down held, they end where
-  they stand. Its bare turn driver (`driveTurns` in `turns.ts`, a Block
-  run without an instance) is a **known divergence**: shut down, it
-  still releases a stopped Block's stop hold into a turn, where the
-  reference runtime ends the Block at its gate
+  they stand. So does its bare turn driver (`driveTurns` in `turns.ts`,
+  a Block run without an instance): a stopped Block, or one held at a
+  pausing seek's landing, waits there for its shutdown and then ends at
+  its gate with no further turn, as the reference runtime's does
   (`a_stopped_block_shut_down_ends_at_its_gate` in
-  `featherweight/runtime/tests/turns_cross_host.rs`). The browser's next
-  stage fixes it.
+  `featherweight/runtime/tests/turns_cross_host.rs`);
+- the network for its instances, resumed on restore (a `providers`
+  entry, in the reference `Resume`'s shape), and a way for the page to
+  reach a Block's published port.
+
+It has all of these. A browser cannot cap a module's own memory, so
+there an observation turn's `memory.grow` is pinned by running a
+checkpointable module rewritten: each `memory.grow` calls an appended
+function that answers -1 while an appended, exported global is set (the
+artifact blob stays the bytes given). Its observation is for instances
+(the management store's); a Block it runs in a worker has none.
 
 This is zaqaru's ask 7. Acceptance is staged for it (below).
 
@@ -2517,12 +2526,12 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     the idle return, as `wake_after` is under the virtual clock, and a
     resumed wait keeps them (*The observation path*). A hold still starts
     the wait afresh at its release.
-17. **`iso/server`'s listing.** The reference `/iso` surface describes the
-    observation paths in `iso/meta`, but `read iso/server` still lists
-    only `requests` and `responses`, which the browser host's parity
-    fixtures pin. *Recommendation:* add `observe` to the listing when the
-    browser host gains observation (stage 2 of the acceptance), and
-    regenerate the parity fixtures then.
+17. **`iso/server`'s listing.** Both reference hosts describe the
+    observation paths in `iso/meta` and serve them, but `read iso/server`
+    still lists only `requests` and `responses`, which the browser host's
+    parity fixtures pin. *Recommendation:* the browser host has
+    observation now: add `observe` to the listing on both hosts together,
+    and regenerate the parity fixtures then.
 
 ## Relation to Other Chapters
 

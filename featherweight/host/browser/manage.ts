@@ -16,7 +16,9 @@
 //   │       └── blocks/<b>/
 //   │           ├── turn             {status, held, unit, stamp?, turns, wake?,
 //   │           │                     checkpointable, reason?, step?}
-//   │           └── step             write {"budget": n}: one turn
+//   │           ├── step             write {"budget": n}: one turn
+//   │           ├── endpoints        {observe: <path>}: unlisted paths, as strings
+//   │           └── observe/…        observation Requests (not listed)
 //   ├── checkpoints/<c>              checkpoint values
 //   ├── pages/sha256_<hex>           memory pages
 //   ├── blobs/sha256_<hex>           definitions and artifacts
@@ -28,7 +30,8 @@
 //
 // This host's instances hold one turn-driven Block each (instance.ts):
 // a definition names exactly one Block, its artifact a blob already in
-// `blobs` (a page has no files), its imports the store's (`imports`).
+// `blobs` (a page has no files), its imports the store's (`imports`, the
+// network, `manageImport`).
 
 import {
   Archive,
@@ -45,11 +48,18 @@ import {
 } from "./archive.ts";
 import { baseKey, blockPlan, type CaptureJob } from "./checkpoint.ts";
 import type { ConsoleSide } from "./console.ts";
-import { Instance, type CaptureRequest, type Determinism, type InstanceOptions } from "./instance.ts";
+import {
+  Instance,
+  type CaptureRequest,
+  type Determinism,
+  type InstanceNetwork,
+  type InstanceOptions,
+} from "./instance.ts";
 import type { Mount } from "./meta-lens.ts";
 import { encodeComponent, keyOf } from "./namecode.ts";
+import type { SessionEvent } from "./session.ts";
 import { canonicalText, parsePath, status, StoreError, type HostStore, type StoreValue } from "./structfs-host.ts";
-import { moduleShape, type ModuleShape } from "./wasm-module.ts";
+import { moduleShape, pinnable, type ModuleShape } from "./wasm-module.ts";
 
 /// Where the spawn collection is mounted.
 const INSTANCES = "instances";
@@ -65,6 +75,12 @@ export interface ManagementOptions {
   /// Host stores a definition's imports may name (`"imports": {name: …}`,
   /// wired `"<block>:/<prefix> -> $<name>"`).
   imports?: Record<string, HostStore>;
+  /// The network (spec 15), an instanced import (`network.import`, `net`
+  /// by default): each Block wired it gets a view of its own, resumable —
+  /// a checkpoint holds its handles (`providers`), and a restore
+  /// reconciles them when the fork goes live. `instanceNetwork`
+  /// (net-grant.ts) makes one of the page's `BrowserNetwork`.
+  network?: InstanceNetwork;
   /// Keep a transcript of every instance's Block: a checkpoint then holds
   /// its `cursor` (`transcript` reads it).
   record?: boolean;
@@ -74,11 +90,23 @@ export interface ManagementOptions {
   /// The import name a definition wires to reach this store itself (its
   /// guest view, `instances/self` its own instance).
   manageImport?: string;
-  /// The console each instance's Block gets (by transcript key).
-  console?: (key: string) => ConsoleSide | undefined;
+  /// The console each instance's Block gets (by transcript key). `wake`
+  /// is how it wakes an idle instance waiting on it: hand it to the page's
+  /// console as its nudge (`new GuestConsole(browserConsole.attach(wake),
+  /// …)`). An idle instance is never polled, so a console that changes
+  /// without calling `wake` is seen only when something else wakes it.
+  console?: (key: string, wake: () => void) => ConsoleSide | undefined;
   /// Verification mode (spec 16): every capture hashes every page and
-  /// checks the Block's `written_pages` hint.
+  /// checks the Block's `written_pages` hint, and so does every in-place
+  /// observation's rollback; a live view fails its Block when it wrote
+  /// outside its arena.
   verify?: boolean;
+  /// The session log's witness (spec 12): every boundary operation and
+  /// turn line of every instance's Block (`SessionLog.witness`).
+  session?: (event: SessionEvent) => void;
+  /// The observation log's witness (spec 16, *A separate witness*): every
+  /// operation of every observation turn, apart from the session log.
+  observationLog?: (event: SessionEvent) => void;
   /// Bounds: the archive's quota in bytes (`BROWSER_QUOTA`, 1 GiB, by
   /// default), and the checkpoints it holds.
   quota?: number;
@@ -200,6 +228,14 @@ const I64_MAX = 2n ** 63n - 1n;
 /// past the ceiling the embedder gives.
 export const BROWSER_QUOTA = 1024 * 1024 * 1024;
 
+/// An artifact as it runs (`ManagementStore.compile`).
+interface Compiled {
+  module: WebAssembly.Module;
+  shape: ModuleShape;
+  /// Rewritten to pin its memory (wasm-module.ts `pinnable`).
+  pinned: boolean;
+}
+
 /// What a restore adds to an instance's making.
 interface Extra {
   restore?: InstanceOptions["restore"];
@@ -312,6 +348,11 @@ export class ManagementStore {
       if (instance !== undefined && parts[3] === "store") {
         return instance.request("read", parts.slice(4).join("/"));
       }
+      // `blocks/<b>/observe/<path>`: an observation Request (spec 16).
+      if (instance !== undefined && parts[3] === "blocks" && parts[5] === "observe") {
+        if (keyOf(parts[4] ?? "") !== instance.key) return undefined;
+        return instance.observe(parts.slice(6).join("/"));
+      }
     }
     return this.peek(parts, undefined);
   }
@@ -375,11 +416,19 @@ export class ManagementStore {
         if (rest.length === 0) return { [name]: { path: `${at}/blocks/${name}` } };
         if (keyOf(rest[0] ?? "") !== instance.key) return undefined;
         const [verb, ...beneath] = rest.slice(1);
+        // `observe` reads run observation turns: named as a string, never
+        // listed as a Reference (spec 16, *No side-effecting References*).
+        const endpoints = { observe: `${at}/blocks/${name}/observe` };
         if (verb === undefined) {
-          return { turn: { path: `${at}/blocks/${name}/turn` }, step: { path: `${at}/blocks/${name}/step` } };
+          return {
+            turn: { path: `${at}/blocks/${name}/turn` },
+            step: { path: `${at}/blocks/${name}/step` },
+            endpoints,
+          };
         }
         if (verb === "turn") return navigate(instance.turnValue(), beneath);
         if (verb === "step") return navigate(stepSchema(), beneath);
+        if (verb === "endpoints") return navigate(endpoints, beneath);
         return undefined;
       }
       default:
@@ -471,6 +520,13 @@ export class ManagementStore {
       }
       case "blocks": {
         const [name, verb] = rest;
+        if (verb === "observe") {
+          // Observation is read-only (spec 16): whatever a write did would
+          // be rolled back on a held instance, and must change nothing on a
+          // running one.
+          if (keyOf(name ?? "") !== instance.key) throw notFound(`${at}/${sub.join("/")}`);
+          throw denied("observation is read-only: a write to observe/... is refused");
+        }
         if (rest.length !== 2 || (verb !== "turn" && verb !== "step")) break;
         const key = keyOf(name ?? "");
         if (key === undefined) throw invalid(`'${name ?? ""}' spells no block name`);
@@ -529,16 +585,43 @@ export class ManagementStore {
   /// Each artifact compiled once, with its shape, by blob name: a spawn or
   /// restore of an artifact compiled already reuses its module (a viewer
   /// restores many checkpoints of one large module).
-  private readonly compiled = new Map<string, { module: WebAssembly.Module; shape: ModuleShape }>();
+  private readonly compiled = new Map<string, Compiled>();
   /// How many artifacts this store has compiled.
   compilations = 0;
 
-  private async compile(name: string, bytes: Uint8Array): Promise<{ module: WebAssembly.Module; shape: ModuleShape }> {
+  /// The module an artifact runs as, its shape, and whether it runs
+  /// rewritten to pin its memory. A module that cannot be rewritten (or
+  /// whose rewrite does not compile) runs as given, judged not
+  /// checkpointable with the reason: its spawn never fails for it.
+  async compile(name: string, bytes: Uint8Array): Promise<Compiled> {
     let found = this.compiled.get(name);
     if (found === undefined) {
-      const module = await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
+      // Validated first: only a valid module reaches the decoder (an
+      // invalid one is refused with the engine's own error).
+      if (!WebAssembly.validate(bytes as Uint8Array<ArrayBuffer>)) {
+        await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
+      }
+      let shape = moduleShape(bytes);
+      // A checkpointable module's observation turns pin its memory
+      // (wasm-module.ts `pinnable`): it runs rewritten so they can; its
+      // artifact blob stays the bytes it was given.
+      const unpinnable = (error: unknown): void => {
+        const why = error instanceof Error ? error.message : String(error);
+        shape = { globals: shape.globals, reason: `its code could not be rewritten to pin its memory: ${why}` };
+      };
+      let module: WebAssembly.Module | undefined;
+      if (shape.reason === undefined) {
+        try {
+          const pinned = pinnable(bytes);
+          if (pinned !== undefined) module = await WebAssembly.compile(pinned as Uint8Array<ArrayBuffer>);
+        } catch (error) {
+          unpinnable(error);
+        }
+      }
+      const pinned = module !== undefined;
+      module ??= await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
       this.compilations += 1;
-      found = { module, shape: moduleShape(bytes) };
+      found = { module, shape, pinned };
       this.compiled.set(name, found);
     }
     return found;
@@ -547,19 +630,25 @@ export class ManagementStore {
   private async instantiate(parsed: Definition, extra: Extra): Promise<Instance> {
     const artifact = this.archive.get("blobs", parsed.artifact);
     if (artifact === undefined) throw notFound(`blobs/${parsed.artifact}`);
-    const { module, shape } = await this.compile(parsed.artifact, artifact);
+    const { module, shape, pinned } = await this.compile(parsed.artifact, artifact);
     const imports = this.options.imports ?? {};
     const id = this.nextHandle;
-    const mountList: Mount[] = parsed.wires.map(([prefix, name]) => {
-      if (name === this.options.manageImport) {
-        // This store itself, as the instance's own Block sees it.
-        const view = this.guestView(id);
-        return { prefix, store: view, sinkWrites: (rest) => view.sinkWrites(rest) };
-      }
-      const store = imports[name];
-      if (store === undefined) throw invalid(`the import '${name}' is not offered by this management store`);
-      return { prefix, store };
-    });
+    const network = this.options.network;
+    const networkImport = network === undefined ? undefined : (network.import ?? "net");
+    const networked = parsed.wires.filter(([, name]) => name === networkImport);
+    if (networked.length > 1) throw invalid(`the network import $${networkImport ?? ""} is wired more than once`);
+    const mountList: Mount[] = parsed.wires
+      .filter(([, name]) => name !== networkImport)
+      .map(([prefix, name]) => {
+        if (name === this.options.manageImport) {
+          // This store itself, as the instance's own Block sees it.
+          const view = this.guestView(id);
+          return { prefix, store: view, sinkWrites: (rest) => view.sinkWrites(rest) };
+        }
+        const store = imports[name];
+        if (store === undefined) throw invalid(`the import '${name}' is not offered by this management store`);
+        return { prefix, store };
+      });
     const key = this.claim(`${parsed.assembly}/${parsed.block}`);
     const options: Parameters<typeof Instance.create>[0] = {
       id,
@@ -571,21 +660,44 @@ export class ManagementStore {
       artifactName: parsed.artifact,
       module,
       shape,
+      pinned,
       args: parsed.args,
       env: parsed.env,
       mounts: mountList,
       determinism: this.determinism,
+      archive: this.archive,
     };
+    if (this.options.session !== undefined) options.session = this.options.session;
+    if (this.options.observationLog !== undefined) options.onObservation = this.options.observationLog;
     if (this.options.record === true) options.record = true;
-    const console = this.options.console?.(key);
+    // Its console wakes it when it changes (bound once the instance is).
+    let woken: Instance | undefined;
+    const console = this.options.console?.(key, () => woken?.consoleChanged());
     if (console !== undefined) options.console = console;
     if (extra.restore !== undefined) options.restore = extra.restore;
     if (extra.replay !== undefined) options.replay = extra.replay;
     if (extra.held !== undefined) options.held = extra.held;
     if (extra.unaccepted !== undefined) options.unaccepted = extra.unaccepted;
     if (extra.accepted !== undefined) options.accepted = extra.accepted;
+    const wire = networked[0];
+    if (network !== undefined && wire !== undefined) {
+      // Its own view, made when the Block is (as fw's instanced `$net`
+      // starts each view eagerly), released when it stops.
+      options.network = { prefix: wire[0], view: network.view(key) };
+      const drop = network.drop;
+      if (drop !== undefined) options.network.drop = () => drop.call(network, key);
+    }
     this.nextHandle += 1;
-    const instance = await Instance.create(options);
+    let instance: Instance;
+    try {
+      instance = await Instance.create(options);
+    } catch (error) {
+      // Nothing started: the view made for it goes.
+      const made = options.network;
+      if (made !== undefined) (made.drop ?? (() => made.view.release()))();
+      throw error;
+    }
+    woken = instance;
     this.handles.set(id, instance);
     // The quota grows with the memories instances declare only where the
     // embedder opted in, and never past its ceiling.
@@ -630,17 +742,10 @@ export class ManagementStore {
           if (typeof effect === "string") effects.add(effect);
         }
       }
-      // A resumable provider's state cannot be reconciled here (this
-      // host offers instances no resumable mount): refused rather than
-      // dropped, so no fork wakes holding handles that name nothing.
-      const providers = new Set<string>();
-      for (const entry of Object.values(blocks)) {
-        const held = entry["providers"];
-        if (isMap(held)) for (const mount of Object.keys(held)) providers.add(mount);
-      }
-      if (providers.size > 0) {
-        throw conflict(`this host resumes no providers: ${[...providers].sort().join(", ")}`);
-      }
+      // A resumable provider's state is taken back by the restored Block's
+      // mount at its prefix (the network's), or the restore is refused
+      // (instance.ts), rather than dropped: no fork wakes holding handles
+      // that name nothing.
       if (!held) {
         const unaccepted = [...effects].sort().find((mount) => !accept.has(mount));
         if (unaccepted !== undefined) {
@@ -775,6 +880,13 @@ export class ManagementStore {
       read: (path: string) => {
         const parts = path === "" ? [] : path.split("/");
         const sub = own(parts);
+        // Observation is the management side's alone (spec 16): a Block's
+        // read of any instance's `observe/…` is refused at once, so no turn
+        // ever waits on an observation (of itself least of all).
+        const handle = parts[1] === SELF ? parts.slice(2) : parts[1] === "outstanding" ? parts.slice(3) : [];
+        if (parts[0] === INSTANCES && handle[0] === "blocks" && handle[2] === "observe") {
+          throw denied("observation is reachable only from the management side, not from a block");
+        }
         if (sub !== undefined && (sub[0] === "wait" || sub[0] === "store")) refuse(path);
         if (parts[0] === INSTANCES && parts[1] === "outstanding") {
           const other = parts.slice(3);
@@ -816,6 +928,12 @@ const node = (path: string, cls: string | undefined, description: string): Templ
 };
 
 const OBSERVATION = "observation";
+
+/// What `blocks/{name}/observe/…` does (spec 16, *Observation*).
+const OBSERVE =
+  "Observation: a read of observe/<path> is an observation Request for <path> to the Block, answered in an " +
+  "unrecorded observation turn at its next boundary (rolled back on a held instance; a live view on a running " +
+  "one); writes are refused permission_denied";
 
 /// Every template the store serves, as the native store describes it.
 const TEMPLATES: Template[] = [
@@ -886,7 +1004,14 @@ const TEMPLATES: Template[] = [
   ),
   node("instances/outstanding/{id}/endpoints", OBSERVATION, "Paths whose reads have effects, as strings: {store}"),
   node("instances/outstanding/{id}/blocks", OBSERVATION, "The instance's Blocks, by transcript key as one component"),
-  node("instances/outstanding/{id}/blocks/{name}", OBSERVATION, "One Block: {turn, step}"),
+  node("instances/outstanding/{id}/blocks/{name}", OBSERVATION, "One Block: {turn, step, endpoints}"),
+  node(
+    "instances/outstanding/{id}/blocks/{name}/endpoints",
+    OBSERVATION,
+    "Paths whose reads have effects, as strings: {observe}",
+  ),
+  node("instances/outstanding/{id}/blocks/{name}/observe", OBSERVATION, OBSERVE),
+  node("instances/outstanding/{id}/blocks/{name}/observe/{path}", OBSERVATION, OBSERVE),
   {
     ...node(
       "instances/outstanding/{id}/blocks/{name}/turn",
@@ -992,12 +1117,15 @@ function descriptorAt(template: Template, path: string): Record<string, unknown>
   return map;
 }
 
-/// Whether `parts` match the template `path`.
+/// Whether `parts` match the template `path` (a final `{path}` matches one
+/// component or more: an observed path).
 function matches(path: string, parts: readonly string[]): boolean {
   const template = path.split("/");
+  const observed = template[template.length - 1] === "{path}";
   return (
-    template.length === parts.length &&
+    (observed ? parts.length >= template.length : template.length === parts.length) &&
     template.every((t, i) => {
+      if (t === "{path}") return true;
       const p = parts[i] ?? "";
       if (t === "{id}") return idOf(p) !== undefined;
       if (t === "{name}") return keyOf(p) !== undefined;

@@ -34,6 +34,7 @@ import { AFTER_TOO_LONG, MAX_AFTER_MS, SeededSources, seededIdleUntil } from "./
 import { MAX_TEMPLATES, unwatchable, type MetaLens } from "./meta-lens.ts";
 import { keyOf } from "./namecode.ts";
 import { watchError } from "./net-grant.ts";
+import type { Observations } from "./observe.ts";
 import { parseWakeSet, wakesValue, type Turns } from "./turns.ts";
 import {
   canonicalText,
@@ -107,6 +108,11 @@ export interface IsoStoreOptions {
   /// shutdown word): a turn-driven Block's `iso/shutdown/requested` reads
   /// it at once, before the mailbox's Null is taken.
   shuttingDown?: () => boolean;
+  /// The Block's observation Requests (spec 16, observe.ts): taken at
+  /// `iso/server/observe` and `observe/pending`, answered at
+  /// `observe/responses/{token}`, only in an observation turn. Without
+  /// them the paths answer as outside one.
+  observations?: Observations;
 }
 
 /// Watches on granted stores (spec 09): judged by the target's descriptor
@@ -114,6 +120,10 @@ export interface IsoStoreOptions {
 /// arrives on the mailbox as `{"$watch": id, error?}`.
 export interface WatchRoute {
   lens: MetaLens;
+  /// Whether the mount namespace path `at` routes to waits on its paths
+  /// (a watch on one that does not is refused as unwired). Every mount
+  /// does, without it.
+  watches?(at: string): boolean;
   /// Wait on namespace path `at` for watch `id`.
   arm(id: number, at: string): void;
   /// Stop waiting for watch `id`.
@@ -135,11 +145,6 @@ export interface IdleWait {
   /// Disarm the wait without ending it (a hold): the clock stays where it
   /// stood.
   cancel(): void;
-  /// Whether something it waits on can become ready without a wakeup this
-  /// surface sees (a console, or a granted store's watch, whose nudges
-  /// reach a worker's mailbox channel, not a caller polling the wait): the
-  /// caller must poll it.
-  polled(): boolean;
 }
 
 /// Park the calling thread for `ms` milliseconds. The /iso surface runs
@@ -222,6 +227,11 @@ const META = {
   "console/tty/size": descriptor(true, false, false, false),
   "server/requests/pending": descriptor(true, false, false, true),
   "server/responses/{token}": descriptor(false, true, false, false),
+  // The observation path (spec 16): delivered only in observation turns,
+  // absent otherwise; never parks.
+  "server/observe": descriptor(true, false, false, true),
+  "server/observe/pending": descriptor(true, false, false, true),
+  "server/observe/responses/{token}": descriptor(false, true, false, false),
   "self/id": descriptor(true, false, false, false),
   "shutdown/mode": descriptor(true, false, false, false),
   "time/monotonic": descriptor(true, false, false, false),
@@ -705,6 +715,7 @@ export class IsoStore implements HostStore {
   private wakeWatching = false;
 
   private readonly shuttingDown: (() => boolean) | undefined;
+  private readonly observations: Observations | undefined;
   /// The live clock (spec 16): its offset (a restore continues it), and
   /// when it stopped, while held (on both clocks).
   private clockOffsetNs = 0n;
@@ -717,6 +728,7 @@ export class IsoStore implements HostStore {
   constructor(options: IsoStoreOptions = {}) {
     this.turns = options.turns;
     this.shuttingDown = options.shuttingDown;
+    this.observations = options.observations;
     this.console =
       options.console ??
       new NullConsole((stream, bytes) => options.onStdio?.(stream, decoder.decode(bytes)));
@@ -737,6 +749,13 @@ export class IsoStore implements HostStore {
   /// The block's identity, as iso/self/id answers it.
   get id(): string {
     return `block:${this.block}`;
+  }
+
+  /// Post a routed watch's firing (`{"$watch": id, error?}`) to the batch
+  /// queue, as a worker's mailbox receives one: an instance's mounts wait
+  /// on their own paths (instance.ts).
+  post(event: { $watch: number; error?: unknown }): void {
+    this.queue.push({ envelope: event as unknown as ServerEnvelope, at: sharedClock() });
   }
 
   /// Queue a server-protocol request (batch mode): mints the
@@ -893,6 +912,8 @@ export class IsoStore implements HostStore {
         }
         const reason = unwatchable(described.descriptor);
         if (reason !== undefined) throw notWatchable(target, reason);
+        // A mount that cannot wait on its paths is no watch target.
+        if (route?.watches?.(target) === false) throw unwired(target);
       }
     }
   }
@@ -1827,10 +1848,13 @@ export class IsoStore implements HostStore {
         return next === undefined ? undefined : Math.max(1, Math.ceil(next - sharedClock()));
       },
       cancel,
-      polled: (): boolean =>
-        targets.some((target) => target.kind === "console" || target.kind === "routed") ||
-        [...this.watches.values()].some((watch) => watch.deadline === undefined),
     };
+  }
+
+  /// The page's console nudged a caller that waits on it without a
+  /// mailbox (an instance, instance.ts): it may nudge again.
+  consoleNudged(): void {
+    this.console.nudged();
   }
 
   read(path: string): StoreValue | undefined {
@@ -1872,6 +1896,10 @@ export class IsoStore implements HostStore {
       const node = { path: armed.path, tag: armed.tag } as Record<string, unknown>;
       return (watch[2] === undefined ? node : node[watch[2]]) as StoreValue;
     }
+    // The observation path (spec 16): Requests are delivered only in an
+    // observation turn.
+    if (path === "iso/server/observe") return this.observations?.take();
+    if (path === "iso/server/observe/pending") return this.observations?.takeAll() ?? [];
     const cancelled = path.match(/^iso\/server\/cancelled\/([^/]+)$/);
     if (cancelled !== null) {
       // As natively: false while the request is in flight, true once it
@@ -2063,6 +2091,17 @@ export class IsoStore implements HostStore {
     route(path, this.turns !== undefined);
     if (path === "iso/turn/wake" && this.turns !== undefined) {
       this.setWake(this.turns, value);
+      return path;
+    }
+    const observed = path.match(/^iso\/server\/observe\/responses\/([^/]+)$/);
+    if (observed !== null) {
+      // An observation token's answer; one the Block was not given in this
+      // observation turn is acknowledged and dropped.
+      const token = u64Of(observed[1] ?? "");
+      if (token === undefined) {
+        throw new StoreError(status.INVALID_ARGUMENT, `bad response token '${observed[1] ?? ""}'`);
+      }
+      if (token <= BigInt(Number.MAX_SAFE_INTEGER)) this.observations?.respond(Number(token), value);
       return path;
     }
     const response = path.match(/^iso\/server\/responses\/([^/]+)$/);

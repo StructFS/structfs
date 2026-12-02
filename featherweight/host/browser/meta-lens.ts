@@ -71,6 +71,13 @@ export interface Mount {
   /// Writes the mount itself says are sink writes (a management store's,
   /// on the writer's own instance; spec 16, *Sinks*), `rest` beneath it.
   sinkWrites?: (rest: string) => boolean;
+  /// Watches on the mount's paths (spec 09, and a wake set's, spec 16):
+  /// wait on `rest` (beneath the prefix; `at` the namespace path) for
+  /// watch `id`, its firing reaching the Block's mailbox as `{"$watch":
+  /// id, error?}`; and stop waiting. A mount without them is not
+  /// watchable (a watch on it is refused as unwired).
+  watch?: (id: number, rest: string, at: string) => void;
+  unwatch?: (id: number) => void;
 }
 
 /// The most templates one mount pins (the native `MAX_TEMPLATES`).
@@ -262,6 +269,24 @@ export class MetaLens {
       this.pending.push(record(mount.prefix, template, parsed.descriptor));
     }
     return { kind: "found", descriptor: parsed.descriptor, pinned: inserted !== undefined };
+  }
+
+  /// The descriptor `at` declares, read without pinning it (spec 16: an
+  /// observation turn's reads change nothing a recording pins), in every
+  /// mode, replay included: pinned first, otherwise the mount's lens, read
+  /// live. `undefined` when none can be read.
+  peek(at: string): Descriptor | undefined {
+    const routed = this.route(at);
+    if (routed === undefined) return undefined;
+    const { mount, rest } = routed;
+    const pinned = this.meta.get(mount.prefix)?.lookup(rest);
+    if (pinned !== undefined) return pinned;
+    try {
+      const found = mount.store.read(rest.length === 0 ? "meta" : `meta/${rest.join("/")}`);
+      return found === undefined ? undefined : descriptorOf(found)?.descriptor;
+    } catch {
+      return undefined;
+    }
   }
 
   /// The class the transcript obeys for `at`: the `/iso` defaults beneath

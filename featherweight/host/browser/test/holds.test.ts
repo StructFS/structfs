@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import { after, test } from "node:test";
 
 import { Archive, idOf, isZero, nameOf, PAGE_SIZE } from "../archive.ts";
+import { BrowserConsole, GuestConsole } from "../console.ts";
 import { IsoStore } from "../iso-store.ts";
 import { nextTask, yieldKind, yieldVia } from "../instance.ts";
 import { BROWSER_QUOTA, ManagementStore } from "../manage.ts";
@@ -31,9 +32,12 @@ import {
   definition,
   fixture,
   instanceOf,
+  memoryNetworks,
+  netDefinition,
   QuietConsole,
   statusIs,
   turnWhen,
+  type Views,
 } from "./checkpoint-export.ts";
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
@@ -198,9 +202,9 @@ test("unread events are captured, and posted again, in the order the mailbox del
   assert.deepEqual((tie.read(PENDING) as unknown[]).map((event) => canonicalText(event)), order);
 });
 
-// === S5: providers are refused ===
+// === S5: a provider's state no mount takes is refused ===
 
-test("a checkpoint holding a provider's state is refused, naming the mount", async () => {
+test("a checkpoint holding the state of a mount the restored namespace does not wire is refused, naming it", async () => {
   const exported = decodeValueJson((await fixture("checkpoint-recorded.json")).toString().trim()) as Record<string, unknown>;
   const mgmt = opened(new ManagementStore({ determinism: { mode: "seeded", seed: 7 }, console: () => new QuietConsole() }));
   for (const [item, bytes] of Object.entries(exported["items"] as Record<string, StoreValue>)) {
@@ -475,15 +479,93 @@ test("a step's budget is any positive i64, as natively", async () => {
   await mgmt.write(`instances/outstanding/${inst}`, null);
 });
 
-test("an idle wait is polled only when something it waits on cannot wake it", () => {
-  const plain = new IsoStore({ turns: new Turns("ticks") });
-  const wait = plain.beginIdle();
-  assert.equal(wait.polled(), false);
-  wait.cancel();
-  const turnsState = new Turns("ticks");
-  const console = new IsoStore({ turns: turnsState, console: new QuietConsole() });
-  console.write("iso/turn/wake", { watches: [{ path: "iso/console/ready", tag: "tty" }] });
-  const consoleWait = console.beginIdle();
-  assert.equal(consoleWait.polled(), true);
-  consoleWait.cancel();
+// === Push wakeups (review N7) ===
+
+/// Every `setTimeout` an instance arms while `during` runs, by its delay —
+/// delegated to the real one, so nothing else changes.
+async function timeoutsDuring(during: () => Promise<void>): Promise<number[]> {
+  const real = globalThis.setTimeout;
+  const delays: number[] = [];
+  globalThis.setTimeout = ((handler: () => void, ms?: number) => {
+    delays.push(ms ?? 0);
+    return real(handler, ms);
+  }) as typeof setTimeout;
+  try {
+    await during();
+  } finally {
+    globalThis.setTimeout = real;
+  }
+  return delays;
+}
+
+/// Wait without arming a timer (a test's own sleep would be counted).
+async function idleFor(ms: number): Promise<void> {
+  const until = performance.now() + ms;
+  while (performance.now() < until) await new Promise((resolve) => setImmediate(resolve));
+}
+
+test("an idle instance waiting on its console wakes on the page's nudge, never polled", async () => {
+  const page = new BrowserConsole();
+  const mgmt = liveStore({
+    console: (_key, wake) =>
+      new GuestConsole(page.attach(wake), (message) => {
+        if (message.type === "console-err") page.receiveErr(message.bytes);
+      }),
+  });
+  const inst = await spawn(mgmt, "turn-sleeper.wasm");
+  await turnWhen(mgmt, inst, "held/c", statusIs("idle"));
+  // Idle on the console alone, with nothing due: it sleeps, arming no
+  // timer (a poll would arm one every 20 ms).
+  const armed = await timeoutsDuring(() => idleFor(150));
+  assert.deepEqual(armed, []);
+  assert.equal(await turns(mgmt, inst), 1);
+  // Input: the page nudges, and the Block wakes in the turn that finishes.
+  const typed = performance.now();
+  await page.write("x\n");
+  const finished = await mgmt.read(`instances/outstanding/${inst}/wait`);
+  assert.deepEqual(finished, { name: "c", state: "stopped", code: 0 });
+  assert.ok(performance.now() - typed < 1000);
+  assert.equal(await turns(mgmt, inst), 2);
+});
+
+test("an idle instance waiting on its console twice is woken twice: each nudge re-arms the next", async () => {
+  const page = new BrowserConsole();
+  const mgmt = liveStore({
+    console: (_key, wake) =>
+      new GuestConsole(page.attach(wake), (message) => {
+        if (message.type === "console-err") page.receiveErr(message.bytes);
+      }),
+  });
+  const inst = await spawn(mgmt, "turn-sleeper-twice.wasm");
+  await turnWhen(mgmt, inst, "held/c", statusIs("idle"));
+  // Waiting (not about to look): the input reaches it only by a nudge.
+  await idleFor(50);
+  await page.write("x\n");
+  // Woken, it reads the line and idles on its console again.
+  await turnWhen(mgmt, inst, "held/c", (turn) => turn["turns"] === 2 && turn["status"] === "idle");
+  const armed = await timeoutsDuring(() => idleFor(100));
+  assert.deepEqual(armed, []);
+  assert.equal(await turns(mgmt, inst), 2);
+  // The second input wakes it too: the first nudge was re-armed.
+  await page.write("y\n");
+  const finished = await mgmt.read(`instances/outstanding/${inst}/wait`);
+  assert.deepEqual(finished, { name: "c", state: "stopped", code: 0 });
+  assert.equal(await turns(mgmt, inst), 3);
+});
+
+test("an idle instance waiting on its network wakes when the watch fires, never polled", async () => {
+  const views: Views = new Map();
+  const mgmt = liveStore({ network: memoryNetworks(views) });
+  const artifact = await blob(mgmt, await fixture("turn-net-waiter.wasm"));
+  const inst = instanceOf(await mgmt.write("instances", netDefinition(artifact)));
+  await turnWhen(mgmt, inst, "held/c", statusIs("idle"));
+  const armed = await timeoutsDuring(() => idleFor(150));
+  assert.deepEqual(armed, []);
+  assert.equal(await turns(mgmt, inst), 1);
+  // A connection: the listener is ready, the routed watch fires, and the
+  // Block wakes in the turn that finishes.
+  views.get("held/c")?.write("tcp/connect", { to: "127.0.0.1:80" });
+  const finished = await mgmt.read(`instances/outstanding/${inst}/wait`);
+  assert.deepEqual(finished, { name: "c", state: "stopped", code: 0 });
+  assert.equal(await turns(mgmt, inst), 2);
 });

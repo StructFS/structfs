@@ -177,14 +177,15 @@ onMessage(async (init) => {
       };
     }
     // A turn-driven block (spec 16): its stop hold — and a pausing seek's
-    // landing — is released by its shutdown (holds are a later stage),
-    // and its turn lines are witnessed with its other operations.
+    // landing — holds it until its shutdown, when it ends at its gate with
+    // no further turn; its turn lines are witnessed with its other
+    // operations.
     const shutdownWord = init.shutdown === undefined ? undefined : new Int32Array(init.shutdown);
     const session = init.session;
     const block = await prepareBlock(wasm, config, {
       drive: {
-        // Released by the shutdown, which the Block then reads requested
-        // (`iso/shutdown/requested` consults the same word).
+        // Held until the shutdown (the same word `iso/shutdown/requested`
+        // consults); the Block then ends where it stands.
         release: () => {
           if (shutdownWord !== undefined) while (Atomics.load(shutdownWord, 0) === 0) Atomics.wait(shutdownWord, 0, 0);
         },

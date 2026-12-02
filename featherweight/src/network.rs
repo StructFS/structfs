@@ -1298,4 +1298,41 @@ mod tests {
             .unwrap_err()
             .contains("cannot read nested assembly"));
     }
+
+    /// The network checkpoints both hosts export (featherweight-runtime's
+    /// `tests/checkpoints_cross_host.rs` and the browser host's
+    /// `test/record-fixture.ts`): each one's `providers` entry imports into
+    /// fw's own `$net` view and exports again unchanged, so a checkpoint fw
+    /// writes and one the browser writes hold one shape.
+    #[tokio::test]
+    async fn the_cross_host_network_checkpoints_are_fws_shape() {
+        use structfs_core_store::{Codec, Format};
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures");
+        for name in ["checkpoint-net-recorded.json", "checkpoint-net-js.json"] {
+            let bytes = std::fs::read(fixtures.join(name)).unwrap();
+            let export = structfs_serde_store::MultiCodec::standard()
+                .decode(&bytes.into(), &Format::VALUE_JSON)
+                .unwrap();
+            // Keys that are not components (`held/c`), walked map by map.
+            let state = [
+                "checkpoint",
+                "blocks",
+                "held/c",
+                "providers",
+                "services/net",
+            ]
+            .iter()
+            .try_fold(&export, |at, key| match at {
+                Value::Map(map) => map.get(*key),
+                _ => None,
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("{name}: no network state"));
+            let view = NetResume(Resume::new(structfs_net::MemoryNetwork::new()));
+            view.import(&state)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(view.export().await.unwrap(), Some(state), "{name}");
+        }
+    }
 }
