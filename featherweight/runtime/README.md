@@ -218,7 +218,9 @@ and every answer lands in the manifest's `observation_arena`
 back (from `written_pages`, or by comparing every page);
 `ManagementStore::with_verification` checks that hint, and on a running
 instance (a live view) checks that nothing outside the arena changed.
-Only a checkpointable block is observed. Restore a checkpoint `"start":
+Only a checkpointable block is observed. A running block's boundary
+serves one batch, the Requests pending as it began; one posted meanwhile
+waits for the block's next turn, so viewers cannot starve it. Restore a checkpoint `"start":
 "held"` and observe the fork to inspect the past; releasing the fork (or
 shutting down any held instance) runs nothing: its blocks end at their
 gates.

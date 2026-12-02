@@ -38,12 +38,17 @@ marks changes that need caller edits or change observable behaviour.
   outside the arena, fails the Block. A Block is refused observation
   (`permission_denied`, the observation turn's own reads included); a
   run-driven, unstarted, ended or non-checkpointable one is refused
-  (`conflict`), live views included. A Request a turn did not take is
-  offered again while turns make progress. An idle wait an observation
-  breaks keeps its instants (Seeded counts from where it began; Live
-  fixes `time/after` instants at the idle return), so a viewer never
-  delays a wake. The observation turn's `turn_stamp` is put back, and a
-  rollback base's pages are deleted with it. Measured in release
+  (`conflict`), live views included. A running Block's boundary serves
+  one batch, the Requests pending as it began; one posted meanwhile waits
+  for the Block's next turn, so viewers that post without pause cannot
+  starve it. A Request a turn did not take is offered again within its
+  batch while turns make progress. An idle wait an observation breaks
+  keeps its instants (Seeded counts from where it began; Live fixes
+  `time/after` instants at the idle return), so a viewer never delays a
+  wake; a Live deadline already past answers at once. The observation
+  turn's `turn_stamp` is put back. A page a rollback base stored is
+  deleted once no base names it (two Blocks' bases sharing it included);
+  one uploaded with `write pages`, before or after, stays. Measured in release
   (`observation_cost_at_one_gib`, ignored): in-place observation of a
   held 1 GiB instance about 8–9 ms (5 pages rolled back per
   observation), a fork of a 1 GiB checkpoint, grown from 2 pages, ready
@@ -53,7 +58,9 @@ marks changes that need caller edits or change observable behaviour.
   release): shutting down an instance that is held — a host's shutdown, `write <inst> null`, a
   stopping signal to `fw` — runs nothing more. Its Blocks end where they
   stand, at their gates, without an ordinary turn and without going live
-  (a held fork, a pausing seek, a stopped Block). Holds still end with
+  (a held fork, a pausing seek, a stopped Block), `Stopped` (each one's
+  shutdown is requested before the holds end), and serve no observation
+  pending then (`conflict`). Holds still end with
   the instance (`paused` reads `false`); release a hold (`paused false`,
   `turn {"resume": true}`) to let a held instance run.
   `AssemblyInstance::shutdown` now ends the instance's holds as

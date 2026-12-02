@@ -266,13 +266,18 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `observation_arena`); globals, the stamp slot, arena and `woke` put
   back; the turn runs as its Block's (`hold::in_turn_of`). Held: rolled
   back from a base (`checkpoint::RollbackBase`; hint, arena, host writes;
-  verification checks the hint byte-exactly; its pages deleted with it).
+  verification checks the hint byte-exactly; the base-owned pages no base
+  names go with it, `Archive::release_base_owned`; uploads never).
   Running: a live view (trap or, verified, a write outside the arena fails
   the Block). Refused from a Block, and for a non-checkpointable one.
-  Untaken Requests are offered again while turns make progress. An idle
-  wait an observation breaks keeps its instants (`Turns::idle_started`,
-  `live_after_instants`). A held instance shut down runs nothing: its
-  Blocks end at their gates (`Holds::ended_held`). `fw restore DIR ID
+  A running Block's boundary serves one batch, the Requests pending as it
+  began (`observe_batch`); later ones wait for the next turn. Untaken
+  Requests are offered again within the batch while turns make progress.
+  An idle wait an observation breaks keeps its instants
+  (`Turns::idle_started`, `live_after_instants`). A held instance shut
+  down runs nothing: every cell's shutdown is requested, then its holds
+  end (`Holds::ended_held`), and its Blocks end `Stopped` at their gates,
+  serving no pending observation. `fw restore DIR ID
   --observe [BLOCK=]PATH` reads a checkpoint through a held fork
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus
   `DetachedReader`/`DetachedWriter` (futures that don't borrow the store,
