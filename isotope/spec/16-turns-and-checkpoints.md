@@ -2376,6 +2376,9 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     observation there reads the straight run's values; an `until` inside
     a recorded turn splits it. `a_held_restore_until_reconciles_nothing_until_released`:
     a held fork at its `until` reconciles nothing until released.
+    `timers_cross_an_until_as_in_the_straight_run`: a timer armed in the
+    replayed prefix fires after the landing, and one cancelled in it
+    never does, as in the straight run.
     `a_restore_refuses_an_until_it_cannot_reach`: each refusal of
     *Restoring*'s `until` rules.
 31. `a_held_fork_is_captured_with_the_arms_it_waits_to_arm`: a

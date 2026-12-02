@@ -1934,6 +1934,107 @@ async fn a_held_fork_is_captured_with_the_arms_it_waits_to_arm() {
     release(&mut mgmt, two).await;
 }
 
+/// Spec 16, *Restoring*: timers whose state crosses a restore's `until`.
+/// In the replayed prefix the Block arms `a` and `b` and cancels `b`, and
+/// stops at the `until`; once resumed it idles, `a` fires and wakes it,
+/// and it echoes its `woke` and its mailbox. A held fork released at the
+/// landing fires and cancels exactly as the straight run did: `a` alone,
+/// with the same `woke`, and nothing for `b`.
+#[tokio::test(flavor = "multi_thread")]
+async fn timers_cross_an_until_as_in_the_straight_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let outs: Outs = Arc::default();
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_imports(HashMap::from([("out".to_string(), out_import(&outs))]))
+        .with_transcripts(provider);
+    let echo: &[Op] = &[
+        Op::Echo("iso/turn/woke"),
+        Op::Echo("iso/server/requests/pending"),
+    ];
+    let wat = scripted_ops(
+        &[
+            (&[], 3, false),
+            (
+                &[
+                    Op::Write("iso/timers", r#"{"ms":300,"tag":"a"}"#),
+                    Op::Write("iso/timers", r#"{"ms":300,"tag":"b"}"#),
+                    Op::Write("iso/timers/1", "null"),
+                ],
+                3,
+                false,
+            ),
+            (&[], 1, false),
+            (echo, 1, false),
+            (echo, 1, false),
+        ],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &["c:/services/out -> $out"],
+        &["out"],
+    )
+    .await;
+    let stopped_after = |n: u64| {
+        move |turn: &Value| {
+            number(field(turn, "turns")) == n
+                && field(turn, "status") == Some(Value::from("stopped"))
+        }
+    };
+    let resume = |inst: u64, key: &str| {
+        (
+            block_at(inst, key, "turn"),
+            serde_json::json!({"resume": true}),
+        )
+    };
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(1)).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    let (at, body) = resume(inst, "held/c");
+    put(&mut mgmt, &at, body).await.unwrap();
+    turn_when(&mut mgmt, inst, "held/c", stopped_after(2)).await;
+    let after = checkpoint(&mut mgmt, inst).await.unwrap();
+    let until = number(field(
+        &entry(&mut mgmt, after, "held/c").await,
+        "cursor/operations",
+    ));
+    let (at, body) = resume(inst, "held/c");
+    put(&mut mgmt, &at, body).await.unwrap();
+    echoed(&outs, "held/c", 2).await;
+    // Long enough for `b` to have fired, had it not been cancelled.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let straight = echoed(&outs, "held/c", 2).await;
+    assert_eq!(straight.len(), 2, "{straight:?}");
+    assert_eq!(tags(&straight[1]), [Value::from("a")]);
+    release(&mut mgmt, inst).await;
+
+    let (fork, key) = fork_until(&mut mgmt, before, serde_json::json!({"operations": until}))
+        .await
+        .unwrap();
+    turn_when(&mut mgmt, fork, &key, stopped_after(2)).await;
+    put(
+        &mut mgmt,
+        &format!("instances/outstanding/{fork}/paused"),
+        serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+    let (at, body) = resume(fork, &key);
+    put(&mut mgmt, &at, body).await.unwrap();
+    echoed(&outs, &key, 2).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(echoed(&outs, &key, 2).await, straight);
+    release(&mut mgmt, fork).await;
+}
+
 // === Clock advances ===
 
 /// A guest that goes idle waiting only on the console (no deadline), then
