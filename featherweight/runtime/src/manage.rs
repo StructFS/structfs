@@ -182,6 +182,17 @@ impl ManagementStore {
         self.inner.archive.import_at(Some(id), value).map(|_| ())
     }
 
+    /// Store an item read back from a directory of checkpoints, verified
+    /// already ([`crate::VerifiedItem::new`] hashed it to its name): as
+    /// a write of its bytes to its own path, without hashing them again.
+    /// An import verifies its pages in parallel, then stores each once.
+    /// Its store path.
+    pub fn put_verified(&self, item: crate::VerifiedItem) -> Result<String, Error> {
+        let collection = item.collection();
+        let name = self.inner.archive.put_verified(item)?;
+        Ok(format!("{collection}/{name}"))
+    }
+
     /// Never mint checkpoint id `id`, or any below it: for an id a
     /// directory holds that could not be imported, so the store's own
     /// checkpoints never take it.

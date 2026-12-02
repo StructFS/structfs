@@ -111,7 +111,8 @@ its own name only if nothing has it (so even two runs exporting into one
 DIR at once cannot replace each other's files; a file holding another
 checkpoint under an id is an error naming it). An item file whose bytes no
 longer match its name is written again, and temporary files a killed
-export left are removed. `fw restore DIR ID [--accept MOUNT]`
+export left are removed. A restore reads and verifies the items on a few
+threads, hashing each once. `fw restore DIR ID [--accept MOUNT]`
 restores checkpoint `ID` in a fresh process from nothing but that
 directory (the definition and artifacts travel with it; only that
 checkpoint and its items are read) and exits with the

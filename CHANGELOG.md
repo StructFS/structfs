@@ -344,6 +344,17 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+#### fw: a cold restore hashes each page once, on a few threads
+
+- **A restore hashes each page once, on a few threads.** `fw restore`
+  verified each page file against its name, then the management store
+  hashed it again as it stored it, all on one thread. Items are now read
+  and verified on up to eight threads and stored as verified: the runtime
+  exports `VerifiedItem` (made only by hashing bytes to an item path) and
+  `ManagementStore::put_verified`, which stores one without hashing it
+  again and refuses exactly what a write of the bytes to that path
+  refuses. A cold restore of 1 GiB went from 7.2 s to 0.7 s.
+
 #### net: a read EOF leaves the readiness lens
 
 - **A connection whose EOF the guest has read is no longer listed for

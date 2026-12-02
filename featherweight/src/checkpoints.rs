@@ -41,11 +41,14 @@
 //!   item file found damaged (its bytes not its name's) is written again,
 //!   and the temporary files of an export that was killed are removed by
 //!   the next.
+//! - **Imports hash once.** A restore reads and verifies its items on a
+//!   few threads and stores each as verified ([`VerifiedItem`]), so no
+//!   page is hashed twice.
 
 use std::io::{Read, Write};
 use std::path::{Path as FsPath, PathBuf};
 
-use featherweight_runtime::{AssemblyDef, ManagementStore};
+use featherweight_runtime::{AssemblyDef, ManagementStore, VerifiedItem};
 use structfs_core_store::{
     Codec, DetachedReader, DetachedWriter, Format, Path, Record, Reference, Value,
 };
@@ -167,16 +170,19 @@ fn item_file(dir: &FsPath, item: &str) -> Result<PathBuf, String> {
     Ok(at.join(file))
 }
 
-/// An item's bytes from `dir`, verified against its name.
-fn read_item(dir: &FsPath, item: &str) -> Result<Vec<u8>, String> {
+/// An item from `dir`, verified against its name (hashed once).
+fn verified_item(dir: &FsPath, item: &str) -> Result<VerifiedItem, String> {
     let file = item_file(dir, item)?;
     let (collection, _) = item.split_once('/').unwrap_or_default();
     let (max, exact) = bound(collection);
     let bytes = read_file(&file, max, exact)?;
-    if ManagementStore::item_path(collection, &bytes).as_deref() != Some(item) {
-        return Err(format!("{} does not hold {item}", file.display()));
-    }
-    Ok(bytes)
+    VerifiedItem::new(item, bytes)
+        .map_err(|e| format!("{} does not hold {item}: {e}", file.display()))
+}
+
+/// An item's bytes from `dir`, verified against its name.
+fn read_item(dir: &FsPath, item: &str) -> Result<Vec<u8>, String> {
+    verified_item(dir, item).map(VerifiedItem::into_bytes)
 }
 
 /// The ids of the checkpoints in `dir`, in order: its `checkpoints/<c>.json`
@@ -238,18 +244,35 @@ pub fn definition(dir: &FsPath, id: u64) -> Result<AssemblyDef, String> {
     AssemblyDef::from_str(&text).map_err(|e| e.to_string())
 }
 
-/// Copy every item `items` names from `dir` into `mgmt`, each written to
-/// its own name (so the store checks it too).
-async fn import_items(
-    mgmt: &mut ManagementStore,
-    dir: &FsPath,
-    items: &[String],
-) -> Result<(), String> {
-    for item in items {
-        let bytes = read_item(dir, item)?;
-        write(mgmt, item, Value::Bytes(bytes)).await?;
-    }
-    Ok(())
+/// The most threads an import reads and verifies items on.
+const IMPORT_THREADS: usize = 8;
+
+/// Copy every item `items` names from `dir` into `mgmt`: read and
+/// verified against its name on a few threads (each item hashed once),
+/// and stored as verified. The first item that fails, in order, is the
+/// error.
+fn import_items(mgmt: &ManagementStore, dir: &FsPath, items: &[String]) -> Result<(), String> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, IMPORT_THREADS);
+    let chunk = items.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(chunk)
+            .map(|chunk| {
+                scope.spawn(move || {
+                    for item in chunk {
+                        mgmt.put_verified(verified_item(dir, item)?)
+                            .map_err(|e| format!("write {item}: {e}"))?;
+                    }
+                    Ok::<(), String>(())
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .try_for_each(|worker| worker.join().expect("an import thread panicked"))
+    })
 }
 
 /// Import checkpoint `id` from `dir` into `mgmt` with every page and blob
@@ -262,7 +285,7 @@ pub async fn import(
     keep_id: bool,
 ) -> Result<u64, String> {
     let (value, items) = value(dir, id)?;
-    import_items(mgmt, dir, &items).await?;
+    import_items(mgmt, dir, &items)?;
     if keep_id {
         mgmt.import_checkpoint(id, value)
             .map_err(|e| format!("checkpoint {id}: {e}"))?;
@@ -653,6 +676,107 @@ mod tests {
         assert!(refused.contains("another fw"), "{refused}");
         drop(first);
         DirLock::take(dir.path()).unwrap();
+    }
+
+    /// A turn-driven guest wired its own management store: its first turn
+    /// checkpoints its instance, its second finishes.
+    const SAVER: &str = r#"(module
+      (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 2)
+      (global $n (export "n") (mut i32) (i32.const 0))
+      (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22steps\22}}")
+      (data (i32.const 1100) "services/manage/instances/self/checkpoints")
+      (data (i32.const 1200) "{}")
+      (func (export "block_alloc") (param i32) (result i32) (i32.const 65536))
+      (func (export "manifest") (param $ret i32) (result i32)
+        (i32.store (local.get $ret) (i32.const 1024))
+        (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+        (i32.const 0))
+      (func (export "turn") (param i64) (result i32)
+        (if (i32.eqz (global.get $n)) (then
+          (drop (call $write (i32.const 1100) (i32.const 42) (i32.const 1200) (i32.const 2)
+            (i32.const 24)))
+          (global.set $n (i32.const 1))
+          (return (i32.const 0))))
+        (i32.const 2)))"#;
+
+    /// A fresh runtime (which spawning through the store needs alive) and
+    /// its management store, artifacts read from `dir`.
+    fn store(dir: &FsPath) -> (featherweight_runtime::Runtime, ManagementStore) {
+        let runtime = featherweight_runtime::Runtime::new(
+            featherweight_runtime::RuntimeConfig::new(tokio::runtime::Handle::current()),
+        );
+        let mgmt = runtime.management_store(dir);
+        (runtime, mgmt)
+    }
+
+    /// Import checkpoint 0 of `dir` into a fresh management store.
+    async fn import_fresh(work: &FsPath, dir: &FsPath) -> Result<u64, String> {
+        restored(work, dir).await.map(|_| 0)
+    }
+
+    /// A fresh management store holding checkpoint 0 of `dir`, imported at
+    /// its own id (as `fw restore` into the directory it reads does), and
+    /// its runtime.
+    async fn restored(
+        work: &FsPath,
+        dir: &FsPath,
+    ) -> Result<(featherweight_runtime::Runtime, ManagementStore), String> {
+        let (runtime, mut fresh) = store(work);
+        assert_eq!(import(&mut fresh, dir, 0, true).await?, 0);
+        Ok((runtime, fresh))
+    }
+
+    /// A management store holding checkpoint 0 of a [`SAVER`] run (and the
+    /// runtime it ran in), and the items it names.
+    async fn saved(
+        work: &FsPath,
+    ) -> (featherweight_runtime::Runtime, ManagementStore, Vec<String>) {
+        std::fs::write(work.join("c.wasm"), wat::parse_str(SAVER).unwrap()).unwrap();
+        let def = AssemblyDef::from_str(
+            r#"{"assembly":"saver","blocks":{"c":"c.wasm"},"public":"c",
+                "imports":{"manage":"the management store"},
+                "wiring":["c:/services/manage -> $manage"]}"#,
+        )
+        .unwrap();
+        let (runtime, mgmt) = store(work);
+        let host = mgmt.host_store();
+        let mut mgmt = mgmt.with_imports([("manage".to_string(), host)].into());
+        write(&mut mgmt, "instances", def.to_value()).await.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(value) = read(&mut mgmt, "checkpoints/0").await.unwrap() {
+                if value.get(&structfs_core_store::path!("blocks")).is_some() {
+                    let items = ManagementStore::checkpoint_items(&value).unwrap();
+                    return (runtime, mgmt, items);
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "no checkpoint taken");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// An import refuses an item whose bytes are not its name's — a
+    /// flipped byte in each page and blob in turn — whichever of its
+    /// threads reads it, and imports the directory once it is whole.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_import_refuses_an_item_not_its_name() {
+        let work = tempfile::tempdir().unwrap();
+        let (_runtime, mut mgmt, items) = saved(work.path()).await;
+        let dir = work.path().join("saved");
+        let held = DirLock::take(&dir).unwrap();
+        export(&mut mgmt, &dir, &held).await.unwrap();
+        for item in &items {
+            let file = dir.join(item);
+            let whole = std::fs::read(&file).unwrap();
+            let mut flipped = whole.clone();
+            flipped[0] ^= 1;
+            std::fs::write(&file, &flipped).unwrap();
+            let refused = import_fresh(work.path(), &dir).await.unwrap_err();
+            assert!(refused.contains("does not hold"), "{item}: {refused}");
+            std::fs::write(&file, &whole).unwrap();
+        }
+        import_fresh(work.path(), &dir).await.unwrap();
     }
 
     /// Archive R2-N2, R3-N3: an export (holding the directory's lock, so
