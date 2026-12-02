@@ -2100,19 +2100,38 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), cut)
             .await
             .expect("the drain was cut off with bytes unsent");
-        // The reset the close sent may not reach the peer: with its window
-        // shut, a RST past its next expected byte (after a window probe) is
-        // out of window and dropped, and nothing resends it. Any segment the
-        // peer sends now draws a fresh reset that is in window — so a byte
-        // from the peer makes its reset certain. (When the first reset did
-        // arrive, the write itself fails: broken pipe.)
+        let reset = |e: &std::io::Error| e.kind() == std::io::ErrorKind::ConnectionReset;
         let mut peer = peer;
-        let _ = peer.write_all(b"x").await;
         let mut drained = Vec::new();
-        let ended = tokio::time::timeout(Duration::from_secs(10), peer.read_to_end(&mut drained))
-            .await
-            .expect("the peer is reset");
-        assert!(ended.is_err(), "a reset, not EOF: {ended:?}");
+        // First the peer only reads. A FIN would end its reads cleanly
+        // once the host's queued bytes are through (EOF); a reset ends them
+        // with the reset, or, dropped, not at all: with the peer's window
+        // shut, a RST past its next expected byte (after a window probe) is
+        // out of window, and nothing resends it.
+        let quiet =
+            tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut drained)).await;
+        if let Ok(ended) = quiet {
+            assert!(
+                ended.as_ref().err().is_some_and(reset),
+                "a reset, not a FIN: {ended:?}"
+            );
+        } else {
+            // The reset was dropped. Any segment the peer sends now draws a
+            // fresh one, in window. A socket reports a reset once, to the
+            // first call that meets it: should it arrive before the write,
+            // the write (on Linux `sock_error` clears `sk_err`, and the
+            // reads then end at the shutdown the reset left, as EOF);
+            // otherwise the reads.
+            let wrote = peer.write_all(b"x").await;
+            let ended =
+                tokio::time::timeout(Duration::from_secs(10), peer.read_to_end(&mut drained))
+                    .await
+                    .expect("the peer is reset");
+            assert!(
+                wrote.as_ref().err().is_some_and(reset) || ended.as_ref().err().is_some_and(reset),
+                "a reset: the write {wrote:?}, the reads {ended:?}"
+            );
+        }
         // Without the bound, reading would unblock the writer and every
         // accepted byte would arrive.
         assert!(drained.len() < sent, "{} of {sent}", drained.len());
