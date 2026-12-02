@@ -204,6 +204,7 @@ pub mod sdk {
         pub len: u32,
     }
 
+    #[cfg(target_arch = "wasm32")]
     #[link(wasm_import_module = "structfs")]
     extern "C" {
         fn read(path_ptr: *const u8, path_len: i32, ret_ptr: *mut Ret) -> i32;
@@ -215,6 +216,29 @@ pub mod sdk {
             ret_ptr: *mut Ret,
         ) -> i32;
     }
+
+    /// Off wasm32 there is no host to import from: the binding's imports
+    /// exist only in a wasm module. A native build (tests, docs, a host
+    /// type-checking guest code) keeps the SDK's API, and every operation
+    /// is refused with [`status::PERMISSION_DENIED`] — nothing is wired —
+    /// instead of linking `read` and `write` to the C library's.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod no_host {
+        use super::{status, Ret};
+
+        pub(super) const MESSAGE: &str =
+            "no Isotope host: the structfs imports exist only on wasm32";
+
+        pub(super) unsafe fn read(_: *const u8, _: i32, _: *mut Ret) -> i32 {
+            status::PERMISSION_DENIED
+        }
+
+        pub(super) unsafe fn write(_: *const u8, _: i32, _: *const u8, _: i32, _: *mut Ret) -> i32 {
+            status::PERMISSION_DENIED
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    use no_host::{read, write};
 
     /// The size of a ret record: `block_alloc(8)` is 8-aligned (spec 11),
     /// so a host may place one there (the `manifest` call's). Every other
@@ -229,8 +253,9 @@ pub mod sdk {
 
     /// The guest's one obligation: hand the host writable memory
     /// (8-aligned for an 8-byte request). Out of memory, it aborts (the
-    /// guest traps) rather than hand the host a null pointer.
-    #[no_mangle]
+    /// guest traps) rather than hand the host a null pointer. Exported
+    /// (unmangled) only on wasm32, like every entry point of this crate.
+    #[cfg_attr(target_arch = "wasm32", no_mangle)]
     pub extern "C" fn block_alloc(len: i32) -> *mut u8 {
         if len <= 0 {
             return std::ptr::null_mut();
@@ -272,6 +297,17 @@ pub mod sdk {
         String::from_utf8_lossy(&take(ret)).into_owned()
     }
 
+    /// A refused operation's typed error, from its status and diagnostic.
+    fn refused(status: i32, ret: Ret) -> HostError {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _ = ret;
+        #[cfg(not(target_arch = "wasm32"))]
+        let diagnostic = no_host::MESSAGE.to_string();
+        #[cfg(target_arch = "wasm32")]
+        let diagnostic = message(ret);
+        HostError::from_diagnostic(status, diagnostic)
+    }
+
     /// StructFS read: `Ok(Some(bytes))`, `Ok(None)` when absent, or the
     /// host's typed error (status category plus diagnostic) on failure.
     /// Use `.map_err(|e| e.message)` where only the text matters.
@@ -281,7 +317,7 @@ pub mod sdk {
         match status {
             status::OK => Ok(Some(take(ret))),
             status::ABSENT => Ok(None),
-            _ => Err(HostError::from_diagnostic(status, message(ret))),
+            _ => Err(refused(status, ret)),
         }
     }
 
@@ -300,12 +336,16 @@ pub mod sdk {
         };
         match status {
             status::OK => Ok(message(ret)),
-            _ => Err(HostError::from_diagnostic(status, message(ret))),
+            _ => Err(refused(status, ret)),
         }
     }
 }
 
+/// The reference block's entry points are exported only on wasm32: a
+/// native build (`--all-features --all-targets`) also links the `kernel`
+/// example, whose own `manifest` and `run` would collide with them.
 #[cfg(feature = "reference-guest")]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod reference {
     use super::sdk;
     use std::collections::HashMap;
@@ -317,7 +357,7 @@ mod reference {
     ///
     /// `ret_ptr` must point to a valid, writable ret record; the host
     /// guarantees this per the binding contract (spec 11).
-    #[no_mangle]
+    #[cfg_attr(target_arch = "wasm32", no_mangle)]
     pub unsafe extern "C" fn manifest(ret_ptr: *mut sdk::Ret) -> i32 {
         (*ret_ptr).ptr = MANIFEST.as_ptr() as u32;
         (*ret_ptr).len = MANIFEST.len() as u32;
@@ -397,7 +437,7 @@ mod reference {
     }
 
     /// Guest export: the block's main. Nonzero is the exit code.
-    #[no_mangle]
+    #[cfg_attr(target_arch = "wasm32", no_mangle)]
     pub extern "C" fn run() -> i32 {
         match kv_main() {
             Ok(()) => 0,
@@ -476,6 +516,24 @@ mod alloc_tests {
         let odd = super::sdk::block_alloc(13);
         assert_eq!(odd as usize % 2, 1, "the misaligning allocator is in use");
         drop(unsafe { Vec::from_raw_parts(odd, 13, 13) });
+    }
+}
+
+/// A native build has no host: the SDK refuses every operation rather
+/// than call the C library's `read` and `write` through the binding's
+/// import names.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod no_host_tests {
+    use super::sdk::{read_typed, status, write_typed};
+
+    #[test]
+    fn native_operations_are_refused_without_a_host() {
+        let read = read_typed("iso/self/interface").unwrap_err();
+        let write = write_typed("iso/log/info", b"{}").unwrap_err();
+        for error in [read, write] {
+            assert_eq!(error.status, status::PERMISSION_DENIED);
+            assert!(error.message.contains("no Isotope host"), "{error}");
+        }
     }
 }
 

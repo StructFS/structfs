@@ -634,6 +634,17 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- **featherweight-guest: the binding's imports and exports exist only on
+  wasm32.** Natively the SDK declared its `structfs` imports as plain
+  `read` and `write`, which linked to the C library's (newer rustc rejects
+  the declaration: `invalid_runtime_symbol_definitions`), and
+  exported unmangled `block_alloc`, `manifest` and `run`, so a native
+  `--all-features --all-targets` build linked the reference guest's
+  `manifest`/`run` beside the `kernel` example's (`rust-lld: duplicate
+  symbol`). A native build now keeps the API with no unmangled exports,
+  and `read_typed`/`write_typed` refuse every operation with
+  `PERMISSION_DENIED` ("no Isotope host"). wasm32 builds are unchanged.
+
 - **Breaking — featherweight-runtime: a `Seeded` idle waits in wall time
   for its time wakes, and clock advances ride on operation lines** (spec
   16, *Turns Under Determinism*, *Clock advances*). Under `Seeded` a

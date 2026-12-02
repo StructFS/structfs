@@ -74,6 +74,12 @@ cargo build -p featherweight-guest --features reference-guest \
 Do not enable `reference-guest` in a crate that defines its own `manifest`
 or `run`: both would export the same symbols.
 
+The imports and exports exist only on `wasm32`. A native build (tests,
+docs, `cargo clippy --all-targets`) keeps the whole API but exports no
+unmangled symbols, and `read_typed`/`write_typed` there refuse every
+operation with `PERMISSION_DENIED` ("no Isotope host") instead of linking
+the binding's `read` and `write` to the C library's.
+
 ## Single-threaded event loops
 
 `value-codecs` also adds the primitives of a block that multiplexes many
