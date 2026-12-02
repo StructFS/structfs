@@ -40,7 +40,7 @@ pub(crate) fn next_id() -> u64 {
     // Saturating rather than panicking: an exhausted diagnostic counter is not
     // a reason to kill a running host. At 2^64 ids the only consequence is
     // that later ids repeat the last value in traces.
-    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+    NEXT.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
         Some(n.saturating_add(1))
     })
     .unwrap_or(u64::MAX)

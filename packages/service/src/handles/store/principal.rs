@@ -32,7 +32,7 @@ impl OwnerKey {
     pub(crate) fn mint() -> Result<Self, Error> {
         use std::sync::atomic::Ordering;
         NEXT_OWNER_KEY
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
             .map(Self)
             .map_err(|_| Error::resource_limit("owner identities exhausted"))
     }
