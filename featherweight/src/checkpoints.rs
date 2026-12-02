@@ -71,6 +71,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 
 use featherweight_runtime::{AssemblyDef, ManagementStore, VerifiedItem};
 
@@ -127,8 +128,9 @@ fn bound(collection: &str) -> (u64, bool) {
 
 /// Read `file`, a regular file of at most `max` bytes (exactly `max` when
 /// `exact`): never through a symlink, never a FIFO or device (opened
-/// without blocking, then checked), never more than the bound.
-fn read_file(file: &FsPath, max: u64, exact: bool) -> Result<Vec<u8>, String> {
+/// without blocking, then checked), never more than the bound. Read into
+/// the shared buffer an archive keeps, so storing it copies nothing.
+fn read_file(file: &FsPath, max: u64, exact: bool) -> Result<Arc<[u8]>, String> {
     let shown = || file.display().to_string();
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
@@ -164,13 +166,21 @@ fn read_file(file: &FsPath, max: u64, exact: bool) -> Result<Vec<u8>, String> {
             }
         ));
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
-    Read::by_ref(&mut opened)
-        .take(max + 1)
-        .read_to_end(&mut bytes)
+    // One allocation of the size found (a `TrustedLen` iterator), filled
+    // in place; the file must end there.
+    let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, meta.len() as usize).collect();
+    let buffer = Arc::get_mut(&mut bytes).expect("a buffer of its own");
+    let changed = || format!("{} changed while it was read", shown());
+    opened.read_exact(buffer).map_err(|e| match e.kind() {
+        std::io::ErrorKind::UnexpectedEof => changed(),
+        _ => format!("{}: {e}", shown()),
+    })?;
+    let mut more = [0u8; 1];
+    let past = opened
+        .read(&mut more)
         .map_err(|e| format!("{}: {e}", shown()))?;
-    if bytes.len() as u64 > max || (exact && bytes.len() as u64 != max) {
-        return Err(format!("{} changed while it was read", shown()));
+    if past != 0 {
+        return Err(changed());
     }
     Ok(bytes)
 }
@@ -207,7 +217,7 @@ fn verified_item(dir: &FsPath, item: &str) -> Result<VerifiedItem, String> {
 }
 
 /// An item's bytes from `dir`, verified against its name.
-fn read_item(dir: &FsPath, item: &str) -> Result<Vec<u8>, String> {
+fn read_item(dir: &FsPath, item: &str) -> Result<Arc<[u8]>, String> {
     verified_item(dir, item).map(VerifiedItem::into_bytes)
 }
 
@@ -250,7 +260,7 @@ pub fn value(dir: &FsPath, id: u64) -> Result<(Value, Vec<String>), String> {
     let at = collection(dir, "checkpoints")?
         .ok_or_else(|| format!("{} holds no checkpoints", dir.display()))?;
     let file = at.join(format!("{id}.json"));
-    let value = decode(read_file(&file, ManagementStore::MAX_VALUE_BYTES, false)?)
+    let value = decode(read_file(&file, ManagementStore::MAX_VALUE_BYTES, false)?.to_vec())
         .map_err(|e| format!("{}: {e}", file.display()))?;
     let items = ManagementStore::checkpoint_items(&value)
         .map_err(|e| format!("{}: {e}", file.display()))?;
@@ -266,7 +276,7 @@ pub fn definition(dir: &FsPath, id: u64) -> Result<AssemblyDef, String> {
         .and_then(Reference::from_value)
         .ok_or("the checkpoint names no definition")?;
     let bytes = read_item(dir, &link.path)?;
-    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let text = String::from_utf8(bytes.to_vec()).map_err(|e| e.to_string())?;
     AssemblyDef::from_str(&text).map_err(|e| e.to_string())
 }
 
@@ -739,7 +749,7 @@ async fn export_with(
             Published::Written => exported.written.push(number),
             Published::Existed => {
                 let there = read_file(&file, ManagementStore::MAX_VALUE_BYTES, false)
-                    .and_then(decode)
+                    .and_then(|bytes| decode(bytes.to_vec()))
                     .map_err(|e| {
                         format!(
                             "{} is there and unreadable, so it is kept: {e}",

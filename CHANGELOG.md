@@ -379,7 +379,9 @@ marks changes that need caller edits or change observable behaviour.
   exports `VerifiedItem` (made only by hashing bytes to an item path) and
   `ManagementStore::put_verified`, which stores one without hashing it
   again and refuses exactly what a write of the bytes to that path
-  refuses. A cold restore of 1 GiB went from 7.2 s to 0.7 s.
+  refuses. `VerifiedItem::new` takes `impl Into<Arc<[u8]>>`, and the
+  store keeps that very buffer: `fw` reads each item file straight into
+  an `Arc<[u8]>`, so an import copies no page after reading it. A cold restore of 1 GiB went from 7.2 s to 0.7 s.
 
 #### net: a read EOF leaves the readiness lens
 

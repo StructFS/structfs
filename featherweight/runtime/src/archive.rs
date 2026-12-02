@@ -105,6 +105,29 @@ fn named(kind: Kind, bytes: &[u8], name: Option<&str>) -> Result<String, Error> 
     Ok(hashed)
 }
 
+/// Bytes [`Archive::insert`] stores when they are new: copied from a
+/// borrow, or taken as they are.
+enum Stored<'a> {
+    Copied(&'a [u8]),
+    Taken(Arc<[u8]>),
+}
+
+impl Stored<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Stored::Copied(bytes) => bytes.len(),
+            Stored::Taken(bytes) => bytes.len(),
+        }
+    }
+
+    fn into_shared(self) -> Arc<[u8]> {
+        match self {
+            Stored::Copied(bytes) => Arc::from(bytes),
+            Stored::Taken(bytes) => bytes,
+        }
+    }
+}
+
 /// A page's or blob's bytes, hashed to the item path they were read as:
 /// what `ManagementStore::put_verified` stores without hashing them
 /// again. Only [`VerifiedItem::new`] makes one, so only verified bytes
@@ -113,7 +136,7 @@ fn named(kind: Kind, bytes: &[u8], name: Option<&str>) -> Result<String, Error> 
 pub struct VerifiedItem {
     kind: Kind,
     name: String,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
 }
 
 impl VerifiedItem {
@@ -122,8 +145,10 @@ impl VerifiedItem {
     /// when `path` names no item, a page is not exactly a page of bytes or
     /// is all zero, or the bytes do not hash to the name — exactly what a
     /// write of them to `path` refuses, but for the host's blob bound,
-    /// checked when it is stored.
-    pub fn new(path: &str, bytes: Vec<u8>) -> Result<Self, Error> {
+    /// checked when it is stored. The store keeps these very bytes: an
+    /// `Arc<[u8]>` is taken as it is (a `Vec<u8>` is copied into one).
+    pub fn new(path: &str, bytes: impl Into<Arc<[u8]>>) -> Result<Self, Error> {
+        let bytes = bytes.into();
         let (kind, name) =
             item_of(path).ok_or_else(|| Error::invalid_argument(format!("{path} is no item")))?;
         named(kind, &bytes, Some(&name))?;
@@ -131,7 +156,7 @@ impl VerifiedItem {
     }
 
     /// The verified bytes.
-    pub fn into_bytes(self) -> Vec<u8> {
+    pub fn into_bytes(self) -> Arc<[u8]> {
         self.bytes
     }
 
@@ -628,7 +653,7 @@ impl Archive {
         &self,
         kind: Kind,
         name: String,
-        bytes: &[u8],
+        bytes: Stored<'_>,
         guard: Option<&mut Provisional>,
     ) -> Result<String, Error> {
         let quota = self.limits().quota;
@@ -645,7 +670,7 @@ impl Archive {
             state.items(kind).insert(
                 name.clone(),
                 Item {
-                    bytes: Arc::from(bytes),
+                    bytes: bytes.into_shared(),
                     refs: 0,
                     provisional: 0,
                 },
@@ -670,15 +695,16 @@ impl Archive {
         name: Option<&str>,
     ) -> Result<String, Error> {
         let name = self.admit(kind, bytes, name)?;
-        self.insert(kind, name, bytes, None)
+        self.insert(kind, name, Stored::Copied(bytes), None)
     }
 
     /// Store an item an import verified ([`VerifiedItem::new`] hashed it
-    /// to its name): as [`Self::put`] with its name, without hashing it
-    /// again. Crate-private: only a `VerifiedItem` reaches it.
+    /// to its name): as [`Self::put`] with its name, without hashing or
+    /// copying its bytes again. Crate-private: only a `VerifiedItem`
+    /// reaches it.
     pub(crate) fn put_verified(&self, item: VerifiedItem) -> Result<String, Error> {
         self.within_blob_bound(item.kind, &item.bytes)?;
-        self.insert(item.kind, item.name, &item.bytes, None)
+        self.insert(item.kind, item.name, Stored::Taken(item.bytes), None)
     }
 
     /// Store a page or blob a capture selected, with a provisional
@@ -690,7 +716,7 @@ impl Archive {
         guard: &mut Provisional,
     ) -> Result<String, Error> {
         let name = self.admit(kind, bytes, None)?;
-        self.insert(kind, name, bytes, Some(guard))
+        self.insert(kind, name, Stored::Copied(bytes), Some(guard))
     }
 
     /// Store a page a capture hashed already (`name` is its hash, and it is
@@ -702,7 +728,7 @@ impl Archive {
         guard: &mut Provisional,
     ) -> Result<bool, Error> {
         let new = !self.lock().pages.contains_key(&name);
-        self.insert(Kind::Page, name, bytes, Some(guard))?;
+        self.insert(Kind::Page, name, Stored::Copied(bytes), Some(guard))?;
         Ok(new)
     }
 
@@ -1613,6 +1639,18 @@ mod tests {
                 assert_eq!(written.names(kind), verified.names(kind), "{path}");
             }
         }
+    }
+
+    /// A verified item's bytes are stored as they are, not copied: what
+    /// the store serves is the very buffer the import read.
+    #[test]
+    fn a_verified_item_is_stored_without_a_copy() {
+        let archive = Archive::new();
+        let bytes: Arc<[u8]> = Arc::from(page(1));
+        let item = VerifiedItem::new(&format!("pages/{}", name_of(&bytes)), bytes.clone()).unwrap();
+        let name = archive.put_verified(item).unwrap();
+        let stored = archive.get(Kind::Page, &name).unwrap();
+        assert!(Arc::ptr_eq(&stored, &bytes));
     }
 
     #[test]
