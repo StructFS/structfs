@@ -105,14 +105,22 @@ services/manage/instances/self/checkpoints {}`); when the run ends every
 checkpoint is written to `DIR/checkpoints/<c>.json`, with its pages and
 blobs under `DIR/pages` and `DIR/blobs`, and a failed capture is
 reported. A run's ids continue past the highest id already in DIR (it
-reads none of DIR's checkpoints), and nothing in DIR is ever overwritten:
-each file is written under a temporary name, synced, and published under
-its own name only if nothing has it (so even two runs exporting into one
-DIR at once cannot replace each other's files; a file holding another
-checkpoint under an id is an error naming it). An item file whose bytes no
-longer match its name is written again, and temporary files a killed
-export left are removed. A restore reads and verifies the items on a few
-threads, hashing each once. `fw restore DIR ID [--accept MOUNT]`
+reads none of DIR's checkpoints), and no checkpoint file in DIR is ever
+overwritten: each is written under a temporary name, synced, and
+published under its own name only if nothing has it (so even two runs
+exporting into one DIR at once cannot replace each other's files; a file
+holding another checkpoint under an id is an error naming it). A
+checkpoint file is never durable before the pages and blobs it names:
+those are written straight to their own names (their names are their
+hashes) and made durable together by one barrier before the first
+checkpoint file is published — one `syncfs` on Linux; on macOS an
+`fsync` per file and directory, then a single drive-cache flush
+(`F_FULLFSYNC`); elsewhere a full sync per file. A crash can leave an
+item file torn under its name: every reader refuses it by its hash, and
+the next export writes it again (an item file whose bytes no longer match
+its name is replaced through a synced temporary file). Temporary files a
+killed export left are removed. A restore reads and verifies the items on
+a few threads, hashing each once. `fw restore DIR ID [--accept MOUNT]`
 restores checkpoint `ID` in a fresh process from nothing but that
 directory (the definition and artifacts travel with it; only that
 checkpoint and its items are read) and exits with the

@@ -344,6 +344,27 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+#### fw: exporting checkpoints flushes the drive once, not twice per page
+
+- **A checkpoint directory's pages and blobs are made durable by one
+  barrier per export.** `fw run --checkpoints DIR` wrote every page and
+  blob to a temporary file, fully synced it, hard-linked it to its name
+  and fully synced its directory: on macOS, where a full sync is
+  `F_FULLFSYNC`, two drive-cache flushes per 64 KiB page, about 140 s to
+  export 1 GiB. Items are now written straight to their names (an item
+  there already that verifies is kept; one that does not is replaced
+  through a synced temporary file, as before) and made durable together
+  before the first checkpoint file is published: one `syncfs` on Linux
+  (an fsync of every item and directory where it fails); on macOS a plain
+  `fsync` per item and directory, then a single `F_FULLFSYNC`; elsewhere
+  a full sync per item and of the directories. Checkpoint files are still
+  synced and published with a no-replace hard link, so a checkpoint file
+  is never durable before every item it names; a crash can leave an item
+  torn under its name, which every reader refuses by its hash and the
+  next export writes again. On a 1 GiB checkpoint on macOS (APFS), `fw
+  run --checkpoints` went from 137.8 s to 4.4 s (the export itself
+  1.8 s); `featherweight/tests/checkpoint_cost.rs` measures it.
+
 #### fw: a cold restore hashes each page once, on a few threads
 
 - **A restore hashes each page once, on a few threads.** `fw restore`

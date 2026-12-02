@@ -36,9 +36,16 @@
 //!   References, its size) as any import is, so an edited value that is
 //!   still well formed (another global, another page map) restores as
 //!   edited.
-//! - **Crash-consistent.** Each file is written to a temporary name,
-//!   synced and published, the items before the value naming them; an
-//!   item file found damaged (its bytes not its name's) is written again,
+//! - **Crash-consistent.** A checkpoint file is never durable before
+//!   every item it names. An export writes its items straight to their
+//!   names, then makes them durable together with one barrier (Linux:
+//!   one `syncfs`; macOS: an `fsync` per item and directory, then one
+//!   drive-cache flush; elsewhere a full sync per item), and only then
+//!   publishes each checkpoint file: written to a temporary name, synced,
+//!   hard-linked to its name and its directory synced. A crash can leave
+//!   an item torn under its name, which every reader refuses by its hash
+//!   and the next export writes again; an item file found damaged (its
+//!   bytes not its name's) is replaced through a synced temporary file,
 //!   and the temporary files of an export that was killed are removed by
 //!   the next.
 //! - **Imports hash once.** A restore reads and verifies its items on a
@@ -400,6 +407,7 @@ enum Published {
 /// Publish `bytes` as `dir/name`, never replacing what is there: written
 /// to a temporary file, synced, then hard-linked to its name (which fails
 /// if the name exists, atomically), and the temporary name removed.
+#[cfg(test)]
 fn publish_new(dir: &FsPath, name: &str, bytes: &[u8]) -> Result<Published, String> {
     publish_new_with(dir, name, bytes, |from, to| std::fs::hard_link(from, to))
 }
@@ -435,7 +443,7 @@ fn publish_new_with(
     dir: &FsPath,
     name: &str,
     bytes: &[u8],
-    link: impl Fn(&FsPath, &FsPath) -> std::io::Result<()>,
+    mut link: impl FnMut(&FsPath, &FsPath) -> std::io::Result<()>,
 ) -> Result<Published, String> {
     let temp = write_temp(dir, name, bytes)?;
     let target = dir.join(name);
@@ -528,6 +536,144 @@ pub struct Exported {
     pub failed: Vec<(u64, String)>,
 }
 
+/// The filesystem steps whose order an export's crash consistency rests
+/// on: [`Disk`] takes them; a test records their order. The invariant: a
+/// checkpoint file is never durable before every item it names is.
+trait Steps {
+    /// Write a new item file at its own name (`create_new`, so
+    /// `AlreadyExists` when the name is taken), handing its bytes towards
+    /// the device as the platform's barrier needs.
+    fn write_item(&mut self, file: &FsPath, bytes: &[u8]) -> std::io::Result<()>;
+    /// An item file already there, verified, that a checkpoint this export
+    /// publishes names: a killed export may have left it unsynced, so the
+    /// barrier covers it too.
+    fn keep_item(&mut self, file: &FsPath) -> std::io::Result<()>;
+    /// Make every item written or kept so far durable, with their names in
+    /// `dirs` (DIR and its item collections). Once per export, before any
+    /// checkpoint file is published.
+    fn barrier(&mut self, dirs: &[PathBuf]) -> std::io::Result<()>;
+    /// Publish a synced checkpoint file: a hard link, no-replace.
+    fn link(&mut self, from: &FsPath, to: &FsPath) -> std::io::Result<()>;
+}
+
+/// The platform's [`Steps`]:
+/// - Linux: items are written with no flush; the barrier is one
+///   `syncfs(2)` of DIR's filesystem (falling back to an fsync of every
+///   item and directory where it fails).
+/// - macOS: each item is `fsync(2)`ed as it is written (handing its bytes
+///   to the drive, without std's per-file F_FULLFSYNC); the barrier
+///   fsyncs the directories, then flushes the drive's cache once
+///   (F_FULLFSYNC).
+/// - Elsewhere: each item is fully synced as it is written, and the
+///   barrier syncs the directories.
+#[derive(Default)]
+struct Disk {
+    /// The items written or kept, for Linux's fallback.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    items: Vec<PathBuf>,
+}
+
+/// `fsync(2)`: on macOS this hands `file`'s written bytes to the drive
+/// without flushing the drive's cache (std's `sync_all` is F_FULLFSYNC
+/// there, which does both).
+#[cfg(target_os = "macos")]
+fn fsync(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: fsync(2) on a descriptor `file` owns.
+    if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Sync an item file written earlier, or this export's, per platform.
+fn sync_item(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = file;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        fsync(file)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        file.sync_all()
+    }
+}
+
+impl Steps for Disk {
+    fn write_item(&mut self, file: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
+        let mut opened = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(file)?;
+        if let Err(e) = opened.write_all(bytes).and_then(|()| sync_item(&opened)) {
+            drop(opened);
+            let _ = std::fs::remove_file(file);
+            return Err(e);
+        }
+        self.items.push(file.to_path_buf());
+        Ok(())
+    }
+
+    fn keep_item(&mut self, file: &FsPath) -> std::io::Result<()> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            let mut options = std::fs::OpenOptions::new();
+            // fsync(2) takes a read-only descriptor; Windows' flush wants
+            // a writable one.
+            options.read(true).write(cfg!(not(unix)));
+            sync_item(&options.open(file)?)?;
+        }
+        self.items.push(file.to_path_buf());
+        Ok(())
+    }
+
+    fn barrier(&mut self, dirs: &[PathBuf]) -> std::io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let Some(root) = dirs.first() else {
+                return Ok(());
+            };
+            let handle = std::fs::File::open(root)?;
+            // SAFETY: syncfs(2) on a descriptor `handle` owns.
+            if unsafe { libc::syncfs(handle.as_raw_fd()) } == 0 {
+                return Ok(());
+            }
+            for file in self.items.iter().chain(dirs) {
+                std::fs::File::open(file)?.sync_all()?;
+            }
+            Ok(())
+        }
+        #[cfg(target_os = "macos")]
+        {
+            for at in dirs {
+                fsync(&std::fs::File::open(at)?)?;
+            }
+            match dirs.first() {
+                // F_FULLFSYNC: the drive's cache, flushed once.
+                Some(root) => std::fs::File::open(root)?.sync_all(),
+                None => Ok(()),
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            for at in dirs {
+                sync_dir(at);
+            }
+            Ok(())
+        }
+    }
+
+    fn link(&mut self, from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+        std::fs::hard_link(from, to)
+    }
+}
+
 /// Write every checkpoint `mgmt` holds, with the pages and blobs it
 /// names, to `dir`, and release the failed entries it finds. An item
 /// already there whose bytes are its name's is left alone (a damaged one
@@ -536,10 +682,26 @@ pub struct Exported {
 /// and one holding another is an error naming it — so nothing is ever
 /// overwritten. It runs holding `dir`'s lock (`held`), the only writer,
 /// so the temporary files a killed export left are removed first.
+///
+/// Items are written straight to their names, and made durable together
+/// by one barrier before the first checkpoint file is published (each
+/// checkpoint file is synced and published as before): a crash leaves at
+/// worst an item torn under its name, which every reader refuses by its
+/// hash and the next export writes again, or items no checkpoint names.
 pub async fn export(
     mgmt: &mut ManagementStore,
     dir: &FsPath,
     held: &DirLock,
+) -> Result<Exported, String> {
+    export_with(mgmt, dir, held, &mut Disk::default()).await
+}
+
+/// [`export`] through `steps`.
+async fn export_with(
+    mgmt: &mut ManagementStore,
+    dir: &FsPath,
+    held: &DirLock,
+    steps: &mut impl Steps,
 ) -> Result<Exported, String> {
     let mut exported = Exported::default();
     let Some(Value::Map(listing)) = read(mgmt, "checkpoints").await? else {
@@ -550,6 +712,10 @@ pub async fn export(
             sweep_temps(&at, held);
         }
     }
+    // First every item of every checkpoint, then the barrier, then the
+    // checkpoint files.
+    let mut publish = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
     for id in listing.keys() {
         let Some(value) = read(mgmt, &format!("checkpoints/{id}")).await? else {
             continue;
@@ -572,22 +738,48 @@ pub async fn export(
         let items = ManagementStore::checkpoint_items(&value)
             .map_err(|e| format!("checkpoint {id}: {e}"))?;
         for item in items {
+            if !seen.insert(item.clone()) {
+                continue;
+            }
+            let (name, file) = item.split_once('/').expect("an item path");
+            let at = ensure_collection(dir, name)?;
+            let target = at.join(file);
+            let shown = |e: std::io::Error| format!("{}: {e}", target.display());
             if read_item(dir, &item).is_ok() {
+                steps.keep_item(&target).map_err(shown)?;
                 continue;
             }
             let Some(Value::Bytes(bytes)) = read(mgmt, &item).await? else {
                 return Err(format!("{item} is missing from the store"));
             };
-            let (name, file) = item.split_once('/').expect("an item path");
-            let at = ensure_collection(dir, name)?;
-            if let Published::Existed = publish_new(&at, file, &bytes)? {
+            match steps.write_item(&target, &bytes) {
+                Ok(()) => {}
                 // There, and damaged (it did not verify): written again.
-                replace_item(&at, file, &bytes)?;
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    replace_item(&at, file, &bytes)?;
+                }
+                Err(e) => return Err(shown(e)),
             }
         }
-        let at = ensure_collection(dir, "checkpoints")?;
+        publish.push((id, number, value));
+    }
+    if publish.is_empty() {
+        return Ok(exported);
+    }
+    let mut dirs = vec![dir.to_path_buf()];
+    for name in ["pages", "blobs"] {
+        dirs.extend(collection(dir, name)?);
+    }
+    steps
+        .barrier(&dirs)
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let at = ensure_collection(dir, "checkpoints")?;
+    for (id, number, value) in publish {
         let file = at.join(format!("{id}.json"));
-        match publish_new(&at, &format!("{id}.json"), &encode(&value)?)? {
+        let published = publish_new_with(&at, &format!("{id}.json"), &encode(&value)?, |a, b| {
+            steps.link(a, b)
+        })?;
+        match published {
             Published::Written => exported.written.push(number),
             Published::Existed => {
                 let there = read_file(&file, ManagementStore::MAX_VALUE_BYTES, false)
@@ -754,6 +946,119 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "no checkpoint taken");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// [`Disk`], each step recorded (an item or checkpoint file by its
+    /// path in DIR).
+    #[derive(Default)]
+    struct Recorder {
+        disk: Disk,
+        log: Vec<String>,
+    }
+
+    fn in_dir(file: &FsPath) -> String {
+        let mut parts: Vec<_> = file
+            .iter()
+            .rev()
+            .take(2)
+            .map(|part| part.to_string_lossy().into_owned())
+            .collect();
+        parts.reverse();
+        parts.join("/")
+    }
+
+    impl Steps for Recorder {
+        fn write_item(&mut self, file: &FsPath, bytes: &[u8]) -> std::io::Result<()> {
+            self.log.push(format!("write {}", in_dir(file)));
+            self.disk.write_item(file, bytes)
+        }
+        fn keep_item(&mut self, file: &FsPath) -> std::io::Result<()> {
+            self.log.push(format!("keep {}", in_dir(file)));
+            self.disk.keep_item(file)
+        }
+        fn barrier(&mut self, dirs: &[PathBuf]) -> std::io::Result<()> {
+            self.log.push("barrier".to_string());
+            self.disk.barrier(dirs)
+        }
+        fn link(&mut self, from: &FsPath, to: &FsPath) -> std::io::Result<()> {
+            self.log.push(format!("link {}", in_dir(to)));
+            self.disk.link(from, to)
+        }
+    }
+
+    /// Where `step` is in `log`.
+    fn at(log: &[String], step: &str) -> usize {
+        log.iter()
+            .position(|s| s == step)
+            .unwrap_or_else(|| panic!("no {step} in {log:?}"))
+    }
+
+    /// The export's order, which its crash consistency rests on: every
+    /// item a checkpoint names is written (or, already there and
+    /// verified, kept) before the one barrier, and the barrier comes
+    /// before the checkpoint file is linked to its name. A second export
+    /// (a restore's, into the directory it read) keeps every item and
+    /// orders the same way.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn items_are_durable_before_the_checkpoint_naming_them() {
+        let work = tempfile::tempdir().unwrap();
+        let (_runtime, mgmt, items) = saved(work.path()).await;
+        assert!(!items.is_empty());
+        let dir = work.path().join("saved");
+        let held = DirLock::take(&dir).unwrap();
+        for (round, verb) in [(0, "write"), (1, "keep")] {
+            let mut steps = Recorder::default();
+            let (_runtime, mut from) = if round == 0 {
+                (None, mgmt.clone())
+            } else {
+                let (runtime, again) = restored(work.path(), &dir).await.unwrap();
+                (Some(runtime), again)
+            };
+            let exported = export_with(&mut from, &dir, &held, &mut steps)
+                .await
+                .unwrap();
+            let log = steps.log;
+            assert_eq!(exported.written, if round == 0 { vec![0] } else { vec![] });
+            assert_eq!(log.iter().filter(|s| *s == "barrier").count(), 1, "{log:?}");
+            let barrier = at(&log, "barrier");
+            for item in &items {
+                assert!(at(&log, &format!("{verb} {item}")) < barrier, "{log:?}");
+            }
+            assert_eq!(barrier, items.len(), "{log:?}");
+            assert!(at(&log, "link checkpoints/0.json") > barrier, "{log:?}");
+        }
+    }
+
+    /// A crash mid-export can leave an item torn under its real name: an
+    /// import refuses it by its hash, and the next export writes it again
+    /// (through a synced temporary file), after which it imports.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_torn_item_is_refused_then_written_again() {
+        let work = tempfile::tempdir().unwrap();
+        let (_runtime, mut mgmt, items) = saved(work.path()).await;
+        let dir = work.path().join("saved");
+        let held = DirLock::take(&dir).unwrap();
+        export(&mut mgmt, &dir, &held).await.unwrap();
+        // A restore's store, which exports into the directory it read.
+        let (_again, mut again) = restored(work.path(), &dir).await.unwrap();
+        let page = items.iter().find(|i| i.starts_with("pages/")).unwrap();
+        let whole = std::fs::read(dir.join(page)).unwrap();
+        std::fs::write(dir.join(page), &whole[..1000]).unwrap();
+
+        let refused = import_fresh(work.path(), &dir).await.unwrap_err();
+        assert!(refused.contains(page.as_str()), "{refused}");
+
+        let mut steps = Recorder::default();
+        export_with(&mut again, &dir, &held, &mut steps)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(dir.join(page)).unwrap(), whole);
+        assert!(
+            !steps.log.contains(&format!("keep {page}")),
+            "{:?}",
+            steps.log
+        );
+        assert_eq!(import_fresh(work.path(), &dir).await.unwrap(), 0);
     }
 
     /// An import refuses an item whose bytes are not its name's — a
