@@ -93,6 +93,32 @@ export interface InstanceNetwork {
   drop?(key: string): void;
 }
 
+/// The profile a network provider's checkpoint state names (spec 15).
+const NETWORK_PROFILE = "structfs.network";
+
+/// A network provider's checkpoint state, as fw's `$net` writes it
+/// (featherweight/src/network.rs `NetView`): `{profile:
+/// "structfs.network", state}` — the view's own state; anything else is
+/// `invalid_argument`.
+function networkState(value: StoreValue): StoreValue {
+  const map = value as Record<string, StoreValue> | null;
+  if (
+    map === null ||
+    typeof map !== "object" ||
+    Array.isArray(map) ||
+    Object.keys(map).length !== 2 ||
+    map["profile"] !== NETWORK_PROFILE ||
+    !Object.hasOwn(map, "state")
+  ) {
+    throw new StoreError(
+      status.INVALID_ARGUMENT,
+      `a network provider's checkpoint state is {profile: "${NETWORK_PROFILE}", state}`,
+      { kind: "invalid_argument" },
+    );
+  }
+  return map["state"] as StoreValue;
+}
+
 /// A Block's network view, wired at `prefix`.
 interface NetworkWire {
   prefix: string;
@@ -119,6 +145,10 @@ export interface InstanceOptions {
   module: WebAssembly.Module;
   /// The module's shape (wasm-module.ts), read once per artifact.
   shape: ModuleShape;
+  /// Whether `module` is the artifact rewritten to pin its memory in
+  /// observation turns (wasm-module.ts `pinnable`): its pin global is then
+  /// the host's.
+  pinned?: boolean;
   args?: string[];
   env?: Record<string, string>;
   /// Host stores wired into the Block's namespace (its imports).
@@ -326,7 +356,11 @@ export class Instance {
   private idle: IdleWait | undefined;
   private wakeUp: (() => void) | undefined;
   /// Signalled while the drive loop was not waiting: its next wait ends at
-  /// once (no wakeup is lost).
+  /// once (no wakeup is lost). Belt and braces today: every path back to a
+  /// wait looks again first (the idle wait's `poll`, the held state, the
+  /// actions), so a signal it missed would be seen anyway. It keeps that so
+  /// if a path ever waits without looking; a stale one costs one extra
+  /// pass of the loop, never a turn (`woke` comes only from a wake found).
   private signalled = false;
   private readonly waiters = new Map<number, { op: string; path: string; resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
   private readonly ended: Promise<void>;
@@ -347,7 +381,8 @@ export class Instance {
     this.netWatches = netWatches;
     this.observations = observations;
     observations.onPosted = () => this.signal();
-    const pin = (guest.exports as unknown as Record<string, unknown>)[PIN_GLOBAL];
+    // The pin is the host's only where it rewrote the module.
+    const pin = options.pinned === true ? (guest.exports as unknown as Record<string, unknown>)[PIN_GLOBAL] : undefined;
     this.pin = pin instanceof WebAssembly.Global ? pin : undefined;
     this.archive = options.archive;
     const network = options.network;
@@ -514,7 +549,16 @@ export class Instance {
   /// Apply a checkpoint's state before the first turn (spec 16,
   /// *Restoring*, 2 and 3).
   private restore(plan: BlockPlan, archive: Archive): void {
-    restoreInto(this.guest.exports.memory, this.guest.globals(), plan, archive);
+    // Only the module's own mutable globals are set: a checkpoint naming
+    // any other (the host's pin among them) is refused, as natively ("the
+    // restored module exports no global …").
+    const exported = this.guest.globals();
+    const own = new Map<string, WebAssembly.Global>();
+    for (const { name } of this.shape.globals) {
+      const global = exported.get(name);
+      if (global !== undefined) own.set(name, global);
+    }
+    restoreInto(this.guest.exports.memory, own, plan, archive);
     // The restore's own writes are the image: nothing is dirty.
     this.guest.takeHostWritten();
     this.tracker = Tracker.restored(plan.size, plan.pages);
@@ -530,7 +574,7 @@ export class Instance {
           `the checkpoint holds the state of the resumable mount '${prefix}', which the restored namespace does not wire`,
         );
       }
-      network.view.import(guestIn(state as StoreValue));
+      network.view.import(networkState(guestIn(state as StoreValue)));
     }
     if (plan.wake !== undefined) {
       try {
@@ -1116,6 +1160,15 @@ export class Instance {
       observations.begin(batch);
       observations.end(error);
     };
+    // An instance shut down while held runs nothing more — not the rest of
+    // a batch, which would now be a live view of it (its shutdown may land
+    // while a base is hashed).
+    const endedHeld = (): boolean => {
+      if (!(this.shutDown && this.heldAtShutdown)) return false;
+      observations.failAll(conflict(`cannot observe block '${this.key}': its instance was shut down while held`));
+      return true;
+    };
+    if (endedHeld()) return;
     if (this.shape.reason !== undefined) {
       refuse(conflict(`cannot observe: the block is not checkpointable: ${this.shape.reason}`));
       return;
@@ -1135,6 +1188,7 @@ export class Instance {
           refuse(error);
           return;
         }
+        if (endedHeld()) return;
       }
     }
     const memory = this.guest.exports.memory;
@@ -1403,7 +1457,10 @@ export class Instance {
       memory: memoryValue,
       iso,
       // Each resumable mount's own state: the network view's handles.
-      providers: this.network === undefined ? {} : { [this.network.prefix]: guestOut(this.network.view.export()) },
+      providers:
+        this.network === undefined
+          ? {}
+          : { [this.network.prefix]: guestOut({ profile: NETWORK_PROFILE, state: this.network.view.export() }) },
       effects: this.built.namespace.effects(this.built.lens),
     };
     if (this.stamp !== undefined) part["stamp"] = exactInteger(this.stamp);

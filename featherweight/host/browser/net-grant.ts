@@ -446,8 +446,15 @@ export class BrowserNetwork {
   /// Grant block `block` its view (one per block, while it runs): its
   /// switch endpoint, its links, and the page's publications, wrapped (as
   /// natively) so its handle ids survive a seek. Refused
-  /// (`invalid_argument`, `conflict`) as `fw` refuses a bad grant.
-  view(block: string, grant: NetworkGrant = {}): ResumeView {
+  /// (`invalid_argument`, `conflict`) as `fw` refuses a bad grant: as
+  /// `fw` refuses one run's publications that overlap, a publication
+  /// another view's grant holds is refused — unless `claimAtBind`, as for
+  /// a management store's instances (`instanceNetwork`), where a host port
+  /// is claimed only while a listener is bound on it: another view's
+  /// listen there answers `conflict` ("Address already in use"), and a
+  /// restored fork's re-bind fails, its listener reading `lost`, as
+  /// natively.
+  view(block: string, grant: NetworkGrant = {}, options: { claimAtBind?: boolean } = {}): ResumeView {
     for (const key of Object.keys(grant)) {
       if (!GRANT_FIELDS.includes(key)) throw invalid(`the network grant has no field '${key}'`);
     }
@@ -470,7 +477,8 @@ export class BrowserNetwork {
         throw invalid(`guest port ${publication.guest} of block '${block}' is published twice`);
       }
       const host = hostAddress(publication.host);
-      const taken = [...published.values(), ...[...this.views.values()].flatMap((v) => [...v.granted.published.values()])];
+      const others = options.claimAtBind === true ? [] : [...this.views.values()].flatMap((v) => [...v.granted.published.values()]);
+      const taken = [...published.values(), ...others];
       const clash = taken.find((other) => overlaps(other, host));
       if (clash !== undefined) {
         throw invalid(
@@ -513,20 +521,17 @@ export class BrowserNetwork {
     this.views.delete(block);
   }
 
-  /// The view (and its guest port) a host address reaches, if any.
+  /// The view (and its guest port) a host address reaches, if any: the
+  /// listener bound there now — at its publication's host address, or,
+  /// passed through, at the address it bound (every host address when it
+  /// named none), on its port. Only one view's listener holds a host
+  /// address at a time.
   private route(to: ReturnType<typeof hostAddress>): { granted: GrantedView; guest: number } | undefined {
     const reaches = (bound: ReturnType<typeof hostAddress>): boolean =>
       bound.port === to.port && (bound.host === to.host || bound.wildcard);
     for (const { granted } of this.views.values()) {
-      for (const [guest, published] of granted.published) {
-        if (reaches(published)) return { granted, guest };
-      }
-    }
-    // Pass-through listens answer at the address they bound (every host
-    // address when they named none), on their port.
-    for (const { granted } of this.views.values()) {
       for (const [guest, bound] of granted.claims()) {
-        if (!granted.published.has(guest) && reaches(bound)) return { granted, guest };
+        if (reaches(bound)) return { granted, guest };
       }
     }
     return undefined;
@@ -581,13 +586,17 @@ export class BrowserNetwork {
 }
 
 /// The switch endpoint name an instance's Block gets: its transcript key
-/// (`held/c`, `held/c#2`) spelled as a host name (`held-c`, `held-c-2`).
+/// spelled one-to-one as a name the switch takes — lowercase letters and
+/// digits as they are, every other byte of its UTF-8 as `_` and two hex
+/// digits (`held/c` is `held_2fc`, `held/c#2` is `held_2fc_232`), so two
+/// keys never share an endpoint (the switch compares names case-blind).
 export function endpointName(key: string): string {
-  const name = key
-    .toLowerCase()
-    .replace(/[^a-z0-9-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return name === "" ? "block" : name;
+  let name = "";
+  for (const byte of new TextEncoder().encode(key)) {
+    const c = String.fromCharCode(byte);
+    name += /[a-z0-9]/.test(c) ? c : `_${byte.toString(16).padStart(2, "0")}`;
+  }
+  return name === "" ? "_" : name;
 }
 
 /// A management store's network (manage.ts `ManagementOptions.network`)
@@ -596,10 +605,11 @@ export function endpointName(key: string): string {
 /// transcript key (`endpointName`), and dropped from the switch when it
 /// stops. The page reaches a Block's published port with
 /// `network.connect(port)` (and `whenListening`), a fork's as the
-/// original's: a publication is a host port, held by one live view at a
-/// time — a fork granted the port its live original holds is refused at
-/// its restore (the grant's own `conflict`), so grant a fork another, or
-/// release the original first.
+/// original's. A host port is claimed while a listener is bound on it, as
+/// natively: a fork granted the port its live original's listener holds
+/// runs, and its re-bound listener reads `lost` (another view's listen
+/// there answers `conflict`); once the original's listener goes, the next
+/// to bind it holds it.
 export function instanceNetwork(
   network: BrowserNetwork,
   grant: (key: string) => NetworkGrant = () => ({}),
@@ -607,7 +617,7 @@ export function instanceNetwork(
 ): InstanceNetwork {
   return {
     import: importName,
-    view: (key) => network.view(endpointName(key), grant(key)),
+    view: (key) => network.view(endpointName(key), grant(key), { claimAtBind: true }),
     drop: (key) => network.drop(endpointName(key)),
   };
 }

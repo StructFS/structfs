@@ -661,22 +661,32 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   resumable mount: its writes are no `effects`, its wake-set and
   `iso/watches` watches wait on the view and post their firings to the
   Block's mailbox, and a checkpoint holds its handles as `providers`
-  (`ResumeView.export`, the native `Resume::export` shape: each listener,
-  connection and socket by guest id with the request that opened it and
-  its node, and the next ids). A restore imports that state before the
+  in fw's `$net` envelope, `{profile: "structfs.network", state}`
+  (`state` is `ResumeView.export`, the native `Resume::export` shape: each
+  listener, connection and socket by guest id with the request that opened
+  it — a lost one's too — and its node, and the next ids), so fw's
+  checkpoints restore here and the reverse. A restore imports that state before the
   Block's first operation and reconciles it when the fork goes live
   (connections `reset`, listeners and sockets re-bound at the ports the
   Block saw, or `lost`; new ids past the held ones) — a running restore
   at once (a stop hold does not keep it from going live, as natively), a
   held one once its last hold is released, so a held fork listens on
   nothing. A `providers` entry no mount of the restored namespace takes
-  is refused (`conflict`, naming it). The page reaches a Block's
-  published port (`grant(key)`'s `publish`) with
-  `browserNetwork.connect(port)` and `whenListening(port)`, a restored
-  Block's once it is live; a publication is one live view's at a time, so
-  a fork granted the port its live original holds is refused at its
-  restore. Each Block's endpoint is named for its transcript key
-  (`held/c#2` is `held-c-2`), and dropped from the switch when it stops.
+  is refused (`conflict`, naming it), and one not in the envelope
+  (`invalid_argument`). The page reaches a Block's published port
+  (`grant(key)`'s `publish`) with `browserNetwork.connect(port)` and
+  `whenListening(port)`, a restored Block's once it is live. As natively
+  a host port is claimed while a listener is bound on it, not when it is
+  granted: a fork granted the port its live original's listener holds
+  runs, its re-bound listener reading `lost` (another instance's listen
+  there answers `conflict`); the page reaches whichever listener holds
+  it. Each Block's endpoint is named for its transcript key, one to one
+  (`endpointName`: letters and digits as they are, any other byte as `_`
+  and two hex digits, so `held/c#2` is `held_2fc_232`), and dropped from
+  the switch when it stops. Guest ids are minted up to
+  `Number.MAX_SAFE_INTEGER` and then refused (`resource_limit`, before
+  anything opens); an imported `next` past that is `invalid_argument`
+  here, where natively it may reach `i64::MAX`.
 - **Failures**: a step whose turn traps fails the Block, as any turn that
   traps does: the instance reads `failed`, and holds and checkpoints are
   refused (`conflict`).
@@ -708,9 +718,10 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   console's nudge, a network watch firing — and is never polled: the
   `console` option's provider is handed a `wake` to give the page's
   console as its nudge (`new GuestConsole(browserConsole.attach(wake),
-  post)`), and a network watch posts its firing to the Block's mailbox and
-  wakes it. A wakeup that comes while the instance is busy is kept for its
-  next wait.
+  post)`) — a provider that does not is never woken by console input —
+  and a network watch posts its firing to the Block's mailbox and wakes
+  it. A wakeup that comes while the instance is busy is kept for its next
+  wait.
 - **Edges against native**: a float global reading NaN refuses the
   capture (`conflict`; JavaScript reads every NaN as the canonical one),
   and so does a mutable v128 global; the network is the only resumable
@@ -785,8 +796,12 @@ await mgmt.read(`${block}/observe/count`);    // a live view, at the next bounda
   module's own memory, so a checkpointable module that grows its memory
   runs rewritten (wasm-module.ts `pinnable`): each `memory.grow` calls an
   appended function that answers -1 while the appended exported global
-  `__fw_observing` is set. Its artifact blob, and the globals a
-  checkpoint holds, are the module's own. None of an observation turn's
+  `PIN_GLOBAL` (a name beginning with NUL) is set. A module that grows a
+  64-bit memory, already exports that name, or whose rewrite the engine
+  refuses runs as given, not checkpointable, with the reason (its spawn
+  never fails for it). Its artifact blob, and the globals a checkpoint
+  holds and a restore sets, are the module's own: a checkpoint naming any
+  other global is refused, as natively. None of an observation turn's
   operations reaches the transcript, the replayer or the session log
   (`ManagementOptions.session`); `observationLog` witnesses them apart,
   `iso/turn/woke` included.

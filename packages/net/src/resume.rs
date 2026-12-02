@@ -465,6 +465,12 @@ impl<N: DetachedStore + Clone + Sync + 'static> Resume<N> {
                         None => {
                             let node = gone_node(kind, request.as_ref(), seen.as_ref());
                             ids.slots.insert(guest, Slot::Gone(node));
+                            // A lost handle keeps the request that opened
+                            // it: an export holds it, and the next restore
+                            // tries the re-bind again.
+                            if let Some(request) = request {
+                                ids.requests.insert(guest, request);
+                            }
                         }
                     }
                 }
@@ -848,7 +854,7 @@ impl<N: DetachedStore + Clone + Sync + 'static> View<N> {
             Some(Slot::Gone(_)) if rest.is_empty() && value.is_null() => {
                 {
                     let mut table = self.lock();
-                    table.of(kind).slots.remove(&guest);
+                    table.of(kind).release(guest);
                     table.closed_gone = table.closed_gone.saturating_add(1);
                 }
                 touch(&self.table, &self.gate);
@@ -895,6 +901,7 @@ impl<N: crate::Release> crate::Release for Resume<N> {
                     .count() as u64;
                 ids.slots.clear();
                 ids.guest_of.clear();
+                ids.requests.clear();
                 table.closed_gone = table.closed_gone.saturating_add(gone);
             }
         }
@@ -1247,6 +1254,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next, p("tcp/conns/3"));
+    }
+
+    /// A listener lost at a restore keeps the request that opened it: the
+    /// fork's export holds it, imports, and the next restore re-binds.
+    #[tokio::test]
+    async fn a_lost_listener_exports_and_imports_again() {
+        let mut live = Resume::new(MemoryNetwork::new());
+        write(&mut live, "tcp/listen", port(80)).await.unwrap();
+        let state = live.export().await.unwrap();
+        // Nothing may listen here: the re-bind fails, the listener is lost.
+        let refusing = Policy::new(MemoryNetwork::new())
+            .publish_udp(53, "127.0.0.1:5353")
+            .unwrap();
+        let mut fork = Resume::new(refusing);
+        fork.import(&state).unwrap();
+        fork.resume().await;
+        assert_eq!(
+            read(&mut fork, "tcp/listeners/0/state").await.unwrap(),
+            Some(Value::from("lost"))
+        );
+        let again = fork.export().await.unwrap();
+        assert_eq!(
+            again.get(&p("listeners/0/request")),
+            state.get(&p("listeners/0/request")),
+            "{again:?}"
+        );
+        let mut next = Resume::new(MemoryNetwork::new());
+        next.import(&again).unwrap();
+        next.resume().await;
+        assert_eq!(
+            read(&mut next, "tcp/listeners/0/state").await.unwrap(),
+            Some(Value::from("listening"))
+        );
+        // Closed, a lost handle's request goes with it.
+        write(&mut fork, "tcp/listeners/0", Value::Null)
+            .await
+            .unwrap();
+        let closed = fork.export().await.unwrap();
+        assert!(closed.get(&p("listeners/0")).is_none(), "{closed:?}");
     }
 
     /// Archive R2-S2: a crafted `next` cannot overflow the ids — one past

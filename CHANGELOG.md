@@ -22,7 +22,11 @@ marks changes that need caller edits or change observable behaviour.
   Confined (`observationStore`) and confined to the manifest's
   `observation_arena` (checked at load); `memory.grow` pinned to -1 by
   running a checkpointable module rewritten (`pinnable`: each grow calls
-  an appended function gated on an appended `__fw_observing` global).
+  an appended function gated on an appended global, `PIN_GLOBAL`, whose
+  name begins with NUL; a module that grows a 64-bit memory, exports that
+  name, or whose rewrite does not compile runs as given and is not
+  checkpointable, with the reason). A restore sets only the module's own
+  mutable globals: a checkpoint naming any other is refused, as natively.
   Globals and the arena put back; on a held instance the turn rolled back
   from a rollback base (base-owned pages deleted when it goes), verified
   against the hint under `verify`; on a running one a trap, or a verified
@@ -41,13 +45,24 @@ marks changes that need caller edits or change observable behaviour.
   Block's first operation and reconciles them when the fork goes live
   (connections `reset`, listeners re-bound at the ports seen, or `lost`),
   and the page reaches a Block's published port with
-  `BrowserNetwork.connect`. A restored running Block now goes live while
-  its stop hold holds it, as natively (only the management hold, or a
-  held restore's holds, keep it from going live). Restoring a checkpoint
-  with `providers` was refused here; now only a state no mount takes is.
-  Spec test 16 is ported, and a network checkpoint
-  (`checkpoint-net-recorded.json`, `checkpoint-net-js.json`) is
-  byte-identical on both hosts and restores on each.
+  `BrowserNetwork.connect`. Restoring a checkpoint with `providers` was
+  refused here; now only a state no mount takes is. A `providers` entry is
+  fw's `$net` envelope, `{profile: "structfs.network", state}` (anything
+  else is `invalid_argument`), so a checkpoint fw writes restores here and
+  the reverse. An instance's host port is claimed when its listener binds
+  (`view(…, {claimAtBind: true})`): a fork granted the port its live
+  original holds runs, and its listener reads `lost`, as natively. View
+  ids are bounded (`resource_limit` before anything opens, as natively),
+  and each Block's endpoint name is its key's, one to one
+  (`endpointName`: `held/c` is `held_2fc`). Spec test 16 is ported, and a
+  network checkpoint (`checkpoint-net-recorded.json`,
+  `checkpoint-net-js.json`) is byte-identical on both hosts and restores
+  on each.
+- structfs-net: a `Resume` handle lost at a restore keeps the request
+  that opened it, so the fork's export holds it, imports, and the next
+  restore tries the re-bind again (an export of a fork whose listener was
+  `lost` was refused at its import). The browser host's `ResumeView` does
+  the same.
 - featherweight-runtime: observation (spec 16 stage 3, *Observation*). A
   read of `<inst>/blocks/<b>/observe/<path>` on the management store is an
   observation Request to the Block (writes there are `permission_denied`;
@@ -445,14 +460,23 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
-- browser host: an idle instance is woken, never polled. It polled every
-  20 ms while its wake set (or an armed watch) named its console or a
-  granted store, since neither reached an instance driven on the page's
-  thread; zaqaru's containers always wait on both. `ManagementOptions.console`'s
-  provider is now handed a `wake` (`(key, wake) => …`) to give the page's
-  console as its nudge (`BrowserConsole.attach(wake)`), a network watch
-  posts its firing and wakes the instance, and a wakeup that comes while
-  it is busy is kept for its next wait. `IdleWait.polled` is gone.
+- browser host: **Breaking** an idle instance is woken, never polled. It
+  polled every 20 ms while its wake set (or an armed watch) named its
+  console or a granted store, since neither reached an instance driven on
+  the page's thread; zaqaru's containers always wait on both.
+  `ManagementOptions.console`'s provider is now handed a `wake` (`(key,
+  wake) => …`), and **must pass it to the page's console as its nudge**
+  (`new GuestConsole(browserConsole.attach(wake), …)`): a provider that
+  ignores it (`attach(() => {})`, as every one did) still type-checks, but
+  its instance is no longer woken by console input. A network watch posts
+  its firing and wakes the instance, and a wakeup that comes while it is
+  busy is kept for its next wait. `IdleWait.polled` is removed.
+- browser host: **Breaking** a restored running Block goes live while its
+  stop hold holds it, as natively: a fork restored running from a
+  checkpoint captured stopped reconciles its network and arms its timers
+  and watches at once (they wait for its release no more). Only the
+  management hold, or a held restore's holds, keep a fork from going
+  live.
 - browser host: **Breaking** a stopped Block shut down outside an
   instance ends at its gate. `driveTurns` (a worker's or batch run's
   turn-driven Block) released a stop hold, and a pausing seek's landing,

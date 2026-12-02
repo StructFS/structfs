@@ -7,7 +7,10 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 
+import { cloneValue } from "../archive.ts";
 import { ManagementStore } from "../manage.ts";
+import { WOULD_WAIT } from "../net-store.ts";
+import { PIN_GLOBAL, pinnable } from "../wasm-module.ts";
 import { SessionLog, type SessionEntry } from "../session.ts";
 import { canonicalText, status, StoreError, type StoreValue } from "../structfs-host.ts";
 import { encodeComponent } from "../namecode.ts";
@@ -19,10 +22,12 @@ import {
   definition,
   fixture,
   instanceOf,
+  memoryNetworks,
   opened,
   QuietConsole,
   statusIs,
   turnWhen,
+  type Views,
 } from "./checkpoint-export.ts";
 
 after(closeAll);
@@ -576,6 +581,193 @@ test("tight viewers leave a running Block its turns", async () => {
     assert.ok(seen <= viewers * (turns + 2), `viewers ${viewers}: ${seen} answered over ${turns} ordinary turns`);
     await release(mgmt, inst);
   }
+});
+
+// === The second review's findings ===
+
+test("a checkpoint naming a global the module does not export is refused: the host's pin is never restored", async () => {
+  const mgmt = store();
+  const inst = await spawn(mgmt, "turn-counter.wasm", HELD);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  const id = await checkpoint(mgmt, inst);
+  const value = cloneValue(await mgmt.read(`checkpoints/${id}`)) as Record<string, Record<string, Record<string, Record<string, unknown>>>>;
+  (value["blocks"]?.["held/c"]?.["globals"] as Record<string, unknown>)[PIN_GLOBAL] = { i32: 1 };
+  const forged = checkpointOf(await mgmt.write("checkpoints", value as unknown as StoreValue));
+  for (const start of ["held", "running"]) {
+    const refused = await refusal(mgmt.write("instances", { from: { path: `checkpoints/${forged}` }, start }));
+    assert.equal(refused.code, status.CONFLICT);
+    assert.match(refused.message, /exports no global/);
+  }
+  await release(mgmt, inst);
+});
+
+test("a module that cannot be rewritten to pin its memory runs as given, not checkpointable", async () => {
+  const counter = new Uint8Array(await fixture("turn-counter.wasm"));
+  const mgmt = store();
+  // The counter grows its memory: it runs rewritten, its pin the host's.
+  const plain = await mgmt.compile("counter", counter);
+  assert.equal(plain.pinned, true);
+  assert.equal(plain.shape.reason, undefined);
+  // One that already exports the pin's name is not rewritten.
+  const clash = await mgmt.compile("clash", pinnable(counter) as Uint8Array);
+  assert.equal(clash.pinned, false);
+  assert.match(clash.shape.reason ?? "", /could not be rewritten to pin its memory: it already exports/);
+  // A 64-bit memory that grows (obsprobe's m64): refused, not a failed compile.
+  const m64 = Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7e, 0x03, 0x02, 0x01,
+    0x00, 0x05, 0x03, 0x01, 0x04, 0x01, 0x07, 0x0e, 0x02, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+    0x01, 0x67, 0x00, 0x00, 0x0a, 0x08, 0x01, 0x06, 0x00, 0x42, 0x01, 0x40, 0x00, 0x0b,
+  ]);
+  const wide = await mgmt.compile("m64", m64);
+  assert.equal(wide.pinned, false);
+  assert.match(wide.shape.reason ?? "", /64-bit memory/);
+  // A rewrite the engine refuses: the module runs as given, with the reason.
+  const real = WebAssembly.compile;
+  WebAssembly.compile = ((bytes: BufferSource) => {
+    if ((bytes as Uint8Array).length !== counter.length) return Promise.reject(new Error("refused by the engine"));
+    return real(bytes);
+  }) as typeof WebAssembly.compile;
+  try {
+    const refused = await mgmt.compile("refused", counter);
+    assert.equal(refused.pinned, false);
+    assert.match(refused.shape.reason ?? "", /refused by the engine/);
+  } finally {
+    WebAssembly.compile = real;
+  }
+});
+
+test("a held shutdown while a base is hashed serves the batch no live view", async () => {
+  const mgmt = store();
+  const inst = await spawn(mgmt, "turn-counter.wasm", HELD);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  // The instance is shut down while its first base is hashed (never
+  // captured, the base is a full capture).
+  const subtle = crypto.subtle as unknown as { digest: (...args: unknown[]) => Promise<ArrayBuffer> };
+  const real = subtle.digest;
+  let first = true;
+  subtle.digest = function (this: unknown, ...args: unknown[]) {
+    if (first) {
+      first = false;
+      void release(mgmt, inst);
+    }
+    return real.apply(crypto.subtle, args);
+  };
+  try {
+    const refused = await refusal(observe(mgmt, inst, "held/c", "count"));
+    assert.equal(refused.code, status.CONFLICT);
+    assert.match(refused.message, /shut down while held/);
+  } finally {
+    subtle.digest = real;
+  }
+  assert.equal(first, false);
+  const ended = mgmt.instance(inst);
+  assert.equal(ended, undefined);
+});
+
+test("the pin is let go: an ordinary turn after an observation grows memory", async () => {
+  const mgmt = store();
+  const inst = await spawn(mgmt, "turn-counter-grower.wasm", HELD);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  assert.deepEqual(await observe(mgmt, inst, "held/c", "probe"), [-2, -2, -2, -1]);
+  // The grower traps in any ordinary turn whose `memory.grow` is refused.
+  await step(mgmt, inst, 7);
+  assert.equal(await observe(mgmt, inst, "held/c", "count"), 3007);
+  await release(mgmt, inst);
+});
+
+test("a viewer never delays a time wake: an idle wait it breaks is resumed", async () => {
+  const run = async (viewed: boolean): Promise<number> => {
+    const mgmt = store();
+    const started = performance.now();
+    const inst = await spawn(mgmt, "turn-after-sleeper.wasm", []);
+    let done = false;
+    const viewer = (async () => {
+      while (viewed && !done) {
+        // Faster than every 100 ms: a restarted wait would never end.
+        await mgmt.read(blockAt(inst, "held/c", "observe/count")).catch(() => undefined);
+        await sleep(5);
+      }
+    })();
+    const ended = await Promise.race([
+      mgmt.read(`instances/outstanding/${inst}/wait`),
+      sleep(5000).then(() => "starved"),
+    ]);
+    done = true;
+    await viewer;
+    assert.deepEqual(ended, { name: "c", state: "stopped", code: 0 }, `viewed ${viewed}`);
+    await release(mgmt, inst);
+    return performance.now() - started;
+  };
+  const unviewed = await run(false);
+  const viewed = await run(true);
+  assert.ok(viewed < unviewed * 3 + 500, `viewed ${viewed} ms, unviewed ${unviewed} ms`);
+});
+
+test("observation turns read only observation-class host paths: a peer's, the network's", async () => {
+  // A host store at the counter's peer path, its `count` described as each
+  // case says; the probe's third status is its read's.
+  const cases: [Record<string, unknown>, number][] = [
+    [{ readable: true, class: "observation" }, 0],
+    [{ readable: true, class: "input" }, -2],
+    [{ readable: false, writable: true, class: "observation" }, -2],
+    // Blocking: tried once, and absent (1) when it would wait.
+    [{ readable: true, blocking: true, consuming: false, class: "observation" }, 1],
+  ];
+  for (const [descriptor, want] of cases) {
+    const witnessed = new SessionLog();
+    const peer = {
+      read: (path: string): StoreValue | undefined =>
+        path === "meta" ? { count: descriptor as StoreValue } : path === "meta/count" ? (descriptor as StoreValue) : path === "count" ? 7 : undefined,
+      write: (path: string): string => path,
+      tryRead: () => WOULD_WAIT,
+    };
+    const mgmt = store({ imports: { peer }, observationLog: (event) => witnessed.witness(event) });
+    const inst = await spawn(mgmt, "turn-counter.wasm", HELD, {
+      imports: { peer: "a peer" },
+      wiring: ["c:/services/peer -> $peer"],
+    });
+    await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+    const probe = (await observe(mgmt, inst, "held/c", "probe")) as number[];
+    assert.equal(probe[2], want, canonicalText(descriptor as StoreValue));
+    assert.ok(witnessed.entries.some((entry) => entry.path === "services/peer/count"));
+    await release(mgmt, inst);
+  }
+  // The network: wired, but its paths are no observation's.
+  const views: Views = new Map();
+  const mgmt = store({ network: memoryNetworks(views) });
+  const inst = await spawn(mgmt, "turn-counter-netprobe.wasm", HELD, {
+    imports: { net: "the network" },
+    wiring: ["c:/services/net -> $net"],
+  });
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  assert.deepEqual(await observe(mgmt, inst, "held/c", "probe"), [-2, -2, -2, -1]);
+  assert.notEqual(views.get("held/c")?.read("policy"), undefined, "the path is served outside observation turns");
+  await release(mgmt, inst);
+});
+
+test("a live view puts the running Block's globals back", async () => {
+  const mgmt = store();
+  const inst = await spawn(mgmt, "turn-counter-stamper.wasm", ["1000000000"]);
+  await turnWhen(mgmt, inst, "held/c", statusIs("running"));
+  // Its observation turn sets `turn_stamp` to 999999.
+  await observe(mgmt, inst, "held/c", "count");
+  await mgmt.write(`instances/outstanding/${inst}/paused`, true);
+  const id = await checkpoint(mgmt, inst);
+  const stamp = (await mgmt.read(`checkpoints/${id}/blocks/${encodeComponent("held/c")}/globals/turn_stamp/i64`)) as number;
+  assert.ok(stamp < 999999, `the observation's stamp leaked: ${stamp}`);
+  assert.equal((await turnOf(mgmt, inst))["stamp"], stamp);
+  await release(mgmt, inst);
+});
+
+test("an observation turn's ret record outside the arena is refused before the read", async () => {
+  // Verified, a running Block whose observation turn wrote outside its
+  // arena fails: the refused read wrote nothing.
+  const mgmt = store({ verify: true });
+  const inst = await spawn(mgmt, "turn-counter-strayret.wasm", ["1000000000"]);
+  await turnWhen(mgmt, inst, "held/c", statusIs("running"));
+  assert.deepEqual(await observe(mgmt, inst, "held/c", "probe"), [-2, -2, -2, -1]);
+  assert.equal(((await mgmt.read(`instances/outstanding/${inst}`)) as Record<string, unknown>)["state"], "running");
+  await release(mgmt, inst);
 });
 
 test("shutting a held instance down refuses the observations it never served", async () => {

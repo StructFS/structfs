@@ -528,6 +528,31 @@ test("an idle instance waiting on its console wakes on the page's nudge, never p
   assert.equal(await turns(mgmt, inst), 2);
 });
 
+test("an idle instance waiting on its console twice is woken twice: each nudge re-arms the next", async () => {
+  const page = new BrowserConsole();
+  const mgmt = liveStore({
+    console: (_key, wake) =>
+      new GuestConsole(page.attach(wake), (message) => {
+        if (message.type === "console-err") page.receiveErr(message.bytes);
+      }),
+  });
+  const inst = await spawn(mgmt, "turn-sleeper-twice.wasm");
+  await turnWhen(mgmt, inst, "held/c", statusIs("idle"));
+  // Waiting (not about to look): the input reaches it only by a nudge.
+  await idleFor(50);
+  await page.write("x\n");
+  // Woken, it reads the line and idles on its console again.
+  await turnWhen(mgmt, inst, "held/c", (turn) => turn["turns"] === 2 && turn["status"] === "idle");
+  const armed = await timeoutsDuring(() => idleFor(100));
+  assert.deepEqual(armed, []);
+  assert.equal(await turns(mgmt, inst), 2);
+  // The second input wakes it too: the first nudge was re-armed.
+  await page.write("y\n");
+  const finished = await mgmt.read(`instances/outstanding/${inst}/wait`);
+  assert.deepEqual(finished, { name: "c", state: "stopped", code: 0 });
+  assert.equal(await turns(mgmt, inst), 3);
+});
+
 test("an idle instance waiting on its network wakes when the watch fires, never polled", async () => {
   const views: Views = new Map();
   const mgmt = liveStore({ network: memoryNetworks(views) });

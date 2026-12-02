@@ -15,7 +15,7 @@ import { Worker } from "node:worker_threads";
 import { createBlockStore } from "../block-store.ts";
 import { ByteRing, createRing } from "../byte-ring.ts";
 import { CLAIM, claimOf, claimToRun, claimWord, createClaim, NetClient, SEQ_LIMIT } from "../net-client.ts";
-import { BrowserNetwork, NetServer, watchError, type NetRequest } from "../net-grant.ts";
+import { BrowserNetwork, endpointName, NetServer, watchError, type NetRequest } from "../net-grant.ts";
 import { RemoteNetwork } from "../net-worker.ts";
 import { status, StoreError } from "../structfs-host.ts";
 import { decodeValueJsonBytes, encodeValueJsonBytes } from "../value-json.ts";
@@ -112,6 +112,16 @@ test("grants are checked as fw checks them", () => {
   network.drop("a");
   network.view("a");
   assert.throws(() => network.view("10.0.0.1"), /it is an address/);
+});
+
+test("an instance's endpoint name is its key's, one to one", () => {
+  const keys = ["held/c", "held/c#2", "held/c-2", "held-c-2", "A/b", "a/b", "é/x", "ü/x", "a_2fb", "a/b_"];
+  const names = keys.map(endpointName);
+  assert.equal(new Set(names).size, keys.length, names.join(" "));
+  // Each a name the switch takes, distinct even compared case-blind.
+  const network = new BrowserNetwork();
+  for (const name of names) network.view(name);
+  assert.equal(endpointName("held/c#2"), "held_2fc_232");
 });
 
 test("a refused link or reserved name leaves the block's name free", () => {

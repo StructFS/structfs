@@ -52,10 +52,21 @@ class Ids {
   readonly requests = new Map<number, StoreValue>();
   next = 0;
 
-  /// The guest id for inner handle `inner`, minting one on first sight.
+  /// Refuse when no id is left to mint (`resource_limit`): every id minted
+  /// is a safe integer, so a path can name it — never a wrap onto, or a
+  /// collision with, an id held (as natively `Ids::can_mint`).
+  canMint(): void {
+    if (this.next > Number.MAX_SAFE_INTEGER) {
+      throw new StoreError(status.RESOURCE_LIMIT, "the view's handle ids are exhausted", { kind: "resource_limit" });
+    }
+  }
+
+  /// The guest id for inner handle `inner`, minting one on first sight
+  /// (`resource_limit` once the ids are exhausted).
   guest(inner: number): number {
     const known = this.guestOf.get(inner);
     if (known !== undefined) return known;
+    this.canMint();
     const guest = this.next++;
     this.guestOf.set(inner, guest);
     this.slots.set(guest, { kind: "live", inner });
@@ -272,10 +283,12 @@ export class ResumeView implements NetView {
         if (rebound !== undefined) {
           ids.slots.set(guest, { kind: "live", inner: rebound });
           ids.guestOf.set(rebound, guest);
-          if (slot.request !== undefined) ids.requests.set(guest, slot.request);
         } else {
           ids.slots.set(guest, { kind: "gone", node: goneNode(kind, slot.request, slot.node) });
         }
+        // A lost handle keeps the request that opened it too: an export
+        // holds it, and the next restore tries the re-bind again.
+        if (slot.request !== undefined) ids.requests.set(guest, slot.request);
       }
     }
     this.touch();
@@ -467,6 +480,8 @@ export class ResumeView implements NetView {
     const opened: Kind | undefined =
       path === "tcp/listen" ? "listener" : path === "tcp/connect" ? "conn" : path === "udp/bind" ? "socket" : undefined;
     if (opened !== undefined) {
+      // Nothing is opened that no id is left for.
+      this.tables[opened].canMint();
       const written = this.inner.write(path, value);
       const inner = idOfPath(opened, written);
       if (inner === undefined) return written;
@@ -488,7 +503,7 @@ export class ResumeView implements NetView {
     }
     if (slot?.kind === "gone") {
       if (rest.length === 0 && value === null) {
-        ids.slots.delete(id);
+        ids.release(id);
         this.touch();
         return path;
       }

@@ -515,8 +515,10 @@ function readShape(bytes: Uint8Array): ModuleShape {
 // === Pinning memory in observation turns ===
 
 /// The global a module rewritten by `pinnable` exports: while it is
-/// non-zero, its `memory.grow` returns -1 and grows nothing.
-export const PIN_GLOBAL = "__fw_observing";
+/// non-zero, its `memory.grow` returns -1 and grows nothing. A name no
+/// toolchain emits (it begins with NUL); a module that exports it all the
+/// same is not rewritten (`pinnable` refuses it).
+export const PIN_GLOBAL = "\u0000featherweight:observing";
 
 /// An unsigned LEB128.
 function leb(n: number): number[] {
@@ -544,11 +546,12 @@ interface Section {
 /// *Confined*: memory growth is refused, `memory.grow` returning -1) — a
 /// browser cannot cap a module's own memory, so its code is changed: every
 /// `memory.grow` becomes a call to an appended function that answers -1
-/// while the appended, exported mutable global `__fw_observing` is set,
+/// while the appended, exported mutable global `PIN_GLOBAL` is set,
 /// and grows otherwise. Appended, they shift no index the module uses.
 /// `undefined` for a module with no `memory.grow` (nothing to pin). Only
 /// for a module `moduleShape` judged checkpointable (one memory; the code
-/// decoded).
+/// decoded). Throws, saying why, for a module it cannot rewrite: one that
+/// grows a 64-bit memory, or that already exports `PIN_GLOBAL`.
 export function pinnable(bytes: Uint8Array): Uint8Array | undefined {
   const reader = new Reader(bytes);
   reader.skip(8);
@@ -558,6 +561,7 @@ export function pinnable(bytes: Uint8Array): Uint8Array | undefined {
   let importedGlobals = 0;
   let funcs = 0;
   let globals = 0;
+  let memory64 = false;
   const bodies: { start: number; end: number; grows: [number, number][] }[] = [];
   while (!reader.done()) {
     const id = reader.byte();
@@ -598,9 +602,29 @@ export function pinnable(bytes: Uint8Array): Uint8Array | undefined {
       case 3:
         funcs = counted.u32();
         break;
+      case 5: {
+        const count = counted.u32();
+        for (let i = 0; i < count; i += 1) {
+          // Limits flag 0x04: a 64-bit memory, whose grow takes an i64.
+          if ((counted.peek() & 0x04) !== 0) memory64 = true;
+          limits(counted);
+        }
+        break;
+      }
       case 6:
         globals = counted.u32();
         break;
+      case 7: {
+        const count = counted.u32();
+        for (let i = 0; i < count; i += 1) {
+          if (counted.name() === PIN_GLOBAL) {
+            throw new Error("it already exports the name this host pins its memory by");
+          }
+          counted.byte();
+          counted.u32();
+        }
+        break;
+      }
       case 10: {
         const count = counted.u32();
         for (let i = 0; i < count; i += 1) {
@@ -618,6 +642,7 @@ export function pinnable(bytes: Uint8Array): Uint8Array | undefined {
     reader.at = end;
   }
   if (!bodies.some((body) => body.grows.length > 0)) return undefined;
+  if (memory64) throw new Error("it grows a 64-bit memory, which this host cannot pin");
   const hook = importedFuncs + funcs;
   const global = importedGlobals + globals;
   // Built of parts, never byte by byte: a module may be tens of MiB.

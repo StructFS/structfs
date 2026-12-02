@@ -334,6 +334,64 @@ fn sleeper() -> String {
     scripted(&[(&[Op::Write("iso/turn/wake", wake)], 1)], 2)
 }
 
+/// `turn-sleeper-twice`: as `turn-sleeper`, but the turn its console wakes
+/// it in reads what was typed and idles on the console again; the next
+/// wake finishes. Its second wake comes only if the console nudges again.
+fn sleeper_twice() -> String {
+    let wake = r#"{"watches":[{"path":"iso/console/ready","tag":"tty"}]}"#;
+    scripted(
+        &[
+            (&[Op::Write("iso/turn/wake", wake)], 1),
+            (&[Op::Read("iso/console/rx/64")], 1),
+        ],
+        2,
+    )
+}
+
+/// `turn-after-sleeper`: its wake set is `iso/time/after/100` alone; it
+/// idles three times, and finishes in the turn after the third wake. A
+/// viewer pulling faster than every 100 ms must not keep it idle (native
+/// review B1: an idle wait an observation breaks is resumed).
+fn after_sleeper() -> String {
+    let wake = r#"{"watches":[{"path":"iso/time/after/100","tag":"t"}]}"#;
+    scripted(
+        &[(&[Op::Write("iso/turn/wake", wake)], 1), (&[], 1), (&[], 1)],
+        2,
+    )
+}
+
+/// `turn-counter-grower`: every ordinary turn first grows its memory by
+/// nothing, trapping if the grow is refused: an observation's pin left
+/// set would fail its next turn.
+fn counter_grower() -> String {
+    let wat = counter_wat();
+    let at = "    ;; Every other turn writes its state in page 0.\n";
+    assert!(wat.contains(at));
+    wat.replace(
+        at,
+        &format!("{at}    (if (i32.lt_s (memory.grow (i32.const 0)) (i32.const 0)) (then unreachable))\n"),
+    )
+}
+
+/// `turn-counter-netprobe`: its `probe` reads `services/net/policy`, a
+/// network path of class `input`, where the counter reads its peer's
+/// `count`.
+fn counter_netprobe() -> String {
+    let wat = counter_wat();
+    let peer = r#"(data (i32.const 1840) "services/peer/count")"#;
+    assert!(wat.contains(peer));
+    wat.replace(peer, r#"(data (i32.const 1840) "services/net/policy")"#)
+}
+
+/// `turn-counter-strayret`: its `probe`'s read of `iso/random/int` puts
+/// its ret record outside the arena (at 4096, in page 0).
+fn counter_strayret() -> String {
+    let wat = counter_wat();
+    let ret = "(i32.const 1096) (i32.const 14) (i32.const 393248)";
+    assert_eq!(wat.matches(ret).count(), 1);
+    wat.replace(ret, "(i32.const 1096) (i32.const 14) (i32.const 4096)")
+}
+
 /// `turn-net-waiter`: its first turn listens on port 80 and waits on
 /// `tcp/ready/wait` alone, and idles; the turn a connection wakes it in
 /// finishes. An instance's routed wake watch posts its firing and wakes it.
@@ -471,6 +529,11 @@ fn guests() -> Vec<(&'static str, String)> {
         ("turn-counter-reporting.wasm", counter_reporting()),
         ("turn-counter-stamper.wasm", counter_stamper()),
         ("turn-selfobserve.wasm", selfobserve()),
+        ("turn-counter-grower.wasm", counter_grower()),
+        ("turn-counter-netprobe.wasm", counter_netprobe()),
+        ("turn-counter-strayret.wasm", counter_strayret()),
+        ("turn-after-sleeper.wasm", after_sleeper()),
+        ("turn-sleeper-twice.wasm", sleeper_twice()),
         ("turn-net.wasm", net()),
         ("turn-sleeper.wasm", sleeper()),
         ("turn-net-waiter.wasm", net_waiter()),
@@ -900,13 +963,32 @@ impl featherweight_runtime::SeekResume for NetView {
         })
     }
 
+    /// The state in fw's `$net` envelope (featherweight/src/network.rs
+    /// `NetView`), `{profile: "structfs.network", state}`, so an fw
+    /// checkpoint and a browser one share one shape.
     fn export(&self) -> structfs_core_store::DetachedFuture<Option<Value>> {
         let export = self.0.export();
-        Box::pin(async move { Ok(Some(export.await?)) })
+        Box::pin(async move {
+            Ok(Some(Value::Map(BTreeMap::from([
+                ("profile".to_string(), Value::from("structfs.network")),
+                ("state".to_string(), export.await?),
+            ]))))
+        })
     }
 
     fn import(&self, state: &Value) -> Result<(), structfs_core_store::Error> {
-        self.0.import(state)
+        let shape = || {
+            structfs_core_store::Error::invalid_argument(
+                "a network provider's checkpoint state is {profile: \"structfs.network\", state}",
+            )
+        };
+        let Value::Map(map) = state else {
+            return Err(shape());
+        };
+        if map.len() != 2 || map.get("profile") != Some(&Value::from("structfs.network")) {
+            return Err(shape());
+        }
+        self.0.import(map.get("state").ok_or_else(shape)?)
     }
 }
 

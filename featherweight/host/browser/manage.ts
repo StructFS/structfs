@@ -228,6 +228,14 @@ const I64_MAX = 2n ** 63n - 1n;
 /// past the ceiling the embedder gives.
 export const BROWSER_QUOTA = 1024 * 1024 * 1024;
 
+/// An artifact as it runs (`ManagementStore.compile`).
+interface Compiled {
+  module: WebAssembly.Module;
+  shape: ModuleShape;
+  /// Rewritten to pin its memory (wasm-module.ts `pinnable`).
+  pinned: boolean;
+}
+
 /// What a restore adds to an instance's making.
 interface Extra {
   restore?: InstanceOptions["restore"];
@@ -577,11 +585,15 @@ export class ManagementStore {
   /// Each artifact compiled once, with its shape, by blob name: a spawn or
   /// restore of an artifact compiled already reuses its module (a viewer
   /// restores many checkpoints of one large module).
-  private readonly compiled = new Map<string, { module: WebAssembly.Module; shape: ModuleShape }>();
+  private readonly compiled = new Map<string, Compiled>();
   /// How many artifacts this store has compiled.
   compilations = 0;
 
-  private async compile(name: string, bytes: Uint8Array): Promise<{ module: WebAssembly.Module; shape: ModuleShape }> {
+  /// The module an artifact runs as, its shape, and whether it runs
+  /// rewritten to pin its memory. A module that cannot be rewritten (or
+  /// whose rewrite does not compile) runs as given, judged not
+  /// checkpointable with the reason: its spawn never fails for it.
+  async compile(name: string, bytes: Uint8Array): Promise<Compiled> {
     let found = this.compiled.get(name);
     if (found === undefined) {
       // Validated first: only a valid module reaches the decoder (an
@@ -593,18 +605,23 @@ export class ManagementStore {
       // A checkpointable module's observation turns pin its memory
       // (wasm-module.ts `pinnable`): it runs rewritten so they can; its
       // artifact blob stays the bytes it was given.
-      let pinned: Uint8Array | undefined;
+      const unpinnable = (error: unknown): void => {
+        const why = error instanceof Error ? error.message : String(error);
+        shape = { globals: shape.globals, reason: `its code could not be rewritten to pin its memory: ${why}` };
+      };
+      let module: WebAssembly.Module | undefined;
       if (shape.reason === undefined) {
         try {
-          pinned = pinnable(bytes);
+          const pinned = pinnable(bytes);
+          if (pinned !== undefined) module = await WebAssembly.compile(pinned as Uint8Array<ArrayBuffer>);
         } catch (error) {
-          const why = error instanceof Error ? error.message : String(error);
-          shape = { globals: shape.globals, reason: `its code could not be rewritten to pin its memory: ${why}` };
+          unpinnable(error);
         }
       }
-      const module = await WebAssembly.compile((pinned ?? bytes) as Uint8Array<ArrayBuffer>);
+      const pinned = module !== undefined;
+      module ??= await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
       this.compilations += 1;
-      found = { module, shape };
+      found = { module, shape, pinned };
       this.compiled.set(name, found);
     }
     return found;
@@ -613,7 +630,7 @@ export class ManagementStore {
   private async instantiate(parsed: Definition, extra: Extra): Promise<Instance> {
     const artifact = this.archive.get("blobs", parsed.artifact);
     if (artifact === undefined) throw notFound(`blobs/${parsed.artifact}`);
-    const { module, shape } = await this.compile(parsed.artifact, artifact);
+    const { module, shape, pinned } = await this.compile(parsed.artifact, artifact);
     const imports = this.options.imports ?? {};
     const id = this.nextHandle;
     const network = this.options.network;
@@ -643,6 +660,7 @@ export class ManagementStore {
       artifactName: parsed.artifact,
       module,
       shape,
+      pinned,
       args: parsed.args,
       env: parsed.env,
       mounts: mountList,
