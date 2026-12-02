@@ -324,8 +324,8 @@ static CLOSE_CAPS: Mutex<CloseCaps> = Mutex::new(CloseCaps {
     lingering_extra: 0,
 });
 
-fn close_caps() -> std::sync::MutexGuard<'static, CloseCaps> {
-    CLOSE_CAPS.lock().unwrap_or_else(|e| e.into_inner())
+fn lock_caps(caps: &'static Mutex<CloseCaps>) -> std::sync::MutexGuard<'static, CloseCaps> {
+    caps.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A view's closes still running: connections flushing to their peers and
@@ -333,6 +333,9 @@ fn close_caps() -> std::sync::MutexGuard<'static, CloseCaps> {
 /// [`Limits::lingering`]) and per process, the process's caps less a
 /// reservation for every live view.
 struct Closing {
+    /// The caps it counts against: the process's ([`CLOSE_CAPS`]), or a
+    /// test's own, out of reach of the views other tests run at once.
+    caps: &'static Mutex<CloseCaps>,
     draining: AtomicUsize,
     lingering: AtomicUsize,
     draining_limit: usize,
@@ -349,8 +352,17 @@ struct CloseSlot {
 
 impl Closing {
     fn new(draining_limit: usize, lingering_limit: usize) -> Arc<Self> {
-        close_caps().views += 1;
+        Self::with_caps(&CLOSE_CAPS, draining_limit, lingering_limit)
+    }
+
+    fn with_caps(
+        caps: &'static Mutex<CloseCaps>,
+        draining_limit: usize,
+        lingering_limit: usize,
+    ) -> Arc<Self> {
+        lock_caps(caps).views += 1;
         Arc::new(Self {
+            caps,
             draining: AtomicUsize::new(0),
             lingering: AtomicUsize::new(0),
             draining_limit,
@@ -359,7 +371,7 @@ impl Closing {
     }
 
     fn take(self: &Arc<Self>, draining: bool) -> Option<CloseSlot> {
-        let mut caps = close_caps();
+        let mut caps = lock_caps(self.caps);
         let views = caps.views;
         let caps = &mut *caps;
         let (view, limit, total, extra, cap, reserved) = if draining {
@@ -404,14 +416,14 @@ impl Closing {
 
 impl Drop for Closing {
     fn drop(&mut self) {
-        let mut caps = close_caps();
+        let mut caps = lock_caps(self.caps);
         caps.views = caps.views.saturating_sub(1);
     }
 }
 
 impl Drop for CloseSlot {
     fn drop(&mut self) {
-        let mut caps = close_caps();
+        let mut caps = lock_caps(self.view.caps);
         let caps = &mut *caps;
         let (view, total, extra) = if self.draining {
             (
@@ -2900,11 +2912,23 @@ mod tests {
         );
     }
 
+    /// Close caps of a test's own: the process's are shared with every
+    /// view the other tests run at once, whose places and reservations
+    /// would decide what is left.
+    fn private_close_caps() -> &'static Mutex<CloseCaps> {
+        Box::leak(Box::new(Mutex::new(CloseCaps::default())))
+    }
+
     /// Every live view keeps a few places of the process's close caps:
     /// a hostile view filling the rest leaves another its reservation.
+    /// The caps hold over a view that arrives once they are full: no place
+    /// is taken back from the hostile view for it.
     #[test]
     fn every_view_keeps_a_share_of_the_close_caps() {
-        let hostile = Closing::new(usize::MAX, usize::MAX);
+        let caps = private_close_caps();
+        let hostile = Closing::with_caps(caps, usize::MAX, usize::MAX);
+        // Live while the hostile view fills the caps: its places are kept.
+        let victim = Closing::with_caps(caps, usize::MAX, usize::MAX);
         let mut held = Vec::new();
         while let Some(slot) = hostile.take(true) {
             held.push(slot);
@@ -2915,13 +2939,20 @@ mod tests {
             lingering.push(slot);
             assert!(lingering.len() <= LINGERING_CAP, "the cap holds");
         }
-        let victim = Closing::new(usize::MAX, usize::MAX);
-        for _ in 0..DRAINING_RESERVED {
-            assert!(victim.take(true).is_some(), "the victim's reservation");
-        }
-        assert!(victim.take(false).is_some(), "the victim's reservation");
-        drop(held);
-        drop(lingering);
+        assert_eq!(held.len(), DRAINING_CAP - DRAINING_RESERVED);
+        assert_eq!(lingering.len(), LINGERING_CAP - LINGERING_RESERVED);
+        let reserved: Vec<_> = (0..DRAINING_RESERVED)
+            .map(|_| victim.take(true).expect("the victim's reservation"))
+            .collect();
+        let lingers = victim.take(false).expect("the victim's reservation");
+        assert!(victim.take(true).is_none(), "nothing beyond it is left");
+        assert!(victim.take(false).is_none(), "nothing beyond it is left");
+        let late = Closing::with_caps(caps, usize::MAX, usize::MAX);
+        assert!(late.take(true).is_none(), "the cap holds over a late view");
+        assert!(late.take(false).is_none(), "the cap holds over a late view");
+        drop((held, lingering, reserved, lingers));
+        let caps = lock_caps(caps);
+        assert_eq!((caps.draining_held, caps.lingering_held), (0, 0));
     }
 
     /// The process-wide caps hold however many views there are: with more
@@ -2929,13 +2960,13 @@ mod tests {
     /// stop at the cap too.
     #[test]
     fn the_close_caps_hold_across_more_views_than_they_reserve_for() {
+        let caps = private_close_caps();
         let views: Vec<_> = (0..=LINGERING_CAP)
-            .map(|_| Closing::new(usize::MAX, usize::MAX))
+            .map(|_| Closing::with_caps(caps, usize::MAX, usize::MAX))
             .collect();
         let held: Vec<_> = views.iter().filter_map(|view| view.take(false)).collect();
-        assert!(!held.is_empty());
-        assert!(held.len() <= LINGERING_CAP, "{} lingering", held.len());
-        assert!(close_caps().lingering_held <= LINGERING_CAP);
+        assert_eq!(held.len(), LINGERING_CAP, "{} lingering", held.len());
+        assert_eq!(lock_caps(caps).lingering_held, LINGERING_CAP);
     }
 
     /// Host-own refusals see through embedded forms: the host's address

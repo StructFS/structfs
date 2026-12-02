@@ -14,6 +14,27 @@ fn run(dir: &Path, args: &[&str]) -> Output {
         .output()
         .unwrap()
 }
+/// The runtime's `turn-counter` fixture (Isotope spec 16), as this crate
+/// carries it: `tests/fixtures/turn-counter.wat` is packaged with `fw`,
+/// where `runtime/tests/fixtures` (featherweight-runtime's) is not.
+fn turn_counter() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/turn-counter.wat")
+}
+/// The packaged copy stays byte-identical to the runtime's, wherever both
+/// are present (a workspace checkout; an extracted `.crate` has only its
+/// own).
+#[test]
+fn the_turn_counter_fixture_is_the_runtimes() {
+    let runtime =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter.wat");
+    let Ok(runtime) = std::fs::read(runtime) else {
+        return;
+    };
+    assert!(
+        std::fs::read(turn_counter()).unwrap() == runtime,
+        "tests/fixtures/turn-counter.wat drifted: copy runtime/tests/fixtures/turn-counter.wat"
+    );
+}
 fn success(output: Output) {
     assert!(
         output.status.success(),
@@ -161,11 +182,7 @@ fn cli_rejects_invalid_flags_and_files_with_nonzero_exit() {
 #[test]
 fn seeks_land_at_a_unit() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter.wat"),
-        dir.path().join("counter.wasm"),
-    )
-    .unwrap();
+    std::fs::copy(turn_counter(), dir.path().join("counter.wasm")).unwrap();
     std::fs::write(
         dir.path().join("counter.json"),
         r#"{"assembly":"counted","blocks":{"c":{"artifact":"counter.wasm","args":["3000"]}},"public":"c"}"#,
@@ -270,11 +287,7 @@ fn session_at(file: &Path) -> Vec<featherweight_runtime::SessionEntry> {
 #[test]
 fn a_seek_to_a_unit_places_every_other_block() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::copy(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/tests/fixtures/turn-counter.wat"),
-        dir.path().join("counter.wasm"),
-    )
-    .unwrap();
+    std::fs::copy(turn_counter(), dir.path().join("counter.wasm")).unwrap();
     std::fs::write(dir.path().join("poller.wasm"), POLLER).unwrap();
     std::fs::write(
         dir.path().join("counters.json"),
@@ -775,9 +788,7 @@ fn checkpoints_round_trip_between_fw_processes() {
 /// checkpoints its own instance in its first turn (through the management
 /// store it is wired at `services/manage`).
 fn self_checkpointing_counter() -> String {
-    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("runtime/tests/fixtures/turn-counter.wat");
-    let wat = std::fs::read_to_string(fixture).unwrap();
+    let wat = std::fs::read_to_string(turn_counter()).unwrap();
     let data = r#"(data (i32.const 1840) "services/peer/count")"#;
     let init = "  (func $init\n";
     assert!(wat.contains(data) && wat.contains(init));

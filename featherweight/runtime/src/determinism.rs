@@ -385,7 +385,7 @@ impl VirtualClock {
         let ticks = i64::try_from(ticks).unwrap_or(i64::MAX);
         self.advance(ticks);
         self.unrecorded
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |unrecorded| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |unrecorded| {
                 Some(unrecorded.saturating_add(ticks))
             })
             .expect("the update always succeeds");
@@ -431,7 +431,7 @@ impl VirtualClock {
     /// count before the advance.
     fn advance(&self, by: i64) -> i64 {
         self.ticks
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |ticks| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |ticks| {
                 Some(ticks.saturating_add(by))
             })
             .expect("the update always succeeds")
