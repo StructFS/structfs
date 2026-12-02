@@ -75,6 +75,97 @@ pub(crate) fn name_of(bytes: &[u8]) -> String {
     name
 }
 
+/// Check `bytes` hold a `kind` item whatever the host's bounds (a page is
+/// [`PAGE_SIZE`] bytes, not all zero), named `name` when the writer named
+/// it: its name, by hash.
+fn named(kind: Kind, bytes: &[u8], name: Option<&str>) -> Result<String, Error> {
+    match kind {
+        Kind::Page if bytes.len() != PAGE_SIZE => {
+            return Err(Error::invalid_argument(format!(
+                "a page is exactly {PAGE_SIZE} bytes, not {}",
+                bytes.len()
+            )))
+        }
+        Kind::Page if bytes.iter().all(|b| *b == 0) => {
+            return Err(Error::invalid_argument(
+                "an all-zero page is never stored: a page absent from a memory map is zero",
+            ))
+        }
+        _ => {}
+    }
+    let hashed = name_of(bytes);
+    if let Some(named) = name {
+        if named != hashed {
+            return Err(Error::invalid_argument(format!(
+                "{}/{named} does not match its bytes, whose name is {hashed}",
+                kind.collection()
+            )));
+        }
+    }
+    Ok(hashed)
+}
+
+/// Bytes [`Archive::insert`] stores when they are new: copied from a
+/// borrow, or taken as they are.
+enum Stored<'a> {
+    Copied(&'a [u8]),
+    Taken(Arc<[u8]>),
+}
+
+impl Stored<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Stored::Copied(bytes) => bytes.len(),
+            Stored::Taken(bytes) => bytes.len(),
+        }
+    }
+
+    fn into_shared(self) -> Arc<[u8]> {
+        match self {
+            Stored::Copied(bytes) => Arc::from(bytes),
+            Stored::Taken(bytes) => bytes,
+        }
+    }
+}
+
+/// A page's or blob's bytes, hashed to the item path they were read as:
+/// what `ManagementStore::put_verified` stores without hashing them
+/// again. Only [`VerifiedItem::new`] makes one, so only verified bytes
+/// take that path. Independent items verify in parallel (it needs no
+/// store).
+pub struct VerifiedItem {
+    kind: Kind,
+    name: String,
+    bytes: Arc<[u8]>,
+}
+
+impl VerifiedItem {
+    /// Verify `bytes` as the item at store path `path`
+    /// (`pages/sha256_<hex>` or `blobs/sha256_<hex>`): `invalid_argument`
+    /// when `path` names no item, a page is not exactly a page of bytes or
+    /// is all zero, or the bytes do not hash to the name — exactly what a
+    /// write of them to `path` refuses, but for the host's blob bound,
+    /// checked when it is stored. The store keeps these very bytes: an
+    /// `Arc<[u8]>` is taken as it is (a `Vec<u8>` is copied into one).
+    pub fn new(path: &str, bytes: impl Into<Arc<[u8]>>) -> Result<Self, Error> {
+        let bytes = bytes.into();
+        let (kind, name) =
+            item_of(path).ok_or_else(|| Error::invalid_argument(format!("{path} is no item")))?;
+        named(kind, &bytes, Some(&name))?;
+        Ok(Self { kind, name, bytes })
+    }
+
+    /// The verified bytes.
+    pub fn into_bytes(self) -> Arc<[u8]> {
+        self.bytes
+    }
+
+    /// Its collection: `pages` or `blobs`.
+    pub(crate) fn collection(&self) -> &'static str {
+        self.kind.collection()
+    }
+}
+
 /// Whether `name` spells an item name: `sha256_` and 64 lowercase hex digits.
 pub(crate) fn is_item_name(name: &str) -> bool {
     name.strip_prefix("sha256_").is_some_and(|hex| {
@@ -558,36 +649,19 @@ impl Archive {
     /// Check `bytes` may be stored as a `kind` item (named `name`, when the
     /// writer named it): its name, by hash.
     fn admit(&self, kind: Kind, bytes: &[u8], name: Option<&str>) -> Result<String, Error> {
+        self.within_blob_bound(kind, bytes)?;
+        named(kind, bytes, name)
+    }
+
+    /// Refuse a blob past the host's bound.
+    fn within_blob_bound(&self, kind: Kind, bytes: &[u8]) -> Result<(), Error> {
+        let max = self.limits().max_blob_bytes;
         match kind {
-            Kind::Page if bytes.len() != PAGE_SIZE => {
-                return Err(Error::invalid_argument(format!(
-                    "a page is exactly {PAGE_SIZE} bytes, not {}",
-                    bytes.len()
-                )))
-            }
-            Kind::Page if bytes.iter().all(|b| *b == 0) => {
-                return Err(Error::invalid_argument(
-                    "an all-zero page is never stored: a page absent from a memory map is zero",
-                ))
-            }
-            Kind::Blob if bytes.len() as u64 > self.limits().max_blob_bytes => {
-                return Err(Error::resource_limit(format!(
-                    "a blob is at most {} bytes",
-                    self.limits().max_blob_bytes
-                )))
-            }
-            _ => {}
+            Kind::Blob if bytes.len() as u64 > max => Err(Error::resource_limit(format!(
+                "a blob is at most {max} bytes"
+            ))),
+            _ => Ok(()),
         }
-        let hashed = name_of(bytes);
-        if let Some(named) = name {
-            if named != hashed {
-                return Err(Error::invalid_argument(format!(
-                    "{}/{named} does not match its bytes, whose name is {hashed}",
-                    kind.collection()
-                )));
-            }
-        }
-        Ok(hashed)
     }
 
     /// Store `bytes` (already admitted as `name`); taking a provisional
@@ -596,7 +670,7 @@ impl Archive {
         &self,
         kind: Kind,
         name: String,
-        bytes: &[u8],
+        bytes: Stored<'_>,
         guard: Option<&mut Provisional>,
     ) -> Result<String, Error> {
         let quota = self.limits().quota;
@@ -613,7 +687,7 @@ impl Archive {
             state.items(kind).insert(
                 name.clone(),
                 Item {
-                    bytes: Arc::from(bytes),
+                    bytes: bytes.into_shared(),
                     refs: 0,
                     provisional: 0,
                     base_owned: guard.as_ref().is_some_and(|guard| guard.base),
@@ -644,7 +718,16 @@ impl Archive {
         name: Option<&str>,
     ) -> Result<String, Error> {
         let name = self.admit(kind, bytes, name)?;
-        self.insert(kind, name, bytes, None)
+        self.insert(kind, name, Stored::Copied(bytes), None)
+    }
+
+    /// Store an item an import verified ([`VerifiedItem::new`] hashed it
+    /// to its name): as [`Self::put`] with its name, without hashing or
+    /// copying its bytes again. Crate-private: only a `VerifiedItem`
+    /// reaches it.
+    pub(crate) fn put_verified(&self, item: VerifiedItem) -> Result<String, Error> {
+        self.within_blob_bound(item.kind, &item.bytes)?;
+        self.insert(item.kind, item.name, Stored::Taken(item.bytes), None)
     }
 
     /// Store a page or blob a capture selected, with a provisional
@@ -656,7 +739,7 @@ impl Archive {
         guard: &mut Provisional,
     ) -> Result<String, Error> {
         let name = self.admit(kind, bytes, None)?;
-        self.insert(kind, name, bytes, Some(guard))
+        self.insert(kind, name, Stored::Copied(bytes), Some(guard))
     }
 
     /// Store a page a capture hashed already (`name` is its hash, and it is
@@ -668,7 +751,7 @@ impl Archive {
         guard: &mut Provisional,
     ) -> Result<bool, Error> {
         let new = !self.lock().pages.contains_key(&name);
-        self.insert(Kind::Page, name, bytes, Some(guard))?;
+        self.insert(Kind::Page, name, Stored::Copied(bytes), Some(guard))?;
         Ok(new)
     }
 
@@ -1542,6 +1625,76 @@ mod tests {
             archive.put(Kind::Page, &page(3), None),
             Err(Error::ResourceLimit { .. })
         ));
+    }
+
+    /// The import path that skips the second hash: a verified item is
+    /// stored exactly when a write of its bytes to its own path would be,
+    /// under the same name, and refused with the same kind of error —
+    /// nothing a verified import accepts is refused, and nothing a write
+    /// refuses gets in.
+    #[test]
+    fn a_verified_item_is_stored_exactly_as_a_write_to_its_path() {
+        let valid_page = name_of(&page(1));
+        let blob = name_of(b"abcde");
+        let cases: Vec<(String, Vec<u8>)> = vec![
+            (format!("pages/{valid_page}"), page(1)),
+            (format!("blobs/{blob}"), b"abcde".to_vec()),
+            (format!("blobs/{}", name_of(b"abcd")), b"abcd".to_vec()),
+            // A flipped byte, a short page, an all-zero page (named by
+            // its hash), a page under the blob collection's name.
+            (format!("pages/{valid_page}"), page(2)),
+            (format!("pages/{}", name_of(&[1; 10])), vec![1; 10]),
+            (
+                format!("pages/{}", name_of(&[0; PAGE_SIZE])),
+                vec![0; PAGE_SIZE],
+            ),
+            (format!("blobs/{valid_page}"), page(1)),
+            // No item path at all.
+            (format!("checkpoints/{valid_page}"), page(1)),
+            ("pages/sha256_short".to_string(), page(1)),
+        ];
+        for (path, bytes) in cases {
+            let written = Archive::new();
+            let verified = Archive::new();
+            for archive in [&written, &verified] {
+                archive.set_limits(|limits| limits.max_blob_bytes = 4);
+            }
+            let (first, rest) = path.split_once('/').unwrap();
+            let by_write = write(
+                &written,
+                first,
+                &Path::parse(rest).unwrap(),
+                Value::Bytes(bytes.clone()),
+            )
+            .map(|at| at.to_string());
+            let by_import = VerifiedItem::new(&path, bytes)
+                .and_then(|item| verified.put_verified(item))
+                .map(|name| format!("{first}/{name}"));
+            match (&by_write, &by_import) {
+                (Ok(a), Ok(b)) => assert_eq!(a, b, "{path}"),
+                (Err(a), Err(b)) => assert_eq!(
+                    std::mem::discriminant(a),
+                    std::mem::discriminant(b),
+                    "{path}: {a} / {b}"
+                ),
+                _ => panic!("{path}: a write {by_write:?}, a verified import {by_import:?}"),
+            }
+            for kind in [Kind::Page, Kind::Blob] {
+                assert_eq!(written.names(kind), verified.names(kind), "{path}");
+            }
+        }
+    }
+
+    /// A verified item's bytes are stored as they are, not copied: what
+    /// the store serves is the very buffer the import read.
+    #[test]
+    fn a_verified_item_is_stored_without_a_copy() {
+        let archive = Archive::new();
+        let bytes: Arc<[u8]> = Arc::from(page(1));
+        let item = VerifiedItem::new(&format!("pages/{}", name_of(&bytes)), bytes.clone()).unwrap();
+        let name = archive.put_verified(item).unwrap();
+        let stored = archive.get(Kind::Page, &name).unwrap();
+        assert!(Arc::ptr_eq(&stored, &bytes));
     }
 
     #[test]
