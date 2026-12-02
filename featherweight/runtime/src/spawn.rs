@@ -432,6 +432,8 @@ impl Spawner {
     /// `write instances {"from": …, "start"?, "accept"?, "replay"?}`: a
     /// fresh instance from a checkpoint (spec 16, *Restoring*), always a
     /// new instantiation of its definition, its artifacts from their blobs.
+    /// Each `replay` entry is a transcript name, or `{"transcript": name,
+    /// "until": {"operations": n} | {"stamp": n}}` to hand off live there.
     async fn restore(
         &self,
         cx: HandleCx,
@@ -530,6 +532,15 @@ impl Spawner {
                     "replay maps block transcript keys to transcript names",
                 ));
             };
+            // Every entry's shape first: a malformed one is refused before
+            // any transcript is opened.
+            let named = named
+                .iter()
+                .map(|(key, entry)| {
+                    crate::checkpoint::Replay::parse(key, entry)
+                        .map(|(name, until)| (key, name, until))
+                })
+                .collect::<Result<Vec<_>, Error>>()?;
             let provider = self
                 .transcripts
                 .lock()
@@ -541,13 +552,9 @@ impl Spawner {
                          with_transcripts)",
                     )
                 })?;
-            for (key, name) in named {
-                let Value::String(name) = name else {
-                    return Err(Error::invalid_argument(format!(
-                        "replay.{key} names a transcript by a string"
-                    )));
-                };
-                replay.insert(key.clone(), provider(name)?);
+            for (key, name, until) in named {
+                let transcript = provider(&name)?;
+                replay.insert(key.clone(), crate::checkpoint::Replay { transcript, until });
             }
         }
         let plan = Arc::new(crate::checkpoint::RestorePlan::new(
@@ -556,6 +563,11 @@ impl Spawner {
             guard,
             replay,
         )?);
+        // An `until` before the Block's checkpoint state, or past its
+        // transcript's end, is refused now, before anything runs.
+        for (key, entry) in &plan.replay {
+            entry.check(key, plan.block(key).as_deref()).await?;
+        }
         // The scheduler continues from the checkpoint's draws only when it
         // serves nothing else: its draws are the whole runtime's, and
         // rewinding them would rewind every other instance's (spec 16,

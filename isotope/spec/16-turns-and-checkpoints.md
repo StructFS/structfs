@@ -1436,11 +1436,39 @@ write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
   a store that opens none refuses `replay` (`permission_denied`). A Block
   named there continues **in replay** from its checkpoint's `cursor`: the
   transcript's first `cursor` operations are the checkpoint's state and
-  are passed over (their class records kept). With `until` (an operation
-  horizon, or a stamp as in *Seek to a unit*, per Block) it hands off live
-  there, as a seek does. Without `until`, it replays to the transcript's
-  end. Blocks not named run live. (The reference runtime does not take
-  `until` yet.)
+  are passed over (their class records kept). Blocks not named run live.
+  Each entry is the transcript's name, or `{"transcript": <name>,
+  "until": <until>}`, per Block:
+  - Without `until`, the Block replays to the transcript's end.
+  - `until` is `{"operations": n}`, an operation horizon counted from the
+    transcript's start as `cursor` is, or `{"stamp": n}`, landed at as in
+    *Seek to a unit* (the first boundary at stamp `n`, a recorded turn
+    that crosses it split). The Block hands off live there, as a seek
+    does: a prefix that writes to a wired peer is refused, and its seeded
+    sources continue from the checkpoint's, fast-forwarded past what it
+    replayed. Other Blocks' horizons are their own `until`s; none is
+    derived from another's.
+  - Any other entry or `until` shape (a negative or non-integer `n`, both
+    keys, another key) is `invalid_argument`. An `until` before the
+    checkpoint's own `cursor` (or `stamp`), past the transcript's end (a
+    stamp the transcript never reaches, as rule 4 of *Seek to a unit*),
+    for a Block whose checkpoint holds no stamp, or for a Block the
+    checkpoint holds no state of (it starts fresh), is `conflict`. Each
+    is refused at the restore write, before anything runs; a run that
+    still fails to reach its stamp (it stops or finishes short) fails the
+    Block with that `conflict`, as a seek does.
+  - Handing off is not going live. A fork restored `running` goes live
+    at the handoff. A fork restored `held` stays held there: its replay
+    runs while it is held (replayed turns pass no gate), and at `until`
+    its Block waits at its gate with providers not reconciled, timers,
+    watches and the wake set disarmed, and the clock still (step 4 below
+    waits for the release). The landing is then observable in place
+    (*Observation*), and releasing the last hold goes live from it. An
+    observation posted before the landing is answered at the replayed
+    boundary it reaches first, so a caller waits for `turn` to report
+    the landing's stamp. A restore has no pausing landing of its own;
+    `start: "held"` is how a fork is held at `until`. The browser host
+    does not take `until` yet.
 - Restore always creates a **fresh** instance: a new instantiation, a new
   `/iso` surface, and a new namespace built from the checkpoint's
   `definition`. It must be fresh because memory only grows. Restoring an
@@ -1891,7 +1919,16 @@ that is 16,384 pages copied and about 1 GiB more resident, and in a
 browser it is a second full wasm memory. Use forks for points in the
 past, and in-place observation for now. Combined with a seek by unit that
 pauses (*Seek to a unit*), a debugger reaches any instant with at most one
-restore and observes it in place from then on.
+restore and observes it in place from then on. An instant between two
+checkpoints is reached from the earlier one: restore it held with
+`replay` and an `until` (*Restoring*), wait for the Block's `turn` to
+report the `until`'s stamp, and observe there.
+
+```
+write instances {"from": {"path": "checkpoints/3"}, "start": "held",
+                 "replay": {"container": {"transcript": "container",
+                                          "until": {"stamp": 16000000000}}}}
+```
 
 `fw` does this for a checkpoint directory: `fw restore DIR ID --observe
 [BLOCK=]PATH …` restores the checkpoint held, reads each path on the
@@ -2323,6 +2360,16 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
 29. `a_held_fork_accepts_effects_later`: a fork restored held with
     unaccepted `effects` refuses `paused false` (`conflict`), then
     releases after `write <inst>/accept [mount]`.
+30. `a_restore_replays_until_a_stamp_and_lands_there`,
+    `a_restore_replays_until_an_operation_and_lands_there` and
+    `a_restore_until_inside_a_turn_splits_it`: a held restore with
+    `replay` and `until` lands exactly there, its memory, globals and
+    seeded sources equal to the straight run's at that point, and
+    observation there reads the straight run's values; an `until` inside
+    a recorded turn splits it. `a_held_restore_until_reconciles_nothing_until_released`:
+    a held fork at its `until` reconciles nothing until released.
+    `a_restore_refuses_an_until_it_cannot_reach`: each refusal of
+    *Restoring*'s `until` rules.
 
 ## Open Questions
 

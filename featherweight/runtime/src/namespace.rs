@@ -743,6 +743,11 @@ pub(crate) struct Restored {
     pub(crate) providers: Vec<(Path, Value)>,
     /// Its timers, watches, ids and terminal mode.
     pub(crate) arms: crate::iso::PrefixArms,
+    /// It replayed on from its checkpoint and handed off (a restore's
+    /// `replay` with `until`): every resumable mount reconciles with what
+    /// the replay showed it, as at a seek's handoff, not only those the
+    /// checkpoint held state of.
+    pub(crate) replayed: bool,
 }
 
 /// What a checkpoint holds of a Block beyond its memory and globals.
@@ -897,7 +902,29 @@ impl Namespace {
                 }
             }
         }
-        self.restored = Some(Restored { providers, arms });
+        // A replay that hands off (`until`) goes on from the checkpoint's
+        // arms: what it replays fires, cancels or adds to them, and what is
+        // left is armed when the Block goes live. Its seeded sources go on
+        // from the checkpoint's, past the operations it will replay.
+        let arms = match &mut self.prefix_arms {
+            Some(prefix) => {
+                *prefix = arms;
+                crate::iso::PrefixArms::default()
+            }
+            None => arms,
+        };
+        if let Some((words, ticks)) = self
+            .transcript
+            .as_mut()
+            .and_then(BlockTranscript::take_forward)
+        {
+            self.iso.fast_forward(words, ticks);
+        }
+        self.restored = Some(Restored {
+            providers,
+            arms,
+            replayed: false,
+        });
         Ok(())
     }
 
@@ -908,11 +935,17 @@ impl Namespace {
         let Some(restored) = self.restored.take() else {
             return;
         };
-        for (prefix, _) in &restored.providers {
-            if let Some((resume, _, _)) = self.wiring.resumable(prefix) {
-                if let Err(error) = resume.resume().await {
-                    tracing::warn!(block = %self.cell.name, %error, "a restored mount failed to reconcile");
-                }
+        let mounts: Vec<_> = match restored.replayed {
+            true => self.wiring.resumes(),
+            false => restored
+                .providers
+                .iter()
+                .filter_map(|(prefix, _)| self.wiring.resumable(prefix).map(|(r, _, _)| r))
+                .collect(),
+        };
+        for resume in mounts {
+            if let Err(error) = resume.resume().await {
+                tracing::warn!(block = %self.cell.name, %error, "a restored mount failed to reconcile");
             }
         }
         self.iso.rearm(restored.arms);
@@ -1606,6 +1639,18 @@ impl Namespace {
             // Live from here: watches read descriptors live again (the
             // prefix's pins stay, and re-armed watches are judged by them).
             self.meta.set_mode(crate::meta::Mode::Live);
+            // A restored Block's replay reached its `until` (spec 16,
+            // *Restoring*): it goes live as a restored Block does, at its
+            // gate once no hold is left ([`Self::go_live`]), so a held fork
+            // reconciles and arms nothing at its landing.
+            if let Some(restored) = &mut self.restored {
+                if let Some(arms) = self.prefix_arms.take() {
+                    restored.arms = arms;
+                }
+                restored.replayed = true;
+                tracing::info!(block = %self.cell.name, "restored replay reached its until");
+                return;
+            }
             for resume in self.wiring.resumes() {
                 if let Err(error) = resume.resume().await {
                     tracing::warn!(block = %self.cell.name, %error, "a mount failed to resume");

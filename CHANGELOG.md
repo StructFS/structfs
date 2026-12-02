@@ -10,6 +10,19 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-runtime: a restore's `replay` takes `until` (spec 16,
+  *Restoring*). A `replay` entry may be `{"transcript": name, "until":
+  {"operations": n} | {"stamp": n}}` as well as a bare name: the restored
+  Block replays from its checkpoint's cursor to that operation horizon
+  (counted from the transcript's start) or stamp (landed at as a seek to
+  a unit lands, a recorded turn that crosses it split), then hands off
+  live, its seeded sources fast-forwarded past what it replayed. A fork
+  restored `held` stays held at the landing, reconciling and arming
+  nothing until released, so it is observable in place there; a
+  `running` one goes live. Any other entry or `until` shape is
+  `invalid_argument`; an `until` before the checkpoint's cursor or stamp,
+  past the transcript's end, or for a Block without checkpoint state is
+  `conflict` at the restore write.
 - featherweight-runtime: observation (spec 16 stage 3, *Observation*). A
   read of `<inst>/blocks/<b>/observe/<path>` on the management store is an
   observation Request to the Block (writes there are `permission_denied`;

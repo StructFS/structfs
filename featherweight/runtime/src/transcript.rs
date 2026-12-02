@@ -380,6 +380,18 @@ fn stamped_before(stamped: &[bool], j: u64) -> u64 {
 /// expensive as the caller's iteration and never allocates its count.
 /// Bound what you take (`take`, `nth`) when the transcript is untrusted.
 pub fn operations(lines: &[Value]) -> Result<Operations<'_>, Error> {
+    operation_count(lines)?;
+    Ok(Operations {
+        lines: (0u64..).zip(lines.iter()),
+        recent: VecDeque::new(),
+        run: None,
+    })
+}
+
+/// How many operations a transcript holds (each a repeat line stands for
+/// counted, without expanding it). A repeat line out of range, or naming
+/// more operations than precede it, is refused.
+pub(crate) fn operation_count(lines: &[Value]) -> Result<u64, Error> {
     let mut ops = 0u64;
     for (index, line) in (0u64..).zip(lines) {
         if is_annotation(line) {
@@ -394,11 +406,7 @@ pub fn operations(lines: &[Value]) -> Result<Operations<'_>, Error> {
             ops += 1;
         }
     }
-    Ok(Operations {
-        lines: (0u64..).zip(lines.iter()),
-        recent: VecDeque::new(),
-        run: None,
-    })
+    Ok(ops)
 }
 
 /// How many of a turn-driven Block's recorded operations come before the
@@ -1144,6 +1152,11 @@ pub(crate) enum BlockTranscript {
         compat: Option<String>,
         /// A seek to a unit not yet landed ([`Self::seeking_stamp`]).
         unit: Option<UnitSeek>,
+        /// A restored Block's replay to an operation horizon: the
+        /// splitmix64 words and clock ticks its replayed operations
+        /// consumed, to fast-forward its seeded sources by once its
+        /// checkpoint's sources are in ([`Self::take_forward`]).
+        forward: Option<(u64, u64)>,
     },
     /// A seek that reached its horizon: the block runs live, the
     /// transcript inert.
@@ -1479,12 +1492,30 @@ impl BlockTranscript {
 
     /// Load a transcript for a restored Block (spec 16, *Restoring*,
     /// `replay`): its first `cursor` operations are the checkpoint's state,
-    /// so they are passed over (their class records kept, for the rest);
-    /// the rest is replayed to the transcript's end. A cursor past the end
-    /// is `conflict`.
-    pub(crate) async fn replaying_from(log: HostStore, cursor: u64) -> Result<Self, Error> {
+    /// so they are passed over (their class records kept, for the rest).
+    /// Without `until`, the rest is replayed to the transcript's end. With
+    /// one, the replay hands off live there, as a seek does: at operation
+    /// `n` (a prefix that writes to a wired peer is refused, as a seek's
+    /// is, and what it consumed is kept for [`Self::take_forward`]), or
+    /// once landed at a stamp ([`Self::seeking_stamp`]'s landing). A cursor,
+    /// or an operation horizon, past the end is `conflict`, and so is a
+    /// horizon before the cursor.
+    pub(crate) async fn replaying_from(
+        log: HostStore,
+        cursor: u64,
+        until: Option<crate::checkpoint::Until>,
+        resumes: impl Fn(&Path) -> bool,
+    ) -> Result<Self, Error> {
         let mut loaded = Self::replaying(log).await?;
-        let BlockTranscript::Replaying { entries, left, .. } = &mut loaded else {
+        let BlockTranscript::Replaying {
+            entries,
+            left,
+            then_live,
+            unit,
+            forward,
+            ..
+        } = &mut loaded
+        else {
             unreachable!("replaying() builds Replaying");
         };
         let skipped = skip_prefix(entries, cursor);
@@ -1494,12 +1525,60 @@ impl BlockTranscript {
                  operations"
             )));
         }
-        let rest = (left.load(Ordering::SeqCst) as u64).saturating_sub(skipped);
+        let mut rest = (left.load(Ordering::SeqCst) as u64).saturating_sub(skipped);
+        match until {
+            None => {}
+            Some(crate::checkpoint::Until::Operations(n)) => {
+                let Some(span) = n.checked_sub(cursor) else {
+                    return Err(Error::conflict(format!(
+                        "cannot replay until operation {n}: it is before the checkpoint's \
+                         cursor, operation {cursor}"
+                    )));
+                };
+                let kept = truncate_prefix(entries, span);
+                if kept < span {
+                    return Err(Error::conflict(format!(
+                        "cannot replay until operation {n}: the transcript holds only {} \
+                         operations",
+                        cursor + kept
+                    )));
+                }
+                let profile = profile_of(entries, resumes);
+                if let Some((index, at)) = profile.peer_write {
+                    return Err(Error::conflict(format!(
+                        "cannot replay until operation {n}: entry {index} writes to '{at}', \
+                         an effect the live world will not hold"
+                    )));
+                }
+                *forward = Some((profile.entropy_words, profile.clock_ticks));
+                rest = span;
+                *then_live = true;
+            }
+            Some(crate::checkpoint::Until::Stamp(stamp)) => {
+                *then_live = true;
+                *unit = Some(UnitSeek {
+                    stamp,
+                    pause: false,
+                    total: rest,
+                    lines: entries.clone(),
+                });
+            }
+        }
         left.store(
             usize::try_from(rest).unwrap_or(usize::MAX),
             Ordering::SeqCst,
         );
         Ok(loaded)
+    }
+
+    /// What a restored Block's replay to an operation horizon consumed,
+    /// once: its seeded sources are fast-forwarded by it after its
+    /// checkpoint's sources are restored (spec 16, *Restoring*).
+    pub(crate) fn take_forward(&mut self) -> Option<(u64, u64)> {
+        match self {
+            BlockTranscript::Replaying { forward, .. } => forward.take(),
+            _ => None,
+        }
     }
 
     /// The stamp a seek to a unit lands at, until it has landed.
@@ -1881,6 +1960,7 @@ impl BlockTranscript {
             stamp: None,
             compat,
             unit: None,
+            forward: None,
         })
     }
 
@@ -2456,6 +2536,7 @@ mod tests {
             stamp: None,
             compat: None,
             unit: None,
+            forward: None,
         };
         let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.

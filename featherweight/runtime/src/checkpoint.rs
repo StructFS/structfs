@@ -682,7 +682,136 @@ pub(crate) struct RestorePlan {
     remaining: std::sync::atomic::AtomicUsize,
     /// Blocks named in a restore's `replay`: each continues in replay from
     /// its cursor, through this transcript.
-    pub(crate) replay: BTreeMap<String, crate::namespace::HostStore>,
+    pub(crate) replay: BTreeMap<String, Replay>,
+}
+
+/// One Block's entry in a restore's `replay` (spec 16, *Restoring*): the
+/// transcript it continues through, and where it hands off live.
+#[derive(Clone)]
+pub(crate) struct Replay {
+    pub(crate) transcript: crate::namespace::HostStore,
+    /// `None`: it replays to the transcript's end.
+    pub(crate) until: Option<Until>,
+}
+
+/// Where a restored Block's replay hands off live: an operation horizon
+/// (the transcript's first `n` operations, as a checkpoint's `cursor`
+/// counts them), or a stamp, landed at as a seek to a unit lands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Until {
+    Operations(u64),
+    Stamp(u64),
+}
+
+impl Until {
+    /// `{"operations": n}` or `{"stamp": n}`, `n` a non-negative integer;
+    /// any other shape is `invalid_argument`.
+    pub(crate) fn from_value(key: &str, value: &Value) -> Result<Self, Error> {
+        let malformed = || {
+            Error::invalid_argument(format!(
+                "replay.{key}.until is {{\"operations\": n}} or {{\"stamp\": n}}, n a \
+                 non-negative integer"
+            ))
+        };
+        let Value::Map(map) = value else {
+            return Err(malformed());
+        };
+        let mut fields = map.iter();
+        let (Some((field, n)), None) = (fields.next(), fields.next()) else {
+            return Err(malformed());
+        };
+        let n = number(Some(n)).ok_or_else(malformed)?;
+        match field.as_str() {
+            "operations" => Ok(Until::Operations(n)),
+            "stamp" => Ok(Until::Stamp(n)),
+            _ => Err(malformed()),
+        }
+    }
+}
+
+impl Replay {
+    /// A `replay` entry: a transcript name, or `{"transcript": name,
+    /// "until"?: …}`. Answers the name and the `until`; any other shape is
+    /// `invalid_argument`.
+    pub(crate) fn parse(key: &str, value: &Value) -> Result<(String, Option<Until>), Error> {
+        let malformed = || {
+            Error::invalid_argument(format!(
+                "replay.{key} names a transcript by a string, or is {{\"transcript\": name, \
+                 \"until\": …}}"
+            ))
+        };
+        match value {
+            Value::String(name) => Ok((name.clone(), None)),
+            Value::Map(map) => {
+                if map.keys().any(|k| k != "transcript" && k != "until") {
+                    return Err(malformed());
+                }
+                let Some(Value::String(name)) = map.get("transcript") else {
+                    return Err(malformed());
+                };
+                let until = map
+                    .get("until")
+                    .map(|until| Until::from_value(key, until))
+                    .transpose()?;
+                Ok((name.clone(), until))
+            }
+            _ => Err(malformed()),
+        }
+    }
+
+    /// Check `until` against the Block's checkpoint state and the
+    /// transcript, before anything runs: before the checkpoint's own
+    /// cursor or stamp, or past the transcript's end, is `conflict`.
+    pub(crate) async fn check(&self, key: &str, block: Option<&BlockPlan>) -> Result<(), Error> {
+        let Some(until) = self.until else {
+            return Ok(());
+        };
+        let refused = |why: String| Error::conflict(format!("replay.{key}.until: {why}"));
+        let Some(block) = block else {
+            return Err(refused(
+                "the checkpoint holds no state of that block, so it starts fresh and replays \
+                 nothing"
+                    .into(),
+            ));
+        };
+        let lines = crate::transcript::read_log(&self.transcript).await?;
+        match until {
+            Until::Operations(n) => {
+                let cursor = block.cursor.unwrap_or(0);
+                if n < cursor {
+                    return Err(refused(format!(
+                        "operation {n} is before the checkpoint's cursor, operation {cursor}"
+                    )));
+                }
+                let total = crate::transcript::operation_count(&lines)?;
+                if n > total {
+                    return Err(refused(format!(
+                        "operation {n} is past the transcript's end: it holds only {total} \
+                         operations"
+                    )));
+                }
+            }
+            Until::Stamp(n) => {
+                let Some(stamp) = block.stamp else {
+                    return Err(refused(
+                        "the checkpoint holds no stamp of that block (it exports no \
+                         turn_stamp)"
+                            .into(),
+                    ));
+                };
+                if n < stamp {
+                    return Err(refused(format!(
+                        "stamp {n} is before the checkpoint's stamp, {stamp}"
+                    )));
+                }
+                crate::transcript::unit_horizon(&lines, n).map_err(|e| match e {
+                    Error::Conflict { message } => refused(message),
+                    other => other,
+                })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A transcript key without its `#n` instance count.
@@ -831,7 +960,7 @@ impl RestorePlan {
         value: &Value,
         archive: Arc<Archive>,
         guard: Provisional,
-        replay: BTreeMap<String, crate::namespace::HostStore>,
+        replay: BTreeMap<String, Replay>,
     ) -> Result<Self, Error> {
         let mut blocks = BTreeMap::new();
         let mut artifacts = BTreeMap::new();

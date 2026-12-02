@@ -2468,6 +2468,30 @@ impl PrefixArms {
             _ => None,
         };
         let tag = field("tag").unwrap_or(Value::Null);
+        // A restored Block's unread events come first in its mailbox, so a
+        // replayed read of one takes it: it is delivered again at no
+        // handoff.
+        let unread = self
+            .unread
+            .iter()
+            .position(|(_, event)| match (field("op"), event) {
+                (Some(Value::String(op)), BlockEvent::Timer { tag: t }) => {
+                    op == "timer" && *t == tag
+                }
+                (Some(Value::String(op)), BlockEvent::Ready { path, tag: t, .. }) => {
+                    op == "ready"
+                        && *t == tag
+                        && field("path") == Some(Value::String(path.to_string()))
+                }
+                _ => false,
+            });
+        if let Some(i) = unread {
+            self.unread.remove(i);
+            if i < self.unread_charges.len() {
+                self.unread_charges.remove(i);
+            }
+            return;
+        }
         let fired = match field("op") {
             // Of the armed timers with this tag, the shortest is taken to
             // have fired: keeping the longer ones means every re-armed
@@ -4393,6 +4417,49 @@ mod tests {
                 .unwrap(),
             path!("timers/3")
         );
+    }
+
+    /// A restored Block that replays on from its checkpoint (spec 16,
+    /// `replay` with `until`) reads the events its checkpoint held unread
+    /// first: a replayed read of one takes it, not an armed timer or watch
+    /// with the same tag, so it is not delivered again at the handoff and
+    /// the armed one stays armed.
+    #[test]
+    fn a_replayed_read_takes_a_restored_unread_event_first() {
+        let far = "iso/time/after/60000";
+        let mut arms = PrefixArms::default();
+        arms.timers.insert(0, (60000, Value::from("t")));
+        arms.watches
+            .insert(1, (Path::parse(far).unwrap(), Value::from("w")));
+        arms.unread.push((
+            EventOrigin::Timer(5),
+            BlockEvent::Timer {
+                tag: Value::from("t"),
+            },
+        ));
+        arms.unread.push((
+            EventOrigin::Watch(6),
+            BlockEvent::Ready {
+                tag: Value::from("w"),
+                path: Path::parse(far).unwrap(),
+                error: None,
+            },
+        ));
+        let read = |arms: &mut PrefixArms, event: Value| {
+            arms.observe_read(
+                &path!("iso/server/requests"),
+                &Ok(Some(Record::parsed(event))),
+            );
+        };
+        read(&mut arms, event("timer", "t", None));
+        read(&mut arms, event("ready", "w", Some(far)));
+        assert!(arms.unread.is_empty());
+        assert_eq!(arms.timers.keys().copied().collect::<Vec<_>>(), [0]);
+        assert_eq!(arms.watches.keys().copied().collect::<Vec<_>>(), [1]);
+        // With the unread ones taken, the next reads fire the armed ones.
+        read(&mut arms, event("timer", "t", None));
+        read(&mut arms, event("ready", "w", Some(far)));
+        assert!(arms.timers.is_empty() && arms.watches.is_empty());
     }
 
     /// Cancel wins exactly: cancelling a timer (or watch) after it fired

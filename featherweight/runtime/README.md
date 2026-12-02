@@ -200,7 +200,9 @@ says, at load, whether its checkpoints can be taken at all. `write
 instances {"from": {"path": "checkpoints/<c>"}}` restores a fresh
 instance — `"start": "held"` for a fork that runs nothing until released,
 `"accept"` for the effects it lists, `"replay"` for blocks to continue from
-their transcripts (`ManagementStore::with_transcripts`). Checkpoints,
+their transcripts (`ManagementStore::with_transcripts`), to the end or,
+with `{"transcript": name, "until": {"operations": n} | {"stamp": n}}`,
+to a point where they hand off live (held there, in a held fork). Checkpoints,
 pages and blobs read and write as plain values, so a checkpoint moves to
 another store or process. A resumable mount carries its state across
 through `SeekResume::export` and `import`.

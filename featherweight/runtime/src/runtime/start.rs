@@ -70,12 +70,14 @@ impl RtCtx {
     fn transcript_source(&self, block: &BlockRuntime) -> Result<Option<TranscriptSource>> {
         let key = &block.transcript_key;
         // A restored Block named in its restore's `replay` continues in
-        // replay from its checkpoint's cursor (spec 16, *Restoring*).
+        // replay from its checkpoint's cursor, to its `until` or the
+        // transcript's end (spec 16, *Restoring*).
         if let Some((plan, state)) = &block.restore {
-            if let Some(store) = plan.replay.get(crate::checkpoint::base_key(key)) {
+            if let Some(replay) = plan.replay.get(crate::checkpoint::base_key(key)) {
                 return Ok(Some(TranscriptSource::ReplayFrom(
-                    store.clone(),
+                    replay.transcript.clone(),
                     state.cursor.unwrap_or(0),
+                    replay.until,
                 )));
             }
         }
@@ -241,8 +243,9 @@ enum TranscriptSource {
     /// A seek to a unit's target: its stamp, and whether it pauses there.
     SeekStamp(HostStore, u64, bool),
     /// A restored Block's replay from its checkpoint's cursor: the
-    /// operations before it are its restored state's, not replayed.
-    ReplayFrom(HostStore, u64),
+    /// operations before it are its restored state's, not replayed. With
+    /// an `until`, it hands off live there.
+    ReplayFrom(HostStore, u64, Option<crate::checkpoint::Until>),
 }
 
 impl TranscriptSource {
@@ -271,10 +274,15 @@ impl TranscriptSource {
             TranscriptSource::Replay(store) => BlockTranscript::replaying(store)
                 .await
                 .map_err(|e| format!("transcript for block '{key}': {e}")),
-            TranscriptSource::ReplayFrom(store, cursor) => {
-                BlockTranscript::replaying_from(store, cursor)
-                    .await
-                    .map_err(|e| format!("transcript for block '{key}': {e}"))
+            // Its seeded sources are fast-forwarded past an operation
+            // horizon's prefix once the checkpoint's are in
+            // (`Namespace::restore`); a stamp's, at the landing.
+            TranscriptSource::ReplayFrom(store, cursor, until) => {
+                BlockTranscript::replaying_from(store, cursor, until, |at| {
+                    wiring.resumable(at).is_some()
+                })
+                .await
+                .map_err(|e| format!("transcript for block '{key}': {e}"))
             }
             TranscriptSource::Seek(store, to, round) => {
                 let seeking = match round {
