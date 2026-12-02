@@ -36,8 +36,10 @@ marks changes that need caller edits or change observable behaviour.
   whose turn traps fails the Block; checkpointability is decided from
   decoded code with the native reasons (`checkpointable-cases.json`);
   unread events keep the mailbox's order; a checkpoint holding provider
-  state is refused; the default archive quota is 1 GiB (or 4 × the
-  largest declared memory); instances yield without `setTimeout`, compile
+  state is refused; the default archive quota is 1 GiB, raised by a
+  declared memory only when the embedder opts in (`quotaFromMemory`, up
+  to its ceiling); shutting down a held instance runs no turn and refuses
+  its queued steps and captures; instances yield without `setTimeout`, compile
   each artifact once, and poll an idle wait only for console and routed
   watches.
 

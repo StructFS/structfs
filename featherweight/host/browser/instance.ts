@@ -255,6 +255,9 @@ export class Instance {
   readonly accepted: Set<string>;
   private shutDown = false;
   private immediate = false;
+  /// Whether the instance was held when its shutdown was asked for: then
+  /// it ends without another turn.
+  private heldAtShutdown = false;
   /// Requested from inside the instance during a turn: applied once the
   /// turn returns, in the order written.
   private readonly deferred: (() => void)[] = [];
@@ -443,6 +446,10 @@ export class Instance {
   private async drive(): Promise<void> {
     try {
       for (;;) {
+        // Shut down while held, or immediately: the instance ends where it
+        // stands — no turn, and it never goes live (no thaw, no re-armed
+        // timers, no restored terminal mode).
+        if (this.shutDown && (this.immediate || this.heldAtShutdown)) break;
         // Actions are serialized, in arrival order; each runs while its
         // own hold is established (no turn is in flight between turns).
         const action = this.actions.shift();
@@ -601,7 +608,18 @@ export class Instance {
 
   /// Graceful shutdown (spec 05): requested of the Block, and every hold
   /// released for good. `immediate`: the run ends at the next boundary.
+  /// Shutting down a held instance never runs it: it ends where it
+  /// stands, every queued step and capture refused (`conflict`), and it
+  /// reads `stopped`, as natively a shut-down instance does.
   shutdown(immediate = false): void {
+    if (this.shutDown) {
+      if (immediate) this.immediate = true;
+      this.signal();
+      return;
+    }
+    this.heldAtShutdown = this.held();
+    const refused = conflict("the instance is shutting down");
+    for (const action of this.actions.splice(0)) action.fail(refused);
     this.shutDown = true;
     this.paused = "released";
     this.stopHold = false;
@@ -734,6 +752,10 @@ export class Instance {
 
   /// Queue an action; it holds its hold from now until it ends.
   private act(action: Action): void {
+    if (this.shutDown) {
+      action.fail(conflict("the instance is shutting down"));
+      return;
+    }
     this.actions.push(action);
     this.signal();
   }
@@ -751,6 +773,7 @@ export class Instance {
         this.act({
           run: async () => {
             this.stepPending = false;
+            this.holdable();
             this.steppable();
             this.stepTurn(budget);
           },
@@ -765,6 +788,7 @@ export class Instance {
     return new Promise((resolve, reject) => {
       this.act({
         run: async () => {
+          this.holdable();
           this.steppable();
           this.stepTurn(budget);
           resolve();

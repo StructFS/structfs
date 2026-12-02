@@ -218,18 +218,28 @@ test("a checkpoint holding a provider's state is refused, naming the mount", asy
 
 // === S6: the browser's quota ===
 
-test("the archive's default quota is 1 GiB, or 4 × the largest declared memory", async () => {
+test("the archive's quota is 1 GiB or the embedder's; a guest's declared memory raises it only by opt-in, to a ceiling", async () => {
+  // `turn-declared` declares 2 GiB of linear memory.
   const mgmt = liveStore();
   assert.equal(mgmt.archive.limits.quota, BROWSER_QUOTA);
   assert.equal(BROWSER_QUOTA, 1024 ** 3);
   const inst = await spawn(mgmt, "turn-declared.wasm");
-  assert.equal(mgmt.archive.limits.quota, 4 * 2 * 1024 ** 3);
+  assert.equal(mgmt.archive.limits.quota, BROWSER_QUOTA, "a guest's manifest raised the quota");
   await mgmt.write(`instances/outstanding/${inst}`, null);
   // An embedder's quota stands.
   const set = liveStore({ quota: 100_000 });
   const fixed = await spawn(set, "turn-declared.wasm");
   assert.equal(set.archive.limits.quota, 100_000);
   await set.write(`instances/outstanding/${fixed}`, null);
+  // Opted in: 4 × the declaration, never past the ceiling.
+  const capped = liveStore({ quotaFromMemory: { ceiling: 2 * 1024 ** 3 } });
+  const grown = await spawn(capped, "turn-declared.wasm");
+  assert.equal(capped.archive.limits.quota, 2 * 1024 ** 3);
+  await capped.write(`instances/outstanding/${grown}`, null);
+  const roomy = liveStore({ quotaFromMemory: { ceiling: 64 * 1024 ** 3 } });
+  const big = await spawn(roomy, "turn-declared.wasm");
+  assert.equal(roomy.archive.limits.quota, 8 * 1024 ** 3);
+  await roomy.write(`instances/outstanding/${big}`, null);
 });
 
 // === S7: the guest view, and a stopped fork's effects ===
@@ -281,15 +291,98 @@ test("a stopped fork whose effects are not accepted runs nothing when its stop h
 
 // === S8: yielding between turns ===
 
-test("an instance yields between turns without a timer's clamp", async () => {
-  assert.notEqual(yieldKind(), undefined);
-  for (const yielded of [() => nextTask(), () => yieldVia("message")]) {
-    const began = performance.now();
-    for (let i = 0; i < 500; i += 1) await yielded();
-    // A timer-based yield takes at least 1 ms each (4 ms once a browser
-    // clamps it): 500 of them at least half a second.
-    assert.ok(performance.now() - began < 250, `500 yields took ${performance.now() - began} ms`);
+test("an instance yields between turns through no timer", async () => {
+  const global = globalThis as unknown as {
+    setTimeout: typeof setTimeout;
+    scheduler?: { postTask?: (callback: () => void) => Promise<unknown> };
+  };
+  const realTimeout = global.setTimeout;
+  const realScheduler = global.scheduler;
+  let timed = 0;
+  try {
+    // Every yield, by each mechanism, with `setTimeout` replaced by one
+    // that only counts (and still runs what it is given).
+    global.setTimeout = ((callback: () => void, ms?: number) => {
+      timed += 1;
+      return realTimeout(callback, ms);
+    }) as typeof setTimeout;
+    await nextTask();
+    await yieldVia("setImmediate");
+    await yieldVia("message");
+    let posted = 0;
+    global.scheduler = {
+      postTask: (callback: () => void) => {
+        posted += 1;
+        callback();
+        return Promise.resolve();
+      },
+    };
+    assert.equal(yieldKind(), "postTask");
+    await nextTask();
+    await yieldVia("postTask");
+    assert.equal(posted, 2);
+    assert.equal(timed, 0, "a yield went through setTimeout");
+  } finally {
+    global.setTimeout = realTimeout;
+    if (realScheduler === undefined) delete global.scheduler;
+    else global.scheduler = realScheduler;
   }
+  // Without a scheduler, Node yields through setImmediate.
+  if (global.scheduler?.postTask === undefined) assert.equal(yieldKind(), "setImmediate");
+});
+
+test("an unknown opcode in a global's initializer makes the module not checkpointable", () => {
+  // A memory exported as `memory`, and an immutable i32 global whose
+  // initializer is the GC proposal's `struct.new 0` (0xFB 0x00 0x00).
+  const module = Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x05, 0x03, 0x01, 0x00, 0x01,
+    0x06, 0x07, 0x01, 0x7f, 0x00, 0xfb, 0x00, 0x00, 0x0b,
+    0x07, 0x0a, 0x01, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+  ]);
+  assert.match(moduleShape(module).reason ?? "", /does not parse: an unknown constant opcode 0xfb/);
+});
+
+// === R2-3: shutting down a held instance never runs it ===
+
+test("a step queued just before the store closes runs no turn, and the instance ends stopped", async () => {
+  const mgmt = liveStore();
+  const inst = await spawn(mgmt, "turn-counter.wasm", ["100000", "600000", "3000"]);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  const before = await turns(mgmt, inst);
+  const instance = mgmt.instance(inst);
+  assert.ok(instance !== undefined);
+  const captured = mgmt.write(`instances/outstanding/${inst}/checkpoints`, {});
+  const stepped = mgmt.write(blockAt(inst, "held/c", "step"), { budget: 5 });
+  mgmt.close();
+  for (const written of [captured, stepped]) {
+    const refused = await refusal(written);
+    assert.ok(refused instanceof StoreError && refused.code === status.CONFLICT, String(refused));
+  }
+  await instance.wait();
+  assert.deepEqual(instance.statusValue(), { name: "c", state: "stopped", code: 0 });
+  assert.equal(instance.turnValue()["turns"], before, "a turn ran after the close");
+});
+
+test("a held fork with unaccepted effects and a step queued is released without a turn", async () => {
+  const mgmt = liveStore({ imports: { out: { read: () => undefined, write: (path: string) => path } } });
+  const inst = await spawn(mgmt, "turn-effects-stop.wasm", [], {
+    wiring: ["c:/services/out -> $out"],
+    imports: { out: "an import" },
+  });
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  const id = checkpointOf(await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
+  const fork = instanceOf(await mgmt.write("instances", { from: { path: `checkpoints/${id}` }, start: "held" }));
+  const forked = mgmt.instance(fork);
+  assert.ok(forked !== undefined);
+  const stepped = mgmt.write(blockAt(fork, "held/c#2", "step"), { budget: 1 });
+  await mgmt.write(`instances/outstanding/${fork}`, null);
+  const refused = await refusal(stepped);
+  assert.ok(refused instanceof StoreError && refused.code === status.CONFLICT, String(refused));
+  await forked.wait();
+  assert.deepEqual(forked.statusValue(), { name: "c", state: "stopped", code: 0 });
+  assert.equal(forked.turnValue()["turns"], 1, "the fork ran a turn");
+  await mgmt.write(`instances/outstanding/${inst}`, null);
 });
 
 // === Compiling once ===

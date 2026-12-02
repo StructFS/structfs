@@ -662,8 +662,16 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   module not checkpointable. `checkpointable-cases.json` holds both hosts
   to the same reason per case.
 - **The quota**: pages, blobs and checkpoint values live in the page's
-  heap, so the default quota is 1 GiB, or 4 × the largest `memory.max` an
-  instance's manifest declares (`BROWSER_QUOTA`); `quota` sets it.
+  heap, so the default quota is 1 GiB (`BROWSER_QUOTA`); `quota` sets it.
+  A guest's manifest never raises it: only with `quotaFromMemory:
+  {ceiling}` does it grow to 4 × the largest `memory.max` an instance
+  declares, and never past the embedder's ceiling.
+- **Shutdown**: releasing a handle or `close()` shuts the instance down.
+  A held one (paused, stopped, a held fork, an action queued) ends where
+  it stands: every queued step and capture is refused (`conflict`), no
+  turn runs, and it never goes live (no timers re-armed, no terminal mode
+  set). It reads `stopped`, code 0, as a shut-down instance does
+  natively.
 - **Throughput**: an instance yields between turns through
   `scheduler.postTask`, `setImmediate` or a `MessageChannel`, never
   `setTimeout` (which browsers clamp to 4 ms). Each artifact is compiled
@@ -681,7 +689,11 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   restored without reconciling them; the guest view refuses what would
   wait (`store`, `wait`, spawning, restoring, writing items: hashing is
   asynchronous here); `pages` and `blobs` list whole (no paged child
-  names); a released instance is shut down at its next boundary.
+  names); a released instance is shut down at its next boundary. Four
+  checkpointability cases (`try_table`, atomics, a second memory, no
+  exported memory) are not loaded by the native engine, so natively
+  their reasons are checked by decoding them with wasmparser rather than
+  by a spawn.
 
 `checkpoint-recorded.json` (written by featherweight-runtime's
 `tests/checkpoints_cross_host.rs`) is a seeded counter checkpointed idle

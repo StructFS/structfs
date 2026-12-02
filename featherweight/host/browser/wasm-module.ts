@@ -348,9 +348,18 @@ function constExpr(reader: Reader): void {
         reader.u32();
         reader.skip(16);
         break;
-      default:
+      case 0x6a:
+      case 0x6b:
+      case 0x6c:
+      case 0x7c:
+      case 0x7d:
+      case 0x7e:
         // The extended-constant arithmetic takes no immediates.
         break;
+      default:
+        // Anything else (the GC proposal's `struct.new`, say) is not read
+        // past: misreading its immediates could misread the next global.
+        throw new Malformed(`an unknown constant opcode 0x${op.toString(16)}`);
     }
   }
 }

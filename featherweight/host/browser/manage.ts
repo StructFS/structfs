@@ -79,8 +79,14 @@ export interface ManagementOptions {
   /// Verification mode (spec 16): every capture hashes every page and
   /// checks the Block's `written_pages` hint.
   verify?: boolean;
-  /// Bounds: the archive's quota in bytes, and the checkpoints it holds.
+  /// Bounds: the archive's quota in bytes (`BROWSER_QUOTA`, 1 GiB, by
+  /// default), and the checkpoints it holds.
   quota?: number;
+  /// Opt in to the quota growing with the memory instances declare: to 4 ×
+  /// the largest `memory.max` a spawned or restored instance's manifest
+  /// declares, never past `ceiling` bytes (the host's, say the page's heap
+  /// limit). Without it, a guest's manifest never changes the quota.
+  quotaFromMemory?: { ceiling: number };
   maxCheckpoints?: number;
 }
 
@@ -189,8 +195,9 @@ const I64_MAX = 2n ** 63n - 1n;
 
 /// The archive's quota when the embedder sets none: the pages, blobs and
 /// checkpoint values live in the page's heap, which a tab exhausts long
-/// before the native 16 GiB. 1 GiB, or 4 × the largest linear memory an
-/// instance's manifest declares (`memory.max`), whichever is more.
+/// before the native 16 GiB. A guest's manifest never raises it: only an
+/// embedder's `quotaFromMemory` lets declared memory raise it, and never
+/// past the ceiling the embedder gives.
 export const BROWSER_QUOTA = 1024 * 1024 * 1024;
 
 /// What a restore adds to an instance's making.
@@ -580,9 +587,12 @@ export class ManagementStore {
     this.nextHandle += 1;
     const instance = await Instance.create(options);
     this.handles.set(id, instance);
-    // The default quota grows with the memories instances declare.
-    if (this.options.quota === undefined && instance.memoryMax !== undefined) {
-      this.archive.limits.quota = Math.max(this.archive.limits.quota, 4 * instance.memoryMax);
+    // The quota grows with the memories instances declare only where the
+    // embedder opted in, and never past its ceiling.
+    const grow = this.options.quotaFromMemory;
+    if (grow !== undefined && instance.memoryMax !== undefined) {
+      const wanted = Math.min(4 * instance.memoryMax, grow.ceiling);
+      this.archive.limits.quota = Math.max(this.archive.limits.quota, wanted);
     }
     return instance;
   }
