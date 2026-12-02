@@ -36,6 +36,19 @@ use tokio::sync::oneshot;
 
 use crate::block::BlockCell;
 
+/// Why a Block of an instance shut down while held ended at its gate.
+pub(crate) const ENDED_HELD: &str =
+    "the instance was shut down while held: the block ends at its gate";
+
+/// Whether `error` is a Block's end at its gate after a held shutdown: a
+/// stop, never a failure.
+pub(crate) fn is_ended_held(error: &crate::RuntimeError) -> bool {
+    matches!(
+        error,
+        crate::RuntimeError::Store(Error::Cancelled { message }) if message == ENDED_HELD
+    )
+}
+
 /// The management hold (`<inst>/paused`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Paused {

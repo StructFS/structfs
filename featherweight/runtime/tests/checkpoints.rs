@@ -2836,7 +2836,9 @@ async fn an_observation_leaves_the_stamp_alone() {
 }
 
 /// Review S2: a debugger loop of steps and observations leaves no pages
-/// behind: each rollback base's pages go with it.
+/// behind: each rollback base's pages go with it. (R2-N1: each step's
+/// observation reads the memory the step left — a base kept across the
+/// step would roll the counter pages back to the last one's.)
 #[tokio::test(flavor = "multi_thread")]
 async fn rollback_bases_leave_no_pages_behind() {
     let (_runtime, mut mgmt, _dir, _, inst) =
@@ -2844,11 +2846,16 @@ async fn rollback_bases_leave_no_pages_behind() {
     turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
     let step = block_at(inst, "held/c", "step");
     let mut counts = Vec::new();
-    for _ in 0..6 {
+    for n in 1..=6 {
         put(&mut mgmt, &step, serde_json::json!({"budget": 7}))
             .await
             .unwrap();
         observe(&mut mgmt, inst, "held/c", "count").await.unwrap();
+        assert_eq!(
+            observe(&mut mgmt, inst, "held/c", "pages").await.unwrap(),
+            Some(counters_at(3000 + 7 * n)),
+            "after step {n}"
+        );
         counts.push(names(&mut mgmt, "pages").await.len());
     }
     // The last base goes when the Block next runs.
@@ -2858,6 +2865,151 @@ async fn rollback_bases_leave_no_pages_behind() {
     assert!(counts.iter().all(|n| *n <= 6), "{counts:?}");
     assert!(names(&mut mgmt, "pages").await.is_empty());
     release(&mut mgmt, inst).await;
+}
+
+/// Review R2-N3: a page two Blocks' bases share (identical counters, in two
+/// instances of one runtime) goes once neither base names it, whichever
+/// base stored it; and a page a user uploaded (`write pages`) is never a
+/// base's to delete, whether the upload came after the base stored the
+/// same bytes or before.
+#[tokio::test(flavor = "multi_thread")]
+async fn base_pages_go_with_the_last_base_and_uploads_stay() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let mut mgmt = runtime.management_store(dir.path());
+    let wat = counter_wat();
+    let args: &[&str] = &["100000", "600000", "3000"];
+    let mut insts = Vec::new();
+    // The second instance's Block is keyed `held/c#2`.
+    for key in ["held/c", "held/c#2"] {
+        let inst = spawn(
+            &mut mgmt,
+            dir.path(),
+            "held",
+            &[("c", &wat, args, none())],
+            &[],
+            &[],
+        )
+        .await;
+        turn_when(&mut mgmt, inst, key, status_is("stopped")).await;
+        insts.push((inst, key));
+    }
+    let (one, two) = (insts[0], insts[1]);
+    let step = |(inst, key): (u64, &str)| block_at(inst, key, "step");
+    // Two bases; the second stores only the pages the first did not.
+    observe(&mut mgmt, one.0, one.1, "count").await.unwrap();
+    let first = names(&mut mgmt, "pages").await;
+    observe(&mut mgmt, two.0, two.1, "count").await.unwrap();
+    let all = names(&mut mgmt, "pages").await;
+    assert!(first.iter().all(|page| all.contains(page)));
+    // The first base goes; the pages the second names stay, those the
+    // first stored among them (shared) included.
+    put(&mut mgmt, &step(one), serde_json::json!({"budget": 7}))
+        .await
+        .unwrap();
+    let left = names(&mut mgmt, "pages").await;
+    assert!(all
+        .iter()
+        .filter(|page| !first.contains(page))
+        .all(|page| left.contains(page)));
+    let shared: Vec<String> = left
+        .iter()
+        .filter(|page| first.contains(page))
+        .cloned()
+        .collect();
+    assert!(shared.len() >= 2, "{first:?} {left:?}");
+    // A user uploads one of the shared ones while the second base holds it.
+    let pages = shared;
+    let Some(Value::Bytes(bytes)) = get(&mut mgmt, &format!("pages/{}", pages[0])).await else {
+        panic!("no page bytes")
+    };
+    put_value(&mut mgmt, "pages", Value::Bytes(bytes))
+        .await
+        .unwrap();
+    // The second base goes too: only the upload stays.
+    put(&mut mgmt, &step(two), serde_json::json!({"budget": 7}))
+        .await
+        .unwrap();
+    assert_eq!(names(&mut mgmt, "pages").await, vec![pages[0].clone()]);
+    // A base that stores the uploaded bytes again leaves them too.
+    observe(&mut mgmt, two.0, two.1, "count").await.unwrap();
+    put(&mut mgmt, &step(two), serde_json::json!({"budget": 7}))
+        .await
+        .unwrap();
+    assert_eq!(names(&mut mgmt, "pages").await, vec![pages[0].clone()]);
+    release(&mut mgmt, one.0).await;
+    release(&mut mgmt, two.0).await;
+}
+
+/// Review R2-N5: tight viewers cannot keep a running Block from its turns.
+/// A boundary serves one batch — the Requests pending as it began — and
+/// one posted meanwhile waits for the next, after an ordinary turn. Each
+/// viewer has one Request outstanding at a time, so a batch answers at most
+/// `viewers`, and the Block runs at least one ordinary turn per batch but
+/// the last: `answered <= viewers * (turns + 1)` over any window (slack of
+/// one batch at each edge). The counter's idle waits end at once (a 0 ms
+/// deadline): an idle boundary whose wake is due serves one batch too —
+/// sixteen viewers keep a Request pending at every check, so an idle Block
+/// that served them before its due wake would never run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn tight_viewers_leave_a_running_block_its_turns() {
+    for viewers in [1u64, 4, 16] {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime_with(config(), ScriptedStdio::interactive());
+        let mut mgmt = runtime.management_store(dir.path());
+        let inst = spawn(
+            &mut mgmt,
+            dir.path(),
+            "live",
+            &[("c", &counter_wat(), &["1000000000", "0"], none())],
+            &[],
+            &[],
+        )
+        .await;
+        turn_when(&mut mgmt, inst, "live/c", |turn| {
+            number(field(turn, "turns")) > 0
+        })
+        .await;
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let answered = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut tasks = Vec::new();
+        for _ in 0..viewers {
+            let (mut mgmt, done, answered) = (mgmt.clone(), done.clone(), answered.clone());
+            tasks.push(tokio::spawn(async move {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok(Some(_)) = observe(&mut mgmt, inst, "live/c", "count").await {
+                        answered.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+            }));
+        }
+        let turns_now = |mut mgmt: ManagementStore| async move {
+            let turn = get(&mut mgmt, &block_at(inst, "live/c", "turn"))
+                .await
+                .unwrap();
+            number(field(&turn, "turns"))
+        };
+        let answered_now = || answered.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // The window's answers are counted within its turns: the turns
+        // first at its start, last at its end.
+        let turns0 = turns_now(mgmt.clone()).await;
+        let answered0 = answered_now();
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let answered1 = answered_now();
+        let turns1 = turns_now(mgmt.clone()).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        let (turns, answered) = (turns1 - turns0, answered1 - answered0);
+        assert!(answered > 0, "viewers {viewers}: nothing answered");
+        assert!(
+            answered <= viewers * (turns + 2),
+            "viewers {viewers}: {answered} answered over {turns} ordinary turns"
+        );
+        release(&mut mgmt, inst).await;
+    }
 }
 
 /// Review S3: an observation turn's read of its own Block's observation

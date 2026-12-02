@@ -17,6 +17,10 @@
 //! observation turn, as long as each turn takes or answers something; it
 //! fails `deadline_exceeded` after a turn that took nothing, so a Block
 //! that never takes one costs one turn.
+//!
+//! A turn is offered only the Requests pending when it began — at a
+//! running Block's boundary, those pending when the boundary began (its
+//! batch). One posted meanwhile waits for the next turn, or boundary.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
@@ -150,11 +154,36 @@ impl BlockCell {
         !self.observations().pending.is_empty()
     }
 
-    /// An observation turn begins: it is offered every Request pending now.
-    pub(crate) fn begin_observing(&self) {
+    /// An observation turn begins: it is offered the Requests pending now
+    /// (of `batch`, when given: a running Block's boundary serves only what
+    /// was pending when the boundary began). Requests posted meanwhile wait
+    /// for the next turn.
+    pub(crate) fn begin_observing(&self, batch: Option<&BTreeSet<u64>>) {
         let mut observations = self.observations();
         observations.observing = true;
-        observations.offered = observations.pending.iter().map(|(t, _)| *t).collect();
+        observations.offered = observations
+            .pending
+            .iter()
+            .map(|(t, _)| *t)
+            .filter(|t| batch.is_none_or(|batch| batch.contains(t)))
+            .collect();
+    }
+
+    /// The tokens pending now: a boundary's batch.
+    pub(crate) fn pending_tokens(&self) -> BTreeSet<u64> {
+        self.observations()
+            .pending
+            .iter()
+            .map(|(t, _)| *t)
+            .collect()
+    }
+
+    /// Whether any Request of `batch` is still pending.
+    pub(crate) fn pending_among(&self, batch: &BTreeSet<u64>) -> bool {
+        self.observations()
+            .pending
+            .iter()
+            .any(|(t, _)| batch.contains(t))
     }
 
     /// Whether an observation turn is in progress.
@@ -169,19 +198,31 @@ impl BlockCell {
         if !observations.observing {
             return None;
         }
-        let (token, path) = observations.pending.pop_front()?;
+        let at = observations
+            .pending
+            .iter()
+            .position(|(t, _)| observations.offered.contains(t))?;
+        let (token, path) = observations.pending.remove(at)?;
         observations.taken.insert(token);
         Some(request_value(token, &path))
     }
 
-    /// `iso/server/observe/pending`: every pending observation Request,
-    /// taken; none outside an observation turn.
+    /// `iso/server/observe/pending`: every pending observation Request the
+    /// turn was offered, taken; none outside an observation turn.
     pub(crate) fn take_observations(&self) -> Vec<Value> {
         let mut observations = self.observations();
         if !observations.observing {
             return Vec::new();
         }
-        let taken: Vec<(u64, Path)> = observations.pending.drain(..).collect();
+        let mut taken = Vec::new();
+        let mut left = VecDeque::new();
+        for (token, path) in std::mem::take(&mut observations.pending) {
+            match observations.offered.contains(&token) {
+                true => taken.push((token, path)),
+                false => left.push_back((token, path)),
+            }
+        }
+        observations.pending = left;
         taken
             .into_iter()
             .map(|(token, path)| {
@@ -295,7 +336,7 @@ mod tests {
         // Outside an observation turn: nothing delivered, responses dropped.
         assert_eq!(cell.take_observation(), None);
         cell.respond_observation(0, ok(1));
-        cell.begin_observing();
+        cell.begin_observing(None);
         let request = cell.take_observation().unwrap();
         assert_eq!(
             request.get(&path!("respond_to")),
@@ -310,25 +351,57 @@ mod tests {
     async fn untaken_and_unanswered_requests_fail_when_the_turn_ends() {
         let cell = Arc::new(BlockCell::new("c", FailurePolicy::FailFast));
         let untaken = cell.post_observation(path!("a")).unwrap();
-        cell.begin_observing();
+        cell.begin_observing(None);
         let late = cell.post_observation(path!("b")).unwrap();
-        // The turn takes both, but answers neither; `b` was not offered.
-        assert_eq!(cell.take_observations().len(), 2);
-        cell.end_observing(None);
-        for call in [untaken, late] {
-            assert!(matches!(
-                call.answer().await,
-                Err(Error::DeadlineExceeded { .. })
-            ));
-        }
-        let left = cell.post_observation(path!("c")).unwrap();
-        cell.begin_observing();
+        // The turn takes `a` and answers nothing; `b`, posted during the
+        // turn, was not offered: it waits for the next turn.
+        assert_eq!(cell.take_observations().len(), 1);
+        assert_eq!(cell.take_observation(), None);
         cell.end_observing(None);
         assert!(matches!(
-            left.answer().await,
+            untaken.answer().await,
+            Err(Error::DeadlineExceeded { .. })
+        ));
+        assert!(cell.observations_pending());
+        cell.begin_observing(None);
+        cell.end_observing(None);
+        assert!(matches!(
+            late.answer().await,
             Err(Error::DeadlineExceeded { .. })
         ));
         assert!(!cell.observations_pending());
+    }
+
+    /// Review R2-N5: a boundary's batch is the Requests pending as it
+    /// begins; one posted while it is served is offered to none of its
+    /// turns, and waits for the next boundary.
+    #[tokio::test]
+    async fn a_batch_offers_only_what_was_pending_when_it_began() {
+        let cell = Arc::new(BlockCell::new("c", FailurePolicy::FailFast));
+        let first = cell.post_observation(path!("a")).unwrap();
+        let batch = cell.pending_tokens();
+        // Re-offered, a turn each, as long as turns make progress.
+        let second = cell.post_observation(path!("b")).unwrap();
+        cell.begin_observing(Some(&batch));
+        let request = cell.take_observation().unwrap();
+        assert_eq!(request.get(&path!("path")), Some(&Value::from("a")));
+        assert_eq!(cell.take_observation(), None, "b is not of the batch");
+        cell.respond_observation(0, ok(1));
+        cell.end_observing(None);
+        assert!(!cell.pending_among(&batch));
+        assert!(cell.observations_pending());
+        assert_eq!(first.answer().await.unwrap(), Some(Value::Integer(1)));
+        // A turn of the batch that took nothing fails none of the rest.
+        cell.begin_observing(Some(&batch));
+        assert!(cell.take_observations().is_empty());
+        cell.end_observing(None);
+        assert!(cell.observations_pending());
+        let next = cell.pending_tokens();
+        cell.begin_observing(Some(&next));
+        assert_eq!(cell.take_observations().len(), 1);
+        cell.respond_observation(1, ok(2));
+        cell.end_observing(None);
+        assert_eq!(second.answer().await.unwrap(), Some(Value::Integer(2)));
     }
 
     /// Review S4: a Block that takes one Request per observation turn
@@ -340,7 +413,7 @@ mod tests {
         let first = cell.post_observation(path!("a")).unwrap();
         let second = cell.post_observation(path!("b")).unwrap();
         for answer in [1, 2] {
-            cell.begin_observing();
+            cell.begin_observing(None);
             let request = cell.take_observation().unwrap();
             let token = match request.get(&path!("respond_to")) {
                 Some(Value::String(to)) => to.rsplit('/').next().unwrap().parse().unwrap(),
@@ -353,7 +426,7 @@ mod tests {
         assert_eq!(second.answer().await.unwrap(), Some(Value::Integer(2)));
         // A turn that takes nothing ends the offers.
         let third = cell.post_observation(path!("c")).unwrap();
-        cell.begin_observing();
+        cell.begin_observing(None);
         cell.end_observing(None);
         assert!(matches!(
             third.answer().await,

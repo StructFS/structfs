@@ -585,7 +585,11 @@ fn finalize(block: &BlockRuntime, result: std::result::Result<(), String>) {
     match result {
         Ok(()) => block.cell.set_state(BlockState::Stopped),
         Err(message) => {
-            if block.cell.shutdown_requested() {
+            // A Block that ended at its gate because its held instance was
+            // shut down stopped (spec 16), whatever order it learned of the
+            // shutdown in.
+            let ended_held = typed.as_deref().is_some_and(crate::hold::is_ended_held);
+            if block.cell.shutdown_requested() || ended_held {
                 // Errors while tearing down (cancelled parked reads) are
                 // intentional termination, not failure.
                 block.cell.clear_failure();

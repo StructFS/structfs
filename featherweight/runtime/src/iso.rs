@@ -2065,7 +2065,11 @@ impl IsoSurface {
             }),
             None => None,
         };
-        let mut timed_out = span == Some(0);
+        // A deadline already past answers at once, as a Seeded span of 0
+        // does (a sleep to it would wait for the timer's next tick).
+        let mut timed_out = span == Some(0)
+            || (start.is_none()
+                && wall_deadline.is_some_and(|at| at <= tokio::time::Instant::now()));
         if !ready && !timed_out {
             let any_watch = std::future::poll_fn(|cx| {
                 for (wait, fired) in waits.iter_mut().zip(fired.iter_mut()) {

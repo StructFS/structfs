@@ -1183,6 +1183,23 @@ impl Namespace {
             .ok_or_else(|| Error::cancelled("idle wait ended: the block left the schedule"))
     }
 
+    /// The idle Block's wake set, if it has fired already: an idle wait
+    /// polled once, never parked. `None` while it has not, and under
+    /// `Simulation` (whose wakes the scheduler grants). An observation
+    /// batch at an idle boundary yields to a wake due (spec 16).
+    pub(crate) fn idle_due(&self) -> Option<Result<crate::turn::IdleExit, Error>> {
+        let turns = self.turns.as_ref()?;
+        if self.cell.sim().is_some() {
+            return None;
+        }
+        let mut wait = std::pin::pin!(self.iso.idle_wait(turns));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(wait.as_mut(), &mut cx) {
+            std::task::Poll::Ready(woke) => Some(woke),
+            std::task::Poll::Pending => None,
+        }
+    }
+
     /// [`Self::idle_wait`] that also ends — answering `None` — when `held`
     /// holds: the instance became held, which disarms the wake set (spec 16,
     /// *Holds*). Under `Simulation` that is a management action, granted

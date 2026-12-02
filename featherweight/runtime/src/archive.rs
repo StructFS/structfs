@@ -371,6 +371,10 @@ struct Item {
     refs: u64,
     /// Captures, imports and restores in progress that selected it.
     provisional: u64,
+    /// Put here by an in-place observation's rollback base, and touched by
+    /// nothing else since (no upload, capture, import or checkpoint): the
+    /// bases delete it once none names it.
+    base_owned: bool,
 }
 
 /// One entry of `checkpoints`.
@@ -476,6 +480,8 @@ pub(crate) struct Archive {
 pub(crate) struct Provisional {
     archive: Arc<Archive>,
     items: Vec<(Kind, String)>,
+    /// A rollback base's: what it puts in the store is base-owned.
+    base: bool,
 }
 
 impl Provisional {
@@ -483,6 +489,17 @@ impl Provisional {
         Self {
             archive: archive.clone(),
             items: Vec::new(),
+            base: false,
+        }
+    }
+
+    /// A rollback base's references: an item it puts in the store is
+    /// base-owned until something else touches it.
+    pub(crate) fn for_base(archive: &Arc<Archive>) -> Self {
+        Self {
+            archive: archive.clone(),
+            items: Vec::new(),
+            base: true,
         }
     }
 }
@@ -599,8 +616,14 @@ impl Archive {
                     bytes: Arc::from(bytes),
                     refs: 0,
                     provisional: 0,
+                    base_owned: guard.as_ref().is_some_and(|guard| guard.base),
                 },
             );
+        } else if !guard.as_ref().is_some_and(|guard| guard.base) {
+            // An upload or a capture of the same bytes: no base's any more.
+            if let Some(item) = state.items(kind).get_mut(&name) {
+                item.base_owned = false;
+            }
         }
         if let Some(guard) = guard {
             if let Some(item) = state.items(kind).get_mut(&name) {
@@ -657,11 +680,30 @@ impl Archive {
         match state.items(kind).get_mut(name) {
             Some(item) => {
                 item.provisional += 1;
+                if !guard.base {
+                    item.base_owned = false;
+                }
                 guard.items.push((kind, name.to_string()));
                 true
             }
             None => false,
         }
+    }
+
+    /// Delete `name` if it is base-owned and nothing names it now: what a
+    /// dropped rollback base leaves behind (spec 16). An item anything else
+    /// put, selected or named stays.
+    pub(crate) fn release_base_owned(&self, kind: Kind, name: &str) {
+        let mut state = self.lock();
+        let Some(item) = state.items(kind).get(name) else {
+            return;
+        };
+        if !item.base_owned || item.refs > 0 || item.provisional > 0 {
+            return;
+        }
+        let len = item.bytes.len() as u64;
+        state.items(kind).remove(name);
+        state.stored = state.stored.saturating_sub(len);
     }
 
     /// An item's bytes.
@@ -844,6 +886,7 @@ impl Archive {
         for (kind, name) in &items {
             if let Some(item) = state.items(*kind).get_mut(name) {
                 item.refs += 1;
+                item.base_owned = false;
             }
         }
         let from = state.checkpoints.get(&id).and_then(Entry::from);
@@ -922,6 +965,7 @@ impl Archive {
         for (kind, name) in &items {
             if let Some(item) = state.items(*kind).get_mut(name) {
                 item.refs += 1;
+                item.base_owned = false;
             }
         }
         state.next = after;

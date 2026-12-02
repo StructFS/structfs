@@ -105,17 +105,24 @@ pub(crate) struct CaptureJob {
     archive: Arc<Archive>,
     guard: Mutex<Option<Provisional>>,
     committed: Mutex<Option<bool>>,
-    /// The pages it put in the page store that were not there before.
-    stored: Mutex<Vec<String>>,
 }
 
 impl CaptureJob {
     pub(crate) fn new(archive: &Arc<Archive>) -> Arc<Self> {
+        Self::with_guard_of(archive, Provisional::new(archive))
+    }
+
+    /// A rollback base's capture: what it puts in the page store is
+    /// base-owned (`Archive::release_base_owned`).
+    fn for_base(archive: &Arc<Archive>) -> Arc<Self> {
+        Self::with_guard_of(archive, Provisional::for_base(archive))
+    }
+
+    fn with_guard_of(archive: &Arc<Archive>, guard: Provisional) -> Arc<Self> {
         Arc::new(Self {
             archive: archive.clone(),
-            guard: Mutex::new(Some(Provisional::new(archive))),
+            guard: Mutex::new(Some(guard)),
             committed: Mutex::new(None),
-            stored: Mutex::default(),
         })
     }
 
@@ -298,7 +305,7 @@ impl RollbackBase {
         host: BTreeSet<u32>,
         archive: &Arc<Archive>,
     ) -> Result<Self, Error> {
-        let job = CaptureJob::new(archive);
+        let job = CaptureJob::for_base(archive);
         // A capture staged and not yet known to have committed stays
         // staged: the base commits nothing, and must not settle it (which
         // would forget its image while its commit is still on the way).
@@ -400,11 +407,11 @@ impl Drop for RollbackBase {
                 .unwrap_or_else(|e| e.into_inner())
                 .take(),
         );
-        let stored =
-            std::mem::take(&mut *self.job.stored.lock().unwrap_or_else(|e| e.into_inner()));
-        for name in stored {
-            // Refused (`conflict`) for a page something names: it stays.
-            let _ = self.job.archive().delete(Kind::Page, &name);
+        // Only what a base put there (base-owned: an upload, a capture or
+        // a checkpoint of the same bytes disowns it) and nothing names now;
+        // a page another base still holds goes when that base does.
+        for name in self.image.pages.values() {
+            self.job.archive().release_base_owned(Kind::Page, name);
         }
     }
 }
@@ -506,10 +513,6 @@ pub(crate) fn capture_pages(
                     job.archive().put_hashed_page(name.clone(), content, guard)
                 })?? {
                     counts.stored += 1;
-                    job.stored
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(name.clone());
                 }
                 name
             }

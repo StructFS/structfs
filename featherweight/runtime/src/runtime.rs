@@ -41,6 +41,8 @@ pub(crate) use instantiate::{determinism_value, same_determinism, Source};
 pub use loader::{ArtifactLoader, WasmBlockDriver};
 pub use request::AssemblyRequest;
 pub use shutdown::ShutdownReport;
+#[cfg(test)]
+pub(crate) use shutdown::BETWEEN_CELLS_AND_HOLDS;
 
 use loader::CoreWasmLoader;
 use start::BlockRuntime;
@@ -232,12 +234,17 @@ impl Runtime {
                 turnstile.set_deadlock_handler(move || {
                     if let Some(runtime) = runtime.upgrade() {
                         let blocks: Vec<_> = runtime.ctx.lock_blocks().values().cloned().collect();
+                        // Every Block's shutdown first, so none of a held
+                        // instance wakes to its holds' end before its own
+                        // request (spec 16: it ends at its gate, a stop).
+                        for block in &blocks {
+                            block.cell.request_shutdown(ShutdownMode::Immediate);
+                        }
                         for block in blocks {
                             // Every instance is shut down: its holds go too.
                             if let Some((holds, _)) = block.cell.holds() {
                                 holds.shut_down();
                             }
-                            block.cell.request_shutdown(ShutdownMode::Immediate);
                             // Free any caller stuck awaiting this block: the
                             // cycle means its response is never coming.
                             block.cell.fail_in_flight();

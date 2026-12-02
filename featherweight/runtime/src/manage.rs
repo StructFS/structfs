@@ -1338,6 +1338,64 @@ mod tests {
             .unwrap();
     }
 
+    /// Review R2-S1: an instance's shutdown requests every Block's shutdown
+    /// before it ends the instance's holds, so a held Block that wakes to
+    /// the holds' end finds its own shutdown requested, and stops. The seam
+    /// widens the window between the two: a Block ending in it would be
+    /// terminal before its request, which then never comes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_held_shutdown_requests_every_block_before_ending_the_holds() {
+        let (_runtime, mut mgmt, _dir, _turn) = stopped(crate::Determinism::Live).await;
+        let handle = crate::spawn::handle_of(&mgmt.inner.instances, &path!("outstanding/0"))
+            .expect("the handle");
+        let cell = handle.instance().public_cell();
+        let window = std::time::Duration::from_millis(300);
+        crate::runtime::BETWEEN_CELLS_AND_HOLDS.with(|seam| seam.set(window));
+        handle.instance().request_shutdown();
+        crate::runtime::BETWEEN_CELLS_AND_HOLDS.with(|seam| seam.set(Default::default()));
+        tokio::time::timeout(std::time::Duration::from_secs(10), cell.wait_terminal())
+            .await
+            .expect("the block never ended");
+        assert_eq!(
+            cell.state(),
+            crate::BlockState::Stopped,
+            "{:?}",
+            cell.last_error()
+        );
+        assert!(
+            cell.shutdown_requested(),
+            "the block ended before its shutdown was requested"
+        );
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
+    /// Review R2-S1: a Block that ends at its gate because its held
+    /// instance's holds ended stopped, even when its own shutdown was never
+    /// requested (here the holds end alone).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_block_ended_at_its_gate_by_a_held_shutdown_stopped() {
+        let (_runtime, mut mgmt, _dir, _turn) = stopped(crate::Determinism::Live).await;
+        let handle = crate::spawn::handle_of(&mgmt.inner.instances, &path!("outstanding/0"))
+            .expect("the handle");
+        let cell = handle.instance().public_cell();
+        handle.holds().shut_down();
+        tokio::time::timeout(std::time::Duration::from_secs(10), cell.wait_terminal())
+            .await
+            .expect("the block never ended");
+        assert!(!cell.shutdown_requested());
+        assert_eq!(
+            cell.state(),
+            crate::BlockState::Stopped,
+            "{:?}",
+            cell.last_error()
+        );
+        put(&mut mgmt, "instances/outstanding/0", Value::Null)
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn every_template_describes_itself_and_matches_its_paths() {
         let meta = read_meta(&path!("")).unwrap();

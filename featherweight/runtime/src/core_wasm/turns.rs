@@ -148,9 +148,7 @@ fn unit_refused(target: u64, now: u64) -> RuntimeError {
 /// The end of a Block whose instance was shut down while held: it stops at
 /// its gate, where it stood.
 fn ended_held() -> RuntimeError {
-    RuntimeError::Store(StoreError::cancelled(
-        "the instance was shut down while held: the block ends at its gate",
-    ))
+    RuntimeError::Store(StoreError::cancelled(hold::ENDED_HELD))
 }
 
 /// A seek to a unit of a Block that exports no `turn_stamp`.
@@ -272,6 +270,10 @@ impl CoreWasmBlock {
         // The last live turn returned `running`: under `Simulation` the
         // next ordinary turn waits for a fresh, drawn grant.
         let mut needs_grant = false;
+        // This boundary's batch of observations was served: what is posted
+        // from now on waits for the next one (spec 16), unless the Block
+        // waits here anyway (idle, or held).
+        let mut observed = false;
         loop {
             if cell.cancel.is_cancelled() {
                 // Immediate shutdown at a boundary: dropped without calling
@@ -283,8 +285,10 @@ impl CoreWasmBlock {
             }
             // Observation Requests are served at every boundary, in every
             // mode (spec 16): between two turns, replayed ones included.
-            if cell.observations_pending() && !finished {
-                self.observe(store, &guest, &mut tracker, &hold).await?;
+            if !observed && cell.observations_pending() && !finished {
+                self.observe_batch(store, &guest, &mut tracker, &hold)
+                    .await?;
+                observed = true;
                 continue;
             }
             // A seek to a unit lands at the first boundary at its stamp.
@@ -342,7 +346,7 @@ impl CoreWasmBlock {
                         }
                     }
                     match self
-                        .gate(store, &mut status, &hold, &mut needs_grant)
+                        .gate(store, &mut status, &hold, &mut needs_grant, observed)
                         .await?
                     {
                         Gate::Capture(order) => {
@@ -357,7 +361,9 @@ impl CoreWasmBlock {
                         // An observation turn, interleaved: the Block's
                         // scheduling state is unchanged.
                         Gate::Observe => {
-                            self.observe(store, &guest, &mut tracker, &hold).await?;
+                            self.observe_batch(store, &guest, &mut tracker, &hold)
+                                .await?;
+                            observed = true;
                             continue;
                         }
                         Gate::Step(order) => (order.budget, turn::woke("step"), Kind::Step(order)),
@@ -405,6 +411,8 @@ impl CoreWasmBlock {
             turns.begin(woke);
             // The Block runs: an in-place observation's base is stale.
             tracker.base = None;
+            // The next boundary serves a batch of its own.
+            observed = false;
             let call = guest.turn.call_async(
                 &mut *store,
                 i64::try_from(short.unwrap_or(budget)).unwrap_or(i64::MAX),
@@ -690,11 +698,18 @@ impl CoreWasmBlock {
                 continue;
             }
             if cell.observations_pending() {
+                // An instance shut down while held runs nothing more (spec
+                // 16): not even an observation, which would now be a live
+                // view of it.
+                let refuse = match refuse {
+                    _ if holds.ended_held() => Some("its instance was shut down while held"),
+                    refuse => refuse,
+                };
                 match refuse {
                     Some(why) => cell.fail_observations(&StoreError::conflict(format!(
                         "cannot observe block '{key}': {why}"
                     ))),
-                    None => self.observe(store, guest, tracker, hold).await?,
+                    None => self.observe(store, guest, tracker, hold, None).await?,
                 }
                 continue;
             }
@@ -721,6 +736,7 @@ impl CoreWasmBlock {
         status: &mut Status,
         hold: &Held,
         needs_grant: &mut bool,
+        observed: bool,
     ) -> Result<Gate> {
         let cell = namespace(store).block_cell();
         let Some((holds, key)) = hold else {
@@ -730,9 +746,19 @@ impl CoreWasmBlock {
             }
             loop {
                 // An observation turn ends an idle wait without waking the
-                // Block (spec 16); it idles again after.
+                // Block (spec 16); it idles again after. A runnable Block
+                // whose boundary served its batch runs first, and so does
+                // an idle one whose wake is due.
                 if cell.observations_pending() {
-                    return Ok(Gate::Observe);
+                    if !observed {
+                        return Ok(Gate::Observe);
+                    }
+                    if let Status::Idle(None) = status {
+                        match namespace(store).idle_due() {
+                            Some(woke) => *status = Status::Idle(Some(Self::idle(woke?))),
+                            None => return Ok(Gate::Observe),
+                        }
+                    }
                 }
                 let Status::Idle(None) = status else {
                     return Ok(Gate::Run);
@@ -760,8 +786,20 @@ impl CoreWasmBlock {
                     turns.idle_ended();
                 }
             }
+            // Served at once where the Block waits anyway (held, stopped
+            // alone, idle with no wake due); a runnable one whose boundary
+            // served its batch runs first, and those wait for the next
+            // boundary.
             if cell.observations_pending() {
-                return Ok(Gate::Observe);
+                if !observed || holds.held() || holds.blocked(key) {
+                    return Ok(Gate::Observe);
+                }
+                if let Status::Idle(None) = status {
+                    match namespace(store).idle_due() {
+                        Some(woke) => *status = Status::Idle(Some(Self::idle(woke?))),
+                        None => return Ok(Gate::Observe),
+                    }
+                }
             }
             // A restored Block goes live (spec 16, *Restoring*, 4): one
             // restored running unless its management hold is taken, a fork
@@ -832,6 +870,27 @@ impl CoreWasmBlock {
         }
     }
 
+    /// A boundary's observations (spec 16, *Observation*): the Requests
+    /// pending as it begins, as one batch — in as many observation turns as
+    /// re-offering takes, none of them offered a Request posted meanwhile.
+    /// Those wait for the next boundary, so viewers posting without pause
+    /// cannot keep the Block from its ordinary turns.
+    async fn observe_batch(
+        &self,
+        store: &mut TurnStore,
+        guest: &Guest<'_>,
+        tracker: &mut crate::checkpoint::Tracker,
+        hold: &Held,
+    ) -> Result<()> {
+        let cell = namespace(store).block_cell();
+        let batch = cell.pending_tokens();
+        while cell.pending_among(&batch) {
+            self.observe(store, guest, tracker, hold, Some(&batch))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// One observation turn (spec 16, *Observation*): `turn(0)` with `woke`
     /// `observe`, interleaved at this boundary, offered the observation
     /// Requests pending now. Unrecorded; memory pinned at its size; every
@@ -847,6 +906,7 @@ impl CoreWasmBlock {
         guest: &Guest<'_>,
         tracker: &mut crate::checkpoint::Tracker,
         hold: &Held,
+        batch: Option<&std::collections::BTreeSet<u64>>,
     ) -> Result<()> {
         let cell = namespace(store).block_cell();
         let turns = namespace(store)
@@ -858,7 +918,7 @@ impl CoreWasmBlock {
             .and_then(|(holds, _)| holds.archive().cloned());
         let verify = archive.as_ref().is_some_and(|archive| archive.verifies());
         let refuse = |error: StoreError| {
-            cell.begin_observing();
+            cell.begin_observing(batch);
             cell.end_observing(Some(&error));
         };
         let Some(memory) = store.data().memory else {
@@ -903,7 +963,7 @@ impl CoreWasmBlock {
         let saved_stamp = slot.get();
         // Live verification: every page outside the arena, before.
         let before = (!held && verify).then(|| outside_arena(memory.data(&*store), &arena));
-        cell.begin_observing();
+        cell.begin_observing(batch);
         store.data_mut().imports.observing = Some(super::imports::Observing::new(arena.clone()));
         store.data_mut().limits.pin_memory(true);
         if let Some(fuel) = guest.backstop {

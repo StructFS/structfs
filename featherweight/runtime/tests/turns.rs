@@ -5464,17 +5464,7 @@ async fn a_live_viewer_never_delays_a_time_wake() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hold_during_an_observation_starts_the_wait_afresh() {
     // An observation turn that takes a while: long enough to pause under.
-    let slow = "(func $observe (result i32)\n    (local $p i32) (local $end i32) (local $path i32) (local $pn i32) (local $tok i32)";
-    let wat = counter_wat();
-    assert!(wat.contains(slow));
-    let wat = wat.replace(
-        slow,
-        &format!(
-            "{slow}\n    (block $spun (loop $spin (br_if $spun (i32.ge_u (local.get $p) \
-             (i32.const 400000000))) (local.set $p (i32.add (local.get $p) (i32.const 1))) \
-             (br $spin)))\n    (local.set $p (i32.const 0))"
-        ),
-    );
+    let wat = slow_observer(400_000_000);
     let dir = tempfile::tempdir().unwrap();
     let runtime = runtime_with(
         config().with_determinism(Determinism::Seeded { seed: 7 }),
@@ -5507,6 +5497,70 @@ async fn a_hold_during_an_observation_starts_the_wait_afresh() {
     put(&mut mgmt, &handle, serde_json::Value::Null)
         .await
         .unwrap();
+}
+
+/// The counter with an observation turn that spins `spins` times first:
+/// one that takes a while.
+fn slow_observer(spins: u32) -> String {
+    let slow = "(func $observe (result i32)\n    (local $p i32) (local $end i32) (local $path i32) (local $pn i32) (local $tok i32)";
+    let wat = counter_wat();
+    assert!(wat.contains(slow));
+    wat.replace(
+        slow,
+        &format!(
+            "{slow}\n    (block $spun (loop $spin (br_if $spun (i32.ge_u (local.get $p) \
+             (i32.const {spins}))) (local.set $p (i32.add (local.get $p) (i32.const 1))) \
+             (br $spin)))\n    (local.set $p (i32.const 0))"
+        ),
+    )
+}
+
+/// Review R2-N2: a Block waiting at a pausing seek's landing serves no
+/// observation once its instance was shut down while held — it would be a
+/// live view of an instance that runs nothing more. One posted after the
+/// shutdown (the instance no longer held, so straight to the Block) while
+/// an earlier, slow one still runs fails `conflict`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_shutdown_serves_no_pending_observation() {
+    let wat = slow_observer(1_000_000_000);
+    let def = serde_json::json!({
+        "assembly": "turns",
+        "blocks": {"c": {"artifact": "c.wasm", "args": ["12000"]}},
+        "public": "c",
+    });
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("c.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+    let (_, provider) = shared_transcripts();
+    let record = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = record.management_store(dir.path());
+    let handle = put(&mut mgmt, "instances", def.clone()).await.unwrap();
+    finish(mgmt.instance(&handle).unwrap()).await;
+
+    let seek = seek_runtime(&provider, 3000, true);
+    let mut mgmt = seek.management_store(dir.path());
+    let handle = put(&mut mgmt, "instances", def).await.unwrap();
+    let instance = mgmt.instance(&handle).unwrap();
+    stamp_reaches(&instance.public_cell(), 3000).await;
+    let slow = {
+        let mut mgmt = mgmt.clone();
+        tokio::spawn(async move { observe(&mut mgmt, "turns/c", "count").await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    instance.request_shutdown();
+    let pending = mgmt.read_detached(&at(&block_at("turns/c", "observe/count")));
+    let pending = tokio::time::timeout(Duration::from_secs(10), pending)
+        .await
+        .expect("the observation wedged");
+    assert!(
+        matches!(pending, Err(Error::Conflict { .. })),
+        "served after a held shutdown: {pending:?}"
+    );
+    assert_eq!(slow.await.unwrap(), Some(Value::Integer(3000)));
 }
 
 /// Review N4: observation turns are served live in every mode — at a
