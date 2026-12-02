@@ -414,30 +414,167 @@ pub(crate) fn operation_count(lines: &[Value]) -> Result<u64, Error> {
 /// the nearest boundaries before and after it (`None` after: the
 /// transcript ends inside the turn). A transcript with no turn lines (a
 /// run-driven Block's) has a boundary everywhere.
+///
+/// It reads lines, not operations: a repeat line costs at most a few of
+/// its cycles, however many operations it stands for.
 pub(crate) fn turn_around(lines: &[Value], n: u64) -> Result<Option<(u64, Option<u64>)>, Error> {
-    let mut open = false;
-    let mut before = 0u64;
-    for (i, (_, line)) in (0u64..).zip(operations(lines)?) {
-        if !open {
-            if i == n {
-                return Ok(None);
-            }
-            before = i;
+    operation_count(lines)?;
+    let mut at = Around {
+        open: false,
+        before: 0,
+    };
+    let mut ops = 0u64;
+    // The latest operations' kinds, as repeat lines name them.
+    let mut recent: VecDeque<Kind> = VecDeque::new();
+    let remember = |recent: &mut VecDeque<Kind>, kind| {
+        recent.push_back(kind);
+        if recent.len() > MAX_REPEAT_PERIOD {
+            recent.pop_front();
         }
-        match line.get(&path!("op")) {
-            Some(Value::String(op)) if op == TURN_RECORD => open = true,
-            Some(Value::String(op)) if op == TURNED_RECORD => {
-                open = false;
-                if i + 1 > n {
-                    return Ok(Some((before, Some(i + 1))));
-                }
+    };
+    for line in lines {
+        if is_annotation(line) {
+            continue;
+        }
+        if is_repeat_record(line) {
+            // Checked by `operation_count`: in range, and no longer than
+            // the operations before it.
+            let Some((period, count)) = repeat_of(line) else {
+                return Err(malformed_repeat(0));
+            };
+            let cycle: Vec<Kind> = recent
+                .iter()
+                .skip(recent.len().saturating_sub(period))
+                .copied()
+                .collect();
+            if cycle.len() != period {
+                return Err(malformed_repeat(0));
             }
-            _ => {}
+            if let Some(answer) = at.repeat(&cycle, ops, count, n) {
+                return Ok(answer);
+            }
+            let p = period as u64;
+            for j in count.saturating_sub(MAX_REPEAT_PERIOD as u64)..count {
+                remember(&mut recent, cycle[(j % p) as usize]);
+            }
+            ops = ops.saturating_add(count);
+        } else {
+            let kind = Kind::of(line);
+            if let Some(answer) = at.step(ops, kind, n) {
+                return Ok(answer);
+            }
+            remember(&mut recent, kind);
+            ops += 1;
         }
     }
     // `n` at the end (or past it, refused elsewhere): inside a turn only
     // when the last one never returned.
-    Ok(open.then_some((before, None)))
+    Ok(at.open.then_some((at.before, None)))
+}
+
+/// What [`turn_around`] answers.
+type TurnAround = Option<(u64, Option<u64>)>;
+
+/// An operation's part in turns: a turn line, a turned line, or neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Turn,
+    Turned,
+    Other,
+}
+
+impl Kind {
+    fn of(line: &Value) -> Self {
+        match line.get(&path!("op")) {
+            Some(Value::String(op)) if op == TURN_RECORD => Kind::Turn,
+            Some(Value::String(op)) if op == TURNED_RECORD => Kind::Turned,
+            _ => Kind::Other,
+        }
+    }
+}
+
+/// [`turn_around`]'s walk: whether a turn is open, and the last boundary.
+#[derive(Clone, Copy, Debug)]
+struct Around {
+    open: bool,
+    before: u64,
+}
+
+impl Around {
+    /// Pass over operation `i`, of `kind`: the answer, once `n` is decided.
+    fn step(&mut self, i: u64, kind: Kind, n: u64) -> Option<TurnAround> {
+        if !self.open {
+            if i == n {
+                return Some(None);
+            }
+            self.before = i;
+        }
+        match kind {
+            Kind::Turn => self.open = true,
+            Kind::Turned => {
+                self.open = false;
+                if i + 1 > n {
+                    return Some(Some((self.before, Some(i + 1))));
+                }
+            }
+            Kind::Other => {}
+        }
+        None
+    }
+
+    /// Pass over a repeat line of `count` operations of `cycle`, the first
+    /// at `base`. Every cycle after the first starts in the same state
+    /// (its last turn or turned line decides it, or nothing changes it),
+    /// so only the first two cycles, and those around `n` or the line's
+    /// end, are walked; the rest are jumped.
+    fn repeat(&mut self, cycle: &[Kind], base: u64, count: u64, n: u64) -> Option<TurnAround> {
+        let p = cycle.len() as u64;
+        let walk = |at: &mut Around, from: u64, to: u64| {
+            (from..to).find_map(|j| at.step(base + j, cycle[(j % p) as usize], n))
+        };
+        if count <= 3 * p {
+            return walk(self, 0, count);
+        }
+        if let Some(answer) = walk(self, 0, p) {
+            return Some(answer);
+        }
+        let first = *self;
+        if let Some(answer) = walk(self, p, 2 * p) {
+            return Some(answer);
+        }
+        let second = *self;
+        // A turn open at an `n` in the first two cycles returns, if ever
+        // in this line, within a cycle of it.
+        if n >= base && n < base + 2 * p {
+            if let Some(answer) = walk(self, 2 * p, 3 * p) {
+                return Some(answer);
+            }
+        }
+        // The state at the start of cycle `k` (k >= 2): open as after the
+        // first; its last boundary the second cycle's, a cycle on per
+        // cycle, unless a cycle has none (one turn open throughout).
+        let at_cycle = |k: u64| Around {
+            open: first.open,
+            before: match second.before == first.before {
+                true => first.before,
+                false => second.before + (k - 2) * p,
+            },
+        };
+        let full = count / p;
+        let inside = n >= base + 2 * p && n < base + count;
+        let k = match inside {
+            true => (n - base) / p,
+            false => full,
+        };
+        *self = at_cycle(k);
+        // Past `n` by a whole cycle with no answer, the turn open at `n`
+        // never returns in this line: its state stands to the line's end.
+        let to = match inside {
+            true => count.min((k + 2) * p),
+            false => count,
+        };
+        walk(self, k * p, to)
+    }
 }
 
 /// How many of a turn-driven Block's recorded operations come before the
@@ -3608,6 +3745,115 @@ mod tests {
         assert_eq!(turn_around(&lines, 5).unwrap(), Some((3, None)));
         // No turn lines: a boundary everywhere.
         assert_eq!(turn_around(&[read.clone(), read], 1).unwrap(), None);
+    }
+
+    /// [`turn_around`] by expanding every operation: what the line-based
+    /// walk must agree with.
+    fn turn_around_expanded(lines: &[Value], n: u64) -> TurnAround {
+        let mut at = Around {
+            open: false,
+            before: 0,
+        };
+        for (i, (_, line)) in (0u64..).zip(operations(lines).unwrap()) {
+            if let Some(answer) = at.step(i, Kind::of(&line), n) {
+                return answer;
+            }
+        }
+        at.open.then_some((at.before, None))
+    }
+
+    /// `turn_around` reads repeat lines without expanding them, and agrees
+    /// with the expanded walk at every operation count: repeat lines of
+    /// whole turns, of a turn left open, of no turns, and cycles starting
+    /// anywhere in a turn.
+    #[test]
+    fn turn_around_jumps_repeat_lines_exactly() {
+        let op = |op: &str| {
+            Value::Map(std::collections::BTreeMap::from([(
+                "op".to_string(),
+                Value::from(op),
+            )]))
+        };
+        let (turn, turned, read) = (op("turn"), op("turned"), op("read"));
+        let transcripts = [
+            vec![
+                turn.clone(),
+                read.clone(),
+                turned.clone(),
+                repeat(3, 30),
+                turn.clone(),
+                read.clone(),
+                repeat(2, 9),
+                turned.clone(),
+                read.clone(),
+                repeat(1, 10),
+            ],
+            vec![
+                turn.clone(),
+                read.clone(),
+                read.clone(),
+                turned.clone(),
+                read.clone(),
+                repeat(5, 23),
+                turn.clone(),
+                repeat(1, 5),
+            ],
+            vec![
+                read.clone(),
+                turn.clone(),
+                turned.clone(),
+                repeat(3, 40),
+                read.clone(),
+                turn.clone(),
+                read.clone(),
+                turned.clone(),
+                repeat(4, 17),
+            ],
+            // Each turn opens at a cycle's end and returns in the next.
+            vec![
+                read.clone(),
+                turn.clone(),
+                turned.clone(),
+                read.clone(),
+                turn.clone(),
+                repeat(3, 31),
+                turned.clone(),
+            ],
+            // A turn open across a cycle's end returns two operations into
+            // the next.
+            vec![
+                turn.clone(),
+                read.clone(),
+                turned.clone(),
+                read.clone(),
+                turn.clone(),
+                read.clone(),
+                repeat(5, 20),
+                turned.clone(),
+            ],
+        ];
+        for lines in &transcripts {
+            let total = operation_count(lines).unwrap();
+            for n in 0..=total + 1 {
+                assert_eq!(
+                    turn_around(lines, n).unwrap(),
+                    turn_around_expanded(lines, n),
+                    "n {n} of {lines:?}"
+                );
+            }
+        }
+        // A repeat line of a billion idle turns costs a few cycles.
+        let long = [
+            turn.clone(),
+            read.clone(),
+            turned.clone(),
+            repeat(3, 3_000_000_000),
+        ];
+        assert_eq!(
+            turn_around(&long, 2_999_999_998).unwrap(),
+            Some((2_999_999_997, Some(3_000_000_000)))
+        );
+        assert_eq!(turn_around(&long, 2_999_999_997).unwrap(), None);
     }
 
     /// The encoder's decisions alone: a run starts on the third cycle, at

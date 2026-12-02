@@ -2404,7 +2404,8 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     a held fork at its `until` reconciles nothing until released.
     `timers_cross_an_until_as_in_the_straight_run`: a timer armed in the
     replayed prefix fires after the landing, and one cancelled in it
-    never does, as in the straight run.
+    never does, as in the straight run: checked in checkpoints at the
+    landing, and run under `Simulation` on virtual time.
     `a_restore_refuses_an_until_it_cannot_reach`: each refusal of
     *Restoring*'s `until` rules.
 31. `a_held_fork_is_captured_with_the_arms_it_waits_to_arm`: a
@@ -2417,7 +2418,9 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     arms' ids, cancels and a seek's capture.
 32. The `until` rules of *Restoring*, each by a test named for it:
     `an_operation_until_inside_a_turn_is_refused`,
-    `a_landed_fork_checkpoints_its_cursor_and_chains_another_until`,
+    `a_landed_fork_checkpoints_its_cursor_and_chains_another_until`
+    (by a stamp and by an operation horizon),
+    `a_landed_fork_that_steps_holds_no_cursor`,
     `an_until_counts_a_pending_clock_advance_once` (under `Simulation`),
     `an_until_past_a_peer_write_fails_the_block`,
     `a_mount_first_used_in_the_replay_reconciles_at_release`,
@@ -2425,7 +2428,10 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     `a_fork_shut_down_at_its_landing_runs_nothing`; and, for a cursor
     inside a repeat line, the transcript unit tests
     `an_operation_until_after_a_cursor_inside_a_repeat_line` and
-    `a_stamp_until_lands_inside_a_repeat_line_after_a_cursor_in_it`.
+    `a_stamp_until_lands_inside_a_repeat_line_after_a_cursor_in_it`;
+    and `turn_around_jumps_repeat_lines_exactly`, which checks that the
+    restore write judges an operation horizon line by line, without
+    expanding repeat lines, and agrees with the expanded walk.
 
 ## Open Questions
 

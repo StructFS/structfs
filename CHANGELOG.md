@@ -27,7 +27,8 @@ marks changes that need caller edits or change observable behaviour.
   writes to a wired peer fails the Block (`conflict`), at load or at the
   landing. A checkpoint of a landed fork holds its transcript cursor, so
   `until`s chain; a `replay` of a Block whose checkpoint holds no cursor
-  is `conflict`. **Breaking:** that used to replay from operation 0.
+  (its instance was not recorded, or it ran live after a landing) is
+  `conflict`, since its state is no point of any transcript.
 - featherweight-runtime: observation (spec 16 stage 3, *Observation*). A
   read of `<inst>/blocks/<b>/observe/<path>` on the management store is an
   observation Request to the Block (writes there are `permission_denied`;
