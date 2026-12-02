@@ -771,6 +771,12 @@ marks changes that need caller edits or change observable behaviour.
   armed by a step before the fork goes live cannot reuse them, and a
   step's cancel of a timer or watch still waiting to be armed cancels it
   (before, it acknowledged the cancel and the timer fired anyway).
+- **fw: the "stopping" line is never lost at exit.** A stopping signal's
+  line (`fw: SIGTERM: stopping, …`) is written by a logger thread after
+  the blocks' output, and a run the stop ended could exit before that
+  thread wrote it (seen on Linux). The line is now counted before the
+  stop reaches the run, and `fw` waits for it (at most 3 s) before it
+  exits.
 - **featherweight-guest: the binding's imports and exports exist only on
   wasm32.** Natively the SDK declared its `structfs` imports as plain
   `read` and `write`, which linked to the C library's (newer rustc rejects
