@@ -126,6 +126,187 @@ const EFFECTS: &str = r#"(module
     (i32.const 1)))
 "#;
 
+/// One operation of a scripted turn: a write of JSON text, or a read.
+enum Op<'a> {
+    Write(&'a str, &'a str),
+    Read(&'a str),
+}
+
+/// A scripted turn-driven guest: turn `i` makes `turns[i].0`'s operations
+/// in order and returns `turns[i].1`; past the script every turn returns
+/// `after`, doing nothing. Its turn count `n` and allocation pointer are
+/// exported mutable globals, so it is checkpointable.
+fn scripted(turns: &[(&[Op], i32)], after: i32) -> String {
+    let mut data = String::new();
+    let mut next = 1024usize;
+    let mut place = |text: &str| {
+        let offset = next;
+        let escaped = text.replace('\\', "\\5c").replace('"', "\\22");
+        data.push_str(&format!("  (data (i32.const {offset}) \"{escaped}\")\n"));
+        next += text.len() + 1;
+        (offset, text.len())
+    };
+    let (mp, ml) = place(r#"{"turn":{"unit":"steps"}}"#);
+    let mut code = String::new();
+    for (n, (ops, result)) in turns.iter().enumerate() {
+        code.push_str(&format!(
+            "    (if (i32.eq (global.get $n) (i32.const {n})) (then\n"
+        ));
+        for op in *ops {
+            match op {
+                Op::Write(path, json) => {
+                    let (p, l) = place(path);
+                    let (d, dl) = place(json);
+                    code.push_str(&format!(
+                        "      (call $wr (i32.const {p}) (i32.const {l}) (i32.const {d}) (i32.const {dl}))\n"
+                    ));
+                }
+                Op::Read(path) => {
+                    let (p, l) = place(path);
+                    code.push_str(&format!(
+                        "      (call $rd (i32.const {p}) (i32.const {l}))\n"
+                    ));
+                }
+            }
+        }
+        code.push_str(&format!(
+            "      (global.set $n (i32.const {}))\n      (return (i32.const {result}))))\n",
+            n + 1
+        ));
+    }
+    format!(
+        r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $n (export "n") (mut i32) (i32.const 0))
+  (global $bump (export "bump") (mut i32) (i32.const 65536))
+{data}
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (i32.add (local.get $len) (i32.const 8))))
+    (local.get $p))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const {mp}))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {ml}))
+    (i32.const 0))
+  (func $wr (param $p i32) (param $l i32) (param $d i32) (param $dl i32)
+    (global.set $bump (i32.const 65536))
+    (drop (call $write (local.get $p) (local.get $l) (local.get $d) (local.get $dl) (i32.const 24))))
+  (func $rd (param $p i32) (param $l i32)
+    (global.set $bump (i32.const 65536))
+    (drop (call $read (local.get $p) (local.get $l) (i32.const 16))))
+  (func (export "turn") (param i64) (result i32)
+{code}    (i32.const {after})))
+"#
+    )
+}
+
+const PENDING: &str = "iso/server/requests/pending";
+
+/// `turn-timers`: arms a 300 ms timer and returns idle; the next turn (a
+/// step, in the browser's tests) drains the mailbox and arms a 5 s timer;
+/// every later scripted turn drains the mailbox (spec 16, *Time stands
+/// still while held*).
+fn timers() -> String {
+    let drain: &[Op] = &[Op::Read(PENDING)];
+    scripted(
+        &[
+            (&[Op::Write("iso/timers", r#"{"ms":300,"tag":"t"}"#)], 1),
+            (
+                &[
+                    Op::Read(PENDING),
+                    Op::Write("iso/timers", r#"{"ms":5000,"tag":"late"}"#),
+                ],
+                1,
+            ),
+            (drain, 1),
+            (drain, 1),
+            (drain, 1),
+            (drain, 1),
+        ],
+        1,
+    )
+}
+
+/// `turn-trapper`: idle, but a turn of budget 7 traps.
+const TRAPPER: &str = r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22steps\22}}")
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+    (i32.const 0))
+  (func (export "turn") (param $budget i64) (result i32)
+    (if (i64.eq (local.get $budget) (i64.const 7)) (then unreachable))
+    (i32.const 1)))
+"#;
+
+/// `turn-declared`: idle, and its manifest declares 2 GiB of linear memory
+/// at most (the browser's default archive quota grows to 4 × that).
+fn declared() -> String {
+    let manifest = r#"{"turn":{"unit":"steps"},"memory":{"max":2147483648}}"#;
+    format!(
+        r#"(module
+  (memory (export "memory") 1)
+  (data (i32.const 1024) "{}")
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const {}))
+    (i32.const 0))
+  (func (export "turn") (param i64) (result i32) (i32.const 1)))
+"#,
+        manifest.replace('"', "\\22"),
+        manifest.len()
+    )
+}
+
+/// `turn-nan`: idle, with an exported mutable f64 global holding a NaN
+/// whose payload is not the canonical one.
+const NAN: &str = r#"(module
+  (memory (export "memory") 1)
+  (global (export "f") (mut f64) (f64.const nan:0x4000000000001))
+  (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22steps\22}}")
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+    (i32.const 0))
+  (func (export "turn") (param i64) (result i32) (i32.const 1)))
+"#;
+
+/// `turn-effects-stop`: writes through a host mount and stops; every later
+/// turn runs on (spec 16, *Restoring*: a fork's unaccepted effects hold it
+/// whatever other holds are released).
+fn effects_stop() -> String {
+    scripted(&[(&[Op::Write("services/out/x", "1")], 3)], 0)
+}
+
+/// `turn-selfmanage`: wired its own management store at
+/// `services/manage`, its second turn takes the management hold, a
+/// checkpoint and a step from inside, reading each back pending, and
+/// tries another instance's hold; then it runs on.
+fn selfmanage() -> String {
+    let block = PathComponent::encode("held/c").to_string();
+    let step = format!("services/manage/instances/self/blocks/{block}/step");
+    let turn = format!("services/manage/instances/self/blocks/{block}/turn/step");
+    let ops = [
+        Op::Write("services/manage/instances/self/paused", "true"),
+        Op::Read("services/manage/instances/self/paused"),
+        Op::Write("services/manage/instances/self/checkpoints", "{}"),
+        Op::Read("services/manage/checkpoints/0"),
+        Op::Write(&step, r#"{"budget":1}"#),
+        Op::Read(&turn),
+        Op::Write("services/manage/instances/outstanding/99/paused", "true"),
+    ];
+    // Not in its first turn: a Block whose first turn has not returned
+    // cannot be stepped.
+    scripted(&[(&[], 0), (&ops, 0)], 0)
+}
+
 /// The guests the browser host's checkpoint tests run, by fixture name.
 fn guests() -> Vec<(&'static str, String)> {
     vec![
@@ -133,7 +314,209 @@ fn guests() -> Vec<(&'static str, String)> {
         ("turn-counter-underreporting.wasm", counter_underreporting()),
         ("turn-zeroer.wasm", ZEROER.to_string()),
         ("turn-effects.wasm", EFFECTS.to_string()),
+        ("turn-timers.wasm", timers()),
+        ("turn-trapper.wasm", TRAPPER.to_string()),
+        ("turn-effects-stop.wasm", effects_stop()),
+        ("turn-selfmanage.wasm", selfmanage()),
+        ("turn-declared.wasm", declared()),
+        ("turn-nan.wasm", NAN.to_string()),
     ]
+}
+
+/// A turn-driven module with `body` added, for the checkpointability
+/// cases (as featherweight-runtime's `core_wasm/checkpointable.rs` tests
+/// its rules).
+fn case(body: &str, memory: &str) -> String {
+    format!(
+        r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  {memory}
+  (data (i32.const 1024) "{{\22turn\22:{{\22unit\22:\22steps\22}}}}")
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+    (i32.const 0))
+  (func (export "turn") (param i64) (result i32) (i32.const 1))
+  {body})"#
+    )
+}
+
+const MEMORY: &str = r#"(memory (export "memory") 1)"#;
+
+/// Every operator family the browser's decoder must step over, then a
+/// `data.drop`: a decoder that misreads an immediate loses its place and
+/// misses the drop.
+const DECODED: &str = r#"(data $d "x")
+  (type $t (func (param i32) (result i32)))
+  (table 2 funcref)
+  (func $id (type $t) (local.get 0))
+  (elem (i32.const 0) $id)
+  (func (param $x i32) (result i32) (local $v v128) (local $l i64)
+    (block $b
+      (loop $l1
+        (br_table $l1 $b $b (i32.const 2))))
+    (local.set $v (v128.const i32x4 1 2 3 4))
+    (local.set $v (i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 (local.get $v) (local.get $v)))
+    (drop (i32x4.extract_lane 2 (local.get $v)))
+    (local.set $v (v128.load32_lane offset=8 1 (i32.const 0) (local.get $v)))
+    (v128.store offset=16 (i32.const 0) (local.get $v))
+    (local.set $l (i64.const -9223372036854775808))
+    (drop (f64.const 1.5))
+    (drop (f32.const 2.5))
+    (memory.copy (i32.const 0) (i32.const 8) (i32.const 4))
+    (memory.fill (i32.const 0) (i32.const 0) (i32.const 4))
+    (memory.init $d (i32.const 0) (i32.const 0) (i32.const 1))
+    (drop (table.get 0 (i32.const 0)))
+    (drop (table.size 0))
+    (drop (select (result i32) (i32.const 1) (i32.const 2) (i32.const 0)))
+    (drop (call_indirect (type $t) (i32.const 5) (i32.const 0)))
+    (drop (i32.load8_u offset=65535 (i32.const 0)))
+    (drop (i32.trunc_sat_f32_s (f32.const 1)))
+    (drop (ref.is_null (ref.func $id)))
+    (data.drop $d)
+    (local.get $x))"#;
+
+/// The checkpointability cases: name, body, memory, and the reason both
+/// hosts give (`None`: checkpointable).
+fn cases() -> Vec<(&'static str, String, Option<&'static str>)> {
+    let table_change = "it has an instruction that changes a table (table.set, table.grow, \
+                        table.fill, table.copy, table.init or elem.drop)";
+    let rows: Vec<(&str, &str, &str, Option<&str>)> = vec![
+        (
+            "plain",
+            r#"(global (export "turn_stamp") (mut i64) (i64.const 0)) (global i32 (i32.const 3))
+               (table 1 funcref) (func $f) (elem (i32.const 0) $f)
+               (func $start (call $f)) (start $start)"#,
+            MEMORY,
+            None,
+        ),
+        (
+            "hidden-global",
+            "(global $g (mut i32) (i32.const 0))",
+            MEMORY,
+            Some(
+                "its mutable global 0 is not exported, and a host reads only exported globals \
+                 (a Rust guest adds -C link-arg=--export=__stack_pointer)",
+            ),
+        ),
+        (
+            "reference-global",
+            r#"(global $r (export "r") (mut funcref) (ref.null func))"#,
+            MEMORY,
+            Some("its mutable global 0 holds a reference, which a checkpoint cannot capture"),
+        ),
+        (
+            "table-set",
+            "(table 1 funcref) (func (table.set 0 (i32.const 0) (ref.null func)))",
+            MEMORY,
+            Some(table_change),
+        ),
+        (
+            "table-grow",
+            "(table 1 funcref) (func (drop (table.grow 0 (ref.null func) (i32.const 1))))",
+            MEMORY,
+            Some(table_change),
+        ),
+        (
+            "table-fill",
+            "(table 1 funcref) (func (table.fill 0 (i32.const 0) (ref.null func) (i32.const 1)))",
+            MEMORY,
+            Some(table_change),
+        ),
+        (
+            "table-copy",
+            "(table 2 funcref) (func (table.copy (i32.const 0) (i32.const 1) (i32.const 1)))",
+            MEMORY,
+            Some(table_change),
+        ),
+        (
+            "table-init",
+            "(table 1 funcref) (func $f) (elem $e func $f) (func (table.init $e (i32.const 0) (i32.const 0) (i32.const 1)))",
+            MEMORY,
+            Some(table_change),
+        ),
+        (
+            "elem-drop",
+            "(func $f) (elem $e func $f) (func (elem.drop $e))",
+            MEMORY,
+            Some(table_change),
+        ),
+        (
+            "data-drop",
+            r#"(data $d "x") (func (data.drop $d))"#,
+            MEMORY,
+            Some("it has a data.drop, whose dropped-segment state cannot be read"),
+        ),
+        (
+            "decoded",
+            DECODED,
+            MEMORY,
+            Some("it has a data.drop, whose dropped-segment state cannot be read"),
+        ),
+        (
+            "exported-table",
+            r#"(table (export "t") 1 funcref)"#,
+            MEMORY,
+            Some("it exports a table ('t'), whose contents are not captured"),
+        ),
+        (
+            "start-import",
+            "(func $s (drop (call $read (i32.const 0) (i32.const 0) (i32.const 0)))) (start $s)",
+            MEMORY,
+            Some("its start function calls an import, which a restore would call again"),
+        ),
+        (
+            "start-reaches-import",
+            "(func $i (drop (call $read (i32.const 0) (i32.const 0) (i32.const 0)))) (func $s (call $i)) (start $s)",
+            MEMORY,
+            Some("its start function calls an import, which a restore would call again"),
+        ),
+        (
+            "start-indirect",
+            "(type $v (func)) (table 1 funcref) (func $f) (elem (i32.const 0) $f) \
+             (func $s (call_indirect (type $v) (i32.const 0))) (start $s)",
+            MEMORY,
+            Some(
+                "its start function makes an indirect call, which may reach an import a restore \
+                 would call again",
+            ),
+        ),
+        (
+            "unexported-memory",
+            "",
+            "(memory 1)",
+            Some("it does not have exactly one memory, exported as `memory`"),
+        ),
+    ];
+    rows.into_iter()
+        .map(|(name, body, memory, reason)| (name, case(body, memory), reason))
+        .collect()
+}
+
+/// The cases as both hosts read them: `{name: {wasm, reason}}` (`reason`
+/// null when checkpointable).
+fn cases_value() -> Value {
+    Value::Map(
+        cases()
+            .into_iter()
+            .map(|(name, wat, reason)| {
+                (
+                    name.to_string(),
+                    Value::Map(BTreeMap::from([
+                        (
+                            "wasm".to_string(),
+                            Value::Bytes(wat::parse_str(&wat).unwrap()),
+                        ),
+                        (
+                            "reason".to_string(),
+                            reason.map_or(Value::Null, Value::from),
+                        ),
+                    ])),
+                )
+            })
+            .collect(),
+    )
 }
 
 /// The run both hosts checkpoint: seed 7, block `held/c`, counting toward
@@ -289,6 +672,9 @@ async fn regenerate_checkpoint_fixtures() {
     let mut text = encode(&export_counter().await);
     text.push(b'\n');
     publish("checkpoint-recorded.json", &text);
+    let mut cases = encode(&cases_value());
+    cases.push(b'\n');
+    publish("checkpointable-cases.json", &cases);
 }
 
 /// The committed guest binaries are their sources'.
@@ -300,6 +686,53 @@ fn the_checkpoint_guest_binaries_are_current() {
             wat::parse_str(&wat).unwrap(),
             "{name}: regenerate the checkpoint fixtures (see tests/checkpoints_cross_host.rs)"
         );
+    }
+    let mut cases = encode(&cases_value());
+    cases.push(b'\n');
+    assert_eq!(
+        std::fs::read(fixtures_dir().join("checkpointable-cases.json")).unwrap(),
+        cases,
+        "regenerate the checkpoint fixtures (see tests/checkpoints_cross_host.rs)"
+    );
+}
+
+/// Each checkpointability case, spawned here, reads the reason the
+/// fixture gives it (the browser's `wasm-module.ts` is held to the same
+/// reasons by `test/checkpoints.test.ts`). A module the binding cannot
+/// load at all (no exported memory) is refused at the spawn.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_checkpointability_cases_read_their_reasons() {
+    for (name, wat, reason) in cases() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("c.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
+        let runtime = Runtime::new(RuntimeConfig::new(tokio::runtime::Handle::current()));
+        let mut mgmt = runtime.management_store(dir.path());
+        let def = json(r#"{"assembly": "held", "blocks": {"c": "c.wasm"}, "public": "c"}"#);
+        let spawned = tokio::time::timeout(
+            Duration::from_secs(20),
+            mgmt.write_detached(&Path::parse("instances").unwrap(), Record::parsed(def)),
+        )
+        .await
+        .unwrap();
+        let inst = match spawned {
+            Ok(inst) => inst,
+            Err(error) => {
+                assert_eq!(name, "unexported-memory", "{name}: {error}");
+                continue;
+            }
+        };
+        let turn = get(
+            &mut mgmt,
+            &format!("{inst}/blocks/{}/turn", PathComponent::encode("held/c")),
+        )
+        .await
+        .unwrap();
+        let got = match turn.get(&Path::parse("reason").unwrap()) {
+            Some(Value::String(reason)) => Some(reason.clone()),
+            _ => None,
+        };
+        assert_eq!(got.as_deref(), reason, "{name}");
+        put(&mut mgmt, &inst.to_string(), Value::Null).await;
     }
 }
 
