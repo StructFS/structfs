@@ -126,14 +126,23 @@ struct Fw {
     child: Child,
     stdout: Arc<Mutex<Vec<u8>>>,
     stderr: Arc<Mutex<Vec<u8>>>,
+    /// Set once `fw`'s stderr is read to its end: everything it said is
+    /// in `stderr`.
+    stderr_closed: Arc<AtomicBool>,
     /// While set, nobody reads `fw`'s stdout: its output backs up.
     stdout_paused: Arc<AtomicBool>,
 }
 
-fn collect(mut source: impl Read + Send + 'static, paused: Arc<AtomicBool>) -> Arc<Mutex<Vec<u8>>> {
+/// Read `source` into the returned buffer until its end, then set `ended`.
+fn collect(
+    mut source: impl Read + Send + 'static,
+    paused: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
+) -> Arc<Mutex<Vec<u8>>> {
     let into = Arc::new(Mutex::new(Vec::new()));
     let sink = into.clone();
     std::thread::spawn(move || {
+        let _ended = SetOnDrop(ended);
         let mut buf = [0u8; 4096];
         loop {
             while paused.load(Ordering::SeqCst) {
@@ -149,6 +158,15 @@ fn collect(mut source: impl Read + Send + 'static, paused: Arc<AtomicBool>) -> A
         }
     });
     into
+}
+
+/// Sets its flag when dropped, however the reader ends.
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Fw {
@@ -182,20 +200,28 @@ impl Fw {
         }
         let mut child = command.spawn().expect("fw runs");
         let stdout_paused = Arc::new(AtomicBool::new(false));
-        let stdout = collect(child.stdout.take().unwrap(), stdout_paused.clone());
+        let stdout = collect(
+            child.stdout.take().unwrap(),
+            stdout_paused.clone(),
+            Arc::default(),
+        );
+        let stderr_ended = Arc::new(AtomicBool::new(false));
         let stderr = if stderr_closed {
             drop(child.stderr.take());
+            stderr_ended.store(true, Ordering::SeqCst);
             Arc::default()
         } else {
             collect(
                 child.stderr.take().unwrap(),
                 Arc::new(AtomicBool::new(false)),
+                stderr_ended.clone(),
             )
         };
         let fw = Fw {
             child,
             stdout,
             stderr,
+            stderr_closed: stderr_ended,
             stdout_paused,
         };
         fw.until("the block to wait", |fw| fw.says_out("waiting"));
@@ -230,10 +256,15 @@ impl Fw {
         );
     }
 
+    /// `fw`'s exit status, once it has exited and everything it wrote to
+    /// stderr has been read (the reader can lag behind the exit).
     fn exits(&mut self) -> ExitStatus {
         let deadline = Instant::now() + PATIENCE;
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
+                self.until("fw's stderr to be read to its end", |fw| {
+                    fw.stderr_closed.load(Ordering::SeqCst)
+                });
                 return status;
             }
             assert!(
@@ -275,6 +306,26 @@ fn a_signal_requests_a_graceful_stop_and_the_exit_code_propagates() {
         );
         assert!(fw.stderr().contains("stopping"), "{}", fw.stderr());
     }
+}
+
+/// `fw` says it is stopping before it exits, however late the signal
+/// thread's logger gets to the line: the run, ended by the stop the line
+/// reports, waits for it. (A run that ended first used to exit with the
+/// line unsaid, as on a loaded Linux runner.)
+#[test]
+fn the_stopping_line_is_said_before_fw_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    assembly(dir.path(), &cooperative(false));
+    let mut fw = Fw::spawn_with(
+        dir.path(),
+        &[],
+        &[("FW_TEST_DELAY_SIGNAL_LOG", "500")],
+        false,
+    );
+    fw.signal(libc::SIGTERM);
+    let status = fw.exits();
+    assert_eq!(status.code(), Some(7), "{status:?}: {}", fw.stderr());
+    assert!(fw.stderr().contains("SIGTERM: stopping"), "{}", fw.stderr());
 }
 
 /// A second (and third) signal does not escalate: the block's clean-up
@@ -535,15 +586,19 @@ fn an_inspection_stops_on_a_signal() {
     let stdout = collect(
         child.stdout.take().unwrap(),
         Arc::new(AtomicBool::new(false)),
+        Arc::default(),
     );
+    let stderr_closed = Arc::new(AtomicBool::new(false));
     let stderr = collect(
         child.stderr.take().unwrap(),
         Arc::new(AtomicBool::new(false)),
+        stderr_closed.clone(),
     );
     let mut fw = Fw {
         child,
         stdout,
         stderr,
+        stderr_closed,
         stdout_paused: Arc::new(AtomicBool::new(false)),
     };
     // The read is under way (the fork restored, its observation turn spun).

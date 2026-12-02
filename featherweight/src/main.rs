@@ -290,6 +290,7 @@ struct Modes {
 /// ended dies of it ([`die_of`]), however it got here.
 fn exit(code: i32) -> ! {
     flush_output();
+    drain_signal_log(SIGNAL_LOG_AT_EXIT);
     featherweight_runtime::restore_host_terminal();
     if let Some(signal) = quit_received() {
         die_of(signal);
@@ -302,9 +303,15 @@ fn exit(code: i32) -> ! {
 /// `make` or a supervisor sees the process killed by it.
 fn exit_of_signal(signal: i32) -> ! {
     flush_output();
+    drain_signal_log(SIGNAL_LOG_AT_EXIT);
     featherweight_runtime::restore_host_terminal();
     die_of(signal);
 }
+
+/// How long [`exit`] waits for the signal thread's lines still unwritten
+/// (each waits at most a second for the blocks' output, already flushed
+/// by then).
+const SIGNAL_LOG_AT_EXIT: Duration = Duration::from_secs(3);
 
 /// How long the assembly has to shut down once its public block ended by
 /// itself.
@@ -395,6 +402,10 @@ enum StopStep {
 #[cfg(unix)]
 fn begin_stop(signal: i32) -> StopStep {
     let mut control = stop_control();
+    if control.stopping.is_some() || control.armed.is_some() {
+        // Counted before the run can learn of the stop and exit.
+        *signal_log_pending() += 1;
+    }
     if let Some(stopping) = control.stopping {
         let left = match stopping.deadline {
             Some(deadline) => format!(
@@ -429,19 +440,57 @@ fn begin_stop(signal: i32) -> StopStep {
     StopStep::Began(line)
 }
 
+/// The signal thread's log lines not yet written. A line is counted before
+/// the stop it reports is published to the run, so a run that ends because
+/// of it finds it counted, and [`exit`] waits for it ([`drain_signal_log`]).
+static SIGNAL_LOG_PENDING: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+static SIGNAL_LOG_DRAINED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn signal_log_pending() -> std::sync::MutexGuard<'static, usize> {
+    SIGNAL_LOG_PENDING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A signal log line written (or lost): one fewer to wait for.
+#[cfg(unix)]
+fn signal_line_done() {
+    let mut pending = signal_log_pending();
+    *pending = pending.saturating_sub(1);
+    SIGNAL_LOG_DRAINED.notify_all();
+}
+
+/// Wait (at most `timeout`) for the signal log lines still to be written,
+/// so `fw` never exits with its "stopping" line unsaid.
+fn drain_signal_log(timeout: Duration) {
+    let pending = signal_log_pending();
+    let _ = SIGNAL_LOG_DRAINED.wait_timeout_while(pending, timeout, |pending| *pending > 0);
+}
+
 /// The signal thread's log lines: written by a thread of their own after
 /// the blocks' output so far (waiting at most a second), not in the
 /// middle of it — so the signal thread never waits on output, and a
-/// SIGQUIT is served at once.
+/// SIGQUIT is served at once. Each line was counted when its signal was
+/// handled ([`begin_stop`]) and is marked done once written.
 #[cfg(unix)]
 fn signal_logger() -> std::sync::mpsc::Sender<String> {
     let (sender, lines) = std::sync::mpsc::channel::<String>();
+    // Test hook (`tests/signals.rs`): delay each line by this many
+    // milliseconds, as a busy host might.
+    let delay = std::env::var("FW_TEST_DELAY_SIGNAL_LOG")
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map(Duration::from_millis);
     let _ = std::thread::Builder::new()
         .name("fw-signal-log".into())
         .spawn(move || {
             for line in lines {
+                if let Some(delay) = delay {
+                    std::thread::sleep(delay);
+                }
                 featherweight_runtime::console::flush_host_output(Duration::from_secs(1));
                 log(line);
+                signal_line_done();
             }
         });
     sender
@@ -563,7 +612,13 @@ fn exit_on_signals() {
                         StopStep::Repeated(line) => line,
                     }
                 })
-                .map(|line| logger.send(line));
+                .map(|line| {
+                    // No logger thread: say it here, and count it done.
+                    if let Err(unsent) = logger.send(line) {
+                        log(unsent.0);
+                        signal_line_done();
+                    }
+                });
             }
         });
 }
