@@ -1137,9 +1137,10 @@ mod tests {
         }
     }
 
-    /// A crash mid-export can leave an item torn under its real name: an
-    /// import refuses it by its hash, and the next export writes it again
-    /// (through a synced temporary file), after which it imports.
+    /// A crash mid-export can leave an item torn under its real name —
+    /// short, or full length with a stale block — an import refuses it
+    /// (by its size, or only by its hash), and the next export writes it
+    /// again (through a synced temporary file), after which it imports.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_torn_item_is_refused_then_written_again() {
         let work = tempfile::tempdir().unwrap();
@@ -1151,19 +1152,27 @@ mod tests {
         let (_again, mut again) = restored(work.path(), &dir).await.unwrap();
         let page = items.iter().find(|i| i.starts_with("pages/")).unwrap();
         let whole = std::fs::read(dir.join(page)).unwrap();
-        std::fs::write(dir.join(page), &whole[..1000]).unwrap();
+        // Short (the size was not committed), and full length with its
+        // last 4 KiB stale (the size was, a data block was not): only the
+        // hash catches the second.
+        let mut stale = whole.clone();
+        let end = stale.len();
+        stale[end - 4096..].fill(0xa5);
+        assert_ne!(stale, whole);
+        for torn in [whole[..1000].to_vec(), stale] {
+            std::fs::write(dir.join(page), &torn).unwrap();
+            let refused = import_fresh(work.path(), &dir).await.unwrap_err();
+            assert!(refused.contains(page.as_str()), "{refused}");
 
-        let refused = import_fresh(work.path(), &dir).await.unwrap_err();
-        assert!(refused.contains(page.as_str()), "{refused}");
-
-        let mut steps = Recorder::new();
-        export_with(&mut again, &dir, &held, &mut steps)
-            .await
-            .unwrap();
-        assert_eq!(std::fs::read(dir.join(page)).unwrap(), whole);
-        let log = steps.log();
-        assert!(!log.contains(&format!("keep {page}")), "{log:?}");
-        assert_eq!(import_fresh(work.path(), &dir).await.unwrap(), 0);
+            let mut steps = Recorder::new();
+            export_with(&mut again, &dir, &held, &mut steps)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(dir.join(page)).unwrap(), whole);
+            let log = steps.log();
+            assert!(!log.contains(&format!("keep {page}")), "{log:?}");
+            assert_eq!(import_fresh(work.path(), &dir).await.unwrap(), 0);
+        }
     }
 
     /// An import refuses an item whose bytes are not its name's — a
