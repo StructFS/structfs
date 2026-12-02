@@ -483,6 +483,75 @@ fn cases() -> Vec<(&'static str, String, Option<&'static str>)> {
             ),
         ),
         (
+            "decoded-typed-blocks",
+            r#"(data $d "x") (type $b (func (param i32) (result i32)))
+               (func (param $x i32) (result i32)
+                 (i32.const 1)
+                 (block (type $b) (i32.add (i32.const 2)))
+                 (if (result i32) (local.get $x)
+                   (then (i32.const 3))
+                   (else (i32.const 4)))
+                 (drop)
+                 (data.drop $d))"#,
+            MEMORY,
+            Some("it has a data.drop, whose dropped-segment state cannot be read"),
+        ),
+        (
+            "decoded-try-table",
+            r#"(data $d "x") (tag $e (param i32))
+               (func
+                 (block $h (result i32)
+                   (try_table (result i32) (catch $e $h)
+                     (throw $e (i32.const 1))))
+                 (drop)
+                 (block $all
+                   (try_table (catch_all $all) (nop)))
+                 (data.drop $d))"#,
+            MEMORY,
+            Some("it has a data.drop, whose dropped-segment state cannot be read"),
+        ),
+        (
+            "decoded-atomics",
+            r#"(data $d "x")
+               (func
+                 (drop (i32.atomic.load offset=4 (i32.const 0)))
+                 (i64.atomic.store (i32.const 8) (i64.const 1))
+                 (drop (i32.atomic.rmw.add (i32.const 0) (i32.const 1)))
+                 (drop (i32.atomic.rmw.cmpxchg (i32.const 0) (i32.const 1) (i32.const 2)))
+                 (atomic.fence)
+                 (data.drop $d))"#,
+            r#"(memory (export "memory") 1 1 shared)"#,
+            Some("it has a data.drop, whose dropped-segment state cannot be read"),
+        ),
+        (
+            "decoded-memory-index",
+            r#"(memory $m1 1)
+               (data $d "x")
+               (func
+                 (drop (i32.load $m1 offset=4 (i32.const 0)))
+                 (i32.store $m1 (i32.const 0) (i32.const 1))
+                 (data.drop $d))"#,
+            r#"(memory $m0 (export "memory") 1)"#,
+            Some("it has a data.drop, whose dropped-segment state cannot be read"),
+        ),
+        (
+            "start-return-call",
+            "(func $i (drop (call $read (i32.const 0) (i32.const 0) (i32.const 0)))) \
+             (func $s (return_call $i)) (start $s)",
+            MEMORY,
+            Some("its start function calls an import, which a restore would call again"),
+        ),
+        (
+            "start-call-ref",
+            "(type $v (func)) (func $f (type $v)) (elem declare func $f) \
+             (func $s (call_ref $v (ref.func $f))) (start $s)",
+            MEMORY,
+            Some(
+                "its start function makes an indirect call, which may reach an import a restore \
+                 would call again",
+            ),
+        ),
+        (
             "unexported-memory",
             "",
             "(memory 1)",
@@ -702,6 +771,7 @@ fn the_checkpoint_guest_binaries_are_current() {
 /// load at all (no exported memory) is refused at the spawn.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_checkpointability_cases_read_their_reasons() {
+    let mut unloadable = Vec::new();
     for (name, wat, reason) in cases() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("c.wasm"), wat::parse_str(&wat).unwrap()).unwrap();
@@ -717,7 +787,7 @@ async fn the_checkpointability_cases_read_their_reasons() {
         let inst = match spawned {
             Ok(inst) => inst,
             Err(error) => {
-                assert_eq!(name, "unexported-memory", "{name}: {error}");
+                unloadable.push(format!("{name}: {error}"));
                 continue;
             }
         };
@@ -734,7 +804,56 @@ async fn the_checkpointability_cases_read_their_reasons() {
         assert_eq!(got.as_deref(), reason, "{name}");
         put(&mut mgmt, &inst.to_string(), Value::Null).await;
     }
+    let names: Vec<&str> = unloadable
+        .iter()
+        .map(|line| line.split(':').next().unwrap_or(""))
+        .collect();
+    assert_eq!(names, UNLOADABLE, "{unloadable:#?}");
+    // Those the engine will not load are decoded here by the native
+    // runtime's own decoder (wasmparser, every proposal enabled), operator
+    // by operator, as `core_wasm/checkpointable.rs` walks code: each is
+    // valid, and the first refusing operator is the one its reason names.
+    for (name, wat, reason) in cases() {
+        if !UNLOADABLE.contains(&name) || name == "unexported-memory" {
+            continue;
+        }
+        let binary = wat::parse_str(&wat).unwrap();
+        wasmparser::Validator::new_with_features(wasmparser::WasmFeatures::all())
+            .validate_all(&binary)
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let mut first = None;
+        for payload in wasmparser::Parser::new(0).parse_all(&binary) {
+            if let wasmparser::Payload::CodeSectionEntry(body) = payload.unwrap() {
+                for op in body.get_operators_reader().unwrap() {
+                    let found = match op.unwrap() {
+                        wasmparser::Operator::DataDrop { .. } => Some("data.drop"),
+                        wasmparser::Operator::TableSet { .. }
+                        | wasmparser::Operator::TableGrow { .. }
+                        | wasmparser::Operator::ElemDrop { .. } => Some("changes a table"),
+                        _ => None,
+                    };
+                    if first.is_none() {
+                        first = found;
+                    }
+                }
+            }
+        }
+        let first = first.unwrap_or_else(|| panic!("{name}: no refusing operator"));
+        assert!(reason.is_some_and(|r| r.contains(first)), "{name}: {first}");
+    }
 }
+
+/// The cases this runtime's engine refuses to load at all, so their
+/// reasons are not read from a spawn: a module with no exported memory
+/// (the binding needs one), a second memory (past the engine's limit),
+/// and the exception-handling and threads proposals, which it does not
+/// enable.
+const UNLOADABLE: &[&str] = &[
+    "decoded-try-table",
+    "decoded-atomics",
+    "decoded-memory-index",
+    "unexported-memory",
+];
 
 /// The run's checkpoint here is the committed one, byte for byte.
 #[tokio::test(flavor = "multi_thread")]
