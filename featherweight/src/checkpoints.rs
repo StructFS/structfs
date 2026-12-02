@@ -790,7 +790,9 @@ async fn export_with(
                             file.display()
                         )
                     })?;
-                if there != value {
+                // Equal as Value v1 values: a captured value's Unsigned
+                // reads back from the file as Integer.
+                if !there.semantic_eq(&value) {
                     return Err(format!(
                         "{} holds another checkpoint than this run's {id}: nothing is \
                          overwritten (write to another directory)",
@@ -997,8 +999,10 @@ mod tests {
     /// item a checkpoint names is written (or, already there and
     /// verified, kept) before the one barrier, and the barrier comes
     /// before the checkpoint file is linked to its name. A second export
-    /// (a restore's, into the directory it read) keeps every item and
-    /// orders the same way.
+    /// (a restore's, into the directory it read) and a third (the
+    /// capturing store's again, whose values hold `Unsigned` where the
+    /// file reads back `Integer`) keep every item, find the checkpoint
+    /// file the same value, and order the same way.
     #[tokio::test(flavor = "multi_thread")]
     async fn items_are_durable_before_the_checkpoint_naming_them() {
         let work = tempfile::tempdir().unwrap();
@@ -1006,9 +1010,9 @@ mod tests {
         assert!(!items.is_empty());
         let dir = work.path().join("saved");
         let held = DirLock::take(&dir).unwrap();
-        for (round, verb) in [(0, "write"), (1, "keep")] {
+        for (round, verb) in [(0, "write"), (1, "keep"), (2, "keep")] {
             let mut steps = Recorder::default();
-            let (_runtime, mut from) = if round == 0 {
+            let (_runtime, mut from) = if round != 1 {
                 (None, mgmt.clone())
             } else {
                 let (runtime, again) = restored(work.path(), &dir).await.unwrap();

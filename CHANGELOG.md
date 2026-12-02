@@ -666,6 +666,14 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- **fw: re-exporting a captured checkpoint into its directory no longer
+  fails as "another checkpoint".** `featherweight::checkpoints::export`
+  compared a checkpoint file already under the id with the store's value
+  by Rust equality, and a captured value's `Unsigned` fields read back
+  from Value JSON as `Integer`; a second export of the same store, or a
+  retry after one that failed partway, refused the identical file. It now
+  compares by Value v1 equality (`Value::semantic_eq`).
+
 - **Breaking — featherweight-runtime: a `Seeded` idle waits in wall time
   for its time wakes, and clock advances ride on operation lines** (spec
   16, *Turns Under Determinism*, *Clock advances*). Under `Seeded` a
