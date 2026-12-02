@@ -366,9 +366,11 @@ marks changes that need caller edits or change observable behaviour.
   synced and published with a no-replace hard link, so a checkpoint file
   is never durable before every item it names; a crash or a killed
   export can leave an item torn under its name, which every reader
-  refuses by its hash. The next export, under DIR's lock, verifies every
-  item file there on a few threads, removes those that fail (named by a
-  checkpoint or not), and writes again the ones its checkpoints name. On a 1 GiB checkpoint on macOS (APFS), `fw
+  refuses by its hash. An export reads and verifies, on a few threads,
+  only the items its own checkpoints name (keeping intact ones, replacing
+  torn ones), never the directory's other items, so its cost follows
+  what it exports; a torn file nothing it exports names stays a harmless
+  orphan. On a 1 GiB checkpoint on macOS (APFS), `fw
   run --checkpoints` went from 137.8 s to 4.4 s (the export itself
   1.8 s); `featherweight/tests/checkpoint_cost.rs` measures it.
 

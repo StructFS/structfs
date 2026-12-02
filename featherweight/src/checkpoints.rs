@@ -50,13 +50,15 @@
 //!   - elsewhere: a full sync per item and of the directories.
 //!
 //!   A crash, or a killed export, can leave an item torn under its name,
-//!   which every reader refuses by its hash. The next export, holding the
-//!   lock, verifies every item file in DIR (in parallel) and removes those
-//!   that fail, whether or not a checkpoint names them, then writes again
-//!   the ones its checkpoints name; an item file it cannot read in place is
-//!   replaced through a synced temporary file, and the temporary files of
-//!   an export that was killed are removed too. A re-export into a DIR
-//!   therefore hashes everything DIR holds once.
+//!   which every reader refuses by its hash. An export reads and hashes
+//!   only the items its own checkpoints name (in parallel): one there
+//!   that verifies is kept, one that does not is replaced through a
+//!   synced temporary file. It reads no other checkpoint's items, so its
+//!   cost is what it exports, not what DIR holds; a torn file nothing it
+//!   exports names stays, a harmless orphan (an import of whatever names
+//!   it refuses it, and an export that names it replaces it). The
+//!   temporary files of an export that was killed are removed by the
+//!   next.
 //!
 //!   Where `syncfs` is weaker than an `fsync` per file, a crash can lose
 //!   a checkpoint just published: it is refused on restore (an item fails
@@ -590,46 +592,38 @@ fn sweep_temps(dir: &FsPath, _held: &DirLock) {
     }
 }
 
-/// Verify every item file under its final name in DIR's `collection`
-/// (`pages` or `blobs`), on a few threads, and remove those an export
-/// killed mid-write (or a crash) left torn: regular files, read within
-/// the collection's bound, whose bytes fail verification against their
-/// name. Anything else (another name, a symlink, a file it cannot read
-/// or past the bound) is left alone. Called holding the directory's
-/// lock ([`DirLock`]), so no writer is writing any of them. The item
-/// paths (`<collection>/<name>`) that verified.
-fn sweep_torn(
+/// Which of `items` (the store paths this export names) DIR already
+/// holds intact: each one there read and hashed against its name, on a
+/// few threads (`hashing`, when given, is told each item as it is
+/// hashed). Only these are read — never another checkpoint's items, so
+/// an export costs what it exports, not what DIR holds. A torn one is
+/// not among them: it is replaced as it is written. Torn files no
+/// checkpoint of this export names are left alone, harmless: whatever
+/// names one refuses it on import, and an export that names it
+/// replaces it.
+fn verified_there(
     dir: &FsPath,
-    collection_name: &str,
-    _held: &DirLock,
+    items: &[String],
+    hashing: Option<&(dyn Fn(&str) + Sync)>,
 ) -> std::collections::BTreeSet<String> {
     let verified = std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let Ok(Some(at)) = collection(dir, collection_name) else {
-        return verified.into_inner().unwrap_or_default();
-    };
-    let Ok(entries) = std::fs::read_dir(&at) else {
-        return verified.into_inner().unwrap_or_default();
-    };
-    let names: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| ManagementStore::item_name(name))
-        .collect();
-    let (max, _) = bound(collection_name);
-    let _ = in_parallel(&names, |name| {
-        let file = at.join(name);
-        let regular = std::fs::symlink_metadata(&file).is_ok_and(|meta| meta.is_file());
-        let Some(bytes) = regular.then(|| read_file(&file, max, false).ok()).flatten() else {
+    let _ = in_parallel(items, |item| {
+        let Ok(file) = item_file(dir, item) else {
             return Ok(());
         };
-        let item = format!("{collection_name}/{name}");
-        if VerifiedItem::new(&item, bytes).is_ok() {
+        let (collection_name, _) = item.split_once('/').unwrap_or_default();
+        let (max, exact) = bound(collection_name);
+        let Ok(bytes) = read_file(&file, max, exact) else {
+            return Ok(());
+        };
+        if let Some(hashing) = hashing {
+            hashing(item);
+        }
+        if VerifiedItem::new(item, bytes).is_ok() {
             verified
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(item);
-        } else {
-            let _ = std::fs::remove_file(&file);
+                .insert(item.clone());
         }
         Ok(())
     });
@@ -676,6 +670,10 @@ trait Steps {
     fn link(&mut self, from: &FsPath, to: &FsPath) -> std::io::Result<()>;
     /// The syscalls the sync steps issue.
     fn sys(&mut self) -> &mut dyn sync::Sys;
+    /// Told each item file as it is hashed (a test counts them).
+    fn hashing(&self) -> Option<&(dyn Fn(&str) + Sync)> {
+        None
+    }
 }
 
 /// The platform's [`Steps`], through `S`'s syscalls (the operating
@@ -765,13 +763,11 @@ async fn export_with(
             sweep_temps(&at, held);
         }
     }
-    // Every item there verified once (in parallel), torn ones removed:
-    // the ones this export names and finds here are kept.
-    let mut there = sweep_torn(dir, "pages", held);
-    there.extend(sweep_torn(dir, "blobs", held));
-    // First every item of every checkpoint, then the barrier, then the
-    // checkpoint files.
+    // First the checkpoints and the items they name; then every such
+    // item, written or (there and verified) kept; then the barrier; then
+    // the checkpoint files.
     let mut publish = Vec::new();
+    let mut named = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for id in listing.keys() {
         let Some(value) = read(mgmt, &format!("checkpoints/{id}")).await? else {
@@ -794,34 +790,34 @@ async fn export_with(
         }
         let items = ManagementStore::checkpoint_items(&value)
             .map_err(|e| format!("checkpoint {id}: {e}"))?;
-        for item in items {
-            if !seen.insert(item.clone()) {
-                continue;
-            }
-            let (name, file) = item.split_once('/').expect("an item path");
-            let at = ensure_collection(dir, name)?;
-            let target = at.join(file);
-            let shown = |e: std::io::Error| format!("{}: {e}", target.display());
-            if there.contains(&item) {
-                steps.keep_item(&target).map_err(shown)?;
-                continue;
-            }
-            let Some(Value::Bytes(bytes)) = read(mgmt, &item).await? else {
-                return Err(format!("{item} is missing from the store"));
-            };
-            match steps.write_item(&target, &bytes) {
-                Ok(()) => {}
-                // There, and damaged (it did not verify): written again.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    replace_item(&at, file, &bytes, steps.sys())?;
-                }
-                Err(e) => return Err(shown(e)),
-            }
-        }
+        named.extend(items.into_iter().filter(|item| seen.insert(item.clone())));
         publish.push((id, number, value));
     }
     if publish.is_empty() {
         return Ok(exported);
+    }
+    // Only the items named here are read and hashed (in parallel).
+    let there = verified_there(dir, &named, steps.hashing());
+    for item in named {
+        let (name, file) = item.split_once('/').expect("an item path");
+        let at = ensure_collection(dir, name)?;
+        let target = at.join(file);
+        let shown = |e: std::io::Error| format!("{}: {e}", target.display());
+        if there.contains(&item) {
+            steps.keep_item(&target).map_err(shown)?;
+            continue;
+        }
+        let Some(Value::Bytes(bytes)) = read(mgmt, &item).await? else {
+            return Err(format!("{item} is missing from the store"));
+        };
+        match steps.write_item(&target, &bytes) {
+            Ok(()) => {}
+            // There, and torn or damaged (it did not verify): replaced.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                replace_item(&at, file, &bytes, steps.sys())?;
+            }
+            Err(e) => return Err(shown(e)),
+        }
     }
     let mut dirs = vec![dir.to_path_buf()];
     for name in ["pages", "blobs"] {
@@ -1074,17 +1070,21 @@ mod tests {
     struct Recorder {
         disk: Disk<RecordedSys>,
         log: Log,
+        /// Notes `hash <item>` for each item file hashed.
+        hash: Box<dyn Fn(&str) + Sync>,
     }
 
     impl Recorder {
         fn new() -> Self {
             let log = Log::default();
+            let hashes = log.clone();
             Self {
                 disk: Disk {
                     sys: RecordedSys { log: log.clone() },
                     items: Vec::new(),
                 },
                 log,
+                hash: Box::new(move |item| hashes.lock().unwrap().push(format!("hash {item}"))),
             }
         }
 
@@ -1131,6 +1131,9 @@ mod tests {
         }
         fn sys(&mut self) -> &mut dyn sync::Sys {
             self.disk.sys()
+        }
+        fn hashing(&self) -> Option<&(dyn Fn(&str) + Sync)> {
+            Some(&*self.hash)
         }
     }
 
@@ -1297,17 +1300,19 @@ mod tests {
         import_fresh(work.path(), &dir).await.unwrap();
     }
 
-    /// An export killed mid-write leaves item files torn under their final
-    /// names, which no checkpoint names: the next export's sweep removes
-    /// exactly those that fail verification (short, or full length with
-    /// other bytes), keeps those that verify (and reports them), and
-    /// leaves other names, symlinks and oversized files alone.
-    #[test]
-    fn torn_items_under_their_names_are_swept() {
-        let dir = tempfile::tempdir().unwrap();
-        let held = DirLock::take(dir.path()).unwrap();
-        let pages = dir.path().join("pages");
-        std::fs::create_dir(&pages).unwrap();
+    /// An export reads and hashes only the items its checkpoints name:
+    /// into a DIR holding another checkpoint's items (and torn files no
+    /// checkpoint of it names), it hashes none of them and leaves them as
+    /// they are — torn orphans included, which whatever names them
+    /// refuses. Into a DIR holding its own items, it hashes exactly those.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_export_hashes_only_the_items_it_names() {
+        let work = tempfile::tempdir().unwrap();
+        let (_runtime, mgmt, items) = saved(work.path()).await;
+        let dir = work.path().join("saved");
+        let held = DirLock::take(&dir).unwrap();
+        let pages = dir.join("pages");
+        std::fs::create_dir_all(&pages).unwrap();
         let page = |byte: u8| {
             let mut page = vec![0u8; ManagementStore::PAGE_SIZE as usize];
             page[7] = byte;
@@ -1320,29 +1325,47 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        let (good, short, stale) = (page(1), page(2), page(3));
-        std::fs::write(pages.join(name(&good)), &good).unwrap();
-        std::fs::write(pages.join(name(&short)), &short[..1000]).unwrap();
-        std::fs::write(pages.join(name(&stale)), page(4)).unwrap();
-        let oversized = name(&page(5));
-        std::fs::write(pages.join(&oversized), vec![1u8; 70_000]).unwrap();
-        std::fs::write(pages.join("notes.txt"), b"x").unwrap();
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(pages.join("notes.txt"), pages.join(name(&page(6)))).unwrap();
+        // Another checkpoint's intact pages, and two torn orphans.
+        let (other, short, stale) = (page(1), page(2), page(3));
+        let others = [
+            (name(&other), other.clone()),
+            (name(&page(4)), page(4)),
+            (name(&short), short[..1000].to_vec()),
+            (name(&stale), page(5)),
+        ];
+        for (file, bytes) in &others {
+            std::fs::write(pages.join(file), bytes).unwrap();
+        }
+        let hashed = |log: &[String]| {
+            let mut hashed: Vec<String> = log
+                .iter()
+                .filter_map(|s| s.strip_prefix("hash ").map(str::to_string))
+                .collect();
+            hashed.sort();
+            hashed
+        };
 
-        let verified = sweep_torn(dir.path(), "pages", &held);
-        assert_eq!(
-            verified.into_iter().collect::<Vec<_>>(),
-            [format!("pages/{}", name(&good))]
-        );
-        assert!(pages.join(name(&good)).exists());
-        assert!(!pages.join(name(&short)).exists());
-        assert!(!pages.join(name(&stale)).exists());
-        assert!(pages.join(&oversized).exists());
-        assert!(pages.join("notes.txt").exists());
-        #[cfg(unix)]
-        assert!(pages.join(name(&page(6))).symlink_metadata().is_ok());
-        assert!(sweep_torn(dir.path(), "blobs", &held).is_empty());
+        // None of this export's items is there yet: nothing is hashed.
+        let mut steps = Recorder::new();
+        export_with(&mut mgmt.clone(), &dir, &held, &mut steps)
+            .await
+            .unwrap();
+        assert_eq!(hashed(&steps.log()), Vec::<String>::new());
+        for (file, bytes) in &others {
+            assert_eq!(&std::fs::read(pages.join(file)).unwrap(), bytes, "{file}");
+        }
+
+        // Its own items there: exactly those are hashed (and kept).
+        let mut steps = Recorder::new();
+        export_with(&mut mgmt.clone(), &dir, &held, &mut steps)
+            .await
+            .unwrap();
+        let mut expected = items.clone();
+        expected.sort();
+        assert_eq!(hashed(&steps.log()), expected);
+        for (file, bytes) in &others {
+            assert_eq!(&std::fs::read(pages.join(file)).unwrap(), bytes, "{file}");
+        }
     }
 
     /// Once one item fails, the other threads stop before their next one

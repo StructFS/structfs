@@ -121,9 +121,11 @@ FUSE before Linux 5.14, kernels before 5.8, or with `DIR/pages` or
 `DIR/blobs` on another filesystem, `syncfs` can miss an item: a crash
 then loses the checkpoint — its restore is refused — but never restores
 it wrong.) A crash or a killed export can leave an item file torn under
-its name: every reader refuses it by its hash, and the next export into
-DIR verifies every item file there (in parallel), removes those that
-fail, and writes again the ones its checkpoints name. Temporary files a
+its name: every reader refuses it by its hash, and an export reads and
+verifies (in parallel) only the items its own checkpoints name, keeping
+those intact and replacing torn ones; it reads none of the directory's
+other items, and a torn file nothing it exports names stays a harmless
+orphan. Temporary files a
 killed export left are removed. A restore reads and verifies the items on
 a few threads, hashing each once. `fw restore DIR ID [--accept MOUNT]`
 restores checkpoint `ID` in a fresh process from nothing but that
