@@ -524,9 +524,18 @@ test("13. a seek to a unit lands exactly", async () => {
     let counted = 0;
     let last: bigint | undefined;
     let held: [bigint | undefined, number] | undefined;
+    let live = false;
     const block = await prepareBlock(
       await counter(),
-      { replay: native, args: ARGS, determinism: DETERMINISM, seekStamp: { stamp, pause: true } },
+      {
+        replay: native,
+        args: ARGS,
+        determinism: DETERMINISM,
+        seekStamp: { stamp, pause: true },
+        onLive: () => {
+          live = true;
+        },
+      },
       {
         drive: {
           meter: (count, at) => {
@@ -541,10 +550,23 @@ test("13. a seek to a unit lands exactly", async () => {
     );
     assert.equal(block.run(), 0, `stamp ${stamp}`);
     assert.deepEqual(held, [stamp, turns], `stamp ${stamp}`);
-    // Released, it handed off and ran on live to the recorded end.
-    assert.equal(last, 12000n);
-    assert.ok(block.built.replaying?.handedOff());
+    // Outside an instance only its shutdown releases the landing, and that
+    // releases nothing into a turn: the Block ended there, never handed
+    // off (spec 16, *Driving*, *Shutdown*).
+    assert.equal(last, stamp === 0n ? undefined : stamp, `stamp ${stamp}`);
+    assert.equal(live, false, `stamp ${stamp}`);
   }
+  // A seek that does not pause hands off at its landing and runs on live
+  // to the recorded end.
+  let last: bigint | undefined;
+  const ran = await prepareBlock(
+    await counter(),
+    { replay: native, args: ARGS, determinism: DETERMINISM, seekStamp: { stamp: 5001n } },
+    { drive: { meter: (_, at) => (last = at) } },
+  );
+  assert.equal(ran.run(), 0);
+  assert.equal(last, 12000n);
+  assert.ok(ran.built.replaying?.handedOff());
   const block = await prepareBlock(await counter(), {
     replay: native,
     args: ARGS,
@@ -874,24 +896,26 @@ test("a resident seek ending at an idle boundary wakes on its re-armed wake set"
   assert.equal(finished, 0);
 });
 
-// === Stops released by a shutdown ===
+// === Stops ended by a shutdown ===
 
 const stopper = (): Promise<Buffer> => fixture("turn-stopper.wasm");
 
-test("a released stop sees its shutdown requested (batch)", async () => {
+/// As featherweight-runtime's `a_stopped_block_shut_down_ends_at_its_gate`
+/// (`tests/turns_cross_host.rs`): a stopped Block outside an instance is
+/// held by its stop until its shutdown, which runs nothing more — it ends
+/// at its gate, one turn run, the one that stopped.
+test("a stopped block shut down ends at its gate (batch)", async () => {
   const block = await prepareBlock(await stopper(), {});
   let turns = 0;
   const run = await prepareBlock(await stopper(), {}, {
     drive: {
       meter: (count) => {
         turns = count;
-        if (count > 100) throw new Error("the stopper never saw its shutdown");
       },
     },
   });
   assert.equal(run.run(), 0);
-  // Stopped once, then finished on the turn after the release.
-  assert.equal(turns, 2);
+  assert.equal(turns, 1);
   assert.equal(block.built.iso.read("iso/shutdown/requested"), false);
 });
 
@@ -904,7 +928,7 @@ test("a turn-driven block reads a worker's shutdown requested before its mailbox
   assert.deepEqual(iso.read("iso/shutdown"), { requested: true });
 });
 
-test("a resident stopped block is released by its shutdown, and finishes", async (t) => {
+test("a resident stopped block shut down ends at its gate", async (t) => {
   const host = await WorkerHost.start({
     createWorker: () => {
       const worker = new Worker(new URL("../worker.ts", import.meta.url));
@@ -925,7 +949,8 @@ test("a resident stopped block is released by its shutdown, and finishes", async
   const results = fromJsonl(host.transcript() ?? "")
     .filter((line) => op(line) === "turned")
     .map((line) => (line as unknown as Record<string, unknown>)["result"]);
-  assert.deepEqual(results, [3, 2]);
+  // The turn that stopped, and none after the shutdown.
+  assert.deepEqual(results, [3]);
 });
 
 // === Split invariance, broken ===

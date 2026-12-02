@@ -2000,13 +2000,12 @@ Node checks it needs:
 - the transcript lines above in `transcript.ts`;
 - the held-shutdown rule (*Driving*, *Shutdown*) everywhere. Its
   instances (`instance.ts`) follow it: shut down held, they end where
-  they stand. Its bare turn driver (`driveTurns` in `turns.ts`, a Block
-  run without an instance) is a **known divergence**: shut down, it
-  still releases a stopped Block's stop hold into a turn, where the
-  reference runtime ends the Block at its gate
+  they stand. So does its bare turn driver (`driveTurns` in `turns.ts`,
+  a Block run without an instance): a stopped Block, or one held at a
+  pausing seek's landing, waits there for its shutdown and then ends at
+  its gate with no further turn, as the reference runtime's does
   (`a_stopped_block_shut_down_ends_at_its_gate` in
-  `featherweight/runtime/tests/turns_cross_host.rs`). The browser's next
-  stage fixes it.
+  `featherweight/runtime/tests/turns_cross_host.rs`).
 
 This is zaqaru's ask 7. Acceptance is staged for it (below).
 

@@ -407,6 +407,15 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+- browser host: **Breaking** a stopped Block shut down outside an
+  instance ends at its gate. `driveTurns` (a worker's or batch run's
+  turn-driven Block) released a stop hold, and a pausing seek's landing,
+  into one more turn when the Block was shut down; now it waits there for
+  the shutdown and ends the Block where it stands, `Stopped`, code 0,
+  with no further turn and no hand-off, as the reference runtime does
+  (spec 16, *Driving*, *Shutdown*; `a_stopped_block_shut_down_ends_at_its_gate`).
+  Spec 16 no longer lists it as a known divergence.
+
 #### fw: exporting checkpoints flushes the drive once, not twice per page
 
 - **A checkpoint directory's pages and blobs are made durable by one

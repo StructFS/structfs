@@ -131,8 +131,8 @@ async fn record_counter(quiet: bool) -> String {
 
 /// A turn-driven guest whose first turn returns `3` (stopped) and every
 /// later one returns `2` (finished) once `iso/shutdown/requested` reads
-/// `true`, `3` again otherwise: only a shutdown releases its stop hold
-/// (spec 16, stage 1), and the turn after the release sees it requested.
+/// `true`, `3` again otherwise. Shut down while stopped, it gets no later
+/// turn on either host: it ends at its gate.
 const STOPPER: &str = r#";; turn-stopper: a turn-driven guest that stops, and finishes once its
 ;; shutdown is requested (featherweight-runtime tests/turns_cross_host.rs).
 (module
@@ -198,8 +198,9 @@ fn the_turn_fixture_binaries_are_current() {
 
 /// The stopper stops, and its shutdown ends it where it stands: its stop
 /// hold holds its instance, and a held instance shut down runs no turn
-/// (spec 16, *Holds*). (The browser host, a later stage, still releases
-/// the stop into a turn that sees the shutdown.)
+/// (spec 16, *Holds*). The browser host's `driveTurns` ends it the same
+/// way (`test/turns.test.ts`, "a stopped block shut down ends at its
+/// gate").
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stopped_block_shut_down_ends_at_its_gate() {
     let dir = tempfile::tempdir().unwrap();

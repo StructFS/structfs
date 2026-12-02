@@ -507,9 +507,12 @@ block.built.recording?.jsonl();           // turn lines, stamps, compat record
   after it (result and `turn_stamp`); `0` continues with `woke`
   `{"reason":"budget"}`, `1` waits on the wake set, `2` ends the run, `3`
   takes the stop hold. Outside an instance (below), a stop hold and a
-  pausing seek's landing are released by the Block's shutdown (the
-  `release` hook; a worker parks until `shutdown()`). `TurnDriver` is the
-  same loop one turn at a time, for a caller that waits between turns.
+  pausing seek's landing hold the Block until its shutdown (the `release`
+  hook; a worker parks until `shutdown()`, a batch run shuts down at
+  once), which runs nothing more: the Block ends at its gate, `Stopped`,
+  code 0, with no further turn and never handed off — as natively a held
+  instance shut down ends where it stands. `TurnDriver` is the same loop
+  one turn at a time, for a caller that waits between turns.
 - **A turn never waits**: `iso/server/requests` (Null once shutdown is
   requested), `iso/stdio/stdin` (always, without a console),
   `iso/time/after/{ms}` (seeded: the virtual clock advances and it
@@ -555,11 +558,9 @@ block.built.recording?.jsonl();           // turn lines, stamps, compat record
   fast-forward.
 - **Shutdown**: a turn-driven Block reads `iso/shutdown/requested` true
   once its shutdown is asked for — the worker's shutdown word (set by
-  `WorkerHost.shutdown()`, before the mailbox's Null is taken),
-  `IsoStore.requestShutdown()`, or in a batch run the release of a hold
-  (only a shutdown releases one, and a batch run has no one to ask). A
-  run-driven Block still reads `false` here, as the parity fixtures pin;
-  natively it reads the real flag.
+  `WorkerHost.shutdown()`, before the mailbox's Null is taken), or
+  `IsoStore.requestShutdown()`. A run-driven Block still reads `false`
+  here, as the parity fixtures pin; natively it reads the real flag.
 - **The batch rule**: in a batch run an idle Block with nothing left to
   wait for (no deadline, timer or timed watch) is told its shutdown is
   requested, as a drained mailbox ends a run-driven Block — even with
@@ -584,8 +585,9 @@ console nobody types into (`turns-waited-recorded.jsonl`: each idle phase
 waits out its deadline, recorded as `advance_ns`). Here each replays, is
 recorded byte-identically, and this host's recordings
 (`turns-js-recorded.jsonl`, `turns-waited-js-recorded.jsonl`) replay
-natively. `turn-stopper.wat` (a guest that stops and finishes once its
-shutdown is requested) is published with them.
+natively. `turn-stopper.wat` (a guest that stops, and would finish once
+its shutdown is requested) is published with them: shut down while
+stopped it ends at its gate after its one turn, on both hosts.
 
 ## Instances, holds and checkpoints
 
