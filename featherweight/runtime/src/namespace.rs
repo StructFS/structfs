@@ -855,7 +855,17 @@ impl Namespace {
             .transcript
             .as_ref()
             .map_or(0, BlockTranscript::pending_advance);
-        let iso = self.iso.capture(pending)?;
+        // Arms not armed yet are the Block's all the same: a held fork's,
+        // waiting for it to go live, and a seek's prefix, waiting for its
+        // handoff.
+        let waiting: Vec<&crate::iso::PrefixArms> = self
+            .restored
+            .as_ref()
+            .map(|restored| &restored.arms)
+            .into_iter()
+            .chain(self.prefix_arms.as_ref())
+            .collect();
+        let iso = self.iso.capture(pending, &waiting)?;
         let mut providers = std::collections::BTreeMap::new();
         for (prefix, resume) in self.wiring.resumable_mounts() {
             if let Some(state) = resume.export().await? {

@@ -756,6 +756,14 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: a checkpoint of a held fork that had not gone live
+  lost the timers, watches and unread events it was restored with (they
+  wait to be armed until it goes live, and the capture read only the
+  armed ones), and so did a pausing seek's capture at its landing. They
+  are now captured as armed, the waiting unread events first in mailbox
+  order, so a fork of that checkpoint behaves as the first fork did. A
+  restore also takes its restored timer and watch ids at once, so one
+  armed by a step before the fork goes live cannot reuse them.
 - **featherweight-guest: the binding's imports and exports exist only on
   wasm32.** Natively the SDK declared its `structfs` imports as plain
   `read` and `write`, which linked to the C library's (newer rustc rejects

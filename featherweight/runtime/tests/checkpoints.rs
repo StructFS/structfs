@@ -346,6 +346,31 @@ async fn release(mgmt: &mut ManagementStore, inst: u64) {
 /// set. Its mutable globals are exported, so it is checkpointable unless
 /// `extra` (more module fields) says otherwise.
 fn scripted(turns: &[(&[(&str, &str)], i32)], extra: &str) -> String {
+    let ops: Vec<Vec<Op>> = turns
+        .iter()
+        .map(|(writes, _)| writes.iter().map(|(p, d)| Op::Write(p, d)).collect())
+        .collect();
+    let turns: Vec<(&[Op], i32, bool)> = ops
+        .iter()
+        .zip(turns)
+        .map(|(ops, (_, result))| (ops.as_slice(), *result, false))
+        .collect();
+    scripted_ops(&turns, extra)
+}
+
+/// One operation of a [`scripted_ops`] turn.
+enum Op<'a> {
+    /// Write the JSON text to the path.
+    Write(&'a str, &'a str),
+    /// Read the path and append what it answered to `services/out`.
+    Echo(&'a str),
+}
+
+/// [`scripted`], with reads echoed to `services/out/append`. A turn whose
+/// third field is set first reads `iso/turn/woke`, and while that reads
+/// `{"reason":"budget"}` it returns `0` doing nothing else (the same turn
+/// comes next): it runs until something else (a restore) calls it.
+fn scripted_ops(turns: &[(&[Op], i32, bool)], extra: &str) -> String {
     let mut data = String::new();
     let mut next = 1024usize;
     let mut place = |text: &str| {
@@ -356,17 +381,40 @@ fn scripted(turns: &[(&[(&str, &str)], i32)], extra: &str) -> String {
         (offset, text.len())
     };
     let (mp, ml) = place(r#"{"turn":{"unit":"steps"}}"#);
+    let (out, outl) = place("services/out/append");
+    let (woke, wokel) = place("iso/turn/woke");
+    let budget = r#"{"reason":"budget"}"#.len();
     let mut code = String::new();
-    for (n, (writes, result)) in turns.iter().enumerate() {
+    for (n, (ops, result, spin)) in turns.iter().enumerate() {
         code.push_str(&format!(
             "    (if (i32.eq (global.get $n) (i32.const {n})) (then\n"
         ));
-        for (path, json) in *writes {
-            let (p, l) = place(path);
-            let (d, dl) = place(json);
+        if *spin {
             code.push_str(&format!(
-                "      (call $wr (i32.const {p}) (i32.const {l}) (i32.const {d}) (i32.const {dl}))\n"
+                "      (global.set $bump (i32.const 65536))
+      (drop (call $read (i32.const {woke}) (i32.const {wokel}) (i32.const 24)))
+      (if (i32.eq (i32.load (i32.const 28)) (i32.const {budget})) (then (return (i32.const 0))))\n"
             ));
+        }
+        for op in *ops {
+            match op {
+                Op::Write(path, json) => {
+                    let (p, l) = place(path);
+                    let (d, dl) = place(json);
+                    code.push_str(&format!(
+                        "      (call $wr (i32.const {p}) (i32.const {l}) (i32.const {d}) (i32.const {dl}))\n"
+                    ));
+                }
+                Op::Echo(path) => {
+                    let (p, l) = place(path);
+                    code.push_str(&format!(
+                        "      (global.set $bump (i32.const 65536))
+      (if (i32.eqz (call $read (i32.const {p}) (i32.const {l}) (i32.const 24)))
+        (then (drop (call $write (i32.const {out}) (i32.const {outl})
+          (i32.load (i32.const 24)) (i32.load (i32.const 28)) (i32.const 40)))))\n"
+                    ));
+                }
+            }
         }
         code.push_str(&format!(
             "      (global.set $n (i32.const {}))\n      (return (i32.const {result}))))\n",
@@ -1741,6 +1789,149 @@ async fn a_held_restore_until_reconciles_nothing_until_released() {
         Some(Value::from("reset"))
     );
     release(&mut mgmt, fork).await;
+}
+
+/// Each Block's `services/out` log, by transcript key: what its
+/// [`Op::Echo`]s read.
+type Outs = Arc<Mutex<HashMap<String, HostStore>>>;
+
+/// An instanced `out` import: a log of its own for each Block.
+fn out_import(outs: &Outs) -> HostStore {
+    let outs = outs.clone();
+    featherweight_runtime::instanced_host_store(move |_, key| {
+        let log = host_store(LogStore::open(MemoryAppendBacking::new()).unwrap());
+        outs.lock().unwrap().insert(key.to_string(), log.clone());
+        Ok(log)
+    })
+}
+
+/// Block `key`'s `out` log once it holds at least `n` entries.
+async fn echoed(outs: &Outs, key: &str, n: usize) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let log = outs.lock().unwrap().get(key).cloned();
+        if let Some(log) = log {
+            let lines = read_log(&log).await.unwrap();
+            if lines.len() >= n {
+                return lines;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{key} never echoed {n}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The tags of the events a `pending` read answered, in order.
+fn tags(pending: &Value) -> Vec<Value> {
+    match pending {
+        Value::Array(events) => events.iter().filter_map(|e| field(e, "tag")).collect(),
+        other => panic!("not a pending listing: {other:?}"),
+    }
+}
+
+/// Spec 16, *What a checkpoint holds*: a held fork that has not gone live
+/// still holds the timers, watches and unread events it was restored
+/// with, and a checkpoint of it holds them as its checkpoint did, the
+/// unread events in mailbox order. Released, a fork of that second
+/// checkpoint gets exactly what releasing the first fork gets: the same
+/// `woke`, and the same events in the same order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_fork_is_captured_with_the_arms_it_waits_to_arm() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let outs: Outs = Arc::default();
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_imports(HashMap::from([("out".to_string(), out_import(&outs))]));
+    // Two short timers fire while the Block runs on without reading its
+    // mailbox (they stay unread); a long timer and a watch stay armed.
+    let wat = scripted_ops(
+        &[
+            (
+                &[
+                    Op::Write("iso/timers", r#"{"ms":1,"tag":"s1"}"#),
+                    Op::Write("iso/timers", r#"{"ms":5,"tag":"s2"}"#),
+                    Op::Write("iso/timers", r#"{"ms":600000,"tag":"long"}"#),
+                    Op::Write(
+                        "iso/watches",
+                        r#"{"path":"iso/time/after/600000","tag":"w"}"#,
+                    ),
+                ],
+                0,
+                false,
+            ),
+            (
+                &[
+                    Op::Echo("iso/turn/woke"),
+                    Op::Echo("iso/server/requests/pending"),
+                ],
+                1,
+                true,
+            ),
+        ],
+        "",
+    );
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &wat, &[], none())],
+        &["c:/services/out -> $out"],
+        &["out"],
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let first = checkpoint(&mut mgmt, inst).await.unwrap();
+    release(&mut mgmt, inst).await;
+    let arms = |entry: &Value| {
+        ["timers", "watches", "unread", "next_timer", "next_watch"]
+            .map(|key| field(entry, &format!("iso/{key}")))
+    };
+    let captured = arms(&entry(&mut mgmt, first, "held/c").await);
+    let unread = captured[2].clone().unwrap();
+    assert_eq!(
+        tags(&unread),
+        [Value::from("s1"), Value::from("s2")],
+        "{captured:?}"
+    );
+    assert!(
+        field(&captured[0].clone().unwrap(), "2").is_some(),
+        "{captured:?}"
+    );
+    assert!(
+        field(&captured[1].clone().unwrap(), "0").is_some(),
+        "{captured:?}"
+    );
+
+    let one = restore(&mut mgmt, first, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let one_key = only_block(&mut mgmt, one).await;
+    turn_when(&mut mgmt, one, &one_key, |_| true).await;
+    let second = checkpoint(&mut mgmt, one).await.unwrap();
+    assert_eq!(arms(&entry(&mut mgmt, second, &one_key).await), captured);
+    let two = restore(&mut mgmt, second, serde_json::json!({"start": "held"}))
+        .await
+        .unwrap();
+    let two_key = only_block(&mut mgmt, two).await;
+    for fork in [one, two] {
+        put(
+            &mut mgmt,
+            &format!("instances/outstanding/{fork}/paused"),
+            serde_json::json!(false),
+        )
+        .await
+        .unwrap();
+    }
+    let released = echoed(&outs, &one_key, 2).await;
+    assert_eq!(field(&released[0], "reason"), Some(Value::from("restore")));
+    assert_eq!(tags(&released[1]), [Value::from("s1"), Value::from("s2")]);
+    assert_eq!(echoed(&outs, &two_key, 2).await, released);
+    release(&mut mgmt, one).await;
+    release(&mut mgmt, two).await;
 }
 
 // === Clock advances ===

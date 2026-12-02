@@ -1211,7 +1211,15 @@ Per Block:
     every mode, before anything else reaches the mailbox, so a fork
     reads them as the original's continuation would. It reserves their
     room (and every restored timer's and watch's) when it is planned: an
-    event a limit refuses fails the restore with that error;
+    event a limit refuses fails the restore with that error, and it takes
+    the restored ids at once, so a timer or watch armed before the fork
+    goes live (in a step) is numbered past them;
+  - what the Block holds but has not armed yet counts as armed: a held
+    fork that has not gone live is captured with the timers, watches
+    (their spans as restored) and unread events it was restored with,
+    its restored unread events first in `unread`, as going live posts
+    them first; so is a pausing seek's prefix at its landing. A fork of
+    that capture, released, gets what releasing the first fork gets;
   - the terminal mode and the declared interface payload;
   - `clock`: `monotonic_ns`, the Block's `iso/time/monotonic` at the
     boundary;
@@ -2370,6 +2378,11 @@ browser-host counterpart under `featherweight/host/browser/test/` (stage
     a held fork at its `until` reconciles nothing until released.
     `a_restore_refuses_an_until_it_cannot_reach`: each refusal of
     *Restoring*'s `until` rules.
+31. `a_held_fork_is_captured_with_the_arms_it_waits_to_arm`: a
+    checkpoint of a held fork that has not gone live holds the timers,
+    watches and unread events it was restored with, and a fork of it,
+    released, gets the same `woke` and the same events in the same order
+    as the first fork.
 
 ## Open Questions
 

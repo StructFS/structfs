@@ -1602,6 +1602,30 @@ impl IsoSurface {
 }
 
 // === Checkpoints (spec 16) ===
+
+/// An unread timer or watch event as a checkpoint holds it (`{timer, tag}`
+/// or `{watch, path, tag, error?}`); `None` for any other event.
+fn unread_value(origin: EventOrigin, event: BlockEvent) -> Option<Value> {
+    match (origin, event) {
+        (EventOrigin::Timer(id), BlockEvent::Timer { tag }) => Some(Value::Map(BTreeMap::from([
+            ("timer".to_string(), Value::Unsigned(id)),
+            ("tag".to_string(), tag),
+        ]))),
+        (EventOrigin::Watch(id), BlockEvent::Ready { tag, path, error }) => {
+            let mut fired = BTreeMap::from([
+                ("watch".to_string(), Value::Unsigned(id)),
+                ("path".to_string(), Value::String(path.to_string())),
+                ("tag".to_string(), tag),
+            ]);
+            if let Some(error) = error {
+                fired.insert("error".to_string(), error);
+            }
+            Some(Value::Map(fired))
+        }
+        _ => None,
+    }
+}
+
 impl IsoSurface {
     /// The `/iso` state a checkpoint holds of this Block (spec 16, *What a
     /// checkpoint holds*), read at a boundary of a held instance without
@@ -1611,7 +1635,13 @@ impl IsoSurface {
     /// sources (`pending` ns of clock advance still on the Block's
     /// recording counted in). A live `iso/proc` child refuses the capture
     /// (`conflict`): it is outside the instance.
-    pub(crate) fn capture(&self, pending: u64) -> Result<Value, Error> {
+    ///
+    /// `waiting` are arms the Block holds but has not armed yet: a held
+    /// fork's, restored and waiting for it to go live, or a seek's prefix
+    /// waiting for its handoff. They are captured as if armed: their
+    /// timers with their spans, their watches, and their unread events
+    /// first in the mailbox, as going live posts them before anything else.
+    pub(crate) fn capture(&self, pending: u64, waiting: &[&PrefixArms]) -> Result<Value, Error> {
         if let Some(proc) = &self.proc {
             if let Some(id) = proc.handle_ids().first() {
                 return Err(Error::conflict(format!(
@@ -1682,48 +1712,65 @@ impl IsoSurface {
         // The timer and watch events delivered but not read, in mailbox
         // order (spec 16, *What a checkpoint holds*): a restore posts them
         // again, in that order, before anything else.
-        let unread: Vec<Value> = self
-            .cell
-            .unread_arms()
-            .into_iter()
-            .filter_map(|(origin, event)| match (origin, event) {
-                (EventOrigin::Timer(id), BlockEvent::Timer { tag }) => {
-                    Some(Value::Map(BTreeMap::from([
-                        ("timer".to_string(), Value::Unsigned(id)),
-                        ("tag".to_string(), tag),
-                    ])))
-                }
-                (EventOrigin::Watch(id), BlockEvent::Ready { tag, path, error }) => {
-                    let mut fired = BTreeMap::from([
-                        ("watch".to_string(), Value::Unsigned(id)),
-                        ("path".to_string(), Value::String(path.to_string())),
-                        ("tag".to_string(), tag),
-                    ]);
-                    if let Some(error) = error {
-                        fired.insert("error".to_string(), error);
-                    }
-                    Some(Value::Map(fired))
-                }
-                _ => None,
-            })
-            .collect();
-        let mode = match self.holding.load(Ordering::SeqCst) {
+        // Arms not armed yet come first: going live posts their unread
+        // events before anything else, and their ids were minted before
+        // any live one (a restore reserves its ids at once).
+        let mut timers = timers;
+        let mut watches = watches;
+        let mut unread: Vec<Value> = Vec::new();
+        let mut next_timer = self.next_timer.load(Ordering::SeqCst);
+        let mut next_watch = self.next_watch.load(Ordering::SeqCst);
+        let mut mode = match self.holding.load(Ordering::SeqCst) {
             true => TtyMode::Raw,
             false => TtyMode::Cooked,
         };
+        for arms in waiting {
+            for (id, (ms, tag)) in &arms.timers {
+                timers.insert(
+                    id.to_string(),
+                    Value::Map(BTreeMap::from([
+                        ("remaining_ms".to_string(), Value::Unsigned(*ms)),
+                        ("tag".to_string(), tag.clone()),
+                    ])),
+                );
+            }
+            for (id, (at, tag)) in &arms.watches {
+                let mut value = BTreeMap::from([
+                    ("path".to_string(), Value::String(at.to_string())),
+                    ("tag".to_string(), tag.clone()),
+                ]);
+                if let Some(due) = arms.due.get(id) {
+                    value.insert("due_ns".to_string(), Value::Integer(*due));
+                }
+                watches.insert(id.to_string(), Value::Map(value));
+            }
+            unread.extend(
+                arms.unread
+                    .iter()
+                    .filter_map(|(origin, event)| unread_value(*origin, event.clone())),
+            );
+            next_timer = next_timer.max(arms.next_timer);
+            next_watch = next_watch.max(arms.next_watch);
+            if let Some(waiting) = arms.console_mode {
+                mode = waiting;
+            }
+        }
+        // The timer and watch events delivered but not read, in mailbox
+        // order (spec 16, *What a checkpoint holds*): a restore posts them
+        // again, in that order, before anything else.
+        unread.extend(
+            self.cell
+                .unread_arms()
+                .into_iter()
+                .filter_map(|(origin, event)| unread_value(origin, event)),
+        );
         let monotonic = now.unwrap_or_else(|| self.cell.monotonic_nanos());
         Ok(Value::Map(BTreeMap::from([
             ("timers".to_string(), Value::Map(timers)),
             ("watches".to_string(), Value::Map(watches)),
             ("unread".to_string(), Value::Array(unread)),
-            (
-                "next_timer".to_string(),
-                Value::Unsigned(self.next_timer.load(Ordering::SeqCst)),
-            ),
-            (
-                "next_watch".to_string(),
-                Value::Unsigned(self.next_watch.load(Ordering::SeqCst)),
-            ),
+            ("next_timer".to_string(), Value::Unsigned(next_timer)),
+            ("next_watch".to_string(), Value::Unsigned(next_watch)),
             ("tty_mode".to_string(), Value::from(mode.as_str())),
             (
                 "interface".to_string(),
@@ -1830,6 +1877,10 @@ impl IsoSurface {
             .and_then(|mode| TtyMode::from_value(mode).ok())
             .filter(|mode| *mode == TtyMode::Raw);
         self.reserve_arms(&mut arms)?;
+        // Its ids are taken now: a timer or watch armed before it goes live
+        // (a step of a held fork) is numbered past the restored ones.
+        self.next_timer.fetch_max(arms.next_timer, Ordering::SeqCst);
+        self.next_watch.fetch_max(arms.next_watch, Ordering::SeqCst);
         Ok(arms)
     }
 
@@ -4557,7 +4608,7 @@ mod tests {
             cell.deliver_event_from(event, charge, Some(origin))
                 .unwrap();
         }
-        let captured = iso.capture(0).unwrap();
+        let captured = iso.capture(0, &[]).unwrap();
         let (fork, restored) = surface();
         let arms = restored.restore(&captured).unwrap();
         restored.rearm(arms);
@@ -4574,7 +4625,7 @@ mod tests {
         // (its mailbox drained) holds none, and one of the original all.
         let unread = captured.get(&path!("unread")).unwrap();
         assert_eq!(
-            restored.capture(0).unwrap().get(&path!("unread")),
+            restored.capture(0, &[]).unwrap().get(&path!("unread")),
             Some(&Value::Array(Vec::new()))
         );
         assert!(matches!(unread, Value::Array(list) if list.len() == 3));
