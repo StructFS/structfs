@@ -5,7 +5,7 @@
 // `/iso` is unwired (`permission_denied`, the native message).
 
 import { status, StoreError, type HostStore, type StoreValue } from "./structfs-host.ts";
-import type { MetaLens, Mount } from "./meta-lens.ts";
+import { isSink, type MetaLens, type Mount } from "./meta-lens.ts";
 import { WOULD_WAIT, type TriedRead } from "./net-store.ts";
 
 const NOT_BLOCKING = Symbol("not a blocking read in a turn");
@@ -87,6 +87,51 @@ export class Namespace implements HostStore {
     const { store, prefix, rest } = this.route(path);
     const wrote = store.write(rest, value);
     if (prefix === undefined) return wrote;
+    this.noteEffect(path, prefix, rest);
     return wrote === "" ? prefix : `${prefix}/${wrote}`;
+  }
+
+  /// The host mounts written through since the run began that are not
+  /// resumable (spec 16, *What a checkpoint holds*, `effects`): by prefix,
+  /// the paths written that may be sinks (judged by their descriptors when
+  /// a checkpoint is taken), or `null` once past a bound — an effect for
+  /// certain.
+  private readonly written = new Map<string, Set<string> | null>();
+
+  /// A write through `path` (beneath mount `prefix`, `rest` beneath it)
+  /// succeeded: a mount that is not resumable and that the write was no
+  /// sink write of is an effect a checkpoint lists. A refused write wrote
+  /// nothing.
+  private noteEffect(path: string, prefix: string, rest: string): void {
+    const mount = this.mounts.find((m) => m.prefix === prefix);
+    if (mount === undefined || mount.resumable === true || mount.sinkWrites?.(rest) === true) return;
+    const CANDIDATES = 64;
+    const paths = this.written.get(prefix);
+    if (paths === null) return;
+    if (paths === undefined) this.written.set(prefix, new Set([path]));
+    else if (paths.size < CANDIDATES || paths.has(path)) paths.add(path);
+    else this.written.set(prefix, null);
+  }
+
+  /// A restored Block's effects, as its checkpoint listed them.
+  restoreEffects(effects: readonly string[]): void {
+    for (const prefix of effects) this.written.set(prefix, null);
+  }
+
+  /// The mounts a checkpoint lists in `effects`: every mount written
+  /// through, but those whose every write went to a sink (a write-only
+  /// `observation` path, by its descriptor), in order.
+  effects(lens: MetaLens): string[] {
+    const out: string[] = [];
+    for (const [prefix, paths] of this.written) {
+      const effect =
+        paths === null ||
+        [...paths].some((at) => {
+          const described = lens.describe(at);
+          return !(described.kind === "found" && isSink(described.descriptor));
+        });
+      if (effect) out.push(prefix);
+    }
+    return out.sort();
   }
 }

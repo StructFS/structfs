@@ -1,0 +1,489 @@
+// Holds, clocks, the guest view, checkpointability and the archive's
+// edges (spec 16, *Holds*, *Checkpointable modules*, *The page and blob
+// stores*) in the browser host: the behaviours a held instance must keep
+// that test/checkpoints.test.ts does not reach — time standing still for
+// timers while held, a trapping step failing the Block, the mailbox's
+// order of unread events, the guest's own management writes, and the
+// module decoder held to the native runtime's reasons
+// (`checkpointable-cases.json`, from featherweight-runtime's
+// `tests/checkpoints_cross_host.rs`).
+
+import assert from "node:assert/strict";
+import { after, test } from "node:test";
+
+import { Archive, idOf, isZero, nameOf, PAGE_SIZE } from "../archive.ts";
+import { IsoStore } from "../iso-store.ts";
+import { nextTask, yieldKind, yieldVia } from "../instance.ts";
+import { BROWSER_QUOTA, ManagementStore } from "../manage.ts";
+import { MetaLens } from "../meta-lens.ts";
+import { encodeComponent } from "../namecode.ts";
+import { canonicalText, RawJson, status, StoreError, type StoreValue } from "../structfs-host.ts";
+import { fromJsonl, operations, type TranscriptEntry } from "../transcript.ts";
+import { Turns } from "../turns.ts";
+import { decodeValueJson } from "../value-json.ts";
+import { moduleShape } from "../wasm-module.ts";
+import {
+  blob,
+  blockAt,
+  checkpointOf,
+  closeAll,
+  opened,
+  definition,
+  fixture,
+  instanceOf,
+  QuietConsole,
+  statusIs,
+  turnWhen,
+} from "./checkpoint-export.ts";
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+const liveStore = (options: ConstructorParameters<typeof ManagementStore>[0] = {}): ManagementStore =>
+  opened(new ManagementStore({ console: () => new QuietConsole(), ...options }));
+
+after(closeAll);
+
+async function spawn(
+  mgmt: ManagementStore,
+  name: string,
+  args: string[] = [],
+  extra: Record<string, unknown> = {},
+): Promise<number> {
+  return instanceOf(await mgmt.write("instances", definition(await blob(mgmt, await fixture(name)), args, extra)));
+}
+
+async function refusal(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise;
+  } catch (error) {
+    return error;
+  }
+  assert.fail("expected a refusal");
+}
+
+const turns = async (mgmt: ManagementStore, inst: number, key = "held/c"): Promise<number> =>
+  ((await mgmt.read(blockAt(inst, key, "turn"))) as Record<string, number>)["turns"] as number;
+
+/// Each read of `path` in `key`'s recorded transcript, by its answer.
+function reads(mgmt: ManagementStore, key: string, path: string): unknown[] {
+  return [...operations(fromJsonl(mgmt.transcript(key) ?? ""))]
+    .map(({ entry }) => entry as TranscriptEntry)
+    .filter((entry) => entry.op === "read" && entry.path === path)
+    .map((entry) => {
+      const answer = entry.answer as Record<string, unknown> | string;
+      if (typeof answer === "string") return answer;
+      return "found" in answer ? (answer["found"] as { parsed: unknown }).parsed : answer;
+    });
+}
+
+const PENDING = "iso/server/requests/pending";
+
+// === S1, M3: time stands still for timers while held ===
+
+test("a held instance's timers stand still: a step sees none, and one armed then keeps its span", async () => {
+  const mgmt = liveStore({ record: true });
+  const inst = await spawn(mgmt, "turn-timers.wasm");
+  await turnWhen(mgmt, inst, "held/c", (turn) => turn["turns"] === 1);
+  // Held at once, with the 300 ms timer (armed in the first turn) pending.
+  await mgmt.write(`instances/outstanding/${inst}/paused`, true);
+  await sleep(450);
+  // The step's turn sees the clock as it stopped: the timer is not due.
+  await mgmt.write(blockAt(inst, "held/c", "step"), { budget: 1 });
+  assert.deepEqual(reads(mgmt, "held/c", PENDING), [[]]);
+  // The 5 s timer the step armed is due its whole span past the release.
+  const taken = checkpointOf(await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
+  const timers = (await mgmt.read(`checkpoints/${taken}/blocks/${encodeComponent("held/c")}/iso/timers`)) as Record<
+    string,
+    { remaining_ms: number }
+  >;
+  assert.ok((timers["0"]?.remaining_ms ?? 0) > 200 && (timers["0"]?.remaining_ms ?? 0) <= 300, canonicalText(timers));
+  assert.ok((timers["1"]?.remaining_ms ?? 0) > 4900 && (timers["1"]?.remaining_ms ?? 0) <= 5000, canonicalText(timers));
+  // Released: the first timer still has its span to run.
+  await mgmt.write(`instances/outstanding/${inst}/paused`, false);
+  await sleep(100);
+  assert.equal(await turns(mgmt, inst), 2, "a timer fired early after the release");
+  await turnWhen(mgmt, inst, "held/c", (turn) => (turn["turns"] as number) >= 3);
+  assert.deepEqual(
+    reads(mgmt, "held/c", PENDING).map((answer) => canonicalText(answer)),
+    ["[]", '[{"op":"timer","tag":"t"}]'],
+  );
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+});
+
+// === S2: a step whose turn traps fails the Block ===
+
+test("a step whose turn traps fails the Block, which is then not held or captured", async () => {
+  const mgmt = liveStore();
+  const inst = await spawn(mgmt, "turn-trapper.wasm");
+  await turnWhen(mgmt, inst, "held/c", statusIs("idle"));
+  const error = await refusal(mgmt.write(blockAt(inst, "held/c", "step"), { budget: 7 }));
+  assert.ok(!(error instanceof StoreError), String(error));
+  assert.equal(((await mgmt.read(`instances/outstanding/${inst}`)) as Record<string, unknown>)["state"], "failed");
+  const refused = await refusal(mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
+  assert.ok(refused instanceof StoreError && refused.code === status.CONFLICT, String(refused));
+  const paused = await refusal(mgmt.write(`instances/outstanding/${inst}/paused`, true));
+  assert.ok(paused instanceof StoreError && paused.code === status.CONFLICT, String(paused));
+});
+
+// === S3, N1: checkpointability, as natively ===
+
+test("every checkpointability case reads the native reason", async () => {
+  const cases = decodeValueJson((await fixture("checkpointable-cases.json")).toString().trim()) as Record<
+    string,
+    { wasm: Uint8Array; reason: string | null }
+  >;
+  assert.ok(Object.keys(cases).length >= 15);
+  for (const [name, { wasm, reason }] of Object.entries(cases)) {
+    assert.equal(moduleShape(wasm).reason, reason ?? undefined, name);
+  }
+});
+
+// === S4, M1: unread events in the mailbox's order ===
+
+const descriptor = { blocking: true, consuming: false };
+
+/// An `/iso` surface whose granted mount `svc` serves a watchable `x`,
+/// and whose mailbox the test feeds.
+function surface(feed: unknown[]): IsoStore {
+  const store = {
+    read: (path: string): StoreValue | undefined =>
+      path === "meta" ? { x: descriptor } : path === "meta/x" ? descriptor : undefined,
+    write: (path: string): string => path,
+  };
+  return new IsoStore({
+    turns: new Turns("ticks"),
+    mailbox: () => feed.shift(),
+    watchRoute: { lens: new MetaLens([{ prefix: "svc", store }]), arm: () => {}, cancel: () => {} },
+  });
+}
+
+/// What a surface restored from `iso`'s capture delivers, in order.
+function restoredDelivery(iso: IsoStore): string[] {
+  const fork = new IsoStore({ turns: new Turns("ticks") });
+  fork.goLive(fork.restore(iso.capture()));
+  return (fork.read(PENDING) as unknown[]).map((event) => canonicalText(event));
+}
+
+test("unread events are captured, and posted again, in the order the mailbox delivers them", async () => {
+  // A timer fallen due before a routed watch's firing was sent, the firing
+  // already taken from the mailbox.
+  const feed: unknown[] = [];
+  const iso = surface(feed);
+  iso.write("iso/timers", { ms: 5, tag: "t" });
+  iso.write("iso/watches", { path: "svc/x", tag: "r" });
+  await sleep(20);
+  feed.push({ $watch: 0 });
+  const wait = iso.beginIdle();
+  assert.notEqual(wait.poll(), undefined, "the firing is taken from the mailbox");
+  const captured = iso.capture()["unread"] as Record<string, unknown>[];
+  assert.deepEqual(
+    captured.map((event) => ("timer" in event ? `timer ${String(event["timer"])}` : `watch ${String(event["watch"])}`)),
+    ["timer 0", "watch 0"],
+  );
+  const restored = restoredDelivery(iso);
+  assert.deepEqual(restored, ['{"op":"timer","tag":"t"}', '{"op":"ready","path":"svc/x","tag":"r"}']);
+  // The original delivers them so too.
+  assert.deepEqual((iso.read(PENDING) as unknown[]).map((event) => canonicalText(event)), restored);
+
+  // A tie: a timer and a timed watch due at the same instant (armed while
+  // the clock stood still) are delivered watch first.
+  const tie = surface([]);
+  tie.freeze();
+  tie.write("iso/timers", { ms: 5, tag: "t" });
+  tie.write("iso/watches", { path: "iso/time/after/5", tag: "w" });
+  tie.thaw();
+  await sleep(20);
+  const order = restoredDelivery(tie);
+  assert.deepEqual(order, ['{"op":"ready","path":"iso/time/after/5","tag":"w"}', '{"op":"timer","tag":"t"}']);
+  assert.deepEqual((tie.read(PENDING) as unknown[]).map((event) => canonicalText(event)), order);
+});
+
+// === S5: providers are refused ===
+
+test("a checkpoint holding a provider's state is refused, naming the mount", async () => {
+  const exported = decodeValueJson((await fixture("checkpoint-recorded.json")).toString().trim()) as Record<string, unknown>;
+  const mgmt = opened(new ManagementStore({ determinism: { mode: "seeded", seed: 7 }, console: () => new QuietConsole() }));
+  for (const [item, bytes] of Object.entries(exported["items"] as Record<string, StoreValue>)) {
+    await mgmt.write(item.split("/")[0] as string, bytes);
+  }
+  const value = exported["checkpoint"] as Record<string, Record<string, Record<string, unknown>>>;
+  (value["blocks"]?.["held/c"] as Record<string, unknown>)["providers"] = { "services/network": {} };
+  const id = checkpointOf(await mgmt.write("checkpoints", value));
+  for (const start of ["running", "held"]) {
+    const refused = await refusal(mgmt.write("instances", { from: { path: `checkpoints/${id}` }, start }));
+    assert.ok(refused instanceof StoreError && refused.code === status.CONFLICT, String(refused));
+    assert.match(refused.message, /services\/network/);
+  }
+});
+
+// === S6: the browser's quota ===
+
+test("the archive's quota is 1 GiB or the embedder's; a guest's declared memory raises it only by opt-in, to a ceiling", async () => {
+  // `turn-declared` declares 2 GiB of linear memory.
+  const mgmt = liveStore();
+  assert.equal(mgmt.archive.limits.quota, BROWSER_QUOTA);
+  assert.equal(BROWSER_QUOTA, 1024 ** 3);
+  const inst = await spawn(mgmt, "turn-declared.wasm");
+  assert.equal(mgmt.archive.limits.quota, BROWSER_QUOTA, "a guest's manifest raised the quota");
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+  // An embedder's quota stands.
+  const set = liveStore({ quota: 100_000 });
+  const fixed = await spawn(set, "turn-declared.wasm");
+  assert.equal(set.archive.limits.quota, 100_000);
+  await set.write(`instances/outstanding/${fixed}`, null);
+  // Opted in: 4 × the declaration, never past the ceiling.
+  const capped = liveStore({ quotaFromMemory: { ceiling: 2 * 1024 ** 3 } });
+  const grown = await spawn(capped, "turn-declared.wasm");
+  assert.equal(capped.archive.limits.quota, 2 * 1024 ** 3);
+  await capped.write(`instances/outstanding/${grown}`, null);
+  const roomy = liveStore({ quotaFromMemory: { ceiling: 64 * 1024 ** 3 } });
+  const big = await spawn(roomy, "turn-declared.wasm");
+  assert.equal(roomy.archive.limits.quota, 8 * 1024 ** 3);
+  await roomy.write(`instances/outstanding/${big}`, null);
+});
+
+// === S7: the guest view, and a stopped fork's effects ===
+
+test("a Block takes its own instance's hold, checkpoint and step from inside, each pending until its turn returns", async () => {
+  const mgmt = liveStore({ record: true, manageImport: "manage" });
+  const inst = await spawn(mgmt, "turn-selfmanage.wasm", [], {
+    wiring: ["c:/services/manage -> $manage"],
+    imports: { manage: "this store" },
+  });
+  // The second turn's writes took effect when it returned: the hold, the
+  // checkpoint (taken then), and the step (one more turn).
+  await turnWhen(mgmt, inst, "held/c", (turn) => turn["turns"] === 3);
+  assert.equal(await mgmt.read(`instances/outstanding/${inst}/paused`), true);
+  const value = (await mgmt.read("checkpoints/0")) as Record<string, unknown>;
+  assert.ok("blocks" in value, canonicalText(value));
+  const entry = (value["blocks"] as Record<string, Record<string, unknown>>)["held/c"] as Record<string, unknown>;
+  assert.deepEqual(entry["effects"], [], "a Block's writes on its own instance are no effects");
+  const block = encodeComponent("held/c");
+  // Inside the turn, each read back pending.
+  assert.deepEqual(reads(mgmt, "held/c", "services/manage/instances/self/paused"), ["pending"]);
+  assert.deepEqual(reads(mgmt, "held/c", "services/manage/checkpoints/0"), [{ pending: true }]);
+  assert.deepEqual(reads(mgmt, "held/c", `services/manage/instances/self/blocks/${block}/turn/step`), ["pending"]);
+  // Another instance's hold is not the Block's to take.
+  const other = [...operations(fromJsonl(mgmt.transcript("held/c") ?? ""))]
+    .map(({ entry: line }) => line as TranscriptEntry)
+    .find((line) => line.op === "write" && line.path === "services/manage/instances/outstanding/99/paused");
+  assert.equal(((other?.answer as Record<string, Record<string, unknown>>)["failed"] ?? {})["kind"], "permission_denied");
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+});
+
+test("a stopped fork whose effects are not accepted runs nothing when its stop hold is released", async () => {
+  const mgmt = liveStore({ imports: { out: { read: () => undefined, write: (path: string) => path } } });
+  const inst = await spawn(mgmt, "turn-effects-stop.wasm", [], {
+    wiring: ["c:/services/out -> $out"],
+    imports: { out: "an import" },
+  });
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  const id = checkpointOf(await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
+  const fork = instanceOf(await mgmt.write("instances", { from: { path: `checkpoints/${id}` }, start: "held" }));
+  await mgmt.write(blockAt(fork, "held/c#2", "turn"), { resume: true });
+  await sleep(50);
+  assert.equal(await turns(mgmt, fork, "held/c#2"), 1);
+  await mgmt.write(`instances/outstanding/${fork}/accept`, ["services/out"]);
+  await mgmt.write(`instances/outstanding/${fork}/paused`, false);
+  await turnWhen(mgmt, fork, "held/c#2", (turn) => (turn["turns"] as number) > 1);
+  for (const handle of [fork, inst]) await mgmt.write(`instances/outstanding/${handle}`, null);
+});
+
+// === S8: yielding between turns ===
+
+test("an instance yields between turns through no timer", async () => {
+  const global = globalThis as unknown as {
+    setTimeout: typeof setTimeout;
+    scheduler?: { postTask?: (callback: () => void) => Promise<unknown> };
+  };
+  const realTimeout = global.setTimeout;
+  const realScheduler = global.scheduler;
+  let timed = 0;
+  try {
+    // Every yield, by each mechanism, with `setTimeout` replaced by one
+    // that only counts (and still runs what it is given).
+    global.setTimeout = ((callback: () => void, ms?: number) => {
+      timed += 1;
+      return realTimeout(callback, ms);
+    }) as typeof setTimeout;
+    await nextTask();
+    await yieldVia("setImmediate");
+    await yieldVia("message");
+    let posted = 0;
+    global.scheduler = {
+      postTask: (callback: () => void) => {
+        posted += 1;
+        callback();
+        return Promise.resolve();
+      },
+    };
+    assert.equal(yieldKind(), "postTask");
+    await nextTask();
+    await yieldVia("postTask");
+    assert.equal(posted, 2);
+    assert.equal(timed, 0, "a yield went through setTimeout");
+  } finally {
+    global.setTimeout = realTimeout;
+    if (realScheduler === undefined) delete global.scheduler;
+    else global.scheduler = realScheduler;
+  }
+  // Without a scheduler, Node yields through setImmediate.
+  if (global.scheduler?.postTask === undefined) assert.equal(yieldKind(), "setImmediate");
+});
+
+test("an unknown opcode in a global's initializer makes the module not checkpointable", () => {
+  // A memory exported as `memory`, and an immutable i32 global whose
+  // initializer is the GC proposal's `struct.new 0` (0xFB 0x00 0x00).
+  const module = Uint8Array.from([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x05, 0x03, 0x01, 0x00, 0x01,
+    0x06, 0x07, 0x01, 0x7f, 0x00, 0xfb, 0x00, 0x00, 0x0b,
+    0x07, 0x0a, 0x01, 0x06, 0x6d, 0x65, 0x6d, 0x6f, 0x72, 0x79, 0x02, 0x00,
+  ]);
+  assert.match(moduleShape(module).reason ?? "", /does not parse: an unknown constant opcode 0xfb/);
+});
+
+// === R2-3: shutting down a held instance never runs it ===
+
+test("a step queued just before the store closes runs no turn, and the instance ends stopped", async () => {
+  const mgmt = liveStore();
+  const inst = await spawn(mgmt, "turn-counter.wasm", ["100000", "600000", "3000"]);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  const before = await turns(mgmt, inst);
+  const instance = mgmt.instance(inst);
+  assert.ok(instance !== undefined);
+  const captured = mgmt.write(`instances/outstanding/${inst}/checkpoints`, {});
+  const stepped = mgmt.write(blockAt(inst, "held/c", "step"), { budget: 5 });
+  mgmt.close();
+  for (const written of [captured, stepped]) {
+    const refused = await refusal(written);
+    assert.ok(refused instanceof StoreError && refused.code === status.CONFLICT, String(refused));
+  }
+  await instance.wait();
+  assert.deepEqual(instance.statusValue(), { name: "c", state: "stopped", code: 0 });
+  assert.equal(instance.turnValue()["turns"], before, "a turn ran after the close");
+});
+
+test("a held fork with unaccepted effects and a step queued is released without a turn", async () => {
+  const mgmt = liveStore({ imports: { out: { read: () => undefined, write: (path: string) => path } } });
+  const inst = await spawn(mgmt, "turn-effects-stop.wasm", [], {
+    wiring: ["c:/services/out -> $out"],
+    imports: { out: "an import" },
+  });
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  const id = checkpointOf(await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
+  const fork = instanceOf(await mgmt.write("instances", { from: { path: `checkpoints/${id}` }, start: "held" }));
+  const forked = mgmt.instance(fork);
+  assert.ok(forked !== undefined);
+  const stepped = mgmt.write(blockAt(fork, "held/c#2", "step"), { budget: 1 });
+  await mgmt.write(`instances/outstanding/${fork}`, null);
+  const refused = await refusal(stepped);
+  assert.ok(refused instanceof StoreError && refused.code === status.CONFLICT, String(refused));
+  await forked.wait();
+  assert.deepEqual(forked.statusValue(), { name: "c", state: "stopped", code: 0 });
+  assert.equal(forked.turnValue()["turns"], 1, "the fork ran a turn");
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+});
+
+// === Compiling once ===
+
+test("one artifact is compiled once, however many instances restore it", async () => {
+  const mgmt = liveStore();
+  const inst = await spawn(mgmt, "turn-counter.wasm", ["100000", "600000", "3000"]);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  const id = checkpointOf(await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
+  const forks: string[] = [];
+  for (let i = 0; i < 3; i += 1) forks.push(await mgmt.write("instances", { from: { path: `checkpoints/${id}` }, start: "held" }));
+  assert.equal(mgmt.compilations, 1);
+  for (const handle of [...forks, `instances/outstanding/${inst}`]) await mgmt.write(handle, null);
+});
+
+// === Nits ===
+
+test("a NaN float global refuses the capture", async () => {
+  const mgmt = liveStore();
+  const inst = await spawn(mgmt, "turn-nan.wasm");
+  await turnWhen(mgmt, inst, "held/c", statusIs("idle"));
+  const refused = await refusal(mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
+  assert.ok(refused instanceof StoreError && refused.code === status.CONFLICT, String(refused));
+  assert.match(refused.message, /NaN/);
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+});
+
+test("an item is named by the bytes it was written with, whatever its buffer becomes", async () => {
+  const archive = new Archive();
+  const buffer = new Uint8Array(PAGE_SIZE);
+  buffer[17] = 1;
+  const written = archive.put("pages", buffer);
+  buffer[17] = 9;
+  const name = await written;
+  assert.equal(await nameOf(archive.get("pages", name) as Uint8Array), name);
+  const blobBuffer = new TextEncoder().encode("blob");
+  const blobWritten = archive.put("blobs", blobBuffer);
+  blobBuffer[0] = 0;
+  const blobName = await blobWritten;
+  assert.equal(await nameOf(archive.get("blobs", blobName) as Uint8Array), blobName);
+});
+
+test("all-zero bytes are found zero at any offset", () => {
+  const bytes = new Uint8Array(PAGE_SIZE + 3);
+  assert.ok(isZero(bytes.subarray(1, PAGE_SIZE + 1)));
+  bytes[PAGE_SIZE] = 1;
+  assert.ok(!isZero(bytes.subarray(1, PAGE_SIZE + 1)));
+  assert.ok(!isZero(bytes.subarray(0, PAGE_SIZE + 1)));
+  bytes.fill(0);
+  bytes[8] = 1;
+  assert.ok(!isZero(bytes.subarray(0, PAGE_SIZE)));
+});
+
+test("a deleted artifact blob is stored again by the next capture", async () => {
+  const mgmt = liveStore();
+  const inst = await spawn(mgmt, "turn-counter.wasm", ["100000", "600000", "3000"]);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  const first = checkpointOf(await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
+  const artifact = (
+    (await mgmt.read(`checkpoints/${first}/blocks/${encodeComponent("held/c")}/artifact`)) as { path: string }
+  ).path;
+  await mgmt.write(`checkpoints/${first}`, null);
+  await mgmt.write(artifact, null);
+  const second = checkpointOf(await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
+  assert.ok((await mgmt.read(artifact)) instanceof Uint8Array);
+  assert.equal(
+    ((await mgmt.read(`checkpoints/${second}/blocks/${encodeComponent("held/c")}/artifact`)) as { path: string }).path,
+    artifact,
+  );
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+});
+
+test("ids are canonical decimals up to the largest safe integer", () => {
+  assert.equal(idOf("1000000000000000"), 1e15);
+  assert.equal(idOf(String(Number.MAX_SAFE_INTEGER)), Number.MAX_SAFE_INTEGER);
+  assert.equal(idOf("9007199254740992"), undefined);
+  assert.equal(idOf("01"), undefined);
+});
+
+test("a step's budget is any positive i64, as natively", async () => {
+  const mgmt = liveStore();
+  const inst = await spawn(mgmt, "turn-counter.wasm", ["10000", "600000", "3000"]);
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  await mgmt.write(blockAt(inst, "held/c", "step"), { budget: new RawJson("9007199254740993") });
+  assert.notEqual((await mgmt.read(blockAt(inst, "held/c", "turn")) as Record<string, unknown>)["stamp"], 3000);
+  for (const budget of [new RawJson("9223372036854775808"), 0, -1]) {
+    const refused = await refusal(mgmt.write(blockAt(inst, "held/c", "step"), { budget }));
+    assert.ok(refused instanceof StoreError && refused.code === status.INVALID_ARGUMENT, String(refused));
+  }
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+});
+
+test("an idle wait is polled only when something it waits on cannot wake it", () => {
+  const plain = new IsoStore({ turns: new Turns("ticks") });
+  const wait = plain.beginIdle();
+  assert.equal(wait.polled(), false);
+  wait.cancel();
+  const turnsState = new Turns("ticks");
+  const console = new IsoStore({ turns: turnsState, console: new QuietConsole() });
+  console.write("iso/turn/wake", { watches: [{ path: "iso/console/ready", tag: "tty" }] });
+  const consoleWait = console.beginIdle();
+  assert.equal(consoleWait.polled(), true);
+  consoleWait.cancel();
+});

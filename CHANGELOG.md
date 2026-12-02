@@ -74,6 +74,38 @@ marks changes that need caller edits or change observable behaviour.
   writes the observation log, `DIR/observation.jsonl`. An ignored
   release benchmark, `a_cold_restore_of_one_gib`, measures a second `fw`
   restoring a 1 GiB checkpoint from its directory (about 7.3 s).
+- Browser host: holds, the management store and checkpoints (spec 16,
+  stage 2 for the browser host). `ManagementStore` (`manage.ts`) serves
+  `instances` (spawn, restore, handles with `paused`, `accept`,
+  `checkpoints`, `blocks/<b>/{turn, step}`, `store`, `wait`, and
+  `instances/self` through a Block's `guestView`), `checkpoints`,
+  `pages`, `blobs` and `meta`, as natively. An instance (`instance.ts`)
+  is one turn-driven Block driven between turns, with counted holds,
+  steps and stop holds; its clock stands still and its wake set is
+  disarmed while held. Checkpoints (`archive.ts`, `checkpoint.ts`) name
+  pages and blobs by SubtleCrypto's SHA-256, capture incrementally with
+  the `written_pages` hint (and verification), and restore as a fresh
+  instance, continuing the clock, seeded sources, timers, watches,
+  unread events and, with `replay`, a transcript from the checkpoint's
+  cursor. A checkpoint taken here is byte-identical to the native one of
+  the same seeded run, and each host restores the other's
+  (`checkpoint-recorded.json`, `checkpoint-js.json`, from
+  featherweight-runtime's `tests/checkpoints_cross_host.rs` and the
+  browser host's `test/record-fixture.ts`). Spec tests 6, 7, 8, 9, 10,
+  18, 21, 22 and 29 are ported (`test/checkpoints.test.ts`). The turn
+  driver is also exposed a turn at a time (`TurnDriver`), the idle wait
+  as a poll (`IsoStore.beginIdle`), and class records mark sinks
+  `readable: false`, as natively. A held instance's timers and timed
+  watches run on its own clock, which stands still while held; a step
+  whose turn traps fails the Block; checkpointability is decided from
+  decoded code with the native reasons (`checkpointable-cases.json`);
+  unread events keep the mailbox's order; a checkpoint holding provider
+  state is refused; the default archive quota is 1 GiB, raised by a
+  declared memory only when the embedder opts in (`quotaFromMemory`, up
+  to its ceiling); shutting down a held instance runs no turn and refuses
+  its queued steps and captures; instances yield without `setTimeout`, compile
+  each artifact once, and poll an idle wait only for console and routed
+  watches.
 - featherweight-runtime: checkpoints (spec 16 stage 2b, *Checkpoints*).
   The management store serves `checkpoints`, `pages` and `blobs` beside
   `instances`: pages and blobs are content-addressed (`sha256_<hex>`),

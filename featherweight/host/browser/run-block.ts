@@ -66,6 +66,7 @@ export async function prepareBlock(
         recording: built.recording,
         replaying: built.replaying,
         idleWait: () => built.iso.idleWait(),
+        idleReturned: () => built.iso.fixWake(),
         landed: (profile) => built.sources?.fastForward(profile.entropyWords, profile.clockTicks),
         // Only a shutdown releases a hold in this stage: a batch run has
         // no one to ask for one, so a hold is released at once, as a

@@ -12,6 +12,14 @@ type BufferSource = ArrayBufferView | ArrayBuffer;
 declare namespace WebAssembly {
   interface Memory {
     readonly buffer: ArrayBuffer;
+    /// Grow by `delta` pages: the previous size in pages.
+    grow(delta: number): number;
+  }
+
+  /// An exported global: its value (a bigint for an i64), settable when
+  /// mutable.
+  class Global {
+    value: unknown;
   }
 
   interface Instance {
@@ -29,6 +37,10 @@ declare namespace WebAssembly {
     bytes: BufferSource,
     imports?: Imports,
   ): Promise<{ instance: Instance; module: Module }>;
+  function instantiate(module: Module, imports?: Imports): Promise<Instance>;
+  function compile(bytes: BufferSource): Promise<Module>;
+  /// A compiled module (`instanceof`).
+  const Module: { prototype: Module; new (bytes: BufferSource): Module };
 }
 
 /// The worker-scope messaging surface (browser workers only; in Node

@@ -386,6 +386,14 @@ export interface Guest {
   /// The `turn_stamp` global now (spec 16, *The stamp*), when the module
   /// exports it: what stamps each transcript entry and turned line.
   stamp(): bigint | undefined;
+  /// The module's exported globals, by export name (spec 16: a checkpoint
+  /// holds the mutable ones).
+  globals(): Map<string, WebAssembly.Global>;
+  /// The memory pages this host wrote into since the last call — reply
+  /// payloads and ret records (spec 16, *Incremental capture and the
+  /// trusted hint*: pages the guest could not have tracked) — now
+  /// forgotten.
+  takeHostWritten(): Set<number>;
 }
 
 const encoder = new TextEncoder();
@@ -457,7 +465,7 @@ export function admitDeclaredMemory(
 /// read parks (Atomics.wait) makes run() a resident server — see
 /// worker.ts.
 export async function instantiate(
-  wasmBytes: BufferSource,
+  wasmBytes: BufferSource | WebAssembly.Module,
   store: HostStore,
   options: InstantiateOptions = {},
 ): Promise<Guest> {
@@ -484,15 +492,26 @@ export async function instantiate(
 
   // Deliver a payload per the binding: allocate via block_alloc, copy,
   // fill the ret record ({ptr, len}, little-endian u32s).
+  // The pages host writes land in (spec 16): a checkpoint's capture
+  // hashes them whatever the guest's own tracking says.
+  let hostWritten = new Set<number>();
+  const wrote = (ptr: number, len: number): void => {
+    if (len <= 0) return;
+    const first = Math.floor(ptr / 65536);
+    const last = Math.floor((ptr + len - 1) / 65536);
+    for (let page = first; page <= last; page += 1) hostWritten.add(page);
+  };
   const deliver = (retPtr: number, bytes: Uint8Array): void => {
     let ptr = 0;
     if (bytes.length > 0) {
       ptr = alloc(bytes.length);
       new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+      wrote(ptr, bytes.length);
     }
     const view = new DataView(exports.memory.buffer);
     view.setUint32(unsigned(retPtr), ptr, true);
     view.setUint32(unsigned(retPtr) + 4, bytes.length, true);
+    wrote(unsigned(retPtr), 8);
   };
 
   const fail = (retPtr: number, error: unknown): number => {
@@ -551,8 +570,25 @@ export async function instantiate(
     },
   };
 
-  const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
+  // A module compiled already (one artifact's many instances) is
+  // instantiated as it is; bytes are compiled first.
+  const instance =
+    wasmBytes instanceof WebAssembly.Module
+      ? await WebAssembly.instantiate(wasmBytes as WebAssembly.Module, imports)
+      : (await WebAssembly.instantiate(wasmBytes as BufferSource, imports)).instance;
   exports = instance.exports as unknown as GuestExports;
+  const globals = (): Map<string, WebAssembly.Global> => {
+    const found = new Map<string, WebAssembly.Global>();
+    for (const [name, value] of Object.entries(instance.exports)) {
+      if (value instanceof WebAssembly.Global) found.set(name, value);
+    }
+    return found;
+  };
+  const takeHostWritten = (): Set<number> => {
+    const taken = hostWritten;
+    hostWritten = new Set();
+    return taken;
+  };
 
   // The guest's memory before it runs: its initial size.
   const initialBytes = exports.memory.buffer.byteLength;
@@ -562,6 +598,7 @@ export async function instantiate(
   const manifest = (): GuestManifest => {
     const retPtr = alloc(8);
     const code = exports.manifest(retPtr);
+    wrote(retPtr, 8);
     if (code !== status.OK) {
       throw new Error(`guest manifest returned status ${code}`);
     }
@@ -590,5 +627,5 @@ export async function instantiate(
     return typeof value === "bigint" && value >= 0n ? value : undefined;
   };
 
-  return { manifest, run, exports, exportsTurn, turn, stamp };
+  return { manifest, run, exports, exportsTurn, turn, stamp, globals, takeHostWritten };
 }

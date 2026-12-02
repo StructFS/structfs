@@ -1,0 +1,957 @@
+// Instances with holds (isotope/spec/16-turns-and-checkpoints.md, *Holds*,
+// *Controlling turns*, *Checkpoints*): the browser host's smallest model
+// of what the native runtime's assemblies and `hold.rs` give the
+// management store (manage.ts).
+//
+// An instance here is one turn-driven Block, driven on the thread that
+// holds it (a page's worker, or Node) between that thread's other work:
+// each ordinary turn is one synchronous call, and between turns the
+// instance yields, so the management side — `paused`, a step, a capture —
+// acts only at a boundary, when no turn is in flight. A hold taken from
+// outside the instance is therefore established at once. Holds are
+// counted: the management hold (`paused`), the Block's stop hold (a
+// `stopped` return), each step and capture queued or running, and a held
+// fork's unaccepted effects. The instance runs ordinary turns only while
+// it holds none; while held its live clock stands still, its wake set is
+// disarmed, and its timers and timed watches keep their remaining spans.
+// Actions run one at a time, in arrival order.
+//
+// One Block means no call between two Blocks of an instance, so no serve
+// turn is ever owed: a hold never waits on one.
+
+import { createBlockStore, type BlockStore } from "./block-store.ts";
+import {
+  baseKey,
+  captureGlobals,
+  CaptureJob,
+  capturePages,
+  guestOut,
+  GUEST_ISO_FIELDS,
+  restoreInto,
+  Tracker,
+  type BlockPlan,
+} from "./checkpoint.ts";
+import type { Archive } from "./archive.ts";
+import { itemLink, PAGE_SIZE } from "./archive.ts";
+import type { ConsoleSide } from "./console.ts";
+import type { IdleWait } from "./iso-store.ts";
+import { exactInteger } from "./iso-store.ts";
+import type { Mount } from "./meta-lens.ts";
+import {
+  canonicalText,
+  instantiate,
+  status,
+  StoreError,
+  type Guest,
+  type HostStore,
+  type StoreValue,
+} from "./structfs-host.ts";
+import {
+  checkReplayKey,
+  FINISHED,
+  IDLE,
+  manifestReplayKey,
+  parseWakeSet,
+  ReplayKeyMismatch,
+  RUNNING,
+  STOPPED,
+  TurnDriver,
+  turnDeclaration,
+  Turns,
+  type TurnSpec,
+} from "./turns.ts";
+import { moduleShape, type ModuleShape } from "./wasm-module.ts";
+
+/// A Block's turn status, as `<inst>/blocks/<b>/turn` reads it.
+export type BlockStatus = "created" | "running" | "idle" | "stopped" | "finished";
+
+/// How an instance's time and entropy run (spec 12).
+export type Determinism = { mode: "live" } | { mode: "seeded"; seed: number };
+
+/// What an instance is made of.
+export interface InstanceOptions {
+  /// The handle id (`instances/outstanding/<id>`).
+  id: number;
+  /// The assembly's name and its one Block's: its transcript key is
+  /// `<assembly>/<block>`, with `#n` for the nth instance of that key in
+  /// one management store (as natively).
+  assembly: string;
+  block: string;
+  key: string;
+  /// The fully resolved definition a checkpoint holds.
+  definition: Record<string, unknown>;
+  /// The module's bytes, its blob's name, and the module compiled from
+  /// them (compiled once per artifact; manage.ts caches it).
+  artifact: Uint8Array;
+  artifactName: string;
+  module: WebAssembly.Module;
+  /// The module's shape (wasm-module.ts), read once per artifact.
+  shape: ModuleShape;
+  args?: string[];
+  env?: Record<string, string>;
+  /// Host stores wired into the Block's namespace (its imports).
+  mounts?: Mount[];
+  determinism: Determinism;
+  /// Keep a transcript of the run (spec 12): a checkpoint then holds the
+  /// Block's `cursor`.
+  record?: boolean;
+  /// A restore that continues in replay from the checkpoint's cursor.
+  replay?: string;
+  /// The page's console (console.ts); none by default.
+  console?: ConsoleSide;
+  /// A restore: the Block's captured state, the replay key its checkpoint
+  /// recorded, and the archive its pages come from.
+  restore?: { plan: BlockPlan; replayKey: string | undefined; archive: Archive };
+  /// Restore held: the management hold is taken from the start.
+  held?: boolean;
+  /// A held fork's effects not yet accepted.
+  unaccepted?: Set<string>;
+  accepted?: Set<string>;
+  /// Told of every stdout/stderr line and log the Block writes.
+  onStdio?: (stream: string, text: string) => void;
+  onLog?: (level: string, value: unknown) => void;
+}
+
+/// An action serialized on the instance: a capture or a step, each holding
+/// its own hold until it ends.
+interface Action {
+  run(): Promise<void>;
+  fail(error: unknown): void;
+}
+
+/// A step's turn failed (it trapped): the Block fails with `error`.
+class TurnFailed extends Error {
+  readonly error: unknown;
+
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error));
+    this.error = error;
+  }
+}
+
+/// What a capture asks of the instance (manage.ts mints the checkpoint).
+export interface CaptureRequest {
+  archive: Archive;
+  label?: string;
+  /// The id a capture requested from inside the instance reserved.
+  id?: number;
+}
+
+const conflict = (message: string): StoreError => new StoreError(status.CONFLICT, message, { kind: "conflict" });
+
+/// A server-protocol response, as a store answer: a read's value (absent
+/// when not present), a write's path, or the error it carries.
+function answerOf(op: string, path: string, response: unknown): StoreValue | undefined {
+  const map = (response ?? {}) as Record<string, unknown>;
+  if (map["result"] === "error") {
+    const error = (map["error"] ?? {}) as Record<string, unknown>;
+    const message = typeof error["message"] === "string" ? error["message"] : canonicalText(map["error"]);
+    throw new StoreError(status.OTHER, message);
+  }
+  if (op === "write") return typeof map["path"] === "string" ? map["path"] : path;
+  return map["present"] === false ? undefined : (map["value"] as StoreValue);
+}
+
+/// How the instance yields between turns: never through `setTimeout`,
+/// which a browser clamps to 4 ms once nested (so a Block of 1 ms turns
+/// would run a fifth of the time). `scheduler.postTask` where the host has
+/// it, then `setImmediate` (Node), then a `MessageChannel` message.
+export type YieldKind = "postTask" | "setImmediate" | "message";
+
+interface PostTaskScheduler {
+  postTask(callback: () => void): Promise<unknown>;
+}
+
+/// The mechanism this host yields through.
+export function yieldKind(): YieldKind {
+  const scheduler = (globalThis as { scheduler?: Partial<PostTaskScheduler> }).scheduler;
+  if (typeof scheduler?.postTask === "function") return "postTask";
+  if (typeof (globalThis as { setImmediate?: unknown }).setImmediate === "function") return "setImmediate";
+  return "message";
+}
+
+/// The channel `message` yields use, made on first use.
+let channel: { post(): Promise<void> } | undefined;
+
+function messageChannel(): { post(): Promise<void> } {
+  const ports = new MessageChannel();
+  const waiting: (() => void)[] = [];
+  (ports.port1 as unknown as { onmessage: () => void }).onmessage = () => {
+    waiting.shift()?.();
+    if (waiting.length === 0) {
+      // Closed once nothing waits: an open port would keep a host (Node)
+      // alive for good.
+      ports.port1.close();
+      channel = undefined;
+    }
+  };
+  return {
+    post: () =>
+      new Promise((resolve) => {
+        waiting.push(resolve);
+        ports.port2.postMessage(null);
+      }),
+  };
+}
+
+/// Yield to the host's other tasks once, through `kind`.
+export function yieldVia(kind: YieldKind): Promise<void> {
+  switch (kind) {
+    case "postTask":
+      return (globalThis as unknown as { scheduler: PostTaskScheduler }).scheduler.postTask(() => {}).then(() => {});
+    case "setImmediate":
+      return new Promise((resolve) => (globalThis as unknown as { setImmediate(f: () => void): void }).setImmediate(resolve));
+    case "message":
+      channel ??= messageChannel();
+      return channel.post();
+  }
+}
+
+/// Wait for the next task: the instance yields between turns.
+export const nextTask = (): Promise<void> => yieldVia(yieldKind());
+
+/// How often an idle instance polls a wake set that can become ready
+/// without a wakeup it sees: a console's input or a granted store's watch,
+/// whose nudges reach a worker's mailbox channel, not an instance driven
+/// on the page's thread. Every other wake — a Request, a hold, a step, a
+/// shutdown, a deadline, a timer — wakes it exactly.
+const IDLE_POLL_MS = 20;
+
+export class Instance {
+  readonly id: number;
+  readonly assembly: string;
+  readonly block: string;
+  readonly key: string;
+  readonly definition: Record<string, unknown>;
+  readonly artifact: Uint8Array;
+  readonly artifactName: string;
+  readonly determinism: Determinism;
+  readonly shape: ModuleShape;
+  /// The linear memory the manifest declares at most (`memory.max`,
+  /// bytes), if it declares one.
+  readonly memoryMax: number | undefined;
+  readonly spec: TurnSpec;
+  readonly replayKey: string | undefined;
+  private readonly guest: Guest;
+  readonly built: BlockStore;
+  private readonly turns: Turns;
+  private readonly driver: TurnDriver;
+  private tracker = new Tracker();
+
+  /// The Block's turn status and counters.
+  status: BlockStatus = "created";
+  private stamp: bigint | undefined;
+  /// The instance's state as its handle reads it, and its exit code.
+  state: "created" | "running" | "stopped" | "failed" = "created";
+  code = 0;
+  error: unknown;
+
+  // Holds (spec 16, *Holds*).
+  private paused: "released" | "pending" | "taken" = "released";
+  private stopHold = false;
+  private readonly actions: Action[] = [];
+  private acting = 0;
+  private readonly unaccepted: Set<string>;
+  readonly accepted: Set<string>;
+  private shutDown = false;
+  private immediate = false;
+  /// Whether the instance was held when its shutdown was asked for: then
+  /// it ends without another turn.
+  private heldAtShutdown = false;
+  /// Requested from inside the instance during a turn: applied once the
+  /// turn returns, in the order written.
+  private readonly deferred: (() => void)[] = [];
+  /// A step requested from inside, not yet run (`turn.step`), or how the
+  /// last such one failed.
+  private stepPending = false;
+  private stepFailed: string | undefined;
+  /// A restored Block's arms, re-armed when it goes live.
+  private pendingLive: (() => void) | undefined;
+  private idle: IdleWait | undefined;
+  private wakeUp: (() => void) | undefined;
+  private readonly waiters = new Map<number, { op: string; path: string; resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
+  private readonly ended: Promise<void>;
+  private ending!: () => void;
+  private started = false;
+
+  private constructor(options: InstanceOptions, guest: Guest, built: BlockStore, spec: TurnSpec, turns: Turns) {
+    this.id = options.id;
+    this.assembly = options.assembly;
+    this.block = options.block;
+    this.key = options.key;
+    this.definition = options.definition;
+    this.artifact = options.artifact;
+    this.artifactName = options.artifactName;
+    this.determinism = options.determinism;
+    this.shape = options.shape;
+    this.guest = guest;
+    this.built = built;
+    this.spec = spec;
+    this.turns = turns;
+    const manifest = guest.manifest();
+    this.replayKey = manifestReplayKey(manifest);
+    const max = (manifest.memory as { max?: unknown } | undefined)?.max;
+    this.memoryMax = typeof max === "number" ? max : undefined;
+    this.unaccepted = new Set(options.unaccepted ?? []);
+    this.accepted = new Set(options.accepted ?? []);
+    if (options.held === true) this.paused = "taken";
+    this.ended = new Promise((resolve) => {
+      this.ending = resolve;
+    });
+    const drive = {
+      guest,
+      spec,
+      turns,
+      recording: built.recording,
+      replaying: built.replaying,
+      idleWait: () => {
+        throw new Error("an instance waits between turns");
+      },
+      idleReturned: () => built.iso.fixWake(),
+      cancelled: () => this.immediate,
+    };
+    this.driver = new TurnDriver(drive);
+  }
+
+  /// Instantiate an instance's Block (restored from `options.plan` when
+  /// given), not yet started: `start` runs it.
+  static async create(options: InstanceOptions): Promise<Instance> {
+    let target: HostStore | undefined;
+    const forward: HostStore = {
+      read: (path) => (target as HostStore).read(path),
+      write: (path, value) => (target as HostStore).write(path, value),
+    };
+    const guest = await instantiate(options.module, forward);
+    const manifest = guest.manifest();
+    const spec = turnDeclaration(manifest, guest.exportsTurn);
+    if (spec === undefined) {
+      throw conflict(
+        `block '${options.key}' is run-driven: this host's instances are turn-driven (a run-driven Block holds the thread)`,
+      );
+    }
+    // A restore runs exactly the captured code's replay key (spec 16,
+    // *Restoring*, 1), before anything runs.
+    const restore = options.restore;
+    if (restore !== undefined) {
+      const declared = manifestReplayKey(manifest);
+      if (restore.replayKey !== declared) throw new ReplayKeyMismatch(restore.replayKey, declared);
+    }
+    const turns = new Turns(spec.unit);
+    const config: Parameters<typeof createBlockStore>[0] = {
+      block: options.key,
+      args: options.args ?? [],
+      env: options.env ?? {},
+      turns,
+      stamp: () => guest.stamp(),
+      mounts: options.mounts ?? [],
+    };
+    if (options.determinism.mode === "seeded") {
+      config.determinism = { seed: options.determinism.seed, block: options.key };
+    }
+    if (options.replay !== undefined) {
+      config.replay = options.replay;
+      if (restore?.plan.cursor !== undefined) config.replayFrom = restore.plan.cursor;
+    } else if (options.record === true) config.record = true;
+    if (options.console !== undefined) config.console = options.console;
+    if (options.onStdio !== undefined) config.onStdio = options.onStdio;
+    if (options.onLog !== undefined) config.onLog = options.onLog;
+    let instance: Instance | undefined;
+    config.onResponse = (id, value) => instance?.answered(id, value);
+    const built = createBlockStore(config);
+    target = built.store;
+    checkReplayKey(manifest, built);
+    instance = new Instance(options, guest, built, spec, turns);
+    if (restore !== undefined) instance.restore(restore.plan, restore.archive);
+    return instance;
+  }
+
+  // === Restoring ===
+
+  /// Apply a checkpoint's state before the first turn (spec 16,
+  /// *Restoring*, 2 and 3).
+  private restore(plan: BlockPlan, archive: Archive): void {
+    restoreInto(this.guest.exports.memory, this.guest.globals(), plan, archive);
+    // The restore's own writes are the image: nothing is dirty.
+    this.guest.takeHostWritten();
+    this.tracker = Tracker.restored(plan.size, plan.pages);
+    const arms = this.built.iso.restore(plan.iso);
+    this.built.namespace.restoreEffects(plan.effects);
+    if (plan.wake !== undefined) {
+      try {
+        this.turns.wake = parseWake(plan.wake);
+      } catch {
+        this.turns.wake = undefined;
+      }
+      if (plan.wakeAfter !== undefined) this.turns.afters = plan.wakeAfter;
+    }
+    this.stamp = plan.stamp;
+    this.driver.count = plan.turns;
+    switch (plan.status) {
+      case "idle":
+        this.status = "idle";
+        this.driver.state = { kind: "idle" };
+        break;
+      case "stopped":
+        this.status = "stopped";
+        this.driver.state = { kind: "stopped", held: false };
+        // Captured stopped: its stop hold is taken now (a replayed Block
+        // takes none).
+        if (this.built.replaying === undefined) this.stopHold = true;
+        break;
+      default: {
+        this.status = "running";
+        const state: { kind: "running"; remainder?: bigint; restored: true } = { kind: "running", restored: true };
+        if (plan.remainder !== undefined) state.remainder = plan.remainder;
+        this.driver.state = state;
+      }
+    }
+    // Its timers, watches and unread events are armed when it goes live.
+    this.pendingLive = () => this.built.iso.goLive(arms);
+  }
+
+  // === Running ===
+
+  /// Start driving the Block (once).
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    this.state = "running";
+    void this.drive();
+  }
+
+  /// Whether the instance holds any hold.
+  held(): boolean {
+    if (this.shutDown) return false;
+    return this.paused === "taken" || this.stopHold || this.actions.length > 0 || this.acting > 0 || this.unaccepted.size > 0;
+  }
+
+  /// Wake the drive loop (something changed).
+  private signal(): void {
+    const wake = this.wakeUp;
+    this.wakeUp = undefined;
+    wake?.();
+  }
+
+  /// Wait until signalled, or `ms` passes.
+  private changed(ms?: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = ms === undefined ? undefined : setTimeout(() => this.signal(), ms);
+      this.wakeUp = () => {
+        if (timer !== undefined) clearTimeout(timer);
+        resolve();
+      };
+    });
+  }
+
+  private async drive(): Promise<void> {
+    try {
+      for (;;) {
+        // Shut down while held, or immediately: the instance ends where it
+        // stands — no turn, and it never goes live (no thaw, no re-armed
+        // timers, no restored terminal mode).
+        if (this.shutDown && (this.immediate || this.heldAtShutdown)) break;
+        // Actions are serialized, in arrival order; each runs while its
+        // own hold is established (no turn is in flight between turns).
+        const action = this.actions.shift();
+        if (action !== undefined) {
+          this.acting += 1;
+          this.idle?.cancel();
+          this.idle = undefined;
+          this.built.iso.freeze();
+          try {
+            await action.run();
+          } catch (error) {
+            if (error instanceof TurnFailed) {
+              // A step's turn trapped: the Block has failed, as any turn
+              // that traps fails it.
+              action.fail(error.error);
+              throw error.error;
+            }
+            action.fail(error);
+          } finally {
+            this.acting -= 1;
+          }
+          if (this.status === "finished" && !this.held()) break;
+          continue;
+        }
+        if (this.status === "finished") {
+          // Finished by a step while held: the run ends once the last hold
+          // is released.
+          if (!this.held()) break;
+          await this.changed();
+          continue;
+        }
+        if (this.held()) {
+          // Established at once: the wake set is disarmed, the clock stops.
+          this.idle?.cancel();
+          this.idle = undefined;
+          this.built.iso.freeze();
+          await this.changed();
+          continue;
+        }
+        this.built.iso.thaw();
+        if (this.pendingLive !== undefined) {
+          // A restored Block goes live (spec 16, *Restoring*, 4).
+          const live = this.pendingLive;
+          this.pendingLive = undefined;
+          live();
+        }
+        const gate = this.driver.gate();
+        if (gate === "end") break;
+        if (gate === "release") {
+          // A replayed stop gone live keeps its stop hold.
+          this.stopHold = true;
+          this.driver.released();
+          continue;
+        }
+        if (gate === "wait") {
+          this.idle ??= this.built.iso.beginIdle();
+          const woke = this.idle.poll();
+          if (woke === undefined) {
+            const ms = this.idle.waitMs();
+            const poll = this.idle.polled() ? IDLE_POLL_MS : undefined;
+            await this.changed(ms === undefined ? poll : Math.min(ms, poll ?? ms));
+            continue;
+          }
+          this.idle = undefined;
+          this.driver.woken(woke);
+          continue;
+        }
+        const result = this.runTurn(undefined);
+        if (result === FINISHED) break;
+        await nextTask();
+      }
+      this.finish(0);
+    } catch (error) {
+      this.fail(error);
+    }
+  }
+
+  /// One turn (an ordinary one, or a step's), its result applied.
+  private runTurn(step: bigint | undefined): number {
+    let result: number;
+    try {
+      result = this.driver.turn(step);
+    } finally {
+      this.applyDeferred();
+    }
+    this.stamp = this.guest.stamp();
+    switch (result) {
+      case RUNNING:
+        this.status = "running";
+        break;
+      case IDLE:
+        this.status = "idle";
+        break;
+      case STOPPED:
+        this.status = "stopped";
+        if (!this.driver.replayingNow()) {
+          // The stop hold.
+          this.stopHold = true;
+          this.driver.released();
+        }
+        break;
+      case FINISHED:
+        this.status = "finished";
+        break;
+    }
+    return result;
+  }
+
+  private applyDeferred(): void {
+    for (const apply of this.deferred.splice(0)) apply();
+  }
+
+  private finish(code: number): void {
+    if (this.state === "stopped" || this.state === "failed") return;
+    this.status = "finished";
+    this.state = "stopped";
+    this.code = code;
+    this.end();
+  }
+
+  private fail(error: unknown): void {
+    if (this.state === "stopped" || this.state === "failed") return;
+    this.state = "failed";
+    this.code = 1;
+    this.error = error;
+    this.end();
+  }
+
+  private end(): void {
+    this.shutDown = true;
+    this.idle?.cancel();
+    this.idle = undefined;
+    const ended = conflict(`block '${this.key}' ended before it was captured`);
+    for (const action of this.actions.splice(0)) action.fail(ended);
+    for (const waiter of this.waiters.values()) {
+      waiter.reject(new StoreError(status.OVERLOADED, "store temporarily unavailable", { kind: "overloaded" }));
+    }
+    this.waiters.clear();
+    this.ending();
+  }
+
+  /// Resolves once the instance's run has ended.
+  wait(): Promise<void> {
+    return this.ended;
+  }
+
+  /// Whether the run has ended.
+  terminal(): boolean {
+    return this.state === "stopped" || this.state === "failed";
+  }
+
+  /// `{name, state, code}`, as the handle reads.
+  statusValue(): Record<string, unknown> {
+    return { name: this.block, state: this.state, code: this.code };
+  }
+
+  /// Graceful shutdown (spec 05): requested of the Block, and every hold
+  /// released for good. `immediate`: the run ends at the next boundary.
+  /// Shutting down a held instance never runs it: it ends where it
+  /// stands, every queued step and capture refused (`conflict`), and it
+  /// reads `stopped`, as natively a shut-down instance does.
+  shutdown(immediate = false): void {
+    if (this.shutDown) {
+      if (immediate) this.immediate = true;
+      this.signal();
+      return;
+    }
+    this.heldAtShutdown = this.held();
+    const refused = conflict("the instance is shutting down");
+    for (const action of this.actions.splice(0)) action.fail(refused);
+    this.shutDown = true;
+    this.paused = "released";
+    this.stopHold = false;
+    this.unaccepted.clear();
+    if (immediate) this.immediate = true;
+    this.built.iso.requestShutdown();
+    if (!this.started) {
+      this.finish(0);
+      return;
+    }
+    this.signal();
+  }
+
+  // === The public Block's store ===
+
+  /// A read or write through the public Block's store: a server-protocol
+  /// Request, answered once the Block responds (while the instance is
+  /// held it waits in the mailbox).
+  request(op: "read" | "write", path: string, data: unknown = null): Promise<StoreValue | undefined> {
+    if (this.terminal()) {
+      return Promise.reject(new StoreError(status.OVERLOADED, "store temporarily unavailable", { kind: "overloaded" }));
+    }
+    const id = this.built.iso.enqueue(op, path, data);
+    return new Promise((resolve, reject) => {
+      this.waiters.set(id, { op, path, resolve, reject });
+      this.signal();
+    });
+  }
+
+  private answered(id: number, value: unknown): void {
+    const waiter = this.waiters.get(id);
+    if (waiter === undefined) return;
+    this.waiters.delete(id);
+    try {
+      waiter.resolve(answerOf(waiter.op, waiter.path, value));
+    } catch (error) {
+      waiter.reject(error);
+    }
+  }
+
+  // === Holds ===
+
+  /// Why the instance cannot be held, if it cannot.
+  private holdable(): void {
+    if (this.state === "failed") throw conflict(`the instance cannot be held: block '${this.key}' failed`);
+    if (this.shutDown) throw conflict("the instance cannot be held: it is shutting down");
+  }
+
+  /// `paused true` also needs the Block not replaying.
+  private pausable(): void {
+    this.holdable();
+    if (this.driver.replayingNow() && this.status !== "finished") {
+      throw conflict(`the instance cannot be paused: block '${this.key}' is being replayed`);
+    }
+  }
+
+  /// Whether the caller is a turn of this instance (its own Block, mid
+  /// turn).
+  private inside(): boolean {
+    return this.turns.inTurn;
+  }
+
+  /// `paused` as it reads.
+  pausedValue(): boolean | string {
+    return this.paused === "pending" ? "pending" : this.paused === "taken";
+  }
+
+  /// `write <inst>/paused`: take (`true`) or release the management hold.
+  setPaused(paused: boolean): void {
+    if (!paused) {
+      // A fork acts on nothing until its effects are accepted.
+      const mount = [...this.unaccepted].sort()[0];
+      if (mount !== undefined) {
+        throw conflict(`the fork's checkpoint lists the effect '${mount}', not accepted: write it to accept first`);
+      }
+      this.paused = "released";
+      this.signal();
+      return;
+    }
+    this.pausable();
+    if (this.paused === "taken") return;
+    if (this.inside()) {
+      // Taken once the caller's turn returns.
+      this.paused = "pending";
+      this.deferred.push(() => {
+        if (this.paused === "pending") this.paused = "taken";
+      });
+      return;
+    }
+    this.paused = "taken";
+    this.signal();
+  }
+
+  /// `accept`, as it reads.
+  acceptValue(): string[] {
+    return [...this.accepted].sort();
+  }
+
+  /// `write <inst>/accept [mount, …]`: accept these too.
+  accept(mounts: Iterable<string>): void {
+    for (const mount of mounts) {
+      this.unaccepted.delete(mount);
+      this.accepted.add(mount);
+    }
+    this.signal();
+  }
+
+  /// `write <inst>/blocks/<b>/turn {"resume": true}`: release the stop hold.
+  resume(): void {
+    this.stopHold = false;
+    this.signal();
+  }
+
+  /// `<inst>/blocks/<b>/turn`.
+  turnValue(): Record<string, unknown> {
+    const value: Record<string, unknown> = {
+      status: this.status,
+      held: this.held(),
+      turns: this.driver.count,
+      unit: this.spec.unit,
+      checkpointable: this.shape.reason === undefined,
+    };
+    if (this.shape.reason !== undefined) value["reason"] = this.shape.reason;
+    if (this.stamp !== undefined) value["stamp"] = exactInteger(this.stamp);
+    if (this.turns.wake !== undefined) value["wake"] = this.turns.wake.value;
+    if (this.stepPending) value["step"] = "pending";
+    else if (this.stepFailed !== undefined) value["step"] = { failed: this.stepFailed };
+    return value;
+  }
+
+  /// Queue an action; it holds its hold from now until it ends.
+  private act(action: Action): void {
+    if (this.shutDown) {
+      action.fail(conflict("the instance is shutting down"));
+      return;
+    }
+    this.actions.push(action);
+    this.signal();
+  }
+
+  /// `write <inst>/blocks/<b>/step {"budget": n}`: one ordinary turn with
+  /// `budget`, under a hold of its own; answers when that turn returns (at
+  /// once, `turn.step` reading `pending`, from inside the instance).
+  step(budget: bigint): Promise<void> {
+    this.holdable();
+    this.steppable();
+    if (this.inside()) {
+      this.stepPending = true;
+      this.stepFailed = undefined;
+      this.deferred.push(() => {
+        this.act({
+          run: async () => {
+            this.stepPending = false;
+            this.holdable();
+            this.steppable();
+            this.stepTurn(budget);
+          },
+          fail: (error) => {
+            this.stepPending = false;
+            this.stepFailed = error instanceof Error ? error.message : String(error);
+          },
+        });
+      });
+      return Promise.resolve();
+    }
+    return new Promise((resolve, reject) => {
+      this.act({
+        run: async () => {
+          this.holdable();
+          this.steppable();
+          this.stepTurn(budget);
+          resolve();
+        },
+        fail: reject,
+      });
+    });
+  }
+
+  /// A step's turn: one that traps fails the Block (`TurnFailed`, which
+  /// the drive loop turns into the instance's failure), whereas a step
+  /// refused before its turn only fails the step.
+  private stepTurn(budget: bigint): void {
+    try {
+      this.runTurn(budget);
+    } catch (error) {
+      throw new TurnFailed(error);
+    }
+  }
+
+  private steppable(): void {
+    const refused = (why: string): StoreError => conflict(`cannot step block '${this.key}': ${why}`);
+    if (this.driver.replayingNow()) throw refused("it is being replayed (seek it by unit instead)");
+    if (this.status === "created") throw refused("it has not started");
+    if (this.status === "finished") throw refused("it has finished");
+  }
+
+  // === Checkpoints ===
+
+  /// Why the instance cannot be captured, if it cannot.
+  capturable(): void {
+    this.pausable();
+    if (this.shape.reason !== undefined) {
+      throw conflict(`cannot checkpoint: block '${this.key}' is not checkpointable: ${this.shape.reason}`);
+    }
+    if (this.status === "finished") throw conflict(`cannot checkpoint: block '${this.key}' has finished`);
+  }
+
+  /// Take a checkpoint (spec 16, *Taking a checkpoint*): under a hold of
+  /// its own, at the boundary, the Block's part, then the whole value,
+  /// committed. `assemble` builds the value from the part (manage.ts).
+  /// From inside the instance the request was answered already, with the
+  /// pending `request.id`; the capture runs after the caller's turn.
+  capture(
+    request: CaptureRequest,
+    assemble: (part: Record<string, unknown> | undefined, job: CaptureJob) => Promise<{ id: number; value: StoreValue }>,
+  ): Promise<number> {
+    this.capturable();
+    const job = (): Promise<number> =>
+      new Promise((resolve, reject) => {
+        this.act({
+          run: async () => {
+            this.capturable();
+            const capture = new CaptureJob(request.archive);
+            try {
+              const part = this.status === "created" ? undefined : await this.part(capture);
+              const { id, value } = await assemble(part, capture);
+              capture.commit(id, value);
+              resolve(id);
+            } catch (error) {
+              capture.fail();
+              throw error;
+            }
+          },
+          fail: (error) => {
+            if (request.id !== undefined && request.archive.checkpoint(request.id) !== undefined) {
+              request.archive.fail(request.id, error);
+            }
+            reject(error);
+          },
+        });
+      });
+    if (this.inside() && request.id !== undefined) {
+      const id = request.id;
+      this.deferred.push(() => {
+        job().catch(() => {
+          // Its failure is the pending entry's (`{"failed": …}`).
+        });
+      });
+      return Promise.resolve(id);
+    }
+    return job();
+  }
+
+  /// This Block's part of a checkpoint (spec 16, *What a checkpoint
+  /// holds*), read at its boundary: its status, stamp, turns and wake set;
+  /// its memory, as pages (asking `written_pages` when it exports it); its
+  /// mutable globals; and its namespace's state.
+  private async part(job: CaptureJob): Promise<Record<string, unknown>> {
+    const exports = this.guest.exports as unknown as Record<string, unknown>;
+    const memory = this.guest.exports.memory;
+    const pages = memory.buffer.byteLength / PAGE_SIZE;
+    let hint: Set<number> | undefined;
+    const written = exports["written_pages"];
+    if (typeof written === "function") {
+      let ptr: number;
+      try {
+        ptr = (written as () => number)() >>> 0;
+      } catch (error) {
+        this.tracker.forget();
+        throw conflict(`written_pages trapped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      const length = Math.ceil(pages / 8);
+      if (ptr + length > memory.buffer.byteLength) {
+        // The call reset the guest's tracking: what it reported is lost,
+        // so the next capture hashes all.
+        this.tracker.forget();
+        throw conflict(`written_pages: the bitmap at ${ptr} lies outside the memory`);
+      }
+      const bitmap = new Uint8Array(memory.buffer, ptr, length);
+      hint = new Set();
+      for (let page = 0; page < pages; page += 1) {
+        if (((bitmap[page >> 3] ?? 0) & (1 << (page & 7))) !== 0) hint.add(page);
+      }
+    }
+    const host = this.guest.takeHostWritten();
+    const { value: memoryValue } = await capturePages(
+      new Uint8Array(memory.buffer),
+      this.tracker,
+      hint,
+      host,
+      job,
+    );
+    const globals = captureGlobals(this.shape.globals, this.guest.globals());
+    const iso = this.built.iso.capture();
+    for (const field of GUEST_ISO_FIELDS) if (Object.hasOwn(iso, field)) iso[field] = guestOut(iso[field]);
+    const part: Record<string, unknown> = {
+      status: this.status,
+      turns: this.driver.count,
+      globals,
+      memory: memoryValue,
+      iso,
+      providers: {},
+      effects: this.built.namespace.effects(this.built.lens),
+    };
+    if (this.stamp !== undefined) part["stamp"] = exactInteger(this.stamp);
+    const wake = this.turns.wake;
+    if (wake !== undefined) part["wake"] = guestOut(wake.value);
+    if (this.turns.afters !== undefined) {
+      part["wake_after"] = this.turns.afters.map((at) => (at === undefined ? null : exactInteger(at)));
+    }
+    const state = this.driver.state;
+    if (state.kind === "running" && state.remainder !== undefined) part["remainder"] = exactInteger(state.remainder);
+    const recording = this.built.recording;
+    if (recording !== undefined) part["cursor"] = { operations: recording.operations };
+    return part;
+  }
+
+  /// The Block's artifact blob Reference and declared names, for the
+  /// checkpoint's entry.
+  entryFields(artifact: string): Record<string, unknown> {
+    const fields: Record<string, unknown> = { artifact: itemLink("blobs", artifact), unit: this.spec.unit };
+    if (this.replayKey !== undefined) fields["replay_key"] = this.replayKey;
+    return fields;
+  }
+
+  /// The key a restore matches this Block's entry by.
+  get baseKey(): string {
+    return baseKey(this.key);
+  }
+}
+
+/// A wake set's value as `iso/turn/wake` holds it.
+function parseWake(value: StoreValue): Turns["wake"] {
+  return parseWakeSet(value);
+}

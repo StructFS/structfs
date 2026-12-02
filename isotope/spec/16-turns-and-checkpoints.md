@@ -9,8 +9,9 @@ taking, the page and blob stores, incremental capture, restoring,
 stage 3: *Observation* — the observation path, confined observation
 turns, the arena, in-place rollback, forks and live views, with `fw
 restore --observe` and `fw --record`'s observation log). The browser host
-has stage 1 but *Turns Under Determinism*; the rest is later (*What
-Changes From Today*).
+has stage 1 but *Turns Under Determinism*, and holds, the management store
+and checkpoints (one turn-driven Block per instance); observation and the
+`Simulation` scheduler are later (*What Changes From Today*).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from
@@ -1995,10 +1996,13 @@ Node checks it needs:
 - the management store with pages and blobs hashed by SubtleCrypto;
 - capture, restore and in-place observation;
 - the transcript lines above in `transcript.ts`;
-- the held-shutdown rule (*Driving*, *Shutdown*). This is a **known
-  divergence** today: shut down, the browser host still releases a
-  stopped Block's stop hold into a turn, where the reference runtime ends
-  it at its gate (`a_stopped_block_shut_down_ends_at_its_gate` in
+- the held-shutdown rule (*Driving*, *Shutdown*) everywhere. Its
+  instances (`instance.ts`) follow it: shut down held, they end where
+  they stand. Its bare turn driver (`driveTurns` in `turns.ts`, a Block
+  run without an instance) is a **known divergence**: shut down, it
+  still releases a stopped Block's stop hold into a turn, where the
+  reference runtime ends the Block at its gate
+  (`a_stopped_block_shut_down_ends_at_its_gate` in
   `featherweight/runtime/tests/turns_cross_host.rs`). The browser's next
   stage fixes it.
 
