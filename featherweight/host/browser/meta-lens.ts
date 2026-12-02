@@ -271,6 +271,24 @@ export class MetaLens {
     return { kind: "found", descriptor: parsed.descriptor, pinned: inserted !== undefined };
   }
 
+  /// The descriptor `at` declares, read without pinning it (spec 16: an
+  /// observation turn's reads change nothing a recording pins), in every
+  /// mode, replay included: pinned first, otherwise the mount's lens, read
+  /// live. `undefined` when none can be read.
+  peek(at: string): Descriptor | undefined {
+    const routed = this.route(at);
+    if (routed === undefined) return undefined;
+    const { mount, rest } = routed;
+    const pinned = this.meta.get(mount.prefix)?.lookup(rest);
+    if (pinned !== undefined) return pinned;
+    try {
+      const found = mount.store.read(rest.length === 0 ? "meta" : `meta/${rest.join("/")}`);
+      return found === undefined ? undefined : descriptorOf(found)?.descriptor;
+    } catch {
+      return undefined;
+    }
+  }
+
   /// The class the transcript obeys for `at`: the `/iso` defaults beneath
   /// `iso/`; a pinned descriptor's beneath a mount; none otherwise.
   classOf(at: string): Class | undefined {

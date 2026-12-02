@@ -29,12 +29,15 @@ import {
   guestOut,
   GUEST_ISO_FIELDS,
   restoreInto,
+  RollbackBase,
   Tracker,
   type BlockPlan,
 } from "./checkpoint.ts";
 import { watchError } from "./net-grant.ts";
 import type { ResumeView } from "./net-resume.ts";
 import type { TriedRead } from "./net-store.ts";
+import { Observations } from "./observe.ts";
+import type { SessionEvent } from "./session.ts";
 import type { Archive } from "./archive.ts";
 import { itemLink, PAGE_SIZE } from "./archive.ts";
 import type { ConsoleSide } from "./console.ts";
@@ -54,6 +57,7 @@ import {
   checkReplayKey,
   FINISHED,
   IDLE,
+  manifestArena,
   manifestReplayKey,
   parseWakeSet,
   ReplayKeyMismatch,
@@ -62,9 +66,10 @@ import {
   TurnDriver,
   turnDeclaration,
   Turns,
+  woke,
   type TurnSpec,
 } from "./turns.ts";
-import { moduleShape, type ModuleShape } from "./wasm-module.ts";
+import { PIN_GLOBAL, type ModuleShape } from "./wasm-module.ts";
 
 /// A Block's turn status, as `<inst>/blocks/<b>/turn` reads it.
 export type BlockStatus = "created" | "running" | "idle" | "stopped" | "finished";
@@ -139,6 +144,15 @@ export interface InstanceOptions {
   /// Told of every stdout/stderr line and log the Block writes.
   onStdio?: (stream: string, text: string) => void;
   onLog?: (level: string, value: unknown) => void;
+  /// The page store in-place observations roll back from (spec 16): the
+  /// management store's archive.
+  archive?: Archive;
+  /// The session log's witness (spec 12): every boundary operation and
+  /// turn line, under the Block's key.
+  session?: (event: SessionEvent) => void;
+  /// The observation log's witness (spec 16, *A separate witness*): every
+  /// operation of the Block's observation turns.
+  onObservation?: (event: SessionEvent) => void;
 }
 
 /// An action serialized on the instance: a capture or a step, each holding
@@ -295,6 +309,20 @@ export class Instance {
   private readonly restoredHeld: boolean;
   private readonly network: NetworkWire | undefined;
   private readonly netWatches: Map<number, AbortController>;
+
+  // Observation (spec 16, *Observation*).
+  /// The Block's observation Requests.
+  readonly observations: Observations;
+  /// Its declared observation arena, in bytes (empty without one).
+  private readonly arena: [number, number];
+  /// The global that pins its memory in an observation turn
+  /// (wasm-module.ts `pinnable`); none for a module that never grows it.
+  private readonly pin: WebAssembly.Global | undefined;
+  private readonly archive: Archive | undefined;
+  /// This boundary's batch of observations was served: what is posted
+  /// from now on waits for the next one, unless the Block waits here
+  /// anyway (idle with no wake due, or held).
+  private observed = false;
   private idle: IdleWait | undefined;
   private wakeUp: (() => void) | undefined;
   /// Signalled while the drive loop was not waiting: its next wait ends at
@@ -312,10 +340,16 @@ export class Instance {
     spec: TurnSpec,
     turns: Turns,
     netWatches: Map<number, AbortController>,
+    observations: Observations,
   ) {
     this.id = options.id;
     this.restoredHeld = options.held === true;
     this.netWatches = netWatches;
+    this.observations = observations;
+    observations.onPosted = () => this.signal();
+    const pin = (guest.exports as unknown as Record<string, unknown>)[PIN_GLOBAL];
+    this.pin = pin instanceof WebAssembly.Global ? pin : undefined;
+    this.archive = options.archive;
     const network = options.network;
     this.network =
       network === undefined
@@ -335,6 +369,7 @@ export class Instance {
     this.turns = turns;
     const manifest = guest.manifest();
     this.replayKey = manifestReplayKey(manifest);
+    this.arena = manifestArena(manifest) ?? [0, 0];
     const max = (manifest.memory as { max?: unknown } | undefined)?.max;
     this.memoryMax = typeof max === "number" ? max : undefined;
     this.unaccepted = new Set(options.unaccepted ?? []);
@@ -343,7 +378,7 @@ export class Instance {
     this.ended = new Promise((resolve) => {
       this.ending = resolve;
     });
-    const drive = {
+    const drive: ConstructorParameters<typeof TurnDriver>[0] = {
       guest,
       spec,
       turns,
@@ -355,6 +390,8 @@ export class Instance {
       idleReturned: () => built.iso.fixWake(),
       cancelled: () => this.immediate,
     };
+    const session = options.session;
+    if (session !== undefined) drive.witness = (event) => session({ block: options.key, ...event });
     this.driver = new TurnDriver(drive);
   }
 
@@ -427,6 +464,7 @@ export class Instance {
         },
       });
     }
+    const observations = new Observations();
     const config: Parameters<typeof createBlockStore>[0] = {
       block: options.key,
       args: options.args ?? [],
@@ -434,7 +472,13 @@ export class Instance {
       turns,
       stamp: () => guest.stamp(),
       mounts,
+      observations,
     };
+    if (options.onObservation !== undefined) config.onObservation = options.onObservation;
+    if (options.session !== undefined) {
+      config.session = options.key;
+      config.witness = options.session;
+    }
     if (options.determinism.mode === "seeded") {
       config.determinism = { seed: options.determinism.seed, block: options.key };
     }
@@ -449,7 +493,7 @@ export class Instance {
     const built = createBlockStore(config);
     target = built.store;
     checkReplayKey(manifest, built);
-    const made = new Instance(options, guest, built, spec, turns, netWatches);
+    const made = new Instance(options, guest, built, spec, turns, netWatches, observations);
     instance = made;
     // A restore that fails here started nothing; its caller releases the
     // network view it made.
@@ -593,8 +637,16 @@ export class Instance {
       for (;;) {
         // Shut down while held, or immediately: the instance ends where it
         // stands — no turn, and it never goes live (no thaw, no re-armed
-        // timers, no restored terminal mode).
-        if (this.shutDown && (this.immediate || this.heldAtShutdown)) break;
+        // timers, no restored terminal mode) — and serves no observation
+        // pending then, which would now be a live view of it.
+        if (this.shutDown && (this.immediate || this.heldAtShutdown)) {
+          if (this.heldAtShutdown) {
+            this.observations.failAll(
+              conflict(`cannot observe block '${this.key}': its instance was shut down while held`),
+            );
+          }
+          break;
+        }
         // Actions are serialized, in arrival order; each runs while its
         // own hold is established (no turn is in flight between turns).
         const action = this.actions.shift();
@@ -621,7 +673,8 @@ export class Instance {
         }
         if (this.status === "finished") {
           // Finished by a step while held: the run ends once the last hold
-          // is released.
+          // is released. It has no more observation turns.
+          this.observations.failAll(conflict(`cannot observe block '${this.key}': it has finished`));
           if (!this.held()) break;
           await this.changed();
           continue;
@@ -639,10 +692,25 @@ export class Instance {
           this.idle?.cancel();
           this.idle = undefined;
           this.built.iso.freeze();
+          // Where the Block waits anyway, observations are served as they
+          // come, in place.
+          if (this.observations.hasPending()) {
+            await this.observeBatch();
+            continue;
+          }
           await this.changed();
           continue;
         }
         this.built.iso.thaw();
+        // At each boundary of a running Block, one batch of observations
+        // (spec 16, *One batch per boundary*): those pending as it begins.
+        // What is posted meanwhile waits for the next boundary, after the
+        // Block's next turn.
+        if (!this.observed && this.observations.hasPending()) {
+          await this.observeBatch();
+          this.observed = true;
+          continue;
+        }
         const gate = this.driver.gate();
         if (gate === "end") break;
         if (gate === "release") {
@@ -655,8 +723,16 @@ export class Instance {
           this.idle ??= this.built.iso.beginIdle();
           const woke = this.idle.poll();
           if (woke === undefined) {
+            // Idle with no wake due: observations are served as they come,
+            // without waking it — its wait resumes with the same instants,
+            // so a viewer never delays a wake.
+            if (this.observations.hasPending()) {
+              await this.observeBatch();
+              continue;
+            }
             // Until something falls due, or a wakeup: a Request, a hold, a
-            // step, a shutdown, the console's nudge, a routed watch firing.
+            // step, a shutdown, the console's nudge, a routed watch firing,
+            // an observation.
             await this.changed(this.idle.waitMs());
             continue;
           }
@@ -676,6 +752,10 @@ export class Instance {
 
   /// One turn (an ordinary one, or a step's), its result applied.
   private runTurn(step: bigint | undefined): number {
+    // The Block runs: an in-place observation's base no longer describes
+    // it, and the next boundary serves a batch of its own.
+    this.tracker.dropBase();
+    this.observed = false;
     let result: number;
     try {
       result = this.driver.turn(step);
@@ -738,6 +818,10 @@ export class Instance {
     } catch {
       // Releasing what the Block held never fails its end.
     }
+    // Its run is over: no more observations, and its rollback base goes
+    // with its pages.
+    this.observations.close(this.key, "its run is over");
+    this.tracker.dropBase();
     const ended = conflict(`block '${this.key}' ended before it was captured`);
     for (const action of this.actions.splice(0)) action.fail(ended);
     for (const waiter of this.waiters.values()) {
@@ -972,6 +1056,269 @@ export class Instance {
     if (this.status === "finished") throw refused("it has finished");
   }
 
+  // === Observation (spec 16, *Observation*) ===
+
+  /// `read <inst>/blocks/<b>/observe/<path>`: an observation Request for
+  /// `path`, answered in an observation turn at the Block's next boundary.
+  /// On a held instance it is an action of its own, in arrival order among
+  /// steps and captures, rolled back in place; on a running one a live
+  /// view. Refused `permission_denied` from the Block's own turn (no turn
+  /// ever waits on an observation), and `conflict` for a Block with no
+  /// observation turns: not started, its run over, or not checkpointable
+  /// (what its turn did could not all be put back).
+  observe(path: string): Promise<StoreValue | undefined> {
+    if (this.inside()) {
+      return Promise.reject(
+        new StoreError(
+          status.PERMISSION_DENIED,
+          "observation is reachable only from the management side, not from a block",
+          { kind: "permission_denied" },
+        ),
+      );
+    }
+    const refused = (why: string): Promise<never> => Promise.reject(conflict(`cannot observe block '${this.key}': ${why}`));
+    if (!this.started) return refused("it has not started");
+    if (this.terminal() || this.shutDown) return refused("its run is over");
+    if (this.status === "finished") return refused("it has finished");
+    if (this.shape.reason !== undefined) return refused(`it is not checkpointable: ${this.shape.reason}`);
+    const answer = this.observations.post(path, this.key);
+    if (this.held()) {
+      // In place: an action of its own, holding its hold until it ends.
+      this.act({
+        run: async () => {
+          await this.observeBatch();
+        },
+        fail: (error) => this.observations.failAll(error),
+      });
+    }
+    return answer;
+  }
+
+  /// A boundary's observations (spec 16): the Requests pending as it
+  /// begins, as one batch — in as many observation turns as re-offering
+  /// takes, none offered a Request posted meanwhile.
+  private async observeBatch(): Promise<void> {
+    const batch = this.observations.pendingTokens();
+    while (this.observations.pendingAmong(batch)) await this.observeTurn(batch);
+  }
+
+  /// One observation turn (spec 16, *The observation path*): `turn(0)`
+  /// with `woke` `observe`, offered the Requests of `batch` still pending.
+  /// Unrecorded and confined (block-store.ts `observationStore`); memory
+  /// pinned at its size; every import's ret record and answer confined to
+  /// the arena; the mutable globals, the arena and `woke` put back after
+  /// it; its result ignored. On a held instance every page it wrote is
+  /// rolled back from the base. On a running one it is a live view: a trap
+  /// fails the Block, and so does — verified — a write outside the arena.
+  private async observeTurn(batch: ReadonlySet<number>): Promise<void> {
+    const observations = this.observations;
+    const refuse = (error: unknown): void => {
+      observations.begin(batch);
+      observations.end(error);
+    };
+    if (this.shape.reason !== undefined) {
+      refuse(conflict(`cannot observe: the block is not checkpointable: ${this.shape.reason}`));
+      return;
+    }
+    const held = this.held();
+    const archive = this.archive;
+    const verify = archive?.verify === true;
+    if (held) {
+      if (archive === undefined) {
+        refuse(conflict("cannot observe in place: the instance has no page store"));
+        return;
+      }
+      if (this.tracker.base === undefined) {
+        try {
+          this.tracker.base = await this.rollbackBase(archive);
+        } catch (error) {
+          refuse(error);
+          return;
+        }
+      }
+    }
+    const memory = this.guest.exports.memory;
+    const [arenaStart, arenaEnd] = this.arena;
+    const saved = this.saveGlobals();
+    if (saved instanceof StoreError) {
+      refuse(saved);
+      return;
+    }
+    const arena =
+      arenaEnd > arenaStart && arenaEnd <= memory.buffer.byteLength
+        ? new Uint8Array(memory.buffer, arenaStart, arenaEnd - arenaStart).slice()
+        : undefined;
+    const savedWoke = this.turns.woke;
+    // Live verification: every page outside the arena, before.
+    const before = !held && verify ? new Uint8Array(memory.buffer).slice() : undefined;
+    observations.begin(batch);
+    this.guest.beginObserving([arenaStart, arenaEnd]);
+    if (this.pin !== undefined) this.pin.value = 1;
+    this.turns.begin(woke("observe"));
+    let trapped: StoreError | undefined;
+    try {
+      this.guest.turn(0n);
+    } catch (error) {
+      trapped = new StoreError(
+        status.OTHER,
+        `the observation turn trapped: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    this.turns.end();
+    this.turns.woke = savedWoke;
+    if (this.pin !== undefined) this.pin.value = 0;
+    const wrote = this.guest.endObserving();
+    if (held) {
+      let checked: unknown;
+      try {
+        this.observedInPlace(wrote, trapped !== undefined, verify);
+      } catch (error) {
+        checked = error;
+      }
+      this.restoreGlobals(saved);
+      observations.end(trapped ?? checked);
+      return;
+    }
+    if (arena !== undefined) new Uint8Array(memory.buffer).set(arena, arenaStart);
+    this.restoreGlobals(saved);
+    // A running instance: nothing vouches for the Block's state after a
+    // trap, or a write outside its arena.
+    let failed: StoreError | undefined = trapped;
+    if (failed === undefined && before !== undefined && this.wroteOutside(before, new Uint8Array(memory.buffer))) {
+      failed = conflict("observation turn wrote outside its arena");
+    }
+    observations.end(failed);
+    if (failed !== undefined) throw failed;
+  }
+
+  /// Every mutable global the module exports, and its value now (spec 16,
+  /// *Globals are restored, always*); a refusal when one cannot be read.
+  private saveGlobals(): [WebAssembly.Global, unknown][] | StoreError {
+    const exported = this.guest.globals();
+    const saved: [WebAssembly.Global, unknown][] = [];
+    for (const { name } of this.shape.globals) {
+      const global = exported.get(name);
+      if (global === undefined) continue;
+      try {
+        saved.push([global, global.value]);
+      } catch {
+        return conflict(`cannot observe: the mutable global '${name}' cannot be read by this host`);
+      }
+    }
+    return saved;
+  }
+
+  private restoreGlobals(saved: [WebAssembly.Global, unknown][]): void {
+    for (const [global, value] of saved) global.value = value;
+  }
+
+  /// Whether any page outside the arena differs between `before` and
+  /// `after` (verification of a live view).
+  private wroteOutside(before: Uint8Array, after: Uint8Array): boolean {
+    const [start, end] = this.arena;
+    if (before.length !== after.length) return true;
+    for (let page = 0; page * PAGE_SIZE < after.length; page += 1) {
+      const at = page * PAGE_SIZE;
+      if (at >= start && at < end) continue;
+      for (let i = at; i < at + PAGE_SIZE; i += 1) if (before[i] !== after[i]) return true;
+    }
+    return false;
+  }
+
+  /// Ask the module which pages it wrote since the last call (`undefined`:
+  /// it exports no `written_pages`). A bitmap that cannot be read has
+  /// reset the guest's tracking all the same: the tracker forgets its
+  /// image, so the next capture hashes all (`conflict`).
+  private writtenPages(): Set<number> | undefined {
+    const exports = this.guest.exports as unknown as Record<string, unknown>;
+    const written = exports["written_pages"];
+    if (typeof written !== "function") return undefined;
+    const memory = this.guest.exports.memory;
+    const pages = memory.buffer.byteLength / PAGE_SIZE;
+    let ptr: number;
+    try {
+      ptr = (written as () => number)() >>> 0;
+    } catch (error) {
+      this.tracker.forget();
+      throw conflict(`written_pages trapped: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    const length = Math.ceil(pages / 8);
+    if (ptr + length > memory.buffer.byteLength) {
+      this.tracker.forget();
+      throw conflict(`written_pages: the bitmap at ${ptr} lies outside the memory`);
+    }
+    const bitmap = new Uint8Array(memory.buffer, ptr, length);
+    const hint = new Set<number>();
+    for (let page = 0; page < pages; page += 1) {
+      if (((bitmap[page >> 3] ?? 0) & (1 << (page & 7))) !== 0) hint.add(page);
+    }
+    return hint;
+  }
+
+  /// The rollback base at this boundary: the pages `written_pages` reports
+  /// now and those replies were written into since the last capture, with
+  /// the last committed image.
+  private async rollbackBase(archive: Archive): Promise<RollbackBase> {
+    const hint = this.writtenPages();
+    const host = this.guest.takeHostWritten();
+    return RollbackBase.take(new Uint8Array(this.guest.exports.memory.buffer), this.tracker, hint, host, archive);
+  }
+
+  /// After an observation turn on a held instance (spec 16, *Inspecting a
+  /// held instance in place*): find the pages it wrote — those
+  /// `written_pages` reports, the arena, and those the host wrote into;
+  /// every page that differs from the base without the hint, after a trap,
+  /// or when the hint cannot be read — and put them back from the base.
+  /// Under verification every page is compared, and a page that changed
+  /// which neither the hint nor the host's own writes account for fails
+  /// the observation `conflict` (it is put back all the same).
+  private observedInPlace(wrote: [number, number][], trapped: boolean, verify: boolean): void {
+    // The hint resets the guest's tracking; the rollback restores the
+    // tracking as the base holds it, so nothing is added to the dirty
+    // union. (A bitmap that cannot be read compares every page.)
+    let hint: Set<number> | undefined;
+    if (!trapped) {
+      try {
+        hint = this.writtenPages();
+      } catch {
+        hint = undefined;
+      }
+    }
+    const base = this.tracker.base;
+    if (base === undefined) throw conflict("the rollback base is gone");
+    const data = new Uint8Array(this.guest.exports.memory.buffer);
+    const pages = new Set<number>();
+    for (const [start, end] of wrote) {
+      if (end <= start) continue;
+      for (let page = Math.floor(start / PAGE_SIZE); page <= Math.floor((end - 1) / PAGE_SIZE); page += 1) {
+        pages.add(page);
+      }
+    }
+    const [arenaStart, arenaEnd] = this.arena;
+    for (let page = arenaStart / PAGE_SIZE; page < arenaEnd / PAGE_SIZE; page += 1) pages.add(page);
+    let under: number | undefined;
+    if (hint !== undefined && !verify) {
+      for (const page of hint) pages.add(page);
+    } else if (hint !== undefined) {
+      for (const page of hint) pages.add(page);
+      for (const changed of base.differing(data)) {
+        if (!hint.has(changed) && under === undefined && !base.onlyHostWrote(data, changed, wrote)) under = changed;
+        pages.add(changed);
+      }
+    } else {
+      for (const page of base.differing(data)) pages.add(page);
+    }
+    base.restore(data, pages);
+    this.tracker.rolledBack += pages.size;
+    if (under !== undefined) throw conflict(`written_pages under-reported page ${under}`);
+  }
+
+  /// The pages in-place observations have rolled back, in all (spec 16's
+  /// cost gate measures it).
+  get pagesRolledBack(): number {
+    return this.tracker.rolledBack;
+  }
+
   // === Checkpoints ===
 
   /// Why the instance cannot be captured, if it cannot.
@@ -1034,40 +1381,18 @@ export class Instance {
   /// its memory, as pages (asking `written_pages` when it exports it); its
   /// mutable globals; and its namespace's state.
   private async part(job: CaptureJob): Promise<Record<string, unknown>> {
-    const exports = this.guest.exports as unknown as Record<string, unknown>;
     const memory = this.guest.exports.memory;
-    const pages = memory.buffer.byteLength / PAGE_SIZE;
-    let hint: Set<number> | undefined;
-    const written = exports["written_pages"];
-    if (typeof written === "function") {
-      let ptr: number;
-      try {
-        ptr = (written as () => number)() >>> 0;
-      } catch (error) {
-        this.tracker.forget();
-        throw conflict(`written_pages trapped: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      const length = Math.ceil(pages / 8);
-      if (ptr + length > memory.buffer.byteLength) {
-        // The call reset the guest's tracking: what it reported is lost,
-        // so the next capture hashes all.
-        this.tracker.forget();
-        throw conflict(`written_pages: the bitmap at ${ptr} lies outside the memory`);
-      }
-      const bitmap = new Uint8Array(memory.buffer, ptr, length);
-      hint = new Set();
-      for (let page = 0; page < pages; page += 1) {
-        if (((bitmap[page >> 3] ?? 0) & (1 << (page & 7))) !== 0) hint.add(page);
-      }
+    // The capture calls into the guest (`written_pages` rewrites its
+    // tracking): an observation's base no longer describes it. It goes
+    // once the capture has selected its pages, so those they share stay.
+    let memoryValue: Record<string, unknown>;
+    try {
+      const hint = this.writtenPages();
+      const host = this.guest.takeHostWritten();
+      ({ value: memoryValue } = await capturePages(new Uint8Array(memory.buffer), this.tracker, hint, host, job));
+    } finally {
+      this.tracker.dropBase();
     }
-    const host = this.guest.takeHostWritten();
-    const { value: memoryValue } = await capturePages(
-      new Uint8Array(memory.buffer),
-      this.tracker,
-      hint,
-      host,
-      job,
-    );
     const globals = captureGlobals(this.shape.globals, this.guest.globals());
     const iso = this.built.iso.capture();
     for (const field of GUEST_ISO_FIELDS) if (Object.hasOwn(iso, field)) iso[field] = guestOut(iso[field]);

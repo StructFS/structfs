@@ -351,9 +351,126 @@ fn net_waiter() -> String {
     )
 }
 
+// === Observation's variants (as featherweight-runtime's tests/checkpoints.rs
+// derives them) ===
+
+/// What the counter's `written_pages` reports: its bitmap, page 0 and page
+/// 6 (its observation arena).
+const REPORT: &str = "(i32.or (i32.load8_u (i32.const 2700)) (i32.const 65))";
+
+/// `turn-counter-badhint`: its hint never reports page 6, the arena its
+/// observation turns write (spec 16, *The fixture guest*).
+fn counter_badhint() -> String {
+    let wat = counter_wat();
+    assert!(wat.contains(REPORT));
+    wat.replace(REPORT, &format!("(i32.and {REPORT} (i32.const 0xbf))"))
+}
+
+/// The locals line of the counter's observation turn, where its variants
+/// change it.
+const OBSERVE_LOCALS: &str =
+    "(func $observe (result i32)\n    (local $p i32) (local $end i32) (local $path i32) (local $pn i32) (local $tok i32)";
+
+/// `turn-counter-leaky`: its observation turns also write page 7, outside
+/// the arena.
+fn counter_leaky() -> String {
+    let wat = counter_wat();
+    assert!(wat.contains(OBSERVE_LOCALS));
+    wat.replace(
+        OBSERVE_LOCALS,
+        &format!("{OBSERVE_LOCALS}\n    (i32.store8 (i32.const 458800) (i32.const 1))"),
+    )
+}
+
+/// `turn-counter-heapalloc`: its `block_alloc` stays the ordinary one in
+/// observation turns.
+fn counter_heapalloc() -> String {
+    let wat = counter_wat();
+    let arena = "    (if (global.get $arena)\n      (then";
+    assert!(wat.contains(arena));
+    wat.replace(arena, "    (if (i32.const 0)\n      (then")
+}
+
+/// The counter's last answer, for anything else it is asked.
+const OBSERVED_ELSE: &str = "    (drop (call $write (local.get $tok) (local.get $tn) (i32.const 1392) (i32.const 31)\n      (i32.const 393232))))";
+
+/// `turn-counter-arena-writer`: a two-page arena (pages 6 and 7) whose
+/// observation turns, once they have answered, write a byte of page 7 —
+/// which neither its hint nor the host's deliveries name, so only the
+/// arena restore puts it back — and which answers `leak` with that byte as
+/// the turn found it.
+fn counter_arena_writer() -> String {
+    let wat = counter_wat();
+    let arena = r#"\22observation_arena\22:{\22first\22:6,\22pages\22:1}"#;
+    let end = "        (br $scan)))\n    (i32.const 2))";
+    assert!(wat.contains(arena) && wat.contains(OBSERVED_ELSE));
+    assert_eq!(wat.matches(end).count(), 1);
+    wat.replace(arena, &arena.replace("pages\\22:1", "pages\\22:2"))
+        .replace(
+            end,
+            "        (br $scan)))\n    (i32.store8 (i32.const 458800) (i32.const 1))\n    \
+             (i32.const 2))",
+        )
+        .replace(
+            OBSERVED_ELSE,
+            &format!(
+                "    (if (i32.eq (local.get $c) (i32.const 108)) (then
+      (call $obs_send (local.get $tok) (local.get $tn)
+        (call $obs_num (i64.load8_u (i32.const 458800)) (call $obs_begin)))
+      (return)))
+{OBSERVED_ELSE}"
+            ),
+        )
+}
+
+/// `turn-counter-reporting`: also answers `report` in its observation
+/// turns: the byte its `written_pages` last reported at 2704.
+fn counter_reporting() -> String {
+    let wat = counter_wat();
+    assert!(wat.contains(OBSERVED_ELSE));
+    wat.replace(
+        OBSERVED_ELSE,
+        &format!(
+            "    (if (i32.eq (local.get $c) (i32.const 114)) (then
+      (call $obs_send (local.get $tok) (local.get $tn)
+        (call $obs_num (i64.load8_u (i32.const 2704)) (call $obs_begin)))
+      (return)))
+{OBSERVED_ELSE}"
+        ),
+    )
+}
+
+/// `turn-counter-stamper`: its observation turns move `turn_stamp` (a
+/// global put back after the turn).
+fn counter_stamper() -> String {
+    let wat = counter_wat();
+    assert!(wat.contains(OBSERVE_LOCALS));
+    wat.replace(
+        OBSERVE_LOCALS,
+        &format!("{OBSERVE_LOCALS}\n    (global.set $ticks (i64.const 999999))"),
+    )
+}
+
+/// `turn-selfobserve`: wired its own management store at
+/// `services/manage`, its second turn reads its own `observe/count`
+/// (refused at once: observation is the management side's), and it
+/// finishes.
+fn selfobserve() -> String {
+    let block = PathComponent::encode("held/c").to_string();
+    let observe = format!("services/manage/instances/self/blocks/{block}/observe/count");
+    scripted(&[(&[], 0), (&[Op::Read(&observe)], 2)], 2)
+}
+
 /// The guests the browser host's checkpoint tests run, by fixture name.
 fn guests() -> Vec<(&'static str, String)> {
     vec![
+        ("turn-counter-badhint.wasm", counter_badhint()),
+        ("turn-counter-leaky.wasm", counter_leaky()),
+        ("turn-counter-heapalloc.wasm", counter_heapalloc()),
+        ("turn-counter-arena-writer.wasm", counter_arena_writer()),
+        ("turn-counter-reporting.wasm", counter_reporting()),
+        ("turn-counter-stamper.wasm", counter_stamper()),
+        ("turn-selfobserve.wasm", selfobserve()),
         ("turn-net.wasm", net()),
         ("turn-sleeper.wasm", sleeper()),
         ("turn-net-waiter.wasm", net_waiter()),

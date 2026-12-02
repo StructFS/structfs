@@ -159,8 +159,9 @@ class Refused extends Error {}
 
 /// Walk one function body's operators to its end, noting its direct
 /// callees and whether it calls indirectly; refuse a table change or a
-/// `data.drop`.
-function walk(reader: Reader): Code {
+/// `data.drop`. `grows` is told of each `memory.grow` (its bytes, opcode
+/// to the end of its memory index).
+function walk(reader: Reader, grows?: (at: number, end: number) => void): Code {
   const code: Code = { callees: new Set(), indirect: false };
   const locals = reader.u32();
   for (let i = 0; i < locals; i += 1) {
@@ -189,12 +190,18 @@ function walk(reader: Reader): Code {
       case 0x24:
       case 0x25:
       case 0x3f:
-      case 0x40:
       case 0xd2:
       case 0xd5:
       case 0xd6:
         reader.u32();
         break;
+      case 0x40: {
+        // memory.grow and its memory index.
+        const at = reader.at - 1;
+        reader.u32();
+        grows?.(at, reader.at);
+        break;
+      }
       case 0x0e: {
         const n = reader.u32();
         for (let i = 0; i <= n; i += 1) reader.u32();
@@ -503,4 +510,184 @@ function readShape(bytes: Uint8Array): ModuleShape {
     for (const name of global.names) exported.push({ name, type: global.type });
   }
   return { globals: exported };
+}
+
+// === Pinning memory in observation turns ===
+
+/// The global a module rewritten by `pinnable` exports: while it is
+/// non-zero, its `memory.grow` returns -1 and grows nothing.
+export const PIN_GLOBAL = "__fw_observing";
+
+/// An unsigned LEB128.
+function leb(n: number): number[] {
+  const out: number[] = [];
+  let rest = n;
+  for (;;) {
+    const byte = rest % 128;
+    rest = Math.floor(rest / 128);
+    if (rest === 0) {
+      out.push(byte);
+      return out;
+    }
+    out.push(byte | 0x80);
+  }
+}
+
+/// A section: its id and where its contents lie.
+interface Section {
+  id: number;
+  start: number;
+  end: number;
+}
+
+/// `bytes` rewritten so an observation turn can pin the memory (spec 16,
+/// *Confined*: memory growth is refused, `memory.grow` returning -1) — a
+/// browser cannot cap a module's own memory, so its code is changed: every
+/// `memory.grow` becomes a call to an appended function that answers -1
+/// while the appended, exported mutable global `__fw_observing` is set,
+/// and grows otherwise. Appended, they shift no index the module uses.
+/// `undefined` for a module with no `memory.grow` (nothing to pin). Only
+/// for a module `moduleShape` judged checkpointable (one memory; the code
+/// decoded).
+export function pinnable(bytes: Uint8Array): Uint8Array | undefined {
+  const reader = new Reader(bytes);
+  reader.skip(8);
+  const sections: Section[] = [];
+  let types = 0;
+  let importedFuncs = 0;
+  let importedGlobals = 0;
+  let funcs = 0;
+  let globals = 0;
+  const bodies: { start: number; end: number; grows: [number, number][] }[] = [];
+  while (!reader.done()) {
+    const id = reader.byte();
+    const size = reader.u32();
+    const start = reader.at;
+    const end = start + size;
+    sections.push({ id, start, end });
+    const counted = new Reader(bytes, start, end);
+    switch (id) {
+      case 1:
+        types = counted.u32();
+        break;
+      case 2: {
+        const count = counted.u32();
+        for (let i = 0; i < count; i += 1) {
+          counted.name();
+          counted.name();
+          const kind = counted.byte();
+          if (kind === 0x00) {
+            counted.u32();
+            importedFuncs += 1;
+          } else if (kind === 0x01) {
+            valueType(counted);
+            limits(counted);
+          } else if (kind === 0x02) {
+            limits(counted);
+          } else if (kind === 0x03) {
+            valueType(counted);
+            counted.byte();
+            importedGlobals += 1;
+          } else if (kind === 0x04) {
+            counted.byte();
+            counted.u32();
+          } else throw new Malformed(`an unknown import kind ${kind}`);
+        }
+        break;
+      }
+      case 3:
+        funcs = counted.u32();
+        break;
+      case 6:
+        globals = counted.u32();
+        break;
+      case 10: {
+        const count = counted.u32();
+        for (let i = 0; i < count; i += 1) {
+          const length = counted.u32();
+          const body = { start: counted.at, end: counted.at + length, grows: [] as [number, number][] };
+          walk(new Reader(bytes, body.start, body.end), (at, after) => body.grows.push([at, after]));
+          bodies.push(body);
+          counted.skip(length);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+    reader.at = end;
+  }
+  if (!bodies.some((body) => body.grows.length > 0)) return undefined;
+  const hook = importedFuncs + funcs;
+  const global = importedGlobals + globals;
+  // Built of parts, never byte by byte: a module may be tens of MiB.
+  const out: Uint8Array[] = [bytes.subarray(0, 8)];
+  const size = (parts: readonly Uint8Array[]): number => parts.reduce((n, part) => n + part.length, 0);
+  const emit = (id: number, contents: Uint8Array[]): void => {
+    out.push(Uint8Array.of(id, ...leb(size(contents))));
+    for (const part of contents) out.push(part);
+  };
+  /// A counted section's contents with one more entry appended.
+  const extended = (section: Section, appended: number[]): Uint8Array[] => {
+    const counted = new Reader(bytes, section.start, section.end);
+    const count = counted.u32();
+    return [Uint8Array.from(leb(count + 1)), bytes.subarray(counted.at, section.end), Uint8Array.from(appended)];
+  };
+  const pinGlobal = [0x7f, 0x01, 0x41, 0x00, 0x0b];
+  const name = [...new TextEncoder().encode(PIN_GLOBAL)];
+  let needGlobals = sections.every((section) => section.id !== 6);
+  const call = Uint8Array.of(0x10, ...leb(hook));
+  for (const section of sections) {
+    // A module with no global section gets one, in its place.
+    if (needGlobals && [7, 8, 9, 12, 10, 11].includes(section.id)) {
+      emit(6, [Uint8Array.of(...leb(1), ...pinGlobal)]);
+      needGlobals = false;
+    }
+    switch (section.id) {
+      case 1:
+        emit(1, extended(section, [0x60, 0x01, 0x7f, 0x01, 0x7f]));
+        break;
+      case 3:
+        emit(3, extended(section, leb(types)));
+        break;
+      case 6:
+        emit(6, extended(section, pinGlobal));
+        break;
+      case 7:
+        emit(7, extended(section, [...leb(name.length), ...name, 0x03, ...leb(global)]));
+        break;
+      case 10: {
+        const counted = new Reader(bytes, section.start, section.end);
+        const count = counted.u32();
+        const contents: Uint8Array[] = [Uint8Array.from(leb(count + 1))];
+        for (const body of bodies) {
+          const rewritten: Uint8Array[] = [];
+          let at = body.start;
+          for (const [grow, after] of body.grows) {
+            rewritten.push(bytes.subarray(at, grow), call);
+            at = after;
+          }
+          rewritten.push(bytes.subarray(at, body.end));
+          contents.push(Uint8Array.from(leb(size(rewritten))));
+          for (const part of rewritten) contents.push(part);
+        }
+        // (func (param i32) (result i32)
+        //   global.get $pin  if (result i32)  i32.const -1
+        //   else  local.get 0  memory.grow 0  end)
+        const hookBody = [0x00, 0x23, ...leb(global), 0x04, 0x7f, 0x41, 0x7f, 0x05, 0x20, 0x00, 0x40, 0x00, 0x0b, 0x0b];
+        contents.push(Uint8Array.of(...leb(hookBody.length), ...hookBody));
+        emit(10, contents);
+        break;
+      }
+      default:
+        emit(section.id, [bytes.subarray(section.start, section.end)]);
+    }
+  }
+  const module = new Uint8Array(size(out));
+  let at = 0;
+  for (const part of out) {
+    module.set(part, at);
+    at += part.length;
+  }
+  return module;
 }

@@ -10,6 +10,27 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- browser host: observation (spec 16, *Observation*), for instances, as
+  natively. A read of `<inst>/blocks/<b>/observe/<path>` is an
+  observation Request (`observe.ts`), taken only in an unrecorded
+  observation turn at `iso/server/observe` or `observe/pending` and
+  answered at `iso/server/observe/responses/{token}` (now in `iso/meta`);
+  `blocks/<b>` names it in `endpoints`, `meta` describes it (class
+  `observation`), writes are `permission_denied`, and a Block's own read
+  of it is refused. One batch per boundary of a running Block; served as
+  they come where it waits, an idle wait resumed, not restarted.
+  Confined (`observationStore`) and confined to the manifest's
+  `observation_arena` (checked at load); `memory.grow` pinned to -1 by
+  running a checkpointable module rewritten (`pinnable`: each grow calls
+  an appended function gated on an appended `__fw_observing` global).
+  Globals and the arena put back; on a held instance the turn rolled back
+  from a rollback base (base-owned pages deleted when it goes), verified
+  against the hint under `verify`; on a running one a trap, or a verified
+  write outside the arena, fails the Block. Off the transcript and the
+  session log (`ManagementOptions.session`), witnessed in
+  `observationLog`. Spec tests 11, 12, 27 and 28 and the observe halves
+  of 24 and 25 are ported (`test/observation.test.ts`), with the native
+  review's cases.
 - browser host: the network for instances (spec 15; spec 16,
   `providers`). `ManagementOptions.network` (`instanceNetwork(browserNetwork,
   grant?)`) is an instanced import, as fw's `$net`: each Block wiring it

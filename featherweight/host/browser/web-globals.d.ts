@@ -39,6 +39,8 @@ declare namespace WebAssembly {
   ): Promise<{ instance: Instance; module: Module }>;
   function instantiate(module: Module, imports?: Imports): Promise<Instance>;
   function compile(bytes: BufferSource): Promise<Module>;
+  /// Whether `bytes` are a valid module (nothing compiled).
+  function validate(bytes: BufferSource): boolean;
   /// A compiled module (`instanceof`).
   const Module: { prototype: Module; new (bytes: BufferSource): Module };
 }

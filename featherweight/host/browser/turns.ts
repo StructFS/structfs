@@ -85,12 +85,36 @@ export function manifestReplayKey(manifest: Record<string, unknown>): string | u
   return key;
 }
 
+/// The manifest's `observation_arena` (spec 16, *The observation path*),
+/// if it declares one: `{"first": p, "pages": n}`, `n` positive pages from
+/// page `p`, inside a 32-bit memory; as a byte range `[start, end)`.
+export function manifestArena(manifest: Record<string, unknown>): [number, number] | undefined {
+  if (!Object.hasOwn(manifest, "observation_arena")) return undefined;
+  const arena = manifest["observation_arena"];
+  const field = (name: string): number | undefined => {
+    const n = (arena as Record<string, unknown>)[name];
+    return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+  };
+  if (arena !== null && typeof arena === "object" && !Array.isArray(arena) && Object.keys(arena).length === 2) {
+    const first = field("first");
+    const pages = field("pages");
+    if (first !== undefined && pages !== undefined && pages > 0 && first + pages <= 65536) {
+      return [first * 65536, (first + pages) * 65536];
+    }
+  }
+  throw invalidManifest(
+    `\`observation_arena\` must be {"first": p, "pages": n}, n positive pages within a 32-bit memory, not ${canonicalText(arena as StoreValue)}`,
+  );
+}
+
 /// A module's turn declaration, checked against its exports (spec 16,
 /// *The manifest*): a module that exports `turn` must declare
 /// `turn.unit`, and a manifest that declares `turn` must belong to a module
-/// that exports it. A malformed `replay_key` is refused too.
+/// that exports it. A malformed `replay_key` or `observation_arena` is
+/// refused too.
 export function turnDeclaration(manifest: Record<string, unknown>, exportsTurn: boolean): TurnSpec | undefined {
   manifestReplayKey(manifest);
+  manifestArena(manifest);
   const turn = manifestTurn(manifest);
   if (turn !== undefined && !exportsTurn) {
     throw invalidManifest("the manifest declares `turn` but the module does not export it");

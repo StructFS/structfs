@@ -16,7 +16,9 @@
 //   │       └── blocks/<b>/
 //   │           ├── turn             {status, held, unit, stamp?, turns, wake?,
 //   │           │                     checkpointable, reason?, step?}
-//   │           └── step             write {"budget": n}: one turn
+//   │           ├── step             write {"budget": n}: one turn
+//   │           ├── endpoints        {observe: <path>}: unlisted paths, as strings
+//   │           └── observe/…        observation Requests (not listed)
 //   ├── checkpoints/<c>              checkpoint values
 //   ├── pages/sha256_<hex>           memory pages
 //   ├── blobs/sha256_<hex>           definitions and artifacts
@@ -28,7 +30,8 @@
 //
 // This host's instances hold one turn-driven Block each (instance.ts):
 // a definition names exactly one Block, its artifact a blob already in
-// `blobs` (a page has no files), its imports the store's (`imports`).
+// `blobs` (a page has no files), its imports the store's (`imports`, the
+// network, `manageImport`).
 
 import {
   Archive,
@@ -54,8 +57,9 @@ import {
 } from "./instance.ts";
 import type { Mount } from "./meta-lens.ts";
 import { encodeComponent, keyOf } from "./namecode.ts";
+import type { SessionEvent } from "./session.ts";
 import { canonicalText, parsePath, status, StoreError, type HostStore, type StoreValue } from "./structfs-host.ts";
-import { moduleShape, type ModuleShape } from "./wasm-module.ts";
+import { moduleShape, pinnable, type ModuleShape } from "./wasm-module.ts";
 
 /// Where the spawn collection is mounted.
 const INSTANCES = "instances";
@@ -93,8 +97,16 @@ export interface ManagementOptions {
   /// without calling `wake` is seen only when something else wakes it.
   console?: (key: string, wake: () => void) => ConsoleSide | undefined;
   /// Verification mode (spec 16): every capture hashes every page and
-  /// checks the Block's `written_pages` hint.
+  /// checks the Block's `written_pages` hint, and so does every in-place
+  /// observation's rollback; a live view fails its Block when it wrote
+  /// outside its arena.
   verify?: boolean;
+  /// The session log's witness (spec 12): every boundary operation and
+  /// turn line of every instance's Block (`SessionLog.witness`).
+  session?: (event: SessionEvent) => void;
+  /// The observation log's witness (spec 16, *A separate witness*): every
+  /// operation of every observation turn, apart from the session log.
+  observationLog?: (event: SessionEvent) => void;
   /// Bounds: the archive's quota in bytes (`BROWSER_QUOTA`, 1 GiB, by
   /// default), and the checkpoints it holds.
   quota?: number;
@@ -328,6 +340,11 @@ export class ManagementStore {
       if (instance !== undefined && parts[3] === "store") {
         return instance.request("read", parts.slice(4).join("/"));
       }
+      // `blocks/<b>/observe/<path>`: an observation Request (spec 16).
+      if (instance !== undefined && parts[3] === "blocks" && parts[5] === "observe") {
+        if (keyOf(parts[4] ?? "") !== instance.key) return undefined;
+        return instance.observe(parts.slice(6).join("/"));
+      }
     }
     return this.peek(parts, undefined);
   }
@@ -391,11 +408,19 @@ export class ManagementStore {
         if (rest.length === 0) return { [name]: { path: `${at}/blocks/${name}` } };
         if (keyOf(rest[0] ?? "") !== instance.key) return undefined;
         const [verb, ...beneath] = rest.slice(1);
+        // `observe` reads run observation turns: named as a string, never
+        // listed as a Reference (spec 16, *No side-effecting References*).
+        const endpoints = { observe: `${at}/blocks/${name}/observe` };
         if (verb === undefined) {
-          return { turn: { path: `${at}/blocks/${name}/turn` }, step: { path: `${at}/blocks/${name}/step` } };
+          return {
+            turn: { path: `${at}/blocks/${name}/turn` },
+            step: { path: `${at}/blocks/${name}/step` },
+            endpoints,
+          };
         }
         if (verb === "turn") return navigate(instance.turnValue(), beneath);
         if (verb === "step") return navigate(stepSchema(), beneath);
+        if (verb === "endpoints") return navigate(endpoints, beneath);
         return undefined;
       }
       default:
@@ -487,6 +512,13 @@ export class ManagementStore {
       }
       case "blocks": {
         const [name, verb] = rest;
+        if (verb === "observe") {
+          // Observation is read-only (spec 16): whatever a write did would
+          // be rolled back on a held instance, and must change nothing on a
+          // running one.
+          if (keyOf(name ?? "") !== instance.key) throw notFound(`${at}/${sub.join("/")}`);
+          throw denied("observation is read-only: a write to observe/... is refused");
+        }
         if (rest.length !== 2 || (verb !== "turn" && verb !== "step")) break;
         const key = keyOf(name ?? "");
         if (key === undefined) throw invalid(`'${name ?? ""}' spells no block name`);
@@ -552,9 +584,27 @@ export class ManagementStore {
   private async compile(name: string, bytes: Uint8Array): Promise<{ module: WebAssembly.Module; shape: ModuleShape }> {
     let found = this.compiled.get(name);
     if (found === undefined) {
-      const module = await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
+      // Validated first: only a valid module reaches the decoder (an
+      // invalid one is refused with the engine's own error).
+      if (!WebAssembly.validate(bytes as Uint8Array<ArrayBuffer>)) {
+        await WebAssembly.compile(bytes as Uint8Array<ArrayBuffer>);
+      }
+      let shape = moduleShape(bytes);
+      // A checkpointable module's observation turns pin its memory
+      // (wasm-module.ts `pinnable`): it runs rewritten so they can; its
+      // artifact blob stays the bytes it was given.
+      let pinned: Uint8Array | undefined;
+      if (shape.reason === undefined) {
+        try {
+          pinned = pinnable(bytes);
+        } catch (error) {
+          const why = error instanceof Error ? error.message : String(error);
+          shape = { globals: shape.globals, reason: `its code could not be rewritten to pin its memory: ${why}` };
+        }
+      }
+      const module = await WebAssembly.compile((pinned ?? bytes) as Uint8Array<ArrayBuffer>);
       this.compilations += 1;
-      found = { module, shape: moduleShape(bytes) };
+      found = { module, shape };
       this.compiled.set(name, found);
     }
     return found;
@@ -597,7 +647,10 @@ export class ManagementStore {
       env: parsed.env,
       mounts: mountList,
       determinism: this.determinism,
+      archive: this.archive,
     };
+    if (this.options.session !== undefined) options.session = this.options.session;
+    if (this.options.observationLog !== undefined) options.onObservation = this.options.observationLog;
     if (this.options.record === true) options.record = true;
     // Its console wakes it when it changes (bound once the instance is).
     let woken: Instance | undefined;
@@ -809,6 +862,13 @@ export class ManagementStore {
       read: (path: string) => {
         const parts = path === "" ? [] : path.split("/");
         const sub = own(parts);
+        // Observation is the management side's alone (spec 16): a Block's
+        // read of any instance's `observe/…` is refused at once, so no turn
+        // ever waits on an observation (of itself least of all).
+        const handle = parts[1] === SELF ? parts.slice(2) : parts[1] === "outstanding" ? parts.slice(3) : [];
+        if (parts[0] === INSTANCES && handle[0] === "blocks" && handle[2] === "observe") {
+          throw denied("observation is reachable only from the management side, not from a block");
+        }
         if (sub !== undefined && (sub[0] === "wait" || sub[0] === "store")) refuse(path);
         if (parts[0] === INSTANCES && parts[1] === "outstanding") {
           const other = parts.slice(3);
@@ -850,6 +910,12 @@ const node = (path: string, cls: string | undefined, description: string): Templ
 };
 
 const OBSERVATION = "observation";
+
+/// What `blocks/{name}/observe/…` does (spec 16, *Observation*).
+const OBSERVE =
+  "Observation: a read of observe/<path> is an observation Request for <path> to the Block, answered in an " +
+  "unrecorded observation turn at its next boundary (rolled back on a held instance; a live view on a running " +
+  "one); writes are refused permission_denied";
 
 /// Every template the store serves, as the native store describes it.
 const TEMPLATES: Template[] = [
@@ -920,7 +986,14 @@ const TEMPLATES: Template[] = [
   ),
   node("instances/outstanding/{id}/endpoints", OBSERVATION, "Paths whose reads have effects, as strings: {store}"),
   node("instances/outstanding/{id}/blocks", OBSERVATION, "The instance's Blocks, by transcript key as one component"),
-  node("instances/outstanding/{id}/blocks/{name}", OBSERVATION, "One Block: {turn, step}"),
+  node("instances/outstanding/{id}/blocks/{name}", OBSERVATION, "One Block: {turn, step, endpoints}"),
+  node(
+    "instances/outstanding/{id}/blocks/{name}/endpoints",
+    OBSERVATION,
+    "Paths whose reads have effects, as strings: {observe}",
+  ),
+  node("instances/outstanding/{id}/blocks/{name}/observe", OBSERVATION, OBSERVE),
+  node("instances/outstanding/{id}/blocks/{name}/observe/{path}", OBSERVATION, OBSERVE),
   {
     ...node(
       "instances/outstanding/{id}/blocks/{name}/turn",
@@ -1026,12 +1099,15 @@ function descriptorAt(template: Template, path: string): Record<string, unknown>
   return map;
 }
 
-/// Whether `parts` match the template `path`.
+/// Whether `parts` match the template `path` (a final `{path}` matches one
+/// component or more: an observed path).
 function matches(path: string, parts: readonly string[]): boolean {
   const template = path.split("/");
+  const observed = template[template.length - 1] === "{path}";
   return (
-    template.length === parts.length &&
+    (observed ? parts.length >= template.length : template.length === parts.length) &&
     template.every((t, i) => {
+      if (t === "{path}") return true;
       const p = parts[i] ?? "";
       if (t === "{id}") return idOf(p) !== undefined;
       if (t === "{name}") return keyOf(p) !== undefined;

@@ -80,9 +80,10 @@ export class CaptureJob {
   readonly guard: Provisional;
   committed: boolean | undefined;
 
-  constructor(archive: Archive) {
+  /// `base`: a rollback base's capture, whose new pages are base-owned.
+  constructor(archive: Archive, base = false) {
     this.archive = archive;
-    this.guard = new Provisional(archive);
+    this.guard = new Provisional(archive, base);
   }
 
   /// Commit the checkpoint `value` as `id`; its provisional references go
@@ -118,6 +119,31 @@ export class Tracker {
   last: Image | undefined;
   readonly dirty = new Set<number>();
   private staged: { job: CaptureJob; image: Image } | undefined;
+  /// The rollback base of in-place observations at this boundary (spec
+  /// 16): reused by every observation until the Block runs again (any
+  /// call into it: a turn, a capture's `written_pages`).
+  base: RollbackBase | undefined;
+  /// The pages in-place observations have rolled back, in all.
+  rolledBack = 0;
+
+  /// Drop the rollback base: the Block ran, so it no longer describes it.
+  dropBase(): void {
+    const base = this.base;
+    this.base = undefined;
+    base?.drop();
+  }
+
+  /// The capture staged and not yet known to have committed (a base takes
+  /// it aside, and puts it back: it commits nothing).
+  takeStaged(): { job: CaptureJob; image: Image } | undefined {
+    const staged = this.staged;
+    this.staged = undefined;
+    return staged;
+  }
+
+  putStaged(staged: { job: CaptureJob; image: Image } | undefined): void {
+    this.staged = staged;
+  }
 
   /// A restored Block's: the checkpoint's image is the last capture, and
   /// nothing has changed since.
@@ -243,6 +269,126 @@ export async function capturePages(
   };
   tracker.stage(job, { size, pages });
   return { value, counts };
+}
+
+// === In-place observation (spec 16, *Inspecting a held instance in place*) ===
+
+/// Whether two pages hold the same bytes: eight at a time where both are
+/// aligned.
+function samePage(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  if (a.byteOffset % 8 === 0 && b.byteOffset % 8 === 0 && a.length % 8 === 0) {
+    const x = new BigUint64Array(a.buffer, a.byteOffset, a.length / 8);
+    const y = new BigUint64Array(b.buffer, b.byteOffset, b.length / 8);
+    for (let i = 0; i < x.length; i += 1) if (x[i] !== y[i]) return false;
+    return true;
+  }
+  for (let i = 0; i < a.length; i += 1) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/// The image an in-place observation rolls back to: an incremental capture
+/// at the boundary, internal and unminted — the last committed capture's
+/// image plus every page of the dirty union, written to the page store
+/// with provisional references, held until the Block runs again. A Block
+/// never captured gets a full capture; a fork's first is its checkpoint's
+/// image plus what changed since. Dropped, it goes with the pages it put
+/// in the store that nothing else names.
+export class RollbackBase {
+  private readonly job: CaptureJob;
+  private readonly image: Image;
+
+  private constructor(job: CaptureJob, image: Image) {
+    this.job = job;
+    this.image = image;
+  }
+
+  /// Take the base of `data` (`hint`: what `written_pages` reported now;
+  /// `host`: the pages replies were written into since the last capture).
+  /// The dirty union is kept, and a capture staged and not yet known to
+  /// have committed stays staged: the base commits nothing.
+  static async take(
+    data: Uint8Array,
+    tracker: Tracker,
+    hint: Set<number> | undefined,
+    host: Set<number>,
+    archive: Archive,
+  ): Promise<RollbackBase> {
+    const job = new CaptureJob(archive, true);
+    const staged = tracker.takeStaged();
+    try {
+      await capturePages(data, tracker, hint, host, job);
+      const image = tracker.takeStaged()?.image ?? { size: 0, pages: new Map() };
+      return new RollbackBase(job, image);
+    } catch (error) {
+      job.fail();
+      throw error;
+    } finally {
+      tracker.putStaged(staged);
+    }
+  }
+
+  /// Page `page`'s bytes in the base; `undefined` for a zero page.
+  private page(page: number): Uint8Array | undefined {
+    const name = this.image.pages.get(page);
+    if (name === undefined) return undefined;
+    const bytes = this.job.archive.get("pages", name);
+    if (bytes === undefined) {
+      throw new StoreError(status.CONFLICT, `the rollback base lost page ${page} (${name})`, { kind: "conflict" });
+    }
+    return bytes;
+  }
+
+  /// Whether `data`'s page `page` differs from the base.
+  private differs(data: Uint8Array, page: number): boolean {
+    const now = data.subarray(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+    const then = this.page(page);
+    if (then === undefined) return !isZero(now);
+    return !samePage(now, then);
+  }
+
+  /// Every page of `data` that differs from the base (O(memory)).
+  differing(data: Uint8Array): Set<number> {
+    const pages = new Set<number>();
+    const size = Math.floor(data.length / PAGE_SIZE);
+    for (let page = 0; page < size; page += 1) {
+      if (page >= this.image.size || this.differs(data, page)) pages.add(page);
+    }
+    return pages;
+  }
+
+  /// Whether every byte of page `page` that differs from the base lies in
+  /// one of `wrote` (the host's own writes, which no hint reports).
+  onlyHostWrote(data: Uint8Array, page: number, wrote: readonly [number, number][]): boolean {
+    const at = page * PAGE_SIZE;
+    const then = this.page(page);
+    for (let offset = 0; offset < PAGE_SIZE; offset += 1) {
+      const byte = at + offset;
+      if (data[byte] !== (then?.[offset] ?? 0) && !wrote.some(([start, end]) => byte >= start && byte < end)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Put `pages` of `data` back as the base holds them.
+  restore(data: Uint8Array, pages: Iterable<number>): void {
+    for (const page of pages) {
+      if (page >= this.image.size || (page + 1) * PAGE_SIZE > data.length) continue;
+      const then = this.page(page);
+      if (then === undefined) data.fill(0, page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
+      else data.set(then, page * PAGE_SIZE);
+    }
+  }
+
+  /// The base goes: its provisional references are released, and every
+  /// page it put in the page store that nothing else names now (no
+  /// checkpoint, no capture or import in progress) is deleted, so a
+  /// debugger's loop of steps and observations never fills the store.
+  drop(): void {
+    this.job.fail();
+    for (const name of this.image.pages.values()) this.job.archive.releaseBaseOwned("pages", name);
+  }
 }
 
 // === Globals ===

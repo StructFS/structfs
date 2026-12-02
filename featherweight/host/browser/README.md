@@ -34,11 +34,12 @@ as natively (`operations(lines)` expands a transcript).
 | `determinism.ts` | Seeded time and entropy (spec 12), bit-identical to the native runtime — the committed seeded fixture holds both hosts to one derivation |
 | `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (plain spec 12 lines, or `fw --record`'s tagged lines); class records, repeat lines, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
 | `turns.ts` | Turn-driven Blocks (spec 16): the manifest's `turn` and `replay_key`, wake sets, the turn state `iso/turn` serves, and `driveTurns`, the native driving loop |
-| `manage.ts` | `ManagementStore` (spec 16, *The Management Store*): `instances` (spawn, restore, handles with `paused`, `accept`, `checkpoints`, `blocks/<b>/{turn, step}`, `store`, `wait`), `checkpoints`, `pages`, `blobs` and `meta`, every operation asynchronous; `guestView`, the store as a Block of an instance sees it (`instances/self`) |
-| `instance.ts` | `Instance`: one turn-driven Block driven between turns on its thread, with counted holds (management, stop, step, capture, unaccepted effects), steps, captures and restores |
+| `manage.ts` | `ManagementStore` (spec 16, *The Management Store*): `instances` (spawn, restore, handles with `paused`, `accept`, `checkpoints`, `blocks/<b>/{turn, step, endpoints, observe}`, `store`, `wait`), `checkpoints`, `pages`, `blobs` and `meta`, every operation asynchronous; `guestView`, the store as a Block of an instance sees it (`instances/self`) |
+| `instance.ts` | `Instance`: one turn-driven Block driven between turns on its thread, with counted holds (management, stop, step, capture, unaccepted effects), steps, captures, restores, its network view, and observation turns (in place, or live views) |
+| `observe.ts` | `Observations`: a Block's observation Requests (spec 16, the native `block/observe.rs`), taken only in observation turns |
 | `archive.ts` | The checkpoints, pages and blobs: SHA-256 names by SubtleCrypto, reference counts and provisional references, strict import, quota and bounds (a port of the native `archive.rs`) |
 | `checkpoint.ts` | Capture (incremental, with the `written_pages` hint and verification), mutable globals, guest-chosen values held encoded, and restore into a fresh instance |
-| `wasm-module.ts` | A module's shape read from its binary: its exported mutable globals and their types, and why it is not checkpointable |
+| `wasm-module.ts` | A module's shape read from its binary: its exported mutable globals and their types, and why it is not checkpointable; `pinnable`, the module rewritten so an observation turn can pin its memory |
 | `run-block.ts` | `prepareBlock`: instantiate, read the manifest, compose the boundary, check the replay key, and run — through `run`, or in turns |
 | `block-store.ts` | `createBlockStore`: composes a block's boundary — its namespace (`IsoStore`, granted mounts), meta lens, transcript wrapper, session tap — and fast-forwards seeded sources past a seek's replayed prefix |
 | `namespace.ts` | A block's namespace: `/iso` and its granted mounts; anything else unwired |
@@ -574,8 +575,8 @@ block.built.recording?.jsonl();           // turn lines, stamps, compat record
   The `turn` export's `(i64) -> i32` signature is not checked at load (a
   browser cannot reflect it); a wrong one traps or misbehaves when
   called.
-- **Not here**: observation (`observe`, the arena, in-place rollback),
-  and `Determinism::Simulation` (this host has no seeded scheduler).
+- **Not here**: `Determinism::Simulation` (this host has no seeded
+  scheduler). Observation is an instance's (below).
 
 `turn-counter.wat` (spec 16's fixture guest, mirrored from the native
 fixtures with its binary) is recorded seeded by featherweight-runtime's
@@ -741,6 +742,77 @@ memory, a network holder, and guests idle on their console or their
 network alone) and the checkpointability cases with their native reasons
 (`checkpointable-cases.json`, also checked natively) are published as
 binaries by the same Rust test's ignored `regenerate_checkpoint_fixtures`.
+
+## Observation
+
+Spec 16's *Observation*, for instances, as natively:
+
+```ts
+const block = `${inst}/blocks/${encodeComponent("held/c")}`;
+await mgmt.write(`${inst}/paused`, true);
+await mgmt.read(`${block}/observe/count`);    // in place, rolled back; `endpoints.observe` names it
+await mgmt.write(`${inst}/paused`, false);
+await mgmt.read(`${block}/observe/count`);    // a live view, at the next boundary
+```
+
+- **The path**: a read of `<inst>/blocks/<b>/observe/<path>` is an
+  observation Request (`observe.ts`, the native `block/observe.rs`). The
+  Block takes it only in an **observation turn** — `turn(0)`, `woke`
+  `observe`, unrecorded — at `iso/server/observe` or `observe/pending`,
+  and answers at `iso/server/observe/responses/{token}` (all three in
+  `iso/meta`; outside an observation turn the reads answer absent and a
+  response is dropped). A Request taken and not answered fails
+  `deadline_exceeded`; one not taken is offered again while turns make
+  progress. Writes there are `permission_denied`; `blocks/<b>` names the
+  path in `endpoints`, never as a Reference, and `meta` describes it,
+  class `observation`. A Block's own read of any `observe/…` (through
+  `manageImport`) is refused `permission_denied` at once; a Block not
+  started, ended, finished or not checkpointable is refused `conflict`.
+- **When**: at every boundary of a running Block one batch — the
+  Requests pending as the boundary began (one posted meanwhile waits for
+  the next turn), so tight viewers leave it its turns; where it waits
+  anyway (idle with no wake due, held, stopped) as they come. An idle
+  wait it breaks is resumed, not restarted, so a viewer never delays a
+  wake. On a held instance an observation is an action of its own, in
+  arrival order among steps and captures.
+- **Confined** (block-store.ts `observationStore`): `iso/turn/*`, the
+  Requests, and host paths whose `meta` declares class `observation`
+  (read live, never pinned, tried once where they park); everything else
+  `permission_denied`. Every import's ret record and `block_alloc` result
+  must lie in the manifest's `observation_arena` (`{first, pages}`,
+  checked at load), or the import is refused `permission_denied`, its
+  answer undelivered. `memory.grow` returns -1: a browser cannot cap a
+  module's own memory, so a checkpointable module that grows its memory
+  runs rewritten (wasm-module.ts `pinnable`): each `memory.grow` calls an
+  appended function that answers -1 while the appended exported global
+  `__fw_observing` is set. Its artifact blob, and the globals a
+  checkpoint holds, are the module's own. None of an observation turn's
+  operations reaches the transcript, the replayer or the session log
+  (`ManagementOptions.session`); `observationLog` witnesses them apart,
+  `iso/turn/woke` included.
+- **Put back**: every mutable global and the arena after each turn. On a
+  held instance the turn is rolled back from a **rollback base** (an
+  unminted incremental capture into the page store: a full one for an
+  instance never captured, a fork's checkpoint plus what changed since;
+  reused at the same boundary, dropped — its base-owned pages deleted —
+  when the Block runs again or is captured): the pages `written_pages`
+  reports after the turn, the arena and the host's writes, or every page
+  compared without a hint or after a trap. Verification (`verify`)
+  compares every page and fails the observation `conflict` when the hint
+  under-reported. On a running instance it is a live view: a trap fails
+  the Block, and so does, verified, a write outside the arena.
+- **Edges against native**: only instances observe (a worker's Block has
+  no management store); a live view's verification compares a copy of
+  memory, natively hashes; `read iso/server` still lists only `requests`
+  and `responses` on both hosts (spec 16 open question 17).
+
+`test/observation.test.ts` ports spec tests 11, 12, 27 and 28, the observe
+halves of 24 and 25, and the native review's cases (forks observing the
+past, the arena put back held and live, the stamp left alone, bases
+leaving no pages, tight viewers, a capture dropping the base). The
+counter's observation variants (`turn-counter-badhint`, `-leaky`,
+`-heapalloc`, `-arena-writer`, `-reporting`, `-stamper`) and
+`turn-selfobserve` are published by `tests/checkpoints_cross_host.rs`.
 
 ## Run it
 

@@ -394,6 +394,14 @@ export interface Guest {
   /// trusted hint*: pages the guest could not have tracked) — now
   /// forgotten.
   takeHostWritten(): Set<number>;
+  /// An observation turn begins (spec 16, *The observation arena*): every
+  /// import's ret record and every `block_alloc` result must lie in
+  /// `arena` (`[start, end)` bytes; empty without one), an import outside
+  /// it refused `permission_denied` (its answer not delivered); the
+  /// host's writes are kept by byte range, apart from `takeHostWritten`.
+  beginObserving(arena: [number, number]): void;
+  /// The observation turn ended: the byte ranges the host wrote in it.
+  endObserving(): [number, number][];
 }
 
 const encoder = new TextEncoder();
@@ -495,30 +503,48 @@ export async function instantiate(
   // The pages host writes land in (spec 16): a checkpoint's capture
   // hashes them whatever the guest's own tracking says.
   let hostWritten = new Set<number>();
+  // An observation turn's arena and the host's writes in it (spec 16).
+  let observing: { arena: [number, number]; wrote: [number, number][] } | undefined;
+  const inArena = (at: number, len: number): boolean =>
+    observing === undefined || (at >= observing.arena[0] && at + len <= observing.arena[1]);
   const wrote = (ptr: number, len: number): void => {
     if (len <= 0) return;
+    if (observing !== undefined) {
+      observing.wrote.push([ptr, ptr + len]);
+      return;
+    }
     const first = Math.floor(ptr / 65536);
     const last = Math.floor((ptr + len - 1) / 65536);
     for (let page = first; page <= last; page += 1) hostWritten.add(page);
   };
-  const deliver = (retPtr: number, bytes: Uint8Array): void => {
+  /// Deliver `bytes`: whether it was (in an observation turn, an answer
+  /// `block_alloc` placed outside the arena is not: the ret record, inside
+  /// it, reads empty).
+  const deliver = (retPtr: number, bytes: Uint8Array): boolean => {
     let ptr = 0;
+    let delivered = true;
     if (bytes.length > 0) {
       ptr = alloc(bytes.length);
-      new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
-      wrote(ptr, bytes.length);
+      if (inArena(ptr, bytes.length)) {
+        new Uint8Array(exports.memory.buffer, ptr, bytes.length).set(bytes);
+        wrote(ptr, bytes.length);
+      } else {
+        ptr = 0;
+        delivered = false;
+      }
     }
     const view = new DataView(exports.memory.buffer);
     view.setUint32(unsigned(retPtr), ptr, true);
-    view.setUint32(unsigned(retPtr) + 4, bytes.length, true);
+    view.setUint32(unsigned(retPtr) + 4, delivered ? bytes.length : 0, true);
     wrote(unsigned(retPtr), 8);
+    return delivered;
   };
 
   const fail = (retPtr: number, error: unknown): number => {
     if (error instanceof GuestContractError) {
       throw error;
     }
-    deliver(retPtr, failurePayload(error));
+    if (!deliver(retPtr, failurePayload(error))) return status.PERMISSION_DENIED;
     return error instanceof StoreError ? error.code : status.OTHER;
   };
 
@@ -535,6 +561,9 @@ export async function instantiate(
   const imports: WebAssembly.Imports = {
     structfs: {
       read(pathPtr: number, pathLen: number, retPtr: number): number {
+        // In an observation turn a ret record outside the arena is refused
+        // before the read is dispatched: nothing is written.
+        if (!inArena(unsigned(retPtr), 8)) return status.PERMISSION_DENIED;
         const raw = decoder.decode(guestBytes(pathPtr, pathLen));
         try {
           const value = store.read(parsePath(raw));
@@ -542,8 +571,7 @@ export async function instantiate(
             deliver(retPtr, new Uint8Array(0));
             return status.ABSENT;
           }
-          deliver(retPtr, answer(value));
-          return status.OK;
+          return deliver(retPtr, answer(value)) ? status.OK : status.PERMISSION_DENIED;
         } catch (error) {
           return fail(retPtr, error);
         }
@@ -555,14 +583,14 @@ export async function instantiate(
         dataLen: number,
         retPtr: number,
       ): number {
+        if (!inArena(unsigned(retPtr), 8)) return status.PERMISSION_DENIED;
         const raw = decoder.decode(guestBytes(pathPtr, pathLen));
         const data = guestBytes(dataPtr, dataLen);
         try {
           const path = parsePath(raw);
           const value = payload(data);
           const resultPath = store.write(path, value);
-          deliver(retPtr, encoder.encode(resultPath));
-          return status.OK;
+          return deliver(retPtr, encoder.encode(resultPath)) ? status.OK : status.PERMISSION_DENIED;
         } catch (error) {
           return fail(retPtr, error);
         }
@@ -588,6 +616,14 @@ export async function instantiate(
     const taken = hostWritten;
     hostWritten = new Set();
     return taken;
+  };
+  const beginObserving = (arena: [number, number]): void => {
+    observing = { arena, wrote: [] };
+  };
+  const endObserving = (): [number, number][] => {
+    const ended = observing?.wrote ?? [];
+    observing = undefined;
+    return ended;
   };
 
   // The guest's memory before it runs: its initial size.
@@ -627,5 +663,16 @@ export async function instantiate(
     return typeof value === "bigint" && value >= 0n ? value : undefined;
   };
 
-  return { manifest, run, exports, exportsTurn, turn, stamp, globals, takeHostWritten };
+  return {
+    manifest,
+    run,
+    exports,
+    exportsTurn,
+    turn,
+    stamp,
+    globals,
+    takeHostWritten,
+    beginObserving,
+    endObserving,
+  };
 }
