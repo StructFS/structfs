@@ -15,7 +15,10 @@ import { readFile } from "node:fs/promises";
 
 import { referenceOf } from "../archive.ts";
 import { NullConsole } from "../console.ts";
+import type { InstanceNetwork } from "../instance.ts";
 import { ManagementStore } from "../manage.ts";
+import { ResumeView } from "../net-resume.ts";
+import { MemoryNetwork } from "../net-store.ts";
 import { encodeComponent } from "../namecode.ts";
 import { type StoreValue } from "../structfs-host.ts";
 import { encodeValueJson } from "../value-json.ts";
@@ -125,6 +128,80 @@ export async function answers(mgmt: ManagementStore, id: number): Promise<Record
     await mgmt.write(fork, null);
   }
   return out;
+}
+
+// === A checkpoint with network state ===
+
+/// Each Block's own view of its own in-memory network, by transcript key,
+/// as featherweight-runtime's `tests/checkpoints_cross_host.rs` wires
+/// `$net`.
+export type Views = Map<string, ResumeView>;
+
+export const memoryNetworks = (views: Views): InstanceNetwork => ({
+  view: (key) => {
+    const view = new ResumeView(new MemoryNetwork());
+    views.set(key, view);
+    return view;
+  },
+});
+
+/// `turn-net`'s definition: the network wired at `services/net`.
+export const netDefinition = (artifact: string): Record<string, unknown> => ({
+  assembly: "held",
+  blocks: { c: { artifact } },
+  public: "c",
+  imports: { net: "the network" },
+  wiring: ["c:/services/net -> $net"],
+});
+
+/// What `key`'s view reads at `at`, once it is there.
+export const netRead = (views: Views, key: string, at: string): StoreValue | undefined => views.get(key)?.read(at);
+
+/// A running fork of checkpoint `id` (its Block `key`), once reconciled:
+/// what its listener and connection read, and where its next connect
+/// lands.
+export async function netAnswers(
+  mgmt: ManagementStore,
+  views: Views,
+  id: number,
+  key: string,
+): Promise<Record<string, StoreValue>> {
+  const fork = await mgmt.write("instances", { from: { path: `checkpoints/${id}` } });
+  const until = performance.now() + 20_000;
+  while (netRead(views, key, "tcp/listeners/0/state") !== "listening") {
+    if (performance.now() > until) throw new Error("never reconciled");
+    await sleep(2);
+  }
+  const out: Record<string, StoreValue> = {};
+  for (const [name, at] of [
+    ["listener", "tcp/listeners/0/state"],
+    ["local", "tcp/listeners/0/local"],
+    ["conn", "tcp/conns/0/state"],
+  ] as const) {
+    out[name] = netRead(views, key, at) as StoreValue;
+  }
+  out["next"] = (views.get(key) as ResumeView).write("tcp/connect", { to: "127.0.0.1:80" });
+  await mgmt.write(fork, null);
+  return out;
+}
+
+/// `turn-net` checkpointed stopped, holding a listener and a connection,
+/// and exported: the checkpoint value (its `providers` the view's state),
+/// every page and blob it names, and what a running fork's network reads.
+export async function exportNetwork(): Promise<string> {
+  const views: Views = new Map();
+  const mgmt = seededStore(SEED, { network: memoryNetworks(views) });
+  const artifact = await blob(mgmt, await fixture("turn-net.wasm"));
+  const inst = instanceOf(await mgmt.write("instances", netDefinition(artifact)));
+  await turnWhen(mgmt, inst, "held/c", statusIs("stopped"));
+  const taken = await mgmt.write(`instances/outstanding/${inst}/checkpoints`, {});
+  const value = await mgmt.read(taken);
+  const items: Record<string, StoreValue> = {};
+  for (const item of links(value)) items[item] = await mgmt.read(item);
+  // The original is released first: the fork's view is its own anyway.
+  await mgmt.write(`instances/outstanding/${inst}`, null);
+  const network = await netAnswers(mgmt, views, checkpointOf(taken), "held/c#2");
+  return `${encodeValueJson({ checkpoint: value, items, network })}\n`;
 }
 
 /// The cross-host run, checkpointed and exported: the export's text.

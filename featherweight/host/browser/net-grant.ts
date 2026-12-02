@@ -40,6 +40,7 @@
 
 import { ByteRing } from "./byte-ring.ts";
 import { errorKinds } from "./errors.ts";
+import type { InstanceNetwork } from "./instance.ts";
 import { claimToRun } from "./net-client.ts";
 import { ResumeView } from "./net-resume.ts";
 import { BLOCK_LIMITS, LIMITS } from "./net-schema.ts";
@@ -577,6 +578,38 @@ export class BrowserNetwork {
       else signal?.addEventListener("abort", aborted, { once: true });
     });
   }
+}
+
+/// The switch endpoint name an instance's Block gets: its transcript key
+/// (`held/c`, `held/c#2`) spelled as a host name (`held-c`, `held-c-2`).
+export function endpointName(key: string): string {
+  const name = key
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return name === "" ? "block" : name;
+}
+
+/// A management store's network (manage.ts `ManagementOptions.network`)
+/// over the page's `network`: each instance's Block is granted a view of
+/// its own (`grant(key)`, nothing published by default), named for its
+/// transcript key (`endpointName`), and dropped from the switch when it
+/// stops. The page reaches a Block's published port with
+/// `network.connect(port)` (and `whenListening`), a fork's as the
+/// original's: a publication is a host port, held by one live view at a
+/// time — a fork granted the port its live original holds is refused at
+/// its restore (the grant's own `conflict`), so grant a fork another, or
+/// release the original first.
+export function instanceNetwork(
+  network: BrowserNetwork,
+  grant: (key: string) => NetworkGrant = () => ({}),
+  importName = "net",
+): InstanceNetwork {
+  return {
+    import: importName,
+    view: (key) => network.view(endpointName(key), grant(key)),
+    drop: (key) => network.drop(endpointName(key)),
+  };
 }
 
 function pageConnection(duplex: Duplex, local: string, remote: string): PageConnection {

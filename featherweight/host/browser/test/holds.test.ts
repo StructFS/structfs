@@ -198,9 +198,9 @@ test("unread events are captured, and posted again, in the order the mailbox del
   assert.deepEqual((tie.read(PENDING) as unknown[]).map((event) => canonicalText(event)), order);
 });
 
-// === S5: providers are refused ===
+// === S5: a provider's state no mount takes is refused ===
 
-test("a checkpoint holding a provider's state is refused, naming the mount", async () => {
+test("a checkpoint holding the state of a mount the restored namespace does not wire is refused, naming it", async () => {
   const exported = decodeValueJson((await fixture("checkpoint-recorded.json")).toString().trim()) as Record<string, unknown>;
   const mgmt = opened(new ManagementStore({ determinism: { mode: "seeded", seed: 7 }, console: () => new QuietConsole() }));
   for (const [item, bytes] of Object.entries(exported["items"] as Record<string, StoreValue>)) {

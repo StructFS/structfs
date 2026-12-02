@@ -205,23 +205,40 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
   const mounts: Mount[] = [];
   if (config.config !== undefined) mounts.push({ prefix: CONFIG_MOUNT, store: new ConfigStore(config.config) });
   if (network !== undefined) {
-    mounts.push({ prefix: NETWORK_MOUNT, store: network.store, resumable: network.resume !== undefined });
+    mounts.push({
+      prefix: NETWORK_MOUNT,
+      store: network.store,
+      resumable: network.resume !== undefined,
+      watch: (id, rest, at) => network.watch(id, rest, at),
+      unwatch: (id) => network.unwatch(id),
+    });
   }
   // Host stores wired into the namespace (an instance's imports).
   for (const mount of config.mounts ?? []) mounts.push(mount);
   const lens = new MetaLens(mounts, entries === undefined && record === true ? "recording" : "live");
   if (mounts.length > 0) options.capabilities = mounts.map((mount) => mount.prefix);
-  if (network !== undefined) {
+  if (mounts.some((mount) => mount.watch !== undefined)) {
+    // Watches on a mount that waits on its paths: each is armed with the
+    // mount it routes to; a cancel reaches every such mount (one that never
+    // armed the id ignores it).
     options.watchRoute = {
       lens,
-      arm: (id, at) => network.watch(id, at.slice(NETWORK_MOUNT.length + 1), at),
-      cancel: (id) => network.unwatch(id),
+      watches: (at) => lens.route(at)?.mount.watch !== undefined,
+      arm: (id, at) => {
+        const routed = lens.route(at);
+        routed?.mount.watch?.(id, routed.rest.join("/"), at);
+      },
+      cancel: (id) => {
+        for (const mount of mounts) mount.unwatch?.(id);
+      },
       // A wake-set target tried once before an idle wait (spec 16).
       ready: (at) => {
-        const tried = (network.store as { tryRead?: (path: string) => TriedRead }).tryRead;
-        if (tried === undefined) return false;
+        const routed = lens.route(at);
+        const store = routed?.mount.store;
+        const tried = (store as { tryRead?: (path: string) => TriedRead } | undefined)?.tryRead;
+        if (store === undefined || tried === undefined) return false;
         try {
-          return tried.call(network.store, at.slice(NETWORK_MOUNT.length + 1)) !== WOULD_WAIT;
+          return tried.call(store, (routed as { rest: string[] }).rest.join("/")) !== WOULD_WAIT;
         } catch {
           // A refused or failed target counts as fired, as natively.
           return true;

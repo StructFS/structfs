@@ -47,6 +47,9 @@ type Slot =
 class Ids {
   readonly slots = new Map<number, Slot>();
   readonly guestOf = new Map<number, number>();
+  /// The request that opened each handle the guest holds live, by guest
+  /// id: what a checkpoint re-binds with (`ResumeView.export`).
+  readonly requests = new Map<number, StoreValue>();
   next = 0;
 
   /// The guest id for inner handle `inner`, minting one on first sight.
@@ -62,6 +65,7 @@ class Ids {
   release(guest: number): void {
     const slot = this.slots.get(guest);
     this.slots.delete(guest);
+    this.requests.delete(guest);
     if (slot?.kind === "live") this.guestOf.delete(slot.inner);
   }
 
@@ -268,6 +272,7 @@ export class ResumeView implements NetView {
         if (rebound !== undefined) {
           ids.slots.set(guest, { kind: "live", inner: rebound });
           ids.guestOf.set(rebound, guest);
+          if (slot.request !== undefined) ids.requests.set(guest, slot.request);
         } else {
           ids.slots.set(guest, { kind: "gone", node: goneNode(kind, slot.request, slot.node) });
         }
@@ -464,7 +469,11 @@ export class ResumeView implements NetView {
     if (opened !== undefined) {
       const written = this.inner.write(path, value);
       const inner = idOfPath(opened, written);
-      return inner === undefined ? written : `${COLLECTION[opened]}/${this.tables[opened].guest(inner)}`;
+      if (inner === undefined) return written;
+      const ids = this.tables[opened];
+      const guest = ids.guest(inner);
+      ids.requests.set(guest, value);
+      return `${COLLECTION[opened]}/${guest}`;
     }
     const handle = handleOf(path === "" ? [] : path.split("/"));
     if (handle?.id === undefined) return this.inner.write(path, value);
@@ -505,7 +514,111 @@ export class ResumeView implements NetView {
     for (const ids of Object.values(this.tables)) {
       ids.slots.clear();
       ids.guestOf.clear();
+      ids.requests.clear();
     }
     this.touch();
+  }
+
+  // ── Checkpoints ───────────────────────────────────────────────────
+
+  /// What a checkpoint holds of this view (spec 16, *What a checkpoint
+  /// holds*, `providers`), as natively (`Resume::export`): every handle
+  /// the guest holds, by collection and guest id — the request that opened
+  /// it and its node as the guest would read it now — and the next id of
+  /// each collection. `import` takes it back, and `resume` then reconciles
+  /// it as a seek's handoff does.
+  export(): Record<string, StoreValue> {
+    const out: Record<string, StoreValue> = {};
+    const next: Record<string, StoreValue> = {};
+    for (const kind of ["listener", "conn", "socket"] as const) {
+      const ids = this.tables[kind];
+      const section: Record<string, StoreValue> = {};
+      for (const guest of [...ids.slots.keys()].sort((a, b) => a - b)) {
+        const slot = ids.slots.get(guest) as Slot;
+        let request = ids.requests.get(guest);
+        let node: StoreValue | undefined;
+        if (slot.kind === "live") node = this.inner.read(`${COLLECTION[kind]}/${slot.inner}`);
+        else if (slot.kind === "prior") {
+          request = slot.request;
+          node = slot.node;
+        } else node = slot.node;
+        const entry: Record<string, StoreValue> = {};
+        if (request !== undefined) entry["request"] = request;
+        if (node !== undefined) entry["node"] = node;
+        section[String(guest)] = entry;
+      }
+      out[SECTION[kind]] = section;
+      next[SECTION[kind]] = ids.next;
+    }
+    out["next"] = next;
+    return out;
+  }
+
+  /// Take back what `export` captured, as a seek's replayed prefix would
+  /// have shown it (`Resume::import`): every handle held by the guest and
+  /// not yet by the live world, until `resume` reconciles. Strict and
+  /// atomic — the three collections and `next`, nothing else; canonical
+  /// ids; each entry `{request, node?}` (`request` required for listeners
+  /// and sockets); each `next` an integer past every id held — or nothing
+  /// is imported (`invalid_argument`). A view that holds a handle, or has
+  /// minted an id, refuses it (`conflict`).
+  import(state: StoreValue): void {
+    const bad = (what: string): StoreError =>
+      new StoreError(status.INVALID_ARGUMENT, `a network state's ${what}`, { kind: "invalid_argument" });
+    if (!isMap(state)) throw bad("shape: it is a map");
+    const kinds = ["listener", "conn", "socket"] as const;
+    const unknown = Object.keys(state)
+      .sort()
+      .find((key) => key !== "next" && !kinds.some((kind) => SECTION[kind] === key));
+    if (unknown !== undefined) throw bad(`'${unknown}': it holds {listeners, conns, sockets, next}`);
+    const nexts = state["next"];
+    if (!isMap(nexts)) throw bad("next: a map");
+    const parsed: [Kind, [number, StoreValue | undefined, StoreValue | undefined][], number][] = [];
+    for (const kind of kinds) {
+      const name = SECTION[kind];
+      const section = state[name];
+      if (!isMap(section)) throw bad(`${name}: a map`);
+      const held: [number, StoreValue | undefined, StoreValue | undefined][] = [];
+      for (const [key, entry] of Object.entries(section).sort(([a], [b]) => a.localeCompare(b))) {
+        const id = idOf(key);
+        if (typeof id !== "number") throw bad(`${name} id '${key}'`);
+        if (!isMap(entry)) throw bad(`${name}/${id}: a map`);
+        const extra = Object.keys(entry).find((field) => field !== "request" && field !== "node");
+        if (extra !== undefined) throw bad(`${name}/${id}/${extra}: it holds request and node`);
+        const request = entry["request"];
+        if (request === undefined && kind !== "conn") {
+          throw bad(`${name}/${id}: a listener or socket holds the request that opened it`);
+        }
+        held.push([id, request, entry["node"]]);
+      }
+      const n = nexts[name];
+      const next =
+        typeof n === "number" && Number.isSafeInteger(n) && n >= 0
+          ? n
+          : typeof n === "bigint" && n >= 0n && n <= BigInt(Number.MAX_SAFE_INTEGER)
+            ? Number(n)
+            : undefined;
+      if (next === undefined || held.some(([id]) => id >= next)) {
+        throw bad(`next/${name}: an integer past every ${name} id held`);
+      }
+      parsed.push([kind, held, next]);
+    }
+    if (Object.keys(nexts).length !== kinds.length) throw bad("next: it holds listeners, conns and sockets");
+    if (kinds.some((kind) => this.tables[kind].next > 0 || this.tables[kind].slots.size > 0)) {
+      throw new StoreError(
+        status.CONFLICT,
+        "the view holds handles already: a network state is imported into a fresh one",
+        { kind: "conflict" },
+      );
+    }
+    for (const [kind, held, next] of parsed) {
+      const ids = this.tables[kind];
+      for (const [id, request, node] of held) {
+        ids.prior(id, request);
+        const slot = ids.slots.get(id);
+        if (slot?.kind === "prior" && isMap(node)) slot.node = { ...node };
+      }
+      ids.next = Math.max(ids.next, next);
+    }
   }
 }

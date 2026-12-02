@@ -45,7 +45,13 @@ import {
 } from "./archive.ts";
 import { baseKey, blockPlan, type CaptureJob } from "./checkpoint.ts";
 import type { ConsoleSide } from "./console.ts";
-import { Instance, type CaptureRequest, type Determinism, type InstanceOptions } from "./instance.ts";
+import {
+  Instance,
+  type CaptureRequest,
+  type Determinism,
+  type InstanceNetwork,
+  type InstanceOptions,
+} from "./instance.ts";
 import type { Mount } from "./meta-lens.ts";
 import { encodeComponent, keyOf } from "./namecode.ts";
 import { canonicalText, parsePath, status, StoreError, type HostStore, type StoreValue } from "./structfs-host.ts";
@@ -65,6 +71,12 @@ export interface ManagementOptions {
   /// Host stores a definition's imports may name (`"imports": {name: …}`,
   /// wired `"<block>:/<prefix> -> $<name>"`).
   imports?: Record<string, HostStore>;
+  /// The network (spec 15), an instanced import (`network.import`, `net`
+  /// by default): each Block wired it gets a view of its own, resumable —
+  /// a checkpoint holds its handles (`providers`), and a restore
+  /// reconciles them when the fork goes live. `instanceNetwork`
+  /// (net-grant.ts) makes one of the page's `BrowserNetwork`.
+  network?: InstanceNetwork;
   /// Keep a transcript of every instance's Block: a checkpoint then holds
   /// its `cursor` (`transcript` reads it).
   record?: boolean;
@@ -550,16 +562,22 @@ export class ManagementStore {
     const { module, shape } = await this.compile(parsed.artifact, artifact);
     const imports = this.options.imports ?? {};
     const id = this.nextHandle;
-    const mountList: Mount[] = parsed.wires.map(([prefix, name]) => {
-      if (name === this.options.manageImport) {
-        // This store itself, as the instance's own Block sees it.
-        const view = this.guestView(id);
-        return { prefix, store: view, sinkWrites: (rest) => view.sinkWrites(rest) };
-      }
-      const store = imports[name];
-      if (store === undefined) throw invalid(`the import '${name}' is not offered by this management store`);
-      return { prefix, store };
-    });
+    const network = this.options.network;
+    const networkImport = network === undefined ? undefined : (network.import ?? "net");
+    const networked = parsed.wires.filter(([, name]) => name === networkImport);
+    if (networked.length > 1) throw invalid(`the network import $${networkImport ?? ""} is wired more than once`);
+    const mountList: Mount[] = parsed.wires
+      .filter(([, name]) => name !== networkImport)
+      .map(([prefix, name]) => {
+        if (name === this.options.manageImport) {
+          // This store itself, as the instance's own Block sees it.
+          const view = this.guestView(id);
+          return { prefix, store: view, sinkWrites: (rest) => view.sinkWrites(rest) };
+        }
+        const store = imports[name];
+        if (store === undefined) throw invalid(`the import '${name}' is not offered by this management store`);
+        return { prefix, store };
+      });
     const key = this.claim(`${parsed.assembly}/${parsed.block}`);
     const options: Parameters<typeof Instance.create>[0] = {
       id,
@@ -584,8 +602,24 @@ export class ManagementStore {
     if (extra.held !== undefined) options.held = extra.held;
     if (extra.unaccepted !== undefined) options.unaccepted = extra.unaccepted;
     if (extra.accepted !== undefined) options.accepted = extra.accepted;
+    const wire = networked[0];
+    if (network !== undefined && wire !== undefined) {
+      // Its own view, made when the Block is (as fw's instanced `$net`
+      // starts each view eagerly), released when it stops.
+      options.network = { prefix: wire[0], view: network.view(key) };
+      const drop = network.drop;
+      if (drop !== undefined) options.network.drop = () => drop.call(network, key);
+    }
     this.nextHandle += 1;
-    const instance = await Instance.create(options);
+    let instance: Instance;
+    try {
+      instance = await Instance.create(options);
+    } catch (error) {
+      // Nothing started: the view made for it goes.
+      const made = options.network;
+      if (made !== undefined) (made.drop ?? (() => made.view.release()))();
+      throw error;
+    }
     this.handles.set(id, instance);
     // The quota grows with the memories instances declare only where the
     // embedder opted in, and never past its ceiling.
@@ -630,17 +664,10 @@ export class ManagementStore {
           if (typeof effect === "string") effects.add(effect);
         }
       }
-      // A resumable provider's state cannot be reconciled here (this
-      // host offers instances no resumable mount): refused rather than
-      // dropped, so no fork wakes holding handles that name nothing.
-      const providers = new Set<string>();
-      for (const entry of Object.values(blocks)) {
-        const held = entry["providers"];
-        if (isMap(held)) for (const mount of Object.keys(held)) providers.add(mount);
-      }
-      if (providers.size > 0) {
-        throw conflict(`this host resumes no providers: ${[...providers].sort().join(", ")}`);
-      }
+      // A resumable provider's state is taken back by the restored Block's
+      // mount at its prefix (the network's), or the restore is refused
+      // (instance.ts), rather than dropped: no fork wakes holding handles
+      // that name nothing.
       if (!held) {
         const unaccepted = [...effects].sort().find((mount) => !accept.has(mount));
         if (unaccepted !== undefined) {

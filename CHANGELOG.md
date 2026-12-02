@@ -10,6 +10,23 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- browser host: the network for instances (spec 15; spec 16,
+  `providers`). `ManagementOptions.network` (`instanceNetwork(browserNetwork,
+  grant?)`) is an instanced import, as fw's `$net`: each Block wiring it
+  (`net` by default) gets a `ResumeView` of its own, a resumable mount
+  whose watches wait on the view and post into the Block's mailbox. A
+  checkpoint holds its handles as `providers` (`ResumeView.export`, the
+  native `Resume::export` shape), a restore imports them before the
+  Block's first operation and reconciles them when the fork goes live
+  (connections `reset`, listeners re-bound at the ports seen, or `lost`),
+  and the page reaches a Block's published port with
+  `BrowserNetwork.connect`. A restored running Block now goes live while
+  its stop hold holds it, as natively (only the management hold, or a
+  held restore's holds, keep it from going live). Restoring a checkpoint
+  with `providers` was refused here; now only a state no mount takes is.
+  Spec test 16 is ported, and a network checkpoint
+  (`checkpoint-net-recorded.json`, `checkpoint-net-js.json`) is
+  byte-identical on both hosts and restores on each.
 - featherweight-runtime: observation (spec 16 stage 3, *Observation*). A
   read of `<inst>/blocks/<b>/observe/<path>` on the management store is an
   observation Request to the Block (writes there are `permission_denied`;

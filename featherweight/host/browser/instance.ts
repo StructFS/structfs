@@ -25,12 +25,16 @@ import {
   captureGlobals,
   CaptureJob,
   capturePages,
+  guestIn,
   guestOut,
   GUEST_ISO_FIELDS,
   restoreInto,
   Tracker,
   type BlockPlan,
 } from "./checkpoint.ts";
+import { watchError } from "./net-grant.ts";
+import type { ResumeView } from "./net-resume.ts";
+import type { TriedRead } from "./net-store.ts";
 import type { Archive } from "./archive.ts";
 import { itemLink, PAGE_SIZE } from "./archive.ts";
 import type { ConsoleSide } from "./console.ts";
@@ -68,6 +72,29 @@ export type BlockStatus = "created" | "running" | "idle" | "stopped" | "finished
 /// How an instance's time and entropy run (spec 12).
 export type Determinism = { mode: "live" } | { mode: "seeded"; seed: number };
 
+/// The network a management store's instances are granted (spec 15), as
+/// natively fw's instanced `$net` import: each Block its own view, wrapped
+/// in a `ResumeView`, so a checkpoint holds its handles (`providers`) and
+/// a restore reconciles them (spec 16, *Restoring*, 4).
+/// `net-grant.ts`'s `instanceNetwork` makes one of a `BrowserNetwork`.
+export interface InstanceNetwork {
+  /// The import name a definition wires to reach it: `net` by default
+  /// (`"imports": {"net": …}`, `"c:/services/network -> $net"`).
+  import?: string;
+  /// A fresh view for the Block whose transcript key is `key`.
+  view(key: string): ResumeView;
+  /// The Block stopped: its view is released (its listeners close, its
+  /// connections reset). Without it, the view is released.
+  drop?(key: string): void;
+}
+
+/// A Block's network view, wired at `prefix`.
+interface NetworkWire {
+  prefix: string;
+  view: ResumeView;
+  drop: () => void;
+}
+
 /// What an instance is made of.
 export interface InstanceOptions {
   /// The handle id (`instances/outstanding/<id>`).
@@ -91,6 +118,8 @@ export interface InstanceOptions {
   env?: Record<string, string>;
   /// Host stores wired into the Block's namespace (its imports).
   mounts?: Mount[];
+  /// Its network view and where it is wired (a resumable mount).
+  network?: { prefix: string; view: ResumeView; drop?: () => void };
   determinism: Determinism;
   /// Keep a transcript of the run (spec 12): a checkpoint then holds the
   /// Block's `cursor`.
@@ -265,8 +294,14 @@ export class Instance {
   /// last such one failed.
   private stepPending = false;
   private stepFailed: string | undefined;
-  /// A restored Block's arms, re-armed when it goes live.
+  /// A restored Block's arms, re-armed when it goes live — its mounts
+  /// reconciled first.
   private pendingLive: (() => void) | undefined;
+  /// Restored held: it goes live only once its last hold is released (one
+  /// restored running goes live unless its management hold is taken).
+  private readonly restoredHeld: boolean;
+  private readonly network: NetworkWire | undefined;
+  private readonly netWatches: Map<number, AbortController>;
   private idle: IdleWait | undefined;
   private wakeUp: (() => void) | undefined;
   private readonly waiters = new Map<number, { op: string; path: string; resolve: (v: unknown) => void; reject: (e: unknown) => void }>();
@@ -274,8 +309,22 @@ export class Instance {
   private ending!: () => void;
   private started = false;
 
-  private constructor(options: InstanceOptions, guest: Guest, built: BlockStore, spec: TurnSpec, turns: Turns) {
+  private constructor(
+    options: InstanceOptions,
+    guest: Guest,
+    built: BlockStore,
+    spec: TurnSpec,
+    turns: Turns,
+    netWatches: Map<number, AbortController>,
+  ) {
     this.id = options.id;
+    this.restoredHeld = options.held === true;
+    this.netWatches = netWatches;
+    const network = options.network;
+    this.network =
+      network === undefined
+        ? undefined
+        : { prefix: network.prefix, view: network.view, drop: network.drop ?? (() => network.view.release()) };
     this.assembly = options.assembly;
     this.block = options.block;
     this.key = options.key;
@@ -337,13 +386,58 @@ export class Instance {
       if (restore.replayKey !== declared) throw new ReplayKeyMismatch(restore.replayKey, declared);
     }
     const turns = new Turns(spec.unit);
+    let instance: Instance | undefined;
+    // The network, wired as a resumable mount that waits on its own paths:
+    // a watch's firing is posted to the Block's mailbox and wakes the
+    // instance.
+    const netWatches = new Map<number, AbortController>();
+    const mounts = [...(options.mounts ?? [])];
+    const network = options.network;
+    if (network !== undefined) {
+      const { view } = network;
+      const fired = (event: { $watch: number; error?: unknown }): void => {
+        netWatches.delete(event.$watch);
+        instance?.post(event);
+      };
+      const store: HostStore & { tryRead(path: string): TriedRead } = {
+        read: (path) => view.read(path),
+        write: (path, value) => view.write(path, value),
+        tryRead: (path) => view.tryRead(path),
+      };
+      mounts.push({
+        prefix: network.prefix,
+        store,
+        resumable: true,
+        watch: (id, rest, at) => {
+          const abort = new AbortController();
+          netWatches.set(id, abort);
+          view.wait(rest, abort.signal).then(
+            (value) => {
+              if (abort.signal.aborted) return;
+              fired(
+                value === undefined
+                  ? { $watch: id, error: watchError(new StoreError(status.NOT_FOUND, ""), at) }
+                  : { $watch: id },
+              );
+            },
+            (error: unknown) => {
+              if (!abort.signal.aborted) fired({ $watch: id, error: watchError(error, at) });
+            },
+          );
+        },
+        unwatch: (id) => {
+          netWatches.get(id)?.abort();
+          netWatches.delete(id);
+        },
+      });
+    }
     const config: Parameters<typeof createBlockStore>[0] = {
       block: options.key,
       args: options.args ?? [],
       env: options.env ?? {},
       turns,
       stamp: () => guest.stamp(),
-      mounts: options.mounts ?? [],
+      mounts,
     };
     if (options.determinism.mode === "seeded") {
       config.determinism = { seed: options.determinism.seed, block: options.key };
@@ -355,14 +449,24 @@ export class Instance {
     if (options.console !== undefined) config.console = options.console;
     if (options.onStdio !== undefined) config.onStdio = options.onStdio;
     if (options.onLog !== undefined) config.onLog = options.onLog;
-    let instance: Instance | undefined;
     config.onResponse = (id, value) => instance?.answered(id, value);
     const built = createBlockStore(config);
     target = built.store;
     checkReplayKey(manifest, built);
-    instance = new Instance(options, guest, built, spec, turns);
-    if (restore !== undefined) instance.restore(restore.plan, restore.archive);
-    return instance;
+    const made = new Instance(options, guest, built, spec, turns, netWatches);
+    instance = made;
+    // A restore that fails here started nothing; its caller releases the
+    // network view it made.
+    if (restore !== undefined) made.restore(restore.plan, restore.archive);
+    return made;
+  }
+
+  /// A routed watch fired (a mount waiting on its own paths): its event
+  /// reaches the Block's mailbox, and the instance looks again.
+  private post(event: { $watch: number; error?: unknown }): void {
+    if (this.terminal()) return;
+    this.built.iso.post(event);
+    this.signal();
   }
 
   // === Restoring ===
@@ -376,6 +480,18 @@ export class Instance {
     this.tracker = Tracker.restored(plan.size, plan.pages);
     const arms = this.built.iso.restore(plan.iso);
     this.built.namespace.restoreEffects(plan.effects);
+    // Each resumable mount takes back its state now (its ids known before
+    // the Block's first operation), and reconciles when the Block goes
+    // live; a state no mount of the restored namespace takes is refused.
+    const network = this.network;
+    for (const [prefix, state] of Object.entries(plan.providers)) {
+      if (network?.prefix !== prefix) {
+        throw conflict(
+          `the checkpoint holds the state of the resumable mount '${prefix}', which the restored namespace does not wire`,
+        );
+      }
+      network.view.import(guestIn(state as StoreValue));
+    }
     if (plan.wake !== undefined) {
       try {
         this.turns.wake = parseWake(plan.wake);
@@ -405,8 +521,23 @@ export class Instance {
         this.driver.state = state;
       }
     }
-    // Its timers, watches and unread events are armed when it goes live.
-    this.pendingLive = () => this.built.iso.goLive(arms);
+    // When it goes live: its mounts reconcile (spec 15: connections reset,
+    // listeners re-bound at the ports it saw, or lost), then its unread
+    // events, timers and watches are armed.
+    const reconciled = Object.keys(plan.providers).length > 0 ? network : undefined;
+    this.pendingLive = () => {
+      reconciled?.view.resume();
+      this.built.iso.goLive(arms);
+    };
+  }
+
+  /// Whether a restored Block may go live now (spec 16, *Restoring*, 4):
+  /// a fork restored held once its last hold is released; one restored
+  /// running unless its management hold is taken (a stop hold does not
+  /// keep it from going live), as natively.
+  private mayGoLive(): boolean {
+    if (this.restoredHeld) return !this.held();
+    return this.paused === "released";
   }
 
   // === Running ===
@@ -481,6 +612,14 @@ export class Instance {
           await this.changed();
           continue;
         }
+        if (this.pendingLive !== undefined && this.mayGoLive()) {
+          // A restored Block goes live (spec 16, *Restoring*, 4). Armed
+          // while held, its timers are armed on the stopped clock and keep
+          // their spans until the release.
+          const live = this.pendingLive;
+          this.pendingLive = undefined;
+          live();
+        }
         if (this.held()) {
           // Established at once: the wake set is disarmed, the clock stops.
           this.idle?.cancel();
@@ -490,12 +629,6 @@ export class Instance {
           continue;
         }
         this.built.iso.thaw();
-        if (this.pendingLive !== undefined) {
-          // A restored Block goes live (spec 16, *Restoring*, 4).
-          const live = this.pendingLive;
-          this.pendingLive = undefined;
-          live();
-        }
         const gate = this.driver.gate();
         if (gate === "end") break;
         if (gate === "release") {
@@ -582,6 +715,15 @@ export class Instance {
     this.shutDown = true;
     this.idle?.cancel();
     this.idle = undefined;
+    // A stopped Block's view is released: its watches end unfired, its
+    // listeners close.
+    for (const abort of this.netWatches.values()) abort.abort();
+    this.netWatches.clear();
+    try {
+      this.network?.drop();
+    } catch {
+      // Releasing what the Block held never fails its end.
+    }
     const ended = conflict(`block '${this.key}' ended before it was captured`);
     for (const action of this.actions.splice(0)) action.fail(ended);
     for (const waiter of this.waiters.values()) {
@@ -921,7 +1063,8 @@ export class Instance {
       globals,
       memory: memoryValue,
       iso,
-      providers: {},
+      // Each resumable mount's own state: the network view's handles.
+      providers: this.network === undefined ? {} : { [this.network.prefix]: guestOut(this.network.view.export()) },
       effects: this.built.namespace.effects(this.built.lens),
     };
     if (this.stamp !== undefined) part["stamp"] = exactInteger(this.stamp);

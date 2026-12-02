@@ -114,6 +114,10 @@ export interface IsoStoreOptions {
 /// arrives on the mailbox as `{"$watch": id, error?}`.
 export interface WatchRoute {
   lens: MetaLens;
+  /// Whether the mount namespace path `at` routes to waits on its paths
+  /// (a watch on one that does not is refused as unwired). Every mount
+  /// does, without it.
+  watches?(at: string): boolean;
   /// Wait on namespace path `at` for watch `id`.
   arm(id: number, at: string): void;
   /// Stop waiting for watch `id`.
@@ -739,6 +743,13 @@ export class IsoStore implements HostStore {
     return `block:${this.block}`;
   }
 
+  /// Post a routed watch's firing (`{"$watch": id, error?}`) to the batch
+  /// queue, as a worker's mailbox receives one: an instance's mounts wait
+  /// on their own paths (instance.ts).
+  post(event: { $watch: number; error?: unknown }): void {
+    this.queue.push({ envelope: event as unknown as ServerEnvelope, at: sharedClock() });
+  }
+
   /// Queue a server-protocol request (batch mode): mints the
   /// respond_to path and returns the response id to collect afterward.
   enqueue(op: string, path: string, data: unknown = null): number {
@@ -893,6 +904,8 @@ export class IsoStore implements HostStore {
         }
         const reason = unwatchable(described.descriptor);
         if (reason !== undefined) throw notWatchable(target, reason);
+        // A mount that cannot wait on its paths is no watch target.
+        if (route?.watches?.(target) === false) throw unwired(target);
       }
     }
   }

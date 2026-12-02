@@ -652,6 +652,30 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   deadline; a watch before a timer on a tie, then the lower id; a routed
   firing already taken from the mailbox after what fell due before it was
   sent) and posted again in that order.
+- **The network** (spec 15) is an instanced import, as fw's `$net`:
+  `ManagementOptions.network` (`instanceNetwork(browserNetwork, grant?)`
+  in `net-grant.ts`, or any `{view(key), drop?(key)}`) gives each Block
+  that wires its import (`net` by default: `"imports": {"net": …}`,
+  `"c:/services/network -> $net"`) a `ResumeView` of its own, a
+  resumable mount: its writes are no `effects`, its wake-set and
+  `iso/watches` watches wait on the view and post their firings to the
+  Block's mailbox, and a checkpoint holds its handles as `providers`
+  (`ResumeView.export`, the native `Resume::export` shape: each listener,
+  connection and socket by guest id with the request that opened it and
+  its node, and the next ids). A restore imports that state before the
+  Block's first operation and reconciles it when the fork goes live
+  (connections `reset`, listeners and sockets re-bound at the ports the
+  Block saw, or `lost`; new ids past the held ones) — a running restore
+  at once (a stop hold does not keep it from going live, as natively), a
+  held one once its last hold is released, so a held fork listens on
+  nothing. A `providers` entry no mount of the restored namespace takes
+  is refused (`conflict`, naming it). The page reaches a Block's
+  published port (`grant(key)`'s `publish`) with
+  `browserNetwork.connect(port)` and `whenListening(port)`, a restored
+  Block's once it is live; a publication is one live view's at a time, so
+  a fork granted the port its live original holds is refused at its
+  restore. Each Block's endpoint is named for its transcript key
+  (`held/c#2` is `held-c-2`), and dropped from the switch when it stops.
 - **Failures**: a step whose turn traps fails the Block, as any turn that
   traps does: the instance reads `failed`, and holds and checkpoints are
   refused (`conflict`).
@@ -685,10 +709,9 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   instance driven on the page's thread.
 - **Edges against native**: a float global reading NaN refuses the
   capture (`conflict`; JavaScript reads every NaN as the canonical one),
-  and so does a mutable v128 global; no resumable providers (the network
-  mount is not offered to instances), so a checkpoint whose `providers`
-  is not empty is refused (`conflict`, naming the mounts) rather than
-  restored without reconciling them; the guest view refuses what would
+  and so does a mutable v128 global; the network is the only resumable
+  mount (a `providers` entry for any other is refused, `conflict`); the
+  guest view refuses what would
   wait (`store`, `wait`, spawning, restoring, writing items: hashing is
   asynchronous here); `pages` and `blobs` list whole (no paged child
   names); a released instance is shut down at its next boundary. Four
@@ -703,10 +726,15 @@ natively and exported as Value JSON with its pages, blobs and the answers
 a fork gives; it restores here (`test/checkpoints.test.ts`), and this
 host's export of the same run (`checkpoint-js.json`, by
 `test/record-fixture.ts`) is byte-identical to it and restores natively.
+`checkpoint-net-recorded.json` and `checkpoint-net-js.json` are the same
+pair for a checkpoint with network state: `turn-net` holding a listener
+and a connection on its own `MemoryNetwork`, byte-identical on both hosts
+(`providers` included), each restored running on the other host and
+reconciled as the original's fork was.
 The guests the checkpoint and hold tests run (the counter's hint
 variants, a data-segment zeroer, effects writers, a timer armer, a
 trapping Block, one managing its own instance, a NaN global, a declared
-memory) and the checkpointability cases with their native reasons
+memory, a network holder) and the checkpointability cases with their native reasons
 (`checkpointable-cases.json`, also checked natively) are published as
 binaries by the same Rust test's ignored `regenerate_checkpoint_fixtures`.
 

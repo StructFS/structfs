@@ -6,7 +6,11 @@
 //! restores it, and its own export of the same run
 //! (`checkpoint-js.json`, written by its `test/record-fixture.ts`) restores
 //! here. Both answer the counter's `count` and `hash` as the original
-//! would.
+//! would. A second pair holds network state: `turn-net` checkpointed
+//! holding a listener and a connection on its own `MemoryNetwork` (its
+//! `providers`, `checkpoint-net-recorded.json` and the browser's
+//! `checkpoint-net-js.json`, byte-identical), each restored running on the
+//! other host and reconciled as the original's fork was.
 //!
 //! The browser host compiles no text format, so the guests its checkpoint
 //! tests run are published here as binaries too: the counter's
@@ -20,8 +24,8 @@
 //! then `node test/record-fixture.ts` in the browser host. Both fixture
 //! directories must stay byte-identical (`the_cross_host_fixtures_are_mirrored`).
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use featherweight_runtime::{
@@ -305,9 +309,27 @@ fn selfmanage() -> String {
     scripted(&[(&[], 0), (&ops, 0)], 0)
 }
 
+/// `turn-net`: wired the network at `services/net`, its first turn listens
+/// on port 80 and connects to it, and stops; every later turn idles with
+/// no wake set (spec 16 test 16, and the network checkpoint both hosts
+/// export).
+fn net() -> String {
+    scripted(
+        &[(
+            &[
+                Op::Write("services/net/tcp/listen", r#"{"port":80}"#),
+                Op::Write("services/net/tcp/connect", r#"{"to":"127.0.0.1:80"}"#),
+            ],
+            3,
+        )],
+        1,
+    )
+}
+
 /// The guests the browser host's checkpoint tests run, by fixture name.
 fn guests() -> Vec<(&'static str, String)> {
     vec![
+        ("turn-net.wasm", net()),
         ("turn-counter-nohint.wasm", counter_nohint()),
         ("turn-counter-underreporting.wasm", counter_underreporting()),
         ("turn-zeroer.wasm", ZEROER.to_string()),
@@ -717,6 +739,222 @@ async fn export_counter() -> Value {
     ]))
 }
 
+// === A checkpoint with network state (spec 16, `providers`) ===
+
+/// A Block's view of the network, resumable: a checkpoint's export and
+/// import, and the reconcile at a restore's going live.
+struct NetView(structfs_net::Resume<structfs_net::MemoryNetwork>);
+
+impl featherweight_runtime::SeekResume for NetView {
+    fn replayed(&self, _: featherweight_runtime::Replayed<'_>) {}
+
+    fn resume(&self) -> structfs_core_store::DetachedFuture<()> {
+        let resume = self.0.resume();
+        Box::pin(async move {
+            resume.await;
+            Ok(())
+        })
+    }
+
+    fn export(&self) -> structfs_core_store::DetachedFuture<Option<Value>> {
+        let export = self.0.export();
+        Box::pin(async move { Ok(Some(export.await?)) })
+    }
+
+    fn import(&self, state: &Value) -> Result<(), structfs_core_store::Error> {
+        self.0.import(state)
+    }
+}
+
+type Views = Arc<Mutex<HashMap<String, structfs_net::Resume<structfs_net::MemoryNetwork>>>>;
+
+/// An instanced network import: each Block its own view of its own
+/// in-memory network, kept in `views` by transcript key (the browser
+/// host's `test/checkpoint-export.ts` wires the same).
+fn network(views: &Views) -> featherweight_runtime::HostStore {
+    let views = views.clone();
+    featherweight_runtime::instanced_host_store(move |_, key| {
+        let view = structfs_net::Resume::new(structfs_net::MemoryNetwork::new());
+        views.lock().unwrap().insert(key.to_string(), view.clone());
+        Ok(featherweight_runtime::resumable_host_store(
+            view.clone(),
+            Arc::new(NetView(view)),
+        ))
+    })
+}
+
+const NET_DEFINITION: &str = r#"{"assembly": "held",
+  "blocks": {"c": {"artifact": "net.wasm"}},
+  "public": "c",
+  "imports": {"net": "the network"},
+  "wiring": ["c:/services/net -> $net"]}"#;
+
+/// What Block `key`'s view reads at `at`.
+async fn net_read(views: &Views, key: &str, at: &str) -> Option<Value> {
+    let mut view = views.lock().unwrap()[key].clone();
+    view.read_detached(&Path::parse(at).unwrap())
+        .await
+        .unwrap()
+        .map(|record| record.as_value().unwrap().clone())
+}
+
+/// A running fork of checkpoint `id` (its Block `key`), once reconciled:
+/// what its listener and connection read, and where its next connect
+/// lands.
+async fn net_answers(
+    mgmt: &mut ManagementStore,
+    views: &Views,
+    id: u64,
+    key: &str,
+) -> BTreeMap<String, Value> {
+    let request = json(&format!(r#"{{"from": {{"path": "checkpoints/{id}"}}}}"#));
+    let fork = put(mgmt, "instances", request).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let found = views.lock().unwrap().contains_key(key);
+        if found
+            && net_read(views, key, "tcp/listeners/0/state").await == Some(Value::from("listening"))
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never reconciled");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut out = BTreeMap::new();
+    for (name, at) in [
+        ("listener", "tcp/listeners/0/state"),
+        ("local", "tcp/listeners/0/local"),
+        ("conn", "tcp/conns/0/state"),
+    ] {
+        out.insert(name.to_string(), net_read(views, key, at).await.unwrap());
+    }
+    let mut view = views.lock().unwrap()[key].clone();
+    let next = view
+        .write_detached(
+            &Path::parse("tcp/connect").unwrap(),
+            Record::parsed(json(r#"{"to": "127.0.0.1:80"}"#)),
+        )
+        .await
+        .unwrap();
+    out.insert("next".to_string(), Value::from(next.to_string()));
+    put(mgmt, &fork.to_string(), Value::Null).await;
+    out
+}
+
+/// `turn-net` checkpointed stopped, holding a listener and a connection:
+/// the export — the checkpoint value (its `providers` the view's state),
+/// every page and blob it names, and what a running fork's network reads.
+async fn export_network() -> Value {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("net.wasm"), wat::parse_str(net()).unwrap()).unwrap();
+    let runtime = runtime();
+    let views: Views = Arc::default();
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_imports(HashMap::from([("net".to_string(), network(&views))]));
+    let inst = put(&mut mgmt, "instances", json(NET_DEFINITION)).await;
+    let turn = format!("{inst}/blocks/{}/turn", PathComponent::encode("held/c"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let status = get(&mut mgmt, &turn)
+            .await
+            .and_then(|t| t.get(&Path::parse("status").unwrap()).cloned());
+        if status == Some(Value::from("stopped")) {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "never stopped");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let taken = put(
+        &mut mgmt,
+        &format!("{inst}/checkpoints"),
+        Value::Map(BTreeMap::new()),
+    )
+    .await;
+    let value = get(&mut mgmt, &taken.to_string()).await.unwrap();
+    let mut items = Vec::new();
+    collect_links(&value, &mut items);
+    let mut bytes = BTreeMap::new();
+    for item in &items {
+        bytes.insert(item.clone(), get(&mut mgmt, item).await.unwrap());
+    }
+    let id = taken
+        .to_string()
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    // The original is released first: the fork's view is its own anyway.
+    put(&mut mgmt, &inst.to_string(), Value::Null).await;
+    let network = net_answers(&mut mgmt, &views, id, "held/c#2").await;
+    Value::Map(BTreeMap::from([
+        ("checkpoint".to_string(), value),
+        ("items".to_string(), Value::Map(bytes)),
+        (
+            "network".to_string(),
+            Value::Map(network.into_iter().collect()),
+        ),
+    ]))
+}
+
+/// The network run's checkpoint here is the committed one, byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_network_run_checkpoints_the_committed_export() {
+    let committed = std::fs::read(fixtures_dir().join("checkpoint-net-recorded.json")).unwrap();
+    let mut text = encode(&export_network().await);
+    text.push(b'\n');
+    assert_eq!(
+        String::from_utf8(text).unwrap(),
+        String::from_utf8(committed).unwrap(),
+        "the network run's checkpoint drifted from checkpoint-net-recorded.json"
+    );
+}
+
+/// Each host's network checkpoint imports into a fresh store, restores
+/// running, and reconciles as the original's fork did: its listener
+/// re-bound at the port it saw, its connection `reset`, new ids past the
+/// held ones.
+#[tokio::test(flavor = "multi_thread")]
+async fn either_hosts_network_checkpoint_restores_here() {
+    for fixture in ["checkpoint-net-recorded.json", "checkpoint-net-js.json"] {
+        let export = decode(&std::fs::read(fixtures_dir().join(fixture)).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = runtime();
+        let views: Views = Arc::default();
+        let mut mgmt = runtime
+            .management_store(dir.path())
+            .with_imports(HashMap::from([("net".to_string(), network(&views))]));
+        let Some(Value::Map(items)) = export.get(&Path::parse("items").unwrap()).cloned() else {
+            panic!("{fixture}: no items")
+        };
+        for (item, bytes) in items {
+            let (collection, _) = item.split_once('/').unwrap();
+            put(&mut mgmt, collection, bytes).await;
+        }
+        let value = export
+            .get(&Path::parse("checkpoint").unwrap())
+            .cloned()
+            .unwrap();
+        let imported = put(&mut mgmt, "checkpoints", value).await;
+        let id = imported
+            .to_string()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        // A fresh store: its first instance is the fork, keyed `held/c`.
+        let got = net_answers(&mut mgmt, &views, id, "held/c").await;
+        let Some(Value::Map(want)) = export.get(&Path::parse("network").unwrap()).cloned() else {
+            panic!("{fixture}: no network answers")
+        };
+        assert_eq!(got, want, "{fixture}");
+        assert_eq!(got["conn"], Value::from("reset"), "{fixture}");
+        assert_eq!(got["listener"], Value::from("listening"), "{fixture}");
+    }
+}
+
 fn encode(value: &Value) -> Vec<u8> {
     structfs_serde_store::MultiCodec::standard()
         .encode(value, &Format::VALUE_JSON)
@@ -739,6 +977,9 @@ async fn regenerate_checkpoint_fixtures() {
     let mut text = encode(&export_counter().await);
     text.push(b'\n');
     publish("checkpoint-recorded.json", &text);
+    let mut text = encode(&export_network().await);
+    text.push(b'\n');
+    publish("checkpoint-net-recorded.json", &text);
     let mut cases = encode(&cases_value());
     cases.push(b'\n');
     publish("checkpointable-cases.json", &cases);
