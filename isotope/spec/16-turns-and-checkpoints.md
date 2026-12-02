@@ -357,7 +357,10 @@ loop:
   `2` or the shutdown escalates. An instance that **is held** when it is
   shut down runs nothing more: each Block ends where it stands, at its
   gate, with no ordinary turn and without going live (so a held fork, a
-  pausing seek or a stopped Block shut down acts on nothing). Immediate
+  pausing seek or a stopped Block shut down acts on nothing, and serves
+  no observation pending then: it fails `conflict`). Each Block's
+  shutdown is requested before the holds end, and a Block that ends so
+  is `Stopped`, never `Failed`. Immediate
   shutdown at a boundary drops the instance without calling into the
   guest. A turn in progress is interrupted by epoch, as a run is today.
 - **Zero-budget turns.** `turn(0)` executes no units. The runtime calls it
@@ -1662,15 +1665,25 @@ deadline is an instant either way). A hold, which stops time, starts the
 wait afresh at its release, however the wait was broken. Under
 `Simulation` the Block is granted the observation turn without a draw.
 
-Each observation turn is offered the Requests pending when it begins.
-Their answers are delivered when the turn ends, so one whose turn traps,
+**One batch per boundary.** At each boundary of a running Block (between
+two turns, and at an idle return whose wake is already due) the runtime
+serves one **batch**: the observation Requests pending when it begins
+serving them. A Request posted while the batch is served waits for the
+next boundary, which comes after the Block's next turn, so viewers that
+post again as soon as they are answered cannot keep a running Block from
+its turns: at most one batch runs per turn. Where the Block waits anyway
+(idle with no wake due, held, stopped alone, or parked at a pausing
+seek's landing) Requests are served as they come, a batch at a time.
+
+Each observation turn is offered the Requests of its batch still pending
+when it begins. Their answers are delivered when the turn ends, so one whose turn traps,
 or fails verification (below), fails however the Block answered it. A
 Request the turn took and did not answer fails at once with
 `deadline_exceeded` when the turn ends: nothing could answer it later (the
 turn's writes are rolled back, or its arena restored), so it is never
 redelivered and no requester waits on it. A Request the turn did not take
-was never delivered: it is offered again, in another observation turn at
-the same boundary, as long as each turn takes or answers at least one
+was never delivered: it is offered again, in another observation turn of
+the same batch, as long as each turn takes or answers at least one
 Request (a Block serving `iso/server/observe` one at a time serves them
 all), and fails `deadline_exceeded` after a turn that takes none, so a
 Block that never takes one costs one turn per Request.
@@ -1801,10 +1814,14 @@ For each observation on a held instance, the runtime:
    until the runtime calls into the Block again (a step, a serve turn, its
    first ordinary turn after the release, or a capture's `written_pages`
    call), when the base no longer describes it. **The base goes with its
-   pages**: when it is dropped, every page it put in the page store that
-   nothing else names then (no checkpoint, no capture or import in
-   progress) is deleted, so a debugger's loop of steps and observations
-   leaves nothing behind; a page a capture adopted stays. A capture's
+   pages**: a page a base puts in the page store is **base-owned** until
+   anything else puts, selects or commits it (an upload with `write
+   pages`, a capture, an import, a checkpoint). When a base is dropped,
+   each base-owned page it names that nothing names then (no other base,
+   no checkpoint, no capture or import in progress) is deleted, whichever
+   base stored it, so a debugger's loop of steps and observations leaves
+   nothing behind, nor do two Blocks' bases sharing a page. A page a
+   capture adopted, or a user uploaded, before or after, stays. A capture's
    staged image whose commit is still on its way stays staged. A second
    observation at the same boundary reuses the base, so it costs
    nothing here. **For an
@@ -1977,7 +1994,13 @@ Node checks it needs:
 - instances with holds;
 - the management store with pages and blobs hashed by SubtleCrypto;
 - capture, restore and in-place observation;
-- the transcript lines above in `transcript.ts`.
+- the transcript lines above in `transcript.ts`;
+- the held-shutdown rule (*Driving*, *Shutdown*). This is a **known
+  divergence** today: shut down, the browser host still releases a
+  stopped Block's stop hold into a turn, where the reference runtime ends
+  it at its gate (`a_stopped_block_shut_down_ends_at_its_gate` in
+  `featherweight/runtime/tests/turns_cross_host.rs`). The browser's next
+  stage fixes it.
 
 This is zaqaru's ask 7. Acceptance is staged for it (below).
 
@@ -2020,19 +2043,25 @@ staged:
   - a Hubris run is checkpointed three times;
   - from each checkpoint, about 1,850 board reads through `observe` match
     the live run's;
-  - seeks by unit (`turn_stamp`, zaqaru's retired instructions) land
-    exactly. zaqaru's 12 seeks today are by board time, which no stamp
-    names: they wait on open question 15 (a guest clock), or on zaqaru
-    mapping each board time to a stamp;
-  - a Jupyter image is booted, checkpointed and exported to a directory,
-    then restored by a second `fw` process, which runs `kernel_info`,
-    `1 + 1` = 2, a file save and read, and a session shutdown.
+  - 12 seeks by unit land exactly: each to a `turn_stamp` (zaqaru's
+    retired instructions) at which the live run read the board, and each
+    seek's board read matches that live read. zaqaru's 12 seeks today are
+    by board time; an instant at which the Block was idle is named by no
+    stamp, so seeks to those wait on open question 15 (a guest clock);
+  - a Jupyter image is booted and checkpointed by a first process that
+    embeds `featherweight-runtime` and exports the checkpoint to a
+    directory with `featherweight::checkpoints::export`; a second `fw`
+    process restores it (`fw restore`) and runs `kernel_info`, `1 + 1` =
+    2, a file save and read, and a session shutdown. (A checkpoint taken
+    by `fw` itself waits on open question 14.)
 - **Stage 2, the browser host (zaqaru's ask 7).** The Node scripts pass on
   `featherweight/host/browser`:
   1. `demo/hubris/replay.mjs`: from each checkpoint, the board reads
      (`observe` on a held instance, or on a held seek) match the live
-     run, and every seek lands exactly on the instant asked for (12 of 12
-     today). Hubris's telemetry writes go through a sink and do not block
+     run, and 12 seeks by unit land exactly: each to a `turn_stamp` at
+     which the live run read the board, matching that read. Seeks to
+     instants at which the Block was idle wait on open question 15, as in
+     stage 1. Hubris's telemetry writes go through a sink and do not block
      the checkpoints.
   2. The Jupyter restore-from-snapshot check: `web/preboot.mjs` boots to
      listening, takes a checkpoint, and persists it with its pages and
