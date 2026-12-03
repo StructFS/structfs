@@ -1,11 +1,13 @@
 //! The `structfs` import module of the core-wasm binding: per-instance
 //! host state, guest-memory transfer, reply delivery, and the `read` /
-//! `write` import bodies, written once and added to a synchronous or an
+//! `write` import bodies (and their byte-payload forms, `read_bytes` /
+//! `write_bytes`), written once and added to a synchronous or an
 //! asynchronous linker — the runtime's own, or an adapter's
 //! ([`add_to_linker`], [`add_to_linker_async`]).
 
 use structfs_core_store::{
-    AsyncReader, AsyncWriter, Codec, Error as StoreError, Format, Path, Reader, Record, Writer,
+    AsyncReader, AsyncWriter, Codec, Error as StoreError, Format, Path, Reader, Record, Value,
+    Writer,
 };
 use structfs_service::handles::CancelToken;
 use wasmtime::{Caller, Engine, Extern, Linker, TypedFunc};
@@ -236,6 +238,41 @@ impl Reply {
                 payload: None,
             },
             Err(error) => Reply::error(&error),
+        }
+    }
+
+    /// A `read_bytes` answer (spec 11, *Byte payloads*): a byte string's
+    /// bytes as they are; any other value in the declared serialization,
+    /// status `NOT_BYTES`, so the guest has it without reading again (a
+    /// read may consume).
+    fn read_bytes<C: Codec>(
+        codec: &C,
+        format: &Format,
+        result: std::result::Result<Option<Record>, StoreError>,
+    ) -> Self {
+        let value = match result.and_then(|found| {
+            found
+                .map(|record| record.into_value(codec as &dyn Codec))
+                .transpose()
+        }) {
+            Ok(Some(value)) => value,
+            Ok(None) => {
+                return Reply {
+                    status: status::ABSENT,
+                    payload: None,
+                }
+            }
+            Err(error) => return Reply::error(&error),
+        };
+        match value {
+            Value::Bytes(bytes) => Reply::ok(bytes),
+            value => match codec.encode(&value, format) {
+                Ok(bytes) => Reply {
+                    status: status::NOT_BYTES,
+                    payload: Some(bytes.to_vec()),
+                },
+                Err(error) => Reply::error(&error),
+            },
         }
     }
 
@@ -472,10 +509,11 @@ macro_rules! deliver {
     }};
 }
 
-/// The body of the `structfs.read` import, shared by both linkers.
+/// The body of the `structfs.read` import (`$answer` is `Reply::read`) and
+/// of `structfs.read_bytes` (`Reply::read_bytes`), shared by both linkers.
 macro_rules! read_import {
     ($caller:ident, $get:ident, $path_ptr:ident, $path_len:ident, $ret_ptr:ident,
-     $read:ident, $call:ident $(, $aw:ident)?) => {{
+     $answer:ident, $read:ident, $call:ident $(, $aw:ident)?) => {{
         sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
         record_stamp(&mut $caller, $get);
@@ -487,17 +525,19 @@ macro_rules! read_import {
             Ok(path) => {
                 let result = $get($caller.data_mut()).store.$read(&path)$(.$aw)?;
                 let state = $get($caller.data_mut());
-                Reply::read(&state.codec, &state.format, result)
+                Reply::$answer(&state.codec, &state.format, result)
             }
         };
         deliver!($caller, $get, $ret_ptr, reply, $call $(, $aw)?)
     }};
 }
 
-/// The body of the `structfs.write` import, shared by both linkers.
+/// The body of the `structfs.write` import (`$raw` false) and of
+/// `structfs.write_bytes` (`$raw` true: the payload is the byte string
+/// itself, no codec involved), shared by both linkers.
 macro_rules! write_import {
     ($caller:ident, $get:ident, $path_ptr:ident, $path_len:ident, $data_ptr:ident,
-     $data_len:ident, $ret_ptr:ident, $write:ident, $call:ident $(, $aw:ident)?) => {{
+     $data_len:ident, $ret_ptr:ident, $raw:expr, $write:ident, $call:ident $(, $aw:ident)?) => {{
         sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
         record_stamp(&mut $caller, $get);
@@ -509,8 +549,14 @@ macro_rules! write_import {
             Ok(path) => {
                 let data = read_guest(&mut $caller, $data_ptr, $data_len)?;
                 let state = $get($caller.data_mut());
-                // Stores receive Values; the boundary carries bytes.
-                match state.codec.decode(&bytes::Bytes::from(data), &state.format) {
+                // Stores receive Values; the boundary carries bytes, decoded
+                // in the declared serialization or, raw, taken as they are.
+                let decoded = if $raw {
+                    Ok(Value::Bytes(data))
+                } else {
+                    state.codec.decode(&bytes::Bytes::from(data), &state.format)
+                };
+                match decoded {
                     Err(error) => Reply::error(&error),
                     Ok(value) => Reply::written(
                         state.store.$write(&path, Record::parsed(value))$(.$aw)?,
@@ -522,9 +568,11 @@ macro_rules! write_import {
     }};
 }
 
-/// Add the core binding's `structfs.read` and `structfs.write` imports
-/// (spec 11) to `linker`, over a synchronous store. `get` finds the
-/// [`CoreImports`] in the Wasmtime store's data.
+/// Add the core binding's imports (spec 11) to `linker`, over a
+/// synchronous store: `structfs.read` and `structfs.write`, and their
+/// byte-payload forms `structfs.read_bytes` and `structfs.write_bytes`
+/// (spec 11, *Byte payloads*). `get` finds the [`CoreImports`] in the
+/// Wasmtime store's data.
 ///
 /// This is the binding the runtime's own runs use, with every check they
 /// make: guest ranges are validated before copying, a transfer is capped
@@ -625,27 +673,43 @@ where
                   path_len: i32,
                   ret_ptr: i32|
                   -> wasmtime::Result<i32> {
-                read_import!(caller, get, path_ptr, path_len, ret_ptr, read, call)
+                read_import!(caller, get, path_ptr, path_len, ret_ptr, read, read, call)
             },
         )
         .map_err(|e| RuntimeError::wasm("linker", e))?;
     linker
         .func_wrap(
             "structfs",
-            "write",
+            "read_bytes",
             move |mut caller: Caller<'_, T>,
                   path_ptr: i32,
                   path_len: i32,
-                  data_ptr: i32,
-                  data_len: i32,
                   ret_ptr: i32|
                   -> wasmtime::Result<i32> {
-                write_import!(
-                    caller, get, path_ptr, path_len, data_ptr, data_len, ret_ptr, write, call
-                )
+                read_import!(caller, get, path_ptr, path_len, ret_ptr, read_bytes, read, call)
             },
         )
         .map_err(|e| RuntimeError::wasm("linker", e))?;
+    for (name, raw) in [("write", false), ("write_bytes", true)] {
+        linker
+            .func_wrap(
+                "structfs",
+                name,
+                move |mut caller: Caller<'_, T>,
+                      path_ptr: i32,
+                      path_len: i32,
+                      data_ptr: i32,
+                      data_len: i32,
+                      ret_ptr: i32|
+                      -> wasmtime::Result<i32> {
+                    write_import!(
+                        caller, get, path_ptr, path_len, data_ptr, data_len, ret_ptr, raw, write,
+                        call
+                    )
+                },
+            )
+            .map_err(|e| RuntimeError::wasm("linker", e))?;
+    }
     Ok(())
 }
 
@@ -668,7 +732,8 @@ where
             move |mut caller: Caller<'_, T>, (path_ptr, path_len, ret_ptr): (i32, i32, i32)| {
                 Box::new(async move {
                     read_import!(
-                        caller, get, path_ptr, path_len, ret_ptr, read_async, call_async, await
+                        caller, get, path_ptr, path_len, ret_ptr, read, read_async, call_async,
+                        await
                     )
                 })
             },
@@ -677,18 +742,49 @@ where
     linker
         .func_wrap_async(
             "structfs",
-            "write",
-            move |mut caller: Caller<'_, T>,
-                  (path_ptr, path_len, data_ptr, data_len, ret_ptr): (i32, i32, i32, i32, i32)| {
+            "read_bytes",
+            move |mut caller: Caller<'_, T>, (path_ptr, path_len, ret_ptr): (i32, i32, i32)| {
                 Box::new(async move {
-                    write_import!(
-                        caller, get, path_ptr, path_len, data_ptr, data_len, ret_ptr,
-                        write_async, call_async, await
+                    read_import!(
+                        caller, get, path_ptr, path_len, ret_ptr, read_bytes, read_async,
+                        call_async, await
                     )
                 })
             },
         )
         .map_err(|e| RuntimeError::wasm("linker", e))?;
+    for (name, raw) in [("write", false), ("write_bytes", true)] {
+        linker
+            .func_wrap_async(
+                "structfs",
+                name,
+                move |mut caller: Caller<'_, T>,
+                      (path_ptr, path_len, data_ptr, data_len, ret_ptr): (
+                    i32,
+                    i32,
+                    i32,
+                    i32,
+                    i32,
+                )| {
+                    Box::new(async move {
+                        write_import!(
+                            caller,
+                            get,
+                            path_ptr,
+                            path_len,
+                            data_ptr,
+                            data_len,
+                            ret_ptr,
+                            raw,
+                            write_async,
+                            call_async,
+                            await
+                        )
+                    })
+                },
+            )
+            .map_err(|e| RuntimeError::wasm("linker", e))?;
+    }
     Ok(())
 }
 

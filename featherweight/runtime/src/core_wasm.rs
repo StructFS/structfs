@@ -1,8 +1,10 @@
 //! Host side of the core-wasm binding
 //! ([spec 11](https://github.com/StructFS/structfs/blob/main/isotope/spec/11-core-wasm-binding.md)).
 //!
-//! Plain wasm core modules import two functions from the `structfs`
-//! module and export `memory`, `block_alloc`, `manifest`, and `run`.
+//! Plain wasm core modules import `read` and `write` from the `structfs`
+//! module — and, to move byte strings with no codec, `read_bytes` and
+//! `write_bytes` (spec 11, *Byte payloads*) — and export `memory`,
+//! `block_alloc`, `manifest`, and `run`.
 //! No component tooling is involved: `cargo build --target
 //! wasm32-unknown-unknown` output (or hand-written wat) runs directly.
 //!
