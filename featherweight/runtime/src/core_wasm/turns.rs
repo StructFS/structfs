@@ -843,6 +843,11 @@ impl CoreWasmBlock {
                 turn::IDLE => {
                     // Its time wakes are measured from this idle return.
                     namespace(store).idle_returned();
+                    // An idle return ends what a trimmed turn owed (a step
+                    // returning `1` included): the next turn is a wake
+                    // turn with a budget of its own, not a continuation
+                    // (spec 16, *Breakpoints*).
+                    tracker.owed = None;
                     // A breakpoint reached where it returned idle: its stop
                     // hold, the Block idle, its wake set armed only at the
                     // release (as under any hold).

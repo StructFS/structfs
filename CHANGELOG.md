@@ -50,7 +50,8 @@ marks changes that need caller edits or change observable behaviour.
   Block takes its stop hold (idle after a `1`, one hold with a `3`,
   dropped with a `2`), released only by `{"resume": true}`, and the rest
   of the turn it trimmed runs at the release as a continuation (a trimmed
-  step owes none, and one taken while a rest is owed leaves it owed; under
+  step owes none, and one taken while a rest is owed leaves it owed; an
+  idle return, a step's included, ends it, the next turn a wake turn; under
   `Simulation` the stop gives up the grant and the re-grant takes no draw,
   an empty rest drawing for the next turn). An `at` already reached is
   `conflict`, so are a run-driven or finished Block and `time` under

@@ -5228,6 +5228,81 @@ fn ticks_of(turn: &Value) -> u64 {
     number(field(turn, "stamp/ticks"))
 }
 
+/// A rest a trimming hit owed ends when a step returns `1`: the Block is
+/// idle, so a checkpoint holds no `remainder`, and the original's next
+/// turn is a wake turn with the quantum — what a fork of that checkpoint
+/// runs too.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_return_ends_a_rest_owed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_transcripts(provider);
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &units_wat(), &["1000000", "10", "1"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    // The turn from 4001 trimmed to 4500: one tick of it owed.
+    set_breakpoint(&mut mgmt, inst, "held/c", serde_json::json!({"at": 4500}))
+        .await
+        .unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", |turn| {
+        field(turn, "hit").is_some()
+    })
+    .await;
+    // A step to 5000, where the Block returns `1`.
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "step"),
+        serde_json::json!({"budget": 500}),
+    )
+    .await
+    .unwrap();
+    let turn = turn_when(&mut mgmt, inst, "held/c", |turn| ticks_of(turn) == 5000).await;
+    assert_eq!(field(&turn, "status"), Some(Value::from("idle")));
+    let id = checkpoint(&mut mgmt, inst).await.unwrap();
+    let idle = entry(&mut mgmt, id, "held/c").await;
+    assert_eq!(field(&idle, "status"), Some(Value::from("idle")));
+    assert_eq!(field(&idle, "remainder"), None, "{idle:?}");
+    // Released, its wake turn takes the quantum.
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", |turn| ticks_of(turn) > 5000).await;
+    let wake = ops_of(&transcripts, "held/c")
+        .await
+        .into_iter()
+        .filter(|op| field(op, "op") == Some(Value::from("turn")))
+        .find(|op| field(op, "woke/reason") == Some(Value::from("wake")))
+        .unwrap();
+    assert_eq!(number(field(&wake, "budget")), 1000, "{wake:?}");
+    release(&mut mgmt, inst).await;
+}
+
 /// Spec 16 test 38: a checkpoint of a Block with breakpoints set, and one
 /// of a Block stopped at a hit, restore with the same ids and `hit`; the
 /// fork mints past `next`, the stopped fork holds its stop hold from its
