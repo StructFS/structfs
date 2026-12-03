@@ -631,16 +631,16 @@ fn failure(
     result: &std::result::Result<(), String>,
 ) -> Option<(Option<Arc<crate::RuntimeError>>, String)> {
     let message = result.as_ref().err()?;
-    // A typed error noted on the way stands only if the run failed with
-    // it (a later divergence, say, replaces it).
-    let typed = block
-        .cell
-        .last_failure()
-        .filter(|error| *message == error.to_string());
-    let ended_held = typed.as_deref().is_some_and(crate::hold::is_ended_held);
+    let noted = block.cell.last_failure();
+    // Ended at its gate because its held instance was shut down: judged on
+    // the error noted, whatever message the run ended with.
+    let ended_held = noted.as_deref().is_some_and(crate::hold::is_ended_held);
     if block.cell.shutdown_requested() || ended_held {
         return None;
     }
+    // A typed error noted on the way stands as the failure's only if the
+    // run failed with it (a later divergence, say, replaces it).
+    let typed = noted.filter(|error| *message == error.to_string());
     Some((typed, message.clone()))
 }
 

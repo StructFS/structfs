@@ -415,13 +415,19 @@ caps a run at that many units of Wasmtime fuel; the default counts fuel but
 does not cap it). Both the core-wasm binding and the component adapter
 honour it.
 
-Instantiation is never metered by it, nor by the manifest's fuel: Wasmtime
-charges about one unit per byte of the data segments it copies when it
-cannot map memory from a copy-on-write image (always on macOS, never on
-Linux), and that cost is the platform's, not the guest's. Instantiation
-runs on its own allowance, `adapter::instantiation_fuel` (the manifest's
-10 million units plus two per artifact byte, or the run's fuel when that is
-more), and the run's fuel, and its count, start once the instance exists.
+The copy of a module's data at instantiation is never metered by it, nor
+by the manifest's fuel: Wasmtime charges one unit per byte of the data
+segments it copies whenever no copy-on-write image is used (always on
+macOS for a module compiled in memory; on Linux too for a segment at a
+computed offset), and that cost is the platform's, not the guest's. It
+runs on its own allowance, `adapter::instantiation_fuel`: what Wasmtime
+copies (a merged image's span, or each segment's bytes) plus 64 units a
+segment and 4096. The module's `start` function runs in the same startup
+call and is the guest's work: what instantiation spends beyond the
+allowance is charged to the run's fuel (or, at load, the manifest's) and
+counted, so a spinning `start` stops at a cap or a turn's backstop. Where
+the data is mapped rather than copied, up to the allowance of a `start`
+function's work goes uncounted.
 
 Epoch interruption is an engine concern and always on: one ticker per
 engine advances the epoch (every 10 ms by default), and at each tick a

@@ -1289,24 +1289,28 @@ marks changes that need caller edits or change observable behaviour.
 - featherweight-runtime, fw: a declared `memory.max` above the memory
   ceiling is still refused (a guest may rely on growing to what it
   declares, so capping it would move the failure to a later
-  `memory.grow`), but the `resource_limit` error now names the value
-  that admits it: `pass fw --memory-limit 4G or more, or omit the flag`.
-  fw's README says a declaring block needs no `--memory-limit`, and that
-  one passed must be at least its `memory.max`.
+  `memory.grow`), but the `resource_limit` error now names the ceiling
+  that admits it, in no host's terms (`adapter::refused_need` finds the
+  need in it), and fw adds the flag: `pass --memory-limit 4G or more, or
+  omit --memory-limit`, noting that the flag is also the undeclared
+  grant. fw's README says a declaring block needs no `--memory-limit`,
+  and that one passed must be at least its `memory.max`.
 - featherweight-runtime, featherweight-component: a module whose data
   segments hold more than about 10 MB could not load on macOS (`wasm trap:
   all fuel consumed by WebAssembly` at `instantiate`). Without a
   copy-on-write memory image (macOS has no memfd for a module compiled in
   memory) Wasmtime copies active segments in a startup function that
   charges about one unit of fuel per byte, and the loader instantiated
-  under the manifest's 10 million. Instantiation now runs on its own
-  allowance, `adapter::instantiation_fuel` (the manifest's fuel plus two
-  units per artifact byte, or the run's fuel when that is more; new
+  under the manifest's 10 million. The data copy now has its own
+  allowance, `adapter::instantiation_fuel(binary)` (what Wasmtime copies,
+  from the module's data segments, plus slack; new
   `adapter::begin_instantiation`/`end_instantiation`), at load and in
-  every run, restore and fork; `MANIFEST_FUEL` bounds the guest's
-  `block_alloc` and `manifest` calls alone, and a run's fuel cap and its
-  `wasm_fuel_consumed` start once the instance exists, so they no longer
-  depend on the platform.
+  every run, restore and fork, in the core binding and the component
+  adapter. What instantiation spends beyond it, the module's `start`
+  function, is charged to the manifest's fuel at load and to the run's
+  fuel in a run, and counted, so a spinning `start` stops at a cap; a
+  run's fuel cap and its `wasm_fuel_consumed` no longer depend on the
+  platform.
 - featherweight-runtime: a `time` `until` restored from a checkpoint
   taken with a clock advance pending counted that advance twice when
   judging whether its point lies inside the idle stretch that follows (the

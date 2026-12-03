@@ -845,8 +845,45 @@ fn usage_error(message: impl std::fmt::Display) -> ! {
 fn failure(message: impl std::fmt::Display) -> ! {
     flush_output();
     featherweight_runtime::restore_host_terminal();
+    let message = message.to_string();
     log(format_args!("fw: {message}"));
+    if let Some(hint) = memory_hint(&message) {
+        log(format_args!("fw: {hint}"));
+    }
     exit(1);
+}
+
+/// What admits a Block refused for declaring more memory than the ceiling
+/// (`adapter::refused_need`): `--memory-limit` at least its need, or no
+/// flag (whose ceiling is 4 GiB). Raising the flag raises the undeclared
+/// grant too.
+fn memory_hint(message: &str) -> Option<String> {
+    let need = featherweight_runtime::adapter::refused_need(message)?;
+    let omit = match need <= featherweight_runtime::adapter::DEFAULT_MEMORY_CEILING {
+        true => ", or omit --memory-limit (without it a declared need is admitted up to 4 GiB)",
+        false => "",
+    };
+    Some(format!(
+        "pass --memory-limit {} or more{omit}; the flag is also what every block that declares \
+         no memory.max gets",
+        flag_bytes(need)
+    ))
+}
+
+/// `bytes` as `--memory-limit` spells it: with the largest K, M or G
+/// suffix (powers of 1024) that is exact, rounded up to whole MiB
+/// otherwise, so the value admits `bytes`.
+fn flag_bytes(bytes: usize) -> String {
+    const UNITS: [(usize, &str); 3] = [(1 << 30, "G"), (1 << 20, "M"), (1 << 10, "K")];
+    for (unit, suffix) in UNITS {
+        if bytes >= unit && bytes.is_multiple_of(unit) {
+            return format!("{}{suffix}", bytes / unit);
+        }
+    }
+    if bytes < 1 << 20 {
+        return bytes.to_string();
+    }
+    format!("{}M", bytes.div_ceil(1 << 20))
 }
 
 /// Per-block transcripts as stores: one JSONL-backed append log per block in
@@ -1979,7 +2016,26 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_at, transcript_provider, At};
+    use super::{flag_bytes, memory_hint, parse_at, transcript_provider, At};
+
+    /// zaqaru's case: `memory.max` 4 GiB under `--memory-limit 2G` is
+    /// refused by the runtime in its own terms, and fw names the flag value
+    /// that admits it.
+    #[test]
+    fn a_refused_declared_need_names_the_flag() {
+        let err = featherweight_runtime::adapter::MemoryBudget::explicit(2 << 30)
+            .admit(Some(4 << 30))
+            .unwrap_err()
+            .to_string();
+        let hint = memory_hint(&err).expect("a hint");
+        assert!(hint.contains("--memory-limit 4G or more"), "{hint}");
+        assert!(hint.contains("omit --memory-limit"), "{hint}");
+        assert_eq!(memory_hint("some other failure"), None);
+        assert_eq!(flag_bytes(3 << 20), "3M");
+        assert_eq!(flag_bytes((3 << 20) + 1), "4M");
+        assert_eq!(flag_bytes(1536), "1536");
+        assert_eq!(flag_bytes(2048), "2K");
+    }
 
     /// Spec 16 test 48: `--at BLOCK@UNIT=N` splits at the last `@` and the
     /// first `=` after it, for block keys that contain `@` and `/`;

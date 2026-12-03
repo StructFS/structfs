@@ -779,6 +779,62 @@ async fn a_64_mib_data_segment_loads_and_runs() {
     assert!(outcome.usage.wasm_fuel_consumed.unwrap() < 1_000);
 }
 
+/// The module's `start` function is the guest's work: it is charged to a
+/// run's fuel and counted (only the data copy is not), so one that loops
+/// 200,000 times fails a run capped at 1,000, and an uncapped run counts it.
+#[tokio::test]
+async fn a_start_function_is_metered() {
+    let manifest = r#"{"serialization":"application/json"}"#;
+    let module = wat::parse_str(format!(
+        r#"(module
+          (memory (export "memory") 1)
+          (global $n (mut i32) (i32.const 0))
+          (func $start
+            (loop $spin
+              (global.set $n (i32.add (global.get $n) (i32.const 1)))
+              (br_if $spin (i32.lt_u (global.get $n) (i32.const 200000)))))
+          (start $start)
+          (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+          (func (export "manifest") (param i32) (result i32)
+            (i32.store (local.get 0) (i32.const 1088))
+            (i32.store (i32.add (local.get 0) (i32.const 4)) (i32.const {len}))
+            (i32.const 0))
+          (func (export "run") (result i32) (i32.const 0)))"#,
+        len = manifest.len(),
+    ))
+    .unwrap();
+    let block = Arc::new(
+        CoreWasmEngine::new(1)
+            .unwrap()
+            .prepare(with_data_section(module, &[(1088, manifest.as_bytes())]))
+            .await
+            .unwrap(),
+    );
+    let capped = ExecutionPolicy::default().with_fuel(1_000);
+    let outcome = block
+        .run_host_async(run(
+            NoOpStore,
+            JsonCodec,
+            Format::JSON,
+            capped.clone(),
+            CancelToken::new(),
+        ))
+        .await;
+    let err = outcome.result.unwrap_err();
+    assert!(err.to_string().contains("fuel"), "{err}");
+    let outcome = run_sync(&block, NoOpStore, capped, CancelToken::new()).await;
+    assert!(outcome.result.is_err());
+    let outcome = run_sync(
+        &block,
+        NoOpStore,
+        ExecutionPolicy::default(),
+        CancelToken::new(),
+    )
+    .await;
+    assert_eq!(outcome.result.unwrap(), 0);
+    assert!(outcome.usage.wasm_fuel_consumed.unwrap() >= 200_000);
+}
+
 /// A guest that declares `max` bytes and whose `run` grows its memory by
 /// `pages`, exiting 7 when growth fails (returns -1).
 fn growing_guest(max: usize, pages: u32) -> Vec<u8> {

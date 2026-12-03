@@ -287,8 +287,6 @@ fn unit_refused(target: &UnitPoint, now: u64) -> RuntimeError {
     )))
 }
 
-/// The end of a Block whose instance was shut down while held: it stops at
-/// its gate, where it stood.
 /// A step's `woke` on an idle Block: `{"reason": "step"}`, with the wakes
 /// found due (`mailbox`, `shutdown`, `deadline`, `watches`) when any is.
 fn step_woke(found: structfs_core_store::Value) -> structfs_core_store::Value {
@@ -308,6 +306,8 @@ fn step_woke(found: structfs_core_store::Value) -> structfs_core_store::Value {
     Value::Map(map)
 }
 
+/// The end of a Block whose instance was shut down while held: it stops at
+/// its gate, where it stood.
 fn ended_held() -> RuntimeError {
     RuntimeError::Store(StoreError::cancelled(hold::ENDED_HELD))
 }
@@ -353,12 +353,13 @@ impl CoreWasmBlock {
         let result = catching(async {
             Self::arm(&mut store, true)?;
             let linker = async_linker::<Namespace, MultiCodec>(&self.engine.engine)?;
-            let fuel = adapter::begin_instantiation(&mut store, self.bytes.len())?;
+            // Its `start` function is charged to the first turn's backstop.
+            let fuel = adapter::begin_instantiation(&mut store, self.instantiation)?;
             let instance = linker
                 .instantiate_async(&mut store, &self.module)
                 .await
                 .map_err(|e| RuntimeError::wasm("instantiate", format!("{e:#}")))?;
-            adapter::end_instantiation(&mut store, fuel)?;
+            adapter::end_instantiation(&mut store, fuel, self.instantiation)?;
             store.data_mut().memory = instance.get_memory(&mut store, "memory");
             // The pages replies are written into, for incremental captures.
             store.data_mut().imports.host_written = Some(Default::default());

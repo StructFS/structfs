@@ -275,9 +275,9 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   its ordinary stop hold when hit. A manifest's `caches` (`[{first,
   pages}]`) names pages split invariance may leave different (an
   engine's caches): the split check (`featherweight-conformance`) leaves
-  them out and nothing else. Instantiation runs on its own fuel
-  allowance (`adapter::instantiation_fuel`), never the manifest's or a
-  run's
+  them out and nothing else. Instantiation's data copy has its own fuel
+  allowance (`adapter::instantiation_fuel`); a `start` function's work
+  beyond it is charged to the manifest's or the run's fuel
 - **Checkpoints** (`checkpoint.rs`, `archive.rs`, spec 16 stage 2b):
   `write <inst>/checkpoints {}` captures every Block at its gate once the
   hold is established (memory as `pages/sha256_<hex>`, globals, `/iso`

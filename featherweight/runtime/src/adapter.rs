@@ -17,6 +17,7 @@
 //! An adapter whose guest blocks on namespace calls must run that work
 //! through [`crate::blocking`], never plain `spawn_blocking` (spec 13).
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::error::{Result, RuntimeError};
@@ -28,48 +29,141 @@ pub const DEFAULT_EPOCH_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Fuel granted to a guest's `manifest` export: bounded, so a misbehaving
 /// manifest cannot hang the loader. It bounds the export's call alone,
-/// never instantiation ([`instantiation_fuel`]).
+/// never the copy of the module's data segments at instantiation
+/// ([`instantiation_fuel`]).
 pub const MANIFEST_FUEL: u64 = 10_000_000;
 
-/// The fuel a store may spend instantiating an artifact of
-/// `artifact_bytes` bytes: [`MANIFEST_FUEL`] plus two units per byte.
+/// Fuel instantiation may spend copying an artifact's data, which no limit
+/// or count includes: one unit per byte of its active data segments, plus
+/// slack for the copy's own work (64 units a segment and 4096 in all).
 ///
-/// Wasmtime charges fuel for the active data segments it copies when it
-/// cannot map the memory from a copy-on-write image (about one unit per
-/// byte: always on macOS for a module compiled in memory, never on Linux,
-/// where the image is a memfd). That cost is the platform's, not the
-/// guest's, so it is kept out of every limit and every count:
-/// instantiation runs on this allowance (it scales with the artifact, so
-/// any segment it holds fits, while a `start` function still cannot spin
-/// forever), and the run's own fuel is set afresh once the instance
-/// exists ([`begin_instantiation`], [`end_instantiation`]).
-pub fn instantiation_fuel(artifact_bytes: usize) -> u64 {
-    MANIFEST_FUEL.saturating_add((artifact_bytes as u64).saturating_mul(2))
+/// Wasmtime copies active data segments in a startup function that charges
+/// one unit of fuel per byte, whenever it does not map the memory from a
+/// copy-on-write image (on macOS for every module compiled in memory; on
+/// Linux too for a segment at a computed offset). That cost is the
+/// platform's, not the guest's. The same startup function runs the
+/// module's `start` function, which is the guest's: it is charged against
+/// the run's fuel and counted, so a spinning `start` stops at a cap or a
+/// turn's backstop ([`begin_instantiation`], [`end_instantiation`]). Where
+/// the data is mapped rather than copied, up to this allowance of a
+/// `start` function's work goes uncounted.
+///
+/// `binary` is a core module or a component. A component this build of
+/// the runtime cannot parse is taken at its whole length.
+pub fn instantiation_fuel(binary: &[u8]) -> u64 {
+    data_segments(binary)
+        .map(|(bytes, segments)| bytes.saturating_add(segments.saturating_mul(64)))
+        .unwrap_or(binary.len() as u64)
+        .saturating_add(4096)
 }
 
-/// Grant `store` the instantiation allowance ([`instantiation_fuel`]) for
-/// an artifact of `artifact_bytes` bytes, or the fuel it holds when that is
-/// more (an unbounded run instantiates unbounded, still cancellable at its
-/// epochs). Returns the fuel it held, for [`end_instantiation`] to put
-/// back.
+/// What instantiating `binary` copies into its memories (nested modules
+/// included), at most, and how many active data segments it has. Wasmtime
+/// merges a memory's segments into one image, gaps included, when every
+/// offset is a constant and the image is smaller than twice its data or
+/// than 16 MiB (`try_static_init`); that span is counted, rounded out to
+/// whole 64 KiB pages (a host page is no larger). Otherwise each segment
+/// is copied alone, and its bytes are counted.
+fn data_segments(binary: &[u8]) -> Option<(u64, u64)> {
+    const PAGE: u64 = 65536;
+    const ALWAYS_STATIC: u64 = 16 << 20;
+    let (mut total, mut segments) = (0u64, 0u64);
+    // Per module: each memory's (data, lowest address, highest end), and
+    // whether every offset was a constant.
+    let mut memories: BTreeMap<u32, (u64, u64, u64)> = BTreeMap::new();
+    let mut constant = true;
+    let close = |memories: &mut BTreeMap<u32, (u64, u64, u64)>, constant: bool| -> u64 {
+        let mut copied = 0u64;
+        for (data, low, high) in std::mem::take(memories).into_values() {
+            let span = high
+                .div_ceil(PAGE)
+                .saturating_mul(PAGE)
+                .saturating_sub(low / PAGE * PAGE);
+            let image = constant && (span < data.saturating_mul(2) || span < ALWAYS_STATIC);
+            copied = copied.saturating_add(if image { span } else { data });
+        }
+        copied
+    };
+    for payload in wasmparser::Parser::new(0).parse_all(binary) {
+        match payload.ok()? {
+            wasmparser::Payload::DataSection(reader) => {
+                for data in reader {
+                    let data = data.ok()?;
+                    let wasmparser::DataKind::Active {
+                        memory_index,
+                        offset_expr,
+                    } = data.kind
+                    else {
+                        continue;
+                    };
+                    segments += 1;
+                    let len = data.data.len() as u64;
+                    let mut ops = offset_expr.get_operators_reader();
+                    let start = match ops.read().ok()? {
+                        wasmparser::Operator::I32Const { value } => Some(u64::from(value as u32)),
+                        wasmparser::Operator::I64Const { value } => Some(value as u64),
+                        _ => None,
+                    };
+                    let start =
+                        start.filter(|_| matches!(ops.read(), Ok(wasmparser::Operator::End)));
+                    let Some(start) = start else {
+                        constant = false;
+                        let entry = memories.entry(memory_index).or_insert((0, u64::MAX, 0));
+                        entry.0 = entry.0.saturating_add(len);
+                        continue;
+                    };
+                    if len == 0 {
+                        continue;
+                    }
+                    let entry = memories.entry(memory_index).or_insert((0, u64::MAX, 0));
+                    entry.0 = entry.0.saturating_add(len);
+                    entry.1 = entry.1.min(start);
+                    entry.2 = entry.2.max(start.saturating_add(len));
+                }
+            }
+            wasmparser::Payload::End(_) => {
+                total = total.saturating_add(close(&mut memories, constant));
+                constant = true;
+            }
+            _ => {}
+        }
+    }
+    total = total.saturating_add(close(&mut memories, constant));
+    Some((total, segments))
+}
+
+/// Grant `store`, on top of the fuel it holds, the data copy's allowance
+/// (`allowance`, [`instantiation_fuel`]) before it instantiates. Returns
+/// the fuel it held, for [`end_instantiation`].
 pub fn begin_instantiation<T: 'static>(
     store: &mut wasmtime::Store<T>,
-    artifact_bytes: usize,
+    allowance: u64,
 ) -> Result<u64> {
     let held = store
         .get_fuel()
         .map_err(|e| RuntimeError::wasm("fuel", e))?;
     store
-        .set_fuel(held.max(instantiation_fuel(artifact_bytes)))
+        .set_fuel(held.saturating_add(allowance))
         .map_err(|e| RuntimeError::wasm("fuel", e))?;
     Ok(held)
 }
 
-/// Put back the fuel `store` held before [`begin_instantiation`]: what
-/// instantiation spent is neither charged nor counted.
-pub fn end_instantiation<T: 'static>(store: &mut wasmtime::Store<T>, fuel: u64) -> Result<()> {
+/// After instantiation: the fuel `store` held before
+/// [`begin_instantiation`], less what instantiation spent beyond the data
+/// copy's `allowance` (the `start` function's work), which is so charged
+/// to the run and counted.
+pub fn end_instantiation<T: 'static>(
+    store: &mut wasmtime::Store<T>,
+    held: u64,
+    allowance: u64,
+) -> Result<()> {
+    let remaining = store
+        .get_fuel()
+        .map_err(|e| RuntimeError::wasm("fuel", e))?;
+    let spent = held.saturating_add(allowance).saturating_sub(remaining);
+    let charged = spent.saturating_sub(allowance);
     store
-        .set_fuel(fuel)
+        .set_fuel(held.saturating_sub(charged))
         .map_err(|e| RuntimeError::wasm("fuel", e))
 }
 
@@ -214,8 +308,9 @@ impl MemoryBudget {
 
     /// Admit a block's memory need: the declared need when it fits the
     /// ceiling, otherwise a typed `resource_limit` error naming both
-    /// numbers and the ceiling that would admit it (`fw --memory-limit`
-    /// sets it); an undeclared need gets the undeclared grant.
+    /// numbers and the ceiling that would admit it (a host that sets the
+    /// ceiling from its own configuration names its setting:
+    /// [`refused_need`]); an undeclared need gets the undeclared grant.
     ///
     /// A need above the ceiling is refused, never capped: a guest may rely
     /// on growing to the maximum it declares (spec 11, *Declared memory*),
@@ -226,20 +321,11 @@ impl MemoryBudget {
         match declared {
             None => Ok(self.undeclared.min(ceiling)),
             Some(need) if need <= ceiling => Ok(need),
-            Some(need) => {
-                let default = if need <= DEFAULT_MEMORY_CEILING {
-                    format!(", or omit the flag (its default ceiling is {DEFAULT_MEMORY_CEILING} bytes)")
-                } else {
-                    String::new()
-                };
-                Err(structfs_core_store::Error::resource_limit(format!(
-                    "the block declares {need} bytes of linear memory (`memory.max`); the \
-                     ceiling is {ceiling} bytes. A ceiling of at least {need} bytes admits it: \
-                     pass fw `--memory-limit {}` or more{default}",
-                    byte_size(need),
-                ))
-                .into())
-            }
+            Some(need) => Err(structfs_core_store::Error::resource_limit(format!(
+                "{DECLARED_ABOVE_CEILING} {need} bytes of linear memory (`memory.max`); the \
+                 ceiling is {ceiling} bytes, and a ceiling of at least {need} bytes admits it"
+            ))
+            .into()),
         }
     }
 
@@ -256,20 +342,21 @@ impl MemoryBudget {
     }
 }
 
-/// `bytes` as `fw --memory-limit` spells it: with the largest K, M or G
-/// suffix (powers of 1024) that is exact, rounded up to whole MiB
-/// otherwise, so the value admits `bytes`.
-fn byte_size(bytes: usize) -> String {
-    const UNITS: [(usize, &str); 3] = [(1 << 30, "G"), (1 << 20, "M"), (1 << 10, "K")];
-    for (unit, suffix) in UNITS {
-        if bytes >= unit && bytes.is_multiple_of(unit) {
-            return format!("{}{suffix}", bytes / unit);
-        }
-    }
-    if bytes < 1 << 20 {
-        return bytes.to_string();
-    }
-    format!("{}M", bytes.div_ceil(1 << 20))
+/// How [`MemoryBudget::admit`]'s refusal of a declared need above the
+/// ceiling begins, followed by the need in bytes: a host that sets the
+/// ceiling from its own configuration (fw's `--memory-limit`) recognizes
+/// it and names its setting.
+pub const DECLARED_ABOVE_CEILING: &str = "the block declares";
+
+/// The need, in bytes, that a message holding [`MemoryBudget::admit`]'s
+/// refusal names (wherever in the message the refusal is, as an error's
+/// `Display` wraps it); `None` for any other message.
+pub fn refused_need(message: &str) -> Option<usize> {
+    let (_, rest) = message.split_once(DECLARED_ABOVE_CEILING)?;
+    let (need, rest) = rest.trim_start().split_once(' ')?;
+    rest.starts_with("bytes of linear memory (`memory.max`)")
+        .then(|| need.parse().ok())
+        .flatten()
 }
 
 /// The linear memory an artifact needs to instantiate, from Wasmtime's
@@ -594,6 +681,31 @@ mod tests {
         }
     }
 
+    /// The data copy's allowance follows Wasmtime's choice: a dense image
+    /// is copied whole, gaps included; sparse segments, or any at a
+    /// computed offset, are copied alone.
+    #[test]
+    fn the_data_copy_is_estimated_as_wasmtime_copies_it() {
+        let module = |data: &str| {
+            wat::parse_str(format!(
+                r#"(module (global $g i32 (i32.const 7)) (memory 1024) {data})"#
+            ))
+            .unwrap()
+        };
+        // Dense: two bytes a page apart, an image of two pages.
+        let dense = module(r#"(data (i32.const 10) "a") (data (i32.const 65546) "b")"#);
+        assert_eq!(data_segments(&dense), Some((2 * 65536, 2)));
+        // Sparse past 16 MiB: each byte alone.
+        let sparse = module(r#"(data (i32.const 0) "a") (data (i32.const 33554432) "b")"#);
+        assert_eq!(data_segments(&sparse), Some((2, 2)));
+        // A computed offset: segment by segment.
+        let computed = module(r#"(data (i32.const 0) "ab") (data (global.get $g) "c")"#);
+        assert_eq!(data_segments(&computed), Some((3, 2)));
+        assert_eq!(instantiation_fuel(&computed), 3 + 2 * 64 + 4096);
+        // Not wasm at all: its length.
+        assert_eq!(instantiation_fuel(b"junk"), 4 + 4096);
+    }
+
     #[test]
     fn memory_is_admitted_against_the_ceiling() {
         // No explicit limit: 64 MiB undeclared, declared up to 4 GiB.
@@ -623,21 +735,19 @@ mod tests {
         assert!(message.contains(&ceiling.to_string()), "{message}");
 
         // zaqaru's case: 4 GiB declared under `--memory-limit 2G` is
-        // refused, not capped, and the error names the flag and the value
-        // that admits it.
+        // refused, not capped, and the error names the ceiling that admits
+        // it, in no host's terms; a host finds the need in it.
         let err = MemoryBudget::explicit(2 << 30)
             .admit(Some(4 << 30))
             .unwrap_err()
             .to_string();
         assert!(err.contains("4294967296 bytes"), "{err}");
         assert!(err.contains("2147483648 bytes"), "{err}");
-        assert!(err.contains("`--memory-limit 4G` or more"), "{err}");
-        assert!(err.contains("omit the flag"), "{err}");
-        assert_eq!(byte_size(3 << 20), "3M");
-        assert_eq!(byte_size((3 << 20) + 1), "4M");
-        assert_eq!(byte_size(1536), "1536");
-        assert_eq!(byte_size(2048), "2K");
-        assert_eq!(byte_size(999), "999");
+        assert!(err.contains("at least 4294967296 bytes admits it"), "{err}");
+        assert!(!err.contains("--memory-limit"), "{err}");
+        assert_eq!(refused_need(&err), Some(4 << 30));
+        assert_eq!(refused_need("the block declares nothing"), None);
+        assert_eq!(refused_need("unrelated"), None);
 
         // Set apart: a 1 GiB ceiling with a 256 MiB grant.
         let apart = MemoryBudget::new(1 << 30, 256 << 20).unwrap();

@@ -51,9 +51,10 @@ bindgen!({
 
 /// Fuel for a component's instantiation and `manifest` export: component
 /// instantiation runs guest initialisers, so the bound is looser than the
-/// core binding's. Instantiation gets at least the runtime's allowance for
-/// the artifact's size ([`adapter::instantiation_fuel`]), so a large data
-/// segment never exhausts it.
+/// core binding's. The copy of its data segments has the runtime's
+/// allowance on top ([`adapter::instantiation_fuel`]), so a large segment
+/// never exhausts it; its initialisers are charged to this bound, and to a
+/// run's fuel in a run.
 const MANIFEST_FUEL: u64 = 10_000_000_000;
 
 /// State held by the Wasmtime store for each Block run: the Block's root
@@ -224,10 +225,11 @@ impl ComponentEngine {
         store.limiter(|state| &mut state.limits);
         store.set_fuel(MANIFEST_FUEL).map_err(wasm("fuel"))?;
         store.set_epoch_deadline(u64::MAX / 2);
-        let fuel = adapter::begin_instantiation(&mut store, bytes.len())?;
+        let instantiation = adapter::instantiation_fuel(bytes);
+        let fuel = adapter::begin_instantiation(&mut store, instantiation)?;
         let instance = match BlockWorld::instantiate(&mut store, &component, &linker) {
             Ok(instance) => {
-                adapter::end_instantiation(&mut store, fuel)?;
+                adapter::end_instantiation(&mut store, fuel, instantiation)?;
                 instance
             }
             // Its memories each fit the ceiling (checked above) but not
@@ -255,7 +257,7 @@ impl ComponentEngine {
             component,
             manifest,
             memory,
-            artifact_bytes: bytes.len(),
+            instantiation,
         })
     }
 
@@ -276,8 +278,9 @@ pub struct PreparedComponent {
     manifest: Vec<u8>,
     /// Each core memory's cap (the admitted declared need, or 64 MiB).
     memory: usize,
-    /// The artifact's size, for its instantiation allowance.
-    artifact_bytes: usize,
+    /// The fuel its data copy may spend at instantiation, charged to no
+    /// run ([`adapter::instantiation_fuel`]).
+    instantiation: u64,
 }
 
 impl PreparedComponent {
@@ -315,11 +318,11 @@ impl PreparedComponent {
                 Ok(())
             }
         })?;
-        let held = adapter::begin_instantiation(&mut store, self.artifact_bytes)?;
+        let held = adapter::begin_instantiation(&mut store, self.instantiation)?;
         let result = BlockWorld::instantiate(&mut store, &self.component, &linker)
             .map_err(wasm("instantiate"))
             .and_then(|instance| {
-                adapter::end_instantiation(&mut store, held)?;
+                adapter::end_instantiation(&mut store, held, self.instantiation)?;
                 instance
                     .featherweight_block_block()
                     .call_run(&mut store)
