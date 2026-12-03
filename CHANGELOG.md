@@ -114,6 +114,22 @@ marks changes that need caller edits or change observable behaviour.
   any serialization but Value JSON was silently treated as plain JSON, so
   a CBOR guest's every write failed and its reads arrived as JSON text.
 
+- browser host: a live instance keeps Node alive (zaqaru prototype,
+  problem 6). An instance held, stopped, or idle with no timer pending
+  waited on a promise alone, so a script whose only work was an instance
+  exited under it. Each instance now holds an interval that never fires
+  until its run ends (its finish or failure, its release, or
+  `ManagementStore.close()`, the documented way to end a script's
+  instances).
+
+- browser host: `ManagementOptions.output(block, stream, bytes)` and
+  `log(block, level, value)` (zaqaru prototype, problem 6), the
+  counterparts of `RuntimeConfig::with_stdio_provider` and
+  `with_log_sink`: every instance's `iso/stdio/stdout`/`stderr` writes and
+  console `tx`/`err` bytes (unless its Block has a `console`), each write
+  as it comes, and its log lines. Before, an instance's output was
+  discarded.
+
 - browser host: several turn units, targets in any unit, breakpoints
   and the `time` unit (spec 16), ported from the reference runtime with
   the same records byte for byte. Load checks `turn.units`/`turn.primary`

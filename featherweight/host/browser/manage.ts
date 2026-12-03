@@ -51,7 +51,7 @@ import { breakpointValue } from "./breakpoint.ts";
 import { counterOf } from "./stamp.ts";
 import { checkReachable, fromJsonl, operationCount, turnAround, type UnitPoint } from "./transcript.ts";
 import { TIME_UNIT } from "./turns.ts";
-import type { ConsoleSide } from "./console.ts";
+import { NullConsole, type ConsoleSide } from "./console.ts";
 import {
   Instance,
   type CaptureRequest,
@@ -66,6 +66,8 @@ import { canonicalText, parsePath, status, StoreError, type HostStore, type Stor
 import { moduleShape, pinnable, type ModuleShape } from "./wasm-module.ts";
 
 /// Where the spawn collection is mounted.
+const utf8 = new TextEncoder();
+
 const INSTANCES = "instances";
 /// A Block's name for its own instance beneath `instances`.
 const SELF = "self";
@@ -143,6 +145,22 @@ export interface ManagementOptions {
   quotaFromMemory?: { ceiling: number };
   /** The most checkpoints the archive holds at once. */
   maxCheckpoints?: number;
+  /**
+   * Every instance's standard output and error, as the bytes its Block
+   * writes (the native `RuntimeConfig::with_stdio_provider`): its
+   * `iso/stdio/stdout`/`stderr` writes (a write's text, no newline
+   * added) and its `iso/console/tx`/`err` bytes, each write as it comes
+   * (one may end inside a UTF-8 sequence). `block` is the Block's
+   * transcript key. A Block given a `console` writes both to that console
+   * instead. Given, it receives the output whatever the definition's
+   * `stdio` says; without it (and a console) the output is discarded.
+   */
+  output?: (block: string, stream: "stdout" | "stderr", bytes: Uint8Array) => void;
+  /**
+   * Every instance's log lines (`iso/log/{level}`, and the host's own
+   * about the Block), as written (the native `with_log_sink`).
+   */
+  log?: (block: string, level: string, value: StoreValue) => void;
 }
 
 const invalid = (message: string): StoreError =>
@@ -902,6 +920,15 @@ export class ManagementStore {
     let woken: Instance | undefined;
     const console = this.options.console?.(key, () => woken?.consoleChanged());
     if (console !== undefined) options.console = console;
+    const output = this.options.output;
+    if (output !== undefined) {
+      options.onStdio = (stream, text) => output(key, stream === "stderr" ? "stderr" : "stdout", utf8.encode(text));
+      // A Block with no console writes `tx`/`err` to a null one: its bytes
+      // go out as they are (a write may end inside a UTF-8 sequence).
+      options.console ??= new NullConsole((stream, bytes) => output(key, stream, bytes));
+    }
+    const log = this.options.log;
+    if (log !== undefined) options.onLog = (level, value) => log(key, level, value);
     if (extra.restore !== undefined) options.restore = extra.restore;
     if (extra.replay !== undefined) options.replay = extra.replay;
     if (extra.until !== undefined) options.until = extra.until;

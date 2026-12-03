@@ -136,12 +136,14 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
 | `.with_verification(true)` | `options.verify` |
 | `.with_transcripts(provider)` | `options.transcripts` (name → JSONL) |
 | `RuntimeConfig::with_observation_log(store)` | `options.observationLog` |
+| `RuntimeConfig::with_stdio_provider(provider)` | `options.output(block, stream, bytes)` |
+| `RuntimeConfig::with_log_sink(sink)` | `options.log(block, level, value)` |
 | `RuntimeConfig` determinism | `options.determinism` (`live` or `seeded`) |
 | `host_store()` read / write | `mgmt.read(path)` / `mgmt.write(path, value)` |
 | write `instances` a definition (spawn) | `mgmt.write("instances", definition)`: one Block, its artifact a blob |
 | write `instances` `{"from": …}` (restore; `start`, `accept`, `replay`) | `mgmt.write("instances", {from: {path: "checkpoints/<c>"}, …})` |
 | read `<inst>` / `<inst>/wait` | `mgmt.read(inst)` / ``mgmt.read(`${inst}/wait`)`` |
-| write `<inst>` Null (release, shuts the instance down) | `mgmt.write(inst, null)`; `mgmt.close()` releases every one |
+| write `<inst>` Null (release, shuts the instance down) | `mgmt.write(inst, null)`; `mgmt.close()` releases every one (a live instance keeps Node alive until then) |
 | `<inst>/paused` | ``mgmt.write(`${inst}/paused`, true)``; `false` releases |
 | `<inst>/accept` (a list of mounts) | ``mgmt.write(`${inst}/accept`, ["services/out"])`` |
 | write `<inst>/checkpoints` `{}` (capture) | ``mgmt.write(`${inst}/checkpoints`, {})`` → `checkpoints/<c>` |
@@ -963,6 +965,19 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   turn runs, and it never goes live (no timers re-armed, no terminal mode
   set). It reads `stopped`, code 0, as a shut-down instance does
   natively.
+- **Keeping the host alive**: a live instance keeps Node running, as a
+  native `fw run` keeps its process — held, stopped, idle until a far
+  deadline or waiting on input alike (one interval that never fires,
+  cleared when its run ends). Its finish or failure, releasing its handle
+  (Null at `<inst>`) or `mgmt.close()` ends it; **a script that leaves an
+  instance live does not exit**, so call `close()` when done. In a page
+  this changes nothing.
+- **Output**: `ManagementOptions.output(block, stream, bytes)` receives
+  every instance's `iso/stdio/stdout`/`stderr` writes and console
+  `tx`/`err` bytes, each write as it comes (a Block given a `console`
+  writes them there instead), and `log(block, level, value)` its log
+  lines. Without them the output is discarded, whatever the definition's
+  `stdio`.
 - **Throughput**: an instance yields between turns through
   `scheduler.postTask`, `setImmediate` or a `MessageChannel`, never
   `setTimeout` (which browsers clamp to 4 ms). Each artifact is compiled
