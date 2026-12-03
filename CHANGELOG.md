@@ -968,6 +968,14 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: a `time` `until` restored from a checkpoint
+  taken with a clock advance pending counted that advance twice when
+  judging whether its point lies inside the idle stretch that follows (the
+  restored clock holds it, and the first replayed line carries it again),
+  so it could land inside a stretch the recorded run had already left:
+  two checkpoints of one run landed the same `until` at different states.
+  The stretch's advance is now taken less the credit the replay has not
+  yet absorbed.
 - featherweight-runtime: a restore's `until` with an operation horizon
   judged the replayed prefix's writes by handle without the checkpoint's
   `instance`, so it refused a write on the recording instance that spec

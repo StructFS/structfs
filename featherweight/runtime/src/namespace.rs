@@ -1236,11 +1236,22 @@ impl Namespace {
         Some(base.saturating_add(ns))
     }
 
-    /// The clock advance the next recorded operation line carries.
+    /// The clock advance the next recorded operation line carries, less
+    /// what of it the clock holds already: a restored Block's checkpoint
+    /// held an advance pending, which its clock counts and the first
+    /// replayed line carries again (the forward credit, until the replay
+    /// has absorbed it). So the idle stretch it spans is the recorded
+    /// run's whichever checkpoint the replay began from.
     pub(crate) fn next_advance_ns(&self) -> u64 {
-        self.transcript
-            .as_ref()
-            .map_or(0, BlockTranscript::next_advance)
+        let Some(transcript) = &self.transcript else {
+            return 0;
+        };
+        let unabsorbed = self
+            .forward_credit
+            .saturating_sub(transcript.replayed_ticks());
+        transcript
+            .next_advance()
+            .saturating_sub(unabsorbed.saturating_mul(crate::determinism::TICK_NS.unsigned_abs()))
     }
 
     /// The Block's virtual `iso/time/monotonic` now, peeked (`None` when

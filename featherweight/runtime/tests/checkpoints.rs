@@ -5852,6 +5852,107 @@ async fn an_until_refuses_writes_on_a_peer_by_its_handle() {
     release(&mut target, first).await;
 }
 
+/// A `time` `until` lands where the recorded run stands, whichever of its
+/// checkpoints the fork starts from: one taken inside an idle stretch,
+/// its clock advance pending (the first replayed line carries it again),
+/// lands exactly as one taken at the run's start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_until_lands_alike_from_any_checkpoint_of_a_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_transcripts, provider) = shared_transcripts();
+    let runtime = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 5 })
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_transcripts(provider);
+    // Idle at every 5000 ticks for 10 ms; stopped first at tick 1.
+    let inst = spawn(
+        &mut mgmt,
+        dir.path(),
+        "held",
+        &[("c", &counter_wat(), &["12000", "10", "1"], none())],
+        &[],
+        &[],
+    )
+    .await;
+    turn_when(&mut mgmt, inst, "held/c", status_is("stopped")).await;
+    let before = checkpoint(&mut mgmt, inst).await.unwrap();
+    // Held at 5 ms, inside the first idle stretch, its advance pending.
+    set_breakpoint(
+        &mut mgmt,
+        inst,
+        "held/c",
+        serde_json::json!({"unit": "time", "at": 5_000_000}),
+    )
+    .await
+    .unwrap();
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    let turn = turn_when(&mut mgmt, inst, "held/c", |turn| {
+        field(turn, "hit").is_some()
+    })
+    .await;
+    assert_eq!(field(&turn, "status"), Some(Value::from("idle")));
+    let pending = checkpoint(&mut mgmt, inst).await.unwrap();
+    let held = entry(&mut mgmt, pending, "held/c").await;
+    assert!(
+        number(field(&held, "iso/sources/advance_ns")) > 0,
+        "{held:?}"
+    );
+    put(
+        &mut mgmt,
+        &block_at(inst, "held/c", "turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
+    release(&mut mgmt, inst).await;
+
+    let mut landings = Vec::new();
+    for from in [before, pending] {
+        let (fork, key) = fork_until(
+            &mut mgmt,
+            from,
+            serde_json::json!({"unit": "time", "at": 12_000_000}),
+        )
+        .await
+        .unwrap();
+        // Captured once it has landed (refused while it still replays).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let id = loop {
+            match checkpoint(&mut mgmt, fork).await {
+                Ok(id) => break id,
+                Err(Error::Conflict { message }) if message.contains("being replayed") => {
+                    assert!(tokio::time::Instant::now() < deadline, "{message}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(other) => panic!("{other}"),
+            }
+        };
+        let landed = entry(&mut mgmt, id, &key).await;
+        landings.push((
+            field(&landed, "stamp"),
+            field(&landed, "turns"),
+            field(&landed, "status"),
+            field(&landed, "iso/clock"),
+        ));
+        release(&mut mgmt, fork).await;
+    }
+    // Inside the second idle stretch (10 ms after the first ended).
+    assert_eq!(landings[0].0, Some(Value::Unsigned(10000)));
+    assert_eq!(landings[0], landings[1]);
+}
+
 /// A restored Block's breakpoints take effect at its handoff, before its
 /// first live boundary: one in `time` whose instant falls inside the idle
 /// stretch it hands off into is hit there, at its instant, not missed at
