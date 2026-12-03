@@ -710,7 +710,8 @@ test("the page reaches a restored Block's published port", async () => {
   await network.whenListening(8080);
   const id = await checkpoint(mgmt, inst);
   // A running fork granted the port its live original's listener holds
-  // runs, as natively: its re-bind fails, and its listener reads `lost`.
+  // runs, and keeps its listener (spec 16, *Restoring*): re-bound
+  // unpublished, it listens inside the network, never `lost`.
   const rival = await restore(mgmt, id);
   const until = performance.now() + 10_000;
   const rivalTurn = blockAt(rival, "held/c#2", "turn");
@@ -718,11 +719,13 @@ test("the page reaches a restored Block's published port", async () => {
     assert.ok(performance.now() < until);
     await sleep(2);
   }
-  // Its go-live reconciled the listener: lost, the port still the original's.
-  while (views.get("held/c#2")?.read("tcp/listeners/0/state") !== "lost") {
-    assert.ok(performance.now() < until, "the rival's listener was never lost");
+  // Its go-live reconciled the listener: listening, unpublished, the port
+  // still the original's.
+  while (views.get("held/c#2")?.read("tcp/listeners/0/state") !== "listening") {
+    assert.ok(performance.now() < until, "the rival's listener was never re-bound");
     await sleep(2);
   }
+  assert.equal(views.get("held/c#2")?.read("tcp/listeners/0/published"), false);
   const original = network.connect(8080);
   assert.equal(original.local, "held_2fc:80");
   await original.close();

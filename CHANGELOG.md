@@ -139,6 +139,16 @@ marks changes that need caller edits or change observable behaviour.
   may answer a promise, so a restore's `replay` loads a transcript back
   from storage.
 
+- browser host: a running fork keeps its listener on a port its original
+  holds (zaqaru prototype, problem 6; spec 16, *Restoring*). In
+  `instanceNetwork`, a listen on a host port another instance's listener
+  claims binds unpublished (`published: false`: it serves inside the
+  network, the port stays its holder's) instead of failing, so a fork
+  granted the original's publications no longer reads `lost` there.
+  **Breaking:** another instance's fresh listen on a claimed port
+  succeeds unpublished where it answered `conflict` ("Address already in
+  use").
+
 - browser host: several turn units, targets in any unit, breakpoints
   and the `time` unit (spec 16), ported from the reference runtime with
   the same records byte for byte. Load checks `turn.units`/`turn.primary`

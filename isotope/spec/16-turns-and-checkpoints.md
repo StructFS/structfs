@@ -2127,6 +2127,21 @@ For each Block that has state, the runtime:
    a live instance therefore never competes with the original for
    published ports.
 
+   A fork restored **running** while another instance (its original, say)
+   holds a host port its grant publishes **keeps its listener**: the
+   listener re-binds **unpublished** (`published: false`). It listens and
+   serves inside the network, so peers reach it by the fork's own name,
+   but the host port stays its holder's, and the listener stays
+   unpublished when the port frees (a later listen of the fork's claims
+   it). It never reads `lost` for that reason alone. Any other listen on a
+   claimed host port by an instance of the same management store binds
+   unpublished the same way. A host grants a fork's network by the fork's
+   own key (`#n` included), so it may also give the fork publications of
+   its own. (The browser host's rule for its instances' network. A host
+   that cannot leave a listener unpublished refuses such a restore
+   instead, naming the port, rather than run a fork whose listener reads
+   `lost`.)
+
 Blocks captured as `created` start as they would in a new instance.
 
 ### Checkpoints are values

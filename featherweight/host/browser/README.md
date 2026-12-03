@@ -887,9 +887,12 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   `whenListening(port)`, a restored Block's once it is live. As natively
   a host port is claimed while a listener is bound on it, not when it is
   granted: a fork granted the port its live original's listener holds
-  runs, its re-bound listener reading `lost` (another instance's listen
-  there answers `conflict`); the page reaches whichever listener holds
-  it. Each Block's endpoint is named for its transcript key, one to one
+  runs and keeps its listener, re-bound **unpublished** (`published:
+  false`: it listens and serves inside the network, never `lost`, and
+  stays unpublished when the port frees), as does any other instance's
+  listen on a claimed port (spec 16, *Restoring*); the page reaches
+  whichever listener holds it. `grant(key)` is asked with the fork's own
+  key (`held/c#2`), so a page can grant a fork publications of its own. Each Block's endpoint is named for its transcript key, one to one
   (`endpointName`: letters and digits as they are, any other byte as `_`
   and two hex digits, so `held/c#2` is `held_2fc_232`), and dropped from
   the switch when it stops. Guest ids are minted up to
