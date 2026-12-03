@@ -100,10 +100,25 @@ export interface ManagementOptions {
    */
   record?: boolean;
   /**
-   * The transcripts a restore's `replay` may name: name → JSONL. Without
-   * it, a restore with `replay` is refused (`permission_denied`).
+   * Persist each recorded transcript outside memory (with `record`; the
+   * native `fw --record DIR`): `transcriptSink(key)` is asked once per
+   * instance, by its Block's transcript key, for a sink — or `undefined`
+   * to keep that one in memory only. The sink receives each line once it
+   * is final, in order, in `fw --record`'s own format (one tagged Value
+   * JSON document; join them with `\n`, each line ending in one, for the
+   * native file): every line as recorded, a repeat line still growing once
+   * it ends or the run does (its finish, failure or release). The lines a
+   * sink received are always the recording's prefix in whole lines;
+   * `transcripts` reads them back, here or natively (`fw --replay`).
    */
-  transcripts?: (name: string) => string | undefined;
+  transcriptSink?: (key: string) => ((line: string) => void) | undefined;
+  /**
+   * The transcripts a restore's `replay` may name: name → JSONL (`fw
+   * --record`'s tagged lines or spec 12 lines), or a promise of it, so a
+   * transcript can be loaded from storage. Without it, a restore with
+   * `replay` is refused (`permission_denied`).
+   */
+  transcripts?: (name: string) => string | undefined | Promise<string | undefined>;
   /**
    * The import name a definition wires to reach this store itself (its
    * guest view, `instances/self` its own instance).
@@ -915,7 +930,11 @@ export class ManagementStore {
     };
     if (this.options.session !== undefined) options.session = this.options.session;
     if (this.options.observationLog !== undefined) options.onObservation = this.options.observationLog;
-    if (this.options.record === true) options.record = true;
+    if (this.options.record === true) {
+      options.record = true;
+      const sink = this.options.transcriptSink?.(key);
+      if (sink !== undefined) options.transcriptSink = sink;
+    }
     // Its console wakes it when it changes (bound once the instance is).
     let woken: Instance | undefined;
     const console = this.options.console?.(key, () => woken?.consoleChanged());
@@ -1053,7 +1072,7 @@ export class ManagementStore {
           throw denied("this management store reads no transcripts (ManagementOptions.transcripts)");
         }
         for (const { key, name, until: point } of entries) {
-          const text = provider(name);
+          const text = await provider(name);
           if (text === undefined) throw notFound(`transcripts/${name}`);
           checkUntil(key, plan, entry, text, point, this.determinism.mode === "live");
           replay = text;

@@ -130,6 +130,15 @@ marks changes that need caller edits or change observable behaviour.
   as it comes, and its log lines. Before, an instance's output was
   discarded.
 
+- browser host: transcripts persist outside memory (zaqaru prototype,
+  problem 6). `ManagementOptions.transcriptSink(key)` (with `record`)
+  returns a sink per instance that `RecordingStore` (`RecordingOptions.
+  sink`) gives each line once final, in `fw --record`'s tagged format: a
+  repeat line still growing goes once it ends or the run does, so a sink
+  always holds the recording's prefix in whole lines. `ManagementOptions.transcripts`
+  may answer a promise, so a restore's `replay` loads a transcript back
+  from storage.
+
 - browser host: several turn units, targets in any unit, breakpoints
   and the `time` unit (spec 16), ported from the reference runtime with
   the same records byte for byte. Load checks `turn.units`/`turn.primary`

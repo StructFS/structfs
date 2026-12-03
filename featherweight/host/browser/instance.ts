@@ -181,6 +181,8 @@ export interface InstanceOptions {
   /// Keep a transcript of the run (spec 12): a checkpoint then holds the
   /// Block's `cursor`.
   record?: boolean;
+  /// With `record`: each recorded line once final, `fw --record`'s format.
+  transcriptSink?: (line: string) => void;
   /// A restore that continues in replay from the checkpoint's cursor.
   replay?: string;
   /// With `replay`: where the replay ends and the Block hands off (spec
@@ -623,7 +625,10 @@ export class Instance {
         const pending = u64Of(sources?.["advance_ns"]) ?? 0n;
         config.replayCredit = (pending + 999_999n) / 1_000_000n;
       }
-    } else if (options.record === true) config.record = true;
+    } else if (options.record === true) {
+      config.record = true;
+      if (options.transcriptSink !== undefined) config.sink = options.transcriptSink;
+    }
     if (options.console !== undefined) config.console = options.console;
     if (options.onStdio !== undefined) config.onStdio = options.onStdio;
     if (options.onLog !== undefined) config.onLog = options.onLog;
@@ -1290,6 +1295,8 @@ export class Instance {
     this.shutDown = true;
     this.alive?.();
     this.alive = undefined;
+    // Its recording is complete: the sink gets the rest.
+    this.built.recording?.endSink();
     this.idle?.cancel();
     this.idle = undefined;
     // A stopped Block's view is released: its watches end unfired, its

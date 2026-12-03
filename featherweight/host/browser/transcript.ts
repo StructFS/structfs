@@ -484,6 +484,11 @@ export interface RecordingOptions {
   /// yet, in nanoseconds, taken (spec 16, *Clock advances*: a Seeded idle
   /// wait's advance): the next operation line carries it as `advance_ns`.
   advance?: () => bigint;
+  /// Persist the recording as it grows (`RecordingStore.endSink`): each
+  /// line once it is final, in `fw --record`'s own format (a tagged Value
+  /// JSON document, no newline), in order — every line but a repeat line
+  /// still growing, which goes once it ends or the recording does.
+  sink?: (line: string) => void;
 }
 
 /// The kind label of any thrown error: a StoreError's own kind when it
@@ -636,9 +641,37 @@ export class RecordingStore implements HostStore {
     this.format = options.format ?? "spec12";
     this.stamp = options.stamp;
     this.advance = options.advance;
+    this.sink = options.sink;
   }
 
   private readonly advance: (() => bigint) | undefined;
+  private sink: ((line: string) => void) | undefined;
+  /// How many lines the sink has been given.
+  private sunk = 0;
+
+  /// Give the sink every line that is final: all but a repeat line still
+  /// growing (the encoder's open run, always the last line).
+  private drain(): void {
+    if (this.sink === undefined) return;
+    const open = this.encoder.run !== undefined && this.entries[this.entries.length - 1] === (this.encoder.run as unknown);
+    const end = open ? this.entries.length - 1 : this.entries.length;
+    while (this.sunk < end) {
+      this.sink(encodeValueJson(this.entries[this.sunk] as TranscriptEntry));
+      this.sunk += 1;
+    }
+  }
+
+  /// The recording ends (its Block's run did): the sink is given every
+  /// line not yet given — a repeat line still growing included — and no
+  /// more.
+  endSink(): void {
+    if (this.sink === undefined) return;
+    while (this.sunk < this.entries.length) {
+      this.sink(encodeValueJson(this.entries[this.sunk] as TranscriptEntry));
+      this.sunk += 1;
+    }
+    this.sink = undefined;
+  }
 
   /// Write the compat record (spec 16, *The replay key*): the first line
   /// of a recording whose artifact declares a replay key `key`, or several
@@ -649,6 +682,7 @@ export class RecordingStore implements HostStore {
       throw new StoreError(status.OTHER, "the compat record must be a transcript's first line");
     }
     this.entries.push(compatRecord(key, units) as unknown as TranscriptEntry);
+    this.drain();
   }
 
   /// Append a turn line (spec 16, *Turn lines*): the budget, the limits
@@ -707,6 +741,7 @@ export class RecordingStore implements HostStore {
       this.entries.push(entry as TranscriptEntry);
     }
     this.last = this.entries.length - 1;
+    this.drain();
   }
 
   jsonl(): string {
@@ -730,6 +765,7 @@ export class RecordingStore implements HostStore {
     // A class record ends the repeat line in progress.
     this.encoder.run = undefined;
     this.entries.push(...(pins as TranscriptEntry[]));
+    this.drain();
   }
 
   read(path: string): StoreValue | undefined {

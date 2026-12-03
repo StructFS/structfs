@@ -134,7 +134,7 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
 | `.with_archive_quota(bytes)` | `options.quota` (`BROWSER_QUOTA`, 1 GiB, by default; `quotaFromMemory` opts in to growth) |
 | `.with_max_checkpoints(n)` | `options.maxCheckpoints` |
 | `.with_verification(true)` | `options.verify` |
-| `.with_transcripts(provider)` | `options.transcripts` (name → JSONL) |
+| `.with_transcripts(provider)` | `options.transcripts` (name → JSONL, or a promise of it: a loader from storage) |
 | `RuntimeConfig::with_observation_log(store)` | `options.observationLog` |
 | `RuntimeConfig::with_stdio_provider(provider)` | `options.output(block, stream, bytes)` |
 | `RuntimeConfig::with_log_sink(sink)` | `options.log(block, level, value)` |
@@ -158,6 +158,7 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
 | `ManagementStore::checkpoint_items(value)` | `checkpointItemPaths(value)` |
 | a Block's own view (`instances/self`) | `options.manageImport`; `mgmt.guestView(id)` |
 | `fw run --record` transcript | `options.record`, then `mgmt.transcript(key)` |
+| `fw run --record DIR` (a file per Block, appended as it records) | `options.transcriptSink(key)` → a sink given each final line in `fw --record`'s tagged format |
 
 Rust-only, with no JavaScript counterpart: `skip_checkpoint_id` (ids are
 never chosen here), `item_path` and `item_name` (the names are SHA-256 of
@@ -634,6 +635,18 @@ natively (spec 12): each descriptor learned is pinned and written as a
 class record just before the operation it served; `recordEffects: true`
 keeps `effect` writes' payloads; `transcriptFormat: "value-json"` writes
 `fw --record`'s tagged lines, and `fromJsonl` reads either form.
+
+A recording outlives the page through a sink: `RecordingOptions.sink`
+(for an instance, `ManagementOptions.transcriptSink(key)`) is given each
+line once it is final, in order, as one tagged Value JSON document —
+`fw --record`'s own line, so the lines joined with `\n` are the file
+`fw --record` writes and `fw --replay` reads. Every line goes as it is
+recorded but a repeat line still growing, which goes once it ends or
+the recording does (an instance's finish, failure or release), so what a
+sink holds is always the recording's prefix in whole lines (a seek or a
+restore's `until` within it replays). `ManagementOptions.
+transcripts` may answer a promise, so a restore's `replay` loads one back
+from storage (IndexedDB, a file).
 
 Resident mode takes `record: true` / `replay: jsonl` on
 `WorkerHost.start`, plus `session: log, block: name` to witness every
