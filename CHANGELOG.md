@@ -968,6 +968,11 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: a restore's `until` with an operation horizon
+  judged the replayed prefix's writes by handle without the checkpoint's
+  `instance`, so it refused a write on the recording instance that spec
+  16 *Sinks* counts as the Block's own (a `{"stamp": n}` horizon accepted
+  it). Both horizons now judge the prefix as the recording instance's.
 - featherweight-runtime: under `Seeded` and `Simulation`, a fork's `turn`
   read `time` 0 until its Block's driver had applied the checkpoint, so a
   read (or a `time` breakpoint judged) straight after the restore answered
