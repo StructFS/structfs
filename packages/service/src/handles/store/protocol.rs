@@ -76,10 +76,12 @@ impl HandleCx {
         }
     }
 
-    /// When the handle will age out, if the store ages handles.
+    /// When the handle will age out, if the store ages handles, as a
+    /// `std::time::Instant` (the store keeps time on Tokio's clock, which
+    /// differs from it only while a test has paused that clock).
     #[cfg(feature = "runtime")]
-    pub fn expires(&self) -> Option<tokio::time::Instant> {
-        self.expires
+    pub fn expires(&self) -> Option<std::time::Instant> {
+        self.expires.map(tokio::time::Instant::into_std)
     }
 }
 

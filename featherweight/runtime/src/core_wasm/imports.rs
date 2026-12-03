@@ -1,11 +1,13 @@
 //! The `structfs` import module of the core-wasm binding: per-instance
 //! host state, guest-memory transfer, reply delivery, and the `read` /
-//! `write` import bodies, written once and added to a synchronous or an
+//! `write` import bodies (and their byte-payload forms, `read_bytes` /
+//! `write_bytes`), written once and added to a synchronous or an
 //! asynchronous linker — the runtime's own, or an adapter's
 //! ([`add_to_linker`], [`add_to_linker_async`]).
 
 use structfs_core_store::{
-    AsyncReader, AsyncWriter, Codec, Error as StoreError, Format, Path, Reader, Record, Writer,
+    AsyncReader, AsyncWriter, Codec, CodecErrorKind, CodecOperation, Error as StoreError, Format,
+    Path, Reader, Record, Value, Writer,
 };
 use structfs_service::handles::CancelToken;
 use wasmtime::{Caller, Engine, Extern, Linker, TypedFunc};
@@ -24,6 +26,19 @@ fn host_diagnostic(error: &StoreError) -> String {
         }
         None => error.to_string(),
     }
+}
+
+/// Whether `error` is an encoder's refusal of a value its format has no
+/// form for — what a `TAGGED` answer replaces.
+fn uncarried(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Codec {
+            kind: CodecErrorKind::UnsupportedValue,
+            operation: CodecOperation::Encode,
+            ..
+        }
+    )
 }
 
 /// Host transfer budget, independent of the guest's linear-memory size.
@@ -220,6 +235,38 @@ impl Reply {
         }
     }
 
+    const ABSENT: Self = Self {
+        status: status::ABSENT,
+        payload: None,
+    };
+
+    /// A `read_bytes` answer for a value that is not a byte string: in the
+    /// declared serialization, status `NOT_BYTES`; or, where that
+    /// serialization cannot carry it (its encoder refuses it,
+    /// `unsupported_value`: a byte string or a non-finite float inside it
+    /// under plain JSON, a CBOR or FlexBuffers refusal), in Value JSON v1,
+    /// status `TAGGED` — the one read's answer, never dropped for a codec
+    /// error (spec 11, *Values the serialization cannot carry*). A plain
+    /// `read` keeps v1's answer, the codec error.
+    fn encoded<C: Codec>(codec: &C, format: &Format, value: &Value) -> Self {
+        match codec.encode(value, format) {
+            Ok(bytes) => Self {
+                status: status::NOT_BYTES,
+                payload: Some(bytes.to_vec()),
+            },
+            Err(error) if uncarried(&error) && *format != Format::VALUE_JSON => {
+                match structfs_serde_store::ValueJsonCodec.encode(value, &Format::VALUE_JSON) {
+                    Ok(bytes) => Self {
+                        status: status::TAGGED,
+                        payload: Some(bytes.to_vec()),
+                    },
+                    Err(_) => Self::error(&error),
+                }
+            }
+            Err(error) => Self::error(&error),
+        }
+    }
+
     fn read<C: Codec>(
         codec: &C,
         format: &Format,
@@ -230,12 +277,32 @@ impl Reply {
                 .map(|record| record.into_bytes(codec, format))
                 .transpose()
         }) {
-            Ok(Some(bytes)) => Reply::ok(bytes.to_vec()),
-            Ok(None) => Reply {
-                status: status::ABSENT,
-                payload: None,
+            Ok(Some(bytes)) => Self::ok(bytes.to_vec()),
+            Ok(None) => Self::ABSENT,
+            Err(error) => Self::error(&error),
+        }
+    }
+
+    /// A `read_bytes` answer (spec 11, *Byte payloads*): a byte string's
+    /// bytes as they are (a store's opaque `application/octet-stream`
+    /// record included); any other value as [`Reply::encoded`] says, so the
+    /// guest has it without reading again (a read may consume).
+    fn read_bytes<C: Codec>(
+        codec: &C,
+        format: &Format,
+        result: std::result::Result<Option<Record>, StoreError>,
+    ) -> Self {
+        match result {
+            Err(error) => Self::error(&error),
+            Ok(None) => Self::ABSENT,
+            Ok(Some(Record::Raw {
+                bytes, format: at, ..
+            })) if at == Format::OCTET_STREAM => Self::ok(bytes.to_vec()),
+            Ok(Some(record)) => match record.into_value(codec as &dyn Codec) {
+                Ok(Value::Bytes(bytes)) => Self::ok(bytes),
+                Ok(value) => Self::encoded(codec, format, &value),
+                Err(error) => Self::error(&error),
             },
-            Err(error) => Reply::error(&error),
         }
     }
 
@@ -472,10 +539,11 @@ macro_rules! deliver {
     }};
 }
 
-/// The body of the `structfs.read` import, shared by both linkers.
+/// The body of the `structfs.read` import (`$answer` is `Reply::read`) and
+/// of `structfs.read_bytes` (`Reply::read_bytes`), shared by both linkers.
 macro_rules! read_import {
     ($caller:ident, $get:ident, $path_ptr:ident, $path_len:ident, $ret_ptr:ident,
-     $read:ident, $call:ident $(, $aw:ident)?) => {{
+     $answer:ident, $read:ident, $call:ident $(, $aw:ident)?) => {{
         sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
         record_stamp(&mut $caller, $get);
@@ -487,17 +555,19 @@ macro_rules! read_import {
             Ok(path) => {
                 let result = $get($caller.data_mut()).store.$read(&path)$(.$aw)?;
                 let state = $get($caller.data_mut());
-                Reply::read(&state.codec, &state.format, result)
+                Reply::$answer(&state.codec, &state.format, result)
             }
         };
         deliver!($caller, $get, $ret_ptr, reply, $call $(, $aw)?)
     }};
 }
 
-/// The body of the `structfs.write` import, shared by both linkers.
+/// The body of the `structfs.write` import (`$raw` false) and of
+/// `structfs.write_bytes` (`$raw` true: the payload is the byte string
+/// itself, no codec involved), shared by both linkers.
 macro_rules! write_import {
     ($caller:ident, $get:ident, $path_ptr:ident, $path_len:ident, $data_ptr:ident,
-     $data_len:ident, $ret_ptr:ident, $write:ident, $call:ident $(, $aw:ident)?) => {{
+     $data_len:ident, $ret_ptr:ident, $raw:expr, $write:ident, $call:ident $(, $aw:ident)?) => {{
         sample_caller(&mut $caller, $get)?;
         check_host(&mut $caller, $get)?;
         record_stamp(&mut $caller, $get);
@@ -509,8 +579,14 @@ macro_rules! write_import {
             Ok(path) => {
                 let data = read_guest(&mut $caller, $data_ptr, $data_len)?;
                 let state = $get($caller.data_mut());
-                // Stores receive Values; the boundary carries bytes.
-                match state.codec.decode(&bytes::Bytes::from(data), &state.format) {
+                // Stores receive Values; the boundary carries bytes, decoded
+                // in the declared serialization or, raw, taken as they are.
+                let decoded = if $raw {
+                    Ok(Value::Bytes(data))
+                } else {
+                    state.codec.decode(&bytes::Bytes::from(data), &state.format)
+                };
+                match decoded {
                     Err(error) => Reply::error(&error),
                     Ok(value) => Reply::written(
                         state.store.$write(&path, Record::parsed(value))$(.$aw)?,
@@ -522,9 +598,11 @@ macro_rules! write_import {
     }};
 }
 
-/// Add the core binding's `structfs.read` and `structfs.write` imports
-/// (spec 11) to `linker`, over a synchronous store. `get` finds the
-/// [`CoreImports`] in the Wasmtime store's data.
+/// Add the core binding's imports (spec 11) to `linker`, over a
+/// synchronous store: `structfs.read` and `structfs.write`, and their
+/// byte-payload forms `structfs.read_bytes` and `structfs.write_bytes`
+/// (spec 11, *Byte payloads*). `get` finds the [`CoreImports`] in the
+/// Wasmtime store's data.
 ///
 /// This is the binding the runtime's own runs use, with every check they
 /// make: guest ranges are validated before copying, a transfer is capped
@@ -625,27 +703,43 @@ where
                   path_len: i32,
                   ret_ptr: i32|
                   -> wasmtime::Result<i32> {
-                read_import!(caller, get, path_ptr, path_len, ret_ptr, read, call)
+                read_import!(caller, get, path_ptr, path_len, ret_ptr, read, read, call)
             },
         )
         .map_err(|e| RuntimeError::wasm("linker", e))?;
     linker
         .func_wrap(
             "structfs",
-            "write",
+            "read_bytes",
             move |mut caller: Caller<'_, T>,
                   path_ptr: i32,
                   path_len: i32,
-                  data_ptr: i32,
-                  data_len: i32,
                   ret_ptr: i32|
                   -> wasmtime::Result<i32> {
-                write_import!(
-                    caller, get, path_ptr, path_len, data_ptr, data_len, ret_ptr, write, call
-                )
+                read_import!(caller, get, path_ptr, path_len, ret_ptr, read_bytes, read, call)
             },
         )
         .map_err(|e| RuntimeError::wasm("linker", e))?;
+    for (name, raw) in [("write", false), ("write_bytes", true)] {
+        linker
+            .func_wrap(
+                "structfs",
+                name,
+                move |mut caller: Caller<'_, T>,
+                      path_ptr: i32,
+                      path_len: i32,
+                      data_ptr: i32,
+                      data_len: i32,
+                      ret_ptr: i32|
+                      -> wasmtime::Result<i32> {
+                    write_import!(
+                        caller, get, path_ptr, path_len, data_ptr, data_len, ret_ptr, raw, write,
+                        call
+                    )
+                },
+            )
+            .map_err(|e| RuntimeError::wasm("linker", e))?;
+    }
     Ok(())
 }
 
@@ -668,7 +762,8 @@ where
             move |mut caller: Caller<'_, T>, (path_ptr, path_len, ret_ptr): (i32, i32, i32)| {
                 Box::new(async move {
                     read_import!(
-                        caller, get, path_ptr, path_len, ret_ptr, read_async, call_async, await
+                        caller, get, path_ptr, path_len, ret_ptr, read, read_async, call_async,
+                        await
                     )
                 })
             },
@@ -677,18 +772,49 @@ where
     linker
         .func_wrap_async(
             "structfs",
-            "write",
-            move |mut caller: Caller<'_, T>,
-                  (path_ptr, path_len, data_ptr, data_len, ret_ptr): (i32, i32, i32, i32, i32)| {
+            "read_bytes",
+            move |mut caller: Caller<'_, T>, (path_ptr, path_len, ret_ptr): (i32, i32, i32)| {
                 Box::new(async move {
-                    write_import!(
-                        caller, get, path_ptr, path_len, data_ptr, data_len, ret_ptr,
-                        write_async, call_async, await
+                    read_import!(
+                        caller, get, path_ptr, path_len, ret_ptr, read_bytes, read_async,
+                        call_async, await
                     )
                 })
             },
         )
         .map_err(|e| RuntimeError::wasm("linker", e))?;
+    for (name, raw) in [("write", false), ("write_bytes", true)] {
+        linker
+            .func_wrap_async(
+                "structfs",
+                name,
+                move |mut caller: Caller<'_, T>,
+                      (path_ptr, path_len, data_ptr, data_len, ret_ptr): (
+                    i32,
+                    i32,
+                    i32,
+                    i32,
+                    i32,
+                )| {
+                    Box::new(async move {
+                        write_import!(
+                            caller,
+                            get,
+                            path_ptr,
+                            path_len,
+                            data_ptr,
+                            data_len,
+                            ret_ptr,
+                            raw,
+                            write_async,
+                            call_async,
+                            await
+                        )
+                    })
+                },
+            )
+            .map_err(|e| RuntimeError::wasm("linker", e))?;
+    }
     Ok(())
 }
 
@@ -727,6 +853,61 @@ mod tests {
     #[test]
     fn ret_records_are_little_endian_pairs() {
         assert_eq!(ret_record(1, 0x0203), [1, 0, 0, 0, 3, 2, 0, 0]);
+    }
+
+    /// A value the declared serialization cannot carry crosses to
+    /// `read_bytes` in Value JSON v1, status 3 (a plain `read` keeps its
+    /// codec error); one it can carry answers as before; and `read_bytes`
+    /// takes a store's opaque octet-stream record as the bytes it is.
+    #[test]
+    fn uncarried_values_cross_tagged_and_octet_streams_as_bytes() {
+        use structfs_serde_store::{MultiCodec, ValueJsonCodec};
+        let codec = MultiCodec::standard();
+        let datagram = Value::Map(
+            [
+                ("bytes".to_string(), Value::Bytes(vec![0, 255])),
+                ("from".to_string(), Value::from("10.0.0.1:53")),
+            ]
+            .into(),
+        );
+        let tagged = |value: &Value| {
+            ValueJsonCodec
+                .encode(value, &Format::VALUE_JSON)
+                .unwrap()
+                .to_vec()
+        };
+        let found = |value: &Value| Ok(Some(Record::parsed(value.clone())));
+        for value in [datagram.clone(), Value::Float(f64::NAN)] {
+            let raw = Reply::read_bytes(&codec, &Format::JSON, found(&value));
+            assert_eq!(raw.status, status::TAGGED, "{value:?}");
+            assert_eq!(raw.payload, Some(tagged(&value)));
+            // A plain `read` keeps v1's answer: the codec error.
+            let plain = Reply::read(&codec, &Format::JSON, found(&value));
+            assert_eq!(plain.status, status::OTHER, "{value:?}");
+        }
+        // Formats that carry it answer it as ever.
+        let cbor = Reply::read(&codec, &Format::CBOR, found(&datagram));
+        assert_eq!(cbor.status, status::OK);
+        assert_eq!(
+            cbor.payload,
+            Some(codec.encode(&datagram, &Format::CBOR).unwrap().to_vec())
+        );
+        let cbor = Reply::read_bytes(&codec, &Format::CBOR, found(&datagram));
+        assert_eq!(cbor.status, status::NOT_BYTES);
+        let not_bytes = Reply::read_bytes(&codec, &Format::VALUE_JSON, found(&datagram));
+        assert_eq!(not_bytes.status, status::NOT_BYTES);
+        assert_eq!(not_bytes.payload, Some(tagged(&datagram)));
+        // A store's refusal stays one.
+        let refused = Reply::read(&codec, &Format::JSON, Err(StoreError::overloaded("busy")));
+        assert_eq!(refused.status, status::OVERLOADED);
+        // An opaque octet-stream record is a byte string to `read_bytes`.
+        let opaque = Reply::read_bytes(
+            &codec,
+            &Format::JSON,
+            Ok(Some(Record::raw(vec![7u8, 8], Format::OCTET_STREAM))),
+        );
+        assert_eq!(opaque.status, status::OK);
+        assert_eq!(opaque.payload, Some(vec![7, 8]));
     }
 
     #[test]

@@ -166,11 +166,73 @@ lens node does not hold (`iso/self/interface/y`), an intermediate node
 (`iso/console/stderr`, now `err`) gets status -1 instead of a silent
 absent; `read iso/meta` lists the paths the surface serves.
 
+`featherweight-runtime` has default features now: `yaml`, `terminal` and
+`parallel-compilation` (0.5's `default = []` built all three
+unconditionally). A dependency with the defaults is unchanged. One with
+`default-features = false` gets the lean set: add `features = ["yaml"]`
+to keep YAML assembly definitions (without it a definition that is not a
+JSON object is refused), `"terminal"` for the host terminal behind
+`iso/console/tty` (without it the host console is never a tty), and
+`"parallel-compilation"` for Wasmtime's parallel compilation. The runtime
+no longer depends on `chrono` or `uuid`. Nothing it answers changed for any
+host clock between 1677 and 2262 (seeded and virtual clocks are unaffected
+everywhere); outside that range the live clock now saturates: a host clock
+set before 1677 reads `iso/time/now_unix_ns` as `i64::MIN` (chrono gave
+`i64::MAX`), and one past 2262 reads `iso/time/now` as
+`2262-04-11T23:47:16.854Z` (chrono rendered the true date).
+
+Deadlines in public signatures are `std::time::Instant`, not
+`tokio::time::Instant`:
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| `ExecutionPolicy::deadline: Option<tokio::time::Instant>`, `ExecutionPolicy::with_deadline(tokio::time::Instant)` | `std::time::Instant` |
+| `ExecutionScope::deadline() -> tokio::time::Instant` | `-> std::time::Instant` |
+| structfs-service `CallContext::deadline: Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
+| structfs-service `HandleCx::expires() -> Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
+
+They are on Tokio's clock: build them from `structfs_service::now()`
+(Tokio's now as a `std::time::Instant`) plus a timeout, or convert a Tokio
+instant with `.into_std()`. Everywhere the crates build, check or wait for
+a deadline they read that same clock, so a deadline is as before: outside a
+test that pauses Tokio's time it is `std::time::Instant::now()` plus the
+timeout, and under one it is built, checked (`ensure_active`) and waited
+for on the virtual clock, as when the types were Tokio's. A deadline built
+from `std::time::Instant::now()` works anywhere time is not paused; in a
+paused test that has advanced the clock it lies in the virtual past and
+expires at once, so use `structfs_service::now()` there.
+
+A synchronous embedder no longer needs Tokio: `RuntimeConfig::standalone()`
+builds an executor the runtime owns, and `ManagementStore::blocking()`
+drives it from plain threads. `Runtime::shutdown_executor(timeout)` (or a
+drop, waiting up to 5 s) shuts that executor down; it does not shut the
+instances down gracefully, so release them first.
+
 Recordings made before this change replay unchanged: replay answers `iso/`
 operations from the transcript, so a recorded absent for an unserved path
 is replayed as absent. The new answer appears only live, which includes a
 `--seek` continuation past its horizon: a guest that polled an unserved
 path may behave differently from the handoff on.
+
+## Featherweight: the guest SDK and byte payloads
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| `featherweight-guest` always depended on `serde` and `serde_json` | Both are optional, behind the default feature `codec-diagnostics` (implied by `value-codecs` and `state`); with `default-features = false` and neither feature, `HostError::codec` is always `None` and `message` keeps the codec envelope's text |
+| `sdk::status::name(2)` and `name(3)` were `unknown` | `not_bytes` (`read_bytes`'s answer for a value that is not a byte string, spec 11 *Byte payloads*) and `tagged` |
+| A plain-JSON block could not read or write byte strings (`random/bytes`, console `rx`/`tx`, TCP payloads): a codec error | `sdk::read_bytes`/`sdk::write_bytes` (the `structfs.read_bytes`/`write_bytes` imports) carry them as bytes, no codec |
+| A `read` of a value the declared serialization cannot carry (plain JSON and bytes, a UDP datagram) failed `-9` (`unsupported_value`), the value lost | Unchanged for `read`; `read_bytes` answers it with status 3, the value in Value JSON v1 (spec 11, *Values the serialization cannot carry*): `RawRead::Tagged`, and `read_bytes_value` decodes it |
+| The browser host's default (`spec12`) transcript lines rendered byte strings as arrays, which replayed as arrays | A line holding a byte string is a tagged Value JSON line; recordings made before replay their arrays as arrays |
+| The browser binding answered (or threw a `RangeError` for) a transfer over 64 MiB, a stray `block_alloc` buffer, and a write's data range before its path | `GuestContractError` traps, as natively; an invalid path is answered `-7` before the data is read |
+
+A crate that depends on the SDK with `default-features = false` and reads
+`HostError::codec` enables `codec-diagnostics`. A hand-written host of the
+core binding (spec 11) provides `read_bytes` and `write_bytes` beside
+`read` and `write`, or guests that import them fail to instantiate; guests
+that do not are unaffected: `read` answers as before. A plain-JSON guest
+that reads a consuming path whose answer may hold bytes (UDP `recv`, the
+mailbox) switches to `read_bytes`, or a byte-capable serialization, to
+stop losing those values to `-9`.
 
 ## Featherweight: the browser host
 

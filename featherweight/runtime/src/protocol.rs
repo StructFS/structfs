@@ -196,6 +196,15 @@ pub mod status {
     pub const OK: i32 = 0;
     /// Absent (reads only).
     pub const ABSENT: i32 = 1;
+    /// A `read_bytes` found a value that is not a byte string: the payload
+    /// is that value in the declared serialization (spec 11, *Byte
+    /// payloads*).
+    pub const NOT_BYTES: i32 = 2;
+    /// A `read_bytes` found a value the declared serialization cannot carry
+    /// (a byte string or a non-finite float inside it, under plain JSON):
+    /// the payload is that value in Value JSON v1 (spec 11, *Values the
+    /// serialization cannot carry*).
+    pub const TAGGED: i32 = 3;
     pub const NOT_FOUND: i32 = -1;
     pub const PERMISSION_DENIED: i32 = -2;
     pub const CONFLICT: i32 = -3;

@@ -33,8 +33,10 @@ pub struct ExecutionPolicy {
     /// need above it is refused, and an undeclared block's grant is capped
     /// at it (never raised). `None` uses the engine's budget.
     pub memory_bytes: Option<usize>,
-    /// Absolute deadline for admission and execution.
-    pub deadline: Option<tokio::time::Instant>,
+    /// Absolute deadline for admission and execution: a `std::time::Instant`
+    /// on Tokio's clock (the same as `std`'s unless a test pauses it), so
+    /// build it from `structfs_service::now()`.
+    pub deadline: Option<std::time::Instant>,
     /// What a denied memory growth does.
     pub growth_failure: GrowthFailure,
 }
@@ -53,7 +55,7 @@ impl ExecutionPolicy {
     }
 
     /// Bound admission and execution by an absolute deadline.
-    pub fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.deadline = Some(deadline);
         self
     }
@@ -68,10 +70,7 @@ impl ExecutionPolicy {
         if cancel.is_cancelled() {
             return Err(structfs_core_store::Error::cancelled("execution cancelled").into());
         }
-        if self
-            .deadline
-            .is_some_and(|d| tokio::time::Instant::now() >= d)
-        {
+        if self.deadline.is_some_and(|d| structfs_service::now() >= d) {
             return Err(structfs_core_store::Error::deadline_exceeded(
                 "execution deadline exceeded",
             )
@@ -310,6 +309,30 @@ impl CoreWasmBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An execution deadline is checked on the clock it was built on,
+    /// Tokio's: with the clock paused, advancing past the deadline fails
+    /// the synchronous check every import makes (on `std`'s clock it never
+    /// tripped), and the scope's deadline lies ahead of a clock that ran
+    /// an hour ahead (on `std`'s it lay in the virtual past).
+    #[tokio::test(start_paused = true)]
+    async fn deadlines_are_checked_on_tokios_clock_under_a_paused_test() {
+        tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+        let policy = ExecutionPolicy::default()
+            .with_deadline(structfs_service::now() + std::time::Duration::from_secs(1));
+        let cancel = CancelToken::new();
+        assert!(policy.ensure_active(&cancel).is_ok());
+        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        assert!(policy.ensure_active(&cancel).is_err());
+
+        let scope = crate::ExecutionScope::new(std::time::Duration::from_secs(30));
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(29), scope.ended()).await;
+        assert!(ended.is_err(), "the scope's deadline came early");
+        assert!(matches!(
+            scope.ended().await,
+            structfs_core_store::Error::DeadlineExceeded { .. }
+        ));
+    }
 
     fn outcome(host: u32) -> ExecutionOutcome<u32> {
         ExecutionOutcome {

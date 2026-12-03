@@ -58,17 +58,13 @@ impl structfs_json_store::AppendBacking for Spec12File {
         };
         text.lines()
             .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                serde_json::from_str(line)
-                    .map_err(|e| Error::decode(structfs_core_store::Format::JSON, e.to_string()))
-            })
+            .map(featherweight_runtime::transcript::parse_line)
             .collect()
     }
 
     fn append(&mut self, entry: &Value) -> Result<(), Error> {
         use std::io::Write as _;
-        let line = serde_json::to_string(entry)
-            .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
+        let line = featherweight_runtime::transcript::interchange_line(entry)?;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)

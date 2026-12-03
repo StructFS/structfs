@@ -3,6 +3,7 @@
 // diagnostic envelope.
 
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 
 import { IsoStore } from "../iso-store.ts";
@@ -13,6 +14,8 @@ import {
   decodePayload,
   failurePayload,
   floatText,
+  GuestContractError,
+  instantiate,
   JsonFloat,
   RawJson,
   status,
@@ -211,3 +214,38 @@ test("transcripts and session logs label a decode failure codec", () => {
     /^\{"answer":\{"failed":\{"codec":\{"format":"application\/json","kind":"syntax","message":".*?","operation":"decode"\},"kind":"codec","message":/,
   );
 });
+
+// The binding's guest contract (contract-probe.wat; featherweight-runtime's
+// tests/console.rs runs the same cases natively): a transfer over 64 MiB, a
+// block_alloc buffer or ret record past the memory's end, or a data range
+// outside memory traps the call; an invalid path is answered (-7) before
+// the data range is looked at.
+const contractProbe = await readFile(new URL("./fixtures/contract-probe.wasm", import.meta.url));
+const contractCases: [string, number | undefined][] = [
+  ["oversized", undefined],
+  ["stray_alloc", undefined],
+  ["stray_ret", undefined],
+  ["wild_data", undefined],
+  ["wild_data_invalid_path", status.INVALID_PATH],
+];
+
+for (const [name, answers] of contractCases) {
+  test(`the binding's guest contract: ${name}`, async () => {
+    const world = new Map<string, unknown>([["x", new Uint8Array([104, 101, 108, 108, 111])]]);
+    const store: HostStore = {
+      read: (path) => world.get(path),
+      write: (path, value) => {
+        world.set(path, value);
+        return path;
+      },
+    };
+    const guest = await instantiate(contractProbe, store);
+    const call = (guest.exports as unknown as Record<string, () => number>)[name];
+    assert.ok(call !== undefined, name);
+    if (answers === undefined) {
+      assert.throws(() => call(), GuestContractError, name);
+    } else {
+      assert.equal(call(), answers, name);
+    }
+  });
+}

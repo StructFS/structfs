@@ -62,6 +62,99 @@ There are exactly two supported ways to run guest code:
 Everything else (the drivers' `execute` entry point, the loaders) is an
 extension point the runtime calls, not a way for an embedder to start code.
 
+## Features and the lean set
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `yaml` | yes | YAML assembly definitions (`serde_norway`). Without it, `AssemblyDef::from_str` takes JSON only (text not starting with `{` is refused, naming the feature); `from_value` and the management store's `instances` take Values either way. |
+| `terminal` | yes | The host terminal behind `iso/console/tty` on unix (raw mode and the window size, through `crossterm`). Without it the host console is never a tty, as off unix; scripted terminals (`ScriptedStdio::terminal`) still work. |
+| `parallel-compilation` | yes | Wasmtime compiles a module's functions in parallel (`rayon`). Without it compilation is single-threaded. |
+| `component-model` | no | Wasmtime's component model, for the WIT adapter (`featherweight-component`). |
+
+`default-features = false` is the **lean set**, for a host that wants
+"two imports, a mount table, nothing else": the core binding
+(`core_wasm`, `add_to_linker`), `Namespace` and the `/iso` surface,
+assemblies from JSON or Values, turns, units, checkpoints, observation
+and the management store. Nothing is behaviourally different in it but
+the three features above; the crate's whole test suite passes in it
+(`scripts/quality_gates.sh` runs it), and
+[`tests/applications/lean-host`](../../tests/applications/lean-host) is an
+independent consumer that loads a core-wasm guest, mounts a host store,
+steps turns and takes a checkpoint with nothing else.
+
+**Synchronous and lean, tokio inside, owned by the runtime.** The entry
+point for a synchronous embedder is `RuntimeConfig::standalone()` (or
+`standalone_with_workers(Some(n))`): it builds a private multi-thread
+Tokio runtime that the `Runtime` owns. The host then drives everything through
+`ManagementStore::blocking()`, a `Reader`/`Writer` whose every operation
+blocks the calling thread: spawn by writing a definition to `instances`,
+step by writing `{"budget": n}` to
+`instances/outstanding/<i>/blocks/<b>/step`, checkpoint by writing `{}`
+to `…/checkpoints`, read the archive back. The host neither depends on
+Tokio nor writes any async code (the lean-host consumer has neither).
+
+```rust,no_run
+use featherweight_runtime::{Runtime, RuntimeConfig};
+use structfs_core_store::{path, Reader};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::new(RuntimeConfig::standalone()?);
+    let mut mgmt = runtime.management_store("artifacts".as_ref()).blocking();
+    let instances = mgmt.read(&path!("instances"))?;
+    println!("{instances:?}");
+    Ok(())
+}
+```
+
+`Runtime::shutdown_executor(timeout)` shuts the owned executor down,
+waiting at most `timeout` for its tasks; dropping the runtime does the
+same with `RuntimeConfig::STANDALONE_SHUTDOWN` (5 s). Neither waits when
+called from a Tokio thread. Neither is a graceful shutdown of the
+instances: no Block gets an `iso/shutdown` request and no owner's cleanup
+a `close`/`join`; async tasks are dropped where they stand. Blocking-pool
+work still running at the deadline (a host store or native block stuck in
+a call) is not cancelled: it is left to finish on its own, detached
+thread. So release the instances first (a Null write to each handle), as
+the lean host does.
+
+The facade refuses what would misbehave:
+
+- An operation from a Tokio runtime's thread (a worker or its blocking
+  pool) is `conflict`: blocking there would stall the executor the
+  operation needs. Use the store's detached operations there.
+- A runtime built with `RuntimeConfig::new` over a current-thread executor
+  is `invalid_argument` on every operation: `Handle::block_on` never
+  drives such an executor's timers, so a Block's `iso/time/after`,
+  deadlines and timeouts would never fire.
+- Once a standalone runtime's executor has shut down, every operation is
+  `cancelled`, told by a flag its shutdown sets (no cost per operation).
+  Over an embedder's executor that has shut down, an operation that fails
+  for it is `cancelled`: the executor is probed only when one fails.
+
+**What remains, and why.** Tokio is not optional, only hidden. It is the
+runtime's scheduler: every Block runs as a task (core wasm on Wasmtime's
+async fibers, so a parked import suspends without holding a thread), host
+stores and native blocks run on its blocking pool, and `iso/time/after`,
+deadlines, call timeouts and the engine's epoch ticker use its timer;
+`structfs-service`'s routing, owners and supervisors (its `runtime`
+feature) are built on the same. The crate uses Tokio's `rt`,
+`rt-multi-thread` (for `standalone`), `time`, `sync` and `macros` (for
+`select!`), never I/O or networking: three crates (`tokio`,
+`tokio-macros`, `pin-project-lite`). The Block is still an assembly of
+one. A runtime with no Tokio at all would be a second, synchronous
+implementation of spec 16's turn semantics, a single-Block driver over
+`core_wasm::add_to_linker`; it is not part of 0.6.
+
+`rand` (live `/iso/random` entropy and block ids), `tracing`, `sha2`,
+`wasmparser` and `wat` stay too, as does Wasmtime with Cranelift, which is
+most of the graph. `chrono` and `uuid` are gone from every build:
+`iso/time/now`'s rendering and uuids are the runtime's own arithmetic,
+the same text as before.
+
+`cargo tree -p featherweight-runtime -e normal` (unique crate versions,
+the runtime included): 132 before this split, 127 now with the default
+features, 113 with `default-features = false`.
+
 ## Configuring a runtime
 
 A `RuntimeConfig` holds everything a runtime is configured with — the Tokio
@@ -120,7 +213,10 @@ beneath `config` when it has config, is refused.
 
 The runtime core speaks exactly one wasm binding — the
 [core-wasm binding](https://github.com/StructFS/structfs/blob/main/isotope/spec/11-core-wasm-binding.md):
-two imports in the `structfs` module, no bindgen or component tooling.
+two imports in the `structfs` module (`read`, `write`, plus their
+byte-payload forms `read_bytes` and `write_bytes`, which carry a byte
+string with no codec whatever the block declares), no bindgen or
+component tooling.
 Plain `cargo build --target wasm32-unknown-unknown` output runs
 directly. Typed store errors cross it as the spec 11 status codes
 (`protocol::ErrorKind` is the single table behind the status codes, the
@@ -142,7 +238,8 @@ shim above the Block ABI (`featherweight-wasi`), never a runtime dependency.
 A driver that wants the core binding with its own run loop (turns instead
 of one `run()` call) does not rewrite the imports:
 `core_wasm::add_to_linker` (or `add_to_linker_async`, for a block's
-`Namespace`) adds `structfs.read`/`structfs.write` to the driver's linker
+`Namespace`) adds `structfs.read`/`structfs.write` (and
+`read_bytes`/`write_bytes`) to the driver's linker
 over a `core_wasm::CoreImports` kept in its store data, with the runtime's
 own checks — range validation, the 64 MiB transfer cap, `block_alloc`
 delivery, typed status codes, and (when `metered`/`governed`) meter samples
@@ -543,7 +640,8 @@ Cargo archives. See the [migration guide](../../docs/migration-0.5.md).
 Assembly standard sections and block fields are strict. Unknown fields fail except
 for ignored `x-` extension metadata. `config` and `failure` keys must name blocks;
 per-block configuration values remain unrestricted application data. YAML and
-JSON definitions parse to the same value.
+JSON definitions parse to the same value (YAML needs the `yaml` feature, a
+default).
 
 ## Recoverable prepared hosting
 

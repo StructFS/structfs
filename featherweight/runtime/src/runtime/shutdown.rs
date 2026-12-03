@@ -494,7 +494,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
                 dir.path().join("child.yaml"),
-                "assembly: child\nblocks:\n  p: builtin:parker\npublic: p\n",
+                // JSON (which is YAML too), so the lean build runs it.
+                r#"{"assembly": "child", "blocks": {"p": "builtin:parker"}, "public": "p"}"#,
             )
             .unwrap();
             let assembly = instantiate(
@@ -518,8 +519,8 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(
                 dir.path().join("child.yaml"),
-                "assembly: child\nblocks:\n  p: builtin:parker\npublic: p\n\
-                 imports:\n  peer: the other child\nwiring:\n  - \"p:/peer -> $peer\"\n",
+                r#"{"assembly": "child", "blocks": {"p": "builtin:parker"}, "public": "p",
+                    "imports": {"peer": "the other child"}, "wiring": ["p:/peer -> $peer"]}"#,
             )
             .unwrap();
             let def = AssemblyDef::from_str(
@@ -660,7 +661,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("child.yaml"),
-            "assembly: child\nblocks:\n  kv: builtin:kv\n  echo: builtin:echo\npublic: kv\n",
+            r#"{"assembly": "child", "blocks": {"kv": "builtin:kv", "echo": "builtin:echo"},
+                "public": "kv"}"#,
         )
         .unwrap();
         let mut config = RuntimeConfig::new(tokio::runtime::Handle::current());

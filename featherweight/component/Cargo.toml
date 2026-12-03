@@ -12,9 +12,11 @@ categories = ["wasm", "virtualization"]
 
 [dependencies]
 # Wasmtime comes from the runtime's re-export (`adapter::wasmtime`), with the
-# component model switched on there: one engine release, one feature set, and
-# no default features beyond what the runtime enables.
-featherweight-runtime = { version = "0.6.0", path = "../runtime", features = ["component-model"] }
+# component model switched on there: one engine release, one feature set. The
+# adapter needs none of the runtime's defaults (`yaml`, `terminal`,
+# `parallel-compilation`), so it leaves them to the embedder: a lean host
+# that adds it stays lean, and `fw` gets them through its own dependency.
+featherweight-runtime = { version = "0.6.0", path = "../runtime", default-features = false, features = ["component-model"] }
 structfs-core-store = { workspace = true }
 structfs-ll-store = { workspace = true }
 structfs-serde-store = { workspace = true }

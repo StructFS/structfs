@@ -77,6 +77,62 @@ const STATUS_GUEST: &str = r#"
           (call $read (i32.const 1040) (i32.const 6) (i32.const 1024)))))
 "#;
 
+/// The byte-payload imports (spec 11, *Byte payloads*): copies `input`'s
+/// bytes to `output`, checks `missing` is absent, copies `number` (not a
+/// byte string: status 2, in the declared serialization) to `echo`, and
+/// writes and reads back an empty `empty`. Its exit code is the failed
+/// step's number.
+const BYTES_GUEST: &str = r#"
+    (module
+      (import "structfs" "read_bytes"
+        (func $read (param i32 i32 i32) (result i32)))
+      (import "structfs" "write_bytes"
+        (func $write (param i32 i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (global $bump (mut i32) (i32.const 4096))
+      (func (export "block_alloc") (param $len i32) (result i32)
+        (local $ptr i32)
+        (local.set $ptr (global.get $bump))
+        (global.set $bump (i32.and (i32.add (i32.add (global.get $bump) (local.get $len))
+                                            (i32.const 7)) (i32.const -8)))
+        (local.get $ptr))
+      (data (i32.const 1040) "input")
+      (data (i32.const 1056) "missing")
+      (data (i32.const 1072) "output")
+      (data (i32.const 1080) "number")
+      (data (i32.const 1096) "echo")
+      (data (i32.const 1104) "empty")
+      (data (i32.const 1120) "{\"serialization\":\"application/json\"}")
+      (func (export "manifest") (param $ret i32) (result i32)
+        (i32.store (local.get $ret) (i32.const 1120))
+        (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 36))
+        (i32.const 0))
+      (func (export "run") (result i32)
+        (if (i32.ne (call $read (i32.const 1040) (i32.const 5) (i32.const 1024)) (i32.const 0))
+          (then (return (i32.const 1))))
+        (if (i32.ne (call $write (i32.const 1072) (i32.const 6)
+                      (i32.load (i32.const 1024)) (i32.load (i32.const 1028)) (i32.const 1032))
+                    (i32.const 0))
+          (then (return (i32.const 2))))
+        (if (i32.ne (call $read (i32.const 1056) (i32.const 7) (i32.const 1024)) (i32.const 1))
+          (then (return (i32.const 3))))
+        (if (i32.ne (call $read (i32.const 1080) (i32.const 6) (i32.const 1024)) (i32.const 2))
+          (then (return (i32.const 4))))
+        (if (i32.ne (call $write (i32.const 1096) (i32.const 4)
+                      (i32.load (i32.const 1024)) (i32.load (i32.const 1028)) (i32.const 1032))
+                    (i32.const 0))
+          (then (return (i32.const 5))))
+        (if (i32.ne (call $write (i32.const 1104) (i32.const 5) (i32.const 0) (i32.const 0)
+                      (i32.const 1032))
+                    (i32.const 0))
+          (then (return (i32.const 6))))
+        (if (i32.ne (call $read (i32.const 1104) (i32.const 5) (i32.const 1024)) (i32.const 0))
+          (then (return (i32.const 7))))
+        (if (i32.ne (i32.load (i32.const 1028)) (i32.const 0))
+          (then (return (i32.const 8))))
+        (i32.const 0)))
+"#;
+
 /// Spins forever: the metering test subject.
 const SPIN_GUEST: &str = r#"
     (module
@@ -214,6 +270,70 @@ async fn every_transport_crosses_the_boundary_on_both_linkers() {
                 output.as_value().unwrap().semantic_eq(&value),
                 "mangled by {format}"
             );
+        }
+    }
+}
+
+/// `read_bytes` and `write_bytes` carry byte strings with no codec in any
+/// declared serialization, on both linkers: bytes as they are (empty
+/// included), absent as absent, and a value that is not a byte string as
+/// status 2 with the value in the declared serialization.
+#[tokio::test]
+async fn byte_payloads_cross_without_a_codec_on_both_linkers() {
+    use structfs_serde_store::{Codec, MultiCodec};
+
+    let block = prepared(BYTES_GUEST).await;
+    for format in [Format::JSON, Format::CBOR, Format::VALUE_JSON] {
+        for asynchronous in [false, true] {
+            let mut store = Shared::new(MemoryStore::new());
+            store
+                .write(
+                    &path!("input"),
+                    Record::parsed(Value::Bytes(vec![0, 255, 10])),
+                )
+                .unwrap();
+            store
+                .write(&path!("number"), Record::parsed(Value::Integer(30)))
+                .unwrap();
+            let host = run(
+                store.clone(),
+                MultiCodec::standard(),
+                format.clone(),
+                ExecutionPolicy::default(),
+                CancelToken::new(),
+            );
+            let code = if asynchronous {
+                let host = HostRun {
+                    host: SyncToAsync::new(host.host),
+                    codec: host.codec,
+                    format: host.format,
+                    policy: host.policy,
+                    cancel: host.cancel,
+                    meter: host.meter,
+                    stamp: None,
+                    quantum: None,
+                };
+                block.run_host_async(host).await.result
+            } else {
+                block.run_host_sync(host).await.unwrap().result
+            };
+            assert_eq!(code.unwrap(), 0, "the guest failed a step under {format}");
+            let read = |store: &mut Shared<MemoryStore>, at: Path| {
+                store.read(&at).unwrap().unwrap().as_value().cloned()
+            };
+            assert_eq!(
+                read(&mut store, path!("output")),
+                Some(Value::Bytes(vec![0, 255, 10]))
+            );
+            let encoded = MultiCodec::standard()
+                .encode(&Value::Integer(30), &format)
+                .unwrap();
+            assert_eq!(
+                read(&mut store, path!("echo")),
+                Some(Value::Bytes(encoded.to_vec())),
+                "{format}"
+            );
+            assert_eq!(read(&mut store, path!("empty")), Some(Value::Bytes(vec![])));
         }
     }
 }

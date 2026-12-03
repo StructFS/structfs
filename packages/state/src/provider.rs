@@ -373,6 +373,7 @@ impl State {
         }
         let expires = cx
             .expires()
+            .map(Instant::from_std)
             .ok_or_else(|| Error::resource_limit("handle age overflow"))?;
         cx.admit(bytes)?;
         // Admission can race a cancellation or an owner close; re-check

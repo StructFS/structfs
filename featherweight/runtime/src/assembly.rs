@@ -478,7 +478,9 @@ impl AssemblyDef {
         Ok(())
     }
 
-    /// Parse a definition from JSON or YAML source text.
+    /// Parse a definition from JSON or YAML source text: text whose first
+    /// non-space character is `{` is JSON, anything else YAML. YAML needs
+    /// the `yaml` feature (a default); without it such text is refused.
     ///
     /// Also available through `std::str::FromStr`; the inherent method
     /// exists so callers don't need the trait import.
@@ -488,8 +490,7 @@ impl AssemblyDef {
             serde_json::from_str(source)
                 .map_err(|e| RuntimeError::assembly(format!("bad JSON definition: {e}")))?
         } else {
-            serde_norway::from_str(source)
-                .map_err(|e| RuntimeError::assembly(format!("bad YAML definition: {e}")))?
+            parse_yaml(source)?
         };
         let value = structfs_serde_store::json_to_value(json)
             .map_err(|e| RuntimeError::assembly(format!("definition exceeds limits: {e}")))?;
@@ -594,9 +595,27 @@ impl std::str::FromStr for AssemblyDef {
     }
 }
 
+/// A YAML definition's text, as JSON.
+#[cfg(feature = "yaml")]
+fn parse_yaml(source: &str) -> Result<serde_json::Value> {
+    serde_norway::from_str(source)
+        .map_err(|e| RuntimeError::assembly(format!("bad YAML definition: {e}")))
+}
+
+/// Without the `yaml` feature a definition is JSON (or a Value): text that
+/// is not a JSON object is refused, saying why.
+#[cfg(not(feature = "yaml"))]
+fn parse_yaml(_source: &str) -> Result<serde_json::Value> {
+    Err(RuntimeError::assembly(
+        "a definition that is not a JSON object is YAML, which needs \
+         featherweight-runtime's `yaml` feature",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "yaml")]
     use structfs_core_store::path;
 
     const DEMO_YAML: &str = r#"
@@ -617,6 +636,14 @@ failure:
   kv: isolate
 "#;
 
+    #[cfg(not(feature = "yaml"))]
+    #[test]
+    fn yaml_needs_the_feature() {
+        let err = AssemblyDef::from_str(DEMO_YAML).unwrap_err().to_string();
+        assert!(err.contains("`yaml` feature"), "{err}");
+    }
+
+    #[cfg(feature = "yaml")]
     #[test]
     fn parses_yaml_definition() {
         let def = AssemblyDef::from_str(DEMO_YAML).unwrap();
@@ -696,6 +723,7 @@ mod validation_regressions {
     use super::*;
     use serde_json::json;
 
+    #[cfg(feature = "yaml")]
     #[test]
     fn rejects_malformed_sections_and_references_in_json_and_yaml() {
         for (field, value, diagnostic) in [
@@ -761,6 +789,7 @@ mod validation_regressions {
 
     /// YAML is a surface syntax only: anchors, flow collections, quoted
     /// scalars, and block literals parse to the same definition as JSON.
+    #[cfg(feature = "yaml")]
     #[test]
     fn yaml_and_json_sources_parse_identically() {
         let yaml = r#"

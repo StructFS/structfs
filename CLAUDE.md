@@ -35,7 +35,11 @@ packages/
 featherweight/        # Featherweight Isotope runtime CLI (`fw`): run assemblies
 │                     # and the demo shell
 ├── runtime/          # Strawman Isotope runtime: blocks, assemblies, namespaces,
-│                     # and the /iso store over StructFS
+│                     # and the /iso store over StructFS (default features
+│                     # `yaml`, `terminal`, `parallel-compilation`; without
+│                     # them the lean set, still on Tokio; a sync host
+│                     # uses `RuntimeConfig::standalone` + `ManagementStore::
+│                     # blocking`, the runtime owning the executor)
 ├── component/        # WIT component-model binding adapter: run wasm components
 │                     # as Isotope blocks
 ├── conformance/      # Conformance checks for Block authors: the
@@ -230,7 +234,14 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   wire per-block capability namespaces, `fw shell` runs the demo. The
   Block ABI is a semantic contract (spec 10); the runtime core speaks
   only the core-wasm binding (spec 11, module `structfs`, no tooling —
-  the SDK binding). Other bindings are adapters via
+  the SDK binding: `read`/`write` in the declared serialization, and
+  `read_bytes`/`write_bytes`, a byte string with no codec — status 2
+  when a `read_bytes` value is not one, in the declared serialization;
+  status 3 when a `read_bytes` value is one that serialization cannot
+  carry, in Value JSON v1 (a plain `read` still fails -9); both hosts trap the same contract breaks; fixtures
+  `bytes-probe`, `udp-probe`, `contract-probe`; interchange transcript
+  lines holding bytes are tagged; `featherweight-guest` with default
+  features off depends on nothing). Other bindings are adapters via
   `RuntimeConfig::register_loader`: `featherweight-component` runs WIT
   component artifacts (the core has no WIT knowledge); WASI is a shim
   above the ABI (`featherweight-wasi`), never a runtime dep
@@ -356,6 +367,9 @@ cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 cargo test --workspace --all-features --locked
 # (featherweight/tests/kernel.rs builds a wasm guest, so the tests need
 #  `rustup target add wasm32-unknown-unknown`; the gate checks for it)
+# The lean runtime, which --all-features never builds:
+cargo clippy -p featherweight-runtime --no-default-features --all-targets --locked -- -D warnings
+cargo test -p featherweight-runtime --no-default-features --locked
 
 # Run the REPL
 cargo run -p structfs-repl

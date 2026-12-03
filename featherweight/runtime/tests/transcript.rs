@@ -406,7 +406,8 @@ async fn nested_assembly_blocks_get_scoped_transcript_keys() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("child.yaml"),
-        "assembly: childdef\nblocks:\n  kv: builtin:kv\npublic: kv\n",
+        // JSON (which is YAML too), so the lean build runs it.
+        r#"{"assembly": "childdef", "blocks": {"kv": "builtin:kv"}, "public": "kv"}"#,
     )
     .unwrap();
 
@@ -538,7 +539,8 @@ fn the_cross_host_fixtures_are_mirrored() {
     }
 }
 
-/// Spec 12's interchange line format: one plain JSON object per entry.
+/// Spec 12's interchange line format: one plain JSON object per entry (a
+/// line holding a byte string tagged; `transcript::interchange_line`).
 struct Spec12File(std::path::PathBuf);
 
 impl structfs_json_store::AppendBacking for Spec12File {
@@ -550,17 +552,13 @@ impl structfs_json_store::AppendBacking for Spec12File {
         };
         text.lines()
             .filter(|line| !line.trim().is_empty())
-            .map(|line| {
-                serde_json::from_str(line)
-                    .map_err(|e| Error::decode(structfs_core_store::Format::JSON, e.to_string()))
-            })
+            .map(featherweight_runtime::transcript::parse_line)
             .collect()
     }
 
     fn append(&mut self, entry: &Value) -> Result<(), Error> {
         use std::io::Write as _;
-        let line = serde_json::to_string(entry)
-            .map_err(|e| Error::encode(structfs_core_store::Format::JSON, e.to_string()))?;
+        let line = featherweight_runtime::transcript::interchange_line(entry)?;
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -1846,7 +1844,7 @@ fn depot_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("depot.yaml"),
-        "assembly: depot\nblocks:\n  kv: builtin:kv\npublic: kv\n",
+        r#"{"assembly": "depot", "blocks": {"kv": "builtin:kv"}, "public": "kv"}"#,
     )
     .unwrap();
     dir
@@ -2057,10 +2055,12 @@ async fn simulation_pins_nested_assemblies_with_bound_imports() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("relay.yaml"),
-            "assembly: relay\nblocks:\n  kv: builtin:kv\n  courier: builtin:courier\n\
-             public: kv\nimports:\n  peer: the other relay\n  done: where couriers report\n\
-             wiring:\n  - \"courier:/mine -> kv\"\n  - \"courier:/peer -> $peer\"\n\
-             \x20 - \"courier:/done -> $done\"\n",
+            r#"{"assembly": "relay",
+                "blocks": {"kv": "builtin:kv", "courier": "builtin:courier"},
+                "public": "kv",
+                "imports": {"peer": "the other relay", "done": "where couriers report"},
+                "wiring": ["courier:/mine -> kv", "courier:/peer -> $peer",
+                           "courier:/done -> $done"]}"#,
         )
         .unwrap();
         let session = session_store();
@@ -2560,9 +2560,10 @@ async fn an_unserved_iso_section_is_refused_not_absent() {
 /// Spec 04: `iso/random/bytes/{n}` answers a byte string, which plain JSON
 /// cannot carry, so a block declaring `application/json` gets a codec
 /// error (`unsupported_value`, status -9) — raised by the binding as it
-/// encodes the answer in the block's format. The transcript records the
-/// surface's answer, before that encoding (`found`, the bytes), and a
-/// replay of it fails the guest's read the same way.
+/// encodes the answer in the block's format (status 3 is `read_bytes`'s
+/// alone: spec 11, *Values the serialization cannot carry*). The transcript
+/// records the surface's answer, before that encoding (`found`, the bytes),
+/// and a replay of it fails the guest's read the same way.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_json_block_reading_random_bytes_gets_a_codec_error() {
     let at = "iso/random/bytes/32";

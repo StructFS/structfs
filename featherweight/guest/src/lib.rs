@@ -2,8 +2,11 @@
 //! ([spec 11](https://github.com/StructFS/structfs/blob/main/isotope/spec/11-core-wasm-binding.md)).
 //!
 //! This crate is the Rust guest SDK for the core binding (the `sdk`
-//! module — two imports from the `structfs` module, a `block_alloc`
-//! export, and safe wrappers). With the `reference-guest` feature it is
+//! module — the `structfs` module's `read` and `write` imports and their
+//! byte-payload forms, a `block_alloc` export, and safe wrappers). With
+//! default features off it depends on nothing: a guest that moves bytes
+//! with `sdk::read_bytes`/`sdk::write_bytes` and string paths carries no
+//! serde. With the `reference-guest` feature it is
 //! also the reference guest: a kv store served over the Isotope server
 //! protocol
 //! ([spec 07](https://github.com/StructFS/structfs/blob/main/isotope/spec/07-server-protocol.md)),
@@ -22,6 +25,15 @@ pub mod sdk {
         pub const OK: i32 = 0;
         /// Absent (reads only).
         pub const ABSENT: i32 = 1;
+        /// A `read_bytes` found a value that is not a byte string: the
+        /// payload is that value in the declared serialization
+        /// ([`super::RawRead::Encoded`]).
+        pub const NOT_BYTES: i32 = 2;
+        /// A `read_bytes` found a value the declared serialization cannot
+        /// carry (a byte string or a non-finite float inside it, under
+        /// plain JSON): the payload is that value in Value JSON v1
+        /// ([`super::RawRead::Tagged`]). A plain read never answers it.
+        pub const TAGGED: i32 = 3;
         /// An operation required a path that does not exist.
         pub const NOT_FOUND: i32 = -1;
         /// Permission denied, including unwired paths.
@@ -44,13 +56,15 @@ pub mod sdk {
         pub const INVALID_ARGUMENT: i32 = -10;
 
         /// A status's name, as transcripts and session logs label the
-        /// error kind (`permission_denied`, `overloaded`, ...): `ok` and
-        /// `absent` for the two successes, `unknown` for a code spec 11
-        /// does not define.
+        /// error kind (`permission_denied`, `overloaded`, ...): `ok`,
+        /// `absent`, `not_bytes` and `tagged` for the four successes,
+        /// `unknown` for a code spec 11 does not define.
         pub fn name(code: i32) -> &'static str {
             match code {
                 OK => "ok",
                 ABSENT => "absent",
+                NOT_BYTES => "not_bytes",
+                TAGGED => "tagged",
                 NOT_FOUND => "not_found",
                 PERMISSION_DENIED => "permission_denied",
                 CONFLICT => "conflict",
@@ -131,6 +145,23 @@ pub mod sdk {
             .transpose()
     }
 
+    /// [`read_value`] through `read_bytes`: whatever the node holds, never
+    /// lost to a codec error — a byte string as `Value::Bytes`, another value
+    /// decoded with `codec`, and one `codec`'s format cannot carry decoded
+    /// from the Value JSON v1 the host hands it in (status
+    /// [`status::TAGGED`]). The read for a consuming path (a UDP `recv`, the
+    /// mailbox) whose answer may hold bytes under plain JSON.
+    #[cfg(feature = "value-codecs")]
+    pub fn read_bytes_value(
+        path: &str,
+        codec: &structfs_serde_store::ValueCodec,
+    ) -> Result<Option<structfs_serde_store::Value>, ValueError> {
+        read_bytes(path)
+            .map_err(ValueError::Host)?
+            .map(|raw| raw.decode(codec))
+            .transpose()
+    }
+
     /// Encode with the declared profile before invoking the host import.
     #[cfg(feature = "value-codecs")]
     pub fn write_value(
@@ -146,7 +177,8 @@ pub mod sdk {
     }
 
     /// Optional versioned codec detail. Unknown kind strings remain available.
-    #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[cfg_attr(feature = "codec-diagnostics", derive(serde::Deserialize))]
     #[non_exhaustive]
     pub struct CodecDiagnostic {
         pub kind: String,
@@ -160,23 +192,29 @@ pub mod sdk {
     pub struct HostError {
         pub status: i32,
         pub message: String,
+        /// The codec failure's detail, parsed from the host's diagnostic
+        /// envelope. Always `None` without the `codec-diagnostics` feature,
+        /// whose `message` is then the envelope's text.
         pub codec: Option<CodecDiagnostic>,
     }
     impl HostError {
         pub fn from_diagnostic(status: i32, message: String) -> Self {
-            #[derive(serde::Deserialize)]
-            struct Envelope {
-                structfs_error: u32,
-                message: String,
-                codec: CodecDiagnostic,
-            }
-            if let Ok(envelope) = serde_json::from_str::<Envelope>(&message) {
-                if envelope.structfs_error == 1 {
-                    return Self {
-                        status,
-                        message: envelope.message,
-                        codec: Some(envelope.codec),
-                    };
+            #[cfg(feature = "codec-diagnostics")]
+            {
+                #[derive(serde::Deserialize)]
+                struct Envelope {
+                    structfs_error: u32,
+                    message: String,
+                    codec: CodecDiagnostic,
+                }
+                if let Ok(envelope) = serde_json::from_str::<Envelope>(&message) {
+                    if envelope.structfs_error == 1 {
+                        return Self {
+                            status,
+                            message: envelope.message,
+                            codec: Some(envelope.codec),
+                        };
+                    }
                 }
             }
             Self {
@@ -215,6 +253,16 @@ pub mod sdk {
             data_len: i32,
             ret_ptr: *mut Ret,
         ) -> i32;
+        #[link_name = "read_bytes"]
+        fn raw_read(path_ptr: *const u8, path_len: i32, ret_ptr: *mut Ret) -> i32;
+        #[link_name = "write_bytes"]
+        fn raw_write(
+            path_ptr: *const u8,
+            path_len: i32,
+            data_ptr: *const u8,
+            data_len: i32,
+            ret_ptr: *mut Ret,
+        ) -> i32;
     }
 
     /// Off wasm32 there is no host to import from: the binding's imports
@@ -236,9 +284,12 @@ pub mod sdk {
         pub(super) unsafe fn write(_: *const u8, _: i32, _: *const u8, _: i32, _: *mut Ret) -> i32 {
             status::PERMISSION_DENIED
         }
+
+        pub(super) use self::read as raw_read;
+        pub(super) use self::write as raw_write;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    use no_host::{read, write};
+    use no_host::{raw_read, raw_write, read, write};
 
     /// The size of a ret record: `block_alloc(8)` is 8-aligned (spec 11),
     /// so a host may place one there (the `manifest` call's). Every other
@@ -308,9 +359,15 @@ pub mod sdk {
         HostError::from_diagnostic(status, diagnostic)
     }
 
-    /// StructFS read: `Ok(Some(bytes))`, `Ok(None)` when absent, or the
-    /// host's typed error (status category plus diagnostic) on failure.
-    /// Use `.map_err(|e| e.message)` where only the text matters.
+    /// StructFS read: status 0 is `Ok(Some(bytes))` (in the declared
+    /// serialization), status 1 `Ok(None)` (absent), and any other status
+    /// the host's typed error (status category plus diagnostic) — a
+    /// negative one a failure, an unknown non-negative one too (spec 11's
+    /// `read` answers only 0, 1 and negatives; status 2 and 3 are
+    /// `read_bytes`'s). A value the declared serialization cannot carry is a
+    /// codec error (-9), and on a consuming path it is lost: read such paths
+    /// with [`read_bytes`]. Use `.map_err(|e| e.message)` where only the
+    /// text matters.
     pub fn read_typed(path: &str) -> Result<Option<Vec<u8>>, HostError> {
         let mut ret = Ret { ptr: 0, len: 0 };
         let status = unsafe { read(path.as_ptr(), path.len() as i32, &mut ret) };
@@ -331,6 +388,100 @@ pub mod sdk {
                 path.len() as i32,
                 data.as_ptr(),
                 data.len() as i32,
+                &mut ret,
+            )
+        };
+        match status {
+            status::OK => Ok(message(ret)),
+            _ => Err(refused(status, ret)),
+        }
+    }
+
+    /// What [`read_bytes`] found at a path (spec 11, *Byte payloads*).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum RawRead {
+        /// The node is a byte string: its bytes, as they are.
+        Bytes(Vec<u8>),
+        /// The node holds another value: it, in the block's declared
+        /// serialization (status [`status::NOT_BYTES`]). The read happened
+        /// once — whatever it consumed is here; never read again for it.
+        Encoded(Vec<u8>),
+        /// The node holds another value the declared serialization cannot
+        /// carry (a map holding a byte string, under plain JSON: a UDP
+        /// datagram): it, in Value JSON v1 (status [`status::TAGGED`]).
+        Tagged(Vec<u8>),
+    }
+
+    impl RawRead {
+        /// The bytes of a byte string; `None` for another value.
+        pub fn into_bytes(self) -> Option<Vec<u8>> {
+            match self {
+                RawRead::Bytes(bytes) => Some(bytes),
+                RawRead::Encoded(_) | RawRead::Tagged(_) => None,
+            }
+        }
+
+        /// The Value it holds: a byte string as `Value::Bytes`, an encoded
+        /// value decoded with `codec` (the block's declared profile), a
+        /// tagged one decoded from Value JSON v1.
+        #[cfg(feature = "value-codecs")]
+        pub fn decode(
+            self,
+            codec: &structfs_serde_store::ValueCodec,
+        ) -> Result<structfs_serde_store::Value, ValueError> {
+            use structfs_serde_store::{Codec, Format, Value, ValueJsonCodec};
+            match self {
+                RawRead::Bytes(bytes) => Ok(Value::Bytes(bytes)),
+                RawRead::Encoded(encoded) => codec
+                    .decode(&encoded.into(), &codec.profile().format())
+                    .map_err(ValueError::Codec),
+                RawRead::Tagged(tagged) => ValueJsonCodec
+                    .decode(&tagged.into(), &Format::VALUE_JSON)
+                    .map_err(ValueError::Codec),
+            }
+        }
+    }
+
+    /// StructFS read of a byte string, with no codec (the `read_bytes`
+    /// import): `Ok(Some(RawRead::Bytes))` with the bytes as they are
+    /// (empty at, say, a console's EOF), `Ok(Some(RawRead::Encoded))` (or
+    /// `Tagged`, where the declared serialization cannot carry it) when
+    /// the node holds another value, `Ok(None)` when absent, or the host's
+    /// typed error.
+    pub fn read_bytes(path: &str) -> Result<Option<RawRead>, HostError> {
+        let mut ret = Ret { ptr: 0, len: 0 };
+        let status = unsafe { raw_read(path.as_ptr(), path.len() as i32, &mut ret) };
+        if status == status::ABSENT {
+            return Ok(None);
+        }
+        match raw_kind(status) {
+            Some(kind) => Ok(Some(kind(take(ret)))),
+            None => Err(refused(status, ret)),
+        }
+    }
+
+    /// What a `read_bytes` status that delivers a value makes of its
+    /// payload; `None` for absent and the refusals.
+    pub(crate) fn raw_kind(status: i32) -> Option<fn(Vec<u8>) -> RawRead> {
+        match status {
+            status::OK => Some(RawRead::Bytes),
+            status::NOT_BYTES => Some(RawRead::Encoded),
+            status::TAGGED => Some(RawRead::Tagged),
+            _ => None,
+        }
+    }
+
+    /// StructFS write of a byte string, with no codec (the `write_bytes`
+    /// import): the store receives `bytes` as a byte string whatever the
+    /// declared serialization. The result path, or the host's typed error.
+    pub fn write_bytes(path: &str, bytes: &[u8]) -> Result<String, HostError> {
+        let mut ret = Ret { ptr: 0, len: 0 };
+        let status = unsafe {
+            raw_write(
+                path.as_ptr(),
+                path.len() as i32,
+                bytes.as_ptr(),
+                bytes.len() as i32,
                 &mut ret,
             )
         };
@@ -524,13 +675,15 @@ mod alloc_tests {
 /// import names.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod no_host_tests {
-    use super::sdk::{read_typed, status, write_typed};
+    use super::sdk::{read_bytes, read_typed, status, write_bytes, write_typed};
 
     #[test]
     fn native_operations_are_refused_without_a_host() {
         let read = read_typed("iso/self/interface").unwrap_err();
         let write = write_typed("iso/log/info", b"{}").unwrap_err();
-        for error in [read, write] {
+        let raw_read = read_bytes("iso/console/rx/16").unwrap_err();
+        let raw_write = write_bytes("iso/console/tx", b"\0\xff").unwrap_err();
+        for error in [read, write, raw_read, raw_write] {
             assert_eq!(error.status, status::PERMISSION_DENIED);
             assert!(error.message.contains("no Isotope host"), "{error}");
         }
@@ -540,6 +693,7 @@ mod no_host_tests {
 #[cfg(test)]
 mod codec_diagnostic_tests {
     use super::sdk::HostError;
+    #[cfg(feature = "codec-diagnostics")]
     #[test]
     fn updated_sdk_reads_optional_detail_and_old_text() {
         for kind in ["type_mismatch", "resource_limit", "unsupported_format"] {
@@ -556,6 +710,16 @@ mod codec_diagnostic_tests {
         }
         let error = HostError::from_diagnostic(-9, "old diagnostic".into());
         assert_eq!(error.message, "old diagnostic");
+        assert!(error.codec.is_none());
+    }
+
+    /// The lean SDK parses nothing: the envelope's text is the message.
+    #[cfg(not(feature = "codec-diagnostics"))]
+    #[test]
+    fn the_lean_sdk_keeps_the_envelope_as_text() {
+        let envelope = r#"{"codec":{"format":"application/json","kind":"syntax"},"message":"m","structfs_error":1}"#;
+        let error = HostError::from_diagnostic(-9, envelope.into());
+        assert_eq!(error.message, envelope);
         assert!(error.codec.is_none());
     }
 
@@ -577,14 +741,55 @@ mod codec_diagnostic_tests {
             ],
             [-1, -2, -3, -4, -5, -6, -7, -8, -9, -10]
         );
-        assert_eq!((OK, ABSENT), (0, 1));
+        assert_eq!((OK, ABSENT, NOT_BYTES, TAGGED), (0, 1, 2, 3));
+    }
+
+    /// A `read_bytes` answered 2 or 3 is the node's value, not a failure:
+    /// the SDK hands it over as `Encoded` or `Tagged`, and `decode` turns
+    /// each (and a byte string) into the Value the store holds.
+    #[test]
+    fn read_bytes_answers_map_to_raw_reads() {
+        use super::sdk::{raw_kind, status, RawRead};
+        let tagged = br#"["structfs-value",1,["map",[["bytes",["bytes","AP8="]]]]]"#;
+        let answers = [
+            (status::OK, RawRead::Bytes(vec![0, 255])),
+            (status::NOT_BYTES, RawRead::Encoded(b"30".to_vec())),
+            (status::TAGGED, RawRead::Tagged(tagged.to_vec())),
+        ];
+        for (code, expected) in answers {
+            let payload = match &expected {
+                RawRead::Bytes(b) | RawRead::Encoded(b) | RawRead::Tagged(b) => b.clone(),
+            };
+            assert_eq!(raw_kind(code).map(|kind| kind(payload)), Some(expected));
+        }
+        for code in [status::ABSENT, status::OTHER, status::NOT_FOUND, 4] {
+            assert!(raw_kind(code).is_none(), "{code}");
+        }
+        #[cfg(feature = "value-codecs")]
+        {
+            use structfs_serde_store::{CodecProfile, Value, ValueCodec};
+            let codec = ValueCodec::new(CodecProfile::Json);
+            let datagram = RawRead::Tagged(tagged.to_vec()).decode(&codec).unwrap();
+            assert_eq!(
+                datagram,
+                Value::Map([("bytes".to_string(), Value::Bytes(vec![0, 255]))].into())
+            );
+            assert_eq!(
+                RawRead::Encoded(b"30".to_vec()).decode(&codec).unwrap(),
+                Value::Integer(30)
+            );
+            assert_eq!(
+                RawRead::Bytes(vec![7]).decode(&codec).unwrap(),
+                Value::Bytes(vec![7])
+            );
+        }
     }
 
     /// The names are the runtime's error labels (`ErrorKind::label`).
     #[test]
     fn status_names_are_the_error_labels() {
         use super::sdk::status::*;
-        let names: Vec<&str> = (-11..=1).map(name).collect();
+        let names: Vec<&str> = (-11..=4).map(name).collect();
         assert_eq!(
             names,
             [
@@ -600,7 +805,10 @@ mod codec_diagnostic_tests {
                 "permission_denied",
                 "not_found",
                 "ok",
-                "absent"
+                "absent",
+                "not_bytes",
+                "tagged",
+                "unknown"
             ]
         );
     }

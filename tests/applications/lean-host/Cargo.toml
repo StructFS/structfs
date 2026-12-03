@@ -1,0 +1,19 @@
+[package]
+name = "featherweight-lean-host-check"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+# The lean runtime: no YAML, no host terminal, no parallel compilation. It
+# owns its executor (`RuntimeConfig::standalone`): no Tokio here.
+featherweight-runtime = { version = "0.6.0", path = "../../../featherweight/runtime", default-features = false }
+structfs-core-store = { version = "0.6.0", path = "../../../packages/core-store" }
+# Assembles the guest; already in the runtime's graph.
+wat = "1"
+
+[dev-dependencies]
+# The test's directory, removed however the test ends.
+tempfile = "3"

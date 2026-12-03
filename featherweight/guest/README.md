@@ -8,17 +8,70 @@ store served over the Isotope server protocol.
 The core-wasm binding is deliberately small — the entire ABI surface a
 guest touches is the `sdk` module:
 
-- two imports from the `structfs` module (`read` and `write` over
-  linear memory),
+- imports from the `structfs` module: `read` and `write` over linear
+  memory, and their byte-payload forms `read_bytes` and `write_bytes`,
 - one export the guest provides (`block_alloc`; `block_alloc(8)` must be
   8-aligned, and a bump allocator that rounds up to 8 suffices),
 - safe wrappers: `read_typed(path) -> Result<Option<Vec<u8>>, HostError>`
   and `write_typed(path, data) -> Result<String, HostError>` (the result
-  path, relative as the host returns it).
+  path, relative as the host returns it); `read_bytes(path) ->
+  Result<Option<RawRead>, HostError>` and `write_bytes(path, bytes) ->
+  Result<String, HostError>`.
 
-Payload bytes are in the serialization the guest's `manifest()`
-declares (plain JSON, tagged StructFS Value JSON v1, CBOR, or FlexBuffers on the
-reference runtime).
+`read_typed`/`write_typed` payload bytes are in the serialization the
+guest's `manifest()` declares (plain JSON, tagged StructFS Value JSON v1,
+CBOR, or FlexBuffers on the reference runtime).
+
+## Bytes without a codec, and the lean guest
+
+Console, entropy and network payloads are byte strings, which plain JSON
+cannot carry. `sdk::read_bytes` and `sdk::write_bytes` (spec 11, *Byte
+payloads*) move them as the bytes themselves, whatever the manifest
+declares:
+
+- `write_bytes("iso/console/tx", b"\0\xff")` writes a byte string;
+- `read_bytes("iso/console/rx/4096")` answers `Some(RawRead::Bytes(..))`
+  (empty at the console's EOF), `None` when absent, or — when the node
+  holds a value that is not a byte string — `Some(RawRead::Encoded(..))`,
+  that value in the declared serialization (status `NOT_BYTES`, 2), or
+  `Some(RawRead::Tagged(..))`, that value in Value JSON v1 where the
+  declared serialization cannot carry it (status `TAGGED`, 3: a UDP
+  datagram under plain JSON). The read happened once; don't read again
+  for it.
+
+A `read_typed` (or `read_value`) of a value the declared serialization
+cannot carry fails with the codec error (-9), and on a consuming path the
+value is lost: read UDP `recv` or the mailbox under plain JSON with
+`read_bytes`. `RawRead::decode`, and `read_bytes_value` with
+`value-codecs`, turn any `read_bytes` answer into the Value it holds.
+
+With default features off the SDK depends on nothing — no serde — so a
+block that moves bytes this way and spells its few structured writes as
+static JSON text (arming a watch, `iso/shutdown/complete`) carries no
+codec:
+
+```toml
+featherweight-guest = { version = "0.6", default-features = false }
+```
+
+The default feature, `codec-diagnostics`, only parses the host's codec
+diagnostic envelope into `HostError::codec` (serde, serde_json); without
+it the envelope's text is the message. `value-codecs` and `state` imply
+it.
+
+The `bytes_echo` example is such a block: it echoes the console byte for
+byte, declaring plain `application/json`. Its release build for
+`wasm32-unknown-unknown` (`cargo build -p featherweight-guest --example
+bytes_echo --target wasm32-unknown-unknown --release`), as of 0.6.0:
+
+| features | `bytes_echo.wasm` |
+| --- | --- |
+| `--no-default-features` (the lean SDK) | 30,850 bytes |
+| default (`codec-diagnostics`: serde, serde_json) | 127,303 bytes |
+
+For comparison the `kernel` example, on `value-codecs`, is 517,140 bytes.
+`featherweight`'s `tests/kernel.rs` builds the lean `bytes_echo` and runs
+it against a scripted terminal.
 
 Enable the optional `value-codecs` feature for `sdk::read_value` and
 `sdk::write_value`. Pass a `structfs_serde_store::ValueCodec` with the profile and
@@ -39,7 +92,8 @@ cargo build --target wasm32-unknown-unknown --release
 The resulting `.wasm` runs directly under
 [featherweight-runtime](https://crates.io/crates/featherweight-runtime),
 under the JavaScript browser host, or under any host implementing the
-binding's two imports.
+binding's imports (`read` and `write`, plus `read_bytes` and
+`write_bytes` where the guest uses them).
 
 A minimal block (the SDK exports `block_alloc`; your crate exports
 `manifest` and `run`):
@@ -111,7 +165,8 @@ readiness), in three modules:
 `sdk::status::name(code)` names a status as the runtime's error labels do
 (`permission_denied`, `overloaded`); `ValueError::host_status()` gives a
 failure's status. The codec must carry bytes: declare tagged Value JSON,
-CBOR or FlexBuffers, not plain JSON.
+CBOR or FlexBuffers, not plain JSON (or move the bytes with
+`sdk::read_bytes`/`sdk::write_bytes` instead of `stream`).
 
 The `kernel` example is the worked loop: a TCP line server, the console
 (raw on a terminal, with its own line discipline) and a timer on one wasm
@@ -145,7 +200,8 @@ using the legacy Null-as-absence envelope should migrate using Isotope 07's
 `present` field. The sample kv store retains its documented delete-on-null
 convention; the Value and ABI layers distinguish present Null from absence.
 
-`sdk::read_typed` and `sdk::write_typed` are the one byte-level API; they
+`sdk::read_typed` and `sdk::write_typed` (and the codec-free
+`sdk::read_bytes`/`sdk::write_bytes`) are the byte-level API; they
 preserve `HostError { status, message }`, and `sdk::status` names every spec 11
 status code, including `INVALID_ARGUMENT` (-10) for requests that are malformed
 independent of store state. Value/profile helpers use that typed host error.
@@ -155,7 +211,8 @@ diagnostic-only `structfs_read`/`structfs_write` wrappers: replace
 writes.)
 
 The Rust SDK's `HostError` includes optional codec diagnostics decoded from the
-versioned UTF-8 error envelope. Plain diagnostic text remains accepted. Codec
+versioned UTF-8 error envelope (with the default `codec-diagnostics`
+feature). Plain diagnostic text remains accepted. Codec
 resource limits use status -8; other codec failures use -9 with optional kind,
 operation and format detail. Guests that ignore the detail still receive a
 printable diagnostic message.

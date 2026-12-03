@@ -11,12 +11,17 @@ keywords = ["isotope", "wasm", "guest", "sdk", "store"]
 categories = ["wasm", "api-bindings"]
 
 [features]
-default = []
+default = ["codec-diagnostics"]
+# `HostError::codec`: the structured detail of a codec failure, parsed from
+# the host's JSON diagnostic envelope (serde and serde_json). Without it (the
+# lean guest: `default-features = false`) the SDK depends on nothing, and a
+# codec failure's message is the envelope's text.
+codec-diagnostics = ["dep:serde", "dep:serde_json"]
 # The wasm-kv reference block: exports `manifest` and `run`. Off by default so
 # a block built on the SDK can define its own entry points without duplicate
 # symbols; build the reference block with `--features reference-guest`.
-reference-guest = []
-value-codecs = ["dep:structfs-serde-store"]
+reference-guest = ["dep:serde_json"]
+value-codecs = ["codec-diagnostics", "dep:structfs-serde-store"]
 # The typed state client and the capability-profile schemas
 # (`profiles`, `sdk::profiles`), both from `structfs-state`.
 state = ["value-codecs", "dep:structfs-state"]
@@ -32,9 +37,13 @@ name = "kernel"
 crate-type = ["cdylib"]
 required-features = ["value-codecs"]
 
+[[example]]
+name = "bytes_echo"
+crate-type = ["cdylib"]
+
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
 structfs-serde-store = { workspace = true, optional = true }
 
 structfs-state = { workspace = true, default-features = false, optional = true }

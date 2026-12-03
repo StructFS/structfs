@@ -3,9 +3,21 @@
 A strict-TypeScript host for the core-wasm binding
 (`isotope/spec/11-core-wasm-binding.md`): the same guest binaries the
 native runtime executes with wasmtime run here, in a browser or in
-Node, with no runtime dependencies. Two imports, `block_alloc`
-delivery, the typed error taxonomy as status codes — the binding's
-host side, demonstrated portable.
+Node, with no runtime dependencies. Two imports (`read`, `write`) and
+their byte-payload forms (`read_bytes`, `write_bytes`: a byte string as
+its bytes, no codec; status 2 for a value that is not one, status 3 for
+one the declared serialization cannot carry, in Value JSON v1, where a
+plain `read` fails -9), `block_alloc` delivery, the typed error taxonomy
+as status codes,
+and the native guest-contract traps (the 64 MiB transfer cap, ranges
+outside memory, the path checked before the data) — the binding's host
+side, demonstrated portable. The bytes probe
+(`test/fixtures/bytes-probe.wat`, a plain-JSON guest moving console bytes
+through the byte imports) and the UDP probe (`udp-probe.wat`: a datagram
+lost to a plain `read`'s -9, another answered to `read_bytes` with status
+3) record here byte-identically to the native
+`bytes-rust-recorded.jsonl` and `udp-rust-recorded.jsonl`, and both hosts'
+recordings replay on both; `contract-probe.wat` pins the traps.
 
 Transcripts (`isotope/spec/12-determinism.md`) are supported in the
 same wire format the native runtime writes: a run recorded by `fw
@@ -150,12 +162,12 @@ into a fresh directory and runs `tests/browser-host-consumer` against it (see
 | File | What |
 |------|------|
 | `index.ts` | The package's public entry point: the supported API, re-exported from the modules below |
-| `structfs-host.ts` | The binding host: `instantiate(wasmBytes, store, {memoryCeiling})` → `{manifest, run}`; `manifest()` admits the guest's declared `memory.max` against the ceiling (4 GiB by default) and its initial memory, a typed `resource_limit` otherwise (spec 11; a browser cannot cap growth, so this is admission only); a `block_alloc` answering 0 traps the call (`GuestContractError`); validates guest paths (status -7) before any store sees them, as the native binding does; `canonicalText` (the canonical JSON rendering); malformed write payloads become `codec` failures delivered as the native diagnostic envelope |
+| `structfs-host.ts` | The binding host: `instantiate(wasmBytes, store, {memoryCeiling})` → `{manifest, run}`; the `structfs` imports `read`, `write`, `read_bytes` and `write_bytes` (spec 11, *Byte payloads*); `manifest()` admits the guest's declared `memory.max` against the ceiling (4 GiB by default) and its initial memory, a typed `resource_limit` otherwise (spec 11; a browser cannot cap growth, so this is admission only); a `block_alloc` answering 0 traps the call (`GuestContractError`); validates guest paths (status -7) before any store sees them, as the native binding does; `canonicalText` (the canonical JSON rendering); malformed write payloads become `codec` failures delivered as the native diagnostic envelope |
 | `errors.ts` | The typed error taxonomy (status, wire type, transcript label per kind), pinned to the native runtime's table by `test/fixtures/error-kinds.json` |
 | `hash.ts` | FNV-1a 64 and splitmix64 — the digest and entropy primitives both hosts share |
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. A section it does not serve (`iso/net/...`), or a path off a fixed-shape section's `meta` templates (`iso/console/stderr`), is refused at routing (`no_route`; `proc`, never granted here, `permission_denied`) for reads, writes and watches; an open section (`env`, `timers`, `watches`) answers absent for a name it does not hold; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |
 | `determinism.ts` | Seeded time and entropy (spec 12), bit-identical to the native runtime — the committed seeded fixture holds both hosts to one derivation |
-| `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (plain spec 12 lines, or `fw --record`'s tagged lines); class records, repeat lines, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
+| `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (spec 12 interchange lines — plain, a line holding a byte string tagged so its bytes replay as bytes — or `fw --record`'s tagged lines); class records, repeat lines, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
 | `turns.ts` | Turn-driven Blocks (spec 16): the manifest's `turn` (one unit, or several with `turn.units`, their counters and `turn_limit` checked against the exports) and `replay_key`, turn targets (`TurnBudget`: a budget and limits), wake sets, the turn state `iso/turn` serves, and `driveTurns`, the native driving loop |
 | `stamp.ts` | A Block's stamp (an integer, or a map of every declared unit's counter) and repeat lines' stamp progressions, as natively |
 | `breakpoint.ts` | A Block's breakpoints (spec 16, *Breakpoints*; the native `breakpoint.rs`): pending, in force, hit and missed, trims, captures |
@@ -261,8 +273,9 @@ into a fresh directory and runs `tests/browser-host-consumer` against it (see
   `DuplicateKey` (a repeated object key, which `JSON.parse` would accept),
   `InvalidUnicode` (a lone surrogate), `OutOfRange` — never the JS
   parser's own position text.
-- `iso/random/bytes/{n}` answers a `Uint8Array` (a byte string: plain-JSON
-  guests get a codec `unsupported_value`, as natively); `n` past 1 MiB is
+- `iso/random/bytes/{n}` answers a `Uint8Array` (a byte string: a
+  plain-JSON guest's `read` gets a codec `unsupported_value`, and its
+  `read_bytes` the bytes, as natively); `n` past 1 MiB is
   `resource_limit`. `iso/time/after/{ms}` past 9223372036854 ms is
   `invalid_argument`; the virtual clock saturates at i64::MAX ns.
 - Numbers keep their kind: a payload's `1.0` decodes to a `JsonFloat`
@@ -431,10 +444,16 @@ overridden by the network's `limits` and then each grant's (fields of
   and it is not the retryable `overloaded`. Answers carry sequence
   numbers, so nothing stale is read. Only a closed channel makes every
   later operation unavailable.
-- **Bytes need a byte-capable codec**: `rx` answers Bytes, which plain
-  JSON cannot carry (a codec `unsupported_value`, as natively); a
-  networked guest declares `application/vnd.structfs.value+json;version=1`
-  (`value-json.ts`), as `net-probe.wat` does.
+- **Bytes need a byte-capable codec, or the byte imports**: `rx` answers
+  Bytes, which plain JSON cannot carry: a plain-JSON `read` fails with a
+  codec `unsupported_value`, as natively, and a consumed value is lost. A
+  networked guest moves TCP payloads with `read_bytes`/`write_bytes`
+  (spec 11, *Byte payloads*); UDP's `recv` (a `{from, bytes}` map)
+  reaches a plain-JSON guest's `read_bytes` with status 3, and `send`
+  takes a string `bytes`. A guest sending datagrams
+  that are not UTF-8 declares
+  `application/vnd.structfs.value+json;version=1` (`value-json.ts`), as
+  `net-probe.wat` does.
 - Not here: a host edge or outbound connections to the page, and UDP to
   the page.
 
@@ -450,7 +469,8 @@ port and must reproduce them byte for byte. `net-probe.wat`, a networked
 guest, is recorded natively under `fw`'s own grant
 (`net-rust-recorded.jsonl`, tagged lines) and replayed here — and recorded
 here in the same format byte-identically — while this host's recording
-(`net-js-recorded.jsonl`) replays natively; both hosts seek either
+(`net-js-recorded.jsonl`, the interchange form: its `rx` answers are
+tagged lines) replays natively; both hosts seek either
 recording past its `tcp/listen` (and past its connect) and must exit the
 same way.
 

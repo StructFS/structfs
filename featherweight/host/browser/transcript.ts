@@ -460,9 +460,10 @@ class RunEncoder {
 }
 
 /**
- * How recorded lines are written: plain spec 12 interchange lines (the
- * committed fixtures' form) or tagged Value JSON lines (`fw --record`'s
- * own form, lossless for byte strings).
+ * How recorded lines are written: spec 12 interchange lines (the
+ * committed fixtures' form: plain JSON, except that a line holding a byte
+ * string is tagged, so the bytes replay as bytes) or tagged Value JSON
+ * lines throughout (`fw --record`'s own form).
  */
 export type LineFormat = "spec12" | "value-json";
 
@@ -541,11 +542,26 @@ export function digestOf(value: StoreValue): string | undefined {
  * `wrote`), the failed error's, and those of any map inside a found
  * value — with RawJson spliced verbatim. A recording made here is
  * byte-identical to one the native host makes of the same answers.
+ *
+ * In `spec12` form a line holding a byte string anywhere is written as a
+ * tagged Value JSON line all the same: plain JSON would render the bytes
+ * as an array of numbers, which a replay would read back as an array
+ * (spec 12, *The Interop Format*). Every other line stays plain.
  */
 export function toJsonl(entries: readonly TranscriptLine[], format: LineFormat = "spec12"): string {
   return entries
-    .map((entry) => (format === "value-json" ? encodeValueJson(entry) : canonicalText(entry)))
+    .map((entry) =>
+      format === "value-json" || holdsBytes(entry) ? encodeValueJson(entry) : canonicalText(entry),
+    )
     .join("\n");
+}
+
+/** Whether a byte string appears anywhere in `value`. */
+export function holdsBytes(value: unknown): boolean {
+  if (value instanceof Uint8Array) return true;
+  if (value === null || typeof value !== "object") return false;
+  if (value instanceof RawJson || value instanceof JsonFloat) return false;
+  return Object.values(value as Record<string, unknown>).some(holdsBytes);
 }
 
 /**
