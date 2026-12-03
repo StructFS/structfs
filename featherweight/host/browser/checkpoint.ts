@@ -28,6 +28,8 @@ import {
 import { RawJson, status, StoreError, type StoreValue } from "./structfs-host.ts";
 import { decodeValueJson, encodeValueJson } from "./value-json.ts";
 import type { ExportedGlobal } from "./wasm-module.ts";
+import { stampFrom, type Stamp } from "./stamp.ts";
+import { budgetFrom, type TurnBudget } from "./turns.ts";
 
 // === Guest-chosen values ===
 
@@ -491,9 +493,15 @@ export interface BlockPlan {
   wake?: StoreValue;
   /// The fixed instants of the wake set's time wakes.
   wakeAfter?: (bigint | undefined)[];
-  /// The rest of a split turn's budget.
-  remainder?: bigint;
-  stamp?: bigint;
+  /// The rest of a split turn (or of one a breakpoint trimmed): its budget
+  /// and limits.
+  remainder?: TurnBudget;
+  /// An integer (one unit), or a map of every declared unit's counter.
+  stamp?: Stamp;
+  /// The unit names in index order, for a Block that declares several.
+  units?: string[];
+  /// Its breakpoints as captured (`{set, next, hit?}`), when it has any.
+  breakpoints?: unknown;
   turns: number;
   cursor?: number;
   effects: string[];
@@ -558,10 +566,13 @@ export function blockPlan(key: string, entry: unknown): BlockPlan | undefined {
   if (wake !== undefined && wake !== null) plan.wake = guestIn(wake);
   const after = entry["wake_after"];
   if (Array.isArray(after)) plan.wakeAfter = after.map((at) => integerOf(at));
-  const remainder = unsignedOf(entry["remainder"]);
+  const remainder = entry["remainder"] === undefined ? undefined : budgetFrom(entry["remainder"]);
   if (remainder !== undefined) plan.remainder = remainder;
-  const stamp = unsignedOf(entry["stamp"]);
+  const stamp = entry["stamp"] === undefined ? undefined : stampFrom(entry["stamp"]);
   if (stamp !== undefined) plan.stamp = stamp;
+  const units = entry["units"];
+  if (Array.isArray(units) && units.every((unit) => typeof unit === "string")) plan.units = units as string[];
+  if (entry["breakpoints"] !== undefined) plan.breakpoints = entry["breakpoints"];
   const cursor = entry["cursor"];
   if (isMap(cursor)) {
     const operations = unsignedOf(cursor["operations"]);

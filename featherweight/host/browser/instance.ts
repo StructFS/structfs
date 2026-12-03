@@ -63,13 +63,23 @@ import {
   ReplayKeyMismatch,
   RUNNING,
   STOPPED,
+  budgetOf,
+  budgetValue,
+  resolveUnit,
+  sameUnits,
+  stampReader,
   TurnDriver,
   turnDeclaration,
   Turns,
+  unitDeclaration,
+  UnitsMismatch,
   woke,
+  type TurnBudget,
+  type TurnGuest,
   type TurnSpec,
 } from "./turns.ts";
-import { PIN_GLOBAL, type ModuleShape } from "./wasm-module.ts";
+import { stampValue, type Stamp } from "./stamp.ts";
+import { moduleExports, PIN_GLOBAL, type ModuleShape } from "./wasm-module.ts";
 
 /// A Block's turn status, as `<inst>/blocks/<b>/turn` reads it.
 export type BlockStatus = "created" | "running" | "idle" | "stopped" | "finished";
@@ -306,7 +316,9 @@ export class Instance {
 
   /// The Block's turn status and counters.
   status: BlockStatus = "created";
-  private stamp: bigint | undefined;
+  private stamp: Stamp | undefined;
+  /// The Block's stamp now, read from its counters.
+  private readonly readStamp: () => Stamp | undefined;
   /// The instance's state as its handle reads it, and its exit code.
   state: "created" | "running" | "stopped" | "failed" = "created";
   code = 0;
@@ -382,7 +394,9 @@ export class Instance {
     turns: Turns,
     netWatches: Map<number, AbortController>,
     observations: Observations,
+    stamp: () => Stamp | undefined,
   ) {
+    this.readStamp = stamp;
     this.id = options.id;
     this.restoredHeld = options.held === true;
     this.netWatches = netWatches;
@@ -420,8 +434,10 @@ export class Instance {
     this.ended = new Promise((resolve) => {
       this.ending = resolve;
     });
+    const turnGuest: TurnGuest = { turn: (budget) => guest.turn(budget), stamp };
+    if (guest.turnLimit !== undefined) turnGuest.turnLimit = (unit, n) => guest.turnLimit?.(unit, n);
     const drive: ConstructorParameters<typeof TurnDriver>[0] = {
-      guest,
+      guest: turnGuest,
       spec,
       turns,
       recording: built.recording,
@@ -431,6 +447,8 @@ export class Instance {
       },
       idleReturned: () => built.iso.fixWake(),
       cancelled: () => this.immediate,
+      clock: () => built.sources?.peekMonotonicNs(),
+      advanceClockTo: (at) => built.sources?.advanceMonotonicTo(at),
     };
     const session = options.session;
     if (session !== undefined) drive.witness = (event) => session({ block: options.key, ...event });
@@ -447,18 +465,25 @@ export class Instance {
     };
     const guest = await instantiate(options.module, forward);
     const manifest = guest.manifest();
-    const spec = turnDeclaration(manifest, guest.exportsTurn);
+    const declared: { text?: string; exports: ReturnType<typeof moduleExports> } = {
+      exports: moduleExports(options.artifact),
+    };
+    const text = guest.manifestText();
+    if (text !== undefined) declared.text = text;
+    const spec = turnDeclaration(manifest, guest.exportsTurn, declared);
     if (spec === undefined) {
       throw conflict(
         `block '${options.key}' is run-driven: this host's instances are turn-driven (a run-driven Block holds the thread)`,
       );
     }
-    // A restore runs exactly the captured code's replay key (spec 16,
-    // *Restoring*, 1), before anything runs.
+    // A restore runs exactly the captured code's replay key and unit
+    // declaration (spec 16, *Restoring*, 1), before anything runs.
     const restore = options.restore;
     if (restore !== undefined) {
-      const declared = manifestReplayKey(manifest);
-      if (restore.replayKey !== declared) throw new ReplayKeyMismatch(restore.replayKey, declared);
+      const key = manifestReplayKey(manifest);
+      if (restore.replayKey !== key) throw new ReplayKeyMismatch(restore.replayKey, key);
+      const units = unitDeclaration(spec);
+      if (!sameUnits(restore.plan.units, units)) throw new UnitsMismatch(restore.plan.units, units);
     }
     const turns = new Turns(spec.unit);
     let instance: Instance | undefined;
@@ -507,12 +532,13 @@ export class Instance {
       });
     }
     const observations = new Observations();
+    const stamp = stampReader(spec, guest);
     const config: Parameters<typeof createBlockStore>[0] = {
       block: options.key,
       args: options.args ?? [],
       env: options.env ?? {},
       turns,
-      stamp: () => guest.stamp(),
+      stamp,
       mounts,
       observations,
     };
@@ -534,8 +560,8 @@ export class Instance {
     config.onResponse = (id, value) => instance?.answered(id, value);
     const built = createBlockStore(config);
     target = built.store;
-    checkReplayKey(manifest, built);
-    const made = new Instance(options, guest, built, spec, turns, netWatches, observations);
+    checkReplayKey(manifest, built, spec);
+    const made = new Instance(options, guest, built, spec, turns, netWatches, observations, stamp);
     instance = made;
     // A restore that fails here started nothing; its caller releases the
     // network view it made.
@@ -607,7 +633,7 @@ export class Instance {
         break;
       default: {
         this.status = "running";
-        const state: { kind: "running"; remainder?: bigint; restored: true } = { kind: "running", restored: true };
+        const state: { kind: "running"; remainder?: TurnBudget; restored: true } = { kind: "running", restored: true };
         if (plan.remainder !== undefined) state.remainder = plan.remainder;
         this.driver.state = state;
       }
@@ -806,7 +832,7 @@ export class Instance {
   }
 
   /// One turn (an ordinary one, or a step's), its result applied.
-  private runTurn(step: bigint | undefined): number {
+  private runTurn(step: TurnBudget | undefined): number {
     // The Block runs: an in-place observation's base no longer describes
     // it, and the next boundary serves a batch of its own.
     this.tracker.dropBase();
@@ -817,7 +843,7 @@ export class Instance {
     } finally {
       this.applyDeferred();
     }
-    this.stamp = this.guest.stamp();
+    this.stamp = this.readStamp();
     switch (result) {
       case RUNNING:
         this.status = "running";
@@ -1038,7 +1064,14 @@ export class Instance {
       checkpointable: this.shape.reason === undefined,
     };
     if (this.shape.reason !== undefined) value["reason"] = this.shape.reason;
-    if (this.stamp !== undefined) value["stamp"] = exactInteger(this.stamp);
+    // Several units: their names in index order, and a stamp map.
+    const units = unitDeclaration(this.spec);
+    if (units !== undefined) value["units"] = units;
+    if (this.stamp !== undefined) value["stamp"] = stampValue(this.stamp);
+    // Under seeded sources, the `time` counter: the Block's virtual
+    // `iso/time/monotonic`, peeked (spec 16).
+    const time = this.built.sources?.peekMonotonicNs();
+    if (time !== undefined) value["time"] = exactInteger(time);
     if (this.turns.wake !== undefined) value["wake"] = this.turns.wake.value;
     if (this.stepPending) value["step"] = "pending";
     else if (this.stepFailed !== undefined) value["step"] = { failed: this.stepFailed };
@@ -1055,10 +1088,14 @@ export class Instance {
     this.signal();
   }
 
-  /// `write <inst>/blocks/<b>/step {"budget": n}`: one ordinary turn with
-  /// `budget`, under a hold of its own; answers when that turn returns (at
-  /// once, `turn.step` reading `pending`, from inside the instance).
-  step(budget: bigint): Promise<void> {
+  /// `write <inst>/blocks/<b>/step {"budget": n, "unit"?: u}`: one
+  /// ordinary turn of `n` units of the primary unit — or of the declared
+  /// unit `u`, `turn_limit(u, n)` then `turn(i64::MAX)` — under a hold of
+  /// its own; answers when that turn returns (at once, `turn.step` reading
+  /// `pending`, from inside the instance). A unit the Block does not
+  /// declare, and `time` (never a budget), are `invalid_argument`.
+  step(request: { budget: bigint; unit?: string }): Promise<void> {
+    const budget = budgetOf(resolveUnit(this.spec, request.unit, false), request.budget);
     this.holdable();
     this.steppable();
     if (this.inside()) {
@@ -1096,7 +1133,7 @@ export class Instance {
   /// A step's turn: one that traps fails the Block (`TurnFailed`, which
   /// the drive loop turns into the instance's failure), whereas a step
   /// refused before its turn only fails the step.
-  private stepTurn(budget: bigint): void {
+  private stepTurn(budget: TurnBudget): void {
     try {
       this.runTurn(budget);
     } catch (error) {
@@ -1474,14 +1511,14 @@ export class Instance {
           : { [this.network.prefix]: guestOut({ profile: NETWORK_PROFILE, state: this.network.view.export() }) },
       effects: this.built.namespace.effects(this.built.lens),
     };
-    if (this.stamp !== undefined) part["stamp"] = exactInteger(this.stamp);
+    if (this.stamp !== undefined) part["stamp"] = stampValue(this.stamp);
     const wake = this.turns.wake;
     if (wake !== undefined) part["wake"] = guestOut(wake.value);
     if (this.turns.afters !== undefined) {
       part["wake_after"] = this.turns.afters.map((at) => (at === undefined ? null : exactInteger(at)));
     }
     const state = this.driver.state;
-    if (state.kind === "running" && state.remainder !== undefined) part["remainder"] = exactInteger(state.remainder);
+    if (state.kind === "running" && state.remainder !== undefined) part["remainder"] = budgetValue(state.remainder);
     const recording = this.built.recording;
     if (recording !== undefined) part["cursor"] = { operations: recording.operations };
     return part;
@@ -1492,6 +1529,8 @@ export class Instance {
   entryFields(artifact: string): Record<string, unknown> {
     const fields: Record<string, unknown> = { artifact: itemLink("blobs", artifact), unit: this.spec.unit };
     if (this.replayKey !== undefined) fields["replay_key"] = this.replayKey;
+    const units = unitDeclaration(this.spec);
+    if (units !== undefined) fields["units"] = units;
     return fields;
   }
 

@@ -376,6 +376,9 @@ export interface GuestManifest {
 
 export interface Guest {
   manifest(): GuestManifest;
+  /// The manifest's JSON text, as the last `manifest()` read it (spec 16:
+  /// a repeated unit name is found in the text, not the parsed value).
+  manifestText(): string | undefined;
   run(): number;
   exports: GuestExports;
   /// Whether the module exports `turn` (spec 16): it is then driven in
@@ -383,6 +386,9 @@ export interface Guest {
   exportsTurn: boolean;
   /// Call `turn(budget)`: its result.
   turn(budget: bigint): number;
+  /// Call `turn_limit(unit, budget)` (spec 16, *The export*), when the
+  /// module exports it.
+  turnLimit?(unit: number, budget: bigint): void;
   /// The `turn_stamp` global now (spec 16, *The stamp*), when the module
   /// exports it: what stamps each transcript entry and turned line.
   stamp(): bigint | undefined;
@@ -641,11 +647,13 @@ export async function instantiate(
     const view = new DataView(exports.memory.buffer);
     const ptr = view.getUint32(retPtr, true);
     const len = view.getUint32(retPtr + 4, true);
-    const parsed = JSON.parse(decoder.decode(guestBytes(ptr, len))) as GuestManifest;
+    manifestSource = decoder.decode(guestBytes(ptr, len));
+    const parsed = JSON.parse(manifestSource) as GuestManifest;
     admitDeclaredMemory(parsed, memoryCeiling, initialBytes);
     tagged = parsed.serialization === VALUE_JSON;
     return parsed;
   };
+  let manifestSource: string | undefined;
 
   /// The block's main; returns the guest's exit code.
   const run = (): number => exports.run();
@@ -655,6 +663,13 @@ export async function instantiate(
     if (exports.turn === undefined) throw new Error("the module does not export `turn`");
     return exports.turn(BigInt.asIntN(64, budget));
   };
+  const limit = (exports as unknown as Record<string, unknown>)["turn_limit"];
+  const turnLimit =
+    typeof limit === "function"
+      ? (unit: number, budget: bigint): void => {
+          (limit as (unit: number, budget: bigint) => void)(unit, BigInt.asIntN(64, budget));
+        }
+      : undefined;
   // A stamp is the guest's i64 global; a negative one is no stamp, as
   // natively.
   const stampGlobal = exports.turn_stamp;
@@ -663,8 +678,9 @@ export async function instantiate(
     return typeof value === "bigint" && value >= 0n ? value : undefined;
   };
 
-  return {
+  const guest: Guest = {
     manifest,
+    manifestText: () => manifestSource,
     run,
     exports,
     exportsTurn,
@@ -675,4 +691,6 @@ export async function instantiate(
     beginObserving,
     endObserving,
   };
+  if (turnLimit !== undefined) guest.turnLimit = turnLimit;
+  return guest;
 }

@@ -132,7 +132,8 @@ export const blockName = (key: string): string => encodeComponent(key);
 
 /// What `step` reads as (a write-only path reads as its schema), and what
 /// it takes.
-const STEP_ACCEPTS = '{"budget": n}: one ordinary turn of n units (a positive integer)';
+const STEP_ACCEPTS =
+  '{"budget": n, "unit"?: u}: one ordinary turn of n units (a positive integer) of the primary unit, or of the declared unit u';
 
 /// One parsed definition: its one Block, its wiring, and the resolved form
 /// a checkpoint holds.
@@ -273,12 +274,16 @@ function mounts(value: StoreValue): string[] {
 }
 
 /// `{"budget": n}`, n a positive integer.
-function stepBudget(value: StoreValue): bigint {
-  const budget = isMap(value) && Object.keys(value).length === 1 ? value["budget"] : undefined;
-  const n = unsignedOf(budget);
+function stepBudget(value: StoreValue): { budget: bigint; unit?: string } {
+  const malformed = (): StoreError => invalid(`step takes ${STEP_ACCEPTS}; got ${canonicalText(value)}`);
+  if (!isMap(value) || Object.keys(value).some((key) => key !== "budget" && key !== "unit")) throw malformed();
+  const n = unsignedOf(value["budget"]);
   // Up to i64::MAX, as natively: a turn's budget is an i64.
-  if (n === undefined || n <= 0n || n > I64_MAX) throw invalid(`step takes ${STEP_ACCEPTS}; got ${canonicalText(value)}`);
-  return n;
+  if (n === undefined || n <= 0n || n > I64_MAX) throw malformed();
+  const unit = value["unit"];
+  if (unit === undefined) return { budget: n };
+  if (typeof unit !== "string") throw malformed();
+  return { budget: n, unit };
 }
 
 /// `{"resume": true}` (or Null: deleting the stop hold).

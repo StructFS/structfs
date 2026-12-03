@@ -15,6 +15,7 @@ import { createClaim } from "./net-client.ts";
 import { BrowserNetwork, NetServer, type NetRequest, type NetworkGrant } from "./net-grant.ts";
 import type { RemoteNetwork } from "./net-worker.ts";
 import type { LineFormat } from "./transcript.ts";
+import type { SeekStamp } from "./block-store.ts";
 import type { SessionLog } from "./session.ts";
 import { status, StoreError } from "./structfs-host.ts";
 import type { WorkerInit, WorkerMessage } from "./worker.ts";
@@ -56,7 +57,7 @@ export interface WorkerHostOptions {
   /// With `replay`, instead of `seek`: a seek to a unit (spec 16) — a
   /// turn-driven guest replays turn by turn to the first boundary at
   /// `stamp`, then hands off; with `pause`, held there until `shutdown`.
-  seekStamp?: { stamp: bigint; pause?: boolean };
+  seekStamp?: SeekStamp;
   /// Session forensics (spec 12): every boundary operation the guest
   /// makes is witnessed into this log under `block`. Share one log
   /// across several hosts and the main thread's arrival order is the

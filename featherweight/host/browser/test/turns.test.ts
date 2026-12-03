@@ -36,8 +36,10 @@ import {
   turnDeclaration,
   Turns,
   type TurnGuest,
+  type TurnSpec,
 } from "../turns.ts";
 import { WorkerHost } from "../worker-host.ts";
+import type { Stamp } from "../stamp.ts";
 import { ByteRing, createRing } from "../byte-ring.ts";
 import { BrowserNetwork, GrantedView, NetServer } from "../net-grant.ts";
 import { WOULD_WAIT, type TriedRead } from "../net-store.ts";
@@ -45,6 +47,14 @@ import { decodeValueJsonBytes } from "../value-json.ts";
 
 const fixture = (name: string): Promise<Buffer> => readFile(new URL(`./fixtures/${name}`, import.meta.url));
 const counter = (): Promise<Buffer> => fixture("turn-counter.wasm");
+
+/// A legacy one-unit declaration (`{"unit": u, "quantum": q}`).
+const legacySpec = (unit: string, quantum: bigint): TurnSpec => ({
+  unit,
+  quantum,
+  units: [{ name: unit, counter: "turn_stamp" }],
+  legacy: true,
+});
 
 /// The cross-host run: seed 7, block `cross-host/counter`, counting to
 /// 12000 (two idle phases, woken by their deadlines in virtual time).
@@ -154,7 +164,7 @@ test("turn declarations must match the exports", () => {
       JSON.stringify(manifest),
     );
   }
-  assert.deepEqual(turnDeclaration({ turn: { unit: "ticks" } }, true), { unit: "ticks", quantum: 1_000_000n });
+  assert.deepEqual(turnDeclaration({ turn: { unit: "ticks" } }, true), legacySpec("ticks", 1_000_000n));
   assert.equal(manifestTurn({ turn: { unit: "ticks", quantum: 1000 } })?.quantum, 1000n);
   assert.equal(turnDeclaration({}, false), undefined);
 });
@@ -347,12 +357,12 @@ const WOKEN = { deadline: true, mailbox: false, reason: "wake", shutdown: false,
 
 /// Drive an idler, recorded: the recording.
 function recordIdler(turns: number, trap: boolean): { recording: RecordingStore; error?: unknown } {
-  let stamp: () => bigint | undefined = () => undefined;
+  let stamp: () => Stamp | undefined = () => undefined;
   const recording = new RecordingStore(new Plain(), { stamp: () => stamp() });
   const guest = idler(() => recording, turns, trap);
   stamp = guest.stamp;
   try {
-    driveTurns({ guest, spec: { unit: "ticks", quantum: 7n }, turns: new Turns("ticks"), recording, idleWait: () => WOKEN });
+    driveTurns({ guest, spec: legacySpec("ticks", 7n), turns: new Turns("ticks"), recording, idleWait: () => WOKEN });
     return { recording };
   } catch (error) {
     return { recording, error };
@@ -361,12 +371,12 @@ function recordIdler(turns: number, trap: boolean): { recording: RecordingStore;
 
 /// Replay an idler's recording: the error it ends with, if any.
 function replayIdler(lines: readonly TranscriptLine[], turns: number, trap: boolean): unknown {
-  let stamp: () => bigint | undefined = () => undefined;
+  let stamp: () => Stamp | undefined = () => undefined;
   const replaying = new ReplayingStore(lines, { stamp: () => stamp() });
   const guest = idler(() => replaying, turns, trap);
   stamp = guest.stamp;
   try {
-    driveTurns({ guest, spec: { unit: "ticks", quantum: 7n }, turns: new Turns("ticks"), replaying, idleWait: () => assert.fail("a replay evaluates no wake") });
+    driveTurns({ guest, spec: legacySpec("ticks", 7n), turns: new Turns("ticks"), replaying, idleWait: () => assert.fail("a replay evaluates no wake") });
   } catch (error) {
     return error;
   }
@@ -538,9 +548,9 @@ test("13. a seek to a unit lands exactly", async () => {
       },
       {
         drive: {
-          meter: (count, at) => {
+          meter: (count, counters) => {
             counted = count;
-            last = at;
+            last = counters.find((counter) => counter.name === "stamp")?.value;
           },
           release: () => {
             held ??= [last ?? 0n, counted];
@@ -562,7 +572,7 @@ test("13. a seek to a unit lands exactly", async () => {
   const ran = await prepareBlock(
     await counter(),
     { replay: native, args: ARGS, determinism: DETERMINISM, seekStamp: { stamp: 5001n } },
-    { drive: { meter: (_, at) => (last = at) } },
+    { drive: { meter: (_, counters) => (last = counters.find((counter) => counter.name === "stamp")?.value) } },
   );
   assert.equal(ran.run(), 0);
   assert.equal(last, 12000n);
@@ -957,7 +967,7 @@ test("a resident stopped block shut down ends at its gate", async (t) => {
 
 /// A guest that ticks one unit at a time and reads `iso/self/id` at every
 /// 5th tick, before its turn returns at that tick; it finishes at 20.
-/// `broken`: a short turn (budget under 10) skips the read due at its end.
+/// `broken`: a short turn (budget under 10) skips every read it is due.
 function ticker(store: () => HostStore, broken: boolean): TurnGuest {
   let stamp = 0n;
   return {
@@ -966,7 +976,7 @@ function ticker(store: () => HostStore, broken: boolean): TurnGuest {
       const end = stamp + budget;
       while (stamp < end) {
         stamp += 1n;
-        const skip = broken && budget < 10n && stamp === end;
+        const skip = broken && budget < 10n;
         if (stamp % 5n === 0n && !skip) store().read("iso/self/id");
         if (stamp >= 20n) return 2;
       }
@@ -975,33 +985,40 @@ function ticker(store: () => HostStore, broken: boolean): TurnGuest {
   };
 }
 
-/// Seek a ticker's recording to stamp 5 (the first turn, of 10, split).
-function seekTicker(broken: boolean): unknown {
-  let stamp: () => bigint | undefined = () => undefined;
+/// Seek a ticker's recording to stamp `at` (inside the first turn, of 10,
+/// split there).
+function seekTicker(broken: boolean, at: bigint): unknown {
+  let stamp: () => Stamp | undefined = () => undefined;
   const recording = new RecordingStore(new Plain(), { stamp: () => stamp() });
   const recorded = ticker(() => recording, false);
   stamp = recorded.stamp;
-  driveTurns({ guest: recorded, spec: { unit: "t", quantum: 10n }, turns: new Turns("t"), recording, idleWait: () => WOKEN });
+  driveTurns({ guest: recorded, spec: legacySpec("t", 10n), turns: new Turns("t"), recording, idleWait: () => WOKEN });
   const replaying = new ReplayingStore(recording.entries, {
     live: new Plain(),
-    unit: { stamp: 5n },
+    unit: { at },
     stamp: () => stamp(),
   });
   const sought = ticker(() => replaying, broken);
   stamp = sought.stamp;
   try {
-    driveTurns({ guest: sought, spec: { unit: "t", quantum: 10n }, turns: new Turns("t"), replaying, idleWait: () => WOKEN });
+    driveTurns({ guest: sought, spec: legacySpec("t", 10n), turns: new Turns("t"), replaying, idleWait: () => WOKEN });
   } catch (error) {
     return error;
   }
   return undefined;
 }
 
-test("a split turn that skips a recorded operation diverges", () => {
-  assert.equal(seekTicker(false), undefined);
-  const error = seekTicker(true);
+test("43. a split turn that skips an operation stamped below its landing diverges", () => {
+  assert.equal(seekTicker(false, 5n), undefined);
+  assert.equal(seekTicker(false, 6n), undefined);
+  // The read stamped exactly at the landing (5) may fall on either side
+  // of it: the split checks `< N` (spec 16, *What is not checked*).
+  assert.equal(seekTicker(true, 5n), undefined);
+  // One stamped below it (5, split at 6) is an operation the short turn
+  // skipped.
+  const error = seekTicker(true, 6n);
   assert.ok(error instanceof StoreError, String(error));
-  assert.match(error.message, /the turn split at stamp 5 returned without read iso\/self\/id.*broke split invariance/);
+  assert.match(error.message, /the turn split at stamp 6 returned without read iso\/self\/id.*broke split invariance/);
 });
 
 // === Repeat lines and stamp progressions ===

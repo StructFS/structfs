@@ -512,6 +512,105 @@ function readShape(bytes: Uint8Array): ModuleShape {
   return { globals: exported };
 }
 
+// === Exports, by kind and type (spec 16, *The manifest*, *Validation*) ===
+
+/// One export of a module, as a load check needs it: a function's
+/// signature, a global's type and mutability, or another kind.
+export type ExportShape =
+  | { kind: "func"; params: GlobalType[]; results: GlobalType[] }
+  | { kind: "global"; type: GlobalType; mutable: boolean }
+  | { kind: "other" };
+
+/// Every export of `bytes`, by name: what the native loader reflects
+/// (wasmtime's `Module::get_export`), read from the binary because a
+/// browser cannot reflect a function's signature or a global's type. A
+/// module that does not parse answers what was read before the fault.
+export function moduleExports(bytes: Uint8Array): Map<string, ExportShape> {
+  const exports = new Map<string, ExportShape>();
+  const types: { params: GlobalType[]; results: GlobalType[] }[] = [];
+  // Every function's and global's type, by index (imports first).
+  const funcs: number[] = [];
+  const globals: { type: GlobalType; mutable: boolean }[] = [];
+  const reader = new Reader(bytes);
+  try {
+    reader.skip(8);
+    while (!reader.done()) {
+      const id = reader.byte();
+      const size = reader.u32();
+      const end = reader.at + size;
+      switch (id) {
+        case 1: {
+          const count = reader.u32();
+          for (let i = 0; i < count; i += 1) {
+            if (reader.byte() !== 0x60) throw new Malformed("a type that is not a function type");
+            const params = Array.from({ length: reader.u32() }, () => valueType(reader));
+            const results = Array.from({ length: reader.u32() }, () => valueType(reader));
+            types.push({ params, results });
+          }
+          break;
+        }
+        case 2: {
+          const count = reader.u32();
+          for (let i = 0; i < count; i += 1) {
+            reader.name();
+            reader.name();
+            const kind = reader.byte();
+            if (kind === 0x00) funcs.push(reader.u32());
+            else if (kind === 0x01) {
+              valueType(reader);
+              limits(reader);
+            } else if (kind === 0x02) limits(reader);
+            else if (kind === 0x03) {
+              const type = valueType(reader);
+              globals.push({ type, mutable: reader.byte() === 1 });
+            } else if (kind === 0x04) {
+              reader.byte();
+              reader.u32();
+            } else throw new Malformed(`an unknown import kind ${kind}`);
+          }
+          break;
+        }
+        case 3: {
+          const count = reader.u32();
+          for (let i = 0; i < count; i += 1) funcs.push(reader.u32());
+          break;
+        }
+        case 6: {
+          const count = reader.u32();
+          for (let i = 0; i < count; i += 1) {
+            const type = valueType(reader);
+            const mutable = reader.byte() === 1;
+            constExpr(reader);
+            globals.push({ type, mutable });
+          }
+          break;
+        }
+        case 7: {
+          const count = reader.u32();
+          for (let i = 0; i < count; i += 1) {
+            const name = reader.name();
+            const kind = reader.byte();
+            const index = reader.u32();
+            const type = kind === 0x00 ? types[funcs[index] ?? -1] : undefined;
+            const global = kind === 0x03 ? globals[index] : undefined;
+            if (type !== undefined) exports.set(name, { kind: "func", params: type.params, results: type.results });
+            else if (global !== undefined) exports.set(name, { kind: "global", type: global.type, mutable: global.mutable });
+            else exports.set(name, { kind: "other" });
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      reader.at = end;
+    }
+  } catch {
+    // What was read stands; the engine refuses a module that does not
+    // parse when it compiles it.
+  }
+  return exports;
+}
+
 // === Pinning memory in observation turns ===
 
 /// The global a module rewritten by `pinnable` exports: while it is

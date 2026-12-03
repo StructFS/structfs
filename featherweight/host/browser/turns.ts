@@ -24,8 +24,10 @@
 // an instance (instance.ts) drives the same `TurnDriver` a turn at a time
 // and takes holds between turns.
 
-import { canonicalText, parsePath, status, StoreError, type StoreValue } from "./structfs-host.ts";
-import type { PreambleProfile, RecordingStore, ReplayingStore } from "./transcript.ts";
+import { compareBytes, counterOf, describeStamp, u64Of, u64Value, type Stamp } from "./stamp.ts";
+import { canonicalText, parsePath, status, StoreError, type Guest, type StoreValue } from "./structfs-host.ts";
+import { describePoint, type PreambleProfile, type RecordingStore, type ReplayingStore, type UnitPoint } from "./transcript.ts";
+import type { ExportShape } from "./wasm-module.ts";
 
 /// The budget of an ordinary turn when the manifest declares no quantum.
 export const DEFAULT_QUANTUM = 1_000_000n;
@@ -40,38 +42,389 @@ export const IDLE = 1;
 export const FINISHED = 2;
 export const STOPPED = 3;
 
-/// A manifest's `turn` declaration.
+/// The most units one Block may declare (spec 16, *The manifest*).
+export const MAX_UNITS = 8;
+/// The runtime's own unit (spec 16, *The `time` unit*): the Block's
+/// virtual `iso/time/monotonic`, in nanoseconds. No declared unit may take
+/// its name.
+export const TIME_UNIT = "time";
+/// The primary unit's counter global (spec 16, *The stamp*).
+export const TURN_STAMP = "turn_stamp";
+
+/// One declared unit: its name and the exported global that counts it.
+export interface UnitDecl {
+  name: string;
+  counter: string;
+}
+
+/// A manifest's `turn` declaration: its units, in index order (the
+/// primary first, the others by their names' UTF-8 bytes), and the
+/// quantum the Block suggests for an ordinary turn.
 export interface TurnSpec {
+  /// The primary unit's name: the unit of `turn(budget)`.
   unit: string;
   quantum: bigint;
+  /// Every unit, in index order (`units[0]` is the primary).
+  units: UnitDecl[];
+  /// Declared as a legacy `turn.unit`: its counter, `turn_stamp`, need not
+  /// be exported.
+  legacy: boolean;
 }
+
+/// Whether the Block declares several units: its lines carry stamp maps
+/// and limits, its compat record and checkpoints its `units`.
+export const multiUnit = (spec: TurnSpec): boolean => spec.units.length > 1;
+
+/// The index of the unit named `name` (`turn_limit`'s number), if any.
+export const unitIndex = (spec: TurnSpec, name: string): number | undefined => {
+  const at = spec.units.findIndex((unit) => unit.name === name);
+  return at < 0 ? undefined : at;
+};
+
+/// The unit names, in index order.
+export const unitNames = (spec: TurnSpec): string[] => spec.units.map((unit) => unit.name);
+
+/// The declaration a transcript or checkpoint records (`units`): the
+/// names in index order when the Block declares several, undefined for one.
+export const unitDeclaration = (spec: TurnSpec): string[] | undefined =>
+  multiUnit(spec) ? unitNames(spec) : undefined;
 
 const I64_MAX = 2n ** 63n - 1n;
 
 const invalidManifest = (message: string): StoreError =>
   new StoreError(status.INVALID_ARGUMENT, `manifest: ${message}`, { kind: "invalid_argument" });
 
+/// Whether `name` may name a unit in `turn.units`: 1 to 64 bytes, no `@`,
+/// `=`, `/` or control character, and not `time`.
+function unitNameOk(name: string): boolean {
+  const bytes = new TextEncoder().encode(name).length;
+  // Rust's `char::is_control`: the C0 and C1 controls and DEL.
+  // eslint-disable-next-line no-control-regex
+  return bytes >= 1 && bytes <= 64 && !/[@=\/\u0000-\u001f\u007f-\u009f]/.test(name) && name !== TIME_UNIT;
+}
+
+/// The keys of the object at `turn.units` as the manifest's text spells
+/// them, repeats kept: `JSON.parse` keeps a repeated key's last value, so a
+/// repeated unit name is found here (spec 16: the manifest is parsed
+/// refusing duplicate keys). Undefined when the text holds no such object.
+export function unitsKeys(text: string): string[] | undefined {
+  let at = 0;
+  const space = (): void => {
+    while (at < text.length && /\s/.test(text[at] as string)) at += 1;
+  };
+  const string = (): string => {
+    const start = at;
+    at += 1;
+    while (at < text.length && text[at] !== '"') at += text[at] === "\\" ? 2 : 1;
+    at += 1;
+    return JSON.parse(text.slice(start, at)) as string;
+  };
+  // Skip one value; collect an object's keys where `path` ends.
+  const value = (path: readonly string[] | undefined): string[] | undefined => {
+    space();
+    const c = text[at];
+    if (c === "{") {
+      at += 1;
+      const keys: string[] = [];
+      let found: string[] | undefined;
+      space();
+      if (text[at] === "}") {
+        at += 1;
+        return path?.length === 0 ? keys : undefined;
+      }
+      for (;;) {
+        space();
+        const key = string();
+        keys.push(key);
+        space();
+        at += 1; // ':'
+        const deeper = path !== undefined && path.length > 0 && path[0] === key ? path.slice(1) : undefined;
+        const inner = value(deeper);
+        if (deeper !== undefined && inner !== undefined) found = inner;
+        space();
+        if (text[at] === ",") {
+          at += 1;
+          continue;
+        }
+        at += 1; // '}'
+        return path?.length === 0 ? keys : found;
+      }
+    }
+    if (c === "[") {
+      at += 1;
+      space();
+      if (text[at] === "]") {
+        at += 1;
+        return undefined;
+      }
+      for (;;) {
+        value(undefined);
+        space();
+        const next = text[at];
+        at += 1;
+        if (next !== ",") return undefined;
+      }
+    }
+    if (c === '"') {
+      string();
+      return undefined;
+    }
+    while (at < text.length && !/[\s,}\]]/.test(text[at] as string)) at += 1;
+    return undefined;
+  };
+  try {
+    return value(["turn", "units"]);
+  } catch {
+    return undefined;
+  }
+}
+
 /// The manifest's `turn` field, if it declares one (the native
-/// `manifest_turn`): `{"unit": <non-empty string>, "quantum"?: <positive
-/// integer>}`.
-export function manifestTurn(manifest: Record<string, unknown>): TurnSpec | undefined {
+/// `manifest_turn`): `{"unit": <string>, "quantum"?}` (one unit, a legacy
+/// declaration) or `{"units": {name: counter}, "primary"?, "quantum"?}`
+/// (spec 16, *The manifest*). Every refusal names its field. `text` is the
+/// manifest's JSON text, for the repeated-key check. Whether each counter
+/// is a mutable `i64` global the module exports is `checkCounters`'.
+export function manifestTurn(manifest: Record<string, unknown>, text?: string): TurnSpec | undefined {
   if (!Object.hasOwn(manifest, "turn")) return undefined;
   const turn = manifest["turn"];
   if (turn === null || typeof turn !== "object" || Array.isArray(turn)) {
     throw invalidManifest("`turn` must be an object");
   }
-  const unit = (turn as Record<string, unknown>)["unit"];
+  const fields = turn as Record<string, unknown>;
+  const quantum = fields["quantum"];
+  let declared = DEFAULT_QUANTUM;
+  if (quantum !== undefined) {
+    // Up to i64::MAX, as natively; the manifest is parsed as plain JSON, so
+    // a quantum past 2^53 is the nearest double.
+    if (typeof quantum !== "number" || !Number.isInteger(quantum) || quantum <= 0 || BigInt(quantum) > I64_MAX) {
+      throw invalidManifest(`\`turn.quantum\` must be a positive integer, not ${canonicalText(quantum)}`);
+    }
+    declared = BigInt(quantum);
+  }
+  const hasUnit = Object.hasOwn(fields, "unit");
+  const hasUnits = Object.hasOwn(fields, "units");
+  if (hasUnit && hasUnits) throw invalidManifest("`turn` declares `unit` or `units`, never both");
+  if (hasUnits) {
+    const units = declaredUnits(fields, fields["units"], text);
+    return { unit: (units[0] as UnitDecl).name, quantum: declared, units, legacy: false };
+  }
+  const unit = fields["unit"];
   if (typeof unit !== "string" || unit === "") {
     throw invalidManifest("`turn.unit` must be a non-empty string");
   }
-  const quantum = (turn as Record<string, unknown>)["quantum"];
-  if (quantum === undefined) return { unit, quantum: DEFAULT_QUANTUM };
-  // Up to i64::MAX, as natively; the manifest is parsed as plain JSON, so
-  // a quantum past 2^53 is the nearest double.
-  if (typeof quantum !== "number" || !Number.isInteger(quantum) || quantum <= 0 || BigInt(quantum) > I64_MAX) {
-    throw invalidManifest(`\`turn.quantum\` must be a positive integer, not ${canonicalText(quantum)}`);
+  if (unit === TIME_UNIT) {
+    throw invalidManifest(`\`turn.unit\` may not be \`${TIME_UNIT}\`: it names the runtime's built-in unit`);
   }
-  return { unit, quantum: BigInt(quantum) };
+  if (Object.hasOwn(fields, "primary")) throw invalidManifest("`turn.primary` is given beside `turn.unit`");
+  return { unit, quantum: declared, units: [{ name: unit, counter: TURN_STAMP }], legacy: true };
+}
+
+/// `turn.units` and `turn.primary`, checked and put in index order.
+function declaredUnits(turn: Record<string, unknown>, units: unknown, text: string | undefined): UnitDecl[] {
+  const shape = (): StoreError =>
+    invalidManifest(`\`turn.units\` must map 1 to ${MAX_UNITS} unit names to their counters' global names`);
+  if (units === null || typeof units !== "object" || Array.isArray(units)) throw shape();
+  const map = units as Record<string, unknown>;
+  const names = Object.keys(map);
+  if (names.length === 0 || names.length > MAX_UNITS) throw shape();
+  // A repeated name is never silently dropped.
+  const seen = new Set<string>();
+  for (const key of (text === undefined ? undefined : unitsKeys(text)) ?? []) {
+    if (seen.has(key)) throw invalidManifest(`\`turn.units\` repeats the unit \`${key}\``);
+    seen.add(key);
+  }
+  // A parsed map's order, as natively (a BTreeMap): by the names' bytes.
+  names.sort(compareBytes);
+  const declared: UnitDecl[] = [];
+  const globals = new Set<string>();
+  for (const name of names) {
+    if (!unitNameOk(name)) {
+      throw invalidManifest(
+        `\`turn.units\`: \`${name}\` is not a unit name (1 to 64 bytes, no \`@\`, \`=\`, \`/\` or control character, and not \`${TIME_UNIT}\`)`,
+      );
+    }
+    const counter = map[name];
+    if (typeof counter !== "string") {
+      throw invalidManifest(`\`turn.units.${name}\` must name its counter's global, a string`);
+    }
+    if (globals.has(counter)) throw invalidManifest(`\`turn.units\`: two units name the same global \`${counter}\``);
+    globals.add(counter);
+    declared.push({ name, counter });
+  }
+  let primary: string;
+  const named = turn["primary"];
+  if (typeof named === "string") primary = named;
+  else if (named !== undefined) throw invalidManifest("`turn.primary` must name a unit of `turn.units`");
+  else if (declared.length === 1) primary = (declared[0] as UnitDecl).name;
+  else throw invalidManifest("`turn.primary` must name the primary unit of several");
+  const at = declared.findIndex((unit) => unit.name === primary);
+  if (at < 0) throw invalidManifest(`\`turn.primary\` \`${primary}\` names no unit of \`turn.units\``);
+  const [first] = declared.splice(at, 1) as [UnitDecl];
+  if (first.counter !== TURN_STAMP) {
+    throw invalidManifest(
+      `\`turn.units.${first.name}\`: the primary unit's counter must be \`${TURN_STAMP}\`, not \`${first.counter}\``,
+    );
+  }
+  return [first, ...declared];
+}
+
+/// A turn-driven module's units against its exports (the native
+/// `check_counters`; spec 16, *The manifest*, *Validation*): each counter
+/// `turn.units` names is an exported mutable `i64` global; a module that
+/// declares several units exports `turn_limit` as `(i32, i64) -> ()`, and
+/// one that exports it anyway exports it with that signature. Each refusal
+/// is `invalid_argument`, naming the field.
+export function checkCounters(exports: ReadonlyMap<string, ExportShape>, spec: TurnSpec): void {
+  if (!spec.legacy) {
+    for (const unit of spec.units) {
+      const field = `\`turn.units.${unit.name}\``;
+      const shape = exports.get(unit.counter);
+      if (shape === undefined) {
+        throw invalidManifest(`${field} names \`${unit.counter}\`, which the module does not export`);
+      }
+      if (shape.kind !== "global") {
+        throw invalidManifest(`${field} names \`${unit.counter}\`, an export that is not a global`);
+      }
+      if (!shape.mutable || shape.type !== "i64") {
+        throw invalidManifest(`${field} names \`${unit.counter}\`, which is not a mutable i64 global`);
+      }
+    }
+  }
+  const limit = exports.get("turn_limit");
+  const typed =
+    limit === undefined
+      ? undefined
+      : limit.kind === "func" &&
+        limit.params.length === 2 &&
+        limit.params[0] === "i32" &&
+        limit.params[1] === "i64" &&
+        limit.results.length === 0;
+  if (typed === false) throw invalidManifest("`turn_limit` must be exported as (i32, i64) -> ()");
+  if (typed === undefined && multiUnit(spec)) {
+    throw invalidManifest(
+      "`turn.units` declares several units, but the module does not export `turn_limit` (i32, i64) -> ()",
+    );
+  }
+}
+
+/// A unit a management write or a target names (`step`, `breakpoints`, a
+/// seek), resolved against the Block's declaration: undefined for the
+/// primary (named, or left out), the unit's name for another declared one.
+/// `time` is the runtime's own unit, answered as such when `time` is
+/// allowed; an undeclared unit is `invalid_argument` (malformed for that
+/// Block, whatever its state).
+export function resolveUnit(spec: TurnSpec, unit: string | undefined, time: boolean): string | undefined {
+  if (unit === undefined) return undefined;
+  if (unit === TIME_UNIT) {
+    if (time) return unit;
+    throw new StoreError(status.INVALID_ARGUMENT, "the time unit is never a budget: the block does not count it", {
+      kind: "invalid_argument",
+    });
+  }
+  const at = unitIndex(spec, unit);
+  if (at === 0) return undefined;
+  if (at !== undefined) return unit;
+  throw new StoreError(
+    status.INVALID_ARGUMENT,
+    `the block declares no unit '${unit}' (it declares ${unitNames(spec).join(", ")})`,
+    { kind: "invalid_argument" },
+  );
+}
+
+/// The Block's stamp now, read from its counters (spec 16, *The stamp*):
+/// `turn_stamp` alone for one unit, every declared unit's counter for
+/// several; undefined when it exports none (or a counter reads negative,
+/// which the stamp's contract rules out).
+export function stampReader(spec: TurnSpec | undefined, guest: Guest): () => Stamp | undefined {
+  if (spec === undefined || !multiUnit(spec)) return () => guest.stamp();
+  const globals = guest.globals();
+  const counters = spec.units.map((unit) => [unit.name, globals.get(unit.counter)] as const);
+  return () => {
+    const stamp: Record<string, bigint> = {};
+    for (const [name, global] of counters) {
+      const value = global?.value as unknown;
+      if (typeof value !== "bigint" || value < 0n) return undefined;
+      stamp[name] = value;
+    }
+    return stamp;
+  };
+}
+
+// === Turn targets (spec 16, *The export*, *In any unit*) ===
+
+/// A turn's targets: its budget, in the primary unit, and its limits in
+/// other units, by name — the native `TurnBudget`. A step's (in another
+/// unit, `turn_limit(u, n)` with `turn(i64::MAX)`), or the rest of a split
+/// or trimmed turn's.
+export interface TurnBudget {
+  budget: bigint;
+  /// By unit name; empty without limits.
+  limits: Record<string, bigint>;
+}
+
+/// `n` units of `unit` (undefined: the primary).
+export function budgetOf(unit: string | undefined, n: bigint): TurnBudget {
+  return unit === undefined ? { budget: n, limits: {} } : { budget: I64_MAX, limits: { [unit]: n } };
+}
+
+/// Whether two targets are the same.
+export function budgetsEqual(a: TurnBudget, b: TurnBudget): boolean {
+  const keys = Object.keys(a.limits);
+  return (
+    a.budget === b.budget &&
+    keys.length === Object.keys(b.limits).length &&
+    keys.every((unit) => a.limits[unit] === b.limits[unit])
+  );
+}
+
+/// What is left of `targets` once the Block has advanced from `from` to
+/// `to` (spec 16, *In any unit*: the remainder is computed from the
+/// counters), or undefined when a target is met already (the remainder is
+/// empty).
+export function restOf(targets: TurnBudget, from: Stamp, to: Stamp, primary: string): TurnBudget | undefined {
+  const spent = (unit: string | undefined): bigint => {
+    const a = counterOf(from, unit, primary) ?? 0n;
+    const b = counterOf(to, unit, primary) ?? 0n;
+    return b > a ? b - a : 0n;
+  };
+  const less = (n: bigint, by: bigint): bigint => (n > by ? n - by : 0n);
+  const budget = less(targets.budget, spent(undefined));
+  const limits: Record<string, bigint> = {};
+  for (const [unit, n] of Object.entries(targets.limits)) limits[unit] = less(n, spent(unit));
+  return budget > 0n && Object.values(limits).every((n) => n > 0n) ? { budget, limits } : undefined;
+}
+
+/// A rest as a checkpoint holds it (`remainder`): an integer, or
+/// `{budget, limits}` when it has limits.
+export function budgetValue(targets: TurnBudget): unknown {
+  if (Object.keys(targets.limits).length === 0) return u64Value(targets.budget);
+  return {
+    budget: u64Value(targets.budget),
+    limits: Object.fromEntries(Object.entries(targets.limits).map(([unit, n]) => [unit, u64Value(n)])),
+  };
+}
+
+/// A checkpoint's `remainder`, in either shape.
+export function budgetFrom(value: unknown): TurnBudget | undefined {
+  const plain = u64Of(value);
+  if (plain !== undefined) return { budget: plain, limits: {} };
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const map = value as Record<string, unknown>;
+  if (Object.keys(map).some((key) => key !== "budget" && key !== "limits")) return undefined;
+  const budget = u64Of(map["budget"]);
+  if (budget === undefined) return undefined;
+  const limits: Record<string, bigint> = {};
+  const listed = map["limits"];
+  if (listed !== undefined) {
+    if (listed === null || typeof listed !== "object" || Array.isArray(listed)) return undefined;
+    for (const [unit, n] of Object.entries(listed as Record<string, unknown>)) {
+      const limit = u64Of(n);
+      if (limit === undefined) return undefined;
+      limits[unit] = limit;
+    }
+  }
+  return { budget, limits };
 }
 
 /// The manifest's `replay_key`, if it declares one: a string of at most
@@ -111,18 +464,49 @@ export function manifestArena(manifest: Record<string, unknown>): [number, numbe
 /// *The manifest*): a module that exports `turn` must declare
 /// `turn.unit`, and a manifest that declares `turn` must belong to a module
 /// that exports it. A malformed `replay_key` or `observation_arena` is
-/// refused too.
-export function turnDeclaration(manifest: Record<string, unknown>, exportsTurn: boolean): TurnSpec | undefined {
+/// refused too. With the manifest's `text` and the module's `exports`
+/// (wasm-module.ts `moduleExports`), its units are checked as natively: a
+/// repeated unit name, and each counter and `turn_limit` against the
+/// exports (`checkCounters`).
+export function turnDeclaration(
+  manifest: Record<string, unknown>,
+  exportsTurn: boolean,
+  module?: { text?: string; exports?: ReadonlyMap<string, ExportShape> },
+): TurnSpec | undefined {
   manifestReplayKey(manifest);
   manifestArena(manifest);
-  const turn = manifestTurn(manifest);
+  const turn = manifestTurn(manifest, module?.text);
   if (turn !== undefined && !exportsTurn) {
     throw invalidManifest("the manifest declares `turn` but the module does not export it");
   }
   if (turn === undefined && exportsTurn) {
     throw invalidManifest("the module exports `turn` but the manifest declares no `turn.unit`");
   }
+  if (turn !== undefined && module?.exports !== undefined) checkCounters(module.exports, turn);
   return turn;
+}
+
+/// A replay (or seek, or restore) refused before the Block starts: the
+/// transcript's (or checkpoint's) unit declaration and the artifact's
+/// disagree (spec 16, *The replay key*). A one-unit declaration matches
+/// any artifact that declares one unit. A `conflict`.
+export class UnitsMismatch extends StoreError {
+  constructor(recorded: readonly string[] | undefined, declared: readonly string[] | undefined) {
+    const shown = (units: readonly string[] | undefined): string =>
+      units === undefined ? "one unit" : units.join(", ");
+    super(
+      status.CONFLICT,
+      `unit declaration mismatch: recorded \`${shown(recorded)}\`, artifact declares \`${shown(declared)}\``,
+      { kind: "conflict" },
+    );
+  }
+}
+
+/// Whether a recorded unit declaration (undefined: one unit) is the
+/// artifact's.
+export function sameUnits(recorded: readonly string[] | undefined, declared: readonly string[] | undefined): boolean {
+  if (recorded === undefined || declared === undefined) return recorded === declared;
+  return recorded.length === declared.length && recorded.every((unit, i) => unit === declared[i]);
 }
 
 /// A replay (or seek) refused before the Block starts: the transcript's
@@ -143,20 +527,25 @@ export class ReplayKeyMismatch extends StoreError {
   }
 }
 
-/// The replay key, before the Block starts: a recording opens with the
-/// compat record of the key the artifact declares; a replay whose
-/// transcript's key differs from the artifact's is refused (before any
-/// operation is answered).
+/// The replay key and the unit declaration, before the Block starts: a
+/// recording opens with the compat record of the key the artifact
+/// declares and of its units when it declares several; a replay whose
+/// transcript's key, or units, differ from the artifact's is refused
+/// (before any operation is answered).
 export function checkReplayKey(
   manifest: Record<string, unknown>,
   transcript: { recording?: RecordingStore | undefined; replaying?: ReplayingStore | undefined },
+  spec?: TurnSpec,
 ): void {
   const declared = manifestReplayKey(manifest);
+  const units = spec === undefined ? undefined : unitDeclaration(spec);
   if (transcript.replaying !== undefined) {
     const recorded = transcript.replaying.replayKey();
     if (recorded !== declared) throw new ReplayKeyMismatch(recorded, declared);
-  } else if (declared !== undefined) {
-    transcript.recording?.recordCompat(declared);
+    const recordedUnits = transcript.replaying.units();
+    if (!sameUnits(recordedUnits, units)) throw new UnitsMismatch(recordedUnits, units);
+  } else if (declared !== undefined || units !== undefined) {
+    transcript.recording?.recordCompat(declared, units);
   }
 }
 
@@ -301,8 +690,23 @@ export class Turns {
 /// A turn-driven guest, as the driver calls it.
 export interface TurnGuest {
   turn(budget: bigint): number;
-  /// `turn_stamp`, when the module exports it.
-  stamp(): bigint | undefined;
+  /// `turn_limit(unit, budget)` (spec 16, *The export*), when the module
+  /// exports it.
+  turnLimit?(unit: number, budget: bigint): void;
+  /// The Block's stamp (`turn_stamp`, or every declared unit's counter),
+  /// when it exports one.
+  stamp(): Stamp | undefined;
+}
+
+/// What the last turn `TurnDriver.turn` ran was: live (not replayed) or
+/// not, a step or not, where the Block stood before it, and its targets
+/// as chosen (`untrimmed`) and as run (`targets`, after `trim`).
+export interface TurnRun {
+  live: boolean;
+  step: boolean;
+  before: Stamp | undefined;
+  untrimmed: TurnBudget;
+  targets: TurnBudget;
 }
 
 /// A turn or turned line's session witness (spec 16, *Turn lines*).
@@ -336,20 +740,38 @@ export interface DriveOptions {
   /// Immediate shutdown at a boundary: the run ends without calling into
   /// the guest.
   cancelled?: () => boolean;
-  /// After every turn: the turns counted, and the stamp (the driver
-  /// counters, spec 16 *Declared metering*).
-  meter?: (turns: number, stamp: bigint | undefined) => void;
+  /// After every turn: the turns counted, and the driver counters (spec
+  /// 16, *Declared metering*): the primary unit's as `stamp`, every other
+  /// unit's as `stamp:<unit>` (which no unit name, nor `turns`, can
+  /// collide with), each in its unit.
+  meter?: (turns: number, counters: { name: string; unit: string; value: bigint }[]) => void;
   /// A turn returned `1`: its wake set's time wakes are measured from
-  /// this idle return (`IsoStore.fixWake`).
+  /// this idle return (`IsoStore.fixWake`). Called again at a seek's
+  /// landing after an idle return, from the fast-forwarded clock.
   idleReturned?: () => void;
+  /// The Block's virtual `iso/time/monotonic` now, peeked (undefined when
+  /// time is live): the `time` unit (spec 16, *The `time` unit*).
+  clock?: () => bigint | undefined;
+  /// A seek in `time` landed inside an idle stretch: the clock moves on to
+  /// `at`, an advance no line carries yet.
+  advanceClockTo?: (at: bigint) => void;
+  /// Before a live ordinary turn with no split remainder to run: the rest
+  /// a breakpoint's trim left owed, by the counters `now` (spec 16, *The
+  /// rest of the trimmed turn*), taken; undefined for none.
+  rest?: (now: Stamp | undefined) => TurnBudget | undefined;
+  /// Before every live ordinary turn (a step included): its targets,
+  /// trimmed toward the nearest breakpoints (spec 16, *Breakpoints*).
+  trim?: (targets: TurnBudget, now: Stamp | undefined) => TurnBudget;
 }
 
 /// The scheduling state (spec 16, *Ordinary and interleaved turns*): the
 /// last ordinary result, and for an idle Block the wakes found once its
-/// wake set was evaluated.
+/// wake set was evaluated. A running Block's `remainder` is the rest of a
+/// recorded turn a seek split (its targets less what the short turn
+/// spent, by the counters): its next turn's.
 export type Status =
   | { kind: "start" }
-  | { kind: "running"; remainder?: bigint; restored?: true }
+  | { kind: "running"; remainder?: TurnBudget; restored?: true }
   | { kind: "idle"; woke?: unknown }
   | { kind: "stopped"; held: boolean };
 
@@ -369,18 +791,42 @@ function nextWoke(state: Status): unknown {
   }
 }
 
-/// A seek to stamp `target` that the run cannot land: it reached `now`.
-const unitRefused = (target: bigint, now: bigint): StoreError =>
-  new StoreError(
-    status.CONFLICT,
-    `cannot seek to stamp ${target}: the replayed run reached stamp ${now} and no boundary at ${target}`,
-    { kind: "conflict" },
+const conflict = (message: string): StoreError => new StoreError(status.CONFLICT, message, { kind: "conflict" });
+
+/// The virtual clock's tick, in nanoseconds (determinism.ts).
+const TICK_NS = 1_000_000n;
+
+/// A seek to `target` that the run cannot land: it reached `now` in the
+/// target's unit.
+const unitRefused = (target: UnitPoint, now: bigint): StoreError =>
+  conflict(
+    `cannot seek to ${describePoint(target)}: the replayed run reached ${target.unit ?? "stamp"} ${now} ` +
+      `and no boundary at ${target.at}`,
   );
 
-const unexported = (target: bigint): StoreError =>
-  new StoreError(status.CONFLICT, `cannot seek to stamp ${target}: the block exports no turn_stamp`, {
-    kind: "conflict",
-  });
+/// A seek to a unit of a Block with no stamp: it exports no `turn_stamp`,
+/// or a counter reads negative (which the stamp's contract rules out).
+const unexported = (target: UnitPoint, declares: boolean): StoreError =>
+  conflict(
+    `cannot seek to ${describePoint(target)}: ${
+      declares ? "a counter reads negative" : "the block exports no turn_stamp, or it reads negative"
+    }`,
+  );
+
+/// A seek's point, against the Block's declaration: undefined for its
+/// primary unit (named or left out), the unit's name otherwise (`time`
+/// included). An undeclared unit is `invalid_argument` (spec 16, *In any
+/// unit*).
+function targetUnit(spec: TurnSpec, point: UnitPoint): string | undefined {
+  const unit = point.unit;
+  if (unit === undefined || unit === spec.unit) return undefined;
+  if (unitIndex(spec, unit) !== undefined || unit === TIME_UNIT) return unit;
+  throw new StoreError(
+    status.INVALID_ARGUMENT,
+    `cannot seek to ${unit} ${point.at}: the block declares no unit '${unit}' (it declares ${unitNames(spec).join(", ")})`,
+    { kind: "invalid_argument" },
+  );
+}
 
 /// Drive a turn-driven Block until its run ends (spec 16, *Driving*): the
 /// exit code (`0`: the code the Block declared at `iso/shutdown/complete`
@@ -444,7 +890,42 @@ export class TurnDriver {
     return this.replays();
   }
 
-  private land(): void {
+  /// What the last turn ran (`TurnRun`), for the caller's breakpoints.
+  last: TurnRun | undefined;
+
+  /// Declared metering (spec 16): the Block's own count, in each of its
+  /// units, beside the turns the runtime called.
+  private meter(stamped: Stamp | undefined): void {
+    const meter = this.options.meter;
+    if (meter === undefined) return;
+    const primary = this.options.spec.unit;
+    const counters: { name: string; unit: string; value: bigint }[] = [];
+    if (typeof stamped === "bigint") counters.push({ name: "stamp", unit: primary, value: stamped });
+    else if (stamped !== undefined) {
+      for (const unit of Object.keys(stamped).sort(compareBytes)) {
+        counters.push({ name: unit === primary ? "stamp" : `stamp:${unit}`, unit, value: stamped[unit] as bigint });
+      }
+    }
+    meter(this.count, counters);
+  }
+
+  /// The Block's counter in `unit` now (undefined: the primary): in
+  /// `time`, its virtual clock as the replay's fast-forward puts it (spec
+  /// 16, *The `time` unit*). Undefined when it counts nothing there (no
+  /// stamp, or a live clock).
+  private counterIn(unit: string | undefined): bigint | undefined {
+    if (unit === TIME_UNIT) {
+      const base = this.options.clock?.();
+      if (base === undefined) return undefined;
+      return base + (this.options.replaying?.replayedTicks() ?? 0n) * TICK_NS;
+    }
+    const stamp = this.options.guest.stamp();
+    return stamp === undefined ? undefined : counterOf(stamp, unit, this.options.spec.unit);
+  }
+
+  /// A seek to a unit landed. `inside`: a `time` point inside the idle
+  /// stretch that follows an idle return, where the clock moves on to.
+  private land(inside?: bigint): void {
     const replaying = this.options.replaying;
     if (replaying === undefined) return;
     const pause = replaying.pauses();
@@ -452,6 +933,11 @@ export class TurnDriver {
     // evaluating its argument).
     const profile = replaying.land();
     this.options.landed?.(profile);
+    // Landed after an idle return: its wake set's time wakes are fixed
+    // again from the fast-forwarded clock, before the clock moves into the
+    // idle stretch (spec 16, *The `time` unit*).
+    if (this.state.kind === "idle") this.options.idleReturned?.();
+    if (inside !== undefined) this.options.advanceClockTo?.(inside);
     // Held at the landing point until the Block's shutdown, which hands
     // nothing off: it ends there.
     const release = this.options.release;
@@ -468,17 +954,30 @@ export class TurnDriver {
   /// handoff, and the live waits the caller owes (`wait`, `release`).
   /// Consumes nothing of the transcript.
   gate(): Gate {
-    const { guest, replaying, cancelled } = this.options;
+    const { spec, replaying, cancelled } = this.options;
     if (cancelled?.() === true) {
       throw new StoreError(status.CANCELLED, "block shutdown (immediate)", { kind: "cancelled" });
     }
     if (this.ended) return "end";
-    const horizon = replaying?.stampHorizon();
-    if (horizon !== undefined) {
-      const now = guest.stamp();
-      if (now === undefined) throw unexported(horizon);
-      if (now > horizon) throw unitRefused(horizon, now);
-      if (now === horizon) this.land();
+    // A seek to a unit lands at the first boundary at which its unit's
+    // counter reaches its point (the primary's: equals it).
+    const target = replaying?.stampHorizon();
+    if (target !== undefined) {
+      const unit = targetUnit(spec, target);
+      if (unit === TIME_UNIT && this.options.clock?.() === undefined) {
+        throw conflict(`cannot seek to ${describePoint(target)}: the time unit needs a virtual clock`);
+      }
+      const now = this.counterIn(unit);
+      if (now === undefined) throw unexported(target, multiUnit(spec));
+      if (unit === undefined && now > target.at) throw unitRefused(target, now);
+      // In `time`, also the instant inside the idle stretch that follows
+      // an idle return, when the next line's advance covers it.
+      const inside =
+        unit === TIME_UNIT &&
+        this.state.kind === "idle" &&
+        now < target.at &&
+        target.at <= now + (replaying as ReplayingStore).nextAdvanceNs();
+      if (now >= target.at || inside) this.land(inside ? target.at : undefined);
       if (this.ended) return "end";
     }
     if (this.replays()) {
@@ -489,7 +988,7 @@ export class TurnDriver {
       if (!replay.handsOff()) return "end";
       // A seek to a unit that ran out has not landed.
       const target = replay.stampHorizon();
-      if (target !== undefined) throw unitRefused(target, guest.stamp() ?? 0n);
+      if (target !== undefined) throw unitRefused(target, this.counterIn(targetUnit(spec, target)) ?? 0n);
     }
     // Live (a seek's prefix ending at this boundary goes live here).
     if (replaying !== undefined && replaying.handsOff()) replaying.handOff();
@@ -512,37 +1011,107 @@ export class TurnDriver {
     if (this.state.kind === "stopped") this.state = { kind: "stopped", held: false };
   }
 
+  /// One turn toward `targets` (spec 16, *The export*): `turn_limit` for
+  /// each limit, in ascending unit index, then `turn` with the budget —
+  /// one call into the Block. Only declared units other than the primary,
+  /// with positive limits, are passed (what could name anything else was
+  /// refused where it was read).
+  private call(targets: TurnBudget): number {
+    const { guest, spec } = this.options;
+    const limits = Object.entries(targets.limits)
+      .filter(([, n]) => n > 0n)
+      .map(([unit, n]) => [unitIndex(spec, unit), n] as const)
+      .filter((limit): limit is readonly [number, bigint] => limit[0] !== undefined && limit[0] > 0)
+      .sort((a, b) => a[0] - b[0]);
+    for (const [index, n] of limits) {
+      if (guest.turnLimit === undefined) throw new Error("the module exports no turn_limit");
+      guest.turnLimit(index, n > I64_MAX ? I64_MAX : n);
+    }
+    return guest.turn(targets.budget > I64_MAX ? I64_MAX : targets.budget);
+  }
+
   /// Run one ordinary turn (after `gate` said `turn`), or a management
-  /// step of `step` units (reason `step`, whatever the scheduling state):
-  /// its result. A step is never taken while the Block replays.
-  turn(step?: bigint): number {
+  /// step toward `step`'s targets (reason `step`, whatever the scheduling
+  /// state): its result. A step is never taken while the Block replays.
+  /// What it ran is `last`.
+  turn(step?: TurnBudget): number {
     const { guest, spec, turns, recording, replaying } = this.options;
     const witness = this.options.witness ?? (() => {});
-    let short: bigint | undefined;
-    let budget: bigint;
+    // A recorded turn a seek to a unit splits: its targets as recorded,
+    // called with the one that reaches the point instead.
+    let split: TurnBudget | undefined;
+    let targets: TurnBudget;
+    let untrimmed: TurnBudget;
     let why: unknown;
     let line: number | undefined;
+    const before = guest.stamp();
     const recorded = step === undefined && this.replays() ? (replaying as ReplayingStore).replayTurn() : undefined;
     if (recorded !== undefined) {
-      ({ budget, woke: why, line } = recorded);
+      line = recorded.line;
+      why = recorded.woke;
+      // A recorded limit names a declared unit other than the primary and
+      // is positive (spec 16, *The export*): any other is a malformed
+      // line, never passed on.
+      for (const [unit, n] of Object.entries(recorded.limits)) {
+        const index = unitIndex(spec, unit);
+        if (n === 0n || index === undefined || index === 0) {
+          throw conflict(
+            `replay diverged: a turn line limits '${unit}' to ${n}, which is no positive limit in a declared ` +
+              "unit other than the primary",
+          );
+        }
+      }
+      const recordedTargets: TurnBudget = { budget: recorded.budget, limits: recorded.limits };
+      targets = { budget: recorded.budget, limits: { ...recorded.limits } };
       const target = replaying?.stampHorizon();
       if (target !== undefined) {
-        const now = guest.stamp() ?? 0n;
-        if (now + budget > target) short = target - now;
+        const unit = targetUnit(spec, target);
+        const now = this.counterIn(unit) ?? 0n;
+        const left = target.at > now ? target.at - now : 0n;
+        if (unit === TIME_UNIT) {
+          // `time` is no budget: a turn is never split for it (its point
+          // lands at a boundary, or inside an idle stretch).
+        } else if (unit === undefined) {
+          // Rule 3: the budget becomes the smaller of the recorded one
+          // and N − s.
+          if (now + recorded.budget > target.at) {
+            targets.budget = left;
+            split = recordedTargets;
+          }
+        } else {
+          // In another unit: a turn whose turned line records a stamp
+          // below the point cannot reach it; any other is limited to it.
+          const end = (replaying as ReplayingStore).recordedTurnEnd();
+          const reached = end === undefined ? undefined : counterOf(end, unit, spec.unit);
+          if (reached === undefined || reached >= target.at) {
+            const limit = targets.limits[unit];
+            targets.limits[unit] = limit === undefined || left < limit ? left : limit;
+            split = recordedTargets;
+          }
+        }
       }
+      untrimmed = targets;
     } else {
       const state = this.state;
-      const remainder = state.kind === "running" ? state.remainder : undefined;
       if (step !== undefined) {
-        budget = step;
+        targets = step;
         why = woke("step");
       } else {
-        budget = remainder ?? spec.quantum;
+        // The remainder of a split turn, or the rest of one a breakpoint
+        // trimmed (by the counters now), then the quantum.
+        const remainder = state.kind === "running" ? state.remainder : undefined;
+        targets = remainder ?? this.options.rest?.(before) ?? { budget: spec.quantum, limits: {} };
         why = nextWoke(state);
       }
       if (state.kind === "running") this.state = { kind: "running" };
-      line = recording?.recordTurn(budget, why);
+      // A live ordinary turn (a step included) is trimmed toward the
+      // nearest breakpoint in each unit (spec 16, *Breakpoints*).
+      untrimmed = targets;
+      targets = this.options.trim?.(targets, before) ?? targets;
+      // The turn line records the turn's own targets.
+      line = recording?.recordTurn(targets.budget, why, targets.limits);
     }
+    this.last = { live: recorded === undefined, step: step !== undefined, before, untrimmed, targets };
     // Linked to the line recorded or consumed; a live turn of a seek that
     // handed off links to none.
     witness(
@@ -553,23 +1122,33 @@ export class TurnDriver {
     turns.begin(why);
     let result: number;
     try {
-      result = guest.turn(short ?? budget);
+      result = this.call(targets);
     } finally {
       turns.end();
     }
     const stamped = guest.stamp();
     this.count += 1;
-    this.options.meter?.(this.count, stamped);
-    if (short !== undefined && result === RUNNING) {
-      // The split turn spent its short budget: it lands at the stamp. The
-      // recorded turned line belongs to the whole turn; the rest of it is
-      // a continuation, run live with the remaining budget.
-      const target = replaying?.stampHorizon() ?? 0n;
-      if (stamped !== target) throw unitRefused(target, stamped ?? 0n);
-      replaying?.checkSplit(target);
-      this.land();
-      this.state = { kind: "running", remainder: budget - short };
-      return result;
+    this.meter(stamped);
+    if (split !== undefined && result === RUNNING) {
+      // The split turn met the target that reaches the seek's point
+      // (declared metering stops it at the first stopping point there).
+      // Its remainder — the recorded targets less what it spent, by the
+      // counters — is empty when a recorded target was met first: then it
+      // was the recorded turn itself, and its turned line is checked below.
+      const rest = before !== undefined && stamped !== undefined ? restOf(split, before, stamped, spec.unit) : undefined;
+      if (rest !== undefined) {
+        // It lands here: the recorded turned line belongs to the whole
+        // turn, and the run goes live from here; the rest of the turn is a
+        // continuation, its next turn's targets.
+        const target = (replaying as ReplayingStore).stampHorizon() as UnitPoint;
+        const unit = targetUnit(spec, target);
+        const now = (stamped === undefined ? undefined : counterOf(stamped, unit, spec.unit)) ?? 0n;
+        if (unit === undefined ? now !== target.at : now < target.at) throw unitRefused(target, now);
+        if (stamped !== undefined) replaying?.checkSplit(stamped);
+        this.state = { kind: "running", remainder: rest };
+        this.land();
+        return result;
+      }
     }
     let turned: number | undefined;
     // Whether the turned line was replayed: then no wake is evaluated and
@@ -589,10 +1168,12 @@ export class TurnDriver {
         ? { op: "turned", path: "iso/turn", outcome: `turned:${result}` }
         : { op: "turned", path: "iso/turn", outcome: `turned:${result}`, entry: turned },
     );
+    // A run that finishes or stops short of a seek's point refuses it; one
+    // that finishes at it lands there.
     const target = replaying?.stampHorizon();
     if (target !== undefined && (result === FINISHED || result === STOPPED)) {
-      const now = stamped ?? 0n;
-      if (now < target) throw unitRefused(target, now);
+      const now = this.counterIn(targetUnit(spec, target)) ?? 0n;
+      if (now < target.at) throw unitRefused(target, now);
       if (result === FINISHED) this.land();
     }
     switch (result) {

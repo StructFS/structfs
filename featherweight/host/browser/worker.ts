@@ -16,7 +16,7 @@
 // Works both as a browser module worker and a Node worker_thread; the
 // few lines below bridge the two message APIs.
 
-import { type BlockStore, type BlockStoreConfig } from "./block-store.ts";
+import { type BlockStore, type BlockStoreConfig, type SeekStamp } from "./block-store.ts";
 import { prepareBlock } from "./run-block.ts";
 import { ByteRing } from "./byte-ring.ts";
 import { ChannelReceiver } from "./channel.ts";
@@ -42,7 +42,7 @@ export interface WorkerInit {
   /// the whole transcript) and then hand off to live execution.
   seek?: number | true;
   /// With `replay`: a seek to a unit (spec 16), instead of `seek`.
-  seekStamp?: { stamp: bigint; pause?: boolean };
+  seekStamp?: SeekStamp;
   /// Witness every boundary operation to the session log under this
   /// block name; events stream to the main thread, which assigns
   /// arrival order.

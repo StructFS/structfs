@@ -25,6 +25,12 @@ import {
   type Replayed,
   type ReplayOptions,
 } from "./transcript.ts";
+import type { Stamp } from "./stamp.ts";
+
+/// A seek to a unit: `{stamp}` in the primary unit, or `{unit, at}` in any
+/// unit the Block declares, or `time`; `pause` holds the Block at the
+/// landing until it is released.
+export type SeekStamp = ({ stamp: bigint } | { unit: string; at: bigint }) & { pause?: boolean };
 
 export interface BlockStoreConfig {
   /// The block's stable key: served as `block:{key}` at iso/self/id.
@@ -88,13 +94,15 @@ export interface BlockStoreConfig {
   /// session (the turn line holds the answer), and declared-blocking
   /// reads inside a turn never wait.
   turns?: Turns;
-  /// The Block's `turn_stamp` at each operation (spec 16): stamps every
-  /// recorded entry, and is checked against a replayed one.
-  stamp?: () => bigint | undefined;
-  /// With `replay`: a seek to a unit (spec 16, *Seek to a unit*) — replay
-  /// turn by turn to the first boundary at `stamp`, then hand off (after
-  /// holding there, with `pause`, until released). Not with `seek`.
-  seekStamp?: { stamp: bigint; pause?: boolean };
+  /// The Block's stamp at each operation (spec 16): stamps every recorded
+  /// entry, and is checked against a replayed one.
+  stamp?: () => Stamp | undefined;
+  /// With `replay`: a seek to a unit (spec 16, *Seek to a unit*, *In any
+  /// unit*) — replay turn by turn to the first stopping point at `stamp`
+  /// (the primary unit), or at which the counter in `unit` is at least
+  /// `at` (a declared unit, or `time` under seeded sources), then hand off
+  /// (after holding there, with `pause`, until released). Not with `seek`.
+  seekStamp?: SeekStamp;
   /// Host stores wired into the namespace at their prefixes (spec 03; an
   /// instance's imports, instance.ts).
   mounts?: Mount[];
@@ -320,7 +328,10 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
     }
     if (config.seekStamp !== undefined) {
       if (seek !== undefined) throw new Error("a seek is by operation count or by stamp, not both");
-      replayOptions.unit = config.seekStamp;
+      const point = config.seekStamp;
+      const unit: ReplayOptions["unit"] = "stamp" in point ? { at: point.stamp } : { unit: point.unit, at: point.at };
+      if (point.pause !== undefined) unit.pause = point.pause;
+      replayOptions.unit = unit;
     }
     if (seek !== undefined || config.seekStamp !== undefined) {
       // A seek: the network is resumable (spec 12, *Seek*). The prefix's

@@ -6,7 +6,24 @@
 
 import { createBlockStore, type BlockStore, type BlockStoreConfig } from "./block-store.ts";
 import { instantiate, type Guest, type GuestManifest, type HostStore, type InstantiateOptions } from "./structfs-host.ts";
-import { checkReplayKey, driveTurns, turnDeclaration, Turns, type DriveOptions, type TurnSpec } from "./turns.ts";
+import {
+  checkReplayKey,
+  driveTurns,
+  stampReader,
+  turnDeclaration,
+  Turns,
+  type DriveOptions,
+  type TurnGuest,
+  type TurnSpec,
+} from "./turns.ts";
+import { moduleExports } from "./wasm-module.ts";
+
+/// A module's bytes, when given as bytes (a compiled module's are not).
+function bytesOf(wasm: BufferSource | WebAssembly.Module): Uint8Array | undefined {
+  if (wasm instanceof WebAssembly.Module) return undefined;
+  if (wasm instanceof ArrayBuffer) return new Uint8Array(wasm);
+  return new Uint8Array(wasm.buffer, wasm.byteOffset, wasm.byteLength);
+}
 
 export interface BlockRun {
   guest: Guest;
@@ -41,8 +58,15 @@ export async function prepareBlock(
   };
   const guest = await instantiate(wasm, forward, options);
   const manifest = guest.manifest();
-  const spec = turnDeclaration(manifest, guest.exportsTurn);
-  const composed: BlockStoreConfig = { ...config, stamp: () => guest.stamp() };
+  const text = guest.manifestText();
+  const declared: { text?: string; exports?: ReturnType<typeof moduleExports> } = {};
+  if (text !== undefined) declared.text = text;
+  const bytes = bytesOf(wasm);
+  if (bytes !== undefined) declared.exports = moduleExports(bytes);
+  const spec = turnDeclaration(manifest, guest.exportsTurn, declared);
+  // The stamp is every declared unit's counter (spec 16, *The stamp*).
+  const stamp = stampReader(spec, guest);
+  const composed: BlockStoreConfig = { ...config, stamp };
   let turns: Turns | undefined;
   if (spec !== undefined) {
     turns = new Turns(spec.unit);
@@ -51,17 +75,22 @@ export async function prepareBlock(
   const built = createBlockStore(composed);
   target = built.store;
   // Before the block starts: a recording opens with its compat record, a
-  // replay of another artifact's transcript is refused.
-  checkReplayKey(manifest, built);
+  // replay of another artifact's transcript (or unit declaration) is
+  // refused.
+  checkReplayKey(manifest, built, spec);
   const prepared: BlockRun = {
     guest,
     manifest,
     built,
     run: () => {
       if (spec === undefined || turns === undefined) return guest.run();
+      const turnGuest: TurnGuest = { turn: (budget) => guest.turn(budget), stamp };
+      if (guest.turnLimit !== undefined) turnGuest.turnLimit = (unit, n) => guest.turnLimit?.(unit, n);
       const drive: DriveOptions = {
-        guest,
+        guest: turnGuest,
         spec,
+        clock: () => built.sources?.peekMonotonicNs(),
+        advanceClockTo: (at) => built.sources?.advanceMonotonicTo(at),
         turns,
         recording: built.recording,
         replaying: built.replaying,
