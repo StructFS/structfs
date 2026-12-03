@@ -244,10 +244,15 @@ fn ended_held() -> RuntimeError {
     RuntimeError::Store(StoreError::cancelled(hold::ENDED_HELD))
 }
 
-/// A seek to a unit of a Block that exports no `turn_stamp`.
-fn unexported(target: &UnitPoint) -> RuntimeError {
+/// A seek to a unit of a Block with no stamp: it exports no `turn_stamp`,
+/// or a counter reads negative (which the stamp's contract rules out).
+fn unexported(target: &UnitPoint, declares: bool) -> RuntimeError {
+    let why = match declares {
+        true => "a counter reads negative",
+        false => "the block exports no turn_stamp, or it reads negative",
+    };
     RuntimeError::Store(StoreError::conflict(format!(
-        "cannot seek to {}: the block exports no turn_stamp",
+        "cannot seek to {}: {why}",
         target.describe()
     )))
 }
@@ -412,7 +417,7 @@ impl CoreWasmBlock {
                     ))));
                 }
                 let now = counter_in(store, guest, spec, unit.as_deref())
-                    .ok_or_else(|| unexported(&target))?;
+                    .ok_or_else(|| unexported(&target, spec.multi()))?;
                 if unit.is_none() && now > target.at {
                     return Err(unit_refused(&target, now));
                 }

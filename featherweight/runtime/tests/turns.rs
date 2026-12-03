@@ -5890,6 +5890,25 @@ async fn a_turn_line_limit_outside_the_declared_units_diverges() {
     }
 }
 
+/// A counter that reads negative leaves the Block unstamped; a seek then
+/// says so, never that the Block exports no `turn_stamp`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_negative_counter_is_named_when_a_seek_needs_it() {
+    let beats = r#"(global $beats (export "beat_stamp") (mut i64) (i64.const 0))"#;
+    assert!(units_wat().contains(beats));
+    let wat = units_wat().replace(
+        beats,
+        r#"(global $beats (export "beat_stamp") (mut i64) (i64.const -1000000))"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let (_, provider) = record_seeded_run(dir.path(), &wat, &["3000"]).await;
+    let seek = seek_unit_runtime(&provider, None, 1500, false);
+    let cell = finish(instantiate(&seek, dir.path(), &wat, &["3000"])).await;
+    assert_eq!(cell.state(), BlockState::Failed);
+    let error = cell.last_error().unwrap();
+    assert!(error.contains("a counter reads negative"), "{error}");
+}
+
 /// Spec 16 test 41: each refusal of *The manifest* is `invalid_argument`
 /// at load.
 #[tokio::test(flavor = "multi_thread")]

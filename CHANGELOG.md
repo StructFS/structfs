@@ -80,7 +80,10 @@ marks changes that need caller edits or change observable behaviour.
   `remainder: {budget, limits}`. Checkpoints and `turn` reads carry `units`
   and a stamp map. An undeclared unit is `invalid_argument`. `fw --at
   BLOCK@UNIT=N` names the unit (`BLOCK` what precedes the last `@`, `UNIT`
-  what precedes the first `=` after it). A single-unit Block's lines,
+  what precedes the first `=` after it; a unit the recording does not
+  declare is a usage error, `invalid_argument`, before anything runs). A
+  seek needing a stamp that a negative counter withholds says so. A
+  single-unit Block's lines,
   checkpoints and `turn` reads are unchanged. The fixture
   `turn-counter-units` stands in for zaqaru's board; it, its
   `-limittrap` variant and the cross-host recording

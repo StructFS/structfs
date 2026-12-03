@@ -310,7 +310,14 @@ fn seeks_land_in_a_second_unit() {
             "counted/c@bars=10",
         ],
     );
+    // An undeclared unit is `invalid_argument`, the `--at` echoed as given.
     assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot seek to --at counted/c@bars=10: invalid argument")
+            && stderr.contains("declares no unit 'bars' (its units: ticks, beats)"),
+        "{stderr}"
+    );
 }
 
 /// A run-driven public block that reads `count` from counters `c` and `d`

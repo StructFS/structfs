@@ -232,7 +232,10 @@ impl Stamp {
     }
 
     /// The counter in `unit` (`None`: the primary, which `primary` names
-    /// for a map). A one-unit stamp is its only unit's, whatever is asked.
+    /// for a map). A one-unit stamp is its only unit's, whatever is asked —
+    /// `Stamp::One(n).counter(Some("bogus"), None)` is `Some(n)`, since a
+    /// single unit's name is never recorded — so check `unit` against the
+    /// Block's declaration first.
     pub fn counter(&self, unit: Option<&str>, primary: Option<&str>) -> Option<u64> {
         match self {
             Stamp::One(n) => Some(*n),
@@ -740,10 +743,20 @@ pub fn unit_horizon_in(lines: &[Value], unit: Option<&str>, at: u64) -> Result<u
         Some(unit) => format!("{unit} {at}"),
         None => format!("stamp {at}"),
     };
+    let units = declared_units(lines);
+    // A unit the recording's Block does not declare (spec 16, *In any
+    // unit*).
+    if let (Some(unit), Some(units)) = (unit, &units) {
+        if !units.iter().any(|declared| declared == unit) {
+            return Err(Error::invalid_argument(format!(
+                "cannot seek to {named}: the block declares no unit '{unit}' (its units: {})",
+                units.join(", ")
+            )));
+        }
+    }
     if at == 0 {
         return Ok(0);
     }
-    let units = declared_units(lines);
     let primary = units.as_ref().and_then(|units| units.first()).cloned();
     let counter =
         |line: &Value| stamp_of(line).and_then(|stamp| stamp.counter(unit, primary.as_deref()));

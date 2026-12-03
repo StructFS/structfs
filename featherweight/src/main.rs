@@ -824,9 +824,11 @@ fn seek_horizons(
 
 /// Every other block's horizon for a seek of `block` to `stamp` (spec 16,
 /// *Seek to a unit*): the session-log `seq` of `block`'s last operation
-/// before its landing point, as `--at SEQ` would place them.
+/// before its landing point, as `--at SEQ` would place them. `at` is the
+/// `--at` value as given, echoed in usage errors.
 fn unit_horizons(
     dir: &std::path::Path,
+    at: &str,
     block: &str,
     unit: Option<&str>,
     stamp: u64,
@@ -836,7 +838,7 @@ fn unit_horizons(
         .and_then(|mut log| featherweight_runtime::transcript::read_log_sync(&mut log))
         .unwrap_or_else(|e| usage_error(format!("cannot read {}: {e}", file.display())));
     let ops = featherweight_runtime::transcript::unit_horizon_in(&lines, unit, stamp)
-        .unwrap_or_else(|e| usage_error(format!("cannot seek to --at {block}@{stamp}: {e}")));
+        .unwrap_or_else(|e| usage_error(format!("cannot seek to --at {at}: {e}")));
     if ops == 0 {
         return Arc::new(|_: &str| Some(0));
     }
@@ -848,12 +850,12 @@ fn unit_horizons(
         .map(|entry| entry.seq)
         .unwrap_or_else(|| {
             usage_error(format!(
-                "cannot seek to --at {block}@{stamp}: the session log holds fewer than {ops} \
-                 of its operations"
+                "cannot seek to --at {at}: the session log holds fewer than {ops} of its \
+                 operations"
             ))
         });
     let cursors = SessionEntry::cursors_at(&session, landing)
-        .unwrap_or_else(|e| usage_error(format!("cannot seek to --at {block}@{stamp}: {e}")));
+        .unwrap_or_else(|e| usage_error(format!("cannot seek to --at {at}: {e}")));
     Arc::new(move |key: &str| Some(cursors.get(key).copied().unwrap_or(0)))
 }
 
@@ -914,7 +916,13 @@ fn transcript_mode(modes: &Modes) -> TranscriptMode {
             Some(At::Unit(target, unit, stamp)) => {
                 return TranscriptMode::SeekStamp {
                     provider: transcript_provider(dir.clone(), false),
-                    to: unit_horizons(dir, &target, unit.as_deref(), stamp),
+                    to: unit_horizons(
+                        dir,
+                        modes.at.as_deref().unwrap_or_default(),
+                        &target,
+                        unit.as_deref(),
+                        stamp,
+                    ),
                     target,
                     unit,
                     stamp,
