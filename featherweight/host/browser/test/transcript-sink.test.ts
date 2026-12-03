@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 
+import { StoreError } from "../structfs-host.ts";
 import { fromJsonl, RecordingStore, toJsonl } from "../transcript.ts";
 import { isTaggedLine } from "../value-json.ts";
 import {
@@ -92,18 +93,16 @@ async function throwingSink(failAt: number) {
   return { calls, handle, error, lines: fromJsonl(mgmt.transcript("held/c") ?? "") };
 }
 
-test("a sink that throws fails the instance, naming the sink; the guest and the recording never see it", async () => {
+test("a sink that throws stops the recording and fails the instance, naming the sink", async () => {
+  const clean = await throwingSink(Number.MAX_SAFE_INTEGER);
   const { calls, handle, error, lines } = await throwingSink(3);
   // Given nothing after its first throw.
   assert.equal(calls, 3);
   assert.deepEqual([handle["state"], handle["code"]], ["failed", 1]);
   assert.ok(error instanceof Error && /transcript sink/.test(error.message) && /disk full at line 3/.test(error.message), String(error));
-  // No operation was answered with the sink's error, and none recorded twice.
-  const text = JSON.stringify(lines, (_key, value: unknown) => (typeof value === "bigint" ? String(value) : value));
-  assert.ok(!text.includes("disk full"), "the sink's error reached the recording");
-  const ops = lines.filter((line) => line.op === "read" || line.op === "write").map((line) => `${line.op} ${String(line.path)}`);
-  const reads = ops.filter((op) => op.startsWith("read iso/self/args"));
-  assert.equal(new Set(reads).size, reads.length, `an operation recorded twice: ${reads.join(", ")}`);
+  // The recording stopped where the sink did: the lines it took, which
+  // are the clean run's first two — what natively the file holds.
+  assert.deepEqual(lines, clean.lines.slice(0, 2));
 });
 
 test("a sink that fails on its first line (the compat record, before the instance exists) fails the run", async () => {
@@ -121,32 +120,70 @@ test("a sink that fails only on the run's last line fails the run, as natively a
   assert.equal(last.calls, clean.calls);
   assert.deepEqual([last.handle["state"], last.handle["code"]], ["failed", 1]);
   assert.ok(last.error instanceof Error && /transcript sink/.test(last.error.message), String(last.error));
-  // Its in-memory transcript is the clean run's: nothing it answered changed.
-  assert.deepEqual(last.lines, clean.lines);
+  // Its recording stopped before the line the sink refused.
+  assert.deepEqual(last.lines, clean.lines.slice(0, -1));
 });
 
-test("a recording's sink that throws never throws into the store, nor from endSink", () => {
+test("a failed append fails its operation and every later recorded one (spec 12), as natively", () => {
   const told: unknown[] = [];
-  let calls = 0;
+  const given: string[] = [];
+  const done: string[] = [];
   const recording = new RecordingStore(
-    { read: () => 1, write: (path) => path },
     {
-      sink: () => {
-        calls += 1;
-        throw new Error("full");
+      read: (path) => {
+        done.push(`read ${path}`);
+        return 1;
+      },
+      write: (path) => {
+        done.push(`write ${path}`);
+        return path;
+      },
+    },
+    {
+      sink: (line) => {
+        if (given.length === 2) throw new Error("full");
+        given.push(line);
       },
       onSinkError: (error) => told.push(error),
     },
   );
-  // Repeated reads: one plain line, then a repeat line held open.
-  for (let i = 0; i < 5; i += 1) assert.equal(recording.read("x"), 1);
-  assert.equal(recording.write("y", 2), "y");
+  const sinkFailed = (error: unknown): boolean =>
+    error instanceof StoreError && /transcript sink failed/.test(error.message) && /full/.test(error.message);
+  assert.equal(recording.read("a"), 1);
+  assert.equal(recording.write("b", 2), "b");
+  // The third line is refused: the operation that needed it fails...
+  assert.throws(() => recording.write("c", 3), sinkFailed);
+  // ...and so does every later recorded one, though it was carried out.
+  assert.throws(() => recording.read("d"), sinkFailed);
+  assert.throws(() => recording.write("e", 5), sinkFailed);
+  assert.deepEqual(done, ["read a", "write b", "write c", "read d", "write e"]);
   assert.doesNotThrow(() => recording.endSink());
-  assert.equal(calls, 1);
   assert.equal(told.length, 1);
+  // The recording stopped at what the sink took.
+  assert.equal(recording.jsonl(), `${given.map((line) => toJsonl(fromJsonl(line))).join("\n")}\n`);
+  assert.equal(fromJsonl(recording.jsonl()).length, 2);
+});
+
+test("a sink failing on an open repeat line at the end never throws from endSink", () => {
+  let calls = 0;
+  let ending = false;
+  const recording = new RecordingStore(
+    { read: () => 1, write: (path) => path },
+    {
+      sink: () => {
+        if (ending) throw new Error("full");
+        calls += 1;
+      },
+    },
+  );
+  // Repeated reads: plain lines, then a repeat line held open.
+  for (let i = 0; i < 8; i += 1) assert.equal(recording.read("x"), 1);
+  const before = fromJsonl(recording.jsonl()).length;
+  assert.equal(calls, before - 1, "the open repeat line was not held back");
+  ending = true;
+  assert.doesNotThrow(() => recording.endSink());
   assert.ok(recording.sinkError instanceof Error);
-  // Every operation recorded once, as it was answered.
-  assert.ok(recording.jsonl().split("\n").every((line) => !line.includes("full")));
+  assert.equal(fromJsonl(recording.jsonl()).length, before - 1);
 });
 
 test("without a sink for a key, its recording stays in memory only", async () => {

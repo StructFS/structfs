@@ -654,13 +654,17 @@ export class RecordingStore implements HostStore {
   /// How many lines the sink has been given.
   private sunk = 0;
   /// What the sink threw, the first time it did: it is given nothing
-  /// more.
+  /// more, and the recording has stopped.
   sinkError: unknown = undefined;
 
-  /// Give the sink the lines before `end`. A sink that throws never
-  /// reaches the store path (the guest's answer, the recording): its
-  /// first error is kept, it is given nothing more, and `onSinkError` is
-  /// told.
+  /// Give the sink the lines before `end`. A sink that throws stops the
+  /// recording, as natively a failed append poisons its recorder (spec
+  /// 12, *Recording*: "the operation that needed the line fails, and so
+  /// does every later one"): its first error is kept, the in-memory
+  /// recording is cut back to the lines the sink took (the transcript
+  /// natively written), nothing more is recorded, and `onSinkError` is
+  /// told. Never throws: the operation recording the line fails in
+  /// `check`.
   private give(end: number): void {
     const sink = this.sink;
     if (sink === undefined) return;
@@ -672,12 +676,23 @@ export class RecordingStore implements HostStore {
     } catch (error) {
       this.sink = undefined;
       this.sinkError = error;
+      this.entries.length = this.sunk;
+      this.encoder.run = undefined;
+      this.last = undefined;
       try {
         this.onSinkError?.(error);
       } catch {
         // Told once; its own failure changes nothing.
       }
     }
+  }
+
+  /// The recording stopped (its sink failed): every recorded operation
+  /// fails from then on, with the sink's error.
+  private check(): void {
+    if (this.sinkError === undefined) return;
+    const why = this.sinkError instanceof Error ? this.sinkError.message : String(this.sinkError);
+    throw new StoreError(status.OTHER, `the transcript sink failed; recording stopped: ${why}`, { kind: "other" });
   }
 
   /// Give the sink every line that is final: all but a repeat line still
@@ -746,6 +761,8 @@ export class RecordingStore implements HostStore {
 
   /// Record one operation's line, or count it into a repeat line.
   private push(entry: Operation): void {
+    // A stopped recording records nothing more.
+    if (this.sinkError !== undefined) return;
     this.operations += 1;
     // The clock advance since the last line, if any, rides on this one
     // (part of its identity), as natively.
@@ -784,7 +801,7 @@ export class RecordingStore implements HostStore {
   private flushPins(): void {
     if (this.lens === undefined) return;
     const pins: TranscriptLine[] = this.lens.takePending();
-    if (pins.length === 0) return;
+    if (pins.length === 0 || this.sinkError !== undefined) return;
     // A class record ends the repeat line in progress.
     this.encoder.run = undefined;
     this.entries.push(...(pins as TranscriptEntry[]));
@@ -798,18 +815,9 @@ export class RecordingStore implements HostStore {
       this.flushPins();
       return this.inner.read(path);
     }
+    let value: StoreValue | undefined;
     try {
-      const value = this.inner.read(path);
-      this.flushPins();
-      this.push(this.stamped({
-        op: "read",
-        path,
-        answer:
-          value === undefined
-            ? "absent"
-            : { found: { parsed: value } },
-      }));
-      return value;
+      value = this.inner.read(path);
     } catch (error) {
       this.flushPins();
       this.push(this.stamped({
@@ -817,8 +825,21 @@ export class RecordingStore implements HostStore {
         path,
         answer: { failed: toTranscriptError(error) },
       }));
+      this.check();
       throw error;
     }
+    this.flushPins();
+    this.push(this.stamped({
+      op: "read",
+      path,
+      answer:
+        value === undefined
+          ? "absent"
+          : { found: { parsed: value } },
+    }));
+    // Recorded, or the operation fails (spec 12: a failed append).
+    this.check();
+    return value;
   }
 
   write(path: string, value: StoreValue): string {
@@ -834,23 +855,29 @@ export class RecordingStore implements HostStore {
       if (cls === "effect" && this.recordEffects) entry.payload = { parsed: value };
       return this.stamped(entry);
     };
+    let resultPath: string;
     try {
-      const resultPath = this.inner.write(path, value);
-      this.flushPins();
-      this.push(keep({ op: "write", path, answer: { wrote: resultPath } }));
-      return resultPath;
+      resultPath = this.inner.write(path, value);
     } catch (error) {
       this.flushPins();
       this.push(keep({ op: "write", path, answer: { failed: toTranscriptError(error) } }));
+      this.check();
       throw error;
     }
+    this.flushPins();
+    this.push(keep({ op: "write", path, answer: { wrote: resultPath } }));
+    // Recorded, or the operation fails (spec 12: a failed append).
+    this.check();
+    return resultPath;
   }
 
   /// Record a refusal that happened before the store saw the operation
   /// (a payload the boundary decoder rejected): the refusal is the
-  /// answer, and there is no payload to digest.
+  /// answer, and there is no payload to digest. A stopped recording's
+  /// error replaces it.
   recordRefusal(op: "read" | "write", path: string, error: unknown): void {
     this.push(this.stamped({ op, path, answer: { failed: toTranscriptError(error) } }));
+    this.check();
   }
 }
 

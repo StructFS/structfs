@@ -646,11 +646,13 @@ line once it is final, in order, as one tagged Value JSON document —
 recorded but a repeat line still growing, which goes once it ends or
 the recording does (an instance's finish, failure or release), so what a
 sink holds is always the recording's prefix in whole lines (a seek or a
-restore's `until` within it replays). A sink that throws never reaches
-the Block or the in-memory recording: it is given nothing more, and its
-instance fails with an error naming the sink (a run that would have
-finished fails when its last lines cannot be given, as natively a
-recording that cannot be finished fails its run). `ManagementOptions.
+restore's `until` within it replays). A sink that throws stops the
+recording, as spec 12 says of a failed append and as natively: the
+operation that needed the line fails, and so does every later recorded
+one, with the sink's error; the in-memory recording keeps only the lines
+the sink took; and the instance fails with an error naming the sink (a
+run that would have finished fails when its last lines cannot be given,
+as natively a recording that cannot be finished fails its run). `ManagementOptions.
 transcripts` may answer a promise, so a restore's `replay` loads one back
 from storage (IndexedDB, a file).
 
@@ -900,7 +902,15 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   `lost` for them. A host port is claimed while a first instance's
   listener is bound on it (another first instance's listen there answers
   `conflict`). A fork the page must reach is restored in a
-  `ManagementStore` of its own, where it is the first instance. Each Block's endpoint is named for its transcript key, one to one
+  `ManagementStore` of its own, where it is the first instance. A later
+  instance's links to Blocks of its own assembly (the peer's endpoint
+  name in any case) reach the peer key's instance **with the same count**
+  (`held/web#2`'s `db` is `held/db#2`): an instance here holds one Block,
+  so a page that forks a group restores its Blocks together, their counts
+  lining up; with no such instance the link reaches nothing.
+  `grant(key, {count})` is told the key without its count and the count,
+  so a page can name another peer instead (a peer spelled with a count of
+  its own, `endpointName("held/db#3")`, is kept). Each Block's endpoint is named for its transcript key, one to one
   (`endpointName`: letters and digits as they are, any other byte as `_`
   and two hex digits, so `held/c#2` is `held_2fc_232`), and dropped from
   the switch when it stops. Guest ids are minted up to

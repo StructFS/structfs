@@ -434,8 +434,8 @@ test("a later instance (#n) publishes nothing: its listens are its own, the host
 test("a later instance's links reach its own instance's Blocks, never the first instance's", () => {
   const network = new BrowserNetwork();
   const asked: string[] = [];
-  const granted = instanceNetwork(network, (key) => {
-    asked.push(key);
+  const granted = instanceNetwork(network, (key, { count }) => {
+    asked.push(`${key} ${count}`);
     // web links `db` to its assembly's db, and `ext` to a Block of another.
     return key.endsWith("/web") ? { links: { db: endpointName("held/db"), ext: endpointName("other/svc") } } : {};
   });
@@ -444,7 +444,8 @@ test("a later instance's links reach its own instance's Blocks, never the first 
   const svc = granted.view("other/svc");
   const db2 = granted.view("held/db#2");
   const web2 = granted.view("held/web#2");
-  assert.deepEqual(asked, ["held/db", "held/web", "other/svc", "held/db", "held/web"]);
+  // The callback is told the key without its count, and the count.
+  assert.deepEqual(asked, ["held/db 1", "held/web 1", "other/svc 1", "held/db 2", "held/web 2"]);
   db.write("tcp/listen", map({ port: 5432 }));
   db2.write("tcp/listen", map({ port: 5432 }));
   svc.write("tcp/listen", map({ port: 7000 }));
@@ -454,6 +455,31 @@ test("a later instance's links reach its own instance's Blocks, never the first 
   // A link outside its assembly is kept as granted.
   web2.write("tcp/connect", map({ to: "ext:7000" }));
   assert.notEqual(svc.read("tcp/listeners/0/accept"), undefined);
+});
+
+test("a later instance's links are rewritten whatever the peer's case, and pair by count", () => {
+  /// Which of `dbKeys` a `fork` of web reaches through its `db` link, spelled `peer`.
+  const reached = (peer: string, fork: string, dbKeys: string[], links?: Record<string, string>): string[] => {
+    const network = new BrowserNetwork();
+    const granted = instanceNetwork(network, (key) => (key.endsWith("/web") ? { links: links ?? { db: peer } } : {}));
+    const dbs = dbKeys.map((key) => [key, granted.view(key)] as const);
+    for (const [, view] of dbs) view.write("tcp/listen", map({ port: 5432 }));
+    const web = granted.view(fork);
+    try {
+      web.write("tcp/connect", map({ to: "db:5432" }));
+    } catch {
+      // Nothing listening there: refused.
+    }
+    return dbs.filter(([, view]) => view.read("tcp/listeners/0/accept") !== undefined).map(([key]) => key);
+  };
+  // The switch compares names case-blind: every spelling is the fork's own.
+  for (const peer of ["held_2fdb", "HELD_2FDB", "held_2Fdb", "Held_2fDB"]) {
+    assert.deepEqual(reached(peer, "held/web#2", ["held/db", "held/db#2"]), ["held/db#2"], peer);
+  }
+  // Paired by count: web#3 reaches db#3, here none (failing closed).
+  assert.deepEqual(reached("held_2fdb", "held/web#3", ["held/db", "held/db#2"]), []);
+  // A peer named with a count of its own is kept as named.
+  assert.deepEqual(reached("", "held/web#3", ["held/db", "held/db#2"], { db: endpointName("held/db#2") }), ["held/db#2"]);
 });
 
 test("page streams: cancel shuts receive only; close ends a pending read cleanly", async () => {

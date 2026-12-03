@@ -637,12 +637,16 @@ function keyOfEndpoint(name: string): string | undefined {
  * key (`endpointName`), and dropped from the switch when it stops. A
  * later instance's links to Blocks of its own assembly reach its own
  * instance's (`#n`) Blocks, as natively each instance is a scope of its
- * own. The
+ * own. An instance here holds one Block, so "its own instance's" peer is
+ * the peer key's instance with the same count: a page that forks a group
+ * restores its Blocks together, so their counts line up (or names, from
+ * `grant`'s `count`, a peer with a count of its own, which is kept). The
  * page reaches a Block's published port with `network.connect(port)` (and
  * `whenListening`). Published host ports are the first instance's (spec
  * 16, *Restoring*): a later instance — a fork restored beside it, or
  * another spawn, its key carrying `#n` — is granted what `grant` gives its
- * key without the count, less every publication and pass-through: its
+ * key without the count (`grant(key, {count})`, the first instance's count
+ * 1), less every publication and pass-through: its
  * listeners listen on its own endpoint (`published: false`) whether or
  * not the first instance holds the port, and never contend for host
  * ports nor read `lost` for them. A host port is claimed while a first
@@ -652,28 +656,30 @@ function keyOfEndpoint(name: string): string | undefined {
  */
 export function instanceNetwork(
   network: BrowserNetwork,
-  grant: (key: string) => NetworkGrant = () => ({}),
+  grant: (key: string, instance: { count: number }) => NetworkGrant = () => ({}),
   importName = "net",
 ): InstanceNetwork {
   return {
     import: importName,
     view: (key) => {
       const count = /#\d+$/.exec(key);
-      if (count === null) return network.view(endpointName(key), grant(key), { claimAtBind: true });
+      if (count === null) return network.view(endpointName(key), grant(key, { count: 1 }), { claimAtBind: true });
       const base = key.slice(0, count.index);
-      const granted = { ...grant(base) };
+      const granted = { ...grant(base, { count: Number(count[0].slice(1)) }) };
       delete granted.publish;
       delete granted.allow_unpublished;
       // Its links reach its own instance's Blocks: a peer that is another
       // Block of the same assembly (`endpointName` of a key there with no
-      // count) is that Block of this instance (`#n`), never the first
-      // instance's.
+      // count, in any case: the switch compares names case-blind) is that
+      // Block's instance with the same count (`#n`), never the first
+      // instance's. A peer the grant names with a count of its own
+      // (`endpointName("held/db#3")`) is kept as named.
       const slash = base.lastIndexOf("/");
       const assembly = slash < 0 ? undefined : base.slice(0, slash + 1);
       if (granted.links !== undefined && assembly !== undefined) {
         granted.links = Object.fromEntries(
           Object.entries(granted.links).map(([name, peer]) => {
-            const peerKey = keyOfEndpoint(peer);
+            const peerKey = keyOfEndpoint(peer.toLowerCase());
             const ours = peerKey !== undefined && peerKey.startsWith(assembly) && !peerKey.includes("#");
             return [name, ours ? endpointName(`${peerKey}${count[0]}`) : peer];
           }),
