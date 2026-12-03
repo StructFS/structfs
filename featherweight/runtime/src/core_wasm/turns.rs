@@ -159,7 +159,9 @@ fn target_unit(spec: &TurnSpec, point: &UnitPoint) -> Result<Option<String>> {
     match point.unit.as_deref() {
         None => Ok(None),
         Some(unit) if unit == spec.unit => Ok(None),
-        Some(unit) if spec.index_of(unit).is_some() => Ok(Some(unit.to_string())),
+        Some(unit) if spec.index_of(unit).is_some() || unit == turn::TIME_UNIT => {
+            Ok(Some(unit.to_string()))
+        }
         Some(unit) => Err(RuntimeError::Store(StoreError::invalid_argument(format!(
             "cannot seek to {unit} {}: the block declares no unit '{unit}' (it declares {})",
             point.at,
@@ -196,6 +198,24 @@ fn turn_trap(error: wasmtime::Error) -> RuntimeError {
         return RuntimeError::Store(StoreError::resource_limit("the turn exceeded its backstop"));
     }
     RuntimeError::wasm("turn", format!("{error:#}"))
+}
+
+/// The Block's counter in `unit` now (`None`: the primary): in `time`, its
+/// virtual clock as the replay's fast-forward puts it (spec 16, *The `time`
+/// unit*). `None` when it counts nothing there (no `turn_stamp`, or a live
+/// clock).
+fn counter_in(
+    store: &mut TurnStore,
+    guest: &Guest<'_>,
+    spec: &TurnSpec,
+    unit: Option<&str>,
+) -> Option<u64> {
+    if unit == Some(turn::TIME_UNIT) {
+        return namespace(store)
+            .replay_clock_ns()
+            .and_then(|ns| u64::try_from(ns).ok());
+    }
+    guest.stamp(store)?.counter(unit, Some(&spec.unit))
 }
 
 /// A seek to `target` that the run cannot land: it reached `now` in the
@@ -378,16 +398,38 @@ impl CoreWasmBlock {
             // unit's counter reaches its point (the primary's: equals it).
             if let Some(target) = namespace(store).stamp_horizon() {
                 let unit = target_unit(spec, &target)?;
-                let now = guest
-                    .stamp(store)
-                    .and_then(|now| now.counter(unit.as_deref(), Some(&spec.unit)))
+                if unit.as_deref() == Some(turn::TIME_UNIT) && namespace(store).clock_ns().is_none()
+                {
+                    return Err(RuntimeError::Store(StoreError::conflict(format!(
+                        "cannot seek to {}: the time unit needs a virtual clock",
+                        target.describe()
+                    ))));
+                }
+                let now = counter_in(store, guest, spec, unit.as_deref())
                     .ok_or_else(|| unexported(&target))?;
                 if unit.is_none() && now > target.at {
                     return Err(unit_refused(&target, now));
                 }
-                if now >= target.at {
-                    self.landed(store, guest, &mut tracker, &status, count, &hold, None)
-                        .await?;
+                // In `time`, also the instant inside the idle stretch that
+                // follows an idle return, when the next line's advance
+                // covers it (spec 16, *The `time` unit*).
+                let inside = unit.as_deref() == Some(turn::TIME_UNIT)
+                    && matches!(status, Status::Idle(_))
+                    && now < target.at
+                    && target.at <= now.saturating_add(namespace(store).next_advance_ns());
+                if now >= target.at || inside {
+                    let inside = inside.then(|| i64::try_from(target.at).unwrap_or(i64::MAX));
+                    self.landed(
+                        store,
+                        guest,
+                        &mut tracker,
+                        &status,
+                        count,
+                        &hold,
+                        None,
+                        inside,
+                    )
+                    .await?;
                 }
             }
             // A recorded turn a seek to a unit splits: its targets as
@@ -406,12 +448,14 @@ impl CoreWasmBlock {
                     let mut targets = recorded.clone();
                     if let Some(target) = namespace(store).stamp_horizon() {
                         let unit = target_unit(spec, &target)?;
-                        let now = guest
-                            .stamp(store)
-                            .and_then(|now| now.counter(unit.as_deref(), Some(&spec.unit)))
-                            .unwrap_or_default();
+                        let now =
+                            counter_in(store, guest, spec, unit.as_deref()).unwrap_or_default();
                         let left = target.at.saturating_sub(now);
                         match &unit {
+                            // `time` is no budget: a turn is never split for
+                            // it (its point lands at a boundary, or inside
+                            // an idle stretch).
+                            Some(unit) if unit == turn::TIME_UNIT => {}
                             // Rule 3: the budget becomes the smaller of the
                             // recorded one and N − s.
                             None if now.saturating_add(recorded.budget) > target.at => {
@@ -525,10 +569,8 @@ impl CoreWasmBlock {
                 NextTurn::Ended => {
                     if let Some(target) = namespace(store).stamp_horizon() {
                         let unit = target_unit(spec, &target)?;
-                        let now = guest
-                            .stamp(store)
-                            .and_then(|now| now.counter(unit.as_deref(), Some(&spec.unit)))
-                            .unwrap_or_default();
+                        let now =
+                            counter_in(store, guest, spec, unit.as_deref()).unwrap_or_default();
                         return Err(unit_refused(&target, now));
                     }
                     return Ok(0);
@@ -668,8 +710,17 @@ impl CoreWasmBlock {
                     status = Status::Running {
                         remainder: Some(rest),
                     };
-                    self.landed(store, guest, &mut tracker, &status, count, &hold, None)
-                        .await?;
+                    self.landed(
+                        store,
+                        guest,
+                        &mut tracker,
+                        &status,
+                        count,
+                        &hold,
+                        None,
+                        None,
+                    )
+                    .await?;
                     namespace(store).end_grant().await;
                     continue;
                 }
@@ -681,10 +732,7 @@ impl CoreWasmBlock {
                 (namespace(store).stamp_horizon(), result)
             {
                 let unit = target_unit(spec, &target)?;
-                let now = stamped
-                    .as_ref()
-                    .and_then(|now| now.counter(unit.as_deref(), Some(&spec.unit)))
-                    .unwrap_or_default();
+                let now = counter_in(store, guest, spec, unit.as_deref()).unwrap_or_default();
                 if now < target.at {
                     return Err(unit_refused(&target, now));
                 }
@@ -697,6 +745,7 @@ impl CoreWasmBlock {
                         count,
                         &hold,
                         Some("it has finished"),
+                        None,
                     )
                     .await?;
                 }
@@ -878,11 +927,18 @@ impl CoreWasmBlock {
         count: u64,
         hold: &Held,
         refuse: Option<&str>,
+        inside: Option<i64>,
     ) -> Result<()> {
         // Landed with a split turn's remainder to run: inside that turn.
         let split = matches!(status, Status::Running { remainder: Some(_) });
-        if !namespace(store).land(split).await? {
+        let idle = matches!(status, Status::Idle(_));
+        if !namespace(store).land(split, idle, inside).await? {
             return Ok(());
+        }
+        // Held at the landing: its wake set, as the prefix left it, is
+        // what its `turn` reads.
+        if let (Some((holds, key)), Some(turns)) = (hold, namespace(store).turns()) {
+            holds.report(key, None, None, count, turns.wake().map(|wake| wake.value));
         }
         if let Some((holds, _)) = hold {
             let cell = namespace(store).block_cell();
@@ -994,7 +1050,7 @@ impl CoreWasmBlock {
             let Status::Idle(None) = status else {
                 return Ok(Gate::Run);
             };
-            *status = Status::Idle(Some(Self::idle(namespace(store).idle_wait().await?)));
+            *status = Status::Idle(Self::idle(namespace(store).idle_wait().await?));
             return Ok(Gate::Run);
         };
         loop {
@@ -1021,7 +1077,7 @@ impl CoreWasmBlock {
                 }
                 if let Status::Idle(None) = status {
                     match namespace(store).idle_due() {
-                        Some(woke) => *status = Status::Idle(Some(Self::idle(woke?))),
+                        Some(woke) => *status = Status::Idle(Self::idle(woke?)),
                         None => return Ok(Gate::Observe),
                     }
                 }
@@ -1046,7 +1102,7 @@ impl CoreWasmBlock {
             if cell.shutdown_requested() {
                 if let Status::Idle(None) = status {
                     // Shutdown is a wake: the wait answers at once.
-                    *status = Status::Idle(Some(Self::idle(namespace(store).idle_wait().await?)));
+                    *status = Status::Idle(Self::idle(namespace(store).idle_wait().await?));
                 }
                 holds.enter_released();
                 return Ok(Gate::Run);
@@ -1055,12 +1111,19 @@ impl CoreWasmBlock {
                 // The wake set is armed; the instance becoming held disarms
                 // it again (re-armed at the release). An observation ends
                 // the wait too, without waking the Block.
-                let (held, c) = (holds.clone(), cell.clone());
+                // A `time` breakpoint set meanwhile joins its time wakes:
+                // the wait begins again, resumed where it began.
+                let (held, c, k) = (holds.clone(), cell.clone(), key.clone());
+                let time_break = holds.time_break(key);
                 let woke = namespace(store)
-                    .idle_wait_or_held(Arc::new(move || held.held() || c.observations_pending()))
+                    .idle_wait_or_held(Arc::new(move || {
+                        held.held() || c.observations_pending() || held.time_break(&k) != time_break
+                    }))
                     .await?;
-                match woke {
-                    Some(woke) => *status = Status::Idle(Some(Self::idle(woke))),
+                match woke.map(Self::idle) {
+                    Some(Some(woke)) => *status = Status::Idle(Some(woke)),
+                    // The clock reached a `time` breakpoint: held, idle.
+                    Some(None) => {}
                     // Time stands still while held: the wait begins afresh
                     // at the release. (One an observation broke resumes.)
                     None if holds.held() => {
@@ -1557,9 +1620,12 @@ impl CoreWasmBlock {
         Ok(Value::Map(part))
     }
 
-    fn idle(exit: IdleExit) -> structfs_core_store::Value {
+    /// The `woke` an idle wait ended with; `None` when the clock reached a
+    /// `time` breakpoint instead (the Block is held, idle).
+    fn idle(exit: IdleExit) -> Option<structfs_core_store::Value> {
         match exit {
-            IdleExit::Woke(woke) => woke,
+            IdleExit::Woke(woke) => Some(woke),
+            IdleExit::Held => None,
         }
     }
 }

@@ -389,6 +389,10 @@ impl Wakes {
 pub(crate) enum IdleExit {
     /// A wake fired: the next ordinary turn begins with this `woke`.
     Woke(Value),
+    /// The clock reached a `time` breakpoint inside the idle stretch: the
+    /// Block took its stop hold, idle, and no turn is woken (spec 16,
+    /// *Breakpoints*).
+    Held,
 }
 
 /// A wake set as `iso/turn/wake` holds it: the value written (normalized)

@@ -789,7 +789,12 @@ impl Replay {
     /// Check `until` against the Block's checkpoint state and the
     /// transcript, before anything runs: before the checkpoint's own
     /// cursor or stamp, or past the transcript's end, is `conflict`.
-    pub(crate) async fn check(&self, key: &str, block: Option<&BlockPlan>) -> Result<(), Error> {
+    pub(crate) async fn check(
+        &self,
+        key: &str,
+        block: Option<&BlockPlan>,
+        live: bool,
+    ) -> Result<(), Error> {
         // A Block replays on from its checkpoint's cursor: one without a
         // cursor (it was not recording, or it ran live after a landing)
         // has no place in a transcript to continue from.
@@ -847,6 +852,15 @@ impl Replay {
                 // (spec 16, *Restoring*); the primary, named, is the stamp.
                 let unit = match point.unit.as_deref() {
                     None => None,
+                    // The runtime's own unit needs a virtual clock (spec 16,
+                    // *The `time` unit*).
+                    Some(unit) if unit == crate::turn::TIME_UNIT && live => {
+                        return Err(refused(
+                            "the time unit needs a virtual clock, and the checkpoint is live"
+                                .into(),
+                        ));
+                    }
+                    Some(unit) if unit == crate::turn::TIME_UNIT => Some(unit),
                     Some(unit) if block.units.first().is_some_and(|p| p == unit) => None,
                     Some(unit) if block.units.iter().any(|u| u == unit) => Some(unit),
                     Some(unit) => {
@@ -862,11 +876,18 @@ impl Replay {
                     None => format!("stamp {n}"),
                 };
                 let primary = block.units.first().map(String::as_str);
-                let Some(stamp) = block
-                    .stamp
-                    .as_ref()
-                    .and_then(|stamp| stamp.counter(unit, primary))
-                else {
+                let counter = match unit {
+                    // Its clock at the checkpoint.
+                    Some(crate::turn::TIME_UNIT) => block
+                        .iso
+                        .get(&structfs_core_store::path!("clock/monotonic_ns"))
+                        .and_then(|ns| number(Some(ns))),
+                    _ => block
+                        .stamp
+                        .as_ref()
+                        .and_then(|stamp| stamp.counter(unit, primary)),
+                };
+                let Some(stamp) = counter else {
                     return Err(refused(
                         "the checkpoint holds no stamp of that block (it exports no \
                          turn_stamp)"

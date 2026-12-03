@@ -1044,6 +1044,11 @@ impl Holds {
         if let Some(wake) = &info.wake {
             map.insert("wake".to_string(), wake.clone());
         }
+        // Under a virtual clock, the Block's `iso/time/monotonic`, peeked:
+        // where a `time` target or breakpoint landed (spec 16).
+        if let Some(time) = info.time() {
+            map.insert("time".to_string(), Value::Unsigned(time));
+        }
         // Breakpoints (spec 16): what the Block is stopped at, and what it
         // missed since its last release.
         if let Some(hit) = info.breakpoints.hit_value() {
@@ -1140,13 +1145,22 @@ impl Holds {
                     "{unit} {at} is already passed: the block's counter in {unit} is {counter}"
                 ));
             }
+            let timed = unit == crate::turn::TIME_UNIT;
             let id = info
                 .breakpoints
                 .add(crate::breakpoint::Breakpoint { unit, at })?;
             if !info.turning && !info.replaying {
                 info.breakpoints.take_effect(&now);
             }
-            Ok(id)
+            Ok((id, timed))
+        })
+        .map(|(id, timed)| {
+            // An idle wait keeps its time wakes: one in `time` joins them
+            // (the Block's gate looks again).
+            if timed {
+                self.notify();
+            }
+            id
         })
     }
 
@@ -1276,6 +1290,53 @@ impl Holds {
                 .evaluate(&now, result == crate::turn::FINISHED))
         })
         .unwrap_or(false)
+    }
+
+    /// The instant of `key`'s nearest `time` breakpoint in force, on its
+    /// `iso/time/monotonic` scale: a time wake of the runtime's own for its
+    /// idle wait (spec 16, *Units and breakpoints under determinism*).
+    pub(crate) fn time_break(&self, key: &str) -> Option<i64> {
+        let state = self.lock();
+        let info = state.blocks.get(key)?;
+        let primary = info.loaded.unit.clone()?;
+        let now = crate::breakpoint::Counters {
+            stamp: info.stamp.as_ref(),
+            primary: &primary,
+            time: info.time(),
+        };
+        let distance = *info.breakpoints.nearest(&now).get(crate::turn::TIME_UNIT)?;
+        let at = now.time?.saturating_add(distance);
+        i64::try_from(at).ok()
+    }
+
+    /// An idle `key`'s clock reached a `time` breakpoint inside its idle
+    /// stretch: it is hit, and the Block takes its stop hold, idle (spec 16,
+    /// *Breakpoints*, `time` breakpoints). Answers whether one was.
+    pub(crate) fn hit_time(&self, key: &str) -> bool {
+        self.change(|state| {
+            let run_driven = state.run_driven.is_some();
+            let Some(info) = state.blocks.get_mut(key) else {
+                return false;
+            };
+            let Some(primary) = info.loaded.unit.clone() else {
+                return false;
+            };
+            let time = info.time();
+            let stamp = info.stamp.clone();
+            let now = crate::breakpoint::Counters {
+                stamp: stamp.as_ref(),
+                primary: &primary,
+                time,
+            };
+            if !info.breakpoints.evaluate(&now, false) {
+                return false;
+            }
+            match run_driven {
+                true => state.solo.insert(key.to_string()),
+                false => state.stops.insert(key.to_string()),
+            };
+            true
+        })
     }
 
     /// What a checkpoint holds of `key`'s breakpoints, when it has any or

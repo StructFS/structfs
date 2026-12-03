@@ -733,6 +733,9 @@ pub fn declared_units(lines: &[Value]) -> Option<Vec<String>> {
 /// the stamps cannot say; it is counted before it here, and the target
 /// Block's own replay decides.)
 pub fn unit_horizon_in(lines: &[Value], unit: Option<&str>, at: u64) -> Result<u64, Error> {
+    if unit == Some(crate::turn::TIME_UNIT) {
+        return time_horizon(lines, at);
+    }
     let named = match unit {
         Some(unit) => format!("{unit} {at}"),
         None => format!("stamp {at}"),
@@ -788,6 +791,72 @@ pub fn unit_horizon_in(lines: &[Value], unit: Option<&str>, at: u64) -> Result<u
     }
     Err(Error::conflict(format!(
         "cannot seek to {named}: the transcript reaches {now} and no boundary at {at}"
+    )))
+}
+
+/// The virtual-clock ticks one recorded operation stands for (spec 16,
+/// *Clock advances*): its line's advance, and what its own clock reads and
+/// virtual waits consumed — as a seek's fast-forward counts them.
+fn clock_ticks_of(recorded: &Recorded) -> u64 {
+    let ticks = ticks_of(recorded.advance_ns());
+    let Recorded::Entry(entry) = recorded else {
+        return ticks;
+    };
+    if !matches!(entry.answer, TranscriptAnswer::Found(_)) || entry.op != "read" {
+        return ticks;
+    }
+    let components: Vec<&str> = entry.path.iter().collect();
+    let read = match components.as_slice() {
+        ["iso", "time", "now" | "now_unix_ns" | "monotonic"] => 1,
+        // A virtual wait advanced the clock by its span: one tick per
+        // millisecond (`IsoSources::advance_after`).
+        ["iso", "time", "after", ms] => ms
+            .parse::<u64>()
+            .unwrap_or(0)
+            .min(crate::determinism::MAX_AFTER_MS),
+        _ => 0,
+    };
+    ticks.saturating_add(read)
+}
+
+/// [`unit_horizon`] in the runtime's `time` unit (spec 16, *The `time`
+/// unit*), counted from the run's start (the clock at 0): how many
+/// operations come before the landing — the first boundary at which the
+/// clock reads `at` or past it, or the instant `at` inside an idle stretch
+/// (from an idle return to the next operation line, whose `advance_ns`
+/// covers it), whichever is first. A clock that never gets there is
+/// refused (`conflict`).
+fn time_horizon(lines: &[Value], at: u64) -> Result<u64, Error> {
+    let tick = crate::determinism::TICK_NS.unsigned_abs();
+    let mut ticks = 0u64;
+    // A turn is open; the last turn returned idle.
+    let (mut open, mut idle) = (false, false);
+    let mut count = 0u64;
+    for (i, (_, line)) in (0u64..).zip(operations(lines)?) {
+        count = i + 1;
+        let now = ticks.saturating_mul(tick);
+        if !open {
+            if now >= at {
+                return Ok(i);
+            }
+            if idle && at <= now.saturating_add(advance_of(&line).unwrap_or(0)) {
+                return Ok(i);
+            }
+        }
+        let recorded = Recorded::from_value(line)?;
+        ticks = ticks.saturating_add(clock_ticks_of(&recorded));
+        match &recorded {
+            Recorded::Turn { .. } => (open, idle) = (true, false),
+            Recorded::Turned { result, .. } => (open, idle) = (false, *result == 1),
+            Recorded::Entry(_) => {}
+        }
+    }
+    let now = ticks.saturating_mul(tick);
+    if !open && now >= at {
+        return Ok(count);
+    }
+    Err(Error::conflict(format!(
+        "cannot seek to time {at}: the transcript's clock reaches {now} and no point at {at}"
     )))
 }
 
@@ -1568,6 +1637,10 @@ pub(crate) enum BlockTranscript {
         /// A restored Block's replay: the checkpoint's cursor, and the
         /// operations loaded past it ([`Self::position`]).
         origin: Option<(u64, u64)>,
+        /// The virtual-clock ticks the operations (and older clock
+        /// records) consumed so far stand for: where a seek's fast-forward
+        /// would put the clock now (spec 16, *The `time` unit*).
+        clock_ticks: u64,
     },
     /// A seek that reached its horizon: the block runs live, the
     /// transcript inert.
@@ -1822,16 +1895,37 @@ impl BlockTranscript {
     /// (clock records among them are passed over: a replay answers clock
     /// reads from the transcript).
     pub(crate) fn take_pins(&mut self) -> Vec<Pin> {
-        let BlockTranscript::Replaying { entries, .. } = self else {
+        let BlockTranscript::Replaying {
+            entries,
+            clock_ticks,
+            ..
+        } = self
+        else {
             return Vec::new();
         };
         let mut pins = Vec::new();
         while let Some(Line::Class(_) | Line::Clock(_)) = entries.front() {
-            if let Some(Line::Class(pin)) = entries.pop_front() {
-                pins.push(pin);
+            match entries.pop_front() {
+                Some(Line::Class(pin)) => pins.push(pin),
+                Some(Line::Clock(ticks)) => *clock_ticks = clock_ticks.saturating_add(ticks),
+                _ => {}
             }
         }
         pins
+    }
+
+    /// The virtual-clock ticks the replay has consumed so far.
+    pub(crate) fn replayed_ticks(&self) -> u64 {
+        match self {
+            BlockTranscript::Replaying { clock_ticks, .. } => *clock_ticks,
+            _ => 0,
+        }
+    }
+
+    /// The clock advance the next recorded operation line carries, in
+    /// nanoseconds (0 without one, or with no line left).
+    pub(crate) fn next_advance(&self) -> u64 {
+        self.peek().map_or(0, |(_, recorded)| recorded.advance_ns())
     }
 
     /// Whether this is a seek's prefix, which hands off to live execution.
@@ -2525,6 +2619,7 @@ impl BlockTranscript {
             unit: None,
             forward: None,
             origin: None,
+            clock_ticks: 0,
         })
     }
 
@@ -2755,6 +2850,7 @@ impl BlockTranscript {
             last,
             linked,
             left,
+            clock_ticks,
             ..
         } = self
         else {
@@ -2769,7 +2865,9 @@ impl BlockTranscript {
             "a class record was not taken before {asked}"
         );
         while let Some(Line::Class(_) | Line::Clock(_)) = entries.front() {
-            entries.pop_front();
+            if let Some(Line::Clock(ticks)) = entries.pop_front() {
+                *clock_ticks = clock_ticks.saturating_add(ticks);
+            }
         }
         // A repeat line answers its operations in turn, every one at the
         // repeat line's index; it is consumed with the last of them.
@@ -2813,6 +2911,7 @@ impl BlockTranscript {
         *last = Some(index);
         *linked = Some(index);
         left.fetch_sub(1, Ordering::SeqCst);
+        *clock_ticks = clock_ticks.saturating_add(clock_ticks_of(&entry));
         Ok((index, entry))
     }
 
@@ -3129,6 +3228,7 @@ mod tests {
             unit: None,
             forward: None,
             origin: None,
+            clock_ticks: 0,
         };
         let profile = transcript.preamble_profile(|_| false);
         // The unparsable span counts nothing; the others are capped.

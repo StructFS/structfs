@@ -1506,7 +1506,12 @@ impl IsoSurface {
         // The wake set the prefix left in force (spec 16): armed when the
         // Block next goes idle, judged then as a live wake set is.
         if let (Some(wake), Some(turns)) = (arms.wake, &self.turns) {
-            turns.set_wake(wake.and_then(|wake| WakeSet::parse(&wake).ok()));
+            let wake = wake.and_then(|wake| WakeSet::parse(&wake).ok());
+            // Installed already at the landing (its time wakes fixed then):
+            // kept as it is.
+            if turns.wake() != wake {
+                turns.set_wake(wake);
+            }
         }
         self.next_timer.fetch_max(arms.next_timer, Ordering::SeqCst);
         self.next_watch.fetch_max(arms.next_watch, Ordering::SeqCst);
@@ -1939,6 +1944,26 @@ impl IsoSurface {
         self.sources.fast_forward(words, ticks);
     }
 
+    /// The virtual `iso/time/monotonic` now, peeked (`None` when live).
+    pub(crate) fn peek_monotonic(&self) -> Option<i64> {
+        self.sources.peek_monotonic()
+    }
+
+    /// Move the virtual clock to `monotonic_ns` (rounded up to a whole
+    /// tick), an advance no line carries yet: a landing inside an idle
+    /// stretch (spec 16, *The `time` unit*).
+    pub(crate) fn advance_clock_to(&self, monotonic_ns: i64) {
+        self.sources.advance_monotonic_to(monotonic_ns);
+    }
+
+    /// Fix the wake set's time wakes again, from the clock now: a landing
+    /// after a replayed idle return, whose own fixing saw the clock before
+    /// the replay's fast-forward.
+    pub(crate) fn refix_wake(&self, turns: &Turns) {
+        turns.set_fixed_afters(None);
+        self.fix_wake(turns);
+    }
+
     /// The clock's advances no operation accounts for (the scheduler's
     /// passages, virtual wake-set deadlines) not yet on the transcript, in
     /// nanoseconds, now taken (spec 16, *Clock advances*).
@@ -2099,8 +2124,24 @@ impl IsoSurface {
                 }
             }
         }
-        // The earliest virtual time wake (deadline or `time/after`).
-        let earliest = start.and(afters.iter().flatten().copied().chain(deadline).min());
+        // A `time` breakpoint is a time wake of the runtime's own (spec 16,
+        // *Units and breakpoints under determinism*): reached by the wait,
+        // it holds the Block idle and wakes no turn.
+        let time_break = start.and_then(|_| {
+            let (holds, key) = self.cell.holds()?;
+            holds.time_break(key)
+        });
+        // The earliest virtual time wake (deadline, `time/after`, or a
+        // `time` breakpoint).
+        let earliest = start.and(
+            afters
+                .iter()
+                .flatten()
+                .copied()
+                .chain(deadline)
+                .chain(time_break)
+                .min(),
+        );
         // An input already ready wakes the Block at once, advancing nothing.
         let ready = self.ready_inputs(&mut waits, &mut fired);
         // A wait an observation turn broke off resumes from where it began.
@@ -2171,6 +2212,17 @@ impl IsoSurface {
                 ));
         }
         let virtual_now = start.and(self.sources.peek_monotonic());
+        // The clock reached a `time` breakpoint: the Block's stop hold, idle;
+        // what woke with it waits for the release.
+        if let (Some(at), Some(now)) = (time_break, virtual_now) {
+            if now >= at {
+                if let Some((holds, key)) = self.cell.holds() {
+                    if holds.hit_time(key) {
+                        return Ok(IdleExit::Held);
+                    }
+                }
+            }
+        }
         // Every watch ready now is listed, not only the one that fired.
         for ((wait, fired), after) in waits.iter_mut().zip(fired.iter_mut()).zip(&afters) {
             let reached = after.zip(virtual_now).is_some_and(|(at, now)| at <= now);
@@ -2234,6 +2286,10 @@ impl IsoSurface {
             watches,
             deadline: wake.and_then(|wake| wake.deadline),
             woke: Mutex::new(None),
+            time_break: self
+                .cell
+                .holds()
+                .and_then(|(holds, key)| holds.time_break(key)),
         })
     }
 
@@ -2369,6 +2425,10 @@ pub(crate) struct SimIdle {
     watches: Vec<(Value, Option<SimWait>)>,
     deadline: Option<i64>,
     woke: Mutex<Option<Value>>,
+    /// The instant of its nearest `time` breakpoint: an instant of the
+    /// scheduler's step 4 like any other (spec 16, *Units and breakpoints
+    /// under determinism*).
+    time_break: Option<i64>,
 }
 
 impl SimIdle {
@@ -2376,12 +2436,27 @@ impl SimIdle {
     pub(crate) fn take_woke(&self) -> Option<Value> {
         self.woke.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
+
+    /// The clock reached its `time` breakpoint: the instance's stop hold
+    /// is taken before anything of the Block due then fires (that fires at
+    /// the release). Taking the hold is a management action: the Block is
+    /// granted again without a draw (its hold wake is urgent). Answers
+    /// whether it was.
+    fn hit_time_break(&self, now: i64) -> bool {
+        match (self.time_break, self.iso.cell.holds()) {
+            (Some(at), Some((holds, key))) if now >= at => holds.hit_time(key),
+            _ => false,
+        }
+    }
 }
 
 impl crate::turnstile::IdleWakes for SimIdle {
     fn evaluate(&self) -> bool {
         let iso = &self.iso;
         let now = iso.virtual_now();
+        if self.hit_time_break(now) {
+            return false;
+        }
         // A timer already due (the clock passed it while the Block was
         // running or parked on a call) fires as the Block goes idle: a
         // mailbox wake, as an overdue deadline is a wake.
@@ -2427,12 +2502,18 @@ impl crate::turnstile::IdleWakes for SimIdle {
             .into_iter()
             .chain(waits)
             .chain(self.iso.next_simulated_instant())
+            .chain(self.time_break)
             .min()
             .map(|at| at.saturating_sub(now).max(0))
     }
 
     fn fire_due(&self) {
-        self.iso.fire_due_timers(self.iso.virtual_now());
+        let now = self.iso.virtual_now();
+        // A `time` breakpoint at this instant holds the instance first.
+        if self.hit_time_break(now) {
+            return;
+        }
+        self.iso.fire_due_timers(now);
     }
 }
 
@@ -2503,6 +2584,12 @@ pub(crate) struct PrefixArms {
 }
 
 impl PrefixArms {
+    /// The wake set the prefix left in force, when it wrote one (`Some(None)`:
+    /// it cleared it).
+    pub(crate) fn wake_set(&self) -> Option<Option<Value>> {
+        self.wake.clone()
+    }
+
     /// A live write the Block made before these arms were armed (a step
     /// of a held fork): a cancel (`iso/timers/<id>` or `iso/watches/<id>`)
     /// of one of them cancels it here, with any event of it not yet read,

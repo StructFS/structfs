@@ -1188,6 +1188,36 @@ impl Namespace {
             .cloned()
     }
 
+    /// The Block's virtual clock as a seek's fast-forward would put it
+    /// now, `iso/time/monotonic`'s nanoseconds: the clock before the replay
+    /// plus what the operations replayed so far stand for (spec 16, *The
+    /// `time` unit*). `None` when time is live.
+    pub(crate) fn replay_clock_ns(&self) -> Option<i64> {
+        let base = self.iso.peek_monotonic()?;
+        let ticks = self
+            .transcript
+            .as_ref()
+            .map_or(0, BlockTranscript::replayed_ticks)
+            .saturating_sub(self.forward_credit);
+        let ns = i64::try_from(ticks)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(crate::determinism::TICK_NS);
+        Some(base.saturating_add(ns))
+    }
+
+    /// The clock advance the next recorded operation line carries.
+    pub(crate) fn next_advance_ns(&self) -> u64 {
+        self.transcript
+            .as_ref()
+            .map_or(0, BlockTranscript::next_advance)
+    }
+
+    /// The Block's virtual `iso/time/monotonic` now, peeked (`None` when
+    /// time is live).
+    pub(crate) fn clock_ns(&self) -> Option<i64> {
+        self.iso.peek_monotonic()
+    }
+
     /// The stamp the recorded turn being replayed ended at (its turned
     /// line's), when it has one.
     pub(crate) fn recorded_turn_end(&self) -> Option<crate::transcript::Stamp> {
@@ -1208,7 +1238,18 @@ impl Namespace {
     ///
     /// `split`: the landing split a recorded turn, so the Block stands
     /// inside it, at no boundary of the transcript.
-    pub(crate) async fn land(&mut self, split: bool) -> Result<bool, Error> {
+    ///
+    /// `idle`: the Block landed after an idle return, so its wake set's
+    /// time wakes are fixed again from the fast-forwarded clock. `inside`:
+    /// a `time` point inside the idle stretch that follows: the clock moves
+    /// on to it, an advance no line carries yet (spec 16, *The `time`
+    /// unit*).
+    pub(crate) async fn land(
+        &mut self,
+        split: bool,
+        idle: bool,
+        inside: Option<i64>,
+    ) -> Result<bool, Error> {
         let Some(transcript) = &mut self.transcript else {
             return Ok(false);
         };
@@ -1235,6 +1276,25 @@ impl Namespace {
             profile.entropy_words,
             profile.clock_ticks.saturating_sub(self.forward_credit),
         );
+        // The wake set the prefix left is the Block's at the landing, before
+        // it hands off (a held landing reads, and a checkpoint holds, it).
+        if let (Some(turns), Some(Some(wake))) = (
+            &self.turns,
+            self.prefix_arms
+                .as_ref()
+                .map(crate::iso::PrefixArms::wake_set),
+        ) {
+            let wake = wake.and_then(|wake| crate::turn::WakeSet::parse(&wake).ok());
+            if turns.wake() != wake {
+                turns.set_wake(wake);
+            }
+        }
+        if let (true, Some(turns)) = (idle, &self.turns) {
+            self.iso.refix_wake(turns);
+        }
+        if let Some(at) = inside {
+            self.iso.advance_clock_to(at);
+        }
         if pause {
             // Held at the landing point: the instance's management hold was
             // taken when it was instantiated (so no other Block runs a live

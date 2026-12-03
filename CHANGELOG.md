@@ -10,6 +10,21 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- featherweight-runtime, fw: the `time` unit (spec 16, *The `time`
+  unit*), the Block's virtual `iso/time/monotonic` in nanoseconds, under
+  `Seeded` and `Simulation`. `turn` reads `time` (peeked) there. A seek
+  (`fw --at BLOCK@time=N`) and a restore's `until` in `time` land at the
+  first boundary at which the clock reads the point or past it, or at the
+  point itself inside an idle stretch (after an idle return, before the
+  next line, whose `advance_ns` covers it): the Block idle with its wake
+  set, the clock there and the advance pending (a checkpoint holds it in
+  `sources.advance_ns`). A `time` breakpoint is hit at the first boundary
+  past it or, inside an idle stretch, at its instant: under `Seeded` it is
+  a time wake of the runtime's own in the idle wait, under `Simulation` an
+  instant of the scheduler's step 4, holding its instance before anything
+  of the Block due then fires. A target or breakpoint in `time` under
+  `Live` is `conflict`, a step in it `invalid_argument`. Spec 16 tests 37
+  and 46.
 - featherweight-runtime: breakpoints (spec 16, *Breakpoints*) at
   `<inst>/blocks/<b>/breakpoints`. Writing `{"at": n, "unit"?: u}` (a
   declared unit, `time`, or the primary when left out) mints an id and
@@ -929,6 +944,11 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: a pausing seek (or a held restore's `until`) that
+  lands after a replayed idle return holds the wake set the prefix left,
+  its `iso/time/after/{ms}` instants fixed from the fast-forwarded clock:
+  its `turn` reads it and a checkpoint there holds it. It was installed only
+  at the handoff, with instants fixed from the clock before the replay.
 - featherweight-runtime: a seek, or a restore's `until`, past a Block's
   write to its own instance's management store (`instances/self/…`) is no
   longer refused as a write to a peer: such a write is a sink's (spec 16,

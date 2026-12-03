@@ -7241,3 +7241,570 @@ async fn a_multi_unit_transcript_replays() {
     let error = cell.last_error().unwrap();
     assert!(error.contains(&format!("entry {at}")), "{error}");
 }
+
+// === The `time` unit (spec 16, *The `time` unit*) ===
+
+/// Nanoseconds per virtual-clock tick.
+const TICK: u64 = 1_000_000;
+
+/// Where a recorded run's clock stood, as a seek's fast-forward counts
+/// it: at its first idle return (`c0`), the advance the next line carries
+/// (the idle stretch), and at the boundary where its stamp is `stamp`.
+fn clock_walk(ops: &[Value], stamp: u64) -> (u64, u64, u64) {
+    let mut ticks = 0u64;
+    let (mut idle, mut stretch, mut at) = (None, None, None);
+    for (i, op) in ops.iter().enumerate() {
+        let advance = field(op, "advance_ns").map_or(0, |a| integer(&a) as u64);
+        ticks += advance.div_ceil(TICK);
+        let found = field(op, "answer/found").is_some();
+        match (op_of(op).as_str(), field(op, "path")) {
+            ("read", Some(Value::String(path)))
+                if found && path.starts_with("iso/time/") && !path.contains("after") =>
+            {
+                ticks += 1;
+            }
+            ("turned", _) => {
+                if idle.is_none() && field(op, "result").map(|r| integer(&r)) == Some(1) {
+                    idle = Some(ticks * TICK);
+                    stretch = ops
+                        .get(i + 1)
+                        .and_then(|next| field(next, "advance_ns"))
+                        .map(|a| integer(&a) as u64);
+                }
+                let stamped = field(op, "stamp").map(|s| integer(&s) as u64);
+                if stamped == Some(stamp) && at.is_none() {
+                    at = Some(ticks * TICK);
+                }
+            }
+            _ => {}
+        }
+    }
+    (
+        idle.expect("an idle return"),
+        stretch.expect("an idle stretch"),
+        at.expect("the boundary"),
+    )
+}
+
+/// The key of the one Block of instance `handle`.
+async fn only_key(mgmt: &mut ManagementStore, handle: &str) -> String {
+    match get(mgmt, &format!("{handle}/blocks")).await {
+        Some(Value::Map(blocks)) if blocks.len() == 1 => {
+            let name = blocks.keys().next().unwrap();
+            PathComponent::key_of(name).unwrap().into_owned()
+        }
+        other => panic!("not one block: {other:?}"),
+    }
+}
+
+/// Wait until the one Block of instance `handle` is held with `ready`
+/// true of its `turn`.
+async fn counter_held(
+    mgmt: &mut ManagementStore,
+    handle: &str,
+    ready: impl Fn(&Value) -> bool,
+) -> Value {
+    let key = only_key(mgmt, handle).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let turn = units_turn(mgmt, handle, &key).await;
+        if field(&turn, "held") == Some(Value::Bool(true)) && ready(&turn) {
+            return turn;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{handle} never held there: {turn:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A `turn` read's `time`.
+fn time_of(turn: &Value) -> u64 {
+    integer(&field(turn, "time").expect("a virtual clock")) as u64
+}
+
+/// After the release at its landing, `turns/c` of instance `handle` stops
+/// at its breakpoint at tick 6000, the end of the wake turn: its clock
+/// there, which must be the straight run's.
+async fn clock_after_the_wake(mgmt: &mut ManagementStore, handle: &str) -> u64 {
+    let key = PathComponent::encode(&only_key(mgmt, handle).await).to_string();
+    let breakpoints = format!("{handle}/blocks/{key}/breakpoints");
+    if breakpoint_listing(mgmt, &breakpoints).await.is_empty() {
+        put(mgmt, &breakpoints, serde_json::json!({"at": 6000}))
+            .await
+            .unwrap();
+    }
+    put(
+        mgmt,
+        &format!("{handle}/blocks/{key}/turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    put(mgmt, &format!("{handle}/paused"), serde_json::json!(false))
+        .await
+        .unwrap();
+    let turn = counter_held(mgmt, handle, |turn| stamp_of(turn) == 6000).await;
+    time_of(&turn)
+}
+
+/// The ids a `breakpoints` collection lists.
+async fn breakpoint_listing(mgmt: &mut ManagementStore, at: &str) -> Vec<String> {
+    match get(mgmt, at).await {
+        Some(Value::Map(map)) => map.keys().cloned().collect(),
+        other => panic!("not a listing: {other:?}"),
+    }
+}
+
+/// Spec 16 test 37 under one virtual clock: a seek and an `until` in
+/// `time` at an instant inside the counter's first idle stretch land with
+/// the Block idle after its idle turn, its wake set in force, `turn.time`
+/// reading the instant; a checkpoint there holds the pending advance; the
+/// run handed off from there (or restored from it) wakes when the straight
+/// run did (its clock at the end of the wake turn is the straight run's). A
+/// `time` breakpoint hits the same instant with the Block idle, and its
+/// release gives the same wake.
+async fn time_target_lands_inside_an_idle_stretch(determinism: Determinism) {
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["12000"];
+    // The straight run, recorded. (A seek past a recorded stop is refused,
+    // spec 16 rule 4, so it runs unstopped.)
+    let (transcripts, provider) = shared_transcripts();
+    let record = runtime_with(
+        config()
+            .with_determinism(determinism.clone())
+            .with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    finish(instantiate(&record, dir.path(), &counter_wat(), &args)).await;
+    let ops = ops_of(&transcripts, "turns/c").await;
+    let (c0, stretch, straight) = clock_walk(&ops, 6000);
+    assert!(stretch >= 2 * TICK, "an idle stretch: {stretch}");
+    // An instant inside the stretch, on a whole tick.
+    let t = c0 + (stretch / 2).div_ceil(TICK) * TICK;
+    assert!(c0 < t && t < c0 + stretch);
+
+    // A pausing seek in `time` lands inside the stretch.
+    let seek = runtime_with(
+        config()
+            .with_determinism(determinism.clone())
+            .with_transcripts(TranscriptMode::SeekStamp {
+                unit: Some("time".to_string()),
+                provider: provider.clone(),
+                target: "turns/c".to_string(),
+                stamp: t,
+                pause: true,
+                to: Arc::new(|_: &str| None),
+            }),
+        ScriptedStdio::interactive(),
+    );
+    let (mut mgmt, assembly, handle) =
+        instantiate_managed(&seek, dir.path(), &counter_wat(), &args).await;
+    let turn = counter_held(&mut mgmt, &handle, |turn| {
+        field(turn, "time").is_some_and(|_| time_of(turn) == t)
+    })
+    .await;
+    assert_eq!(field(&turn, "status"), Some(Value::from("idle")));
+    assert_eq!(stamp_of(&turn), 5000);
+    assert!(field(&turn, "wake").is_some(), "its wake set is in force");
+    // A checkpoint there holds the pending advance, and a fork of it (its
+    // breakpoint at 6000 too) wakes as the straight run did.
+    put(
+        &mut mgmt,
+        &format!(
+            "{handle}/blocks/{}/breakpoints",
+            PathComponent::encode("turns/c")
+        ),
+        serde_json::json!({"at": 6000}),
+    )
+    .await
+    .unwrap();
+    let landing = put(
+        &mut mgmt,
+        &format!("{handle}/checkpoints"),
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let value = get(&mut mgmt, &landing.to_string()).await.unwrap();
+    let block = field(&value, "blocks").unwrap();
+    let Value::Map(block) = block else { panic!() };
+    let entry = block.values().next().unwrap();
+    assert_eq!(
+        integer(&field(entry, "iso/sources/advance_ns").unwrap()) as u64,
+        t - c0
+    );
+    assert_eq!(clock_after_the_wake(&mut mgmt, &handle).await, straight);
+    drop(assembly);
+    // Restored in a runtime of its own (with the same determinism).
+    let fresh = runtime_with(
+        config().with_determinism(determinism.clone()),
+        ScriptedStdio::interactive(),
+    );
+    let mut other = fresh.management_store(dir.path());
+    for item in ManagementStore::checkpoint_items(&value).unwrap() {
+        let bytes = mgmt.read_detached(&at(&item)).await.unwrap().unwrap();
+        other.write_detached(&at(&item), bytes).await.unwrap();
+    }
+    let imported = other
+        .write_detached(&at("checkpoints"), Record::parsed(value))
+        .await
+        .unwrap();
+    let fork = put(
+        &mut other,
+        "instances",
+        serde_json::json!({"from": {"path": imported.to_string()}, "start": "held"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        clock_after_the_wake(&mut other, &fork.to_string()).await,
+        straight
+    );
+
+    // A `time` breakpoint hits the instant with the Block idle: a run
+    // recorded from its own stop at tick 1 (a checkpoint there, `before`).
+    let (_, breaking) = shared_transcripts();
+    let live = runtime_with(
+        config()
+            .with_determinism(determinism)
+            .with_transcripts(TranscriptMode::Record(breaking.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let (mgmt, assembly, handle) =
+        instantiate_managed(&live, dir.path(), &counter_wat(), &["12000", "10", "1"]).await;
+    let mut mgmt = mgmt.with_transcripts(breaking);
+    counter_held(&mut mgmt, &handle, status_is("stopped")).await;
+    let before = put(
+        &mut mgmt,
+        &format!("{handle}/checkpoints"),
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    put(
+        &mut mgmt,
+        &format!(
+            "{handle}/blocks/{}/breakpoints",
+            PathComponent::encode("turns/c")
+        ),
+        serde_json::json!({"unit": "time", "at": t}),
+    )
+    .await
+    .unwrap();
+    resume_block(&mut mgmt, &handle, "turns/c").await;
+    let turn = counter_held(&mut mgmt, &handle, |turn| field(turn, "hit").is_some()).await;
+    assert_eq!(time_of(&turn), t);
+    assert_eq!(field(&turn, "status"), Some(Value::from("idle")));
+    assert_eq!(field(&turn, "hit/0/unit"), Some(Value::from("time")));
+    assert_eq!(clock_after_the_wake(&mut mgmt, &handle).await, straight);
+    resume_block(&mut mgmt, &handle, "turns/c").await;
+    finish(assembly).await;
+
+    // A held restore of `before`, replaying `until` the same instant, lands
+    // there too.
+    let fork = put(
+        &mut mgmt,
+        "instances",
+        serde_json::json!({
+            "from": {"path": before.to_string()},
+            "start": "held",
+            "replay": {"turns/c": {"transcript": "turns/c", "until": {"unit": "time", "at": t}}},
+        }),
+    )
+    .await
+    .unwrap();
+    let turn = counter_held(&mut mgmt, &fork.to_string(), |turn| {
+        field(turn, "time").is_some_and(|_| time_of(turn) == t)
+    })
+    .await;
+    assert_eq!(field(&turn, "status"), Some(Value::from("idle")));
+    assert_eq!(stamp_of(&turn), 5000);
+    assert_eq!(
+        clock_after_the_wake(&mut mgmt, &fork.to_string()).await,
+        straight
+    );
+}
+
+/// Spec 16 test 37: under `Seeded` and under `Simulation`; under `Live`, a
+/// seek, an `until` and a breakpoint in `time` are each `conflict`, and a
+/// step in `time` is `invalid_argument`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_target_lands_inside_an_idle_stretch() {
+    time_target_lands_inside_an_idle_stretch(Determinism::Seeded { seed: 7 }).await;
+    time_target_lands_inside_an_idle_stretch(Determinism::Simulation { seed: 7 }).await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let (_, provider) = shared_transcripts();
+    let record = runtime_with(
+        config().with_transcripts(TranscriptMode::Record(provider.clone())),
+        ScriptedStdio::interactive(),
+    );
+    let (mgmt, assembly, handle) =
+        instantiate_managed(&record, dir.path(), &counter_wat(), &["6000", "10", "1"]).await;
+    let mut mgmt = mgmt.with_transcripts(provider.clone());
+    counter_held(&mut mgmt, &handle, status_is("stopped")).await;
+    let before = put(
+        &mut mgmt,
+        &format!("{handle}/checkpoints"),
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let refused = put(
+        &mut mgmt,
+        "instances",
+        serde_json::json!({
+            "from": {"path": before.to_string()},
+            "start": "held",
+            "replay": {"turns/c": {"transcript": "turns/c", "until": {"unit": "time", "at": 5}}},
+        }),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(Error::Conflict { .. })),
+        "{refused:?}"
+    );
+    let refused = put(
+        &mut mgmt,
+        &format!(
+            "{handle}/blocks/{}/breakpoints",
+            PathComponent::encode("turns/c")
+        ),
+        serde_json::json!({"unit": "time", "at": 1}),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(Error::Conflict { .. })),
+        "{refused:?}"
+    );
+    let refused = put(
+        &mut mgmt,
+        &format!("{handle}/blocks/{}/step", PathComponent::encode("turns/c")),
+        serde_json::json!({"budget": 1, "unit": "time"}),
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(Error::InvalidArgument { .. })),
+        "{refused:?}"
+    );
+    resume_block(&mut mgmt, &handle, "turns/c").await;
+    finish(assembly).await;
+    let seek = runtime_with(
+        config().with_transcripts(TranscriptMode::SeekStamp {
+            unit: Some("time".to_string()),
+            provider,
+            target: "turns/c".to_string(),
+            stamp: 1,
+            pause: false,
+            to: Arc::new(|_: &str| None),
+        }),
+        ScriptedStdio::interactive(),
+    );
+    let cell = finish(instantiate(
+        &seek,
+        dir.path(),
+        &counter_wat(),
+        &["6000", "10", "1"],
+    ))
+    .await;
+    assert!(
+        matches!(
+            cell.last_failure().as_deref(),
+            Some(featherweight_runtime::RuntimeError::Store(
+                Error::Conflict { .. }
+            ))
+        ),
+        "{:?}",
+        cell.last_failure()
+    );
+}
+
+/// A checkpointable turn-driven Block whose first turn stops (`3`); its
+/// second arms an `iso/timers` timer of 50 ms and goes idle with no wake
+/// set (its mailbox wakes it); its third drains its mailbox and finishes.
+fn timer_idler() -> String {
+    let manifest = r#"{"turn":{"unit":"turns"}}"#.replace('"', "\\22");
+    let timer = r#"{"ms":50,"tag":"t"}"#;
+    format!(
+        r#"(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $turns (export "turns") (mut i32) (i32.const 0))
+  (data (i32.const 1024) "{manifest}")
+  (data (i32.const 1100) "iso/timers")
+  (data (i32.const 1120) "{timer_text}")
+  (data (i32.const 1150) "iso/server/requests/pending")
+  (func (export "block_alloc") (param i32) (result i32) (i32.const 65536))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+    (i32.const 0))
+  (func (export "turn") (param $budget i64) (result i32)
+    (if (i64.eqz (local.get $budget)) (then (return (i32.const 1))))
+    (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+    (if (i32.eq (global.get $turns) (i32.const 1)) (then (return (i32.const 3))))
+    (if (i32.eq (global.get $turns) (i32.const 2))
+      (then
+        (drop (call $write (i32.const 1100) (i32.const 10) (i32.const 1120) (i32.const {tl})
+          (i32.const 16)))
+        (return (i32.const 1))))
+    (drop (call $read (i32.const 1150) (i32.const 27) (i32.const 16)))
+    (i32.const 2)))"#,
+        timer_text = timer.replace('"', "\\22"),
+        tl = timer.len(),
+    )
+}
+
+/// Wait until the Block `key` of instance `handle` has finished.
+async fn finished(mgmt: &mut ManagementStore, handle: &str, key: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let turn = units_turn(mgmt, handle, key).await;
+        if field(&turn, "status") == Some(Value::from("finished")) {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "{turn:?}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Spec 16 test 46: under `Seeded`, a `time` breakpoint that a turn's own
+/// clock reads pass is hit at the boundary ending that turn — the Block
+/// stopped after a `0`, idle after a `1`. Under `Simulation`, a `time`
+/// breakpoint at the instant of a timer of its instance holds the instance
+/// before the timer fires (a checkpoint there holds the timer armed, no
+/// event unread), while a second instance's timer at that instant fires.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_breakpoint_hits_at_a_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut mgmt, assembly, handle, _transcripts, _runtime) =
+        units_stopped_at_one(dir.path(), "1000000").await;
+    let turn = get(&mut mgmt, &block_at(UNITS, "turn")).await.unwrap();
+    let now = time_of(&turn);
+    // The turn from tick 1 to 1001 reads the clock at 500 and at 1000.
+    set_breakpoint(
+        &mut mgmt,
+        &handle,
+        serde_json::json!({"unit": "time", "at": now + 1}),
+    )
+    .await
+    .unwrap();
+    resume_block(&mut mgmt, &handle, UNITS).await;
+    let turn = held_turn(&mut mgmt, |turn| tb(turn).0 > 1).await;
+    assert_eq!(tb(&turn).0, 1001);
+    assert_eq!(field(&turn, "status"), Some(Value::from("stopped")));
+    assert_eq!(field(&turn, "hit/0/unit"), Some(Value::from("time")));
+    assert_eq!(time_of(&turn), now + 2 * TICK);
+    // The turn from 4001 to its idle return at 5000 reads it at 4500 and
+    // in its idle bookkeeping.
+    set_breakpoint(&mut mgmt, &handle, serde_json::json!({"at": 4001}))
+        .await
+        .unwrap();
+    resume_block(&mut mgmt, &handle, UNITS).await;
+    let turn = held_turn(&mut mgmt, |turn| tb(turn).0 > 1001).await;
+    assert_eq!(tb(&turn).0, 4001);
+    let now = time_of(&turn);
+    set_breakpoint(
+        &mut mgmt,
+        &handle,
+        serde_json::json!({"unit": "time", "at": now + 1}),
+    )
+    .await
+    .unwrap();
+    resume_block(&mut mgmt, &handle, UNITS).await;
+    let turn = held_turn(&mut mgmt, |turn| tb(turn).0 > 4001).await;
+    assert_eq!(tb(&turn).0, 5000);
+    assert_eq!(field(&turn, "status"), Some(Value::from("idle")));
+    assert_eq!(field(&turn, "hit/0/unit"), Some(Value::from("time")));
+    release(&mut mgmt).await;
+    drop(assembly);
+
+    // Under `Simulation`, two instances of the timer idler on one
+    // scheduler, a breakpoint at the timer's instant on the first.
+    let runtime = runtime_with(
+        config().with_determinism(Determinism::Simulation { seed: 2 }),
+        ScriptedStdio::interactive(),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    std::fs::write(
+        dir.path().join("t.wasm"),
+        wat::parse_str(timer_idler()).unwrap(),
+    )
+    .unwrap();
+    let mut handles = Vec::new();
+    for name in ["a", "b"] {
+        let def = serde_json::json!({
+            "assembly": name,
+            "blocks": {"t": {"artifact": "t.wasm"}},
+            "public": "t",
+        });
+        handles.push(put(&mut mgmt, "instances", def).await.unwrap().to_string());
+    }
+    for handle in &handles {
+        counter_held(&mut mgmt, handle, status_is("stopped")).await;
+    }
+    put(
+        &mut mgmt,
+        &format!(
+            "{}/blocks/{}/breakpoints",
+            handles[0],
+            PathComponent::encode("a/t")
+        ),
+        serde_json::json!({"unit": "time", "at": 50 * TICK}),
+    )
+    .await
+    .unwrap();
+    for (handle, key) in handles.iter().zip(["a/t", "b/t"]) {
+        put(
+            &mut mgmt,
+            &format!("{handle}/blocks/{}/turn", PathComponent::encode(key)),
+            serde_json::json!({"resume": true}),
+        )
+        .await
+        .unwrap();
+    }
+    // The first: held idle at 50 ms, its timer not fired.
+    let turn = counter_held(&mut mgmt, &handles[0], |turn| field(turn, "hit").is_some()).await;
+    assert_eq!(time_of(&turn), 50 * TICK);
+    assert_eq!(field(&turn, "status"), Some(Value::from("idle")));
+    assert_eq!(turns_of(&turn), 2);
+    let checkpoint = put(
+        &mut mgmt,
+        &format!("{}/checkpoints", handles[0]),
+        serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    let value = get(&mut mgmt, &checkpoint.to_string()).await.unwrap();
+    let Some(Value::Map(blocks)) = field(&value, "blocks") else {
+        panic!("{value:?}");
+    };
+    let held = blocks["a/t"].clone();
+    assert_ne!(
+        field(&held, "iso/timers"),
+        Some(Value::Map(BTreeMap::new()))
+    );
+    let unread = match field(&held, "iso/unread") {
+        Some(Value::Array(unread)) => unread.len(),
+        _ => 0,
+    };
+    assert_eq!(unread, 0, "{held:?}");
+    // The second: its timer fired at that instant, and it finished.
+    finished(&mut mgmt, &handles[1], "b/t").await;
+    // Released, the first's timer fires and it finishes.
+    put(
+        &mut mgmt,
+        &format!(
+            "{}/blocks/{}/turn",
+            handles[0],
+            PathComponent::encode("a/t")
+        ),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    finished(&mut mgmt, &handles[0], "a/t").await;
+}

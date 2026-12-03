@@ -565,8 +565,10 @@ impl Spawner {
         )?);
         // An `until` before the Block's checkpoint state, or past its
         // transcript's end, is refused now, before anything runs.
+        let live = value.get(&structfs_core_store::path!("determinism/mode"))
+            == Some(&Value::from("live"));
         for (key, entry) in &plan.replay {
-            entry.check(key, plan.block(key).as_deref()).await?;
+            entry.check(key, plan.block(key).as_deref(), live).await?;
         }
         // The scheduler continues from the checkpoint's draws only when it
         // serves nothing else: its draws are the whole runtime's, and
