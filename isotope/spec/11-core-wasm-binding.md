@@ -68,8 +68,8 @@ driven by `turn`, and its `run` is never called.
   `16-turns-and-checkpoints.md`, *Turns*); its manifest declares
   `turn.unit`, and it may export `turn_stamp`. A Block that declares
   several units (`turn.units`) exports each unit's counter, and
-  `turn_by(unit, budget)` and `turn_limit(unit, budget)` for budgets and
-  limits in them.
+  `turn_limit(unit, budget)`, which limits the next turn in any of them
+  (`turn`'s budget stays in the primary unit).
 
 ## The ret record
 

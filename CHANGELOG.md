@@ -463,19 +463,25 @@ marks changes that need caller edits or change observable behaviour.
   (specified, not yet implemented; resolves its open question 15). A
   manifest may declare `"turn": {"units": {name: counter global, …},
   "primary": name}` (the single `turn.unit` stays valid and means what it
-  did), validated at load; a Block with several units exports
-  `turn_by(unit, budget)` and `turn_limit(unit, budget)`, stops exactly
-  in every unit, and keeps split invariance in each. Turn lines record a
-  budget's `unit` and its `limits`, and turned lines, entries and repeat
-  lines stamp every unit as a map, while single-unit transcripts keep
-  their shape; the compat record and checkpoints carry `units`. Seeks
-  (`fw --at BLOCK@UNIT=N`), restore `until`s and steps take a unit, landing
-  exactly by split turns. Breakpoints are runtime state at
-  `<inst>/blocks/<b>/breakpoints`, written while held, Null-deleted,
-  captured in checkpoints and dormant under replay; the guest stops at
-  the first one by its own count, and the Block then takes its stop hold.
-  A built-in `time` unit, under `Seeded` and `Simulation`, lands inside
-  idle stretches. zaqaru's 12 board-time seeks are now acceptance checks.
+  did, except that no unit may be named `time`), validated at load; a
+  Block with several units exports `turn_limit(unit, budget)`, limiting
+  its next turn in any unit, while `turn`'s budget stays in the primary.
+  Every budget and limit, the primary's included, is met at the first
+  stopping point that reaches it, which tightens `turn(budget)` and
+  relaxes the split check to operations stamped below the target; split
+  invariance holds in every unit. Turn lines record `limits`, and turned
+  lines, entries and repeat lines stamp every unit as a map, while
+  single-unit transcripts keep their shape; the compat record and
+  checkpoints carry `units`. Seeks (`fw --at BLOCK@UNIT=N`), restore
+  `until`s and steps take a unit, landing exactly by split turns.
+  Breakpoints are runtime state at `<inst>/blocks/<b>/breakpoints`,
+  written while held, Null-deleted, in force from the Block's next
+  boundary (one already passed then is reported in `turn.missed`),
+  evaluated at every boundary, captured in checkpoints and dormant under
+  replay; the guest stops at the first one by its own count, and the
+  Block then takes an ordinary stop hold, as for result `3`. A built-in
+  `time` unit, under `Seeded` and `Simulation`, lands inside idle
+  stretches. zaqaru's 12 board-time seeks are now acceptance checks.
 
 #### Featherweight
 

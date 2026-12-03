@@ -12,8 +12,8 @@ restore --observe` and `fw --record`'s observation log). The browser host
 has stage 1 but *Turns Under Determinism*, holds, the management store,
 checkpoints (network state included) and observation, one turn-driven
 Block per instance; `Simulation` is later (*What Changes From Today*).
-**Units** — several declared units (`turn.units`, `turn_by`,
-`turn_limit`), targets in any unit, breakpoints at `blocks/<b>/breakpoints`
+**Units** — several declared units (`turn.units`, `turn_limit`),
+targets in any unit, breakpoints at `blocks/<b>/breakpoints`
 and the built-in `time` unit — are specified and not yet implemented in
 either host.
 
@@ -103,33 +103,34 @@ A core-wasm module (spec 11) MAY export, beside `run`:
 Any other result, or a trap, fails the Block as a trap in `run` does. A
 negative budget is never passed.
 
-`budget` is in the Block's primary unit. A Block that declares several
-units (*The manifest*) also exports a budget in any of them, and a limit
-for the next turn:
+`budget` is always in the Block's primary unit. A Block that declares
+several units (*The manifest*) also exports a **limit** for the next turn
+in any of them:
 
 ```wat
-(func (export "turn_by") (param $unit i32) (param $budget i64) (result i32))
-;; results as for turn
 (func (export "turn_limit") (param $unit i32) (param $budget i64))
 ```
 
-- **`turn_by(unit, budget)`** runs a turn whose budget is in unit number
-  `unit`. It returns exactly as `turn` does, and *Declared metering*
-  holds in that unit. Units are numbered by their index (*The
-  manifest*): `0` is the primary unit, so `turn_by(0, b)` is `turn(b)`.
-- **`turn_limit(unit, budget)`** arms a **limit** for the next turn
-  only: that turn also returns `0` at the first stopping point at which
-  unit `unit`'s counter has advanced by `budget` since the turn began, if
-  it gets there before its own budget is spent. The runtime calls it at a
-  boundary, never more than once per unit before one turn, and never in
-  the turn's own budget unit. The Block keeps the limits until the next
-  call of `turn` or `turn_by` returns, then forgets them. A limit changes
-  only where that turn ends.
+- **`turn_limit(unit, budget)`** arms a limit for the next turn only:
+  that turn also returns `0` at the first stopping point at which unit
+  number `unit`'s counter has advanced by `budget` since the turn began,
+  if it gets there before its own budget is spent. Units are numbered by
+  their index (*The manifest*), which the Block computes from its own
+  declaration (the runtime serves no list of them). The runtime calls it
+  at a boundary, at most once per unit before one turn, and never for
+  the primary unit (index `0`), whose target is the turn's own budget.
+  The Block keeps the limits until the next call of `turn` returns, then
+  forgets them. A limit changes only where that turn ends.
+- **A budget in another unit** is a limit with an unbounded primary
+  budget: `turn_limit(u, b)` followed by `turn(i64::MAX)`. The fuel and
+  epoch backstop bounds that turn as it bounds any other. A Block MUST
+  treat a budget that would carry its primary counter past `i64::MAX` as
+  unbounded (it saturates, never wraps).
 - The runtime passes only declared unit numbers and positive budgets. It
-  calls `turn_by` and `turn_limit` only for management-side reasons: a
-  seek or `until` landing in another unit, a `step` with a `unit`, and
-  breakpoints (*Breakpoints*). Ordinary turns the host chooses on its own
-  are `turn(budget)`.
+  calls `turn_limit` only for management-side reasons: a seek or `until`
+  landing in another unit, a `step` with a `unit`, and breakpoints
+  (*Breakpoints*). Ordinary turns the host chooses on its own have no
+  limits.
 - Calling `turn_limit` is not a turn. It performs no operation, adds no
   transcript line of its own (the limits are recorded on the next turn
   line, *Turn lines*), and is part of the turn it limits: the observation
@@ -187,24 +188,31 @@ global that counts it, and names the primary one:
   primary unit, whose counter is `turn_stamp`. A manifest declares
   `turn.unit` or `turn.units`, never both. `{"unit": u}` means exactly
   `{"units": {u: "turn_stamp"}, "primary": u}` except that it does not
-  require `turn_stamp` to be exported, so every manifest valid today stays
-  valid and means what it meant.
-- **Indexes.** Units are numbered for `turn_by` and `turn_limit`: the
-  primary unit is `0`, and the others follow in ascending order of their
-  names' UTF-8 bytes. (A JSON object's key order is not kept by StructFS
-  Values or by the canonical interchange form, so the order the manifest
-  happens to list them in cannot be the index.) In the example,
-  `instructions` is `0` and `board_ms` is `1`.
+  require `turn_stamp` to be exported, so every manifest valid today
+  (except one naming its unit `time`, below) stays valid and means what
+  it meant.
+- **Indexes.** Units are numbered for `turn_limit`: the primary unit is
+  `0`, and the others follow in ascending order of their names' UTF-8
+  bytes. (A JSON object's key order is not kept by StructFS Values or by
+  the canonical interchange form, so the order the manifest happens to
+  list them in cannot be the index.) The Block computes the same order
+  from its own declaration. In the example, `instructions` is `0` and
+  `board_ms` is `1`.
 - **Names.** A unit name in `turn.units` is 1 to 64 bytes of UTF-8 with no
-  `@`, `=`, `/` or control character, and is not `time`, which names the
-  runtime's built-in unit (*The `time` unit*). A legacy `turn.unit` keeps
-  today's rule (any non-empty string); one named `time` is still valid,
-  and is then reachable only as the primary unit (a target that omits
-  `unit`), since `"unit": "time"` always names the built-in unit.
+  `@`, `=`, `/` or control character. A legacy `turn.unit` keeps today's
+  rule (any non-empty string). **No unit, `turn.unit` included, may be
+  named `time`**, which names the runtime's built-in unit (*The `time`
+  unit*). Refusing it is cleaner than renaming the built-in where a
+  legacy unit holds the name: a unit name then has one meaning in every
+  place it is written (a breakpoint's read, `hit`, a checkpoint, an
+  import, a `step`), with nothing that depends on which Block wrote it.
+  No known manifest uses it (the fixture declares `ticks`, zaqaru
+  `x86-instructions`), and today's reference runtime, which accepts any
+  non-empty `turn.unit`, gains that one refusal.
 - **Validation**, at load, each a refusal `invalid_argument` naming the
   field:
   - `turn.units` is not a map of at least one and at most 8 units, or a
-    name breaks the rule above;
+    name breaks the rules above (`turn.unit: "time"` included);
   - the manifest's JSON repeats a key in `turn.units` (the manifest is
     parsed refusing duplicate keys, as the boundary codec does, so a
     repeated name is never silently dropped);
@@ -216,11 +224,12 @@ global that counts it, and names the primary one:
     `turn.units`, or is given beside `turn.unit`;
   - the primary unit's counter is not `turn_stamp`;
   - `turn.units` has more than one unit and the module does not export
-    `turn_by` as `(i32, i64) -> i32` and `turn_limit` as `(i32, i64) ->
-    ()`. A Block that declares several units but cannot be given a
-    budget or a limit in them could be stopped in none but the primary,
-    so it is refused rather than half served. A module with one unit MAY
-    export them; the runtime then checks their signatures the same way.
+    `turn_limit` as `(i32, i64) -> ()`. A Block that declares several
+    units but cannot be given a limit in them could be stopped in none
+    but the primary, so it is refused rather than half served. A module
+    with one unit MAY export it (the runtime never calls it, having no
+    unit but the primary to limit); its signature is checked the same
+    way.
 
 ### Declared metering
 
@@ -229,16 +238,29 @@ it does not define. The budget is therefore **declared metering**:
 
 - The Block MUST NOT spend more than `budget` units in one turn. It MAY
   spend fewer only when it returns `1`, `2` or `3`.
-- **Every unit is met exactly.** For a budget or a limit of `b` in any
-  declared unit, the turn that returns `0` because of it stands at the
-  **first** stopping point at which that unit's counter has advanced by
-  at least `b`, never a later one. The primary unit advances by at most
-  one between two stopping points, so there the counter has advanced by
-  exactly `b`, as the rule above says. Another unit may be **coarse**: a
+- **Every unit is met exactly, at the first stopping point.** For a
+  budget or a limit of `b` in any declared unit, the primary included,
+  the turn that returns `0` because of it stands at the **first**
+  stopping point at which that unit's counter has advanced by at least
+  `b`, never a later one. The primary unit advances by at most one
+  between two stopping points, so there the counter has advanced by
+  exactly `b`, as the rule above says; but a counter may stay at one
+  value across several stopping points (a guest's bookkeeping after a
+  slice, which spends no units), and the turn returns at the first of
+  them, before that bookkeeping. Another unit may be **coarse**: a
   board's simulated time advances by each instruction's cycles, so its
   counter may step past `b`, and the turn stops at the first stopping
   point at or past it. A turn with several budgets in force (its own and
   its limits) returns `0` at whichever of them it reaches first.
+- **Other results win.** At a stopping point where the Block would return
+  `1`, `2` or `3`, it returns that result, whether or not a budget or
+  limit is reached there too. The runtime treats a breakpoint reached at
+  such a point by the counters it reads (*Breakpoints*), never by the
+  result.
+- This tightens `turn(budget)` for existing guests: before units, a
+  guest that ran on through the count-`N` bookkeeping and returned `0`
+  after it was conforming; now it returns `0` before it, and performs it
+  as the first act of the continuation (*Seek to a unit*).
 - A zero-budget turn spends nothing in any unit: no declared counter
   moves in a `serve` or `observe` turn.
 - The runtime enforces only what it does define. Its fuel and epoch
@@ -277,7 +299,10 @@ continuation MUST behave as if the previous turn had not ended. It MUST
 NOT perform an operation, or change state, that the Block would not have
 performed or changed at the same unit count in one longer turn. In
 particular, it MUST NOT serve Requests or poll its mailbox as its first
-act. It MAY read `iso/turn/woke` (which is not an operation, and which a
+act, unless the longer turn would have done so at that point: work due at
+the count where the previous turn stopped, which the previous turn left
+by returning at the first stopping point (*Declared metering*), is the
+continuation's first work. It MAY read `iso/turn/woke` (which is not an operation, and which a
 Block needs to tell `serve` from `observe` at budget 0), but it MUST NOT
 act differently because `woke` reads `budget` or `step`. The Block
 performs operations only at
@@ -297,18 +322,18 @@ cannot check it in general. The fixture tests below check it for the
 reference guest.
 
 **Split invariance holds in every unit.** A turn is a run toward a
-**target** in its budget's unit (the counter at the turn's start plus the
+**target** in the primary unit (the counter at the turn's start plus the
 budget), and a limit is a target in its own unit. Stopping on the way
 MUST NOT change where the run goes: from any boundary state, a turn that
 returns `0` at a target `T1` in any declared unit (by its budget or by a
 limit), followed by continuations toward the remaining targets, MUST
 reach the same memory, mutable globals, boundary operations and counters
-as one turn toward those targets, at the same stopping point. When the
-first turn's unit is the second's, the continuation's budget is the
-target less the counter where the first turn stopped (for a coarse unit,
-that may be less than the difference of the budgets, and when it is `0`
-or less there is nothing left to run). The runtime computes such budgets
-from the counters it reads, never from the budgets it passed.
+as one turn toward those targets, at the same stopping point. A
+continuation's budget and limits are the targets less the counters where
+the previous turn stopped (for a coarse unit, that may be less than the
+difference of the budgets, and when it is `0` or less that target is
+already met). The runtime computes them from the counters it reads, never
+from the budgets it passed.
 
 ### The stamp
 
@@ -490,20 +515,23 @@ loop:
     while held and no serve, step or observation is due: wait
     if an interleaved turn is due:      # serve or observe; see below
         run it; apply its result by the interleaved-turn table; continue
-    budget ← host's choice (quantum, step budget, or a split seek),
-             with its unit and limits, trimmed by breakpoints
-    record the turn line {budget, unit?, limits?, woke}  # woke derived from status
-    turn_limit(u, l) for each limit; result ← turn(budget) or turn_by(unit, budget)
+    breakpoints written since the last boundary take effect (missed ones removed)
+    budget, limits ← host's choice (quantum, step, a split seek, or the rest
+                     of a trimmed turn), trimmed by the breakpoints in force
+    record the turn line {budget, limits?, woke}  # woke derived from status
+    turn_limit(u, l) for each limit; result ← turn(budget)
     record the turned line {result, stamp}
+    hit ← every breakpoint in force whose counter has reached its at
     match result:
-        0 running  → status ← running; if a breakpoint is reached:
-                     status ← stopped; take the Block's stop hold (Breakpoints)
-        1 idle     → status ← idle; arm wake set; wait for a wake, shutdown,
+        0 running  → status ← running; if hit: status ← stopped; take the
+                     Block's stop hold (Breakpoints)
+        1 idle     → status ← idle; if hit: take the stop hold (idle);
+                     arm wake set; wait for a wake, shutdown,
                      an owed serve turn, a pending observation Request,
                      a step, or a hold (the loop's top runs whichever is due;
                      an interleaved turn leaves the Block idle and waiting)
-        2 finished → end the run
-        3 stopped  → status ← stopped; take the Block's stop hold
+        2 finished → drop hit; end the run
+        3 stopped  → status ← stopped; take the Block's stop hold (one, hit or not)
 ```
 
 - **Shutdown.** Graceful shutdown (spec 05) sets `iso/shutdown/requested`
@@ -911,26 +939,32 @@ a `unit`, and breakpoints. They change where turns end, never which
 Block is granted or what is drawn:
 
 - **Under `Simulation`**, a breakpoint's trim splits the granted turn
-  without a draw. A Block that reaches a breakpoint **keeps its grant**
-  while it is stopped there, so no other Block the scheduler serves is
-  drawn for or passes time meanwhile (its instance is held in any case).
-  When the stop hold is released, the rest of the grant's budget (the
-  budget the scheduler chose, less what the Block has spent since the
-  grant in the primary unit, steps included) runs as a continuation under
-  the same grant, if any is left, and the scheduling point the untrimmed
-  turn would have ended at comes after it. A breakpoint therefore draws
-  nothing, and a run that stopped at one differs from the run that did
-  not only by the split turn lines (and by what steps taken while stopped
-  did). Steps run while the Block keeps its grant are granted without a
-  draw, as steps always are. A grant kept this way is not a deadlock:
-  rule 5 does not fire while a Block holds its grant stopped. A `time`
-  breakpoint (*The `time` unit*) is an instant of step 4: when it is
-  earlier than every other instant, the scheduler advances every clock to
-  it (rounded up to a whole tick) and takes the stop hold before it fires
-  anything due then; what is due fires at the release, as after any hold.
+  without a draw, and a breakpoint stop is exactly a stop hold, as after
+  result `3`: the Block parks at its gate and gives up its grant while
+  held (step 5), and at the release it is granted again without a draw
+  (step 6; the reference `Namespace::wait_hold` parks a `HoldWake` whose
+  `urgent` re-grant takes no draw). The **rest of the trimmed turn**
+  (*Breakpoints*) runs under that grant, and the scheduling point the
+  untrimmed turn would have ended at follows it. When the scheduler
+  serves only the breakpoint's instance, nothing is runnable while it is
+  held, so nothing is drawn, and the run differs from the run without the
+  breakpoint only by the split turn lines (and by what steps taken while
+  stopped did). When the scheduler serves other instances too, they run
+  on while it is held, as they do for `paused` and result `3`.
+- **A `time` breakpoint under `Simulation`** (*The `time` unit*) is an
+  instant of step 4 like any other, and ties are no exception: when step
+  4's smallest span reaches an instant at which an idle Block's `time`
+  breakpoint falls, whether or not anything else is due at that instant,
+  the scheduler advances every clock to it (rounded up to a whole tick)
+  and, for that Block's instance only, takes the stop hold before it
+  fires anything of that instance due then. What that instance has due
+  fires at the release, as after any hold; other instances fire what is
+  due at that instant as usual.
 - **Under `Seeded` and `Live`**, a breakpoint's trim splits the host's
-  turn; the instance is held at the hit and resumes with the rest of that
-  turn's budget, as under `Simulation`. Under `Seeded`, a `time`
+  turn, and the instance is held at the hit. The host chooses every
+  budget, so after the release it may run the rest of the trimmed turn
+  or any budget it likes; only `Simulation` requires the rest, because
+  there it fixes the next scheduling point. Under `Seeded`, a `time`
   breakpoint is a time wake of the runtime's own: the idle wait waits in
   wall time for at most the span to it, as for any time wake, and when
   the wait lasts the whole span the clock advances to it, the stop hold
@@ -987,23 +1021,23 @@ A transcribed turn-driven Block's transcript gains two lines per turn: a
 the same lines:
 
 ```
-{"op": "turn", "budget": 1500000000, "unit": "board_ms", "limits": {"instructions": 4000000}, "woke": {"reason": "step"}}
+{"op": "turn", "budget": 4000000, "limits": {"board_ms": 1500}, "woke": {"reason": "step"}}
 … the turn's operations …
 {"op": "turned", "result": 0, "stamp": {"board_ms": 81500, "instructions": 1843999120}}
 ```
 
-- A turn line records its budget's unit as `unit` when it is not the
-  primary unit; absent, the budget is in the primary unit. It records
-  the limits the runtime armed with `turn_limit` as `limits`, a map from
-  unit name to budget, when there were any. Both are inputs, like the
-  budget, and a replay calls `turn_limit` for each recorded limit, in
-  ascending unit index, and then `turn` or `turn_by` with the recorded
-  budget and unit.
+- A turn line's `budget` is always in the primary unit. It records the
+  limits the runtime armed with `turn_limit` as `limits`, a map from unit
+  name to budget, when there were any (a step or target in another unit
+  alone records `budget` `9223372036854775807`, `i64::MAX`, beside its
+  limit). Limits are inputs, like the budget, and a replay calls
+  `turn_limit` for each recorded limit, in ascending unit index, and then
+  `turn` with the recorded budget.
 - A turned line's `stamp` is a map from every declared unit's name to its
   counter after the turn. So is an entry's (*Stamps on entries*).
-- Two turn lines are identical when `unit` and `limits` are equal too.
-- **A single-unit Block's lines keep today's shape**: no `unit`, no
-  `limits` (it is never given either), and `stamp` an integer. A
+- Two turn lines are identical when `limits` are equal too.
+- **A single-unit Block's lines keep today's shape**: no `limits` (it is
+  never given any), and `stamp` an integer. A
   transcript recorded before units existed reads unchanged, and a
   single-unit Block records byte for byte what it recorded before. A
   reader takes an integer `stamp` as the primary unit's.
@@ -1100,9 +1134,12 @@ inside the horizon.
 ### Seek to a unit
 
 A seek's horizon (spec 12, *Seek*) may be given in the Block's unit as
-"the state at stamp N". **The landing point is the first boundary at which
-`turn_stamp` equals N.** When N is reached during an idle phase that
-spends no units, the landing point is the first of those boundaries.
+"the state at stamp N". **The landing point is the first stopping point
+at which `turn_stamp` equals N**, and the landing state is the state
+there. When N is reached during an idle phase that spends no units, the
+landing point is the first of those points. Work the Block does at count
+N after that point (zaqaru's pump, clock read and `serve` after a slice)
+is not in the landing state; it is the continuation's first work.
 
 The runtime finds it online, replaying turn by turn:
 
@@ -1114,70 +1151,74 @@ The runtime finds it online, replaying turn by turn:
    If `s + b > N`, call `turn(N − s)` instead, answering its operations
    from the transcript. This **splits** the recorded turn. Declared
    metering bounds the short turn to `N − s` units, so it never overshoots.
-   The short turn either returns `0` at stamp N, and the runtime lands
-   there and keeps `b − (N − s)` as the remainder's budget, or it returns
-   `1`, `2` or `3` earlier, exactly as the recorded turn did, and its
-   turned line is checked as usual. In the second case, go to 2.
+   The short turn either returns `0` at the first stopping point at stamp
+   N, and the runtime lands there and keeps `b − (N − s)` as the
+   remainder's budget, or it returns `1`, `2` or `3` earlier, exactly as
+   the recorded turn did, and its turned line is checked as usual. In the
+   second case, go to 2.
 4. A run that finishes, stops or fails before reaching N refuses the seek
    (`conflict`, naming the stamp it reached). So does a Block that exports
    no `turn_stamp`.
 
 Split invariance makes the short turn's operations a prefix of the
-recorded turn's. **Which prefix** is fixed by the entry stamps: the short
-turn's operations are the recorded turn's operations stamped **at or
-before N**. The rest, stamped after N, belong to the remainder. This puts
-an obligation on the Block: an operation due at unit count N (stamped N)
-is performed before a turn that has spent its budget at N returns, and
-never as the first act of the next turn. That is the same rule a
-continuation already obeys. If the replay continues past the landing point, the
-remainder turn is a continuation (`woke` answers `budget`). Its operations
-are the rest of the recorded turn's, and its result is checked against
-the recorded turned line.
+recorded turn's. **Which prefix** the entry stamps fix only in part:
+every operation stamped **below N** is in the short turn, every one
+stamped **above N** is in the remainder, and operations stamped exactly
+N may fall on either side of the landing, since the short turn returns at
+the first stopping point at N and the Block may do work at count N after
+it (*Declared metering*). The runtime does not need to know in advance
+which: it answers the short turn's operations from the transcript in
+order, and the rest in order in the remainder. A split is checked by
+that alone: an operation stamped above N inside the short turn, or the
+short turn returning `0` while an operation stamped below N is still
+unanswered, is a divergence (the reference `check_split` checks `< N`
+where it checked `≤ N`). If the replay continues past the landing point, the remainder
+turn is a continuation (`woke` answers `budget`). Its operations are the
+rest of the recorded turn's, and its result is checked against the
+recorded turned line.
 
 **In any unit.** A seek's horizon may name any declared unit, or the
 built-in `time` unit (below), as `{"unit": u, "at": N}`; a bare stamp
 names the primary unit, as above. **The landing point is the first
-stopping point, of any turn, at which unit `u`'s counter is at least N**;
-for the primary unit that is the first boundary at which it equals N, as
-above. The runtime finds it as above, with rule 3 generalized:
+stopping point, of any turn, at which unit `u`'s counter is at least N**
+(for the primary unit, equals N, as above), and the landing state is the
+state there. The runtime finds it as above, with rules 2 and 3
+generalized:
 
+2. If `u`'s counter is at least N, land.
 3. Read every counter live; let `s` be `u`'s. Take the next recorded turn
    line. If its turned line records a stamp in `u` below N, the turn
    cannot reach N: replay it whole and go to 2. Otherwise (it reaches N,
    or it has no turned line because the recording ends or traps in it),
-   replay it with one more limit, `N − s` in `u`: call `turn_limit` for
-   the recorded limits and that one (the smaller of the two when a
-   recorded limit is in `u` already; when `u` is the recorded turn's own
-   budget unit, the budget becomes the smaller of the recorded budget and
-   `N − s` instead, as in the primary-unit rule), then the recorded turn.
-   This splits the recorded turn. The short turn either returns `0` at
-   the first stopping point at which `u`'s counter is at least N, and the
-   runtime lands there, or it returns `1`, `2` or `3` earlier, exactly as
-   the recorded turn did, and its turned line is checked as usual (then go
-   to 2). If it returns `0` having spent the recorded budget whole (the
-   remainder below is `0`), it was the recorded turn itself: its turned
-   line is checked, and the runtime lands at its end.
+   replay it toward N too: when `u` is the primary unit, its budget
+   becomes the smaller of the recorded budget and `N − s`, as above;
+   otherwise call `turn_limit` for the recorded limits and one more, `N −
+   s` in `u` (the smaller of the two when a recorded limit is in `u`
+   already), then `turn` with the recorded budget. This splits the
+   recorded turn. The short turn either returns `0` at the first stopping
+   point at which `u`'s counter is at least N, and the runtime lands
+   there, or it returns `1`, `2` or `3` earlier, exactly as the recorded
+   turn did, and its turned line is checked as usual (then go to 2). If
+   it returns `0` with the remainder below empty, it was the recorded turn
+   itself: its turned line is checked, and the runtime lands at its end.
 
-The **remainder** is computed from the counters, in the recorded turn's
-own units: its budget is the recorded budget less what the short turn
-spent in the budget's unit (the counter where the short turn stopped less
-the counter where it began), and each recorded limit is reduced the same
-way in its unit. A
-limit already reached ends the turn, so a remainder with a budget or
-limit of `0` or less has nothing left to run; the runtime lands at the
-recorded turn's end in that case, its turned line checked. Otherwise the
-remainder, if the replay goes on past the landing point, is a
-continuation with that budget and those limits, answered from the rest of
-the recorded turn, and its result is checked against the recorded turned
-line. In a unit other than the primary, the entry stamps do not always
-say in advance where the short turn's operations end (a coarse counter
-holds one value across several stopping points), and the runtime does not
-need them to: the short turn's operations are answered in order, and the
-obligation above (what is due at the landing point is done before the
-turn returns) fixes which they are.
+The **remainder** is computed from the counters: its budget is the
+recorded budget less what the short turn spent in the primary unit (the
+counter where the short turn stopped less the counter where it began),
+and each recorded limit is reduced the same way in its unit. A limit
+already reached ends the turn, so a remainder whose budget or a limit is
+`0` or less is empty: the recorded turn ended where the short turn did.
+Otherwise the remainder, if the replay goes on past the landing point, is
+a continuation with that budget and those limits, answered from the rest
+of the recorded turn, and its result is checked against the recorded
+turned line. In every unit the split is checked as above: operations
+stamped below the landing's counters precede it, and the rest are
+answered in order.
 
-A seek in another unit is refused (`conflict`) for a Block that does not
-declare `u`, and rule 4 applies with `u`'s counter in place of the stamp.
+A seek in a unit the Block does not declare is refused
+`invalid_argument` (malformed for that Block whatever its state, as in
+every place a unit is named), and rule 4 applies with `u`'s counter in
+place of the stamp.
 
 **Other Blocks.** The landing operation is the target Block's last
 operation before the landing point. Its session-log witness gives a `seq`,
@@ -1234,11 +1275,13 @@ set's `deadline`. It needs no declaration and no export.
 - **Landing.** The landing point for `{"unit": "time", "at": t}` is the
   earliest of: a boundary at which the clock reads at least `t`, and the
   instant `t` inside an **idle stretch**, the span from an idle return to
-  the turn line its wake records, which carries the stretch's
-  `advance_ns`. The runtime keeps the clock at every line of the replay,
-  as a seek's fast-forward computes it (clock reads, virtual waits and
-  `advance_ns`). When the clock reads `c0` at an idle return and the next
-  turn line carries an advance `A` with `c0 < t ≤ c0 + A`, the seek lands
+  the Block's next operation line of any kind (usually its wake turn's
+  turn line, but a serve turn or a step on the idle held Block writes its
+  own lines first), whose `advance_ns` is the stretch's advance. The
+  runtime keeps the clock at every line of the replay, as a seek's
+  fast-forward computes it (clock reads, virtual waits and `advance_ns`).
+  When the clock reads `c0` at an idle return and the next operation line
+  carries an advance `A` with `c0 < t ≤ c0 + A`, the seek lands
   **inside the stretch**: the Block's state is the state after its idle
   turn, its wake set in force, and its virtual clock is `t`, rounded up to
   a whole tick. A `t` that a turn's own clock reads pass lands at the
@@ -1248,21 +1291,27 @@ set's `deadline`. It needs no declaration and no export.
 - **What the landing holds.** The clock advance from `c0` to the landing
   is pending: no line carries it yet. A checkpoint there holds it in
   `sources.advance_ns`, as it holds any pending advance (*What a
-  checkpoint holds*). If the replay goes on, the stretch's turn line is
-  replayed with its recorded `advance_ns`, of which only the rest is added
-  to the clock. If the seek hands off there, the idle wait resumes from
-  `t` with the wake set's instants as they were fixed at the idle return
-  (`wake_after`), and the first line the continuation writes carries the
-  pending advance with whatever the wait adds, so the clock is the
-  straight run's.
+  checkpoint holds*). If the replay goes on, the line that ends the
+  stretch is replayed with its recorded `advance_ns`, of which only the
+  rest is added to the clock. If the seek hands off there, the idle wait
+  resumes from `t` with the wake set's instants as they were fixed at the
+  idle return (`wake_after`), and the first line the continuation writes
+  carries the pending advance with whatever the wait adds. When a time
+  wake ended the recorded stretch, the continuation's clock is therefore
+  the straight run's. When an input ended it, the recorded advance was
+  wall time the input took to arrive, which a live continuation does not
+  reproduce: its wait is its own, ended by its own inputs or by the time
+  wake.
 - **Other Blocks**, when the landing is inside a stretch, take their
   horizons from the `seq` of the target's last operation before the
   landing (its idle turn's last), as for any landing.
 
 Where a guest's own clock advances only inside its turns, it needs no
 `time`: zaqaru's board is the case. The board's simulated time moves only
-when the kernel runs it, at the end of a slice or in an idle turn, by the
-span a recorded `iso/time/monotonic` reading says it is behind. An idle
+when the kernel runs it, at the end of a slice, in the turn that goes
+idle, and when a process writes to the board's USB device (`catch_up`),
+by the span a recorded `iso/time/monotonic` reading says it is behind,
+and never in a `serve` or between turns. An idle
 container retires no instructions while the board runs on in its idle
 turns, so the board's instants are not named by the primary stamp, but
 they are named by a declared board-time unit, whose counter moves in
@@ -1546,15 +1595,19 @@ Per Block:
   with the replay key and in the same way (*The replay key*).
 - **`breakpoints`**: the Block's breakpoints, when it has any or has
   minted any: `{"set": {<id>: {"unit": u, "at": n}}, "next": n, "hit":
-  [{"id": <id>, "unit": u, "at": n}]}`. `set` is what
-  `blocks/<b>/breakpoints` lists, `next` the next id to mint, and `hit`
+  [{"id": <id>, "unit": u, "at": n}]}`, ids canonical-decimal strings.
+  `set` is the breakpoints in force (what `blocks/<b>/breakpoints` lists,
+  once each written one has taken effect: a capture runs at a boundary,
+  where every write before it has), `next` the next id to mint, and `hit`
   (present only while the Block is stopped at breakpoints) what its
-  `turn` reads as `hit` (*Breakpoints*). A restore gives the fork the same
+  `turn` reads as `hit` (*Breakpoints*). `missed` is a report, not
+  state, and is not captured. A restore gives the fork the same
   breakpoints under the same ids, mints past `next`, and, when `hit` is
   present, takes the Block's stop hold from instantiation and reads the
-  same `hit`, as for a Block captured `stopped`. A Block held at a `time`
-  breakpoint inside an idle stretch is captured `idle` with `hit`, its
-  pending clock advance in `sources`.
+  same `hit`, as for a Block captured `stopped`. A Block held at a
+  breakpoint it reached on an idle return, or at a `time` breakpoint
+  inside an idle stretch, is captured `idle` with `hit` (the latter with
+  its pending clock advance in `sources`).
 - **`wake`**: the wake set in force, if there is one. Its deadline is on
   the captured clock base.
 - **`wake_after`**: once the wake set's `iso/time/after/{ms}` wakes have
@@ -1565,9 +1618,8 @@ Per Block:
 - **`remainder`**: when the Block was captured in the middle of a split
   turn (a seek by unit landed inside it, or a breakpoint trimmed it), the
   budget of the rest of that turn; the restored Block's next turn is that
-  continuation. When the rest is in another unit than the primary, or
-  has limits (*Seek to a unit*, *In any unit*), it is `{"budget": n,
-  "unit"?: u, "limits"?: {u: n}}` rather than an integer.
+  continuation. When the rest has limits (*Seek to a unit*, *In any
+  unit*), it is `{"budget": n, "limits": {u: n}}` rather than an integer.
 - **`globals`**: every mutable global, by export name, type-tagged so that
   values are exact: `{"i32": n}`, `{"i64": n}`, `{"f32": bits}` and
   `{"f64": bits}` (IEEE bits as an unsigned integer, so NaN payloads
@@ -1864,13 +1916,12 @@ write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
     run a live turn (a step included), or when the landing split a turn
     (a replay cannot continue from inside a turn).
   - Any other entry or `until` shape (a negative or non-integer `n`, both
-    keys, another key, a `unit` that is not a string) is
-    `invalid_argument`. An `until` before the
+    keys, another key, a `unit` that is not a string, or a unit the
+    Block does not declare) is `invalid_argument`. An `until` before the
     checkpoint's own `cursor` (or `stamp`, in the `until`'s unit), past
     the transcript's end (a
     stamp the transcript never reaches, as rule 4 of *Seek to a unit*),
-    in a unit the Block does not declare, in `time` under `Live`,
-    for a Block whose checkpoint holds no stamp, or for a Block the
+    in `time` under `Live`, for a Block whose checkpoint holds no stamp, or for a Block the
     checkpoint holds no state of (it starts fresh), is `conflict`, and so
     is an operation horizon inside a turn (above). Each is refused at the
     restore write, before anything runs; a run that still fails to reach
@@ -1933,9 +1984,10 @@ For each Block that has state, the runtime:
    3. the wake set is armed when `status` is `idle`, `turn` is called next
       (reason `restore`) when it is `running`, and the stop hold is taken
       when it is `stopped` or its `breakpoints` hold a `hit` (an idle
-      Block held at a `time` breakpoint arms its wake set only at the
-      release). Its breakpoints are in force from its first ordinary
-      turn, or from its handoff when it replays (*Breakpoints*).
+      Block held at a breakpoint arms its wake set only at the release).
+      Its captured breakpoints are in force from the start, and, when it
+      replays, from its handoff, where those the replay passed are missed
+      (*Breakpoints*).
 
    If it starts `held`, step 4 waits until the last hold is released.
    Until then, providers are not reconciled, timers, watches and the wake
@@ -1973,9 +2025,11 @@ write B: instances {"from": {"path": "checkpoints/0"}}
   `effects` a list of mounts; `iso`, `providers` and `wake` maps; `units`
   a list of distinct unit names, and then `stamp` a map with exactly
   those names as keys and non-negative integers as values; `remainder` a
-  non-negative integer or its map; `breakpoints` its map, every
-  breakpoint's unit one the entry declares or `time`, and every id below
-  `next`); no
+  non-negative integer or its map, whose `limits` name units of
+  `units`; `breakpoints` its map, every breakpoint's unit one the entry
+  declares (its `unit`, or one of its `units`) or `time`, `time` only
+  when `determinism` is not `live`, and every id a canonical-decimal
+  string below `next`); no
   other `Reference` anywhere; and the whole at most 16 MiB as Value JSON (the reference
   runtime's bound; `resource_limit` past it). Every page and blob it
   names must be present (`not_found`, naming the first missing item).
@@ -1984,7 +2038,9 @@ write B: instances {"from": {"path": "checkpoints/0"}}
   the hash is what counts. `instance` and `parent` are kept as given, as
   lineage.
 - Any non-Null write to an existing `checkpoints/<c>`, or beneath it, is
-  `conflict`, because checkpoints are immutable.
+  `conflict`, because checkpoints are immutable. A non-Null write to a
+  `checkpoints/<c>` that does not exist is `not_found` (ids are minted
+  only by writing the collection).
 - A checkpoint is valid in any store. Its definition and artifacts travel
   with it, so a restore depends only on what the checkpoint names, the
   runtime's mode, and the host grants the definition imports.
@@ -2070,11 +2126,15 @@ write <inst>/paused false                        # release the management hold
      "hit": [{"id": "0", "unit": "board_ms", "at": 1500}]}
   ```
 
-  A single-unit Block's `turn` keeps today's shape. Under `Seeded` and
-  `Simulation`, `turn` also reads `time`, the Block's virtual
-  `iso/time/monotonic` (peeked, never ticked), so a caller can see where
-  a `time` target or breakpoint landed. `hit` is present while the Block
-  is stopped at breakpoints (*Breakpoints*).
+  A single-unit Block's `turn` keeps today's fields, and every change is
+  an added field, present only when it applies: under `Seeded` and
+  `Simulation`, `time`, the Block's virtual `iso/time/monotonic` (peeked,
+  never ticked), so a caller can see where a `time` target or breakpoint
+  landed; `hit` while the Block is stopped at breakpoints; and `missed`
+  (*Breakpoints*). A browser-host parity fixture that pins a `turn` read
+  under a virtual clock is regenerated with the change. A breakpoint `id`
+  in `hit` and `missed` is a canonical-decimal string, as the listing's
+  keys are.
 - `paused` takes or releases the management hold. A `true` write answers
   once the hold is established, except from a Block of the same instance,
   which is answered at once while `paused` reads `"pending"` (*Holds*,
@@ -2092,16 +2152,19 @@ write <inst>/paused false                        # release the management hold
   Block being replayed (its budgets come from the transcript, so use a
   seek by unit instead), is `conflict`.
 - A step's budget may be in another declared unit: `{"budget": n,
-  "unit": u}` runs `turn_by` with `u`'s index (`step {"budget": 1500,
-  "unit": "board_ms"}` steps the board 1.5 simulated seconds). Without
-  `unit`, or with the primary's name, it runs `turn`. A unit the Block
-  does not declare is `invalid_argument`, and so is `time`, which is never
-  a budget (*The `time` unit*). Breakpoints trim a step as any ordinary
-  turn (*Breakpoints*).
+  "unit": u}` arms `turn_limit` with `u`'s index and `n`, then calls
+  `turn(i64::MAX)` (`step {"budget": 1500, "unit": "board_ms"}` steps the
+  board 1.5 simulated seconds). Without `unit`, or with the primary's
+  name, it calls `turn(n)`. A unit the Block does not declare is
+  `invalid_argument`, and so is `time`, which is never a budget (*The
+  `time` unit*). Breakpoints trim a step as any ordinary turn
+  (*Breakpoints*).
 - A Block that returns `3` takes its stop hold, and `turn.status` reads
   `stopped`. `write <inst>/blocks/<b>/turn {"resume": true}` releases the
   stop hold, and a `step` runs one turn without releasing it. A Block
-  stopped at a breakpoint is released the same way.
+  stopped at a breakpoint holds the same stop hold and is released the
+  same way, and only so: `paused false` releases the management hold,
+  never a stop hold.
 - Classes: a descriptor declares one `class` for a path's reads and
   writes alike (spec 12, *Classes Declared by Stores*), and a hold-taking
   write's acknowledgement is recorded (*Sinks*). So the read-only paths
@@ -2135,92 +2198,134 @@ write <inst>/blocks/board/breakpoints null        # delete them all
 
 - **Setting.** The payload is a map: `at` (a non-negative integer,
   required) and `unit` (a declared unit's name or `time`; absent, the
-  primary unit). Any other key or shape, or an unknown unit, is
-  `invalid_argument`; `time` under `Live` is `conflict` (*The `time`
-  unit*). The write mints the next id and answers its path, root-relative
-  as every path the store answers. An `at` that the Block's counter in
-  that unit has already reached, at its last boundary, is `conflict`
-  ("already passed", naming the counter): a counter never decreases, so
-  the breakpoint could never be reached. A Block holds at most 64
-  breakpoints (`resource_limit` past them). A breakpoint on a run-driven
-  Block, or on one that has finished, is `conflict`. Writing takes no
-  hold and is answered at once, from inside the instance too (*Holds*).
-- **Reading and deleting.** The collection reads as id → `Reference`, and
-  each breakpoint as `{unit, at}`, its unit named even when the write
-  left it out. `write …/breakpoints/<id> null` deletes one, and `write
-  …/breakpoints null` deletes every one; deleting one that is gone is
-  `not_found`. A non-Null write to an existing breakpoint, or beneath it,
-  is `conflict`: a breakpoint is replaced by deleting it and setting
-  another. The collection reads as its listing (it is not write-only),
-  and `meta` describes `breakpoints` (`readable`, `writable`) and
-  `breakpoints/{id}` (`readable`, `writable`), neither `blocking`.
-  `blocks/<b>` lists `breakpoints` as a `Reference`: reading it has no
-  effect.
+  primary unit). Any other key or shape, or a unit the Block does not
+  declare, is `invalid_argument`; `time` under `Live` is `conflict`
+  (*The `time` unit*). The write mints the next id and answers its path,
+  root-relative as every path the store answers. An `at` that the
+  Block's counter in that unit had already reached at its last boundary
+  is `conflict` ("already passed", naming the counter): a counter never
+  decreases, so the breakpoint could never be reached. A Block holds at
+  most 64 breakpoints (`resource_limit` past them). A breakpoint on a
+  run-driven Block, or on one that has finished, is `conflict`. Writing
+  takes no hold and is answered at once, from inside the instance too
+  (*Holds*).
+- **Reading and deleting.** The collection reads as id → `Reference`,
+  from the write on, and each breakpoint as `{unit, at}`, its unit named
+  even when the write left it out (no declared unit is named `time`, so
+  the name is never ambiguous). `write …/breakpoints/<id> null` deletes
+  one, and `write …/breakpoints null` deletes every one; deleting one that
+  is gone is `not_found`. A non-Null write to an existing breakpoint, or
+  beneath it, is `conflict`, as for `checkpoints/<c>`: a breakpoint is
+  replaced by deleting it and setting another. A non-Null write to an id
+  that does not exist is `not_found`, since ids are minted only by
+  writing the collection. The collection reads as its listing (it is
+  not write-only), and `meta` describes `breakpoints` (`readable`,
+  `writable`) and `breakpoints/{id}` (`readable`, `writable`), neither
+  `blocking`. `blocks/<b>` lists `breakpoints` as a `Reference`: reading
+  it has no effect.
+
+Every breakpoint follows one lifecycle, whoever wrote it:
+
+- **Taking effect.** A write takes effect at the Block's next
+  **boundary**: at once when no turn of the Block is in flight (it is
+  idle, held, stopped or created), otherwise when the turn in flight
+  returns. A Block inside the instance writing a breakpoint, on itself
+  or on a peer, is no exception: its own turn is in flight, so its
+  breakpoint takes effect when that turn returns. Either way, the next
+  turn that begins after the write is the first one trimmed for it. A
+  breakpoint whose `at` the counters have already reached when it takes
+  effect (the turn in flight at the write passed it) is **missed**: it is
+  removed from the listing, never hit and never kept.
+- **`missed`.** `turn.missed` lists missed breakpoints as `[{"id", "unit",
+  "at", "stamp"}]` (the counter in that unit when it was missed), in the
+  order they were missed, until the next release of the Block (the last
+  hold on its instance released, or its stop hold resumed), and at most
+  the 64 most recent. A caller that set a breakpoint on a running Block
+  learns there whether it was too late.
 - **Trimming.** Before each ordinary turn (a step included), for each
-  unit in which the Block has breakpoints, the runtime takes the nearest,
-  `at − s` past the counter `s`. In the turn's own budget unit it lowers
-  the budget to that distance when it is smaller; in every other declared
-  unit it arms that distance as a limit with `turn_limit`. The turn then
-  ends at whichever breakpoint it reaches first, **by the guest's own
-  count**: the runtime needs no rule to compare units, because the Block
-  stops at the first stopping point at which any of its budgets and
-  limits is reached (*Declared metering*). A Block with breakpoints only
-  in its primary unit needs no `turn_limit`. Serve and observation turns
-  spend nothing (*Declared metering*) and are never trimmed.
-- **Reaching one.** After a turn returns `0`, every breakpoint whose
-  unit's counter has reached its `at` is **hit**. Hit breakpoints leave
-  the listing, since a counter that passed them never returns, and the
-  Block takes its stop hold, as for result `3`: `turn.status` reads
-  `stopped`, `turn.hit` lists them in id order (`[{"id", "unit", "at"}]`)
-  until the stop hold is released or a step runs, and the next ordinary
-  turn is a continuation (its `woke` reads `budget`, or `step`). Two
-  breakpoints in different units reached at the same stopping point are
-  hit together. A turn trimmed by a breakpoint that returns `1`, `2` or
-  `3` before reaching it hits nothing. In an instance with a run-driven
-  Block, the Block stops alone, as for result `3` (*Holds*). Under
-  `Simulation`, the Block keeps its grant while stopped (*Units and
-  breakpoints under determinism*).
-- **The rest of the turn.** When the Block is released (`turn {"resume":
-  true}`, or `paused false` for a hold it shares), the rest of the turn
-  the trim cut short, by the host's or the scheduler's budget, runs as a
-  continuation: its budget is the untrimmed budget less what the Block
-  spent since the turn began, and it may be trimmed again by the next
-  breakpoint.
+  unit in which the Block has breakpoints in force, the runtime takes the
+  nearest, `at − s` past the counter `s`. In the primary unit it lowers
+  the turn's budget to that distance when it is smaller; in every other
+  declared unit it arms that distance as a limit with `turn_limit` (the
+  smaller, when the turn has a limit there already). The turn then ends
+  at whichever breakpoint it reaches first, **by the guest's own count**:
+  the runtime needs no rule to compare units, because the Block stops at
+  the first stopping point at which any of its budgets and limits is
+  reached (*Declared metering*). A Block with breakpoints only in its
+  primary unit needs no `turn_limit`. Serve and observation turns spend
+  nothing (*Declared metering*) and are never trimmed.
+- **Evaluation.** At every boundary after an ordinary turn, whatever it
+  returned, every breakpoint in force whose unit's counter has reached
+  its `at` is **hit**. Every turn that begins with a breakpoint in force
+  is trimmed for it, so a hit is exact: the Block stands at the first
+  stopping point at the breakpoint's `at`. Breakpoints in different units
+  reached at the same stopping point are hit together. Hit breakpoints
+  leave the listing, since a counter that passed them never returns, and
+  `turn.hit` lists them in id order (`[{"id", "unit", "at"}]`) until the
+  stop hold is released or a step runs. By the turn's result:
+  - `0`: the Block takes its stop hold, as for result `3`. Its
+    scheduling state becomes `stopped` (`turn.status` reads `stopped`),
+    and its next ordinary turn is a continuation (`woke` reads `budget`,
+    or `step`).
+  - `1`: the guest reached the breakpoint at the point it returned idle
+    (*Declared metering*, *Other results win*). The Block takes its stop
+    hold **idle**: its scheduling state stays `idle` with its wake set in
+    force, nothing is armed while it is held, and its next ordinary turn
+    after the release is the wake turn it would have had.
+  - `3`: the guest stopped of its own accord at the same point. The Block
+    holds one stop hold, not two, `turn.status` reads `stopped`, and
+    `hit` lists the breakpoints reached there.
+  - `2`: the run is over; the breakpoints reached are dropped with the
+    rest.
+
+  In an instance with a run-driven Block, the Block stops alone, as for
+  result `3` (*Holds*).
+- **The rest of the trimmed turn.** A turn the runtime trimmed for a
+  breakpoint was cut short of the budget the host or the scheduler chose
+  for it. Its **rest** is that untrimmed budget less what the Block has
+  spent in the primary unit since the trimmed turn began, steps included,
+  and never below `0`. It runs, as a continuation that the next
+  breakpoint may trim again, when the last hold on the instance is
+  released (`turn {"resume": true}` for the stop hold, and `paused false`
+  for a management hold also taken). Only `Simulation` requires the rest
+  to run, because there it fixes the next scheduling point (*Units and
+  breakpoints under determinism*); under `Live` and `Seeded` the host may
+  choose any budget instead.
 - **`time` breakpoints.** A breakpoint in `time` cannot trim a turn,
   because the Block does not count `time`. It is hit at the first
-  boundary at which the Block's clock reads at least `at`, or, when that
-  instant falls while the Block is idle, at `at` itself, inside the idle
-  stretch: the clock stops there (rounded up to a whole tick), the Block
-  takes its stop hold **idle**, with its wake set in force and
-  `turn.status` reading `idle`, and its scheduling state is unchanged, so
-  its next ordinary turn after the release is the wake turn it would have
-  had. A `time` breakpoint hit at a boundary likewise leaves the
-  scheduling state the turn's result set: `stopped` after `0`, `idle`
-  after `1`. How the idle wait reaches it is *Units and breakpoints under
-  determinism*.
+  boundary at which the Block's clock reads at least `at`, by the turn's
+  result as above, or, when that instant falls while the Block is idle,
+  at `at` itself, inside the idle stretch: the clock stops there (rounded
+  up to a whole tick), and the Block takes its stop hold idle, as for a
+  `1` above. How the idle wait reaches it is *Units and breakpoints under
+  determinism*. A `time` breakpoint written while the Block is idle takes
+  effect at once (the Block is at a boundary) and is checked against the
+  clock now.
 - **What is recorded.** A breakpoint adds no transcript line. Its trim is
   a budget and a limit like any other, recorded on the turn line, and
   the rest of the turn is a continuation turn with its own lines, so a
   run with breakpoints records the same operations, at the same stamps,
-  as one without, in more turns. Under `Simulation` it draws nothing.
+  as one without, in more turns. Under `Simulation` it draws nothing when
+  the scheduler serves only its instance.
 - **Under replay**, a Block's turns come from its transcript, so they are
   never trimmed and no breakpoint is hit while it replays: a replayed
   Block is stopped by its horizon (a seek's landing, a restore's
-  `until`), which already lands exactly in any unit. Breakpoints may be
-  set on a replaying Block, and are in force from its handoff. At the
-  handoff, one whose `at` the replay has already reached is **passed**:
-  it leaves the listing without being hit. A transcript recorded with
-  breakpoints replays its split turns as recorded and stops nowhere.
-- **Checkpoints** capture a Block's breakpoints, its next id and what it
-  is stopped at (*What a checkpoint holds*), and a fork has them as its
-  own: deleting one in the fork leaves the original's alone.
-- **From inside the instance.** A Block wired the management store may
-  set breakpoints, on itself included. The write is a sink write for
-  `effects` and its acknowledgement is recorded (*Sinks*). It is checked
-  against the Block's stamps at its last boundary and takes effect from
-  the Block's next boundary: one the writer's own turn passes is passed,
-  as at a handoff. Under replay it is answered from the transcript and
-  sets nothing.
+  `until`), which already lands exactly in any unit. Breakpoints written
+  while a Block replays take effect at its handoff, the boundary at which
+  its live turns begin, and those whose `at` the replay has reached are
+  missed there, as above. A transcript recorded with breakpoints replays
+  its split turns as recorded and stops nowhere.
+- **Self-set breakpoints and replay.** A Block wired the management store
+  may set breakpoints, on itself included. The write is a sink write for
+  `effects` and its acknowledgement is recorded (*Sinks*). Under replay
+  it is answered from the transcript and sets nothing, so a seek's or a
+  restore's continuation lacks the breakpoints the Block set on itself in
+  the replayed prefix, which the straight run had. A Block that relies on
+  its own breakpoints sets them again after a restore, as a debugger
+  does.
+- **Checkpoints** capture a Block's breakpoints in force, its next id and
+  what it is stopped at (*What a checkpoint holds*), and a fork has them
+  as its own: deleting one in the fork leaves the original's alone.
 
 ## Observation
 
@@ -2586,18 +2691,24 @@ Concretely, against the reference runtime (`featherweight/runtime`):
 - **Meter** (`driver.rs`). The unit counter and `turns` are reported per
   turn.
 - **Units** (not yet implemented). The manifest parser (`turn.rs`) takes
-  `turn.units` and `turn.primary` and refuses duplicate keys; `prepare`
-  checks each counter global and the `turn_by` and `turn_limit` exports.
-  The driver reads every counter at each import and after each turn,
-  calls `turn_limit` and `turn_by`, and records `unit`, `limits` and
-  stamp maps; `RunEncoder` keeps a progression per unit. The compat
-  record and checkpoints carry `units`. `SeekPoint` and `until` gain
-  `{"unit", "at"}` (with `time`, from the fast-forwarded clock and the
-  idle stretches' `advance_ns`), and `fw --at` gains `BLOCK@UNIT=N`. The
-  management store gains `blocks/<b>/breakpoints`, `turn`'s `units`,
-  `hit` and `time`, and `step`'s `unit`; the hold machinery gains the
-  breakpoint stop hold and, under `Simulation`, a grant kept while
-  stopped.
+  `turn.units` and `turn.primary`, refuses duplicate keys, and refuses a
+  unit named `time`, `turn.unit` included (today it accepts any
+  non-empty string); `prepare` checks each counter global and the
+  `turn_limit` export. The driver reads every counter at each import and
+  after each turn, calls `turn_limit`, and records `limits` and stamp
+  maps; `RunEncoder` keeps a progression per unit. The compat record and
+  checkpoints carry `units`. `SeekPoint` and `until` gain `{"unit", "at"}`
+  (with `time`, from the fast-forwarded clock and the idle stretches'
+  `advance_ns`), and `fw --at` gains `BLOCK@UNIT=N`. The management store
+  gains `blocks/<b>/breakpoints`, `turn`'s `units`, `hit`, `missed` and
+  `time`, and `step`'s `unit`; a breakpoint's stop hold is the existing
+  stop hold, released and re-granted under `Simulation` as result `3`'s
+  is (`Namespace::wait_hold`).
+- **First stopping point** (`transcript.rs`). Every budget, the primary's
+  included, is met at the first stopping point (*Declared metering*),
+  which tightens `turn(budget)` for existing guests. `check_split`
+  relaxes to match: only operations stamped below N must precede a split
+  at N, and operations stamped N may follow it.
 
 Nothing changes for run-driven Blocks, except that a declared replay key
 is checked.
@@ -2629,8 +2740,9 @@ It has all of these. Units follow the same contract there: the browser
 host takes the same manifests, records the same lines (the cross-host
 fixtures pin them byte for byte, test 23), serves the same breakpoints
 and `turn` fields, and lands the same targets in any unit, `time`
-included. Its `step`'s `unit`, breakpoints and `until` in another unit
-are not implemented yet, as natively. A browser cannot cap a module's own memory, so
+included, at the same first stopping points. Its `step`'s `unit`,
+breakpoints and `until` in another unit are not implemented yet, as
+natively. A browser cannot cap a module's own memory, so
 there an observation turn's `memory.grow` is pinned by running a
 checkpointable module rewritten: each `memory.grow` calls an appended
 function that answers -1 while an appended, exported global is set (the
@@ -2656,7 +2768,7 @@ follows. Once both reference hosts implement it, zaqaru can delete
 | The tape (`crates/host/src/store.rs:468`) | The Block's transcript (spec 12), with turn and turned lines and `stamp`s |
 | The tape's engine tag (`store.rs:216`) | `replay_key` in the manifest, the `compat` record, and the refusal before start |
 | Seek by retired instruction | Seek by unit: `--at BLOCK@N`, landing exactly by split turns |
-| `stopAtBoard({time})` and `stopAtBoard({instructions})` (`web/zaqaru.js:962`), over `zaqaru_stop_at_board` (`crates/guest/src/boot.rs:230`) and `System::hold_board` (`crates/kernel/src/system.rs:460`) | Declared units: `"turn": {"units": {"instructions": "turn_stamp", "board_ps": "board_time", "board_instructions": "board_retired"}, "primary": "instructions"}`, with `turn_by` and `turn_limit` holding the board at a horizon as `hold_board` does. A seek or `until` in `board_ps` (`--at BLOCK@board_ps=N`) lands exactly by split turns, idle turns included, since the board moves in those, against recorded clock readings. A breakpoint in `board_ps` set while held replaces a stop-at call made as a Request. Unlike `zaqaru_stop_at_board`, whose stop is "for reading, not for continuing", a turn stopped at a limit is a continuation point: the bookkeeping a turn does after it stops (the board's catch-up, the pump) is done by the continuation, as split invariance in every unit requires. The `stalled` and `bound` give-ups become rule 4's refusal of a target the run never reaches |
+| `stopAtBoard({time})` and `stopAtBoard({instructions})` (`web/zaqaru.js:962`), over `zaqaru_stop_at_board` (`crates/guest/src/boot.rs:230`) and `System::hold_board` (`crates/kernel/src/system.rs:460`) | Declared units: `"turn": {"units": {"instructions": "turn_stamp", "board_ps": "board_time", "board_instructions": "board_retired"}, "primary": "instructions"}`, with `turn_limit` holding the board at a horizon as `hold_board` does. A seek or `until` in `board_ps` (`--at BLOCK@board_ps=N`) lands exactly by split turns, idle turns included, since the board moves in those, against recorded clock readings. A breakpoint in `board_ps` set while held replaces a stop-at call made as a Request. Unlike `zaqaru_stop_at_board`, whose stop is "for reading, not for continuing", a turn stopped at a limit is a continuation point. What the board read depends on, `hold_board`'s `collect()`, happens before the stopping point, split-invariantly (it changes nothing a longer turn would not), so the landing's board read is the live read; the rest of a turn's bookkeeping after the stop (the pump, the clock read, `serve`) is done by the continuation, as split invariance in every unit requires. `zaqaru_run`'s early `0` when the board has moved (`boot.rs:106-109`) goes: declared metering lets a turn return `0` only at its budget or a limit. The `stalled` and `bound` give-ups become rule 4's refusal of a target the run never reaches |
 | `container.value("board")` for the Doom panel | A live view: `observe/display`, served by the Block and pulled by the host |
 | Writes to `services/telemetry/{statistics, timeline, progress}` | A checkpoint-safe sink, which never blocks a checkpoint |
 | The driver counters `retired` and `turns` (`zaqaru-featherweight`) | `turn_stamp`, reported as a driver counter in the declared unit, and `turns` |
@@ -2684,7 +2796,11 @@ staged:
     time at which the live run read the board, three of them at instants
     the container idled (`replay.mjs`'s last three), and each seek's
     board read, digest of the board's memory included, matches that live
-    read. A seek in `board_instructions` lands just after that
+    read. The 12 are taken at **distinct** board times: a halted or
+    paused board keeps its time while a debugger changes its memory, so
+    a seek lands at the first stopping point at that time, before those
+    changes (as zaqaru's `stopAtBoard` does today), and a sample read
+    later at the same time would not match. A seek in `board_instructions` lands just after that
     instruction, exactly, and a seek by `turn_stamp` (zaqaru's retired
     instructions) lands at the first of the board's instants at that
     count, as `replay.mjs` reports;
@@ -2809,7 +2925,7 @@ into `featherweight/host/browser/test/fixtures/`) with:
 - a variant `turn-counter-units` for several units, standing in for zaqaru's
   board: its manifest declares `"turn": {"units": {"ticks": "turn_stamp",
   "beats": "beat_stamp"}, "primary": "ticks", "quantum": 1000}`, and it
-  exports `turn_by` and `turn_limit`. `beats` is coarse and moves on its
+  exports `turn_limit`. `beats` is coarse and moves on its
   own: every 3rd tick adds 5 beats, and every turn whose reason is
   `wake` (an idle turn's wake) runs 1000 beats, in steps of 5, after
   draining its mailbox and before ticking, spending no ticks, as a board
@@ -2817,7 +2933,11 @@ into `featherweight/host/browser/test/fixtures/`) with:
   ticks and between those steps, so a limit in `beats` can end a wake
   turn inside its run, and the continuation finishes it. Its stamps are
   maps, and every 1000th beat it reads `iso/random/int` too, so
-  operations fall at points `beats` determines.
+  operations fall at points `beats` determines. Like zaqaru's slice
+  bookkeeping, at each multiple of 500 ticks it reads `iso/time/monotonic`
+  **after** the stopping point at that count, so the read is stamped at
+  the count a split there lands on and falls in the continuation. A
+  variant `turn-counter-units-limittrap` traps in `turn_limit`.
 
 ### The tests
 
@@ -3013,13 +3133,14 @@ Units (*The manifest*, *In any unit*, *The `time` unit*, *Breakpoints*),
 each a test of `turn-counter-units` unless it says otherwise:
 
 33. `split_turns_reach_the_same_state_in_every_unit`: from several
-    starting stamps (one inside a wake turn's beat run), `turn_by(beats,
-    a)` returning `0`, then the continuation toward the same target, and
-    `turn(300)` with a `turn_limit` in `beats`, each reach the same
-    stamps, memory hash, globals and operations as one turn toward the
-    nearer target. A limit inside a coarse step stops at the first
-    stopping point past it, and a continuation budget computed from the
-    counters runs nothing when the counter is already past the target.
+    starting stamps (one inside a wake turn's beat run), `turn_limit(beats,
+    a)` then `turn(i64::MAX)` returning `0`, then the continuation toward
+    the same target, and `turn(300)` with a `turn_limit` in `beats`, each
+    reach the same stamps, memory hash, globals and operations as one
+    turn toward the nearer target. A limit inside a coarse step stops at
+    the first stopping point past it, and a continuation budget computed
+    from the counters runs nothing when the counter is already past the
+    target.
 34. `a_seek_lands_exactly_in_a_second_unit` and
     `a_restore_until_a_second_unit_lands_there`: a pausing seek (`--at
     BLOCK@beats=N` too) and a held restore with `until: {"unit": "beats",
@@ -3028,25 +3149,32 @@ each a test of `turn-counter-units` unless it says otherwise:
     point with `beats ≥ N`; memory, globals and stamps equal a straight
     run stepped there with a limit, and the remainder, replayed on,
     consumes the recorded turn without divergence. A unit the Block does
-    not declare is `conflict`.
+    not declare is `invalid_argument`.
 35. `a_breakpoint_set_while_held_stops_the_block_there`: with the instance
     held and a working Request waiting in the mailbox, a breakpoint
     write answers at once and the Request stays unserved; after `paused
     false` the Block stops with `beats` (and, for a second breakpoint,
-    `ticks`) exactly at `at`, `turn.status` reads `stopped` with `hit`,
-    the breakpoint leaves the listing, and `{"resume": true}` runs the
-    rest of the trimmed turn as a continuation. The transcript holds the
-    same operations at the same stamps as a run without the breakpoint.
-    `at` already passed is `conflict`; a 65th breakpoint is
-    `resource_limit`; Null deletes one and the collection.
+    `ticks`) exactly at `at`, `turn.status` reads `stopped` with `hit`
+    (ids canonical-decimal strings), and the breakpoint leaves the
+    listing. A further `paused true` and `paused false` leave the Block
+    stopped: only `{"resume": true}` releases it, and it runs the rest of
+    the trimmed turn as a continuation. The transcript holds the same
+    operations at the same stamps as a run without the breakpoint. `at`
+    already passed is `conflict`; an undeclared unit is
+    `invalid_argument`; a 65th breakpoint is `resource_limit`; Null
+    deletes one and the collection; a non-Null write to an existing id is
+    `conflict` and to an absent one `not_found`.
 36. `the_first_of_two_breakpoints_in_different_units_stops_the_block`:
     breakpoints in `ticks` and `beats`, set so that each is reached first
     in turn, stop the Block at the earlier one only, the other still
     listed; set so both fall on one stopping point, they are hit together.
     The trimmed turn line records the budget and the `beats` limit. Under
-    `Simulation` the Block keeps its grant while stopped, and the run's
-    draws and session log equal the unbroken run's but for the split
-    turns.
+    `Simulation`, with the scheduler serving only this instance, the
+    stopped Block gives up its grant, is re-granted without a draw at the
+    release, and the run's draws and session log equal the unbroken run's
+    but for the split turns. With a second instance on the same scheduler
+    (as `a_stopped_block_does_not_freeze_a_simulation`), the second
+    instance runs on while the first is stopped.
 37. `a_time_target_lands_inside_an_idle_stretch`, under `Seeded` and
     under `Simulation` (`turn-counter`, a single-unit Block): a seek and
     an `until` in `time` at an instant inside an idle phase land with the
@@ -3062,10 +3190,12 @@ each a test of `turn-counter-units` unless it says otherwise:
     same ids and `hit`, the fork mints past `next`, the stopped fork holds
     its stop hold from instantiation, and deleting a breakpoint in the
     fork leaves the original's. An imported checkpoint whose breakpoint
-    names an undeclared unit is `invalid_argument`.
+    names an undeclared unit, or names `time` in a `live` checkpoint, is
+    `invalid_argument`; one whose `remainder` is the map form imports and
+    restores to a continuation with that budget and those limits.
 39. `a_multi_unit_transcript_replays`: a run recorded with breakpoints,
     steps in `beats` and idle phases replays without divergence; its turn
-    lines carry `unit` and `limits`, its turned lines and entries stamp
+    lines carry `limits`, its turned lines and entries stamp
     maps, and its repeat lines a progression per unit that expands to
     the lines it replaced; an edited `beats` stamp diverges at its entry.
     Its compat record holds `units`, and replaying it with an artifact
@@ -3074,21 +3204,60 @@ each a test of `turn-counter-units` unless it says otherwise:
     replays in both hosts, byte-identical in the interop form.
 40. `single_unit_transcripts_read_unchanged`: `turns-recorded.jsonl` and
     the transcripts recorded before units existed replay, seek and
-    restore as before; `turn-counter` records the same bytes it recorded
-    before; an integer `stamp` is read as the primary unit's; and a
-    single-unit transcript replayed with a multi-unit artifact is refused
-    `conflict`.
+    restore as before; `turn-counter`'s recordings keep their shape
+    (integer stamps, no `limits`, no `units`); an integer `stamp` is read
+    as the primary unit's; and a single-unit transcript replayed with a
+    multi-unit artifact is refused `conflict`.
 41. `unit_declarations_are_validated_at_load`: each refusal of *The
-    manifest* (`unit` with `units`, a repeated name, a reserved or
-    malformed name, a missing, non-global, immutable or non-`i64`
-    counter, two units on one global, a missing or unknown `primary`, a
-    primary not on `turn_stamp`, missing or mistyped `turn_by` and
-    `turn_limit` with several units) is `invalid_argument` at load, and
-    `{"unit": "time"}` alone still loads.
+    manifest* (`unit` with `units`, a repeated name, a malformed name, a
+    unit named `time` in `units` and as a legacy `{"unit": "time"}`, a
+    missing, non-global, immutable or non-`i64` counter, two units on one
+    global, a missing or unknown `primary`, a primary not on
+    `turn_stamp`, a missing or mistyped `turn_limit` with several units)
+    is `invalid_argument` at load.
 42. `breakpoints_wait_for_the_handoff_under_replay`: breakpoints set on a
     Block that replays are not hit in the replay; at the handoff, those
-    the replay passed leave the listing unhit, and the first one after it
-    stops the live continuation exactly.
+    the replay passed are removed and listed in `turn.missed`, and the
+    first one after it stops the live continuation exactly. A breakpoint
+    the Block set on itself in the replayed prefix is not set in the
+    continuation.
+43. `a_primary_split_lands_before_work_stamped_at_its_count`: a seek by
+    `turn_stamp` to a multiple of 500 ticks lands at the first stopping
+    point at that count, before the `iso/time/monotonic` read stamped
+    there; the read is the continuation's first operation, the split
+    passes the `< N` check, and the remainder replays without divergence.
+    A transcript edited so that an operation stamped below N follows the
+    split diverges.
+44. `a_breakpoint_written_mid_turn_takes_effect_at_the_boundary`: a
+    breakpoint written from outside while the Block is mid-turn, and one
+    the Block writes on itself from inside a turn, each take effect when
+    that turn returns: the next turn is trimmed for it and stops exactly
+    there, or, when the turn in flight passed it, it is removed and read
+    in `turn.missed` with the counter it was missed at, until the next
+    release and at most 64 of them.
+45. `a_breakpoint_reached_on_an_idle_return_holds_the_block_idle`: a
+    breakpoint in `beats` reached at the point the Block returns `1`
+    takes the stop hold with the Block idle, its wake set in force and
+    unarmed while held, `hit` listing it; at `{"resume": true}` the next
+    turn is the wake turn. One reached where the Block returns `3` gives
+    one stop hold with `hit`, and one reached on a `2` is dropped.
+46. `a_time_breakpoint_hits_at_a_boundary`, under `Seeded`: a `time`
+    breakpoint passed by a turn's own clock reads is hit at the boundary
+    ending that turn, the Block stopped after a `0` and idle after a `1`.
+    Under `Simulation`, a `time` breakpoint at the same instant as a
+    timer of its instance holds the instance before the timer fires,
+    while a second instance's timer at that instant fires.
+47. `a_turn_limit_trap_replays_as_a_trap`: `turn-counter-units-limittrap`
+    fails the Block as a trap in a turn does, its turn line already
+    recorded with its `limits`, and its replay reaches the same trap.
+48. `at_parses_a_unit`: `fw --at BLOCK@UNIT=N` splits at the last `@` and
+    the first `=` after it, for block keys that contain `@` and `/`;
+    `BLOCK@N` stays the primary unit; a malformed `N` is a usage error.
+49. `breakpoints_are_read_consistent`: `check_read_consistency` over
+    `blocks/<b>/breakpoints` with breakpoints pending, in force and just
+    hit, and `meta`'s descriptors for `breakpoints` and
+    `breakpoints/{id}`, agree with what the store serves, and reading
+    them runs no turn.
 
 ## Open Questions
 
@@ -3161,15 +3330,15 @@ each a test of `turn-counter-units` unless it says otherwise:
     (`stopAtBoard({time})` in `demo/hubris/replay.mjs`), and a breakpoint
     set by a Request cannot be set while the instance is held, because
     the Request waits in the mailbox. *Resolved:* a Block declares several
-    units, each an exported counter (*The manifest*), and is given budgets
-    and limits in any of them (`turn_by`, `turn_limit`); seeks, `until`s
-    and steps take a unit (*In any unit*); breakpoints are runtime state
-    at `blocks/<b>/breakpoints`, written while held, and the guest finds
-    the first of several by its own count (*Breakpoints*); and the
-    runtime's `time` unit names instants between turns (*The `time`
-    unit*). zaqaru's board time advances only inside turns (at a slice's
-    end and in idle turns, against recorded clock readings), so a
-    declared unit names all of it.
+    units, each an exported counter (*The manifest*), and is given limits
+    in any of them (`turn_limit`); seeks, `until`s and steps take a unit
+    (*In any unit*); breakpoints are runtime state at
+    `blocks/<b>/breakpoints`, written while held, and the guest finds the
+    first of several by its own count (*Breakpoints*); and the runtime's
+    `time` unit names instants between turns (*The `time` unit*).
+    zaqaru's board time advances only inside turns (at a slice's end, in
+    the turn that goes idle, and on a USB write, against recorded clock
+    readings), so a declared unit names all of it.
 16. **A viewer and `Live` time wakes** (resolved). An observation turn
     breaks an idle Block's wait, which used to restart a `Live` wake
     set's `iso/time/after/{ms}` watch, so a viewer pulling more often than
@@ -3185,7 +3354,7 @@ each a test of `turn-counter-units` unless it says otherwise:
     observation now: add `observe` to the listing on both hosts together,
     and regenerate the parity fixtures then.
 18. **Breakpoints in a replay.** A replaying Block's breakpoints wait for
-    its handoff, and those the replay passes are dropped (*Breakpoints*,
+    its handoff, and those the replay passes are missed (*Breakpoints*,
     *Under replay*), because replayed turns pass no gate and a held
     instance cannot be paused while it replays (*Holds*). A debugger that
     wants to stop a replay mid-way sets the seek's or the `until`'s target
@@ -3197,23 +3366,19 @@ each a test of `turn-counter-units` unless it says otherwise:
     gone once hit, since counters never return. *Recommendation:* add
     `{"unit": u, "every": n}` only when a consumer needs it; a debugger
     can set the next breakpoint when it releases the last.
-20. **A Simulation grant kept while stopped.** Under `Simulation`, a Block
-    stopped at a breakpoint keeps its grant, so every instance its
-    scheduler serves waits (*Units and breakpoints under determinism*).
-    That keeps the draws unchanged, at the cost of stopping instances the
-    breakpoint does not concern. *Recommendation:* keep it while one
-    scheduler serves the instances under one debugger; revisit with a
-    scheduler per instance, if one is ever specified.
-21. **`time` within a turn.** A `time` target or breakpoint that a turn's
+20. **`time` within a turn.** A `time` target or breakpoint that a turn's
     own clock reads pass lands at that turn's end, not at the read
     (*The `time` unit*), and `Live` has no `time` unit. *Recommendation:*
     keep both. A guest whose own time must be stopped on exactly declares
     it as a unit, as zaqaru's board does, and a `Live` clock is not a
     function of the run.
 
+Questions 18 to 20 block none of zaqaru's acceptance checks, which use
+neither `Simulation` nor `time` nor several stops inside one replay.
+
 ## Relation to Other Chapters
 
-- **01, 11**: `turn`, `turn_by`, `turn_limit`, `turn_stamp` and the other
+- **01, 11**: `turn`, `turn_limit`, `turn_stamp` and the other
   unit counters, `written_pages` and the manifest's `turn` (`unit`, or
   `units` and `primary`) and `replay_key` extend the module surface. Spec 11's rule 3 gains
   the turn exception.
