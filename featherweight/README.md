@@ -341,7 +341,8 @@ the REPL's network mount serves the same at `observe`.
   nothing mounted, and carried across a seek handoff by a resumable mount
 - **Wasm blocks**: the core runtime speaks exactly one wasm binding —
   the **core-wasm binding** (spec 11): two imports in the `structfs`
-  module, no bindgen or component tooling, plain `cargo build --target
+  module (plus `read_bytes`/`write_bytes`, byte strings with no codec),
+  no bindgen or component tooling, plain `cargo build --target
   wasm32-unknown-unknown` output runs directly
   (`./scripts/run_wasm_block.sh` for the live demo; hand-written wat
   guests in the tests). Other bindings are **adapters** registered via

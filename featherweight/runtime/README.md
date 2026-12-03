@@ -120,7 +120,10 @@ beneath `config` when it has config, is refused.
 
 The runtime core speaks exactly one wasm binding — the
 [core-wasm binding](https://github.com/StructFS/structfs/blob/main/isotope/spec/11-core-wasm-binding.md):
-two imports in the `structfs` module, no bindgen or component tooling.
+two imports in the `structfs` module (`read`, `write`, plus their
+byte-payload forms `read_bytes` and `write_bytes`, which carry a byte
+string with no codec whatever the block declares), no bindgen or
+component tooling.
 Plain `cargo build --target wasm32-unknown-unknown` output runs
 directly. Typed store errors cross it as the spec 11 status codes
 (`protocol::ErrorKind` is the single table behind the status codes, the
@@ -142,7 +145,8 @@ shim above the Block ABI (`featherweight-wasi`), never a runtime dependency.
 A driver that wants the core binding with its own run loop (turns instead
 of one `run()` call) does not rewrite the imports:
 `core_wasm::add_to_linker` (or `add_to_linker_async`, for a block's
-`Namespace`) adds `structfs.read`/`structfs.write` to the driver's linker
+`Namespace`) adds `structfs.read`/`structfs.write` (and
+`read_bytes`/`write_bytes`) to the driver's linker
 over a `core_wasm::CoreImports` kept in its store data, with the runtime's
 own checks — range validation, the 64 MiB transfer cap, `block_alloc`
 delivery, typed status codes, and (when `metered`/`governed`) meter samples

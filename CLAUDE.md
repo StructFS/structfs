@@ -224,7 +224,11 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   wire per-block capability namespaces, `fw shell` runs the demo. The
   Block ABI is a semantic contract (spec 10); the runtime core speaks
   only the core-wasm binding (spec 11, module `structfs`, no tooling —
-  the SDK binding). Other bindings are adapters via
+  the SDK binding: `read`/`write` in the declared serialization, and
+  `read_bytes`/`write_bytes`, a byte string with no codec — status 2
+  when a `read_bytes` value is not one, in the declared serialization;
+  both hosts, the `bytes-probe` fixture; `featherweight-guest` with
+  default features off depends on nothing). Other bindings are adapters via
   `RuntimeConfig::register_loader`: `featherweight-component` runs WIT
   component artifacts (the core has no WIT knowledge); WASI is a shim
   above the ABI (`featherweight-wasi`), never a runtime dep

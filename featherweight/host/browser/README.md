@@ -3,9 +3,14 @@
 A strict-TypeScript host for the core-wasm binding
 (`isotope/spec/11-core-wasm-binding.md`): the same guest binaries the
 native runtime executes with wasmtime run here, in a browser or in
-Node, with no runtime dependencies. Two imports, `block_alloc`
+Node, with no runtime dependencies. Two imports (`read`, `write`) and
+their byte-payload forms (`read_bytes`, `write_bytes`: a byte string as
+its bytes, no codec; status 2 for a value that is not one), `block_alloc`
 delivery, the typed error taxonomy as status codes — the binding's
-host side, demonstrated portable.
+host side, demonstrated portable. The bytes probe
+(`test/fixtures/bytes-probe.wat`, a plain-JSON guest moving console bytes
+through the byte imports) records here byte-identically to the native
+`bytes-rust-recorded.jsonl`, and both hosts' recordings replay on both.
 
 Transcripts (`isotope/spec/12-determinism.md`) are supported in the
 same wire format the native runtime writes: a run recorded by `fw
@@ -27,7 +32,7 @@ as natively (`operations(lines)` expands a transcript).
 
 | File | What |
 |------|------|
-| `structfs-host.ts` | The binding host: `instantiate(wasmBytes, store, {memoryCeiling})` → `{manifest, run}`; `manifest()` admits the guest's declared `memory.max` against the ceiling (4 GiB by default) and its initial memory, a typed `resource_limit` otherwise (spec 11; a browser cannot cap growth, so this is admission only); a `block_alloc` answering 0 traps the call (`GuestContractError`); validates guest paths (status -7) before any store sees them, as the native binding does; `canonicalText` (the canonical JSON rendering); malformed write payloads become `codec` failures delivered as the native diagnostic envelope |
+| `structfs-host.ts` | The binding host: `instantiate(wasmBytes, store, {memoryCeiling})` → `{manifest, run}`; the `structfs` imports `read`, `write`, `read_bytes` and `write_bytes` (spec 11, *Byte payloads*); `manifest()` admits the guest's declared `memory.max` against the ceiling (4 GiB by default) and its initial memory, a typed `resource_limit` otherwise (spec 11; a browser cannot cap growth, so this is admission only); a `block_alloc` answering 0 traps the call (`GuestContractError`); validates guest paths (status -7) before any store sees them, as the native binding does; `canonicalText` (the canonical JSON rendering); malformed write payloads become `codec` failures delivered as the native diagnostic envelope |
 | `errors.ts` | The typed error taxonomy (status, wire type, transcript label per kind), pinned to the native runtime's table by `test/fixtures/error-kinds.json` |
 | `hash.ts` | FNV-1a 64 and splitmix64 — the digest and entropy primitives both hosts share |
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. A section it does not serve (`iso/net/...`), or a path off a fixed-shape section's `meta` templates (`iso/console/stderr`), is refused at routing (`no_route`; `proc`, never granted here, `permission_denied`) for reads, writes and watches; an open section (`env`, `timers`, `watches`) answers absent for a name it does not hold; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |
@@ -307,9 +312,11 @@ overridden by the network's `limits` and then each grant's (fields of
   and it is not the retryable `overloaded`. Answers carry sequence
   numbers, so nothing stale is read. Only a closed channel makes every
   later operation unavailable.
-- **Bytes need a byte-capable codec**: `rx` answers Bytes, which plain
-  JSON cannot carry (a codec `unsupported_value`, as natively); a
-  networked guest declares `application/vnd.structfs.value+json;version=1`
+- **Bytes need a byte-capable codec, or the byte imports**: `rx` answers
+  Bytes, which plain JSON cannot carry through `read` (a codec
+  `unsupported_value`, as natively); a networked guest either moves
+  payloads with `read_bytes`/`write_bytes` (spec 11, *Byte payloads*) or
+  declares `application/vnd.structfs.value+json;version=1`
   (`value-json.ts`), as `net-probe.wat` does.
 - Not here: a host edge or outbound connections to the page, and UDP to
   the page.

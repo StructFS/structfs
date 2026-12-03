@@ -42,7 +42,8 @@ definition:
    reference binding (errors flow fully typed).
 2. **Core wasm** (`11-core-wasm-binding.md`): two stateless imports in
    the `structfs` module over linear memory with guest-owned result
-   buffers — the SDK binding, the swizzle target for preview1 binaries,
+   buffers (plus their byte-payload forms, which carry a byte string
+   with no codec) — the SDK binding, the swizzle target for preview1 binaries,
    the browser binding, and the compatibility point for hand-ABI hosts.
    Statefulness (parked results, call ordering) is prohibited.
 3. **Component model**: the WIT world in
@@ -79,7 +80,8 @@ future 0.3 (async/streams) ──▶ a thin layer over the mailbox + handle stor
 The shim lives **in the guest** (composed/swizzled at load time), never
 in the host:
 
-- The runtime's trusted surface stays two functions; no WASI code or
+- The runtime's trusted surface stays the two operations (`read`,
+  `write`, and their spec 11 byte-payload forms); no WASI code or
   state in the TCB. The fd table lives in guest memory — a corrupt fd
   table harms only its own Block.
 - The shim is a versioned, content-addressed artifact like any Block;

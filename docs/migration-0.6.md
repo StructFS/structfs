@@ -172,6 +172,20 @@ is replayed as absent. The new answer appears only live, which includes a
 `--seek` continuation past its horizon: a guest that polled an unserved
 path may behave differently from the handoff on.
 
+## Featherweight: the guest SDK and byte payloads
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| `featherweight-guest` always depended on `serde` and `serde_json` | Both are optional, behind the default feature `codec-diagnostics` (implied by `value-codecs` and `state`); with `default-features = false` and neither feature, `HostError::codec` is always `None` and `message` keeps the codec envelope's text |
+| `sdk::status::name(2)` was `unknown` | `not_bytes`: `read_bytes`'s answer for a value that is not a byte string (spec 11, *Byte payloads*) |
+| A plain-JSON block could not read or write byte strings (`random/bytes`, console `rx`/`tx`, network payloads): a codec error | `sdk::read_bytes`/`sdk::write_bytes` (the `structfs.read_bytes`/`write_bytes` imports) carry them as bytes, no codec |
+
+A crate that depends on the SDK with `default-features = false` and reads
+`HostError::codec` enables `codec-diagnostics`. A hand-written host of the
+core binding (spec 11) provides `read_bytes` and `write_bytes` beside
+`read` and `write`, or guests that import them fail to instantiate; guests
+that do not are unaffected.
+
 ## Featherweight: the browser host
 
 | Before | 0.6.0 |

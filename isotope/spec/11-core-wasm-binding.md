@@ -9,9 +9,9 @@ binding a browser host or any non-component runtime implements.
 
 ## Imports
 
-The host provides exactly two functions, in the import module
-**`structfs`** (they are the StructFS interface; `/iso` is merely a
-path prefix inside the namespace they address):
+The host provides two operations, `read` and `write`, in the import
+module **`structfs`** (they are the StructFS interface; `/iso` is merely
+a path prefix inside the namespace they address):
 
 ```wat
 (import "structfs" "read"
@@ -23,6 +23,24 @@ path prefix inside the namespace they address):
         (param $data_ptr i32) (param $data_len i32)
         (param $ret_ptr i32) (result i32)))          ;; status
 ```
+
+and the same two operations with a byte-string payload, which no codec
+touches (*Byte payloads*, below):
+
+```wat
+(import "structfs" "read_bytes"
+  (func (param $path_ptr i32) (param $path_len i32)
+        (param $ret_ptr i32) (result i32)))          ;; status
+
+(import "structfs" "write_bytes"
+  (func (param $path_ptr i32) (param $path_len i32)
+        (param $data_ptr i32) (param $data_len i32)
+        (param $ret_ptr i32) (result i32)))          ;; status
+```
+
+A host provides all four. A module imports only the ones it calls, so a
+module that never moves raw bytes imports `read` and `write` alone, as
+it always has.
 
 ## Exports
 
@@ -81,7 +99,8 @@ offset 0: u32 ptr    offset 4: u32 len
 
 Who provides the record, and who fills it, depends on the call:
 
-- **`read` and `write`** (imports): the guest provides the record. The
+- **`read` and `write`** (imports, and their `_bytes` forms): the guest
+  provides the record. The
   host fills it by calling `block_alloc(len)`, copying the payload, and
   storing `{ptr, len}`; an empty payload stores `{0, 0}` without calling
   `block_alloc`. Ownership of the buffer passes to the guest; the host
@@ -97,14 +116,17 @@ What the payload is depends on the status:
 | status | ret payload |
 |---|---|
 | `0` (read) | the data bytes, in the block's declared serialization |
-| `0` (write) | the result path, UTF-8, in the caller's namespace |
+| `0` (read_bytes) | the byte string's bytes, as they are (empty: ret zeroed) |
+| `0` (write, write_bytes) | the result path, UTF-8, in the caller's namespace |
 | `0` (manifest) | the manifest JSON bytes, placed by the guest |
 | `1` (absent) | none — ret is zeroed |
+| `2` (read_bytes: not bytes) | the value, in the block's declared serialization |
 | `< 0` (error) | a UTF-8 diagnostic message |
 
 ## Status codes
 
-`0` success, `1` absent (reads only). Errors are negative, carrying the
+`0` success, `1` absent (reads only), `2` not a byte string (`read_bytes`
+only; a success, see *Byte payloads*). Errors are negative, carrying the
 protocol error taxonomy (spec 06) — the typed contract survives this
 binding natively:
 
@@ -135,6 +157,86 @@ unambiguous. The host validates on entry; a malformed path is status
 representable in this binding; nothing above the LL layer produces
 them.)
 
+## Byte payloads
+
+Console input and output (`iso/console/rx/{max}`, `tx`, `err`), entropy
+(`iso/random/bytes/{n}`) and network payloads (spec 15's `rx/{max}`,
+`tx`, `recv`, `send`) are byte strings. Plain JSON has none, so a Block
+that declares `application/json` cannot carry them through `read` and
+`write`, and one that declares a format with bytes (tagged Value JSON,
+CBOR, FlexBuffers) must encode every payload and decode every answer.
+`read_bytes` and `write_bytes` carry a byte string with no codec at all,
+whatever the declared serialization:
+
+- **`write_bytes(path, data)`** writes `Value::Bytes(data)` to `path`:
+  the payload is the bytes themselves, never decoded. An empty payload
+  writes the empty byte string. The answer is `write`'s: status `0` and
+  the result path, or an error. (There is no Null to write this way; a
+  delete is an ordinary `write`.)
+- **`read_bytes(path)`** reads `path` as `read` does, once, and answers:
+  - the value is a byte string: status `0`, its bytes as they are (an
+    empty one — a console's EOF — is status `0` with a zeroed ret);
+  - absent: status `1`, ret zeroed, as `read`;
+  - any other value: status **`2`**, the value **in the declared
+    serialization**, exactly what `read` would have answered;
+  - an error: the error's status and diagnostic, as `read`. Encoding a
+    status-`2` answer can fail as `read`'s can (a byte string nested in a
+    map, under plain JSON, is a codec error).
+
+Status `2` is not an error, and the guest need not read again: a read
+can consume (a console `rx`, a mailbox), so the binding hands over what
+the one read found rather than refuse it and lose it. A guest that has
+no codec treats status `2` as a protocol error of its own; one that has
+one decodes the payload as an ordinary answer.
+
+The choice is the guest's, per operation: it calls `read_bytes` exactly
+where it wants bytes (`rx/{max}`, `random/bytes/{n}`) and `write_bytes`
+where it sends them (`tx`, `err`), with no manifest table naming
+subtrees to keep in step with the paths it uses, and its declared
+serialization still covers everything else — watches, mailbox events,
+configuration. That is why the mode is per operation, as two more
+imports, rather than a per-subtree serialization in the manifest; and
+why it is new imports rather than a flag bit in an argument of `read`
+and `write`: a module that imports `read_bytes` from a host without it
+fails to instantiate, saying which import is missing, where a flag an
+older host does not know would be misread silently.
+
+How the rest of the system sees them:
+
+- **Stores** see ordinary operations: a `write_bytes` is a write of a
+  `Value::Bytes`, a `read_bytes` is a read. Nothing below the binding
+  learns which import made it.
+- **Transcripts** (spec 12) record Values, not the import: the entries
+  of a `read_bytes` and a `read` of the same answer are the same entry,
+  and a `write_bytes` records its byte string (its `wrote` digest is over
+  that Value). A replay serves the recorded Value, and the binding
+  answers it as it answered live — bytes, or status `2`. The plain-JSON
+  line format renders a byte string as an array of numbers (spec 12,
+  *The Interop Format*), which a replay would read back as an array, so a
+  recording of byte payloads keeps them in a lossless line format: the
+  tagged Value lines the reference hosts write (`fw --record`; the
+  browser host's `value-json`).
+- **Observation turns** (spec 16, *The observation arena*): the ret
+  record and every `block_alloc` result lie inside the arena, as for
+  `read` and `write` — the same delivery, refused `permission_denied`
+  outside it.
+- **The server protocol** (spec 07): a Block serving Requests reads them
+  from `iso/server/requests` and answers with response envelopes, which
+  are maps; neither is a byte string, so `read_bytes` and `write_bytes`
+  do not apply there. A Request whose `data` is a byte string still
+  needs a declared format with bytes. *Follow-up:* a byte-payload form of
+  the request and response envelopes, should a server need one.
+
+Both reference hosts implement them identically (the native runtime's
+`core_wasm`, the browser host's `structfs-host.ts`); the bytes probe
+(`bytes-probe.wat`, in both hosts' test fixtures) runs the same guest
+under both and records byte-identical transcripts, which each replays.
+The other bindings are adapters (spec 10) and do not expose these
+imports: the component binding's WIT world carries `list<u8>` payloads
+in the block's declared serialization as before, and the WASI shim
+(spec 10, *The Tower*) speaks the Block ABI's operations, not this
+binding's imports.
+
 ## Rules
 
 1. **Stateless calls.** Every call is complete in itself. Hosts MUST
@@ -153,8 +255,10 @@ them.)
    host may invoke only `block_alloc`; it MUST NOT call other guest
    exports.
 5. **Versioning.** This is `structfs` binding v1. Incompatible
-   revisions use a new import module name; the two-function surface is
-   expected to be stable.
+   revisions use a new import module name; the surface — `read` and
+   `write`, and their `_bytes` forms — is expected to be stable. Imports
+   are added only as `read_bytes` and `write_bytes` were: a module that
+   does not import a new function runs on every host as before.
 
 ## Declared memory
 
@@ -263,7 +367,9 @@ export function read(path: string): Uint8Array | null {
   }
   return bytes;
 }
-// write() is the same shape; everything else is ordinary library code.
+// write() is the same shape, and so are read_bytes() and write_bytes()
+// (read_bytes also returns status 2's payload); everything else is
+// ordinary library code.
 ```
 
 This mirrors `featherweight/sdk/assemblyscript/structfs.ts`, the full
@@ -272,7 +378,15 @@ reference SDK.
 
 ## Value and capability profile SDK
 
-The `featherweight-guest` optional `value-codecs` feature supplies typed Value
+The Rust SDK, `featherweight-guest`, wraps all four imports: `sdk::read_typed`
+and `sdk::write_typed` (bytes in the declared serialization), and
+`sdk::read_bytes` (a `RawRead`: the bytes, or status 2's encoded value) and
+`sdk::write_bytes`. With its default features off it depends on nothing — no
+serde — so a guest that moves bytes with the raw operations and spells its
+few structured writes as static JSON text carries no codec; its default
+`codec-diagnostics` feature parses the codec envelope below.
+
+The optional `value-codecs` feature supplies typed Value
 read/write wrappers over the SDK's byte-level `sdk::read_typed` and
 `sdk::write_typed`. `state` adds portable state commands and faults, plus pure
 profile discovery and the shared application schemas (0.4's separate
@@ -283,7 +397,8 @@ The reference runtime accepts plain JSON, the explicitly versioned tagged Value
 JSON media type, CBOR and FlexBuffers according to the
 [Value v1 codec contracts](../../docs/specs/structfs-value-v1.md).
 Do not infer support for another MIME type from the general protocol. ABI status
-1 remains absence; status 0 with encoded Null remains present. Negative status
+1 remains absence; status 0 with encoded Null remains present (status 2 is
+`read_bytes`'s alone). Negative status
 codes preserve categories; optional UTF-8 codec envelopes preserve structured
 native codec diagnostics as described below. Typed profile faults can use successful Value reply
 envelopes to retain additional structure.
@@ -294,5 +409,7 @@ Codec failures MAY use a UTF-8 JSON diagnostic envelope with `structfs_error: 1`
 `message` and `codec` fields. Codec detail carries `kind`, optional `operation`,
 `format`, and optional original codec `message`. Readers MUST retain a printable
 message when they ignore optional detail or an unknown kind. The updated Rust SDK
-exposes this detail on HostError. Ordinary diagnostic text remains valid.
+exposes this detail on HostError (with its default `codec-diagnostics`
+feature; the lean SDK keeps the envelope's text as the message). Ordinary
+diagnostic text remains valid.
 Codec resource-limit failures use status -8; other codec failures use -9.
