@@ -588,6 +588,50 @@ test("a step of an idle Block reaches its time wake under seeded sources, and mo
   live.close();
 });
 
+/// The idle-step cases, as the native runtime records them
+/// (`tests/turns_cross_host.rs` `record_idle_steps`): seed 7, the Block
+/// held idle at a breakpoint, then stepped. `watch`: the clocker on its 50 s
+/// watch wake; a step, a `time` breakpoint 10 s on, a step stopped there,
+/// and two more steps. `deadline`: the counter to 5002, held idle at 5000 on
+/// its 60 s deadline; two steps.
+async function recordIdleSteps(kind: "watch" | "deadline"): Promise<string> {
+  const mgmt = seededStore(SEED, { record: true });
+  const wasm = kind === "watch" ? "turn-clocker.wasm" : "turn-counter.wasm";
+  const args = kind === "watch" ? [] : ["5002", "60000"];
+  const artifact = await blob(mgmt, await fixture(wasm));
+  const inst = instanceOf(
+    await mgmt.write("instances", {
+      definition: { assembly: "cross-host", blocks: { block: { artifact, args } }, public: "block" },
+      start: "held",
+    }),
+  );
+  const key = "cross-host/block";
+  await mgmt.write(blockAt(inst, key, "breakpoints"), { at: kind === "watch" ? 1 : 5000 });
+  await mgmt.write(`instances/outstanding/${inst}/paused`, false);
+  await turnWhen(mgmt, inst, key, (turn) => turn["status"] === "idle" && turn["held"] === true);
+  const step = (): Promise<string> => mgmt.write(blockAt(inst, key, "step"), { budget: 1 });
+  await step();
+  if (kind === "watch") {
+    const time = (await turnOf(mgmt, inst, key))["time"] as number;
+    await mgmt.write(blockAt(inst, key, "breakpoints"), { unit: "time", at: time + 10_000_000_000 });
+    await step();
+    await step();
+  }
+  await step();
+  await mgmt.write(blockAt(inst, key, "turn"), { resume: true });
+  await mgmt.read(`instances/outstanding/${inst}/wait`);
+  const recorded = mgmt.transcript(key) ?? "";
+  mgmt.close();
+  return recorded;
+}
+
+test("idle steps record here exactly what the native runtime recorded", async () => {
+  for (const kind of ["watch", "deadline"] as const) {
+    const native = (await fixture(`turns-step-${kind}-recorded.jsonl`)).toString();
+    assert.equal(await recordIdleSteps(kind), native, kind);
+  }
+});
+
 test("a deleted time breakpoint wakes no idle Block, and a pending one leaves an input wake unchanged", async () => {
   // Idle on a 60 s deadline at 5000 ticks, its wait begun with a `time`
   // breakpoint 50 ms ahead among its time wakes, deleted meanwhile.

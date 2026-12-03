@@ -4,6 +4,9 @@
 //! (featherweight/host/browser, `test/turns.test.ts`), which records the
 //! same run byte-identically; its own recording (`turns-js-recorded.jsonl`,
 //! written by the browser host's `test/record-fixture.ts`) replays here.
+//! The idle-step recordings (`turns-step-{watch,deadline}-recorded.jsonl`)
+//! are recorded the same here and in the browser host's
+//! `test/breakpoints.test.ts`.
 //!
 //! Regenerate after changing the counter or the transcript lines it
 //! makes, in order:
@@ -152,6 +155,189 @@ const STOPPER: &str = r#";; turn-stopper: a turn-driven guest that stops, and fi
         (then (return (i32.const 2))))))
     (i32.const 3)))
 "#;
+
+/// A turn-driven guest whose turns each read `iso/time/monotonic`; its
+/// first writes the wake set `iso/time/after/50000` (tag `t`), every turn
+/// returns `1` (idle) and the fourth `2` (finished). Its stamp counts its
+/// turns. Steps of it, held idle, reach its 50 s watch wake (spec 16,
+/// *Stepping an idle Block*).
+const CLOCKER: &str = r#";; turn-clocker: idles on a 50 s `iso/time/after` watch, reading its clock
+;; every turn (featherweight-runtime tests/turns_cross_host.rs).
+(module
+  (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+  (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 2)
+  (global $bump (mut i32) (i32.const 65536))
+  (global $turns (mut i32) (i32.const 0))
+  (global $stamp (export "turn_stamp") (mut i64) (i64.const 0))
+  (data (i32.const 1024) "{\22turn\22:{\22unit\22:\22turns\22}}")
+  (data (i32.const 1056) "iso/turn/wake")
+  (data (i32.const 1072) "{\22watches\22:[{\22path\22:\22iso/time/after/50000\22,\22tag\22:\22t\22}]}")
+  (data (i32.const 1152) "iso/time/monotonic")
+  (func (export "block_alloc") (param $len i32) (result i32)
+    (local $p i32)
+    (local.set $p (global.get $bump))
+    (global.set $bump (i32.add (global.get $bump) (i32.and (i32.add (local.get $len) (i32.const 15)) (i32.const -8))))
+    (local.get $p))
+  (func (export "manifest") (param $ret i32) (result i32)
+    (i32.store (local.get $ret) (i32.const 1024))
+    (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 25))
+    (i32.const 0))
+  (func (export "turn") (param i64) (result i32)
+    (global.set $bump (i32.const 65536))
+    (global.set $turns (i32.add (global.get $turns) (i32.const 1)))
+    (global.set $stamp (i64.extend_i32_u (global.get $turns)))
+    (drop (call $read (i32.const 1152) (i32.const 18) (i32.const 16)))
+    (if (i32.eq (global.get $turns) (i32.const 1))
+      (then (drop (call $write (i32.const 1056) (i32.const 13)
+        (i32.const 1072) (i32.const 55) (i32.const 24)))))
+    (select (i32.const 2) (i32.const 1) (i32.eq (global.get $turns) (i32.const 4)))))
+"#;
+
+/// The idle-step cases both hosts record the same (spec 16, *Stepping an
+/// idle Block*), seed 7, each Block held idle at a breakpoint:
+///
+/// - `watch`: the clocker (its 50 s watch wake): a step reaches the wake;
+///   a `time` breakpoint 10 s on stops the next step there, with no turn;
+///   the step after reaches the wake again, and one more finishes it.
+/// - `deadline`: the counter to 5002, quiet, held idle at 5000 on its
+///   60 s deadline: a step reaches the deadline, the next finishes it.
+async fn record_idle_steps(case: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (args, hold_at): (Vec<&str>, u64) = match case {
+        "watch" => {
+            std::fs::write(
+                dir.path().join("block.wasm"),
+                wat::parse_str(CLOCKER).unwrap(),
+            )
+            .unwrap();
+            (vec![], 1)
+        }
+        _ => {
+            std::fs::copy(
+                fixtures_dir().join("turn-counter.wasm"),
+                dir.path().join("block.wasm"),
+            )
+            .unwrap();
+            (vec!["5002", "60000"], 5000)
+        }
+    };
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("recorded.jsonl");
+    let stdio = ScriptedStdio::interactive();
+    let runtime = Runtime::new(
+        RuntimeConfig::new(tokio::runtime::Handle::current())
+            .with_transcripts(TranscriptMode::Record(provider(file.clone())))
+            .with_determinism(Determinism::Seeded { seed: SEED })
+            .with_stdio_provider(Arc::new(move |_: &str| {
+                Some(Arc::new(stdio.clone()) as Arc<dyn Stdio>)
+            })),
+    );
+    let mut mgmt = runtime.management_store(dir.path());
+    let put =
+        |mgmt: &mut featherweight_runtime::ManagementStore, at: &str, json: serde_json::Value| {
+            let value = structfs_serde_store::json_to_value(json).unwrap();
+            mgmt.write_detached(
+                &structfs_core_store::Path::parse(at).unwrap(),
+                structfs_core_store::Record::parsed(value),
+            )
+        };
+    let block = format!(
+        "instances/outstanding/0/blocks/{}",
+        structfs_core_store::PathComponent::encode("cross-host/block")
+    );
+    put(
+        &mut mgmt,
+        "instances",
+        serde_json::json!({"definition": {"assembly": "cross-host",
+            "blocks": {"block": {"artifact": "block.wasm", "args": args}},
+            "public": "block"}, "start": "held"}),
+    )
+    .await
+    .unwrap();
+    put(
+        &mut mgmt,
+        &format!("{block}/breakpoints"),
+        serde_json::json!({"at": hold_at}),
+    )
+    .await
+    .unwrap();
+    put(
+        &mut mgmt,
+        "instances/outstanding/0/paused",
+        serde_json::json!(false),
+    )
+    .await
+    .unwrap();
+    let turn = |mgmt: &mut featherweight_runtime::ManagementStore| {
+        let read = mgmt
+            .read_detached(&structfs_core_store::Path::parse(&format!("{block}/turn")).unwrap());
+        async move {
+            read.await
+                .unwrap()
+                .and_then(|record| record.as_value().cloned())
+                .unwrap_or(Value::Null)
+        }
+    };
+    let field = |value: &Value, at: &str| {
+        value
+            .get(&structfs_core_store::Path::parse(at).unwrap())
+            .cloned()
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let now = turn(&mut mgmt).await;
+        if field(&now, "status") == Some(Value::from("idle"))
+            && field(&now, "held") == Some(Value::Bool(true))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never held: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let step = |mgmt: &mut featherweight_runtime::ManagementStore| {
+        put(
+            mgmt,
+            &format!("{block}/step"),
+            serde_json::json!({"budget": 1}),
+        )
+    };
+    step(&mut mgmt).await.unwrap();
+    if case == "watch" {
+        let time = match field(&turn(&mut mgmt).await, "time") {
+            Some(Value::Unsigned(t)) => t,
+            other => panic!("no time: {other:?}"),
+        };
+        put(
+            &mut mgmt,
+            &format!("{block}/breakpoints"),
+            serde_json::json!({"unit": "time", "at": time + 10_000_000_000u64}),
+        )
+        .await
+        .unwrap();
+        step(&mut mgmt).await.unwrap();
+        step(&mut mgmt).await.unwrap();
+    }
+    step(&mut mgmt).await.unwrap();
+    let assembly = mgmt
+        .instance(&structfs_core_store::Path::parse("instances/outstanding/0").unwrap())
+        .unwrap();
+    put(
+        &mut mgmt,
+        &format!("{block}/turn"),
+        serde_json::json!({"resume": true}),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), assembly.wait_public_terminal())
+        .await
+        .expect("the block finished");
+    assembly.shutdown(Duration::from_secs(2)).await;
+    std::fs::read_to_string(&file).unwrap()
+}
 
 /// `turn-counter-units` (spec 16, *The fixture guest*): the counter with
 /// a second, coarse unit, `beats`.
@@ -320,6 +506,38 @@ async fn regenerate_turns_fixture() {
     );
     publish("turn-stopper.wat", STOPPER.as_bytes());
     publish("turn-stopper.wasm", &wat::parse_str(STOPPER).unwrap());
+    publish("turn-clocker.wat", CLOCKER.as_bytes());
+    publish("turn-clocker.wasm", &wat::parse_str(CLOCKER).unwrap());
+    for case in ["watch", "deadline"] {
+        publish(
+            &format!("turns-step-{case}-recorded.jsonl"),
+            record_idle_steps(case).await.as_bytes(),
+        );
+    }
+}
+
+/// Spec 16, *Stepping an idle Block*, across hosts: each idle-step case
+/// records exactly the committed recording, which the browser host's
+/// `test/breakpoints.test.ts` records the same, byte for byte.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_idle_steps_record_the_committed_recordings() {
+    assert_eq!(
+        std::fs::read(fixtures_dir().join("turn-clocker.wasm")).unwrap(),
+        wat::parse_str(CLOCKER).unwrap(),
+        "turn-clocker.wasm is stale: regenerate"
+    );
+    for case in ["watch", "deadline"] {
+        let fixture = format!("turns-step-{case}-recorded.jsonl");
+        let recorded = record_idle_steps(case).await;
+        assert_eq!(
+            recorded,
+            std::fs::read_to_string(fixtures_dir().join(&fixture)).unwrap(),
+            "the {case} steps drifted from the committed {fixture}"
+        );
+        // A step's line carries the wake and the advance to it.
+        assert!(recorded.contains(r#""reason":"step""#), "{recorded}");
+        assert!(recorded.contains("advance_ns"), "{recorded}");
+    }
 }
 
 /// The committed binaries are the committed sources'.

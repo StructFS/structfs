@@ -1267,7 +1267,11 @@ marks changes that need caller edits or change observable behaviour.
   before it stops the Block there, with no turn); its `woke` reads
   `{"reason": "step"}` plus the wakes that fired. Under `Live`, and under
   `Simulation` (whose clocks move together, only at the scheduler's
-  passages), no clock is moved. `time` stays no step budget; spec 16
+  passages), no clock is moved. Cross-host fixtures
+  (`turns-step-watch-recorded.jsonl`, `turns-step-deadline-recorded.jsonl`,
+  the `turn-clocker` guest) pin a step to a watch wake, a step to a
+  deadline and a step stopped by a `time` breakpoint, recorded byte for
+  byte the same on both hosts. `time` stays no step budget; spec 16
   (*Stepping an idle Block*, open question 21) says why, and its
   `board_ms` step example now says what one step does.
 - featherweight-runtime: in-place observation of an instance never
