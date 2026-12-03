@@ -184,13 +184,15 @@ export function decode(input: string): string | undefined {
   return value !== undefined && encodeForced(value) === input ? value : undefined;
 }
 
-/// `PathComponent::encode`: the one address of map key `key`.
+/** `PathComponent::encode`: the one address of map key `key`. */
 export function encodeComponent(key: string): string {
   return !key.startsWith(PREFIX) && COMPONENT.test(key) ? key : encodeForced(key);
 }
 
-/// `PathComponent::key_of`: the key a component addresses — itself when
-/// plain; a `_N_` spelling only when it is that key's one address.
+/**
+ * `PathComponent::key_of`: the key a component addresses — itself when
+ * plain; a `_N_` spelling only when it is that key's one address.
+ */
 export function keyOf(component: string): string | undefined {
   if (!component.startsWith(PREFIX)) return component;
   const key = decode(component);

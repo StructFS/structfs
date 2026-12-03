@@ -123,9 +123,11 @@ export interface RepeatLine {
   stamp?: unknown;
 }
 
-/// A line of a transcript: an operation, a class record (a descriptor
-/// pinned for a mount, meta-lens.ts) or a repeat line — the last two not
-/// operations, but lines — or one of spec 16's lines (turns.ts).
+/**
+ * A line of a transcript: an operation, a class record (a descriptor
+ * pinned for a mount) or a repeat line — the last two not operations, but
+ * lines — or one of spec 16's turn lines.
+ */
 export type TranscriptLine = TranscriptEntry | ClassRecord | RepeatLine | Spec16Line;
 
 /// The longest cycle a repeat line may name (and the recorders detect).
@@ -457,9 +459,11 @@ class RunEncoder {
   }
 }
 
-/// How recorded lines are written: plain spec 12 interchange lines (the
-/// committed fixtures' form) or tagged Value JSON lines (`fw --record`'s
-/// own form, lossless for byte strings).
+/**
+ * How recorded lines are written: plain spec 12 interchange lines (the
+ * committed fixtures' form) or tagged Value JSON lines (`fw --record`'s
+ * own form, lossless for byte strings).
+ */
 export type LineFormat = "spec12" | "value-json";
 
 /// Options for [`RecordingStore`].

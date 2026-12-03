@@ -203,7 +203,10 @@ const notFound = (path: string): StoreError =>
 const actionRead = (path: string, rest: readonly string[]): StoreValue | undefined =>
   readMeta([...path.split("/"), ...rest]);
 
-/// Stable handle ids across a seek handoff over any view.
+/**
+ * Stable handle ids across a seek handoff or a restore, over any network
+ * view (the native `Resume`); `export` is a checkpoint's `providers` state.
+ */
 export class ResumeView implements NetView {
   readonly inner: NetView;
   private readonly tables: Record<Kind, Ids> = { listener: new Ids(), conn: new Ids(), socket: new Ids() };

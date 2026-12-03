@@ -11,7 +11,7 @@
   },
   "keywords": ["isotope", "featherweight", "structfs", "wasm", "checkpoint"],
   "engines": {
-    "node": ">=25.9"
+    "node": ">=22"
   },
   "sideEffects": ["./dist/worker.js", "./dist/net-worker.js"],
   "exports": {

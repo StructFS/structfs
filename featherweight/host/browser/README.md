@@ -28,8 +28,12 @@ as natively (`operations(lines)` expands a transcript).
 The host is the npm package `featherweight-browser-host`, versioned with the
 workspace (0.6.0): ES modules in `dist/` with their `.d.ts` declarations, and
 no runtime dependencies. It runs in a browser (a page or a worker) and in
-Node 25.9 or later (`engines`: the release check runs on the Node it is
-given and refuses one below that floor, so the floor is what is tested).
+Node 22 or later (`engines`). The built modules need about Node 19 (the
+global Web Crypto) and nothing newer; 22 is the oldest maintained line.
+CI runs the package check (`scripts/check-browser-package.sh`: pack,
+install, the consumer) on Node 22.x and 24.x, and the full release check on
+the pinned 25.9.0. The check itself needs 22.18+ or 23.6+, since it runs its
+TypeScript consumer natively.
 Importing the package root has no side effects, in a page or in a worker.
 
 ```sh
@@ -1039,7 +1043,7 @@ counter's observation variants (`turn-counter-badhint`, `-leaky`,
 ```bash
 npm install          # dev-only: typescript
 npm run check        # tsc --noEmit, strict
-npm test             # node --test (Node ≥ 23.6 runs the .ts directly)
+npm test             # node --test on the .ts sources (the dev suite's own floor: Node 22.18+ or 23.6+, for type stripping)
 npm run build        # emit dist/ (the package, and the browser demo's modules)
 npm pack --dry-run   # what `npm publish` would upload (prepack builds dist/)
 node serve.ts        # then open http://localhost:8787

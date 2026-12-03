@@ -10,6 +10,7 @@
 
 import { status, type Status } from "./structfs-host.ts";
 
+/** One kind of the typed error taxonomy: its label, status and wire type. */
 export interface ErrorKindRow {
   canonical: boolean;
   kind: string;
@@ -19,6 +20,7 @@ export interface ErrorKindRow {
   wire: string;
 }
 
+/** The typed error taxonomy, row for row the native runtime's table. */
 export const errorKinds: readonly ErrorKindRow[] = [
   { canonical: true, kind: "NotFound", label: "not_found", retryable: false, status: -1, wire: "not_found" },
   { canonical: false, kind: "NoRoute", label: "no_route", retryable: false, status: -1, wire: "no_route" },

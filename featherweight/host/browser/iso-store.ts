@@ -791,6 +791,7 @@ export class IsoStore implements HostStore {
   /// Post a routed watch's firing (`{"$watch": id, error?}`) to the batch
   /// queue, as a worker's mailbox receives one: an instance's mounts wait
   /// on their own paths (instance.ts).
+  /** @internal */
   post(event: { $watch: number; error?: unknown }): void {
     this.queue.push({ envelope: event as unknown as ServerEnvelope, at: sharedClock() });
   }
@@ -849,6 +850,7 @@ export class IsoStore implements HostStore {
   /// a cancel it writes (in a step) reaches the timers and watches it
   /// waits to arm, with their unread events, as it would reach them armed
   /// (the native `PrefixArms::cancel`).
+  /** @internal */
   waitingCancel: ((kind: "timer" | "watch", id: number) => void) | undefined;
 
   /// `iso/timers`: the pending timers by id.
@@ -969,6 +971,7 @@ export class IsoStore implements HostStore {
   /// Reserve timer and watch ids below these: ids a restore (or its
   /// replayed prefix) holds, before its arms are armed (a step before
   /// going live numbers past them).
+  /** @internal */
   reserveIds(nextTimer: number, nextWatch: number): void {
     this.nextTimer = Math.max(this.nextTimer, nextTimer);
     this.nextWatch = Math.max(this.nextWatch, nextWatch);
@@ -981,6 +984,7 @@ export class IsoStore implements HostStore {
   /// store's watch judged by the pinned descriptors (one no longer
   /// watchable is dropped). New ids count past every id the prefix
   /// minted. Under simulation none is re-armed, as natively.
+  /** @internal */
   rearm(arms: RearmedArms): void {
     if (this.turns !== undefined && arms.wake !== undefined) {
       try {
@@ -1032,6 +1036,7 @@ export class IsoStore implements HostStore {
   /// the live console (a replay never touched it). One the live console
   /// cannot take (raw without a terminal) is reported as a warning, not
   /// fatal — as natively.
+  /** @internal */
   setTtyMode(mode: TtyMode): void {
     try {
       this.console.setMode(mode);
@@ -1359,12 +1364,14 @@ export class IsoStore implements HostStore {
   /// The live `iso/time/monotonic` reading, in nanoseconds: this host's
   /// monotonic clock, offset to continue a restored Block's (spec 16,
   /// *Restoring*), and standing still while the Block is held.
+  /** @internal */
   liveMonotonicNs(): bigint {
     const now = this.frozenAt ?? performance.now();
     return BigInt(Math.round(now * 1e6)) + this.clockOffsetNs;
   }
 
   /// Continue the live clock from `ns` (a restore), now.
+  /** @internal */
   continueMonotonicFrom(ns: bigint): void {
     this.clockOffsetNs += ns - this.liveMonotonicNs();
   }
@@ -1372,6 +1379,7 @@ export class IsoStore implements HostStore {
   /// The Block's instance is held (spec 16, *Time stands still while
   /// held*): its live clock stops, and its timers and timed watches keep
   /// their remaining spans until `thaw`.
+  /** @internal */
   freeze(): void {
     if (this.frozenAt !== undefined) return;
     this.frozenAt = performance.now();
@@ -1390,6 +1398,7 @@ export class IsoStore implements HostStore {
   /// The last hold was released: the clock moves again from where it
   /// stood, and every timer and timed watch not yet due is due as far
   /// ahead as it was when the hold came.
+  /** @internal */
   thaw(): void {
     if (this.frozenAt === undefined) return;
     const stood = performance.now() - this.frozenAt;
@@ -1411,6 +1420,7 @@ export class IsoStore implements HostStore {
   /// mode, the declared interface, the clock, and the seeded sources. The
   /// guest-chosen fields are as the guest chose them (checkpoint.ts holds
   /// them).
+  /** @internal */
   capture(): Record<string, unknown> {
     const now = this.now();
     const timers: Record<string, unknown> = {};
@@ -1473,6 +1483,7 @@ export class IsoStore implements HostStore {
   /// *Restoring*, 3): its sources, clock and interface now; its timers,
   /// watches, ids, unread events and terminal mode when it goes live
   /// (`goLive` with what this answers).
+  /** @internal */
   restore(iso: Record<string, unknown>): RestoredArms {
     const sources = iso["sources"];
     if (this.sources === undefined) {
@@ -1561,6 +1572,7 @@ export class IsoStore implements HostStore {
   /// events are posted again, in order, ahead of anything else; then its
   /// timers and watches are armed with their remaining spans, and its
   /// terminal mode set.
+  /** @internal */
   goLive(arms: RestoredArms): void {
     this.reposted.push(...arms.unread);
     if (arms.ttyMode !== undefined) this.setTtyMode(arms.ttyMode);
@@ -1708,6 +1720,7 @@ export class IsoStore implements HostStore {
   /// instant (`seededIdleUntil`), recorded on the next operation line.
   /// Every wake found ready is listed in the `woke` it answers, as
   /// natively.
+  /** @internal */
   idleWait(): unknown {
     const wait = this.beginIdle();
     try {
@@ -1734,6 +1747,7 @@ export class IsoStore implements HostStore {
   /// holds*, `wake_after`): under seeded sources, each `time/after/{ms}`
   /// watch of the wake set is due `ms` after the virtual now, as natively
   /// (`fix_wake`). Nothing live.
+  /** @internal */
   fixWake(): void {
     const turns = this.turns;
     const now = this.sources?.peekMonotonicNs();
@@ -1755,6 +1769,7 @@ export class IsoStore implements HostStore {
   /// leaving the virtual clock where it stood. `idleWait` is the blocking
   /// loop over it; an instance (instance.ts) polls it between its own
   /// work.
+  /** @internal */
   beginIdle(options: { timeBreak?: () => bigint | undefined } = {}): IdleWait {
     const turns = this.turns;
     if (turns === undefined) throw new StoreError(status.CONFLICT, "not a turn-driven block");
@@ -1942,6 +1957,7 @@ export class IsoStore implements HostStore {
 
   /// The page's console nudged a caller that waits on it without a
   /// mailbox (an instance, instance.ts): it may nudge again.
+  /** @internal */
   consoleNudged(): void {
     this.console.nudged();
   }

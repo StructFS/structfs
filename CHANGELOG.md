@@ -21,8 +21,9 @@ marks changes that need caller edits or change observable behaviour.
   `worker` and `net-worker` subpaths are the worker entry points; the
   root import has no side effects (`RemoteNetwork` moved to
   `net-remote.ts`; `net-worker.ts` is only the entry that serves). The
-  exported API carries JSDoc into its declarations; `engines` is Node
-  >= 25.9, the floor the check enforces. The browser README maps each Rust
+  exported API carries JSDoc into its declarations (`IsoStore`'s host
+  plumbing is internal); `engines` is Node >= 22, and CI runs the package
+  check on Node 22.x and 24.x beside the pinned 25.9.0. The browser README maps each Rust
   management-store operation to its JavaScript call and names the
   Rust-only ones. `scripts/check-browser-package.sh`, run by
   `check-release.sh`, builds visibly, checks the packed file list,

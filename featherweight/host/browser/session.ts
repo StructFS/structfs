@@ -19,7 +19,7 @@ import {
 } from "./structfs-host.ts";
 import { kindOf } from "./transcript.ts";
 
-/// One boundary operation, as the session witnessed it.
+/** One boundary operation, as the session witnessed it. */
 export interface SessionEntry {
   seq: number;
   block: string;
@@ -33,7 +33,7 @@ export interface SessionEntry {
   entry?: number;
 }
 
-/// A witnessed operation before the session assigns its place.
+/** A witnessed operation before the session assigns its place. */
 export type SessionEvent = Omit<SessionEntry, "seq">;
 
 /// A transcript-shaped position source: both RecordingStore and

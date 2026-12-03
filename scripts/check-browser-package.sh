@@ -3,8 +3,8 @@
 # independent consumer. Never publishes. Offline: the package has no
 # runtime dependencies, and the consumer is type-checked with the browser
 # host's own dev dependencies (run scripts/prepare-release.sh first).
-# Requires Node within the package's `engines` (it also runs the TypeScript
-# consumer natively), npm and jq.
+# Requires Node within the package's `engines` and able to run the
+# TypeScript consumer natively (22.18+ or 23.6+), npm, jq and cargo.
 # Run from any directory: scripts/check-browser-package.sh
 # BROWSER_PACKAGE_DIR overrides the package checked (default: the
 # checkout's featherweight/host/browser), so a broken copy can prove the
@@ -32,15 +32,27 @@ package_version="$(jq -r '.version' "$browser/package.json")"
 [[ "$package_version" == "$workspace_version" ]] ||
     fail "package.json is $package_version, the workspace $workspace_version"
 
-# The Node running this check is within the package's `engines`: the check
-# certifies only versions it runs on.
+# The Node running this check is within the package's `engines` (the check
+# certifies only versions it runs on), and runs the TypeScript consumer
+# natively: type stripping is on by default from 22.18 on the 22 line and
+# from 23.6.
 floor="$(jq -r '.engines.node' "$browser/package.json" | sed -n 's/^>=\([0-9][0-9.]*\)$/\1/p')"
 [[ -n "$floor" ]] || fail "engines.node is not a plain '>=' floor"
-node -e '
-  const [want, have] = [process.argv[1], process.versions.node].map((v) => v.split(".").map(Number));
-  for (let i = 0; i < 3; i += 1) {
-    if ((have[i] ?? 0) !== (want[i] ?? 0)) process.exit((have[i] ?? 0) > (want[i] ?? 0) ? 0 : 1);
-  }' "$floor" || fail "node $(node --version) is below the package's engines floor $floor"
+at_least() {
+    node -e '
+      const [want, have] = [process.argv[1], process.versions.node].map((v) => v.split(".").map(Number));
+      for (let i = 0; i < 3; i += 1) {
+        if ((have[i] ?? 0) !== (want[i] ?? 0)) process.exit((have[i] ?? 0) > (want[i] ?? 0) ? 0 : 1);
+      }' "$1"
+}
+at_least "$floor" || fail "node $(node --version) is below the package's engines floor $floor"
+major="$(node -p 'process.versions.node.split(".")[0]')"
+case "$major" in
+    22) strip=22.18.0 ;;
+    23) strip=23.6.0 ;;
+    *) strip=0 ;;
+esac
+at_least "$strip" || fail "node $(node --version) cannot run the TypeScript consumer (needs 22.18+ or 23.6+)"
 echo "+ node $(node --version) (engines >=$floor)"
 
 stage="$(mktemp -d "${TMPDIR:-/tmp}/featherweight-npm-XXXXXX")"

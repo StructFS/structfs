@@ -25,8 +25,10 @@ import {
   type StoreValue,
 } from "./structfs-host.ts";
 
-/// The media type a guest declares for this profile (the native
-/// `Format::VALUE_JSON`).
+/**
+ * The media type a guest declares for StructFS Value JSON v1 (the native
+ * `Format::VALUE_JSON`).
+ */
 export const VALUE_JSON = "application/vnd.structfs.value+json;version=1";
 
 const encoder = new TextEncoder();
@@ -159,7 +161,7 @@ function node(value: StoreValue, format: string): string {
   throw codecError("encode", "unsupported_value", "UnsupportedValue", format);
 }
 
-/// `C1(value)` as text: the canonical tagged document.
+/** StructFS Value JSON v1 (`C1(value)`) as text: the canonical tagged document. */
 export function encodeValueJson(value: StoreValue, format = VALUE_JSON): string {
   return `["structfs-value",1,${node(value, format)}]`;
 }
@@ -180,10 +182,12 @@ class Source {
 
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
-/// Decode one tagged document (text already UTF-8 decoded). Refusals are
-/// codec failures of the native kinds: `syntax`, `invalid_unicode`,
-/// `invalid_node`, `invalid_base64`, `duplicate_key`, `out_of_range`,
-/// `unsupported_version`.
+/**
+ * Decode one StructFS Value JSON v1 document (text already UTF-8
+ * decoded). Refusals are codec failures of the native kinds: `syntax`,
+ * `invalid_unicode`, `invalid_node`, `invalid_base64`, `duplicate_key`,
+ * `out_of_range`, `unsupported_version`.
+ */
 export function decodeValueJson(text: string, format = VALUE_JSON): StoreValue {
   const fail = (kind: string, reason: string): StoreError =>
     codecError("decode", kind, reason, format);

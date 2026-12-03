@@ -25,6 +25,7 @@ export const status = {
   INVALID_ARGUMENT: -10,
 } as const;
 
+/** One of the spec 11 status codes in `status`. */
 export type Status = (typeof status)[keyof typeof status];
 
 /**
@@ -382,6 +383,7 @@ interface GuestExports {
   turn_stamp?: { value: unknown };
 }
 
+/** A guest's manifest (spec 11): its serialization, memory and turns. */
 export interface GuestManifest {
   name?: string;
   serialization?: string;
@@ -390,6 +392,7 @@ export interface GuestManifest {
   [key: string]: unknown;
 }
 
+/** An instantiated core-binding guest (`instantiate`): its manifest and entry points. */
 export interface Guest {
   manifest(): GuestManifest;
   /// The manifest's JSON text, as the last `manifest()` read it (spec 16:
@@ -433,6 +436,7 @@ const decoder = new TextDecoder();
 /// whole wasm32 address space.
 export const DEFAULT_MEMORY_CEILING = 4 * 1024 * 1024 * 1024;
 
+/** How `instantiate` admits a guest (its declared memory's ceiling). */
 export interface InstantiateOptions {
   /// The most linear memory a guest's manifest may declare
   /// (`memory.max`); a need above it is refused when the manifest is read.
