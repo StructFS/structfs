@@ -1581,8 +1581,10 @@ the process through **`--control SOCKET`** (open questions 6 and 14):
   one instance's Blocks share a scope whatever their keys' `#n` counts,
   and reach each other by name, never another instance's), and only the
   first instance publishes. A later instance's Blocks are looked up by
-  their paths without the `#n` count, and its views are observed named
-  with its ordinal (`web#2`). A fork the host must reach is restored in
+  their paths without the `#n` count; the host observes each of its
+  views by the Block's key from the top Assembly (`web#2`, as
+  `blocks/<b>`, transcripts and `--at` name it), never by the scope. A
+  fork the host must reach is restored in
   its own process (`fw restore DIR ID -p …`), where it is the first
   instance.
 - **Nothing else releases a held instance**, since a held instance's
@@ -2163,11 +2165,14 @@ shows that table every operation its prefix makes beneath the mount, as
 a live mount's is shown them, so the handles a replayed stretch opens,
 accepts or closes are in it, and a checkpoint of the fork holds the
 handles its guest believes in, as restorable on a live host as the
-original. Such a fork restores `held` and can be observed, stepped and
-checkpointed, but it never goes live:
+original. A fork any of whose restored Blocks is wired to such a mount
+(whether or not its checkpoint holds state of the mount: it would go
+live into no network either way) restores `held` and can be observed,
+stepped and checkpointed, but it never goes live:
 
 - the mount is a hold of its own, listed in `<inst>/inert`, which no
-  write releases;
+  write releases (a host with no such mount, the browser host today,
+  serves `inert` as `[]`);
 - `paused false` is `conflict` naming the mount; other releases (a stop
   hold's `turn {"resume": true}`, `accept`) answer as usual and leave the
   fork held;

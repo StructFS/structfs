@@ -208,7 +208,8 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `network::block_limits`. Later instances (forks a management store
   restores in the run: keys `…#n`) are looked up without the count,
   scoped per instance on the switch by the runtime's instance identity
-  (`instanced_host_store_in`, `ImportInstance`), observed as `web#2`,
+  (`instanced_host_store_in`, `ImportInstance`), observed by the
+  block's key from the top assembly (`web#2`),
   and publish nothing (spec 16 *Restoring*: published ports are the
   first instance's). `--replay` mounts `network::unmounted()`, which
   also holds a restored fork's network state in a `Resume` table no live

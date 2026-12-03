@@ -402,6 +402,48 @@ async fn an_unmounted_network_holds_a_fork_for_inspection() {
     write(&mut mgmt, &fork, Value::Null).await.unwrap();
 }
 
+/// Review of the fix for problem 5, round 2, finding 2: a fork beside
+/// `unmounted()` is held for good even when its checkpoint holds no
+/// network state at all (one taken beside `unmounted()`, whose listen was
+/// refused): restored, it would go live into no network.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unmounted_network_holds_a_fork_without_network_state() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("net.wasm"), net_counter()).unwrap();
+    let def = AssemblyDef::from_str(NET).unwrap();
+    let (_runtime, mut mgmt) = managed(dir.path(), network::unmounted());
+    stopped_and_checkpointed(&mut mgmt, &def).await;
+    let checkpoint = read(&mut mgmt, "checkpoints/0").await.unwrap().unwrap();
+    let Some(Value::Map(blocks)) = field(&checkpoint, "blocks") else {
+        panic!("no blocks: {checkpoint:?}");
+    };
+    let providers = field(blocks.values().next().unwrap(), "providers");
+    assert!(
+        !matches!(providers, Some(Value::Map(p)) if p.contains_key("services/network")),
+        "{providers:?}"
+    );
+    let refused = write(&mut mgmt, "instances", restore(0, false))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(refused, Error::Conflict { .. })
+            && refused.to_string().contains("services/network"),
+        "{refused}"
+    );
+    let fork = write(&mut mgmt, "instances", restore(0, true))
+        .await
+        .unwrap();
+    assert_eq!(
+        read(&mut mgmt, &format!("{fork}/inert")).await.unwrap(),
+        Some(json(r#"["services/network"]"#))
+    );
+    let refused = write(&mut mgmt, &format!("{fork}/paused"), Value::Bool(false))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, Error::Conflict { .. }), "{refused}");
+    write(&mut mgmt, &fork, Value::Null).await.unwrap();
+}
+
 /// The listeners a checkpoint's one Block holds in its network state.
 fn checkpointed_listeners(checkpoint: &Value) -> usize {
     let Some(Value::Map(blocks)) = field(checkpoint, "blocks") else {
@@ -643,39 +685,52 @@ async fn forks_restored_at_once_keep_their_own_scopes() {
             _ => 0,
         }
     };
-    // The forks' views: `b#k` (and `a#k`) for each fork's ordinal `k`.
-    let forked = |observed: &std::collections::BTreeMap<String, structfs_net::Observation>| {
-        observed
+    // Each fork's views, named by its blocks' keys from the top assembly
+    // (`a#3`, `b#2`: their counts disagree, by the other definition).
+    let mut views = Vec::new();
+    for fork in &forks {
+        let Ok(Some(Value::Map(blocks))) = read(&mut mgmt, &format!("{fork}/blocks")).await else {
+            panic!("{fork}'s blocks");
+        };
+        let keys: Vec<String> = blocks
             .keys()
-            .filter_map(|name| name.strip_prefix("b#").map(str::to_string))
-            .collect::<Vec<_>>()
-    };
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let (live, quiet) = loop {
-        let observed = grant.observer().observations();
-        let ks = forked(&observed);
-        assert_eq!(ks.len(), 2, "{observed:?}");
-        let waiting: Vec<&String> = ks
-            .iter()
-            .filter(|k| pending(&observed[&format!("b#{k}")]) > 0)
+            .map(|name| {
+                let key = PathComponent::key_of(name).unwrap();
+                key.strip_prefix("pair/").unwrap().to_string()
+            })
             .collect();
-        if let [k] = waiting[..] {
-            let other = ks.iter().find(|other| *other != k).unwrap();
-            break (k.clone(), other.clone());
+        let view = |block: &str| {
+            keys.iter()
+                .find(|key| key.starts_with(block))
+                .unwrap()
+                .clone()
+        };
+        views.push((view("a#"), view("b#")));
+    }
+    let (live, quiet) = (&views[0], &views[1]);
+    assert!(
+        views.iter().any(|(a, b)| a[1..] != b[1..]),
+        "one fork's counts disagree: {views:?}"
+    );
+    // The released fork's `b` gets its own `a`'s connections; the other
+    // fork's blocks, and the original's `b`, see none.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let observed = grant.observer().observations();
+        if pending(&observed[&live.1]) > 0 {
+            break;
         }
-        assert!(waiting.is_empty(), "both forks' b: {observed:?}");
         assert!(
             Instant::now() < deadline,
-            "no b got a connection: {observed:?}"
+            "no connection reached {}: {observed:?}",
+            live.1
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
-    };
+    }
     let observed = grant.observer().observations();
-    // Its own `a` made the connections its `b` holds; the other fork's
-    // blocks, and the original's `b`, saw none.
-    assert!(conns(&observed[&format!("a#{live}")]) > 0, "{observed:?}");
-    assert_eq!(conns(&observed[&format!("a#{quiet}")]), 0, "{observed:?}");
-    assert_eq!(pending(&observed[&format!("b#{quiet}")]), 0, "{observed:?}");
+    assert!(conns(&observed[&live.0]) > 0, "{observed:?}");
+    assert_eq!(conns(&observed[&quiet.0]), 0, "{observed:?}");
+    assert_eq!(pending(&observed[&quiet.1]), 0, "{observed:?}");
     assert_eq!(pending(&observed["b"]), 0, "{observed:?}");
     for fork in forks {
         write(&mut mgmt, &fork, Value::Null).await.unwrap();

@@ -942,18 +942,18 @@ impl RuntimeInner {
             // live holds the instance from here (spec 16, *Restoring*); a
             // restore starting running is refused for it, before anything
             // registers or starts (its keys released by the rollback).
-            if let (Some((_, block)), Some((holds, _))) = (&restore, cell.holds()) {
-                for (prefix, _) in &block.providers {
-                    let inert = Path::parse(prefix)
-                        .ok()
-                        .and_then(|at| wiring.resumable(&at))
-                        .is_some_and(|(resume, rest, _)| rest.is_empty() && !resume.goes_live());
-                    if inert && prepared.refuse_inert {
-                        return Err(RuntimeError::Store(crate::hold::inert_refusal(prefix)));
+            // Whether or not the checkpoint holds state of the mount: a
+            // restored Block wired to one would go live into nothing.
+            if let (Some(_), Some((holds, _))) = (&restore, cell.holds()) {
+                for (prefix, resume) in wiring.resumable_mounts() {
+                    if resume.goes_live() {
+                        continue;
                     }
-                    if inert {
-                        holds.hold_inert(prefix);
+                    let prefix = prefix.to_string();
+                    if prepared.refuse_inert {
+                        return Err(RuntimeError::Store(crate::hold::inert_refusal(&prefix)));
                     }
+                    holds.hold_inert(&prefix);
                 }
             }
 

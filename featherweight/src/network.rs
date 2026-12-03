@@ -49,11 +49,14 @@
 //! its keys carry a `#n` count (`app/web#2`), so the block is looked up by
 //! its path without it. The instance is the runtime's identity for the
 //! whole tree ([`featherweight_runtime::ImportInstance`]), numbered by the
-//! grant in the order it first sees each (the first `None`, then 2, 3, …):
-//! its endpoints are scoped to that ordinal (`app#2`: its blocks reach
-//! each other by name, never another instance's, whatever their keys'
-//! counts), and its views are named with it (`web#2`) for the
-//! [`observer`](NetworkGrant::observer). Published ports are the first
+//! grant in the order it first sees each (the first `None`, then 2, 3, …,
+//! never reused, forgotten with the instance's last view): its endpoints
+//! are scoped to that ordinal (`app#2`: its blocks reach each other by
+//! name, never another instance's, whatever their keys' counts). The
+//! ordinal is internal: each view is named for the
+//! [`observer`](NetworkGrant::observer) by its block's key from the top
+//! assembly (`web#2`, `svc/web#3`), the name its `blocks/<b>`, its
+//! transcript and `--at` use. Published ports are the first
 //! instance's: a later one publishes nothing, so a fork's listener stays
 //! on its switch scope and never contends for the original's host port —
 //! even once the original has ended, and for a definition spawned again
@@ -563,10 +566,7 @@ impl NetworkGrant {
         let grant = self.clone();
         let def = def.clone();
         let top = format!("{}/", def.name);
-        // The assembly instances served, by runtime identity: the first
-        // is the run's own (`None`), later ones numbered from 2 in the
-        // order they are first seen.
-        let ordinals: std::sync::Mutex<BTreeMap<u64, Option<u64>>> = Default::default();
+        let ordinals = Ordinals::default();
         Ok(instanced_host_store_in(move |made: &ImportInstance<'_>| {
             let block = made.block;
             // A later instance of the assembly (a fork restored through a
@@ -575,23 +575,21 @@ impl NetworkGrant {
             let (base, _) = instance_count(made.key);
             // Its instance is the runtime's identity for the whole tree,
             // one ordinal for every block of it (a key's own count is
-            // per block, and two instantiations at once can interleave).
-            let instance = {
-                let mut ordinals = ordinals.lock().unwrap_or_else(|e| e.into_inner());
-                let next = match ordinals.len() {
-                    0 => None,
-                    n => Some(n as u64 + 1),
-                };
-                *ordinals.entry(made.instance).or_insert(next)
-            };
+            // per block, and two instantiations at once can interleave):
+            // held by the view, so the instance's entry goes with its last.
+            let held = ordinals.hold(made.instance);
+            let instance = held.ordinal;
             // The block's path from the top assembly names it in rules;
-            // its scope (its assembly instance) bounds whom it reaches by
-            // name.
+            // its scope (its assembly instance, by ordinal) bounds whom it
+            // reaches by name. Its view is named by its key from the top
+            // assembly, `#n` included: the name its `blocks/<b>`, its
+            // transcript and `--at` use.
             let path = base.strip_prefix(&top).unwrap_or(base);
+            let view = made.key.strip_prefix(&top).unwrap_or(made.key).to_string();
             let parent = base.rsplit_once('/').map(|(scope, _)| scope).unwrap_or("");
-            let (scope, view) = match instance {
-                None => (parent.to_string(), path.to_string()),
-                Some(n) => (format!("{parent}#{n}"), format!("{path}#{n}")),
+            let scope = match instance {
+                None => parent.to_string(),
+                Some(n) => format!("{parent}#{n}"),
             };
             // Fail closed: a block the grant was not checked for gets no
             // network, never the grant undeclared.
@@ -642,11 +640,67 @@ impl NetworkGrant {
             let view = resume;
             // Every provider serves the profile's meta lens: its
             // descriptors decide watches and transcript classes.
-            Ok(
-                resumable_host_store(view.clone(), Arc::new(NetResume::live(view)))
-                    .with_meta_lens(),
-            )
+            let mut resume = NetResume::live(view.clone());
+            resume.held = Some(held);
+            Ok(resumable_host_store(view, Arc::new(resume)).with_meta_lens())
         }))
+    }
+}
+
+/// The assembly instances a grant serves, by runtime identity: the first
+/// is the run's own (ordinal `None`), later ones numbered from 2 in the
+/// order they are first seen, never reused. An instance's entry lives as
+/// long as a view of it does ([`OrdinalHold`]).
+#[derive(Clone, Default)]
+struct Ordinals(Arc<std::sync::Mutex<OrdinalTable>>);
+
+#[derive(Default)]
+struct OrdinalTable {
+    /// Instances numbered so far (the first had none).
+    minted: u64,
+    /// Live instances: their ordinal and how many views hold it.
+    live: BTreeMap<u64, (Option<u64>, usize)>,
+}
+
+impl Ordinals {
+    /// `instance`'s ordinal, held for one view.
+    fn hold(&self, instance: u64) -> OrdinalHold {
+        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let next = match table.minted {
+            0 => None,
+            n => Some(n + 1),
+        };
+        let entry = table.live.entry(instance).or_insert((next, 0));
+        entry.1 += 1;
+        let (ordinal, first) = (entry.0, entry.1 == 1);
+        if first {
+            table.minted += 1;
+        }
+        OrdinalHold {
+            ordinals: self.clone(),
+            instance,
+            ordinal,
+        }
+    }
+}
+
+/// One view's hold on its instance's ordinal: the last released forgets
+/// the instance.
+struct OrdinalHold {
+    ordinals: Ordinals,
+    instance: u64,
+    ordinal: Option<u64>,
+}
+
+impl Drop for OrdinalHold {
+    fn drop(&mut self) {
+        let mut table = self.ordinals.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = table.live.get_mut(&self.instance) {
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                table.live.remove(&self.instance);
+            }
+        }
     }
 }
 
@@ -909,6 +963,8 @@ struct NetResume<N> {
     /// Whether [`unmounted`]'s table was given anything, which only then
     /// is a checkpoint's to hold (a whole-run replay gives it nothing).
     given: std::sync::atomic::AtomicBool,
+    /// A grant's view holds its instance's ordinal while it lives.
+    held: Option<OrdinalHold>,
 }
 
 impl<N> NetResume<N> {
@@ -917,6 +973,7 @@ impl<N> NetResume<N> {
             view,
             live: true,
             given: std::sync::atomic::AtomicBool::new(true),
+            held: None,
         }
     }
 
@@ -925,6 +982,7 @@ impl<N> NetResume<N> {
             view,
             live: false,
             given: std::sync::atomic::AtomicBool::new(false),
+            held: None,
         }
     }
 
@@ -1076,6 +1134,23 @@ mod tests {
         }
         let fresh = NetResume::live(Resume::new(structfs_net::MemoryNetwork::new()));
         fresh.import(&other("structfs.network")).unwrap();
+    }
+
+    /// An instance keeps one ordinal while any view of it lives, and is
+    /// forgotten with its last; ordinals are never reused.
+    #[test]
+    fn ordinals_live_with_their_views() {
+        let ordinals = Ordinals::default();
+        let first = ordinals.hold(10);
+        assert_eq!(first.ordinal, None);
+        let (a, b) = (ordinals.hold(20), ordinals.hold(20));
+        assert_eq!((a.ordinal, b.ordinal), (Some(2), Some(2)));
+        drop(a);
+        assert_eq!(ordinals.hold(20).ordinal, Some(2));
+        drop(b);
+        assert!(!ordinals.0.lock().unwrap().live.contains_key(&20));
+        assert_eq!(ordinals.hold(30).ordinal, Some(3));
+        assert_eq!(ordinals.hold(10).ordinal, None);
     }
 
     /// A later instance's key ends in its `#n` count; nothing else does.

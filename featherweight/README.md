@@ -382,8 +382,9 @@ listeners re-bound (or `lost`), and armed watches re-armed.
 Forks of a networked checkpoint made in the run that took it (through
 `--control`) get the network too, each instance on its own (spec 16,
 *Restoring*, *Networked forks and published ports*): its blocks reach
-each other by name, never another instance's, and its views are named
-with the instance's ordinal (`web#2`) for the observer. Published ports
+each other by name, never another instance's, and the observer names each
+of its views by the block's key from the top assembly (`web#2`, as its
+`blocks/<b>`, transcript and `--at` do). Published ports
 are the first instance's: a fork publishes nothing, so its listeners stay
 on its own switch scope and the original keeps its host ports. That holds
 even once the original has ended and freed them, and for a definition

@@ -21,8 +21,7 @@ marks changes that need caller edits or change observable behaviour.
   the same for every block of a tree, unique in the process) beside its
   name and key, so a provider can scope by instance rather than by a
   key's per-block `#n` count. `instanced_host_store` keeps its
-  two-argument closure. **Breaking** only for code naming
-  `ImportInstancer`, now `Fn(&ImportInstance)`.
+  two-argument closure (`ImportInstancer`'s change is under *Changed*).
 - featherweight-conformance (new crate), fw: the split-invariance check
   for Block authors (spec 16, *The split check*; open question 7
   resolved). `SplitCheck` runs a turn-driven guest seeded through a
@@ -861,6 +860,12 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Changed
 
+- **Breaking —** featherweight-runtime: `ImportInstancer` is now
+  `Fn(&ImportInstance) -> Result<HostStore, Error>` (the block, its key
+  and its assembly instance), not `Fn(&str, &str)`. Code that names the
+  type changes its closure's parameter; `instanced_host_store` still
+  takes the two-argument closure, and `instanced_host_store_in` the new
+  one.
 - featherweight-guest: **Breaking** `serde` and `serde_json` are optional,
   behind the new default feature `codec-diagnostics` (implied by
   `value-codecs`, and so by `state`; `reference-guest` takes `serde_json`
@@ -1262,7 +1267,8 @@ marks changes that need caller edits or change observable behaviour.
   endpoints are scoped on the switch by the runtime's instance identity
   (the new `instanced_host_store_in` and `ImportInstance`, below), so one
   instance's Blocks share a scope whatever their keys' counts, its views
-  observed as `web#2`; and only the first instance publishes, so a
+  observed by each block's key from the top assembly (`web#2`); and only
+  the first instance publishes, so a
   running fork's listeners stay on its own scope and never contend for
   the original's host ports — also once the original has ended, and for
   a definition spawned again, which now publishes nothing rather than

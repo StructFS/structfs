@@ -212,8 +212,9 @@ pub trait SeekResume: Send + Sync {
         ))
     }
 
-    /// Whether a restored Block can go live through this mount once it
-    /// took a checkpoint's state back ([`Self::import`]): `true` (the
+    /// Whether a restored Block wired to this mount can go live through
+    /// it, whether or not it took a checkpoint's state back
+    /// ([`Self::import`]): `true` (the
     /// default) for a provider that reconciles it with the live world. A
     /// mount that only holds the state for inspection answers `false`
     /// (spec 16, *Restoring*): its fork restores held and can be observed,
