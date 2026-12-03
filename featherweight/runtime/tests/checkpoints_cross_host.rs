@@ -1521,6 +1521,166 @@ async fn export_until() -> Value {
     ]))
 }
 
+/// The counter recorded (seed 7, block `held/c`, to 12000 ticks, deadlines
+/// 10 ms ahead), checkpointed twice: stopped by its own breakpoint at tick
+/// 1 (`before`), and held at a `time` breakpoint at 5 ms inside its first
+/// idle stretch (`pending`, 4 ms of clock advance pending). Each is
+/// restored held with `replay` to `until` `time` 12 ms (inside the second
+/// stretch) and checkpointed where it landed. The export: the transcript,
+/// both checkpoints with every item they name, the `until`, and both
+/// landings — which are alike, and which the browser host reproduces from
+/// either checkpoint (spec 16, *The `time` unit*; `test/until.test.ts`).
+async fn export_time_until() -> Value {
+    use featherweight_runtime::{host_store, TranscriptMode, TranscriptProvider};
+    use structfs_json_store::{LogStore, MemoryAppendBacking};
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixtures_dir().join("turn-counter.wasm"),
+        dir.path().join("counter.wasm"),
+    )
+    .unwrap();
+    let logs: Arc<Mutex<HashMap<String, featherweight_runtime::HostStore>>> = Arc::default();
+    let provider: Arc<TranscriptProvider> = {
+        let logs = logs.clone();
+        Arc::new(move |key: &str| {
+            Ok(logs
+                .lock()
+                .unwrap()
+                .entry(key.to_string())
+                .or_insert_with(|| host_store(LogStore::open(MemoryAppendBacking::new()).unwrap()))
+                .clone())
+        })
+    };
+    let stdio = ScriptedStdio::interactive();
+    let runtime = Runtime::new(
+        RuntimeConfig::new(tokio::runtime::Handle::current())
+            .with_determinism(Determinism::Seeded { seed: SEED })
+            .with_transcripts(TranscriptMode::Record(provider.clone()))
+            .with_stdio_provider(Arc::new(move |_: &str| {
+                Some(Arc::new(stdio.clone()) as Arc<dyn Stdio>)
+            })),
+    );
+    let mut mgmt = runtime
+        .management_store(dir.path())
+        .with_transcripts(provider);
+    let inst = put(
+        &mut mgmt,
+        "instances",
+        json(
+            r#"{"assembly": "held",
+                "blocks": {"c": {"artifact": "counter.wasm", "args": ["12000", "10", "1"]}},
+                "public": "c"}"#,
+        ),
+    )
+    .await;
+    let block = format!("{inst}/blocks/{}", PathComponent::encode("held/c"));
+    let turn = format!("{block}/turn");
+    turn_when(&mut mgmt, &turn, "status", Value::from("stopped")).await;
+    let checkpoint = |mgmt: &mut ManagementStore| {
+        let at = format!("{inst}/checkpoints");
+        let write = mgmt.write_detached(
+            &Path::parse(&at).unwrap(),
+            Record::parsed(Value::Map(BTreeMap::new())),
+        );
+        async move { write.await.unwrap() }
+    };
+    let before = checkpoint(&mut mgmt).await;
+    put(
+        &mut mgmt,
+        &format!("{block}/breakpoints"),
+        json(r#"{"unit": "time", "at": 5000000}"#),
+    )
+    .await;
+    put(&mut mgmt, &turn, json(r#"{"resume": true}"#)).await;
+    turn_when(&mut mgmt, &turn, "held", Value::Bool(true)).await;
+    let pending = checkpoint(&mut mgmt).await;
+    put(&mut mgmt, &turn, json(r#"{"resume": true}"#)).await;
+    turn_when(&mut mgmt, &turn, "status", Value::from("finished")).await;
+    let log = logs.lock().unwrap()["held/c"].clone();
+    let lines = featherweight_runtime::transcript::read_log(&log)
+        .await
+        .unwrap();
+    let mut transcript = String::new();
+    for line in &lines {
+        transcript.push_str(std::str::from_utf8(&encode(line)).unwrap());
+        transcript.push('\n');
+    }
+    let until = json(r#"{"unit": "time", "at": 12000000}"#);
+    let mut items = Vec::new();
+    let mut checkpoints = Vec::new();
+    let mut landed = Vec::new();
+    for (n, from) in [&before, &pending].into_iter().enumerate() {
+        let value = get(&mut mgmt, &from.to_string()).await.unwrap();
+        collect_links(&value, &mut items);
+        checkpoints.push(value);
+        let fork = put(
+            &mut mgmt,
+            "instances",
+            Value::Map(BTreeMap::from([
+                (
+                    "from".to_string(),
+                    Reference::new(from.to_string()).to_value(),
+                ),
+                ("start".to_string(), Value::from("held")),
+                (
+                    "replay".to_string(),
+                    Value::Map(BTreeMap::from([(
+                        "held/c".to_string(),
+                        Value::Map(BTreeMap::from([
+                            ("transcript".to_string(), Value::from("held/c")),
+                            ("until".to_string(), until.clone()),
+                        ])),
+                    )])),
+                ),
+            ])),
+        )
+        .await;
+        let key = format!("held/c#{}", n + 2);
+        let fork_turn = format!("{fork}/blocks/{}/turn", PathComponent::encode(&key));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            let now = get(&mut mgmt, &fork_turn).await.unwrap_or(Value::Null);
+            let time = match now.get(&Path::parse("time").unwrap()) {
+                Some(Value::Unsigned(n)) => *n,
+                Some(Value::Integer(n)) => *n as u64,
+                _ => 0,
+            };
+            if time == 12_000_000 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "never landed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let taken = put(
+            &mut mgmt,
+            &format!("{fork}/checkpoints"),
+            Value::Map(BTreeMap::new()),
+        )
+        .await;
+        landed.push(get(&mut mgmt, &taken.to_string()).await.unwrap());
+    }
+    let mut bytes = BTreeMap::new();
+    for item in &items {
+        bytes.insert(item.clone(), get(&mut mgmt, item).await.unwrap());
+    }
+    Value::Map(BTreeMap::from([
+        ("transcript".to_string(), Value::from(transcript)),
+        ("checkpoints".to_string(), Value::Array(checkpoints)),
+        ("items".to_string(), Value::Map(bytes)),
+        ("until".to_string(), until),
+        ("landed".to_string(), Value::Array(landed)),
+    ]))
+}
+
+/// Writes `until-time-recorded.json` (`export_time_until`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "regenerates committed fixtures; run by hand"]
+async fn regenerate_time_until_fixture() {
+    let mut text = encode(&export_time_until().await);
+    text.push(b'\n');
+    publish("until-time-recorded.json", &text);
+}
+
 /// The units checkpoint and the `until` landing export exactly the
 /// committed fixtures, which the browser host reproduces byte for byte:
 /// they cannot go stale. Each export restores what it holds (the units
@@ -1531,6 +1691,7 @@ async fn the_units_and_until_exports_match_the_committed_fixtures() {
     for (name, exported) in [
         ("checkpoint-units-recorded.json", export_units().await),
         ("until-units-recorded.json", export_until().await),
+        ("until-time-recorded.json", export_time_until().await),
     ] {
         let mut text = encode(&exported);
         text.push(b'\n');

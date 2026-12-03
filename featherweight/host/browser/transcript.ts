@@ -1355,10 +1355,18 @@ export class ReplayingStore implements HostStore {
     const segment = this.segments[this.segment];
     if (segment === undefined) return 0n;
     const advance = naturalOf((operationAt(segment, this.within) as TranscriptEntry).advance_ns) ?? 0n;
-    // A restore's first line carries the advance its checkpoint held
-    // pending, already in the restored clock: only the rest is ahead.
-    const credit = this.consumed === this.from ? this.credit * 1_000_000n : 0n;
-    return advance > credit ? advance - credit : 0n;
+    // A restore's clock holds the advance its checkpoint held pending,
+    // which the replayed lines carry again: the part of that credit the
+    // replay has not absorbed yet is no part of what is ahead (as natively,
+    // `Namespace::next_advance_ns`).
+    let replayed = 0n;
+    if (this.from > 0 && this.consumed > this.from) {
+      const to = preambleProfile(this.lines, this.consumed).clockTicks;
+      const at = preambleProfile(this.lines, this.from).clockTicks;
+      replayed = to > at ? to - at : 0n;
+    }
+    const unabsorbed = this.credit > replayed ? (this.credit - replayed) * 1_000_000n : 0n;
+    return advance > unabsorbed ? advance - unabsorbed : 0n;
   }
 
   /// A seek to a unit reached its landing point: the rest of the

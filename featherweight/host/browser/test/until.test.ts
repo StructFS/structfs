@@ -433,6 +433,27 @@ test("42. breakpoints set on a replaying Block wait for its handoff, where those
   mgmt.close();
 });
 
+// === Cross-host: a time until lands alike from any checkpoint of a run ===
+
+test("a time until lands where the native runtime's does, from a checkpoint with an advance pending or without", async () => {
+  const exported = decodeValueJson((await fixture("until-time-recorded.json")).toString().trim()) as Record<string, StoreValue>;
+  const transcripts = new Map<string, string>([["t", exported["transcript"] as string]]);
+  const mgmt = seededStore(SEED, { transcripts: (name) => transcripts.get(name) });
+  for (const [item, bytes] of Object.entries(exported["items"] as Record<string, StoreValue>)) {
+    await mgmt.write(item.split("/")[0] as string, bytes);
+  }
+  const native = exported["landed"] as StoreValue[];
+  assert.deepEqual(landing(native[1] as StoreValue), landing(native[0] as StoreValue));
+  for (const [n, checkpoint] of (exported["checkpoints"] as StoreValue[]).entries()) {
+    const from = await mgmt.write("checkpoints", checkpoint);
+    const { fork, key } = await forkUntil(mgmt, from, exported["until"] as StoreValue);
+    await landed(mgmt, fork, key, (t) => t["time"] === 12_000_000);
+    const taken = (await mgmt.read(await mgmt.write(`instances/outstanding/${fork}/checkpoints`, {}))) as StoreValue;
+    assert.deepEqual(landing(taken), landing(native[n] as StoreValue), `from checkpoint ${n}`);
+  }
+  mgmt.close();
+});
+
 // === Cross-host: a restore until a second unit lands at the same point ===
 
 test("a restore until a second unit lands where the native runtime's does", async () => {
