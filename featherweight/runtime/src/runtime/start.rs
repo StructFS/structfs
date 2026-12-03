@@ -78,6 +78,7 @@ impl RtCtx {
                     replay.transcript.clone(),
                     state.cursor.unwrap_or(0),
                     replay.until.clone(),
+                    state.instance,
                 )));
             }
         }
@@ -256,7 +257,15 @@ enum TranscriptSource {
     /// A restored Block's replay from its checkpoint's cursor: the
     /// operations before it are its restored state's, not replayed. With
     /// an `until`, it hands off live there.
-    ReplayFrom(HostStore, u64, Option<crate::checkpoint::Until>),
+    /// The transcript, the checkpoint's cursor, its `until`, and the
+    /// instance the checkpoint was taken of (whose writes by handle in the
+    /// prefix are the Block's own, spec 16 *Sinks*).
+    ReplayFrom(
+        HostStore,
+        u64,
+        Option<crate::checkpoint::Until>,
+        Option<u64>,
+    ),
 }
 
 impl TranscriptSource {
@@ -288,10 +297,17 @@ impl TranscriptSource {
             // Its seeded sources are fast-forwarded past an operation
             // horizon's prefix once the checkpoint's are in
             // (`Namespace::restore`); a stamp's, at the landing.
-            TranscriptSource::ReplayFrom(store, cursor, until) => {
-                BlockTranscript::replaying_from(store, cursor, until, |at| wiring.replay_safe(at))
-                    .await
-                    .map_err(|e| format!("transcript for block '{key}': {e}"))
+            // An operation horizon's prefix is judged here, as the
+            // recording instance's operations, as a landing's is.
+            TranscriptSource::ReplayFrom(store, cursor, until, instance) => {
+                crate::hold::judging_replay_async(
+                    instance,
+                    BlockTranscript::replaying_from(store, cursor, until, |at| {
+                        wiring.replay_safe(at)
+                    }),
+                )
+                .await
+                .map_err(|e| format!("transcript for block '{key}': {e}"))
             }
             TranscriptSource::Seek(store, to, round) => {
                 let seeking = match round {

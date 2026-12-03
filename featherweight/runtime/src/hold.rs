@@ -2016,6 +2016,14 @@ pub(crate) fn judging_replay<T>(recorded: Option<u64>, f: impl FnOnce() -> T) ->
     REPLAYED.sync_scope(recorded, f)
 }
 
+/// [`judging_replay`] around a future.
+pub(crate) async fn judging_replay_async<F: std::future::Future>(
+    recorded: Option<u64>,
+    judged: F,
+) -> F::Output {
+    REPLAYED.scope(recorded, judged).await
+}
+
 /// Inside [`judging_replay`]: `Some(recorded)`, the recording instance's
 /// handle id if known. Outside it (a live operation): `None`.
 pub(crate) fn replayed() -> Option<Option<u64>> {

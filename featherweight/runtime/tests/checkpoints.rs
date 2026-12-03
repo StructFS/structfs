@@ -5692,6 +5692,12 @@ async fn an_until_lands_past_writes_on_the_instance_by_its_handle() {
     })
     .await;
     assert_eq!(ticks_of(&turn), 1700);
+    // Where the run stands there, by operations: past the writes.
+    let at_hit = checkpoint(&mut mgmt, inst).await.unwrap();
+    let operations = number(field(
+        &entry(&mut mgmt, at_hit, "held/c").await,
+        "cursor/operations",
+    ));
     put(
         &mut mgmt,
         &block_at(inst, "held/c", "turn"),
@@ -5701,6 +5707,21 @@ async fn an_until_lands_past_writes_on_the_instance_by_its_handle() {
     .unwrap();
     turn_when(&mut mgmt, inst, "held/c", status_is("finished")).await;
     release(&mut mgmt, inst).await;
+
+    // An operation horizon past them is accepted at the restore too.
+    let (fork, key) = fork_until(
+        &mut mgmt,
+        before,
+        serde_json::json!({"operations": operations}),
+    )
+    .await
+    .expect("the writes by its own handle are sinks");
+    let turn = turn_when(&mut mgmt, fork, &key, |turn| {
+        field(turn, "stamp").is_some_and(|_| ticks_of(turn) == 1700)
+    })
+    .await;
+    assert_ne!(field(&turn, "status"), Some(Value::from("finished")));
+    release(&mut mgmt, fork).await;
 
     // Landed, held, and checkpointed there (a refused landing fails the
     // Block).
