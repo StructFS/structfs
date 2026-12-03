@@ -1240,6 +1240,12 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- browser host: a Seeded idle Block's wait judged a `time` breakpoint and
+  its own deadline on two readings of the clock, so a thread stalled
+  between them (a loaded machine) found the breakpoint not yet reached and
+  then the deadline past: the Block was woken at its deadline and held
+  there, its clock past the breakpoint. One poll now judges both at one
+  reading (`turns.test.ts` stalls a poll between them).
 - featherweight-runtime: a `time` `until` restored from a checkpoint
   taken with a clock advance pending counted that advance twice when
   judging whether its point lies inside the idle stretch that follows (the
