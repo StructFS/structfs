@@ -18,7 +18,6 @@ use std::time::Instant;
 use structfs_core_store::Value;
 use structfs_service::handles::{CancelToken, Gate};
 use tokio::sync::oneshot;
-use uuid::Uuid;
 
 mod mailbox;
 mod observe;
@@ -37,9 +36,11 @@ use mailbox::{QueuedEvent, ResponseDelivery};
 pub struct BlockId(String);
 
 impl BlockId {
-    /// Mint a fresh id.
+    /// Mint a fresh id: `block-` and a random (v4) uuid.
     pub fn new() -> Self {
-        Self(format!("block-{}", Uuid::new_v4()))
+        let mut bytes = [0u8; 16];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut bytes);
+        Self(format!("block-{}", crate::determinism::uuid_v4(bytes)))
     }
 
     /// An id derived from a stable name — the assembly-scoped transcript

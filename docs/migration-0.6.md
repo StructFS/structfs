@@ -166,6 +166,16 @@ lens node does not hold (`iso/self/interface/y`), an intermediate node
 (`iso/console/stderr`, now `err`) gets status -1 instead of a silent
 absent; `read iso/meta` lists the paths the surface serves.
 
+`featherweight-runtime` has default features now: `yaml`, `terminal` and
+`parallel-compilation` (0.5's `default = []` built all three
+unconditionally). A dependency with the defaults is unchanged. One with
+`default-features = false` gets the lean set: add `features = ["yaml"]`
+to keep YAML assembly definitions (without it a definition that is not a
+JSON object is refused), `"terminal"` for the host terminal behind
+`iso/console/tty` (without it the host console is never a tty), and
+`"parallel-compilation"` for Wasmtime's parallel compilation. The runtime
+no longer depends on `chrono` or `uuid`; nothing it answers changed.
+
 Recordings made before this change replay unchanged: replay answers `iso/`
 operations from the transcript, so a recorded absent for an unserved path
 is replayed as absent. The new answer appears only live, which includes a

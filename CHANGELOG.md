@@ -643,6 +643,24 @@ marks changes that need caller edits or change observable behaviour.
   declared memory with `adapter::BlockLimiter::for_manifest` as its store's
   limiter. Like the `adapter` hooks, the API names the re-exported
   Wasmtime's types.
+- featherweight-runtime: **Breaking** (only for `default-features =
+  false`) **a lean runtime.** The heavy parts are features, all on by
+  default: `yaml` (YAML assembly definitions, `serde_norway`), `terminal`
+  (the host terminal behind `iso/console/tty`, `crossterm`) and
+  `parallel-compilation` (Wasmtime's, `rayon`). `default-features =
+  false` keeps the core binding, `Namespace`, the `/iso` surface,
+  assemblies from JSON or Values, turns, checkpoints, observation and the
+  management store, and the crate's whole test suite passes in it. `chrono`
+  and `uuid` are gone from every build (`iso/time/now` and uuids are the
+  runtime's own arithmetic, the same text). `ManagementStore::blocking()`
+  is a synchronous `Reader`/`Writer` (`BlockingManagement`) that blocks
+  the calling thread on the runtime's executor, for a host with no async
+  code (`conflict` from inside a Tokio runtime). Tokio stays: it is the
+  scheduler (README, *Features and the lean set*). `cargo tree -e normal`:
+  132 crates before, 127 by default, 113 lean;
+  `tests/applications/lean-host` is the independent lean consumer, and the
+  quality and release gates build and test the lean set alone (zaqaru ask
+  7, Rust half).
 
 ### Changed
 

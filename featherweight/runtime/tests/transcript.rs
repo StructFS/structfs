@@ -406,7 +406,8 @@ async fn nested_assembly_blocks_get_scoped_transcript_keys() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("child.yaml"),
-        "assembly: childdef\nblocks:\n  kv: builtin:kv\npublic: kv\n",
+        // JSON (which is YAML too), so the lean build runs it.
+        r#"{"assembly": "childdef", "blocks": {"kv": "builtin:kv"}, "public": "kv"}"#,
     )
     .unwrap();
 
@@ -1846,7 +1847,7 @@ fn depot_dir() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("depot.yaml"),
-        "assembly: depot\nblocks:\n  kv: builtin:kv\npublic: kv\n",
+        r#"{"assembly": "depot", "blocks": {"kv": "builtin:kv"}, "public": "kv"}"#,
     )
     .unwrap();
     dir
@@ -2057,10 +2058,12 @@ async fn simulation_pins_nested_assemblies_with_bound_imports() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("relay.yaml"),
-            "assembly: relay\nblocks:\n  kv: builtin:kv\n  courier: builtin:courier\n\
-             public: kv\nimports:\n  peer: the other relay\n  done: where couriers report\n\
-             wiring:\n  - \"courier:/mine -> kv\"\n  - \"courier:/peer -> $peer\"\n\
-             \x20 - \"courier:/done -> $done\"\n",
+            r#"{"assembly": "relay",
+                "blocks": {"kv": "builtin:kv", "courier": "builtin:courier"},
+                "public": "kv",
+                "imports": {"peer": "the other relay", "done": "where couriers report"},
+                "wiring": ["courier:/mine -> kv", "courier:/peer -> $peer",
+                           "courier:/done -> $done"]}"#,
         )
         .unwrap();
         let session = session_store();

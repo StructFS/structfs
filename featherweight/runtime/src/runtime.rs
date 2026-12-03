@@ -386,6 +386,6 @@ impl Runtime {
         );
         // Restores read their checkpoints, pages and blobs from it.
         instances.protocol().set_archive(archive.clone());
-        crate::ManagementStore::new(instances, archive)
+        crate::ManagementStore::new(instances, archive, self.inner.ctx.handle.clone())
     }
 }

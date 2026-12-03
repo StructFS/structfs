@@ -62,6 +62,59 @@ There are exactly two supported ways to run guest code:
 Everything else (the drivers' `execute` entry point, the loaders) is an
 extension point the runtime calls, not a way for an embedder to start code.
 
+## Features and the lean set
+
+| Feature | Default | What it adds |
+|---|---|---|
+| `yaml` | yes | YAML assembly definitions (`serde_norway`). Without it, `AssemblyDef::from_str` takes JSON only (text not starting with `{` is refused, naming the feature); `from_value` and the management store's `instances` take Values either way. |
+| `terminal` | yes | The host terminal behind `iso/console/tty` on unix (raw mode and the window size, through `crossterm`). Without it the host console is never a tty, as off unix; scripted terminals (`ScriptedStdio::terminal`) still work. |
+| `parallel-compilation` | yes | Wasmtime compiles a module's functions in parallel (`rayon`). Without it compilation is single-threaded. |
+| `component-model` | no | Wasmtime's component model, for the WIT adapter (`featherweight-component`). |
+
+`default-features = false` is the **lean set**, for a host that wants
+"two imports, a mount table, nothing else": the core binding
+(`core_wasm`, `add_to_linker`), `Namespace` and the `/iso` surface,
+assemblies from JSON or Values, turns, units, checkpoints, observation
+and the management store. Nothing is behaviourally different in it but
+the three features above; the crate's whole test suite passes in it
+(`scripts/quality_gates.sh` runs it), and
+[`tests/applications/lean-host`](../../tests/applications/lean-host) is an
+independent consumer that loads a core-wasm guest, mounts a host store,
+steps turns and takes a checkpoint with nothing else.
+
+A synchronous host drives it through `ManagementStore::blocking()`, a
+`Reader`/`Writer` whose every operation blocks the calling thread on the
+runtime's executor: spawn by writing a definition to `instances`, step by
+writing `{"budget": n}` to `instances/outstanding/<i>/blocks/<b>/step`,
+checkpoint by writing `{}` to `…/checkpoints`, read the archive back.
+Call it from a plain thread (from inside a Tokio runtime it answers
+`conflict`; use the detached store there).
+
+**What remains, and why.** Tokio is not optional. It is the runtime's
+scheduler: every Block runs as a task (core wasm on Wasmtime's async
+fibers, so a parked import suspends without holding a thread), host stores
+and native blocks run on its blocking pool, and `iso/time/after`,
+deadlines, call timeouts and the engine's epoch ticker use its timer;
+`structfs-service`'s routing, owners and supervisors (its `runtime`
+feature) are built on the same. The crate uses Tokio's `rt`, `time`,
+`sync` and `macros` (for `select!`), never `rt-multi-thread`, I/O or
+networking — but the embedder supplies the `Handle`
+(`RuntimeConfig::new`), and since Blocks run whether or not the host is
+inside a call, a synchronous host gives it a multi-thread runtime it never
+enters. A host with no executor therefore still links Tokio (three crates:
+`tokio`, `tokio-macros`, `pin-project-lite`); what it does not need is
+async code of its own.
+
+`rand` (live `/iso/random` entropy and block ids), `tracing`, `sha2`,
+`wasmparser` and `wat` stay too, as does Wasmtime with Cranelift, which is
+most of the graph. `chrono` and `uuid` are gone from every build:
+`iso/time/now`'s rendering and uuids are the runtime's own arithmetic,
+the same text as before.
+
+`cargo tree -p featherweight-runtime -e normal` (unique crate versions,
+the runtime included): 132 before this split, 127 now with the default
+features, 113 with `default-features = false`.
+
 ## Configuring a runtime
 
 A `RuntimeConfig` holds everything a runtime is configured with — the Tokio
@@ -541,7 +594,8 @@ Cargo archives. See the [migration guide](../../docs/migration-0.5.md).
 Assembly standard sections and block fields are strict. Unknown fields fail except
 for ignored `x-` extension metadata. `config` and `failure` keys must name blocks;
 per-block configuration values remain unrestricted application data. YAML and
-JSON definitions parse to the same value.
+JSON definitions parse to the same value (YAML needs the `yaml` feature, a
+default).
 
 ## Recoverable prepared hosting
 

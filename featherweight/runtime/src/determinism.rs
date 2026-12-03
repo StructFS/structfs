@@ -340,6 +340,61 @@ pub(crate) fn after_too_long() -> structfs_core_store::Error {
     ))
 }
 
+/// The host's wall clock in unix nanoseconds, saturating at `i64::MAX`
+/// (and at `i64::MIN` for a clock set before 1677).
+pub(crate) fn live_unix_ns() -> i64 {
+    let now = std::time::SystemTime::now();
+    match now.duration_since(std::time::UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
+        Err(before) => i64::try_from(before.duration().as_nanos())
+            .map(|ns| -ns)
+            .unwrap_or(i64::MIN),
+    }
+}
+
+/// `ns` unix nanoseconds as `iso/time/now` renders them: ISO 8601 UTC to
+/// the millisecond (truncated) with a `Z`, `YYYY-MM-DDTHH:MM:SS.mmmZ` — the
+/// one rendering both hosts pin (spec 04, spec 12). Every i64 lies within
+/// years 1677 to 2262, so the year is always four digits.
+pub(crate) fn iso8601_millis(ns: i64) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    let millis = ns.rem_euclid(1_000_000_000) / 1_000_000;
+    let (days, of_day) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Days since 1970-01-01 to a proleptic Gregorian date (H. Hinnant's
+    // `civil_from_days`): eras of 400 years from 0000-03-01.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{millis:03}Z",
+        of_day / 3600,
+        of_day / 60 % 60,
+        of_day % 60,
+    )
+}
+
+/// Sixteen entropy bytes as a random (version 4, RFC 9562 variant) uuid in
+/// its hyphenated lowercase form: the version and variant bits are set,
+/// every other bit is the entropy's.
+pub(crate) fn uuid_v4(mut bytes: [u8; 16]) -> String {
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut text = String::with_capacity(36);
+    for (i, byte) in bytes.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            text.push('-');
+        }
+        text.push_str(&format!("{byte:02x}"));
+    }
+    text
+}
+
 /// A clock whose only obligation is to be a function of how often it is
 /// read: it starts at a fixed epoch and advances one tick per read.
 pub(crate) struct VirtualClock {
@@ -456,6 +511,64 @@ impl Default for VirtualClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `iso/time/now`'s rendering is the one chrono gave it before the
+    /// runtime dropped chrono: the same text at the i64 extremes, around
+    /// the epoch, leap days and centuries, and across a sweep.
+    #[test]
+    fn iso8601_millis_renders_as_chrono_did() {
+        let chrono = |ns: i64| {
+            chrono::DateTime::from_timestamp_nanos(ns)
+                .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string()
+        };
+        let mut cases = vec![
+            0,
+            -1,
+            1,
+            999_999,
+            -999_999,
+            -1_000_000,
+            i64::MAX,
+            i64::MIN,
+            946_684_800_000_000_000,
+            951_782_400_000_000_000,    // 2000-02-29
+            4_107_542_400_000_000_000,  // 2100-03-01
+            -2_208_988_800_000_000_000, // 1900-01-01
+        ];
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for _ in 0..20_000 {
+            cases.push(splitmix64(&mut x) as i64);
+        }
+        for ns in cases {
+            assert_eq!(iso8601_millis(ns), chrono(ns), "{ns}");
+        }
+        assert_eq!(iso8601_millis(0), "1970-01-01T00:00:00.000Z");
+    }
+
+    /// A uuid is the bytes with the v4 bits set, as the uuid crate formed it.
+    #[test]
+    fn uuid_v4_forms_as_the_uuid_crate_did() {
+        let mut x: u64 = 7;
+        for _ in 0..1000 {
+            let mut bytes = [0u8; 16];
+            bytes[..8].copy_from_slice(&splitmix64(&mut x).to_le_bytes());
+            bytes[8..].copy_from_slice(&splitmix64(&mut x).to_le_bytes());
+            let expected = uuid::Builder::from_random_bytes(bytes)
+                .into_uuid()
+                .to_string();
+            assert_eq!(uuid_v4(bytes), expected);
+        }
+        assert_eq!(uuid_v4([0; 16]), "00000000-0000-4000-8000-000000000000");
+    }
+
+    /// The live clock reads within a second of chrono's.
+    #[test]
+    fn live_unix_ns_is_the_wall_clock() {
+        let ours = live_unix_ns();
+        let theirs = chrono::Utc::now().timestamp_nanos_opt().unwrap();
+        assert!((theirs - ours).abs() < 1_000_000_000, "{ours} {theirs}");
+    }
 
     #[test]
     fn seeded_sources_are_stable_per_block_and_distinct_across_blocks() {

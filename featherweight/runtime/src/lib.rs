@@ -28,6 +28,17 @@
 //!   Wires on a nested assembly's block bind its declared imports
 //!   (`svc:/logger -> $logger`, or `-> sibling`).
 //!
+//! ## Features
+//!
+//! The defaults are `yaml` (YAML assembly definitions), `terminal` (the
+//! host terminal behind `iso/console/tty`, through crossterm) and
+//! `parallel-compilation` (Wasmtime's). `default-features = false` is the
+//! lean set: the core binding, [`Namespace`], the `/iso` surface,
+//! assemblies from JSON or Values, turns, checkpoints, observation and the
+//! [`ManagementStore`] — whose [`ManagementStore::blocking`] facade drives
+//! it all from synchronous code. Tokio stays in every build: it is the
+//! runtime's scheduler. `component-model` is for the WIT adapter.
+//!
 //! ## Example
 //!
 //! ```rust
@@ -41,12 +52,10 @@
 //! register_builtins(&mut config);
 //! let runtime = Runtime::new(config);
 //!
-//! let def = AssemblyDef::from_str(r#"
-//! assembly: demo
-//! blocks:
-//!   kv: builtin:kv
-//! public: kv
-//! "#)?;
+//! // JSON, or YAML with the `yaml` feature (a default).
+//! let def = AssemblyDef::from_str(
+//!     r#"{"assembly": "demo", "blocks": {"kv": "builtin:kv"}, "public": "kv"}"#,
+//! )?;
 //! let assembly = runtime.instantiate(&def, HashMap::new(), ".".as_ref())?;
 //!
 //! rt.block_on(async {
@@ -94,7 +103,7 @@ pub(crate) mod hash;
 pub(crate) mod hold;
 pub mod iso;
 mod manage;
-pub use manage::ManagementStore;
+pub use manage::{BlockingManagement, ManagementStore};
 pub(crate) mod meta;
 pub mod metering;
 pub mod namespace;

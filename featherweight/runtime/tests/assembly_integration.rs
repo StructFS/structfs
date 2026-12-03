@@ -675,6 +675,7 @@ async fn a_block_declaring_cbor_runs_end_to_end() {
     assembly.shutdown(Duration::from_secs(2)).await;
 }
 
+#[cfg(feature = "yaml")]
 #[tokio::test(flavor = "multi_thread")]
 async fn yaml_and_json_definitions_are_equivalent() {
     let yaml =

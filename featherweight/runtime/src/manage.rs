@@ -66,13 +66,27 @@ pub(crate) struct Surface {
 #[derive(Clone)]
 pub struct ManagementStore {
     inner: Arc<Surface>,
+    /// The runtime's executor, for [`Self::blocking`].
+    handle: tokio::runtime::Handle,
 }
 
 impl ManagementStore {
-    pub(crate) fn new(instances: ProcStore, archive: Arc<Archive>) -> Self {
+    pub(crate) fn new(
+        instances: ProcStore,
+        archive: Arc<Archive>,
+        handle: tokio::runtime::Handle,
+    ) -> Self {
         Self {
             inner: Arc::new(Surface { instances, archive }),
+            handle,
         }
+    }
+
+    /// This store as a synchronous
+    /// [`Reader`](structfs_core_store::Reader)/[`Writer`](structfs_core_store::Writer), for a host with
+    /// no executor of its own: see [`BlockingManagement`].
+    pub fn blocking(&self) -> BlockingManagement {
+        BlockingManagement(self.clone())
     }
 
     /// Offer `imports` to every assembly spawned through this store: a
@@ -498,6 +512,51 @@ impl DetachedReader for ManagementStore {
 impl DetachedWriter for ManagementStore {
     fn write_detached(&mut self, to: &Path, data: Record) -> DetachedFuture<Path> {
         write(&self.inner, to, data)
+    }
+}
+
+/// A [`ManagementStore`] as a synchronous
+/// [`Reader`](structfs_core_store::Reader)/[`Writer`](structfs_core_store::Writer)
+/// ([`ManagementStore::blocking`]): each operation runs to completion on
+/// the runtime's own Tokio runtime (the `Handle` its `RuntimeConfig` was
+/// given), blocking the calling thread — the embedding for a host that
+/// spawns, steps, checkpoints and observes from plain synchronous code.
+///
+/// The calling thread must not be one of a Tokio runtime's: an operation
+/// from inside one is `conflict` (blocking there would stall the executor
+/// the operation needs). Blocks run on the runtime's workers whether or not
+/// an operation is in progress, so it must have its own (a multi-thread
+/// runtime); a current-thread runtime only runs while someone drives it.
+/// Clones share one store.
+#[derive(Clone)]
+pub struct BlockingManagement(ManagementStore);
+
+impl BlockingManagement {
+    /// The store this one blocks on.
+    pub fn store(&self) -> &ManagementStore {
+        &self.0
+    }
+
+    fn block_on<T>(&self, operation: DetachedFuture<T>) -> Result<T, Error> {
+        if tokio::runtime::Handle::try_current().is_ok() {
+            return Err(Error::conflict(
+                "a blocking management operation from inside a Tokio runtime \
+                 (use the ManagementStore's detached operations there)",
+            ));
+        }
+        self.0.handle.block_on(operation)
+    }
+}
+
+impl structfs_core_store::Reader for BlockingManagement {
+    fn read(&mut self, from: &Path) -> Result<Option<Record>, Error> {
+        self.block_on(read(&self.0.inner, from))
+    }
+}
+
+impl structfs_core_store::Writer for BlockingManagement {
+    fn write(&mut self, to: &Path, data: Record) -> Result<Path, Error> {
+        self.block_on(write(&self.0.inner, to, data))
     }
 }
 
@@ -1225,6 +1284,72 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         (runtime, mgmt, dir, turn)
+    }
+
+    /// The blocking facade spawns, steps and checkpoints from a plain
+    /// thread, as the detached store does from a task; from inside a Tokio
+    /// runtime it refuses (`conflict`) rather than stall the executor.
+    #[test]
+    fn the_blocking_facade_drives_instances_from_plain_threads() {
+        use structfs_core_store::{Reader as _, Writer as _};
+        let executor = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("s.wasm"), wat::parse_str(STOPPER).unwrap()).unwrap();
+        let runtime = crate::Runtime::new(crate::RuntimeConfig::new(executor.handle().clone()));
+        let mut mgmt = runtime.management_store(dir.path()).blocking();
+        let at = |text: &str| Path::parse(text).unwrap();
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "one", "blocks": {"s": "s.wasm"}, "public": "s"
+        }))
+        .unwrap();
+        let handle = mgmt.write(&at("instances"), Record::parsed(def)).unwrap();
+        assert_eq!(handle, at("instances/outstanding/0"));
+        let turn = at(&format!("{handle}/blocks/{}/turn", block_name("one/s")));
+        let status = |mgmt: &mut BlockingManagement| {
+            mgmt.read(&turn)
+                .unwrap()
+                .and_then(|t| t.as_value().unwrap().get(&path!("status")).cloned())
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while status(&mut mgmt) != Some(Value::from("stopped")) {
+            assert!(std::time::Instant::now() < deadline, "never stopped");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let taken = mgmt
+            .write(
+                &at(&format!("{handle}/checkpoints")),
+                Record::parsed(Value::Map(BTreeMap::new())),
+            )
+            .unwrap();
+        let checkpoint = mgmt.read(&taken).unwrap().expect("the checkpoint");
+        assert!(checkpoint
+            .as_value()
+            .unwrap()
+            .get(&path!("blocks"))
+            .is_some());
+
+        // From a task, the facade refuses; the detached store serves.
+        let inside = mgmt.clone();
+        let refused = executor.block_on(async move {
+            let mut inside = inside;
+            let refused = inside.read(&path!("instances")).unwrap_err();
+            let served = inside
+                .store()
+                .clone()
+                .read_detached(&path!("instances"))
+                .await;
+            (refused, served.unwrap().is_some())
+        });
+        assert!(matches!(refused.0, Error::Conflict { .. }), "{}", refused.0);
+        assert!(refused.1, "the detached store served nothing");
+
+        mgmt.write(&handle, Record::parsed(Value::Null)).unwrap();
+        drop((mgmt, runtime));
+        executor.shutdown_timeout(std::time::Duration::from_secs(5));
     }
 
     /// Spec 16, *Turns Under Determinism*, 6: a step takes no draw — not to
