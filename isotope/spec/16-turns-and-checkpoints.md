@@ -165,10 +165,10 @@ A turn-driven Block declares its unit, or units, in its manifest (spec
   that declares `turn` for a module that does not export it.
 - `turn.quantum` (positive integer, optional): the budget the Block
   suggests for an ordinary turn, in the primary unit. The host chooses
-  each budget (the reference runtime's host configuration is
-  `RuntimeConfig::with_turn_quantum`, which replaces every Block's
-  quantum). Without a quantum or host configuration, the reference
-  runtime uses `1_000_000`.
+  each budget, and MAY replace every Block's quantum with one of its own.
+  Without a quantum or host configuration, the reference runtime uses
+  `1_000_000`. (The reference runtime's host setting is noted in the
+  `featherweight-runtime` README.)
 - `turn.units` and `turn.primary`: several units, below.
 - `replay_key` (string, optional, any Block): see *The replay key*.
 - `observation_arena` (`{first, pages}`, optional): see *The observation
@@ -3544,96 +3544,118 @@ invariance*) is its author's to show, and a replay cannot show all of
 it: which side of a split an operation stamped exactly at the split's
 count falls on is not checked (*Seek to a unit*, *What is not checked*).
 The **split check** is how an author checks it against their own guest.
-The reference is `featherweight-conformance`'s `SplitCheck` and `fw check
-split ARTIFACT` over it; any host with a management store can run the
-same procedure:
+(The reference implementation, and its defaults, are `fw check split
+ARTIFACT` and the `featherweight-conformance` crate's README.) Any host
+with a management store can run its procedure:
 
 1. **Hold at the start.** Every run spawns the guest with `start:
    "held"` (*The Management Store*) under `Seeded` determinism, its
    transcript recorded, so its breakpoints are in force from its first
    turn.
-2. **The probe and the horizon.** A straight run with the Block's own
-   quantum gives its units, its quantum (its first turn's budget) and
-   the **horizon** `H`: the caller's, or by default the last count, in
-   the primary unit and short of the run's end, at which it does work.
+2. **The probe and the holds.** A straight run with the Block's own
+   quantum gives its units, its quantum (its first turn's budget), its
+   end `E` and the **horizon** `H`: the caller's, or by default the last
+   count, in the primary unit and short of `E`, at which it does work.
    One breakpoint at `H` is set in every later run: there the Block is
-   held and checkpointed, and with the default `H` the run then goes on
-   to its end.
+   held and checkpointed. With the default `H` the run then goes on to
+   its end, and is held and checkpointed once more at a second
+   breakpoint, the **late** hold `L = E − 1`, when `L` is past `H`.
 3. **The reference.** The **reference** run has a host quantum (the host
    chooses each budget, *The manifest*) so large that its turns end only
    where the Block's own returns end them (idle, stopped, finished) and
-   at `H`. Every run below is compared with it, so a count where a turn
-   of the Block's own quantum ends is a split the reference does not
-   have.
+   at its holds. Every run below is compared with it, so a count where a
+   turn of the Block's own quantum ends is a split the reference does
+   not have.
 4. **Quantum runs.** The reference under other host quanta (by default
    the Block's own, one less, coprime with it, and one making about
-   seven turns before `H`): every boundary each makes is checked at
-   once.
-5. **The points.** In each declared unit, the points are every count
-   below `H` (in that unit, its counter at `H`) at which the reference
-   run's operations are stamped (where the guest does work), above 0, at
-   most a bound of them evenly spaced; a seeded random sample below that;
-   and explicit points. Every point is below `H`, so a split's effect on
-   the state is seen in the checkpoint there.
-6. **Split runs.** The points of one unit form interleaved batches
-   (batch `i` of `k` takes points `i`, `i + k`, `i + 2k`, …, so its split
-   turns stay long and varied), of at most 63 points (with `H`, within a
-   Block's 64 breakpoints). A batch is one run of that many splits, not
-   that many independent checks. Each batch is split in two ways:
-   through **limits**, a breakpoint at every point, each resumed at its
-   hit (as a seek or `until` by unit splits a turn); and through
+   seven turns before `H`): every boundary each makes before the last
+   hold is checked at once.
+5. **The points**, in each declared unit, all before the last hold (in
+   that unit, its counter there): every count above 0 at which the
+   reference run's operations are stamped (where the guest does work),
+   at most a bound of them evenly spaced; around a seeded handful of
+   them, the count before, the count after and the count halfway to the
+   next; a seeded random sample (64 by default); in the primary unit, the
+   count after `H` and the count halfway from `H` to `L`; and explicit
+   points.
+6. **Split runs.** Each run splits the points it is given in one unit,
+   at most 62 (with `H` and `L`, within a Block's 64 breakpoints): a run
+   of that many splits, not that many independent checks. The points of
+   a unit form interleaved batches (batch `i` of `k` takes points `i`,
+   `i + k`, `i + 2k`, …: when there are more than 62, its split turns
+   span several points), plus one dense batch of up to 62 consecutive
+   work counts (split turns one work period long). Each is split in two
+   ways: through **limits**, a breakpoint at every point, each resumed at
+   its hit (as a seek or `until` by unit splits a turn); and through
    **steps**, a breakpoint at the first point, then a management `step`
    to each next point (a continuation whose `woke` reads `step`). A step
    trimmed short by another breakpoint is continued, never lost; where
-   the Block returns idle, the rest become breakpoints. A seeded handful
-   of points is also split alone, one run each. A point is reported
-   checked only once a breakpoint at it was hit or a step landed on it,
-   in every way asked for; a point passed before its breakpoint or step
-   (a coarse unit stepping over it) is reported skipped.
+   the Block returns idle, the rest become breakpoints. Then, through
+   limits: a seeded handful of close pairs, a work count and the count
+   1, 2 or a random distance short of the next work count after it, each
+   pair alone (split turns that short); and a seeded handful of points
+   each alone (one split in a turn as long as the reference's). A point
+   is reported checked only once a breakpoint at it was hit or a step
+   landed on it, in every way asked for; a point passed before its
+   breakpoint or step (a coarse unit stepping over it) is reported
+   skipped.
 7. **Compare** each run with the reference: the Block's operations in
    order, repeat lines expanded and turn and turned lines left out (they
    record the runtime's calls), each with its stamp and the clock advance
-   so far; at `H`, the stamp and the checkpoint entry (memory by page
-   name, globals, `iso`, `wake`, `wake_after`, `status`, `effects`,
-   `providers`, `units`), without `turns`, `cursor`, `breakpoints` and
-   `remainder`, which are the runtime's bookkeeping (the counters are
-   compared through the stamp); and the ends (exit code, last stamp).
-   The first difference is the earlier of the first operation that
-   differs before `H`, the state at `H`, and a later operation. A run
-   that does not end (or reach `H`) in ten times the reference's time
-   and 10 s more diverges (`end`): a split that sends the guest into a
-   loop or a wait it never leaves breaks split invariance.
-8. **Narrow** a batch that diverges by bisection to one point (through
+   so far; at `H` and at `L`, the stamp and the checkpoint entry (memory
+   by page name, globals, `iso`, `wake`, `wake_after`, `status`,
+   `effects`, `providers`, `units`), without `turns`, `cursor`,
+   `breakpoints` and `remainder`, which are the runtime's bookkeeping
+   (the counters are compared through the stamp); and the ends (exit
+   code, last stamp). The first difference is the earliest of the first
+   operation that differs before `H`, the state at `H`, one before `L`,
+   the state at `L`, and a later operation. A run that does not end (or
+   reach `H`) in ten times the longer of the probe's and the reference's
+   time and 10 s more (at most the caller's timeout) diverges (`end`): a
+   split that sends the guest into a loop or a wait it never leaves
+   breaks split invariance. A guest that is merely slow under small
+   turns needs a longer timeout.
+8. **Narrow** a run that diverges by bisection to one point (through
    steps, to the target of the step that diverges, so a divergence the
    batch's first point alone causes is named at its second; through
-   limits, at the point itself), and a quantum run that diverges to the
-   one of its boundaries that diverges split alone. Report it: its unit
-   and count, the index of the first differing operation (turn lines not
-   counted) or the checkpoint field (`memory page 2`, `global calls`,
-   `iso.clock`), and both sides.
+   limits, at the point itself), or to the smallest sub-batch that
+   diverged when no single point does, and a quantum run that diverges
+   to the one of its boundaries that diverges split alone. Report it:
+   its unit and count (or the sub-batch), the index of the first
+   differing operation (turn lines not counted) or the checkpoint field
+   (`memory page 2`, `global calls`, `iso.clock`), and both sides.
 
-Every count is a point the runtime may split at, so a guest that passes
-at every work count in every unit, by both ways and under the quanta,
-makes each operation fall on the same side of every split there as in
-one longer turn.
+A guest that passes makes each operation fall on the same side of every
+split the check made as in one longer turn. What it does not cover:
+counts where the guest does no work are split only near a few work
+counts, past `H` and at the sample; split turns have the lengths the
+batches, pairs, singles and quanta give, not every length; and a
+change the guest makes after `L` (in its last count) is compared by its
+operations and end only.
 
 **Cost.** Every run starts afresh and runs the guest from its start to
-`H` (and on to its end by default), and takes one capture there, which
-hashes every non-zero page of memory and holds a copy of it in that
-run's archive until the run ends: for a 1 GiB memory, about 1 GiB of
-SHA-256 and up to 1 GiB more memory per run, at peak twice the guest's.
-The comparison holds no memory bytes, only page names. A check takes 2
-+ |quanta| + units × ways × ⌈points / batch⌉ + units × singles runs,
-and about 2·log2(batch) more to narrow a divergence: with the defaults,
-256 work counts in one unit take 19 runs.
+`H` (and on to its end by default), and takes a capture at each hold,
+which hashes every non-zero page of memory and holds a copy of it in
+that run's archive until the run ends: for a 1 GiB memory, about 1 GiB
+of SHA-256 per capture and up to 1 GiB more memory per run, at peak
+twice the guest's. The comparison holds no memory bytes, only page
+names. A check takes 2 + |quanta| + units × (ways × (⌈points / 62⌉ +
+1) + pairs + singles) runs, and about 2·log2(62) more to narrow a
+divergence: with the defaults (6 pairs, 4 singles), 256 work counts in
+one unit (about 346 points with the near counts, the sample and the
+counts past `H`) take 29 runs.
 
 The check's own tests pass the reference fixtures through limits, steps
-and quanta, and catch, each named at its point: a guest that redoes the
-work at the count it stands at when a turn begins, through limits and
-through steps; one that does so only on its own quantum's grid (caught
-by a quantum run); one that counts its turns in a global, and one that
-does so only late in its run (caught by the checkpoint at `H`); and one
-that hangs in a continuation.
+and quanta, and catch, each named at its point or smallest sub-batch: a
+guest that redoes the work at the count it stands at when a turn
+begins, through limits and through steps; one that does so only on its
+own quantum's grid (caught by a quantum run); one that counts its turns
+in a global, one that does so only late in its run (caught at `H`), and
+one that does so only past `H` (caught at `L`); one that misbehaves on a
+turn shorter than a work period (caught by a close pair), at a turn
+starting between work counts (caught near one), or on a turn exactly
+one work period long (caught by the dense batch); and one that hangs in
+a continuation.
 
 ## Open Questions
 

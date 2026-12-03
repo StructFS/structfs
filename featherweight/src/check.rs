@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
-use featherweight_conformance::split::{DEFAULT_MAX_WORK, DEFAULT_SINGLES, MAX_BATCH};
+use featherweight_conformance::split::{
+    DEFAULT_MAX_WORK, DEFAULT_NEAR, DEFAULT_PAIRS, DEFAULT_SAMPLE, DEFAULT_SINGLES, MAX_BATCH,
+};
 use featherweight_conformance::{Point, SplitCheck, Via};
 use featherweight_runtime::{CoreWasmEngine, ScriptedStdio};
 
@@ -16,13 +18,17 @@ pub(crate) enum Check {
     /// split check*): run it seeded (--seed, default 0) through a
     /// management store, recording: a reference run whose turns end only
     /// where the guest's own returns end them, held and checkpointed at a
-    /// horizon; runs under host quanta (its own and others); and runs with
-    /// its turns split below the horizon at every count where it does work
-    /// (each operation's stamp, in each declared unit), a seeded sample and
-    /// --point, through breakpoints (limits, as a seek or `until` splits a
-    /// turn) and through steps, in interleaved batches, and a few points
-    /// alone. Each run's operations, stamps, checkpoint (memory, globals,
-    /// `/iso` state, counters) and end are compared with the reference's.
+    /// horizon and, by default, one count before its end; runs under host
+    /// quanta (its own and others); and runs with its turns split before
+    /// the last hold at every count where it does work (each operation's
+    /// stamp, in each declared unit), near a few of them, at a seeded
+    /// sample, past the horizon and at --point, through breakpoints
+    /// (limits, as a seek or `until` splits a turn) and through steps, in
+    /// interleaved batches and one dense batch of consecutive work counts,
+    /// plus close pairs and a few points alone. Each run's operations,
+    /// stamps, checkpoints (memory, globals, `/iso` state, counters) and
+    /// end are compared with the reference's. Counts with no work are
+    /// split only near work counts and at the sample.
     /// Exits 0 when every run matches, 1 naming the first that does not
     /// (its unit and count, the operation and what differed; a run that
     /// does not finish in time is one), 2 when the check cannot run. Of
@@ -57,9 +63,18 @@ pub(crate) struct SplitArgs {
     /// spaced when there are more (0: none).
     #[arg(long, value_name = "N", default_value_t = DEFAULT_MAX_WORK)]
     max_work: usize,
-    /// Also N counts per unit drawn at random below the horizon.
-    #[arg(long, value_name = "N", default_value_t = 0)]
+    /// Also N counts per unit drawn at random below the horizon: with
+    /// --near, the only check of counts where the guest does no work.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_SAMPLE)]
     sample: usize,
+    /// Around N seeded work counts per unit, also split the counts just
+    /// before and after, and halfway to the next.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_NEAR)]
+    near: usize,
+    /// Also split N close pairs of stops per unit, each pair alone: a
+    /// work count, and a count 1, 2 or a random distance on.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_PAIRS)]
+    pairs: usize,
     /// The sample's seed.
     #[arg(long, value_name = "N", default_value_t = 0)]
     sample_seed: u64,
@@ -79,7 +94,7 @@ pub(crate) struct SplitArgs {
     /// and one making about seven turns before the horizon); 0 runs none.
     #[arg(long, value_name = "N")]
     quantum: Vec<u64>,
-    /// Points per run (at most 63, the default): one run of that many
+    /// Points per run (at most 62, the default): one run of that many
     /// splits, not that many independent checks; a diverging batch is
     /// bisected.
     #[arg(long, value_name = "N", default_value_t = MAX_BATCH)]
@@ -217,6 +232,8 @@ fn split_check(
         .work(args.max_work)
         .sample(args.sample, args.sample_seed)
         .singles(args.singles)
+        .pairs(args.pairs)
+        .near(args.near)
         .batch(args.batch)
         .timeout(Duration::from_secs(args.timeout))
         .via(match args.via {

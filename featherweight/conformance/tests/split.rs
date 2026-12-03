@@ -17,6 +17,7 @@
 //! the tests run from this crate's package alone;
 //! `the_fixtures_are_the_runtimes` keeps them current in a checkout.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -125,10 +126,11 @@ fn the_fixtures_are_the_runtimes() {
     }
 }
 
-/// The counter splits at every drain and draw count below the horizon
-/// (the last count it works at), through limits and through steps, and
-/// under its own quantum and others, and every run matches: operations,
-/// the checkpoint at the horizon, and the end.
+/// The counter splits at every drain and draw count before its end, near
+/// them, at a sample, past the horizon and in close pairs, through limits
+/// and through steps, and under its own quantum and others, and every run
+/// matches: operations, the checkpoints at the horizon and one count
+/// before the end, and the end.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_counter_is_split_invariant() {
     let dir = tempfile::tempdir().unwrap();
@@ -147,9 +149,14 @@ async fn the_counter_is_split_invariant() {
     assert!(report.held_at_horizon, "{report}");
     assert_eq!(report.quantum, Some(1000));
     assert_eq!(report.quanta, [843, 999, 1000]);
-    // Every drain count below it, split both ways.
-    let points: Vec<u64> = report.points.iter().map(|p| p.at).collect();
-    assert_eq!(points, (1..59).map(|n| n * 100).collect::<Vec<_>>());
+    // Every drain count before the late hold (5999), split both ways,
+    // and the counts past the horizon.
+    let points: BTreeSet<u64> = report.points.iter().map(|p| p.at).collect();
+    for at in (1..60).map(|n| n * 100).chain([5901, 5949]) {
+        assert!(points.contains(&at), "{at} not split: {report}");
+    }
+    // Between them: the near counts and the sample.
+    assert!(points.len() > 100, "{report}");
     assert!(report.skipped.is_empty(), "{report}");
 }
 
@@ -341,5 +348,113 @@ async fn a_split_that_hangs_diverges() {
     let divergence = report.divergence.clone().expect("the hang diverged");
     assert_eq!(divergence.what, "end", "{divergence}");
     assert_eq!(divergence.point, Some(Point::primary(150)));
-    assert!(report.to_string().contains("did not finish"), "{report}");
+    let text = report.to_string();
+    assert!(text.contains("did not finish"), "{text}");
+    assert!(text.contains("--timeout"), "{text}");
+}
+
+/// A counter that drains again at the start of a turn when `when` (a wat
+/// condition on `$budget` and `$ticks`) holds.
+fn drains_when(when: &str) -> String {
+    counter_with(
+        END,
+        &format!("    (if {when}\n      (then (call $drain)))\n{END}"),
+    )
+}
+
+/// The review's probe p5: counting its turns only past tick 5900, the
+/// default horizon, in the stretch before its end. A split there is
+/// compared at the hold one count before the end, with the defaults.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_changing_state_past_the_horizon_is_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = artifact(dir.path(), "p5", &turn_counting_counter(5901));
+    let report = SplitCheck::new(wasm)
+        .args(["6000"])
+        .seed(7)
+        .run()
+        .await
+        .unwrap();
+    let divergence = report.divergence.clone().expect("a run diverged");
+    assert_eq!(
+        divergence.what, "global calls (before the end)",
+        "{divergence}"
+    );
+    let point = divergence.point.clone().expect("named at a point");
+    assert!(point.at > 5900 && point.at < 5999, "{divergence}");
+}
+
+/// The review's probe p6: an extra drain when a turn's budget is in
+/// [2, 50), two stops close together. Caught with the defaults (the close
+/// pairs and near counts).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_misbehaving_on_a_short_turn_is_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = drains_when(
+        "(i32.and (i64.ge_u (local.get $budget) (i64.const 2))
+                 (i64.lt_u (local.get $budget) (i64.const 50)))",
+    );
+    let wasm = artifact(dir.path(), "p6", &probe);
+    let report = SplitCheck::new(wasm)
+        .args(["6000"])
+        .seed(7)
+        .run()
+        .await
+        .unwrap();
+    let divergence = report.divergence.clone().expect("a run diverged");
+    assert_eq!(divergence.what, "operation", "{divergence}");
+    // Narrowed to the few close stops that diverge together.
+    assert!(divergence.batch.len() <= 3, "{divergence}");
+}
+
+/// The review's probe p7: an extra drain at a turn starting halfway
+/// between two work counts, where the guest does no work. Caught with the
+/// defaults (the near counts, and the sample).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_misbehaving_between_work_counts_is_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe =
+        drains_when("(i64.eq (i64.rem_u (global.get $ticks) (i64.const 100)) (i64.const 50))");
+    let wasm = artifact(dir.path(), "p7", &probe);
+    let report = SplitCheck::new(wasm)
+        .args(["6000"])
+        .seed(7)
+        .run()
+        .await
+        .unwrap();
+    let divergence = report.divergence.clone().expect("a run diverged");
+    let point = divergence.point.clone().expect("named at a point");
+    assert_eq!(point.at % 100, 50, "{divergence}");
+}
+
+/// The review's probe p9: an extra drain on a turn of budget exactly 100
+/// (two adjacent work counts' stops) before tick 5000, at a length where
+/// the interleaved batches never split adjacent work counts together. The
+/// dense batch does, and the divergence is reported with the smallest
+/// sub-batch that diverged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_misbehaving_between_adjacent_splits_is_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let probe = drains_when(
+        "(i32.and (i64.eq (local.get $budget) (i64.const 100))
+          (i32.and (i64.gt_u (global.get $ticks) (i64.const 0))
+                   (i64.lt_u (global.get $ticks) (i64.const 5000))))",
+    );
+    let wasm = artifact(dir.path(), "p9", &probe);
+    for (near, sample) in [(8, 64), (0, 0)] {
+        let report = SplitCheck::new(&wasm)
+            .args(["12000"])
+            .seed(7)
+            .near(near)
+            .sample(sample, 0)
+            .run()
+            .await
+            .unwrap();
+        let divergence = report.divergence.clone().expect("a run diverged");
+        assert_eq!(divergence.what, "operation", "{divergence}");
+        assert!(
+            divergence.batch.len() <= 3,
+            "the smallest diverging batch: {divergence}"
+        );
+    }
 }

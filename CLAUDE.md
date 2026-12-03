@@ -321,11 +321,13 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `featherweight-conformance`'s `SplitCheck` (`fw check split`): runs
   spawned `start: "held"`; a reference under a huge host quantum
   (`RuntimeConfig::with_turn_quantum`) held and checkpointed at a
-  horizon (default: the last work count short of the end); quantum runs;
-  splits below the horizon at every work count per unit through
-  breakpoints and steps in interleaved batches, plus single-point runs;
-  compared by operations, stamps, checkpoints and ends, a diverging batch
-  bisected, a hung run a divergence. Only points actually split are
+  horizon (default: the last work count short of the end) and one count
+  before the end; quantum runs; splits before the last hold at every
+  work count per unit, near some, at a sample and past the horizon,
+  through breakpoints and steps in interleaved batches plus a dense one,
+  then close pairs and single points; compared by operations, stamps,
+  checkpoints and ends, a diverging run bisected to a point or the
+  smallest sub-batch, a hung run a divergence. Only points actually split are
   reported checked. The reference counters read `woke` only in
   non-continuation turns, so they pass every way
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus

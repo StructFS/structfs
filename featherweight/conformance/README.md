@@ -35,27 +35,34 @@ from its start (`start: "held"`) so breakpoints are in force from the first
 turn:
 
 - a **probe** run, straight with the guest's own quantum: its units, its
-  quantum, and the **horizon** (`until`, or by default the last count short
-  of its end at which it does work);
+  quantum, its end, and the **horizon** (`until`, or by default the last
+  count short of its end at which it does work);
 - a **reference** run under a host quantum so large that its turns end only
-  where the guest's own returns end them, held and checkpointed at the
-  horizon (and, by default, going on to its end);
+  where the guest's own returns end them (`RuntimeConfig::with_turn_quantum`),
+  held and checkpointed at the horizon and, by default, going on to its end
+  and held and checkpointed again one count before it (the late hold);
 - **quantum** runs under other host quanta (`quanta`; by default the
   guest's own, one less, and one making about seven turns before the
   horizon), each checking every boundary it makes;
-- **split** runs, splitting the guest's turns below the horizon at every
-  count where the reference does work (each operation's stamp, in each
-  declared unit, at most `work(n)` of them), a seeded `sample`, and
-  explicit points (`at`), in interleaved batches of up to 63 (one run of
-  that many splits each), both through breakpoints (limits, as a seek
-  splits a turn) and through management steps from point to point; and
-  `singles(n)` points split alone.
+- **split** runs, splitting the guest's turns before the last hold at
+  every count where the reference does work (each operation's stamp, in
+  each declared unit, at most `work(n)` of them), just before and after
+  and halfway past `near(n)` of them (8), a seeded `sample` (64), the
+  count after the horizon and halfway to the late hold, and explicit
+  points (`at`): in interleaved batches of up to 62 (one run of that
+  many splits each) plus one dense batch of consecutive work counts, both
+  through breakpoints (limits, as a seek splits a turn) and through
+  management steps from point to point; then `pairs(n)` close pairs (6),
+  a work count and one 1, 2 or a random distance on, each alone; and
+  `singles(n)` points (4) each alone.
 
 Each run is compared with the reference: operations and stamps (turn lines
-aside), the checkpoint at the horizon (memory by page hash, globals,
-`/iso` state, counters), and the end. A run that does not finish in time
-diverges. A batch that diverges is bisected, and the `Divergence` names
-the unit and count, the operation index and what differed:
+aside), the checkpoints at the horizon and the late hold (memory by page
+hash, globals, `/iso` state, counters), and the end. A run that does not
+finish in ten times the longer of the probe's and the reference's time
+(plus 10 s, at most `timeout`) diverges. A run that diverges is bisected,
+and the `Divergence` names the unit and count (or the smallest sub-batch
+that diverged), the operation index and what differed:
 
 ```text
 split check (stopped at its first divergence): 0 point(s) split (0 in ticks), quanta [843, 999, 1000], horizon 5900 (held and checkpointed there), 8 run(s)
@@ -67,15 +74,23 @@ quantum 1000: its boundary at 1000 (split alone) diverged at operation 15 (opera
 Only points actually split (a breakpoint hit, or a step landed on them)
 count as checked; the rest are listed in `Report::skipped` with why.
 
+**What is not covered.** Counts where the guest does no work are split
+only near a few work counts, past the horizon and at the sample (raise
+`--sample` and `--near` to cover more); split turns have the lengths the
+batches, pairs, singles and quanta give, not every length; and state the
+guest changes in its last count, after the late hold, is compared by its
+operations and end only.
+
 **Cost.** Every run starts afresh, re-runs the guest from its start to the
-horizon (and to its end by default), and takes one full capture there: it
-hashes every non-zero page and holds a copy in that run's in-memory
-archive until the run ends. For a guest with a 1 GiB memory that is about
-1 GiB of SHA-256 and up to 1 GiB more memory per run, at peak twice the
-guest's memory; the comparison itself holds only page names. A check
-takes 2 + |quanta| + units × ways × ⌈points / 63⌉ + units × singles runs
-(19 for 256 work counts in one unit with the defaults), and about 12 more
-to narrow a divergence.
+horizon (and to its end by default), and takes a full capture at each
+hold: it hashes every non-zero page and holds a copy in that run's
+in-memory archive until the run ends. For a guest with a 1 GiB memory that
+is about 1 GiB of SHA-256 per capture and up to 1 GiB more memory per run,
+at peak twice the guest's memory; the comparison itself holds only page
+names. A check takes 2 + |quanta| + units × (ways × (⌈points / 62⌉ + 1) +
+pairs + singles) runs (29 for 256 work counts in one unit with the
+defaults, about 346 points with the near, sample and past-horizon
+counts), and about 12 more to narrow a divergence.
 
 Scripted input (`console`), host stores for the definition's imports
 (`imports`, made fresh per run) and runtime configuration (`configure`)

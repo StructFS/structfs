@@ -180,11 +180,14 @@ which no transcript or session log holds.
 invariance (spec 16, *The split check*; `featherweight-conformance`): it
 runs the guest seeded (`--seed`, default 0): a reference whose turns end
 only where the guest's own returns end them, runs under host quanta
-(`--quantum`), and runs with its turns split below the horizon at every
-count where it does work in each declared unit (`--max-work`, `--sample`,
-`--point [UNIT=]N`, `--unit`, `--singles`), through breakpoints and
-through steps (`--via`), and compares operations, stamps, checkpoints and
-ends. `--arg` passes arguments, `--input FILE` or `--open-input` gives it
+(`--quantum`), and runs with its turns split before its last hold at
+every count where it does work in each declared unit, near some of them,
+at a sample and past the horizon (`--max-work`, `--near`, `--sample`,
+`--point [UNIT=]N`, `--unit`), through breakpoints and through steps
+(`--via`), plus close pairs and single points (`--pairs`, `--singles`),
+and compares operations, stamps, checkpoints (at the horizon and one
+count before the end) and ends. Counts where the guest does no work are
+split only near work counts and at the sample. `--arg` passes arguments, `--input FILE` or `--open-input` gives it
 a console, `--until [UNIT=]N` stops every run there (a guest that never
 finishes needs it), and an assembly definition with `--block NAME` checks
 one Block of an assembly. It exits 0 when every run matches, 1 naming the

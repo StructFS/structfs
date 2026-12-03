@@ -160,7 +160,9 @@ A core module may export `turn(budget: i64) -> i32` beside or instead of
 its manifest must then declare `turn.unit` (and a manifest that declares
 `turn` must belong to a module that exports it — either mismatch is
 `invalid_argument` at preparation). The runtime calls `turn` in a loop,
-each budget the manifest's `turn.quantum` (default 1,000,000): `0`
+each budget the manifest's `turn.quantum` (default 1,000,000), or the
+host's when `RuntimeConfig::with_turn_quantum` (`Metering::turn_quantum`)
+sets one for every Block (spec 16 lets the host choose each budget): `0`
 continues, `1` waits on the wake set the block wrote to `iso/turn/wake`
 (watches, a deadline, and always its mailbox and a shutdown request; a
 deadline already past answers at once, under `Live` as under `Seeded`, so

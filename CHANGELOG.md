@@ -15,19 +15,23 @@ marks changes that need caller edits or change observable behaviour.
   resolved). `SplitCheck` runs a turn-driven guest seeded through a
   management store: a reference run under a huge host quantum, held and
   checkpointed at a horizon (by default the last count short of its end
-  at which it works); runs under other host quanta (its own, one less,
-  and a small one); and runs split below the horizon at every count
-  where it does work in each declared unit (bounded, plus a seeded
-  sample and explicit points), through breakpoints and through steps,
-  in interleaved batches of up to 63, plus a few points split alone.
-  Each is compared with the reference by operations and stamps (turn
-  lines aside), the checkpoint at the horizon (memory by page name,
-  globals, `/iso`, counters) and the end; a run that does not finish in
-  time diverges; a diverging batch is bisected and the `Divergence`
-  names the unit and count, the operation and what differed. Only points
-  actually split count as checked; the rest are reported skipped. Every
-  run re-runs the guest and takes one full capture (for 1 GiB, about
-  1 GiB hashed and up to 1 GiB more held per run). `fw check split
+  at which it works) and one count before its end; runs under other host
+  quanta (its own, one less, and a small one); and runs split before the
+  last hold at every count where it does work in each declared unit
+  (bounded), near a few of them, at a seeded sample (64 by default),
+  past the horizon and at explicit points, through breakpoints and
+  through steps, in interleaved batches of up to 62 and one dense batch
+  of consecutive work counts, plus close pairs of stops and a few points
+  split alone. Each is compared with the reference by operations and
+  stamps (turn lines aside), the checkpoints at both holds (memory by
+  page name, globals, `/iso`, counters) and the end; a run that does not
+  finish in ten times the longer of the straight and reference runs'
+  time diverges; a diverging run is bisected and the `Divergence` names
+  the unit and count (or the smallest sub-batch), the operation and what
+  differed. Only points actually split count as checked; the rest are
+  reported skipped; what is not covered is documented. Every run re-runs
+  the guest and takes a full capture at each hold (for 1 GiB, about
+  1 GiB hashed per capture and up to 1 GiB more held per run). `fw check split
   ARTIFACT` runs it (exit 0, 1 with the divergence, 2 when it cannot
   run).
 

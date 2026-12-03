@@ -1,4 +1,4 @@
-//! Guest metering: the per-run fuel cap.
+//! Guest metering: the per-run fuel cap, and the host's turn quantum.
 //!
 //! Store operations are governed by deadlines and cancellation; guest
 //! *code* between host calls is governed by two engine mechanisms:
@@ -17,9 +17,12 @@
 //!   after `n` units of Wasmtime fuel.
 //!
 //! Both the core-wasm binding and the component adapter honour the same
-//! `Metering` value.
+//! `Metering` value's fuel. Its turn quantum ([`Metering::turn_quantum`],
+//! the budget of a turn-driven Block's ordinary turn) applies to the
+//! core-wasm binding only: the component adapter drives no turns.
 
-/// Per-run metering for wasm guests (both bindings).
+/// Per-run metering for wasm guests: fuel for both bindings, the turn
+/// quantum for the core-wasm binding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Metering {
