@@ -152,6 +152,15 @@ impl CaptureJob {
         result
     }
 
+    /// A base's capture that failed: its references go, and the pages it
+    /// stored that nothing else names with them.
+    fn abandon(&self) {
+        let guard = self.guard.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(guard) = guard {
+            guard.abandon();
+        }
+    }
+
     /// Whether it committed: `None` until it ended (and for one that
     /// failed before its commit).
     fn committed(&self) -> bool {
@@ -359,41 +368,63 @@ impl RollbackBase {
         host: BTreeSet<u32>,
         archive: &Arc<Archive>,
     ) -> Result<Self, Error> {
-        let job = CaptureJob::for_base(archive);
         // A capture staged and not yet known to have committed stays
         // staged: the base commits nothing, and must not settle it (which
         // would forget its image while its commit is still on the way).
         let staged = tracker.staged.take();
-        let (taken, image) = match tracker.previous.take() {
-            // Incremental against the previous base: what `written_pages`
-            // and the replies reported since it (the call that took it
-            // reset the guest's tracking, and observations since were
-            // rolled back to it). The dirty union since the last capture
-            // keeps them too.
-            Some(previous) => {
-                tracker.dirty.extend(hint.iter().flatten().copied());
-                tracker.dirty.extend(host.iter().copied());
-                let mut since = Tracker {
-                    last: Some(previous.image.clone()),
-                    ..Tracker::default()
-                };
-                let taken = capture_pages(data, &mut since, hint, host, &job);
-                // Dropped once the new base selected the pages it shares.
-                drop(previous);
-                (taken, since.staged.take().map(|(_, image)| image))
-            }
-            None => {
-                let taken = capture_pages(data, tracker, hint, host, &job);
-                (taken, tracker.staged.take().map(|(_, image)| image))
+        let mut previous = tracker.previous.take();
+        let taken = loop {
+            let job = CaptureJob::for_base(archive);
+            let (taken, image) = match &previous {
+                // Incremental against the previous base: what
+                // `written_pages` and the replies reported since it (the
+                // call that took it reset the guest's tracking, and
+                // observations since were rolled back to it). The dirty
+                // union since the last capture keeps them too.
+                Some(previous) => {
+                    tracker.dirty.extend(hint.iter().flatten().copied());
+                    tracker.dirty.extend(host.iter().copied());
+                    let mut since = Tracker {
+                        last: Some(previous.image.clone()),
+                        ..Tracker::default()
+                    };
+                    let taken = capture_pages(data, &mut since, hint.clone(), host.clone(), &job);
+                    (taken, since.staged.take().map(|(_, image)| image))
+                }
+                None => {
+                    let taken = capture_pages(data, tracker, hint.clone(), host.clone(), &job);
+                    (taken, tracker.staged.take().map(|(_, image)| image))
+                }
+            };
+            match taken {
+                // The previous base and the pages written since do not fit
+                // the archive's quota together: it goes, and the base is
+                // taken whole (a full hash, as without it).
+                Err(Error::ResourceLimit { .. }) if previous.is_some() => {
+                    job.abandon();
+                    previous = None;
+                }
+                Err(error) => {
+                    job.abandon();
+                    break Err(error);
+                }
+                Ok((_, counts)) => {
+                    // Dropped once the new base selected the pages it shares.
+                    drop(previous.take());
+                    break Ok((
+                        counts,
+                        Self {
+                            job,
+                            image: image.unwrap_or_default(),
+                        },
+                    ));
+                }
             }
         };
         tracker.staged = staged;
-        let (_, counts) = taken?;
+        let (counts, base) = taken?;
         tracker.base_pages_hashed += counts.hashed;
-        Ok(Self {
-            job,
-            image: image.unwrap_or_default(),
-        })
+        Ok(base)
     }
 
     /// Page `page`'s bytes in the base; `None` for a zero page.
@@ -489,6 +520,35 @@ impl Drop for RollbackBase {
         for name in self.image.pages.values() {
             self.job.archive().release_base_owned(Kind::Page, name);
         }
+    }
+}
+
+/// [`capture_pages`] for a Block that may hold rollback bases: when the
+/// capture does not fit the archive's quota beside them, they go (the
+/// capture is newer than both, which drops them anyway) and it is taken
+/// again, with what the first attempt reported kept in the dirty union.
+pub(crate) fn capture_beside_bases(
+    data: &[u8],
+    tracker: &mut Tracker,
+    hint: Option<BTreeSet<u32>>,
+    host_written: BTreeSet<u32>,
+    job: &Arc<CaptureJob>,
+) -> Result<(Value, PageCounts), Error> {
+    let hinted = hint.is_some();
+    match capture_pages(data, tracker, hint, host_written, job) {
+        Err(Error::ResourceLimit { .. })
+            if tracker.base.is_some() || tracker.previous.is_some() =>
+        {
+            tracker.drop_bases();
+            capture_pages(
+                data,
+                tracker,
+                hinted.then(BTreeSet::new),
+                BTreeSet::new(),
+                job,
+            )
+        }
+        taken => taken,
     }
 }
 
@@ -1406,6 +1466,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(counts.hashed, 1, "the committed capture was forgotten");
+    }
+
+    /// Review round 1, finding 2: the kept base never makes a later base
+    /// or capture fail on the archive's quota. With room for twelve pages,
+    /// an eight-page memory rewritten whole after its first base fits
+    /// beside it only as a whole: the next base drops the previous and is
+    /// taken again in full (what the failed attempt stored goes with it),
+    /// and so does a capture beside a kept base.
+    #[test]
+    fn a_kept_base_gives_way_to_the_quota() {
+        let size = 8;
+        let pages = |byte: u8| memory(&(0..size).map(|p| (p, byte)).collect::<Vec<_>>(), size);
+        let all = || Some((0..size).collect::<BTreeSet<u32>>());
+        let quota = |archive: &Arc<Archive>| {
+            archive.set_limits(|limits| limits.quota = 12 * PAGE_SIZE as u64);
+        };
+
+        // A base after a base.
+        let archive = Archive::new();
+        quota(&archive);
+        let mut tracker = Tracker::default();
+        let base =
+            RollbackBase::take(&pages(1), &mut tracker, all(), BTreeSet::new(), &archive).unwrap();
+        tracker.base = Some(base);
+        tracker.retire_base();
+        let base = RollbackBase::take(&pages(2), &mut tracker, all(), BTreeSet::new(), &archive)
+            .expect("taken whole once the previous base went");
+        assert_eq!(archive.names(Kind::Page).len(), size as usize);
+        assert_eq!(tracker.base_pages_hashed, 2 * u64::from(size));
+        drop(base);
+        assert!(archive.names(Kind::Page).is_empty());
+
+        // A capture beside a kept base.
+        let archive = Archive::new();
+        quota(&archive);
+        let mut tracker = Tracker::default();
+        let base =
+            RollbackBase::take(&pages(1), &mut tracker, all(), BTreeSet::new(), &archive).unwrap();
+        tracker.base = Some(base);
+        tracker.retire_base();
+        let job = CaptureJob::new(&archive);
+        let (value, _) =
+            capture_beside_bases(&pages(3), &mut tracker, all(), BTreeSet::new(), &job)
+                .expect("the capture fits once the base went");
+        assert_eq!(page_count(&value), size as usize);
+        assert!(tracker.previous.is_none());
+        // Without the retry, it does not fit.
+        let archive = Archive::new();
+        quota(&archive);
+        let mut tracker = Tracker::default();
+        let base =
+            RollbackBase::take(&pages(1), &mut tracker, all(), BTreeSet::new(), &archive).unwrap();
+        tracker.base = Some(base);
+        tracker.retire_base();
+        let job = CaptureJob::new(&archive);
+        assert!(matches!(
+            capture_pages(&pages(3), &mut tracker, all(), BTreeSet::new(), &job),
+            Err(Error::ResourceLimit { .. })
+        ));
     }
 
     #[test]

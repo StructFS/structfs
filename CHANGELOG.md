@@ -1277,10 +1277,13 @@ marks changes that need caller edits or change observable behaviour.
   (`observation_cost_never_captured`, release): 2.2–5.1 s per observation
   before, 2.8 s for the first and 20–24 ms for each later one after. A
   new driver counter, `observation_base_pages_hashed`, counts the pages
-  the bases hashed.
+  the bases hashed. The kept base holds up to a whole image in the page
+  store, against its quota, while the Block runs; when the next base or a
+  capture does not fit the quota beside it, it is dropped and the base or
+  capture taken again (a failed base's pages go with it).
 - featherweight-runtime, featherweight-browser-host: a failed Block was
-  invisible through the management store: its `blocks/<b>/turn` read `status: "finished"`, with
-  no reason, and its instance `{state: "failed", code: 1}`; the message
+  invisible through the management store: its `blocks/<b>/turn` read
+  `status: "finished"`, with no reason, and its instance `{state: "failed", code: 1}`; the message
   was reachable only from Rust (`BlockView::last_error`). Its `turn` now
   reads `status: "failed"` with `error: {kind, message}` (the store
   error's label, else `other`), and the instance's handle the same

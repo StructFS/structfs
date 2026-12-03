@@ -711,6 +711,28 @@ impl Provisional {
             base: true,
         }
     }
+
+    /// Give these references up, and with a rollback base's, delete every
+    /// base-owned item among them that nothing names now: what a base that
+    /// failed half way stored goes with it.
+    pub(crate) fn abandon(mut self) {
+        let items = std::mem::take(&mut self.items);
+        let (archive, base) = (self.archive.clone(), self.base);
+        {
+            let mut state = archive.lock();
+            for (kind, name) in &items {
+                if let Some(item) = state.items(*kind).get_mut(name) {
+                    item.provisional = item.provisional.saturating_sub(1);
+                }
+            }
+        }
+        drop(self);
+        if base {
+            for (kind, name) in items {
+                archive.release_base_owned(kind, &name);
+            }
+        }
+    }
 }
 
 impl Drop for Provisional {

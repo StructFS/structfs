@@ -1704,8 +1704,14 @@ impl CoreWasmBlock {
             .host_written
             .replace(Default::default())
             .unwrap_or_default();
-        let pages =
-            crate::checkpoint::capture_pages(memory.data(&*store), tracker, hint, host, &order.job);
+        // Beside the bases when the quota allows, without them otherwise.
+        let pages = crate::checkpoint::capture_beside_bases(
+            memory.data(&*store),
+            tracker,
+            hint,
+            host,
+            &order.job,
+        );
         // The capture called into the guest (`written_pages` rewrote its
         // tracking): an observation's base no longer describes it, nor does
         // a previous one. Dropped after the capture selected its pages, so

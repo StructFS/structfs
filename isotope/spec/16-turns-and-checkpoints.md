@@ -2824,7 +2824,13 @@ For each observation on a held instance, the runtime:
    incremental against it (the pages `written_pages` and the replies
    reported since it), so the full capture is paid once, not at every
    pause; it stays until the next base is taken, or a capture (newer
-   still) drops it, so at most one base's pages outlive their boundary. A
+   still) drops it, so at most one base's pages outlive their boundary.
+   That is retained memory: up to a whole image (for an instance never
+   captured) held in the page store, and charged to its quota, while the
+   Block runs on, and the next base or capture stores the pages written
+   since beside it. It never makes either fail: when they do not fit the
+   quota beside the kept base, it goes first (the next base is then a
+   full capture again). A
    module without `written_pages` gets a full capture each time, as its
    captures do. **A fork's base** is the checkpoint it was restored from,
    with an empty dirty union. The guest's tracking agrees, because the capture's
