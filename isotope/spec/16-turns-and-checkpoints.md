@@ -740,7 +740,9 @@ Checkpoints, steps, observation on a paused instance, and the management
   start. A Block never started (a lazy one nothing has called) or
   finished replays nothing and does not count; one started later, during
   a hold, replays its prefix and then waits at its gate. A seek's target
-  stops counting once it lands.
+  (or a restore's `until`) stops counting once it lands — no later than
+  its landing becomes readable: whoever reads the landing's stamp in its
+  `turn` may pause or capture the instance at once, in any unit.
 - **Holds end with the instance's shutdown**, for good: `paused` reads
   `false`, no stop hold is taken after it, and `paused true` and `step`
   are `conflict`. Ending a hold this way **releases nothing into a
