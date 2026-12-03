@@ -518,15 +518,23 @@ impl DetachedWriter for ManagementStore {
 /// A [`ManagementStore`] as a synchronous
 /// [`Reader`](structfs_core_store::Reader)/[`Writer`](structfs_core_store::Writer)
 /// ([`ManagementStore::blocking`]): each operation runs to completion on
-/// the runtime's own Tokio runtime (the `Handle` its `RuntimeConfig` was
-/// given), blocking the calling thread — the embedding for a host that
-/// spawns, steps, checkpoints and observes from plain synchronous code.
+/// the runtime's own Tokio runtime, blocking the calling thread — the
+/// embedding for a host that spawns, steps, checkpoints and observes from
+/// plain synchronous code. With a runtime built from
+/// [`RuntimeConfig::standalone`](crate::RuntimeConfig::standalone) the host
+/// never touches Tokio at all.
 ///
-/// The calling thread must not be one of a Tokio runtime's: an operation
-/// from inside one is `conflict` (blocking there would stall the executor
-/// the operation needs). Blocks run on the runtime's workers whether or not
-/// an operation is in progress, so it must have its own (a multi-thread
-/// runtime); a current-thread runtime only runs while someone drives it.
+/// - The calling thread must not be one of a Tokio runtime's: an operation
+///   from inside one is `conflict` (blocking there would stall the
+///   executor the operation needs; use the detached operations there).
+/// - The runtime's executor must be multi-thread: over a current-thread one
+///   every operation is `invalid_argument`. Blocks run whether or not an
+///   operation is in progress, and `Handle::block_on` never drives a
+///   current-thread runtime's timers, so its Blocks' `iso/time/after`,
+///   deadlines and timeouts would never fire.
+/// - Once the executor has shut down (a standalone runtime dropped, or the
+///   embedder's own executor shut down), every operation is `cancelled`.
+///
 /// Clones share one store.
 #[derive(Clone)]
 pub struct BlockingManagement(ManagementStore);
@@ -538,14 +546,39 @@ impl BlockingManagement {
     }
 
     fn block_on<T>(&self, operation: DetachedFuture<T>) -> Result<T, Error> {
+        let handle = &self.0.handle;
         if tokio::runtime::Handle::try_current().is_ok() {
             return Err(Error::conflict(
                 "a blocking management operation from inside a Tokio runtime \
-                 (use the ManagementStore's detached operations there)",
+                 (use the ManagementStore's detached operations there, or call \
+                 from a plain thread)",
             ));
         }
-        self.0.handle.block_on(operation)
+        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread {
+            return Err(Error::invalid_argument(
+                "blocking management needs a multi-thread Tokio runtime: a \
+                 current-thread one fires no timers while only Handle::block_on \
+                 drives it (RuntimeConfig::standalone builds one)",
+            ));
+        }
+        // Without an executor an operation could only fail some other,
+        // untyped way: asked before it starts, and again if it fails (the
+        // executor may have shut down meanwhile).
+        let gone = || Error::cancelled("the runtime's executor has shut down");
+        if executor_gone(handle) {
+            return Err(gone());
+        }
+        handle
+            .block_on(operation)
+            .map_err(|error| if executor_gone(handle) { gone() } else { error })
     }
+}
+
+/// Whether `handle`'s executor has shut down: a task spawned on one is
+/// cancelled at once.
+fn executor_gone(handle: &tokio::runtime::Handle) -> bool {
+    let probe = handle.clone();
+    handle.block_on(async move { probe.spawn(async {}).await.is_err() })
 }
 
 impl structfs_core_store::Reader for BlockingManagement {
@@ -1350,6 +1383,118 @@ mod tests {
         mgmt.write(&handle, Record::parsed(Value::Null)).unwrap();
         drop((mgmt, runtime));
         executor.shutdown_timeout(std::time::Duration::from_secs(5));
+    }
+
+    /// A run-driven Block that parks on `iso/time/after/50`, then writes
+    /// `services/out/done`.
+    const TIMER: &str = r#"(module
+      (import "structfs" "read" (func $read (param i32 i32 i32) (result i32)))
+      (import "structfs" "write" (func $write (param i32 i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 1024) "iso/time/after/50")
+      (data (i32.const 1100) "services/out/done")
+      (data (i32.const 1200) "1")
+      (data (i32.const 1400) "{}")
+      (func (export "block_alloc") (param i32) (result i32) (i32.const 4096))
+      (func (export "manifest") (param $ret i32) (result i32)
+        (i32.store (local.get $ret) (i32.const 1400))
+        (i32.store (i32.add (local.get $ret) (i32.const 4)) (i32.const 2))
+        (i32.const 0))
+      (func (export "run") (result i32)
+        (drop (call $read (i32.const 1024) (i32.const 17) (i32.const 1300)))
+        (drop (call $write (i32.const 1100) (i32.const 17) (i32.const 1200) (i32.const 1)
+          (i32.const 1300)))
+        (i32.const 0)))"#;
+
+    /// `TIMER` spawned through `runtime`'s blocking facade, its `out`
+    /// import a memory store: the facade and the store.
+    fn spawn_timer(
+        runtime: &crate::Runtime,
+        dir: &std::path::Path,
+    ) -> (
+        Result<Path, Error>,
+        BlockingManagement,
+        structfs_core_store::Shared<structfs_core_store::MemoryStore>,
+    ) {
+        use structfs_core_store::Writer as _;
+        std::fs::write(dir.join("t.wasm"), wat::parse_str(TIMER).unwrap()).unwrap();
+        let out = structfs_core_store::Shared::new(structfs_core_store::MemoryStore::new());
+        let mut mgmt = runtime
+            .management_store(dir)
+            .with_imports(HashMap::from([(
+                "out".to_string(),
+                crate::host_store(out.clone()),
+            )]))
+            .blocking();
+        let def = structfs_serde_store::json_to_value(serde_json::json!({
+            "assembly": "timer", "blocks": {"t": "t.wasm"}, "public": "t",
+            "imports": {"out": "a sink"}, "wiring": ["t:/services/out -> $out"]
+        }))
+        .unwrap();
+        let spawned = mgmt.write(&path!("instances"), Record::parsed(def));
+        (spawned, mgmt, out)
+    }
+
+    /// Review finding 1: over a current-thread executor a parked Block's
+    /// timer never fires while only `Handle::block_on` drives it, so the
+    /// facade refuses one (`invalid_argument`) rather than stall silently.
+    #[test]
+    fn the_blocking_facade_refuses_a_current_thread_executor() {
+        use structfs_core_store::Reader as _;
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::Runtime::new(crate::RuntimeConfig::new(executor.handle().clone()));
+        let (spawned, _mgmt, out) = spawn_timer(&runtime, dir.path());
+        let refused = spawned.unwrap_err();
+        assert!(
+            matches!(refused, Error::InvalidArgument { .. }),
+            "{refused}"
+        );
+        assert!(out.clone().read(&path!("done")).unwrap().is_none());
+    }
+
+    /// A standalone runtime owns its executor: a Block's timer fires with
+    /// no executor in the host's code, and once the runtime is dropped
+    /// (its executor shut down) the facade answers `cancelled` (review
+    /// findings 1, 2 and 4).
+    #[test]
+    fn a_standalone_runtime_fires_timers_and_ends_with_its_executor() {
+        use structfs_core_store::Reader as _;
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::Runtime::new(crate::RuntimeConfig::standalone().unwrap());
+        let (spawned, mut mgmt, out) = spawn_timer(&runtime, dir.path());
+        spawned.unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while out.clone().read(&path!("done")).unwrap().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the timer never fired"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(runtime);
+        let ended = mgmt.read(&path!("instances")).unwrap_err();
+        assert!(matches!(ended, Error::Cancelled { .. }), "{ended}");
+    }
+
+    /// An embedder's executor shut down under the facade: `cancelled`, not
+    /// a stringly `store` error (review finding 4).
+    #[test]
+    fn the_blocking_facade_answers_cancelled_after_the_executor_shut_down() {
+        let executor = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = crate::Runtime::new(crate::RuntimeConfig::new(executor.handle().clone()));
+        executor.shutdown_timeout(std::time::Duration::from_secs(5));
+        let (spawned, _mgmt, _out) = spawn_timer(&runtime, dir.path());
+        let ended = spawned.unwrap_err();
+        assert!(matches!(ended, Error::Cancelled { .. }), "{ended}");
     }
 
     /// Spec 16, *Turns Under Determinism*, 6: a step takes no draw — not to

@@ -1,6 +1,7 @@
 //! Calls, providers and scoped routing (the `runtime` feature).
 use crate::handles::CancelToken;
 use crate::{CallBudget, OwnerHandle, Registration, ResourceKind};
+use std::time::Instant;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -9,7 +10,6 @@ use std::{
     time::Duration,
 };
 use structfs_core_store::{DetachedFuture, Error, Path, Record};
-use tokio::time::Instant;
 use tracing::Instrument;
 
 /// A shared reservation. Work that outlives the caller must retain a clone.
@@ -76,7 +76,7 @@ impl Drop for CancelOnDrop {
 /// A future that resolves when `deadline` passes, or never if there is none.
 async fn expire_at(deadline: Option<Instant>) {
     match deadline {
-        Some(d) => tokio::time::sleep_until(d).await,
+        Some(d) => tokio::time::sleep_until(tokio::time::Instant::from_std(d)).await,
         None => std::future::pending().await,
     }
 }
@@ -87,6 +87,8 @@ async fn expire_at(deadline: Option<Instant>) {
 pub struct CallContext {
     pub request_id: u64,
     pub cancellation: CancelToken,
+    /// Absolute deadline, a `std::time::Instant` (Tokio's clock is used only
+    /// inside, to wait for it).
     pub deadline: Option<Instant>,
     lease: Lease,
     owner: Option<OwnerHandle>,

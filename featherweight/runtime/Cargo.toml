@@ -53,10 +53,11 @@ wasmtime = { workspace = true, default-features = false, features = [
 # a task (core wasm on Wasmtime's async fibers), host stores and native
 # blocks on its blocking pool, and `iso/time/after`, deadlines, timeouts
 # and the epoch ticker on its timer. `macros` (from the workspace) is for
-# `select!`. The embedder supplies the runtime's `Handle`; nothing here
-# needs `rt-multi-thread`, though a synchronous embedder wants one (see the
-# README).
-tokio = { workspace = true, features = ["sync", "rt", "time"] }
+# `select!`. The embedder supplies the runtime's `Handle`, or
+# `RuntimeConfig::standalone` builds a private multi-thread one the runtime
+# owns (`rt-multi-thread`, which adds no crates): a synchronous embedder
+# never touches Tokio (see the README).
+tokio = { workspace = true, features = ["sync", "rt", "rt-multi-thread", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Maintained fork of the archived serde_yaml (RUSTSEC-2024-0320), same API.

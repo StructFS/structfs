@@ -34,7 +34,7 @@ pub struct ExecutionPolicy {
     /// at it (never raised). `None` uses the engine's budget.
     pub memory_bytes: Option<usize>,
     /// Absolute deadline for admission and execution.
-    pub deadline: Option<tokio::time::Instant>,
+    pub deadline: Option<std::time::Instant>,
     /// What a denied memory growth does.
     pub growth_failure: GrowthFailure,
 }
@@ -53,7 +53,7 @@ impl ExecutionPolicy {
     }
 
     /// Bound admission and execution by an absolute deadline.
-    pub fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+    pub fn with_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.deadline = Some(deadline);
         self
     }
@@ -70,7 +70,7 @@ impl ExecutionPolicy {
         }
         if self
             .deadline
-            .is_some_and(|d| tokio::time::Instant::now() >= d)
+            .is_some_and(|d| std::time::Instant::now() >= d)
         {
             return Err(structfs_core_store::Error::deadline_exceeded(
                 "execution deadline exceeded",

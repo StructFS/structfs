@@ -2,8 +2,9 @@
 //! false`, driven from plain synchronous code. It loads a core-wasm guest,
 //! mounts one host store into the guest's namespace, steps the guest's
 //! turns and takes a checkpoint, all through the management store's paths
-//! (`ManagementStore::blocking`). No YAML, no host terminal, no async code:
-//! the host builds the executor the runtime runs on and never enters it.
+//! (`ManagementStore::blocking`). No YAML, no host terminal, no async code
+//! and no Tokio: the runtime owns its executor
+//! (`RuntimeConfig::standalone`) and shuts it down when dropped.
 
 /// A turn-driven guest (spec 16) in the core binding (spec 11). Each turn
 /// counts itself in the exported global `n` and writes the count (one
@@ -36,7 +37,7 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
     use std::time::{Duration, Instant};
     use structfs_core_store::{
-        path, MemoryStore, Path, Reader, Record, Reference, Shared, Value, Writer,
+        path, Error, MemoryStore, Path, Reader, Record, Reference, Shared, Value, Writer,
     };
 
     fn at(text: &str) -> Path {
@@ -66,20 +67,19 @@ mod tests {
     /// step two more, checkpoint it, and release it.
     #[test]
     fn a_lean_host_steps_and_checkpoints_a_block() {
-        let executor = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        let dir = std::env::temp_dir().join(format!("lean-host-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("guest.wasm"), wat::parse_str(GUEST).unwrap()).unwrap();
+        // Removed when the test ends, passing or not.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("guest.wasm"),
+            wat::parse_str(GUEST).unwrap(),
+        )
+        .unwrap();
 
         // The host store the guest writes to, and the host reads back.
         let out = Shared::new(MemoryStore::new());
-        let runtime = Runtime::new(RuntimeConfig::new(executor.handle().clone()));
+        let runtime = Runtime::new(RuntimeConfig::standalone().unwrap());
         let mut mgmt = runtime
-            .management_store(&dir)
+            .management_store(dir.path())
             .with_imports(HashMap::from([(
                 "out".to_string(),
                 host_store(out.clone()),
@@ -165,10 +165,11 @@ mod tests {
         };
         assert!(!pages.is_empty());
 
-        // Release the instance, then the runtime and its executor.
+        // Release the instance, then the runtime, which shuts its executor
+        // down: the store answers `cancelled` from then on.
         write(&mut mgmt, &instance.to_string(), Value::Null);
-        drop((mgmt, runtime));
-        executor.shutdown_timeout(Duration::from_secs(5));
-        let _ = std::fs::remove_dir_all(&dir);
+        drop(runtime);
+        let ended = mgmt.read(&at("instances")).unwrap_err();
+        assert!(matches!(ended, Error::Cancelled { .. }), "{ended}");
     }
 }

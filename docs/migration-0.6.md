@@ -174,7 +174,32 @@ to keep YAML assembly definitions (without it a definition that is not a
 JSON object is refused), `"terminal"` for the host terminal behind
 `iso/console/tty` (without it the host console is never a tty), and
 `"parallel-compilation"` for Wasmtime's parallel compilation. The runtime
-no longer depends on `chrono` or `uuid`; nothing it answers changed.
+no longer depends on `chrono` or `uuid`. Nothing it answers changed for any
+host clock between 1677 and 2262 (seeded and virtual clocks are unaffected
+everywhere); outside that range the live clock now saturates: a host clock
+set before 1677 reads `iso/time/now_unix_ns` as `i64::MIN` (chrono gave
+`i64::MAX`), and one past 2262 reads `iso/time/now` as
+`2262-04-11T23:47:16.854Z` (chrono rendered the true date).
+
+Deadlines in public signatures are `std::time::Instant`, not
+`tokio::time::Instant`:
+
+| 0.5.0 | 0.6.0 |
+| --- | --- |
+| `ExecutionPolicy::deadline: Option<tokio::time::Instant>`, `ExecutionPolicy::with_deadline(tokio::time::Instant)` | `std::time::Instant` |
+| `ExecutionScope::deadline() -> tokio::time::Instant` | `-> std::time::Instant` |
+| structfs-service `CallContext::deadline: Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
+| structfs-service `HandleCx::expires() -> Option<tokio::time::Instant>` | `Option<std::time::Instant>` |
+
+Pass `Instant::now() + timeout` from `std::time`, or convert a Tokio one
+with `.into_std()` (`tokio::time::Instant::from_std` the other way). The
+runtime and the service wait on Tokio's clock internally, so under a test
+that pauses Tokio's time a `std` deadline is still reached when the virtual
+clock passes it, but `ensure_active` checks compare against the real clock.
+
+A synchronous embedder no longer needs Tokio: `RuntimeConfig::standalone()`
+builds an executor the runtime owns, and `ManagementStore::blocking()`
+drives it from plain threads.
 
 Recordings made before this change replay unchanged: replay answers `iso/`
 operations from the transcript, so a recorded absent for an unserved path

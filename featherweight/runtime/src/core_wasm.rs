@@ -632,7 +632,9 @@ impl CoreWasmBlock {
         };
         let deadline = async {
             match policy.deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                Some(deadline) => {
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await
+                }
                 None => std::future::pending::<()>().await,
             }
         };

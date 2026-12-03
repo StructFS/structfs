@@ -210,6 +210,10 @@ impl RuntimeInner {
 /// native blocks use its blocking pool.
 pub struct Runtime {
     inner: Arc<RuntimeInner>,
+    /// A [standalone](RuntimeConfig::standalone) runtime's own executor.
+    /// Declared after `inner`, so the registry goes first and the executor
+    /// shuts down last.
+    _executor: Option<config::OwnedExecutor>,
 }
 
 impl Runtime {
@@ -217,6 +221,7 @@ impl Runtime {
     pub fn new(config: RuntimeConfig) -> Self {
         let RuntimeConfig {
             handle,
+            executor,
             timeout,
             call_budget,
             execution,
@@ -302,7 +307,10 @@ impl Runtime {
                 prepared: artifacts,
             }
         });
-        Self { inner }
+        Self {
+            inner,
+            _executor: executor,
+        }
     }
 
     /// Retain this supervisor through host shutdown to observe provider cleanup

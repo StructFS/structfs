@@ -30,6 +30,9 @@ pub type StdioProvider = dyn Fn(&str) -> Option<Arc<dyn Stdio>> + Send + Sync;
 /// [`Runtime::new`]: crate::Runtime::new
 pub struct RuntimeConfig {
     pub(super) handle: tokio::runtime::Handle,
+    /// The executor a [`RuntimeConfig::standalone`] built, which the
+    /// runtime owns (and shuts down when it is dropped).
+    pub(super) executor: Option<OwnedExecutor>,
     pub(super) timeout: Duration,
     pub(super) call_budget: Arc<crate::admission::CallBudget>,
     pub(super) execution: Option<crate::execution::ExecutionScope>,
@@ -49,6 +52,24 @@ pub struct RuntimeConfig {
     pub(super) restore_hook: Option<LandingHook>,
 }
 
+/// A Tokio runtime a [`RuntimeConfig::standalone`] built and the
+/// [`Runtime`](crate::Runtime) owns: shut down when dropped, waiting at
+/// most [`RuntimeConfig::STANDALONE_SHUTDOWN`] from a plain thread, not at
+/// all from a Tokio one (where blocking is not allowed).
+pub(crate) struct OwnedExecutor(Option<tokio::runtime::Runtime>);
+
+impl Drop for OwnedExecutor {
+    fn drop(&mut self) {
+        if let Some(executor) = self.0.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                executor.shutdown_background();
+            } else {
+                executor.shutdown_timeout(RuntimeConfig::STANDALONE_SHUTDOWN);
+            }
+        }
+    }
+}
+
 /// Awaited by a replaying Block's driver once its replay reaches its
 /// landing (its stamp there reported) and before it lands, with the
 /// Block's transcript key: a test's way to act in that window.
@@ -64,6 +85,7 @@ impl RuntimeConfig {
     pub fn new(handle: tokio::runtime::Handle) -> Self {
         Self {
             handle,
+            executor: None,
             timeout: Duration::from_secs(30),
             call_budget: crate::admission::CallBudget::shared(Default::default()),
             execution: None,
@@ -83,6 +105,31 @@ impl RuntimeConfig {
             restore_hook: None,
         }
     }
+
+    /// [`Self::new`]'s defaults over an executor the runtime owns: the
+    /// entry point for a synchronous embedder, which never builds, enters
+    /// or names a Tokio runtime. This builds a private multi-thread Tokio
+    /// runtime (as many workers as cores, its blocking pool, timers) that
+    /// the [`Runtime`](crate::Runtime) frozen from this configuration keeps
+    /// and shuts down when it is dropped: it waits up to
+    /// [`Self::STANDALONE_SHUTDOWN`] for the executor's work (shut the
+    /// instances down first), or none when dropped on a Tokio thread.
+    /// Drive it from plain threads with
+    /// [`ManagementStore::blocking`](crate::ManagementStore::blocking);
+    /// once the runtime is dropped, those operations fail `cancelled`.
+    pub fn standalone() -> crate::Result<Self> {
+        let executor = tokio::runtime::Builder::new_multi_thread()
+            .thread_name("featherweight")
+            .enable_all()
+            .build()?;
+        let mut config = Self::new(executor.handle().clone());
+        config.executor = Some(OwnedExecutor(Some(executor)));
+        Ok(config)
+    }
+
+    /// How long dropping a [standalone](Self::standalone) runtime waits for
+    /// its executor's tasks to finish.
+    pub const STANDALONE_SHUTDOWN: Duration = Duration::from_secs(5);
 
     /// Await `hook` (with the Block's transcript key) before a restored
     /// Block's driver applies its checkpoint (tests only: it widens the

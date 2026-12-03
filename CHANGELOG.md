@@ -652,15 +652,27 @@ marks changes that need caller edits or change observable behaviour.
   assemblies from JSON or Values, turns, checkpoints, observation and the
   management store, and the crate's whole test suite passes in it. `chrono`
   and `uuid` are gone from every build (`iso/time/now` and uuids are the
-  runtime's own arithmetic, the same text). `ManagementStore::blocking()`
-  is a synchronous `Reader`/`Writer` (`BlockingManagement`) that blocks
-  the calling thread on the runtime's executor, for a host with no async
-  code (`conflict` from inside a Tokio runtime). Tokio stays: it is the
-  scheduler (README, *Features and the lean set*). `cargo tree -e normal`:
-  132 crates before, 127 by default, 113 lean;
-  `tests/applications/lean-host` is the independent lean consumer, and the
-  quality and release gates build and test the lean set alone (zaqaru ask
-  7, Rust half).
+  runtime's own arithmetic, the same text for any host clock in
+  1677–2262; outside it the live clock saturates, see the migration
+  guide). `RuntimeConfig::standalone()` builds a private multi-thread
+  executor the `Runtime` owns and shuts down when dropped, and
+  `ManagementStore::blocking()` is a synchronous `Reader`/`Writer`
+  (`BlockingManagement`) that blocks the calling thread on it: a host
+  with no Tokio dependency and no async code. The facade answers
+  `conflict` from inside a Tokio runtime, `invalid_argument` over a
+  current-thread executor (whose timers it would never fire), and
+  `cancelled` once the executor has shut down. Tokio stays inside: it is
+  the scheduler (README, *Features and the lean set*). featherweight-component
+  takes the runtime with `default-features = false`, so adding the WIT
+  adapter keeps a host lean. `cargo tree -e normal`: 132 crates before,
+  127 by default, 113 lean; `tests/applications/lean-host` is the
+  independent lean consumer, and the quality and release gates build and
+  test the lean set alone (zaqaru ask 7, Rust half).
+- featherweight-runtime, structfs-service: **Breaking** deadlines in
+  public signatures are `std::time::Instant`, not `tokio::time::Instant`:
+  `ExecutionPolicy::deadline`/`with_deadline`, `ExecutionScope::deadline`,
+  `CallContext::deadline` and `HandleCx::expires`. Tokio's clock is used
+  only inside, to wait.
 
 ### Changed
 

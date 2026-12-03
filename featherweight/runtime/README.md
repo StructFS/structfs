@@ -82,28 +82,57 @@ the three features above; the crate's whole test suite passes in it
 independent consumer that loads a core-wasm guest, mounts a host store,
 steps turns and takes a checkpoint with nothing else.
 
-A synchronous host drives it through `ManagementStore::blocking()`, a
-`Reader`/`Writer` whose every operation blocks the calling thread on the
-runtime's executor: spawn by writing a definition to `instances`, step by
-writing `{"budget": n}` to `instances/outstanding/<i>/blocks/<b>/step`,
-checkpoint by writing `{}` to `…/checkpoints`, read the archive back.
-Call it from a plain thread (from inside a Tokio runtime it answers
-`conflict`; use the detached store there).
+**Synchronous and lean, tokio inside, owned by the runtime.** The entry
+point for a synchronous embedder is `RuntimeConfig::standalone()`: it
+builds a private multi-thread Tokio runtime that the `Runtime` owns and
+shuts down when it is dropped (waiting up to
+`RuntimeConfig::STANDALONE_SHUTDOWN`, 5 s, for its tasks: release the
+instances first). The host then drives everything through
+`ManagementStore::blocking()`, a `Reader`/`Writer` whose every operation
+blocks the calling thread: spawn by writing a definition to `instances`,
+step by writing `{"budget": n}` to
+`instances/outstanding/<i>/blocks/<b>/step`, checkpoint by writing `{}`
+to `…/checkpoints`, read the archive back. The host neither depends on
+Tokio nor writes any async code (the lean-host consumer has neither).
 
-**What remains, and why.** Tokio is not optional. It is the runtime's
-scheduler: every Block runs as a task (core wasm on Wasmtime's async
-fibers, so a parked import suspends without holding a thread), host stores
-and native blocks run on its blocking pool, and `iso/time/after`,
+```rust,no_run
+use featherweight_runtime::{Runtime, RuntimeConfig};
+use structfs_core_store::{path, Reader};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = Runtime::new(RuntimeConfig::standalone()?);
+    let mut mgmt = runtime.management_store("artifacts".as_ref()).blocking();
+    let instances = mgmt.read(&path!("instances"))?;
+    println!("{instances:?}");
+    Ok(())
+}
+```
+
+The facade refuses what would misbehave:
+
+- An operation from a Tokio runtime's thread (a worker or its blocking
+  pool) is `conflict`: blocking there would stall the executor the
+  operation needs. Use the store's detached operations there.
+- A runtime built with `RuntimeConfig::new` over a current-thread executor
+  is `invalid_argument` on every operation: `Handle::block_on` never
+  drives such an executor's timers, so a Block's `iso/time/after`,
+  deadlines and timeouts would never fire.
+- Once the executor has shut down (the standalone runtime dropped, or the
+  embedder's own executor shut down), every operation is `cancelled`.
+
+**What remains, and why.** Tokio is not optional, only hidden. It is the
+runtime's scheduler: every Block runs as a task (core wasm on Wasmtime's
+async fibers, so a parked import suspends without holding a thread), host
+stores and native blocks run on its blocking pool, and `iso/time/after`,
 deadlines, call timeouts and the engine's epoch ticker use its timer;
 `structfs-service`'s routing, owners and supervisors (its `runtime`
-feature) are built on the same. The crate uses Tokio's `rt`, `time`,
-`sync` and `macros` (for `select!`), never `rt-multi-thread`, I/O or
-networking — but the embedder supplies the `Handle`
-(`RuntimeConfig::new`), and since Blocks run whether or not the host is
-inside a call, a synchronous host gives it a multi-thread runtime it never
-enters. A host with no executor therefore still links Tokio (three crates:
-`tokio`, `tokio-macros`, `pin-project-lite`); what it does not need is
-async code of its own.
+feature) are built on the same. The crate uses Tokio's `rt`,
+`rt-multi-thread` (for `standalone`), `time`, `sync` and `macros` (for
+`select!`), never I/O or networking: three crates (`tokio`,
+`tokio-macros`, `pin-project-lite`). The Block is still an assembly of
+one. A runtime with no Tokio at all would be a second, synchronous
+implementation of spec 16's turn semantics, a single-Block driver over
+`core_wasm::add_to_linker`; it is not part of 0.6.
 
 `rand` (live `/iso/random` entropy and block ids), `tracing`, `sha2`,
 `wasmparser` and `wat` stay too, as does Wasmtime with Cranelift, which is

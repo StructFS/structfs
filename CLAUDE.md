@@ -37,7 +37,9 @@ featherweight/        # Featherweight Isotope runtime CLI (`fw`): run assemblies
 ├── runtime/          # Strawman Isotope runtime: blocks, assemblies, namespaces,
 │                     # and the /iso store over StructFS (default features
 │                     # `yaml`, `terminal`, `parallel-compilation`; without
-│                     # them the lean set, still on Tokio)
+│                     # them the lean set, still on Tokio; a sync host
+│                     # uses `RuntimeConfig::standalone` + `ManagementStore::
+│                     # blocking`, the runtime owning the executor)
 ├── component/        # WIT component-model binding adapter: run wasm components
 │                     # as Isotope blocks
 ├── guest/            # Guest SDK and reference block for the core-wasm Block ABI

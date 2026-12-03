@@ -37,7 +37,9 @@
 //! assemblies from JSON or Values, turns, checkpoints, observation and the
 //! [`ManagementStore`] — whose [`ManagementStore::blocking`] facade drives
 //! it all from synchronous code. Tokio stays in every build: it is the
-//! runtime's scheduler. `component-model` is for the WIT adapter.
+//! runtime's scheduler. A synchronous embedder never touches it:
+//! [`RuntimeConfig::standalone`] builds an executor the runtime owns.
+//! `component-model` is for the WIT adapter.
 //!
 //! ## Example
 //!
