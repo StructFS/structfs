@@ -28,11 +28,17 @@ import {
 } from "./transcript.ts";
 import type { Stamp } from "./stamp.ts";
 
-/// A seek to a unit: `{stamp}` in the primary unit, or `{unit, at}` in any
-/// unit the Block declares, or `time`; `pause` holds the Block at the
-/// landing until it is released.
+/**
+ * A seek to a unit: `{stamp}` in the primary unit, or `{unit, at}` in any
+ * unit the Block declares, or `time`; `pause` holds the Block at the
+ * landing until it is released.
+ */
 export type SeekStamp = ({ stamp: bigint } | { unit: string; at: bigint }) & { pause?: boolean };
 
+/**
+ * How `prepareBlock` composes a Block's boundary: its `/iso` surface,
+ * granted mounts, transcript (record, replay, seek) and session witness.
+ */
 export interface BlockStoreConfig {
   /// The block's stable key: served as `block:{key}` at iso/self/id.
   /// Defaults to `determinism.block`, then "block".

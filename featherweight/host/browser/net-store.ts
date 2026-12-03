@@ -2291,8 +2291,10 @@ export interface NetView {
   release(): void;
 }
 
-/// The in-process reference network: one host with a loopback interface,
-/// configurable interfaces and a scripted name table.
+/**
+ * The in-process reference network (spec 15): one host with a loopback
+ * interface, configurable interfaces and a scripted name table.
+ */
 export class MemoryNetwork implements NetView {
   readonly fabric: Fabric;
   readonly engine: Engine;

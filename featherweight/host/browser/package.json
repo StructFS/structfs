@@ -1,11 +1,42 @@
 {
   "name": "featherweight-browser-host",
-  "private": true,
+  "version": "0.6.0",
   "type": "module",
-  "description": "TypeScript host for the Isotope core-wasm binding: runs the same guest binaries wasmtime runs, in a browser or in Node",
+  "description": "TypeScript host for the Isotope core-wasm binding: runs the same guest binaries wasmtime runs, in a browser or in Node, with instances, turns, checkpoints and observation through the management store",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/StructFS/structfs.git",
+    "directory": "featherweight/host/browser"
+  },
+  "keywords": ["isotope", "featherweight", "structfs", "wasm", "checkpoint"],
+  "engines": {
+    "node": ">=22"
+  },
+  "sideEffects": ["./dist/worker.js", "./dist/net-worker.js"],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./worker": {
+      "types": "./dist/worker.d.ts",
+      "default": "./dist/worker.js"
+    },
+    "./net-worker": {
+      "types": "./dist/net-worker.d.ts",
+      "default": "./dist/net-worker.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": ["dist/", "README.md", "LICENSE"],
   "scripts": {
     "check": "tsc --noEmit",
-    "build": "tsc",
+    "clean": "node -e \"require('node:fs').rmSync('dist', {recursive: true, force: true})\"",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "test": "node --test test/*.test.ts",
     "serve": "node serve.ts"
   },

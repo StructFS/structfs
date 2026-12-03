@@ -6,10 +6,13 @@
 //! for the CLI (`fw shell`, `fw run <assembly>`).
 //!
 //! This crate's library holds what the CLI grants beyond the runtime: the
-//! [`network`] it provides as the `$net` import, and the process setup
-//! the CLI does for it ([`raise_open_file_limit`]).
+//! [`network`] it provides as the `$net` import, the process setup
+//! the CLI does for it ([`raise_open_file_limit`]), the [`checkpoints`]
+//! directory format, and the [`control`] socket that serves a run's
+//! management store to other processes.
 
 pub mod checkpoints;
+pub mod control;
 pub mod network;
 
 /// The most open files a macOS process may ask for (`OPEN_MAX`), where the

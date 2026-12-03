@@ -19,7 +19,7 @@ import {
 } from "./structfs-host.ts";
 import { kindOf } from "./transcript.ts";
 
-/// One boundary operation, as the session witnessed it.
+/** One boundary operation, as the session witnessed it. */
 export interface SessionEntry {
   seq: number;
   block: string;
@@ -33,7 +33,7 @@ export interface SessionEntry {
   entry?: number;
 }
 
-/// A witnessed operation before the session assigns its place.
+/** A witnessed operation before the session assigns its place. */
 export type SessionEvent = Omit<SessionEntry, "seq">;
 
 /// A transcript-shaped position source: both RecordingStore and
@@ -48,6 +48,10 @@ export interface Positioned {
   handedOff?(): boolean;
 }
 
+/**
+ * The session log (spec 12): an arrival-order timeline across every block
+ * the page runs. Witness into it (`witness`, `tap`), read it as JSONL.
+ */
 export class SessionLog {
   readonly entries: SessionEntry[] = [];
 
