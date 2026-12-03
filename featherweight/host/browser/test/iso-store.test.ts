@@ -94,6 +94,19 @@ test("server/cancelled is false while a request is in flight, as natively", () =
   assert.equal(iso.read("iso/self/last_error"), undefined);
 });
 
+test("iso/server lists every child iso/meta describes, observe included, as natively", () => {
+  const iso = new IsoStore();
+  const meta = iso.read("iso/meta") as Record<string, unknown>;
+  const described = new Set(
+    Object.keys(meta)
+      .filter((template) => template.startsWith("server/"))
+      .map((template) => template.split("/")[1]),
+  );
+  const listed = new Set(Object.keys(iso.read("iso/server") as Record<string, unknown>));
+  assert.deepEqual([...listed].sort(), [...described].sort());
+  assert.ok(listed.has("observe"));
+});
+
 test("non-iso paths are unwired; unserved iso sections are no_route", () => {
   const iso = new IsoStore();
   const message = "path is not wired into this namespace: secrets";

@@ -50,6 +50,29 @@ jobs:
       - run: npm ci
         working-directory: featherweight/host/browser
       - run: scripts/browser_host_test.sh
+  # The npm package on the maintained LTS lines its `engines` floor (>=22)
+  # admits, beside the 25.9.0 the jobs above pin: packed, installed into a
+  # fresh directory and run by the independent consumer. 22.x resolves to
+  # 22.18 or later, which runs the TypeScript consumer natively.
+  browser-package:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.x', '24.x']
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # cargo metadata (offline, no dependencies) reads the workspace
+      # version the package must carry.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm ci
+        working-directory: featherweight/host/browser
+      - run: scripts/check-browser-package.sh
   specification-site:
     runs-on: ubuntu-latest
     steps:

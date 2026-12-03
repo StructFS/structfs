@@ -19,7 +19,7 @@
 {"answer":{"failed":{"kind":"no_route","message":"","path":"iso/nonexistent"}},"op":"read","path":"iso/nonexistent"}
 {"answer":{"found":{"parsed":{}}},"op":"read","path":"iso/env"}
 {"answer":{"found":{"parsed":[]}},"op":"read","path":"iso/self/args"}
-{"answer":{"found":{"parsed":{"requests":"read: next mailbox event (blocking)","responses":"write responses/{token}"}}},"op":"read","path":"iso/server"}
+{"answer":{"found":{"parsed":{"cancelled":"read cancelled/{token}: whether the caller gave up","observe":"read: next observation Request, in an observation turn; write observe/responses/{token}","requests":"read: next mailbox event (blocking)","responses":"write responses/{token}"}}},"op":"read","path":"iso/server"}
 {"answer":{"found":{"parsed":{"requested":false}}},"op":"read","path":"iso/shutdown"}
 {"answer":{"found":{"parsed":false}},"op":"read","path":"iso/shutdown/requested"}
 {"answer":"absent","op":"read","path":"iso/shutdown/mode"}

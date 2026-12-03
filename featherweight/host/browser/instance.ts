@@ -87,25 +87,31 @@ import type { UnitPoint } from "./transcript.ts";
 import { breakpointRequest, Breakpoints, counterAt, type Breakpoint, type Counters } from "./breakpoint.ts";
 import { moduleExports, PIN_GLOBAL, type ModuleShape } from "./wasm-module.ts";
 
-/// A Block's turn status, as `<inst>/blocks/<b>/turn` reads it.
+/** A Block's turn status, as `<inst>/blocks/<b>/turn` reads it. */
 export type BlockStatus = "created" | "running" | "idle" | "stopped" | "finished";
 
-/// How an instance's time and entropy run (spec 12).
+/** How an instance's time and entropy run (spec 12). */
 export type Determinism = { mode: "live" } | { mode: "seeded"; seed: number };
 
-/// The network a management store's instances are granted (spec 15), as
-/// natively fw's instanced `$net` import: each Block its own view, wrapped
-/// in a `ResumeView`, so a checkpoint holds its handles (`providers`) and
-/// a restore reconciles them (spec 16, *Restoring*, 4).
-/// `net-grant.ts`'s `instanceNetwork` makes one of a `BrowserNetwork`.
+/**
+ * The network a management store's instances are granted (spec 15), as
+ * natively fw's instanced `$net` import: each Block its own view, wrapped
+ * in a `ResumeView`, so a checkpoint holds its handles (`providers`) and
+ * a restore reconciles them (spec 16, *Restoring*, 4). `instanceNetwork`
+ * makes one of a `BrowserNetwork`.
+ */
 export interface InstanceNetwork {
-  /// The import name a definition wires to reach it: `net` by default
-  /// (`"imports": {"net": …}`, `"c:/services/network -> $net"`).
+  /**
+   * The import name a definition wires to reach it: `net` by default
+   * (`"imports": {"net": …}`, `"c:/services/network -> $net"`).
+   */
   import?: string;
-  /// A fresh view for the Block whose transcript key is `key`.
+  /** A fresh view for the Block whose transcript key is `key`. */
   view(key: string): ResumeView;
-  /// The Block stopped: its view is released (its listeners close, its
-  /// connections reset). Without it, the view is released.
+  /**
+   * The Block stopped: its view is released (its listeners close, its
+   * connections reset). Without it, the view is released.
+   */
   drop?(key: string): void;
 }
 

@@ -77,9 +77,11 @@ export interface Publication {
   host: string;
 }
 
-/// What a block is granted: the `structfs_net::PolicyConfig` fields this
-/// host enforces, in the same JSON shape. `allow` must be empty (this host
-/// has no outbound edge); unknown fields are refused, as natively.
+/**
+ * What a block is granted: the `structfs_net::PolicyConfig` fields this
+ * host enforces, in the same JSON shape. `allow` must be empty (this host
+ * has no outbound edge); unknown fields are refused, as natively.
+ */
 export interface NetworkGrant {
   publish?: Publication[];
   expose?: number[];
@@ -358,17 +360,19 @@ function destination(value: StoreValue, what: "connect" | "send"): { host: strin
   }
 }
 
-/// A page-side connection to a block: the bytes the block sends arrive on
-/// `readable`, what is written to `writable` reaches the block.
-///
-/// Closing `writable` half-closes (the block reads EOF); cancelling
-/// `readable` shuts the receive side only (what the block sends next
-/// fails); `close()` ends both gracefully (the block drains, then reads
-/// EOF) and ends a pending read cleanly; aborting `writable` resets the
-/// connection. Call `close()` (or abort) when done: a connection holds a
-/// place in the block's backlog and buffers until it is ended. A
-/// connection abandoned without either is reset when it is garbage
-/// collected, as a backstop only (collection may come late or never).
+/**
+ * A page-side connection to a block: the bytes the block sends arrive on
+ * `readable`, what is written to `writable` reaches the block.
+ *
+ * Closing `writable` half-closes (the block reads EOF); cancelling
+ * `readable` shuts the receive side only (what the block sends next
+ * fails); `close()` ends both gracefully (the block drains, then reads
+ * EOF) and ends a pending read cleanly; aborting `writable` resets the
+ * connection. Call `close()` (or abort) when done: a connection holds a
+ * place in the block's backlog and buffers until it is ended. A
+ * connection abandoned without either is reset when it is garbage
+ * collected, as a backstop only (collection may come late or never).
+ */
 export interface PageConnection {
   readonly readable: ReadableStream<Uint8Array>;
   readonly writable: WritableStream<Uint8Array>;
@@ -414,7 +418,7 @@ function pageGate(duplex: Duplex): Changes {
   return gate;
 }
 
-/// Options for a `BrowserNetwork`.
+/** Options for a `BrowserNetwork`. */
 export interface BrowserNetworkOptions {
   /// Overrides of every view's bounds (default: `fw`'s `block_limits()`).
   limits?: Partial<Limits>;
@@ -424,8 +428,10 @@ export interface BrowserNetworkOptions {
   roster?: string[];
 }
 
-/// The page's network: the switch every block shares, the blocks'
-/// granted views, and the page edge.
+/**
+ * The page's network: the switch every block shares, the blocks'
+ * granted views, and the page edge.
+ */
 export class BrowserNetwork {
   readonly switch: Switch;
   private readonly views = new Map<string, { granted: GrantedView; view: ResumeView }>();
@@ -585,11 +591,13 @@ export class BrowserNetwork {
   }
 }
 
-/// The switch endpoint name an instance's Block gets: its transcript key
-/// spelled one-to-one as a name the switch takes — lowercase letters and
-/// digits as they are, every other byte of its UTF-8 as `_` and two hex
-/// digits (`held/c` is `held_2fc`, `held/c#2` is `held_2fc_232`), so two
-/// keys never share an endpoint (the switch compares names case-blind).
+/**
+ * The switch endpoint name an instance's Block gets: its transcript key
+ * spelled one-to-one as a name the switch takes — lowercase letters and
+ * digits as they are, every other byte of its UTF-8 as `_` and two hex
+ * digits (`held/c` is `held_2fc`, `held/c#2` is `held_2fc_232`), so two
+ * keys never share an endpoint (the switch compares names case-blind).
+ */
 export function endpointName(key: string): string {
   let name = "";
   for (const byte of new TextEncoder().encode(key)) {
@@ -599,17 +607,18 @@ export function endpointName(key: string): string {
   return name === "" ? "_" : name;
 }
 
-/// A management store's network (manage.ts `ManagementOptions.network`)
-/// over the page's `network`: each instance's Block is granted a view of
-/// its own (`grant(key)`, nothing published by default), named for its
-/// transcript key (`endpointName`), and dropped from the switch when it
-/// stops. The page reaches a Block's published port with
-/// `network.connect(port)` (and `whenListening`), a fork's as the
-/// original's. A host port is claimed while a listener is bound on it, as
-/// natively: a fork granted the port its live original's listener holds
-/// runs, and its re-bound listener reads `lost` (another view's listen
-/// there answers `conflict`); once the original's listener goes, the next
-/// to bind it holds it.
+/**
+ * A management store's network (`ManagementOptions.network`) over the
+ * page's `network`: each instance's Block is granted a view of its own
+ * (`grant(key)`, nothing published by default), named for its transcript
+ * key (`endpointName`), and dropped from the switch when it stops. The
+ * page reaches a Block's published port with `network.connect(port)` (and
+ * `whenListening`), a fork's as the original's. A host port is claimed
+ * while a listener is bound on it, as natively: a fork granted the port
+ * its live original's listener holds runs, and its re-bound listener
+ * reads `lost` (another view's listen there answers `conflict`); once the
+ * original's listener goes, the next to bind it holds it.
+ */
 export function instanceNetwork(
   network: BrowserNetwork,
   grant: (key: string) => NetworkGrant = () => ({}),

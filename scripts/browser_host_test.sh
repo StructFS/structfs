@@ -3,7 +3,9 @@
 # tests.
 #
 # Needs the wasm32-unknown-unknown target (rustup target add
-# wasm32-unknown-unknown) and Node >= 23.6 (runs TypeScript natively).
+# wasm32-unknown-unknown) and, as this dev suite's own floor (it runs the
+# TypeScript sources natively), Node 22.18+ or 23.6+. The published
+# package's floor is its `engines` (scripts/check-browser-package.sh).
 # Not part of quality_gates.sh: those stay hermetic to the Rust
 # toolchain.
 set -euo pipefail

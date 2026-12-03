@@ -72,53 +72,76 @@ const SELF = "self";
 /// The archive's three collections.
 const ARCHIVED = ["checkpoints", "pages", "blobs"];
 
+/** How a `ManagementStore` runs its instances, and its bounds. */
 export interface ManagementOptions {
-  /// The determinism every instance runs under (live by default): a
-  /// checkpoint restores only under its own.
+  /**
+   * The determinism every instance runs under (live by default): a
+   * checkpoint restores only under its own.
+   */
   determinism?: Determinism;
-  /// Host stores a definition's imports may name (`"imports": {name: …}`,
-  /// wired `"<block>:/<prefix> -> $<name>"`).
+  /**
+   * Host stores a definition's imports may name (`"imports": {name: …}`,
+   * wired `"<block>:/<prefix> -> $<name>"`).
+   */
   imports?: Record<string, HostStore>;
-  /// The network (spec 15), an instanced import (`network.import`, `net`
-  /// by default): each Block wired it gets a view of its own, resumable —
-  /// a checkpoint holds its handles (`providers`), and a restore
-  /// reconciles them when the fork goes live. `instanceNetwork`
-  /// (net-grant.ts) makes one of the page's `BrowserNetwork`.
+  /**
+   * The network (spec 15), an instanced import (`network.import`, `net`
+   * by default): each Block wired it gets a view of its own, resumable —
+   * a checkpoint holds its handles (`providers`), and a restore
+   * reconciles them when the fork goes live. `instanceNetwork` makes one
+   * of the page's `BrowserNetwork`.
+   */
   network?: InstanceNetwork;
-  /// Keep a transcript of every instance's Block: a checkpoint then holds
-  /// its `cursor` (`transcript` reads it).
+  /**
+   * Keep a transcript of every instance's Block: a checkpoint then holds
+   * its `cursor` (`transcript` reads it).
+   */
   record?: boolean;
-  /// The transcripts a restore's `replay` may name: name → JSONL. Without
-  /// it, a restore with `replay` is refused (`permission_denied`).
+  /**
+   * The transcripts a restore's `replay` may name: name → JSONL. Without
+   * it, a restore with `replay` is refused (`permission_denied`).
+   */
   transcripts?: (name: string) => string | undefined;
-  /// The import name a definition wires to reach this store itself (its
-  /// guest view, `instances/self` its own instance).
+  /**
+   * The import name a definition wires to reach this store itself (its
+   * guest view, `instances/self` its own instance).
+   */
   manageImport?: string;
-  /// The console each instance's Block gets (by transcript key). `wake`
-  /// is how it wakes an idle instance waiting on it: hand it to the page's
-  /// console as its nudge (`new GuestConsole(browserConsole.attach(wake),
-  /// …)`). An idle instance is never polled, so a console that changes
-  /// without calling `wake` is seen only when something else wakes it.
+  /**
+   * The console each instance's Block gets (by transcript key). `wake`
+   * is how it wakes an idle instance waiting on it: hand it to the page's
+   * console as its nudge (`new GuestConsole(browserConsole.attach(wake),
+   * …)`). An idle instance is never polled, so a console that changes
+   * without calling `wake` is seen only when something else wakes it.
+   */
   console?: (key: string, wake: () => void) => ConsoleSide | undefined;
-  /// Verification mode (spec 16): every capture hashes every page and
-  /// checks the Block's `written_pages` hint, and so does every in-place
-  /// observation's rollback; a live view fails its Block when it wrote
-  /// outside its arena.
+  /**
+   * Verification mode (spec 16): every capture hashes every page and
+   * checks the Block's `written_pages` hint, and so does every in-place
+   * observation's rollback; a live view fails its Block when it wrote
+   * outside its arena.
+   */
   verify?: boolean;
-  /// The session log's witness (spec 12): every boundary operation and
-  /// turn line of every instance's Block (`SessionLog.witness`).
+  /**
+   * The session log's witness (spec 12): every boundary operation and
+   * turn line of every instance's Block (`SessionLog.witness`).
+   */
   session?: (event: SessionEvent) => void;
-  /// The observation log's witness (spec 16, *A separate witness*): every
-  /// operation of every observation turn, apart from the session log.
+  /**
+   * The observation log's witness (spec 16, *A separate witness*): every
+   * operation of every observation turn, apart from the session log.
+   */
   observationLog?: (event: SessionEvent) => void;
-  /// Bounds: the archive's quota in bytes (`BROWSER_QUOTA`, 1 GiB, by
-  /// default), and the checkpoints it holds.
+  /** The archive's quota in bytes (`BROWSER_QUOTA`, 1 GiB, by default). */
   quota?: number;
-  /// Opt in to the quota growing with the memory instances declare: to 4 ×
-  /// the largest `memory.max` a spawned or restored instance's manifest
-  /// declares, never past `ceiling` bytes (the host's, say the page's heap
-  /// limit). Without it, a guest's manifest never changes the quota.
+  /**
+   * Opt in to the quota growing with the memory instances declare: to 4 ×
+   * the largest `memory.max` a spawned or restored instance's manifest
+   * declares, never past `ceiling` bytes (the host's, say the page's heap
+   * limit). Without it, a guest's manifest never changes the quota.
+   */
   quotaFromMemory?: { ceiling: number };
+  /** The most checkpoints the archive holds at once. */
   maxCheckpoints?: number;
 }
 
@@ -131,7 +154,7 @@ const denied = (message: string): StoreError =>
 const isMap = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof Uint8Array);
 
-/// A Block's name beneath `blocks`: its transcript key as one component.
+/** A Block's name beneath `blocks`: its transcript key as one component. */
 export const blockName = (key: string): string => encodeComponent(key);
 
 /// What `step` reads as (a write-only path reads as its schema), and what
@@ -226,11 +249,13 @@ function parseDefinition(value: unknown): Definition {
 
 const I64_MAX = 2n ** 63n - 1n;
 
-/// The archive's quota when the embedder sets none: the pages, blobs and
-/// checkpoint values live in the page's heap, which a tab exhausts long
-/// before the native 16 GiB. A guest's manifest never raises it: only an
-/// embedder's `quotaFromMemory` lets declared memory raise it, and never
-/// past the ceiling the embedder gives.
+/**
+ * The archive's quota when the embedder sets none: the pages, blobs and
+ * checkpoint values live in the page's heap, which a tab exhausts long
+ * before the native 16 GiB. A guest's manifest never raises it: only an
+ * embedder's `quotaFromMemory` lets declared memory raise it, and never
+ * past the ceiling the embedder gives.
+ */
 export const BROWSER_QUOTA = 1024 * 1024 * 1024;
 
 /// An artifact as it runs (`ManagementStore.compile`).
@@ -413,9 +438,14 @@ function resumeRequest(value: StoreValue): void {
 const determinismValue = (mode: Determinism): Record<string, unknown> =>
   mode.mode === "live" ? { mode: "live" } : { mode: "seeded", seed: mode.seed };
 
-/// The management store: instances, their checkpoints, the pages and blobs
-/// those name, and `meta`.
+/**
+ * The management store (spec 16): instances, their checkpoints, the pages
+ * and blobs those name, and `meta`, all as paths. Spawn and restore by
+ * writing `instances`; hold, step, set breakpoints, capture and observe
+ * beneath the handle a spawn answers (`instances/outstanding/<i>`).
+ */
 export class ManagementStore {
+  /** @internal The archive behind `checkpoints`, `pages` and `blobs` (tests). */
   readonly archive = new Archive();
   private readonly options: ManagementOptions;
   private readonly determinism: Determinism;
@@ -432,13 +462,15 @@ export class ManagementStore {
     if (options.maxCheckpoints !== undefined) this.archive.limits.maxCheckpoints = options.maxCheckpoints;
   }
 
-  /// The instance a handle id names, while its handle is held.
+  /** @internal The instance a handle id names, while its handle is held (tests). */
   instance(id: number): Instance | undefined {
     return this.handles.get(id);
   }
 
-  /// The recorded transcript (JSONL) of the instance whose Block is `key`,
-  /// with `record`.
+  /**
+   * The recorded transcript (JSONL) of the instance whose Block is `key`,
+   * with `record`.
+   */
   transcript(key: string): string | undefined {
     for (const instance of this.handles.values()) {
       if (instance.key === key) return instance.built.recording?.jsonl();
@@ -457,8 +489,11 @@ export class ManagementStore {
 
   // === Reads ===
 
-  /// Read `path`: everything answers at once, but `wait` (parks until the
-  /// instance is terminal) and `store/…` (a Request to its Block).
+  /**
+   * Read `path` (`undefined`: absent). Everything answers at once but
+   * `wait` (parks until the instance is terminal), `store/…` (a Request
+   * to its Block) and `blocks/<b>/observe/…` (an observation turn).
+   */
   async read(path: string): Promise<StoreValue | undefined> {
     const parts = path === "" ? [] : parsePath(path).split("/").filter((p) => p !== "");
     if (parts[0] === INSTANCES && parts[1] === "outstanding" && parts.length >= 4) {
@@ -581,7 +616,11 @@ export class ManagementStore {
 
   // === Writes ===
 
-  /// Write `value` to `path`: the path it answers (relative to the root).
+  /**
+   * Write `value` to `path`: the path it answers (relative to the root),
+   * such as the new instance's handle or checkpoint. A step and a capture
+   * resolve once they ran at the instance's boundary.
+   */
   async write(path: string, value: StoreValue): Promise<string> {
     const parts = path === "" ? [] : parsePath(path).split("/");
     const [first, ...rest] = parts;
@@ -706,8 +745,10 @@ export class ManagementStore {
     throw notFound(`${at}/${sub.join("/")}`);
   }
 
-  /// Shut every instance down (at its next boundary) and release its
-  /// handle: the store's end. Its checkpoints, pages and blobs stay.
+  /**
+   * Shut every instance down (at its next boundary) and release its
+   * handle: the store's end. Its checkpoints, pages and blobs stay.
+   */
   close(): void {
     for (const [id, instance] of [...this.handles]) this.release(id, instance);
   }
@@ -746,13 +787,14 @@ export class ManagementStore {
   /// restore of an artifact compiled already reuses its module (a viewer
   /// restores many checkpoints of one large module).
   private readonly compiled = new Map<string, Compiled>();
-  /// How many artifacts this store has compiled.
+  /** @internal How many artifacts this store has compiled (tests). */
   compilations = 0;
 
   /// The module an artifact runs as, its shape, and whether it runs
   /// rewritten to pin its memory. A module that cannot be rewritten (or
   /// whose rewrite does not compile) runs as given, judged not
   /// checkpointable with the reason: its spawn never fails for it.
+  /** @internal Spawns and restores compile through it. */
   async compile(name: string, bytes: Uint8Array): Promise<Compiled> {
     let found = this.compiled.get(name);
     if (found === undefined) {
@@ -1039,13 +1081,15 @@ export class ManagementStore {
 
   // === A Block's own view ===
 
-  /// The management store as a Block of instance `id` sees it when wired
-  /// it (spec 16, *Requested from inside the instance*): a synchronous
-  /// store whose `instances/self` is that instance. Hold-taking writes on
-  /// its own instance answer at once and take effect once its turn
-  /// returns, and they are no effects (`Mount.sinkWrites`). What would
-  /// need to wait — `wait`, `store/…`, a spawn, a restore, writing an item
-  /// (hashing here is asynchronous) — is refused `permission_denied`.
+  /**
+   * The management store as a Block of instance `id` sees it when wired
+   * it (spec 16, *Requested from inside the instance*): a synchronous
+   * store whose `instances/self` is that instance. Hold-taking writes on
+   * its own instance answer at once and take effect once its turn
+   * returns, and they are no effects (`sinkWrites`). What would need to
+   * wait — `wait`, `store/…`, a spawn, a restore, writing an item
+   * (hashing here is asynchronous) — is refused `permission_denied`.
+   */
   guestView(id: number): HostStore & { sinkWrites(rest: string): boolean } {
     const self = (): Instance | undefined => this.handles.get(id);
     const refuse = (path: string): never => {
@@ -1361,8 +1405,12 @@ function readMeta(rest: readonly string[]): StoreValue | undefined {
   return found === undefined ? undefined : navigate(descriptorAt(found[1], found[0]), rest.slice(1));
 }
 
-/// The item paths a checkpoint value names (`pages/…`, `blobs/…`), its
-/// shape checked as an import checks it: what an export walks.
+/**
+ * The item paths a checkpoint value names (`pages/…`, `blobs/…`), its
+ * shape checked as an import checks it: what an export walks. Import a
+ * checkpoint into another store by writing each item, then the value to
+ * `checkpoints` (which mints a fresh id).
+ */
 export function checkpointItemPaths(value: StoreValue): string[] {
   return [...checkpointItems(value)].sort();
 }
