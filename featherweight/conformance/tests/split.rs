@@ -1,16 +1,24 @@
-//! The split check both ways (spec 16, *Conformance*, open question 7): it
-//! passes on the reference fixtures, `turn-counter` and its several-unit
-//! variant `turn-counter-units`, split at every count where they do work,
-//! through limits and through steps; and it catches, and names, two guests
-//! that break split invariance — one that redoes the work at the count it
-//! stands at when a turn begins (an operation a replay cannot place), and
-//! one that counts its turns in a global (state no operation shows).
+//! The split check both ways (spec 16, *The split check*): it passes the
+//! reference fixtures, `turn-counter` and its several-unit variant
+//! `turn-counter-units`, through limits, steps and host quanta; and it
+//! catches, and names, guests that break split invariance:
+//!
+//! - one that redoes the work at the count it stands at when a turn
+//!   begins (an operation a replay cannot place), through limits and
+//!   through steps;
+//! - one that does so only on the Block's own quantum grid, where every
+//!   run with that quantum begins a turn (caught by the reference's own
+//!   quantum, and named at a boundary);
+//! - one that counts its turns in a global (state no operation shows), and
+//!   one that does so only late in its run;
+//! - one that hangs in a continuation (a divergence, not a failed check).
 //!
 //! `tests/fixtures` holds copies of featherweight-runtime's fixtures, so
 //! the tests run from this crate's package alone;
 //! `the_fixtures_are_the_runtimes` keeps them current in a checkout.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use featherweight_conformance::{Point, SplitCheck, Via};
 use structfs_core_store::Value;
@@ -30,6 +38,9 @@ fn artifact(dir: &Path, name: &str, wat: &str) -> PathBuf {
     path
 }
 
+/// Where a turn's ticking begins, in `turn-counter`.
+const END: &str = "    (local.set $end (i64.add (global.get $ticks) (local.get $budget)))";
+
 /// `turn-counter` changed by one substitution.
 fn counter_with(from: &str, to: &str) -> String {
     let wat = fixture("turn-counter.wat");
@@ -37,24 +48,23 @@ fn counter_with(from: &str, to: &str) -> String {
     wat.replacen(from, to, 1)
 }
 
-/// A counter that redoes the work due at the count it stands at whenever
-/// a turn begins there — its continuation included, so a turn split at a
-/// drain count drains twice. Turns that begin where the straight run's
-/// began (every 1000 ticks) do it in both runs; only a split elsewhere
-/// shows it.
-fn eager_counter() -> String {
+/// A counter that redoes the drain due at the count it stands at whenever
+/// a turn begins at a multiple of `every` — its continuation included.
+fn eager_counter(every: u64) -> String {
     counter_with(
-        "    (local.set $end (i64.add (global.get $ticks) (local.get $budget)))",
-        "    (if (i32.and (i64.ne (global.get $ticks) (i64.const 0))
-                 (i64.eqz (i64.rem_u (global.get $ticks) (i64.const 100))))
-      (then (call $drain)))
-    (local.set $end (i64.add (global.get $ticks) (local.get $budget)))",
+        END,
+        &format!(
+            "    (if (i32.and (i64.ne (global.get $ticks) (i64.const 0))
+                 (i64.eqz (i64.rem_u (global.get $ticks) (i64.const {every}))))
+      (then (call $drain)))\n{END}"
+        ),
     )
 }
 
-/// A counter that counts the turns it is called for in an exported
-/// mutable global: no operation shows it, its checkpoint does.
-fn turn_counting_counter() -> String {
+/// A counter that counts the turns it is called for, past tick `after`,
+/// in an exported mutable global: no operation shows it, its checkpoint
+/// does.
+fn turn_counting_counter(after: u64) -> String {
     let wat = counter_with(
         "  (global $arena (export \"arena\") (mut i32) (i32.const 0))",
         "  (global $arena (export \"arena\") (mut i32) (i32.const 0))
@@ -64,22 +74,40 @@ fn turn_counting_counter() -> String {
     assert!(wat.contains(from));
     wat.replacen(
         from,
-        &format!("{from}\n    (global.set $calls (i32.add (global.get $calls) (i32.const 1)))"),
+        &format!(
+            "{from}
+    (if (i64.ge_u (global.get $ticks) (i64.const {after}))
+      (then (global.set $calls (i32.add (global.get $calls) (i32.const 1)))))"
+        ),
         1,
     )
 }
 
-/// A counter (either) that keeps no `woke` for `read woke`: what a turn
-/// does no longer depends on whether `woke` read `budget` or `step`.
-fn woke_blind(wat: &str) -> String {
-    let keep = "(then (memory.copy (i32.const 2048) (local.get $p) (local.get $n))";
-    let length = "(i32.store (i32.const 2560) (local.get $n))))))";
-    assert!(
-        wat.contains(keep) && wat.contains(length),
-        "the fixture moved"
-    );
-    wat.replacen(keep, "(then (nop)", 1)
-        .replacen(length, "(nop)))))", 1)
+/// A counter whose turn spins for ever when it begins at a count 50 past a
+/// multiple of 100, as no straight turn does.
+fn hanging_counter() -> String {
+    counter_with(
+        END,
+        &format!(
+            "    (if (i64.eq (i64.rem_u (global.get $ticks) (i64.const 100)) (i64.const 50))
+      (then (loop $spin (br $spin))))\n{END}"
+        ),
+    )
+}
+
+fn field(value: &Value, key: &str) -> Option<Value> {
+    match value {
+        Value::Map(map) => map.get(key).cloned(),
+        _ => None,
+    }
+}
+
+fn int(value: Option<Value>) -> Option<u64> {
+    match value? {
+        Value::Integer(n) => u64::try_from(n).ok(),
+        Value::Unsigned(n) => Some(n),
+        _ => None,
+    }
 }
 
 /// The copies are featherweight-runtime's, wherever both are present.
@@ -97,10 +125,10 @@ fn the_fixtures_are_the_runtimes() {
     }
 }
 
-/// The counter splits at every drain and draw count through limits (as a
-/// seek or `until` by unit splits a turn), and every run matches:
-/// operations, the checkpoint at the horizon (the boundary its last turn
-/// began at), and its end.
+/// The counter splits at every drain and draw count below the horizon
+/// (the last count it works at), through limits and through steps, and
+/// under its own quantum and others, and every run matches: operations,
+/// the checkpoint at the horizon, and the end.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_counter_is_split_invariant() {
     let dir = tempfile::tempdir().unwrap();
@@ -108,84 +136,28 @@ async fn the_counter_is_split_invariant() {
     let report = SplitCheck::new(wasm)
         .args(["6000"])
         .seed(7)
-        .via([Via::Limits])
         .run()
         .await
         .unwrap();
     assert!(report.passed(), "{report}");
     assert_eq!(report.units, ["ticks"]);
-    // The straight run's last turn began at the idle return at 5000.
-    assert_eq!(report.horizon, Point::primary(5000));
+    // Its last drain short of its end (6000, where it finishes) is at
+    // 5900: the horizon, held there.
+    assert_eq!(report.horizon, Point::primary(5900));
     assert!(report.held_at_horizon, "{report}");
-    // Every drain count, the last turn's included.
+    assert_eq!(report.quantum, Some(1000));
+    assert_eq!(report.quanta, [843, 999, 1000]);
+    // Every drain count below it, split both ways.
     let points: Vec<u64> = report.points.iter().map(|p| p.at).collect();
-    assert_eq!(points, (1..60).map(|n| n * 100).collect::<Vec<_>>());
-    // A straight run, the reference, and two batches.
-    assert_eq!(report.runs, 4, "{report}");
-}
-
-/// Through steps, the check finds the one way the reference counters are
-/// not split invariant: a stepped continuation's `iso/turn/woke` reads
-/// `step`, and they keep any `woke` but `budget` in page 0 for their
-/// `read woke` answer, so the memory differs from the straight run's
-/// (spec 16 forbids acting differently because `woke` reads `budget` or
-/// `step`). The divergence is named at the first step's target.
-#[tokio::test(flavor = "multi_thread")]
-async fn stepped_counters_keep_their_woke() {
-    for (name, wat) in [
-        ("counter", fixture("turn-counter.wat")),
-        ("units", fixture("turn-counter-units.wat")),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let wasm = artifact(dir.path(), name, &wat);
-        let report = SplitCheck::new(wasm)
-            .args(["3000"])
-            .seed(7)
-            .via([Via::Steps])
-            .units(["ticks"])
-            .run()
-            .await
-            .unwrap();
-        let divergence = report.divergence.clone().expect("a stepped split diverged");
-        assert_eq!(divergence.what, "memory page 0", "{name}: {divergence}");
-        assert_eq!(divergence.operation, None, "{name}: {divergence}");
-        assert_eq!(divergence.via, Via::Steps);
-        // A breakpoint at the batch's first point, a step to its second.
-        assert_eq!(
-            divergence.point,
-            report.points.get(1).cloned(),
-            "{name}: {divergence}"
-        );
-    }
-}
-
-/// Keeping no `woke`, both counters are split invariant through steps
-/// too, in every unit: a breakpoint at each batch's first point, then a
-/// step to each next one.
-#[tokio::test(flavor = "multi_thread")]
-async fn woke_blind_counters_are_split_invariant_through_steps() {
-    for (name, wat) in [
-        ("counter", fixture("turn-counter.wat")),
-        ("units", fixture("turn-counter-units.wat")),
-    ] {
-        let dir = tempfile::tempdir().unwrap();
-        let wasm = artifact(dir.path(), name, &woke_blind(&wat));
-        let report = SplitCheck::new(wasm)
-            .args(["6000"])
-            .seed(7)
-            .work(40)
-            .run()
-            .await
-            .unwrap();
-        assert!(report.passed(), "{name}: {report}");
-        assert!(report.held_at_horizon, "{name}: {report}");
-    }
+    assert_eq!(points, (1..59).map(|n| n * 100).collect::<Vec<_>>());
+    assert!(report.skipped.is_empty(), "{report}");
 }
 
 /// Spec 16, *Split invariance holds in every unit*: the units counter
 /// splits in `ticks` and in `beats` (inside the wake turn's beat run, and
-/// on coarse steps), explicitly and at a seeded sample, and every run
-/// matches.
+/// on coarse steps), explicitly and at a seeded sample, through limits and
+/// steps, and every run matches. A point not before the horizon is
+/// reported skipped.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_units_counter_is_split_invariant_in_every_unit() {
     let dir = tempfile::tempdir().unwrap();
@@ -193,8 +165,7 @@ async fn the_units_counter_is_split_invariant_in_every_unit() {
     let report = SplitCheck::new(wasm)
         .args(["6000"])
         .seed(7)
-        .via([Via::Limits])
-        .work(24)
+        .work(40)
         .sample(6, 11)
         .at(Point::in_unit("beats", 5300))
         .at(Point::primary(999_999))
@@ -203,23 +174,31 @@ async fn the_units_counter_is_split_invariant_in_every_unit() {
         .unwrap();
     assert!(report.passed(), "{report}");
     assert_eq!(report.units, ["ticks", "beats"]);
-    let in_beats = |at: u64| report.points.contains(&Point::in_unit("beats", at));
-    assert!(in_beats(5300), "{report}");
+    assert!(
+        report.points.contains(&Point::in_unit("beats", 5300)),
+        "{report}"
+    );
     assert!(report.points.iter().any(|p| p.unit.is_none()));
-    // Past the end: skipped, and said so.
-    assert_eq!(report.skipped, [Point::primary(999_999)]);
+    assert!(
+        report
+            .skipped
+            .iter()
+            .any(|s| s.point == Point::primary(999_999)),
+        "{report}"
+    );
 }
 
-/// A guest that redoes count-N work at a turn's start is caught at a
-/// drain count no straight turn begins at, and the divergence names the
-/// unit and count, the operation, and the extra drain the split made.
+/// A guest that redoes count-N work at a turn's start is caught through
+/// limits at a drain count, and the divergence names the unit and count,
+/// the operation, and the extra drain the split made.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_guest_redoing_work_at_its_count_is_caught() {
+async fn a_guest_redoing_work_at_its_count_is_caught_through_limits() {
     let dir = tempfile::tempdir().unwrap();
-    let wasm = artifact(dir.path(), "eager", &eager_counter());
+    let wasm = artifact(dir.path(), "eager", &eager_counter(100));
     let report = SplitCheck::new(wasm)
         .args(["3000"])
         .seed(7)
+        .quanta([])
         .via([Via::Limits])
         .run()
         .await
@@ -227,29 +206,72 @@ async fn a_guest_redoing_work_at_its_count_is_caught() {
     let divergence = report.divergence.clone().expect("the split diverged");
     let point = divergence.point.clone().expect("narrowed to one point");
     assert_eq!(point.unit, None);
-    assert!(point.at % 100 == 0 && point.at % 1000 != 0, "{divergence}");
+    assert_eq!(point.at % 100, 0, "{divergence}");
     assert_eq!(divergence.what, "operation", "{divergence}");
     assert!(divergence.operation.is_some());
     // The split run drained again, stamped at the split's count.
     let split = divergence.split.clone().unwrap();
-    let field = |v: &Value, k: &str| match v {
-        Value::Map(m) => m.get(k).cloned(),
-        _ => None,
-    };
     assert_eq!(
         field(&split, "path"),
         Some(Value::from("iso/server/requests/pending"))
     );
-    assert_eq!(
-        field(&split, "stamp").and_then(|s| match s {
-            Value::Integer(n) => u64::try_from(n).ok(),
-            Value::Unsigned(n) => Some(n),
-            _ => None,
-        }),
-        Some(point.at)
-    );
+    assert_eq!(int(field(&split, "stamp")), Some(point.at));
     let text = report.to_string();
-    assert!(text.contains(&format!("split at {}", point.at)), "{text}");
+    assert!(
+        text.contains(&format!(
+            "split at {} (via limits) diverged at operation",
+            point.at
+        )),
+        "{text}"
+    );
+}
+
+/// The same guest through steps alone, at two points whose step is the
+/// split (the review's probe p3): the step to 3100 lands there and its
+/// continuation drains again. A step trimmed short is resumed, never lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_redoing_work_at_its_count_is_caught_through_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = artifact(dir.path(), "eager", &eager_counter(100));
+    let report = SplitCheck::new(wasm)
+        .args(["4000"])
+        .seed(7)
+        .quanta([])
+        .singles(0)
+        .via([Via::Steps])
+        .work(0)
+        .at(Point::primary(3020))
+        .at(Point::primary(3100))
+        .run()
+        .await
+        .unwrap();
+    let divergence = report.divergence.clone().expect("the step diverged");
+    assert_eq!(divergence.via, Via::Steps);
+    assert_eq!(divergence.point, Some(Point::primary(3100)), "{divergence}");
+    assert_eq!(divergence.what, "operation", "{divergence}");
+}
+
+/// A guest that redoes count-N work only where its own quantum begins a
+/// turn (the review's probe p1) misbehaves in a run with that quantum, and
+/// the reference's turns do not end there: the quantum run diverges, named
+/// at the boundary that diverges alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_misbehaving_on_its_own_quantum_grid_is_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = artifact(dir.path(), "grid", &eager_counter(1000));
+    let report = SplitCheck::new(wasm)
+        .args(["6000"])
+        .seed(7)
+        .run()
+        .await
+        .unwrap();
+    let divergence = report.divergence.clone().expect("a quantum diverged");
+    assert!(matches!(divergence.via, Via::Quantum(_)), "{divergence}");
+    let point = divergence.point.clone().expect("named at a boundary");
+    assert_eq!(point.at % 1000, 0, "{divergence}");
+    assert!(divergence.operation.is_some(), "{divergence}");
+    let text = report.to_string();
+    assert!(text.contains("quantum"), "{text}");
 }
 
 /// A guest whose state counts its turns is caught at the horizon, by its
@@ -257,11 +279,12 @@ async fn a_guest_redoing_work_at_its_count_is_caught() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guest_counting_its_turns_is_caught_by_its_checkpoint() {
     let dir = tempfile::tempdir().unwrap();
-    let wasm = artifact(dir.path(), "calls", &turn_counting_counter());
+    let wasm = artifact(dir.path(), "calls", &turn_counting_counter(0));
     let report = SplitCheck::new(wasm)
         .args(["6000"])
         .seed(7)
         .until(Point::primary(2500))
+        .quanta([])
         .via([Via::Limits])
         .run()
         .await
@@ -271,6 +294,52 @@ async fn a_guest_counting_its_turns_is_caught_by_its_checkpoint() {
     assert_eq!(divergence.operation, None);
     assert!(divergence.point.is_some(), "{divergence}");
     assert!(report.held_at_horizon);
-    // Stopped at the horizon the caller gave: no point at or past it.
-    assert!(report.points.iter().all(|p| p.at < 2500), "{report}");
+}
+
+/// The same, counting only past tick 5000, in what was a straight run's
+/// last turn (the review's probe p2): every point is below the default
+/// horizon (the last count the guest works at), so the late count shows
+/// in the checkpoint there, through steps as through limits.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guest_counting_its_late_turns_is_caught() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = artifact(dir.path(), "late", &turn_counting_counter(5001));
+    for via in [Via::Limits, Via::Steps] {
+        let report = SplitCheck::new(&wasm)
+            .args(["6000"])
+            .seed(7)
+            .quanta([])
+            .via([via])
+            .run()
+            .await
+            .unwrap();
+        let divergence = report.divergence.clone().expect("the split diverged");
+        assert_eq!(divergence.what, "global calls", "{via}: {divergence}");
+        let point = divergence.point.clone().expect("named at a point");
+        assert!(point.at > 5000, "{via}: {divergence}");
+    }
+}
+
+/// A split that sends the guest into a loop it never leaves diverges
+/// (`end`, "did not finish"), rather than failing the check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_split_that_hangs_diverges() {
+    let dir = tempfile::tempdir().unwrap();
+    let wasm = artifact(dir.path(), "hang", &hanging_counter());
+    let report = SplitCheck::new(wasm)
+        .args(["3000"])
+        .seed(7)
+        .quanta([])
+        .singles(0)
+        .work(0)
+        .via([Via::Limits])
+        .at(Point::primary(150))
+        .timeout(Duration::from_secs(3))
+        .run()
+        .await
+        .unwrap();
+    let divergence = report.divergence.clone().expect("the hang diverged");
+    assert_eq!(divergence.what, "end", "{divergence}");
+    assert_eq!(divergence.point, Some(Point::primary(150)));
+    assert!(report.to_string().contains("did not finish"), "{report}");
 }

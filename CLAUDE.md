@@ -305,11 +305,15 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   `test/kit.test.ts` run it from the index alone and assert it names
   every fixture, so a new fixture needs a case. The guest half is
   `featherweight-conformance`'s `SplitCheck` (`fw check split`): runs
-  spawned `start: "held"`, a reference held and checkpointed at a
-  horizon, splits at every work count per unit through breakpoints and
-  steps, compared by operations, stamps and checkpoints, a diverging
-  batch bisected. The reference counters keep a stepped `woke` in
-  memory, so they pass through limits only
+  spawned `start: "held"`; a reference under a huge host quantum
+  (`RuntimeConfig::with_turn_quantum`) held and checkpointed at a
+  horizon (default: the last work count short of the end); quantum runs;
+  splits below the horizon at every work count per unit through
+  breakpoints and steps in interleaved batches, plus single-point runs;
+  compared by operations, stamps, checkpoints and ends, a diverging batch
+  bisected, a hung run a divergence. Only points actually split are
+  reported checked. The reference counters read `woke` only in
+  non-continuation turns, so they pass every way
 - **Async**: `AsyncReader`/`AsyncWriter` (borrowed futures) plus
   `DetachedReader`/`DetachedWriter` (futures that don't borrow the store,
   for concurrent in-flight operations) and the erased `SharedReader`/

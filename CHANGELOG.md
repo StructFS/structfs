@@ -13,17 +13,37 @@ marks changes that need caller edits or change observable behaviour.
 - featherweight-conformance (new crate), fw: the split-invariance check
   for Block authors (spec 16, *The split check*; open question 7
   resolved). `SplitCheck` runs a turn-driven guest seeded through a
-  management store, a reference run held and checkpointed at a horizon,
-  then runs split at every count where it does work in each declared
-  unit (bounded, plus a seeded sample and explicit points) through
-  breakpoints and through steps, and compares operations and stamps
-  (turn lines aside), the checkpoint at the horizon (memory by page
-  name, globals, `/iso`, counters) and the end; a diverging batch is
-  bisected and the `Divergence` names the unit and count, the operation
-  and what differed. `fw check split ARTIFACT` runs it (exit 0, 1 with
-  the divergence, 2 when it cannot run). Run on the reference counters
-  it passes through limits, and through steps names their kept `woke`
-  (their `read woke` aid) as a memory difference.
+  management store: a reference run under a huge host quantum, held and
+  checkpointed at a horizon (by default the last count short of its end
+  at which it works); runs under other host quanta (its own, one less,
+  and a small one); and runs split below the horizon at every count
+  where it does work in each declared unit (bounded, plus a seeded
+  sample and explicit points), through breakpoints and through steps,
+  in interleaved batches of up to 63, plus a few points split alone.
+  Each is compared with the reference by operations and stamps (turn
+  lines aside), the checkpoint at the horizon (memory by page name,
+  globals, `/iso`, counters) and the end; a run that does not finish in
+  time diverges; a diverging batch is bisected and the `Divergence`
+  names the unit and count, the operation and what differed. Only points
+  actually split count as checked; the rest are reported skipped. Every
+  run re-runs the guest and takes one full capture (for 1 GiB, about
+  1 GiB hashed and up to 1 GiB more held per run). `fw check split
+  ARTIFACT` runs it (exit 0, 1 with the divergence, 2 when it cannot
+  run).
+
+- featherweight-runtime: `RuntimeConfig::with_turn_quantum` (and
+  `Metering::turn_quantum`) gives every ordinary turn of a turn-driven
+  core-wasm Block the host's budget in place of its manifest's
+  `turn.quantum` (spec 16, *The manifest*: the host chooses each
+  budget).
+
+- featherweight-runtime, browser host: the reference counters
+  (`turn-counter.wat`, `turn-counter-units.wat`) read `iso/turn/woke` only
+  in a turn that does not continue the last, as spec 16's fixture
+  description says: they kept a stepped continuation's `woke` in memory,
+  which split invariance forbids. Every fixture built from them is
+  regenerated on both hosts (the variant binaries, the checkpoint and
+  `until` exports); their transcripts are unchanged.
 
 - featherweight-runtime, browser host: the host conformance kit (zaqaru's
   ask 8; spec 16, *The host conformance kit*). `tests/fixtures/kit.json`,
@@ -42,9 +62,9 @@ marks changes that need caller edits or change observable behaviour.
   "start": "held"}` takes the instance's management hold before any Block
   starts, so breakpoints set then are in force from its first turn and
   nothing runs until `paused false`; `start` is `"running"` (the default)
-  or `"held"`, anything else `invalid_argument`, and an instance that
-  cannot be held (run-driven, or replaying) `conflict`. `iso/proc` refuses
-  `"held"`. Before, a wrapped spawn ignored `start` and ran at once, so a
+  or `"held"`, anything else (or another key beside `definition` and
+  `grants`) `invalid_argument`, and an instance with a run-driven Block,
+  or one that will replay, `conflict`. `iso/proc` refuses `"held"`. Before, a wrapped spawn ignored `start` and ran at once, so a
   breakpoint could only be set racing the first turn.
 
 - browser host: a publishable npm package, `featherweight-browser-host`

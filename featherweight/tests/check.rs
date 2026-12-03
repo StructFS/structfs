@@ -34,7 +34,7 @@ fn text(output: &Output) -> String {
 }
 
 #[test]
-fn the_counter_passes_through_limits() {
+fn the_counter_passes() {
     let dir = tempfile::tempdir().unwrap();
     // An artifact named `.wasm` may hold the text format.
     std::fs::write(dir.path().join("counter.wasm"), counter()).unwrap();
@@ -48,8 +48,6 @@ fn the_counter_passes_through_limits() {
             "3000",
             "--seed",
             "7",
-            "--via",
-            "limits",
         ],
     );
     assert_eq!(output.status.code(), Some(0), "{}", text(&output));
@@ -58,7 +56,9 @@ fn the_counter_passes_through_limits() {
         stdout.contains("split invariant at every point"),
         "{stdout}"
     );
-    assert!(stdout.contains("29 point(s)"), "{stdout}");
+    // Every drain below the horizon (2900), split both ways.
+    assert!(stdout.contains("28 point(s) split"), "{stdout}");
+    assert!(stdout.contains("quanta [415, 999, 1000]"), "{stdout}");
 }
 
 #[test]
@@ -87,12 +87,14 @@ fn a_guest_redoing_work_at_a_split_is_named() {
             "3000",
             "--via",
             "limits",
+            "--quantum",
+            "0",
         ],
     );
     assert_eq!(output.status.code(), Some(1), "{}", text(&output));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("split at 100 (via limits) diverged: operation at operation"),
+        stdout.contains("split at 100 (via limits) diverged at operation"),
         "{stdout}"
     );
     assert!(stdout.contains("\"stamp\":100"), "{stdout}");

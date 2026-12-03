@@ -170,16 +170,20 @@ which no transcript or session log holds.
 
 `fw check split ARTIFACT` checks your own turn-driven guest's split
 invariance (spec 16, *The split check*; `featherweight-conformance`): it
-runs the guest seeded (`--seed`, default 0), straight and then with its
-turns split at every count where it does work in each declared unit
-(`--max-work`, `--sample`, `--point [UNIT=]N`, `--unit`), through
-breakpoints and through steps (`--via`), and compares operations, stamps
-and checkpoints. `--arg` passes arguments, `--input FILE` or
-`--open-input` gives it a console, `--until [UNIT=]N` stops every run
-there (a guest that never finishes needs it), and an assembly definition
-with `--block NAME` checks one Block of an assembly. It exits 0 when
-every split matches, 1 naming the first that does not (its unit and
-count, the operation and what differed), and 2 when the check cannot run.
+runs the guest seeded (`--seed`, default 0): a reference whose turns end
+only where the guest's own returns end them, runs under host quanta
+(`--quantum`), and runs with its turns split below the horizon at every
+count where it does work in each declared unit (`--max-work`, `--sample`,
+`--point [UNIT=]N`, `--unit`, `--singles`), through breakpoints and
+through steps (`--via`), and compares operations, stamps, checkpoints and
+ends. `--arg` passes arguments, `--input FILE` or `--open-input` gives it
+a console, `--until [UNIT=]N` stops every run there (a guest that never
+finishes needs it), and an assembly definition with `--block NAME` checks
+one Block of an assembly. It exits 0 when every run matches, 1 naming the
+first that does not (its unit and count, the operation and what differed;
+a run that does not finish in time is one), and 2 when the check cannot
+run. Each run re-runs the guest and takes one full capture: budget about
+twice the guest's memory, and one capture's hashing, per run.
 
 ### Stopping
 

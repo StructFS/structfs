@@ -1,49 +1,69 @@
 //! The split-invariance check
 //! ([spec 16](https://github.com/StructFS/structfs/blob/main/isotope/spec/16-turns-and-checkpoints.md),
-//! *Continuation and split invariance*, *Conformance*).
+//! *Continuation and split invariance*, *The split check*).
 //!
 //! A turn-driven Block promises that a turn ended early, at a target in
 //! any declared unit (by its budget, a `turn_limit` or a step), and
 //! continued, reaches the same memory, mutable globals, boundary
 //! operations and counters as the turn not split. The runtime relies on it
 //! whenever it splits a turn (a seek or `until` by unit, a breakpoint, a
-//! step) and cannot check it in general. A replay checks most of it, but
-//! not which side of a split an operation stamped exactly at the split's
-//! count falls on. This check does.
+//! step) and whenever a host picks a turn's budget, and cannot check it in
+//! general. A replay checks most of it, but not which side of a split an
+//! operation stamped exactly at the split's count falls on. This check
+//! does.
 //!
 //! [`SplitCheck`] runs a guest on the reference runtime, under `Seeded`
-//! determinism, through a management store, recording its transcript:
+//! determinism, through a management store, recording its transcript,
+//! every run spawned held so its breakpoints are in force from its first
+//! turn:
 //!
-//! 1. the **reference** run: straight through, except for one breakpoint at
-//!    the **horizon**, where the Block is held and checkpointed. Given
-//!    ([`SplitCheck::until`]), every run stops there; by default it is the
-//!    boundary where a straight run began its last turn, and every run goes
-//!    on from it to its end;
-//! 2. **split** runs: the same, with the Block's turns also split at chosen
-//!    counts in one declared unit — every count where the reference run
-//!    does work (each operation's stamp in that unit), a seeded random
+//! 1. a **probe** run, straight through with the Block's own quantum: its
+//!    units, its quantum (its first turn's budget), and the **horizon**:
+//!    the caller's ([`SplitCheck::until`]), or by default the last count in
+//!    the primary unit at which it does work;
+//! 2. the **reference** run, with a host quantum of [`REFERENCE_QUANTUM`]
+//!    (so its turns end only where the Block goes idle, stops or finishes,
+//!    and at the horizon), held and checkpointed at the horizon (and, by
+//!    default, going on from there to its end);
+//! 3. **quantum** runs, the reference with the Block's own quantum and
+//!    others ([`SplitCheck::quanta`]): every turn boundary a quantum makes
+//!    is a split the reference does not have;
+//! 4. **split** runs, the reference with its turns also split at chosen
+//!    counts in one declared unit — every count below the horizon where the
+//!    reference does work (each operation's stamp in that unit), a seeded
 //!    sample, and explicit points — through breakpoints (limits, as a seek
-//!    or `until` splits a turn) or through steps from point to point.
+//!    or `until` splits a turn) or through steps from point to point, in
+//!    interleaved batches (batch `i` takes points `i`, `i + k`, `i + 2k`, …,
+//!    so its split turns stay long and varied), and a seeded handful of
+//!    points each split alone.
 //!
-//! Each split run is compared with the reference: the Block's operations
-//! and their stamps (turn and turned lines aside: they record the runtime's
-//! calls), and, at the horizon, its checkpoint (memory by its content-
-//! addressed pages, mutable globals, `/iso` state and counters). Runs that
-//! end before the horizon compare their exit codes and final counters. A
-//! batch of points that diverges is bisected to the one point that does,
-//! and the [`Divergence`] names its unit and count, the operation index and
-//! what differed.
+//! Each run is compared with the reference: the Block's operations and
+//! their stamps (turn and turned lines aside: they record the runtime's
+//! calls), its checkpoint at the horizon (memory by its content-addressed
+//! pages, mutable globals, `/iso` state and counters), and its end (exit
+//! code, last stamp). Every point is below the horizon, so a split's effect
+//! on state is seen there. A run that does not finish in time diverges
+//! (`"end"`). A diverging batch is bisected to the one point that diverges
+//! alone, and the [`Divergence`] names its unit and count, the operation
+//! index and what differed. Points a run could not split (already passed,
+//! or stepped over) are reported in [`Report::skipped`], never as checked.
 //!
-//! The comparison never holds memory bytes: checkpoints name pages by
-//! their SHA-256, so a 1 GiB image costs one capture per run (incremental
-//! with the guest's `written_pages`) and a comparison of page names. A
-//! batch of up to [`MAX_BATCH`] points shares one run, so the runs a check
-//! takes grow with the points over the batch size, not with the points.
+//! **Cost.** Every run starts a fresh runtime and re-runs the guest from
+//! its start to the horizon (and on to its end by default), and takes one
+//! capture there that hashes every non-zero page of its memory and holds a
+//! copy of it in that run's in-memory archive until the run ends: for a
+//! guest with a 1 GiB memory, about 1 GiB of SHA-256 and up to 1 GiB more
+//! RAM per run, at peak twice the guest's memory. The comparison itself
+//! holds no memory bytes, only page names. A check takes 2 + |quanta| +
+//! units × ways × ⌈points / batch⌉ + units × singles runs, plus about
+//! 2·log2(batch) more to narrow a divergence: with the defaults (63 points
+//! a batch, both ways, 4 singles), 256 work counts in one unit take 2 + 3 +
+//! 10 + 4 = 19 runs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use featherweight_runtime::{
     host_store, transcript, BlockState, BlockView, Determinism, HostStore, ManagementStore,
@@ -61,6 +81,14 @@ pub const MAX_BATCH: usize = 63;
 /// How many of the counts where the guest does work are checked per unit
 /// by default (evenly spaced when there are more).
 pub const DEFAULT_MAX_WORK: usize = 256;
+
+/// The reference run's host quantum (spec 16, *The manifest*: the host
+/// chooses each budget): large enough that its turns end only where the
+/// Block goes idle, stops or finishes, or at a breakpoint.
+pub const REFERENCE_QUANTUM: u64 = 1 << 48;
+
+/// How many points per unit are also split alone by default.
+pub const DEFAULT_SINGLES: usize = 4;
 
 /// A count in one of the Block's units: `unit` names a declared unit
 /// (`None`: the primary unit, `turn_stamp`).
@@ -122,8 +150,8 @@ impl std::fmt::Display for Point {
     }
 }
 
-/// How a split run ends the Block's turns early.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// How a run ends the Block's turns early.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Via {
     /// A breakpoint at each point: the runtime trims the turn that crosses
     /// it with a budget, or a `turn_limit` in another unit, exactly as a
@@ -134,16 +162,22 @@ pub enum Via {
     /// return is not a continuation, so the remaining points become
     /// breakpoints there). A stepped continuation's `iso/turn/woke` reads
     /// `step` where a budget one reads `budget`; a Block must not act
-    /// differently for it, and this is how that is checked.
+    /// differently for it, and this is how that is checked. The batch's
+    /// first point is split by its breakpoint, so a divergence it alone
+    /// causes is named at the second (a limits run names it at the first).
     Steps,
+    /// No breakpoints: every ordinary turn's budget is this host quantum,
+    /// so its turns end where the reference's do not.
+    Quantum(u64),
 }
 
 impl std::fmt::Display for Via {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Via::Limits => "limits",
-            Via::Steps => "steps",
-        })
+        match self {
+            Via::Limits => f.write_str("limits"),
+            Via::Steps => f.write_str("steps"),
+            Via::Quantum(q) => write!(f, "quantum {q}"),
+        }
     }
 }
 
@@ -157,9 +191,11 @@ pub enum CheckError {
     NotTurnDriven(String),
     /// A unit the Block does not declare.
     UnknownUnit(String),
-    /// A run did not reach its end or horizon in time.
+    /// The probe or the reference run did not reach its end or horizon in
+    /// time (a split run that does not is a [`Divergence`]).
     Timeout(String),
-    /// The reference run failed: there is nothing to compare with.
+    /// The probe or the reference run failed: there is nothing to compare
+    /// with.
     ReferenceFailed(String),
 }
 
@@ -188,14 +224,16 @@ impl From<Error> for CheckError {
     }
 }
 
-/// The first difference a split run showed from the reference run.
+/// The first difference a run showed from the reference run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Divergence {
     /// The split point it was narrowed to (through steps, the target of
-    /// the step that diverged); `None` when the batch diverged together but
-    /// no one of its points did alone.
+    /// the step that diverged; for a quantum, the boundary whose split
+    /// diverged alone); `None` when the batch diverged together but no one
+    /// of its points did alone.
     pub point: Option<Point>,
-    /// The batch of points that diverged.
+    /// The batch of points that diverged (empty for a quantum run that no
+    /// single boundary explains).
     pub batch: Vec<Point>,
     /// How the turns were split.
     pub via: Via,
@@ -205,7 +243,8 @@ pub struct Divergence {
     pub operation: Option<u64>,
     /// What differed: `"operation"`, `"missing operation"`, `"extra
     /// operation"`, a checkpoint field (`"memory page 2"`, `"global
-    /// calls"`, `"iso.clock"`, `"stamp"`), `"end"`, `"exit code"`.
+    /// calls"`, `"iso.clock"`, `"stamp"`), `"end"` (a run that ended
+    /// otherwise, or did not finish in time), `"exit code"`.
     pub what: String,
     /// The reference run's side (an operation line, a field's value).
     pub straight: Option<Value>,
@@ -215,21 +254,24 @@ pub struct Divergence {
 
 impl std::fmt::Display for Divergence {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match &self.point {
-            Some(point) => write!(f, "split at {point} (via {})", self.via)?,
-            None => {
+        match (&self.point, self.via) {
+            (Some(point), Via::Quantum(q)) => {
+                write!(f, "quantum {q}: its boundary at {point} (split alone)")?
+            }
+            (None, Via::Quantum(q)) => write!(f, "quantum {q}")?,
+            (Some(point), via) => write!(f, "split at {point} (via {via})")?,
+            (None, via) => {
                 let batch: Vec<String> = self.batch.iter().map(ToString::to_string).collect();
                 write!(
                     f,
-                    "splits at {} together (via {}; no one of them alone)",
-                    batch.join(", "),
-                    self.via
+                    "splits at {} together (via {via}; no one of them alone)",
+                    batch.join(", ")
                 )?
             }
         }
-        write!(f, " diverged: {}", self.what)?;
-        if let Some(op) = self.operation {
-            write!(f, " at operation {op}")?;
+        match self.operation {
+            Some(op) => write!(f, " diverged at operation {op} ({})", self.what)?,
+            None => write!(f, " diverged: {}", self.what)?,
         }
         let side = |v: &Option<Value>| {
             v.as_ref()
@@ -245,6 +287,17 @@ impl std::fmt::Display for Divergence {
     }
 }
 
+/// A point that was chosen but not split, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Skipped {
+    /// The point.
+    pub point: Point,
+    /// Why it was not split: at 0 or not before the horizon, in a unit
+    /// not split, or passed before its breakpoint or step (a coarse unit
+    /// stepping over it).
+    pub why: String,
+}
+
 /// What a check did, and what it found.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Report {
@@ -252,24 +305,28 @@ pub struct Report {
     pub primary: String,
     /// The units split in.
     pub units: Vec<String>,
-    /// Where every run was held and compared.
+    /// Where every run was held, checkpointed and compared.
     pub horizon: Point,
     /// Whether the reference run reached the horizon (`false`: it finished
     /// first, and the runs compared their ends).
     pub held_at_horizon: bool,
-    /// The points checked, by unit.
+    /// The Block's own quantum (its first turn's budget in the probe).
+    pub quantum: Option<u64>,
+    /// The host quanta whose runs were compared.
+    pub quanta: Vec<u64>,
+    /// The points split, in every way asked for (each actually split:
+    /// its breakpoint hit, or its step landed on it).
     pub points: Vec<Point>,
-    /// Explicit points that were not checked: at 0, at or past where the
-    /// reference run stopped, or in a unit not split.
-    pub skipped: Vec<Point>,
-    /// The runs the check took, the reference included.
+    /// Points chosen but not split, with why.
+    pub skipped: Vec<Skipped>,
+    /// The runs the check took, the probe and reference included.
     pub runs: usize,
     /// The first divergence, if any.
     pub divergence: Option<Divergence>,
 }
 
 impl Report {
-    /// Whether no split diverged.
+    /// Whether no run diverged.
     pub fn passed(&self) -> bool {
         self.divergence.is_none()
     }
@@ -288,11 +345,18 @@ impl std::fmt::Display for Report {
             .iter()
             .map(|unit| format!("{} in {unit}", per_unit.get(unit.as_str()).unwrap_or(&0)))
             .collect();
+        let quanta: Vec<String> = self.quanta.iter().map(ToString::to_string).collect();
         writeln!(
             f,
-            "split check: {} point(s) ({}), horizon {} ({}), {} run(s)",
+            "split check{}: {} point(s) split ({}), quanta [{}], horizon {} ({}), {} run(s)",
+            if self.divergence.is_some() {
+                " (stopped at its first divergence)"
+            } else {
+                ""
+            },
             self.points.len(),
             counts.join(", "),
+            quanta.join(", "),
             self.horizon,
             if self.held_at_horizon {
                 "held and checkpointed there"
@@ -301,11 +365,8 @@ impl std::fmt::Display for Report {
             },
             self.runs
         )?;
-        for point in &self.skipped {
-            writeln!(
-                f,
-                "skipped {point}: never reached (at 0, at or past where the reference run stopped, or in a unit not split)"
-            )?;
+        for skipped in &self.skipped {
+            writeln!(f, "skipped {}: {}", skipped.point, skipped.why)?;
         }
         match &self.divergence {
             None => write!(f, "split invariant at every point"),
@@ -350,18 +411,31 @@ pub struct SplitCheck {
     max_work: usize,
     sample: usize,
     sample_seed: u64,
+    singles: usize,
     explicit: Vec<Point>,
     units: Option<Vec<String>>,
     via: Vec<Via>,
+    quanta: Option<Vec<u64>>,
     batch: usize,
+    timeout: Duration,
+}
+
+/// One run's plan.
+#[derive(Clone, Copy)]
+struct Plan<'a> {
+    quantum: Option<u64>,
+    horizon: Option<&'a Point>,
+    splits: &'a [Point],
+    via: Via,
+    finish: bool,
     timeout: Duration,
 }
 
 impl SplitCheck {
     /// Check the guest artifact at `artifact` (a core-wasm module named
     /// `*.wasm`, binary or text), loaded as `fw` loads a Block's artifact:
-    /// its manifest is its own `manifest` export. It runs alone, as block `guest` of an
-    /// assembly `split` (transcript key `split/guest`).
+    /// its manifest is its own `manifest` export. It runs alone, as block
+    /// `guest` of an assembly `split` (transcript key `split/guest`).
     pub fn new(artifact: impl Into<PathBuf>) -> Self {
         let artifact = artifact.into();
         let base_dir = artifact
@@ -407,10 +481,12 @@ impl SplitCheck {
             max_work: DEFAULT_MAX_WORK,
             sample: 0,
             sample_seed: 0,
+            singles: DEFAULT_SINGLES,
             explicit: Vec::new(),
             units: None,
             via: vec![Via::Limits, Via::Steps],
-            batch: 32,
+            quanta: None,
+            batch: MAX_BATCH,
             timeout: Duration::from_secs(120),
         }
     }
@@ -455,8 +531,8 @@ impl SplitCheck {
     }
 
     /// Adjust each run's runtime configuration (an engine with a raised
-    /// memory limit, a registered loader). Transcripts and determinism are
-    /// the check's.
+    /// memory limit, a registered loader). Transcripts, determinism and
+    /// the turn quantum are the check's.
     pub fn configure(
         mut self,
         configure: impl Fn(RuntimeConfig) -> RuntimeConfig + Send + Sync + 'static,
@@ -466,11 +542,10 @@ impl SplitCheck {
     }
 
     /// The horizon: every run stops there, held, and is checkpointed and
-    /// compared. Points are chosen before it. Without one, the check first
-    /// runs the guest straight to its end; the horizon is then the
-    /// boundary where that run began its last turn (in the primary unit),
-    /// and every run is checkpointed there and goes on to its end, so the
-    /// whole run is compared. A guest that never finishes needs one.
+    /// compared; points are chosen below it. Without one, it is the last
+    /// count in the primary unit at which a straight run does work, and
+    /// every run goes on from it to its end (its operations and end
+    /// compared too). A guest that never finishes needs one.
     pub fn until(mut self, horizon: Point) -> Self {
         self.until = Some(horizon);
         self
@@ -492,6 +567,13 @@ impl SplitCheck {
         self
     }
 
+    /// Also split `n` of the chosen points per unit alone, one run each,
+    /// drawn from the sample seed ([`DEFAULT_SINGLES`] by default).
+    pub fn singles(mut self, n: usize) -> Self {
+        self.singles = n;
+        self
+    }
+
     /// Also check `point`.
     pub fn at(mut self, point: Point) -> Self {
         self.explicit.push(point);
@@ -504,20 +586,36 @@ impl SplitCheck {
         self
     }
 
-    /// How turns are split (by default, both ways, each in its own runs).
+    /// How turns are split at the chosen points (by default, both ways,
+    /// each in its own runs). A [`Via::Quantum`] here is ignored: quanta
+    /// are [`Self::quanta`].
     pub fn via(mut self, via: impl IntoIterator<Item = Via>) -> Self {
-        self.via = via.into_iter().collect();
+        self.via = via
+            .into_iter()
+            .filter(|via| !matches!(via, Via::Quantum(_)))
+            .collect();
         self
     }
 
-    /// Points per run, at most [`MAX_BATCH`] (32 by default). A diverging
-    /// batch is bisected.
+    /// The host quanta to compare runs under (each one run). By default:
+    /// the Block's own quantum, one less (coprime with it), and one that
+    /// makes about seven turns before the horizon. Empty: none.
+    pub fn quanta(mut self, quanta: impl IntoIterator<Item = u64>) -> Self {
+        self.quanta = Some(quanta.into_iter().filter(|q| *q > 0).collect());
+        self
+    }
+
+    /// Points per run, at most [`MAX_BATCH`] (the default). A diverging
+    /// batch is bisected. A batch is one run of up to that many splits, not
+    /// that many independent checks; [`Self::singles`] adds those.
     pub fn batch(mut self, points: usize) -> Self {
         self.batch = points.clamp(1, MAX_BATCH);
         self
     }
 
-    /// How long one run may take (120 s by default).
+    /// How long the probe and reference runs may take (120 s by default).
+    /// Every other run may take ten times the reference's time and 10 s
+    /// more, at most this; one that takes longer diverges (`"end"`).
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -531,31 +629,59 @@ impl SplitCheck {
     /// Run the check on the current Tokio runtime (a multi-threaded one:
     /// Blocks run on its blocking pool).
     pub async fn run(&self) -> Result<Report, CheckError> {
-        let mut runs = 0;
-        // The horizon: given, or the boundary where a straight run began
-        // its last turn (where it last stood still before finishing).
+        let finish = self.until.is_none();
+        // 1. The probe: straight, with the Block's own quantum.
+        let probe = self
+            .run_once(Plan {
+                quantum: None,
+                horizon: None,
+                splits: &[],
+                via: Via::Limits,
+                finish: true,
+                timeout: self.timeout,
+            })
+            .await?;
+        if let End::Failed(why) = &probe.end {
+            return Err(CheckError::ReferenceFailed(why.clone()));
+        }
+        let units = probe.units.clone();
         let horizon = match &self.until {
             Some(horizon) => horizon.clone(),
             None => {
-                runs += 1;
-                let straight = self.run_once(None, &[], Via::Limits).await?;
-                let at = |stamp: &Value| counter(stamp, &straight.units.primary, &straight.units);
-                let n = straight.turned.len();
-                let before_last = n
-                    .checked_sub(2)
-                    .and_then(|i| at(&straight.turned[i]))
-                    .filter(|at| *at > 0);
-                let last = straight.turned.last().and_then(at).unwrap_or(0);
-                Point::primary(before_last.unwrap_or(last))
+                // The last work count short of the end: a run that
+                // finishes at its last count never stands still there.
+                let at = |stamp: &Value| counter(stamp, &units.primary, &units);
+                let end = probe.turned.last().and_then(at).unwrap_or(0);
+                let work = probe
+                    .ops
+                    .iter()
+                    .filter_map(|op| op.stamp.as_ref().and_then(at))
+                    .filter(|at| *at > 0 && *at < end)
+                    .max();
+                Point::primary(work.unwrap_or(end))
             }
         };
-        runs += 1;
-        let reference = self.run_once(Some(&horizon), &[], Via::Limits).await?;
-        let units = reference.units.clone();
         units.check(&horizon)?;
         for point in &self.explicit {
             units.check(point)?;
         }
+        // 2. The reference: turns end only where the Block's own returns
+        // end them, and at the horizon.
+        let started = Instant::now();
+        let reference = self
+            .run_once(Plan {
+                quantum: Some(REFERENCE_QUANTUM),
+                horizon: Some(&horizon),
+                splits: &[],
+                via: Via::Limits,
+                finish,
+                timeout: self.timeout,
+            })
+            .await?;
+        if let End::Failed(why) = &reference.end {
+            return Err(CheckError::ReferenceFailed(why.clone()));
+        }
+        let timeout = (started.elapsed() * 10 + Duration::from_secs(10)).min(self.timeout);
         let split_units: Vec<String> = match &self.units {
             Some(chosen) => {
                 for unit in chosen {
@@ -572,39 +698,157 @@ impl SplitCheck {
             }
             None => units.names.clone(),
         };
-        let (points, skipped) = self.select(&reference, &units, &split_units, &horizon);
+        let (chosen, mut skipped) = self.select(&reference, &units, &split_units, &horizon);
+        let own = probe.first_budget;
+        let quanta: Vec<u64> = match &self.quanta {
+            Some(quanta) => quanta.clone(),
+            None => {
+                let own = own.unwrap_or(1);
+                let at_horizon = reference
+                    .held
+                    .as_ref()
+                    .and_then(|stamp| counter(stamp, &units.primary, &units))
+                    .unwrap_or(horizon.at);
+                vec![
+                    own,
+                    own.saturating_sub(1).max(1),
+                    (at_horizon / 7).max(1) | 1,
+                ]
+            }
+        }
+        .into_iter()
+        .filter(|q| *q < REFERENCE_QUANTUM)
+        .collect::<BTreeSet<u64>>()
+        .into_iter()
+        .collect();
         let mut report = Report {
             primary: units.primary.clone(),
             units: split_units.clone(),
             horizon: horizon.clone(),
             held_at_horizon: reference.held.is_some(),
-            points: points.iter().flat_map(|(_, p)| p.clone()).collect(),
-            skipped,
-            runs,
+            quantum: own,
+            quanta: quanta.clone(),
+            points: Vec::new(),
+            skipped: Vec::new(),
+            runs: 2,
             divergence: None,
         };
-        for (_, unit_points) in &points {
+        let check = Checking {
+            check: self,
+            reference: &reference,
+            horizon: &horizon,
+            finish,
+            timeout,
+        };
+        // 3. Quantum runs.
+        for q in &quanta {
+            report.runs += 1;
+            let plan = check.plan(Some(*q), &[], Via::Quantum(*q));
+            let found = match check.split_run(plan).await? {
+                Ok(run) => compare(&reference, &run).map(|d| (d, run)),
+                Err(hung) => Some((hung, reference.clone_shallow())),
+            };
+            let Some((difference, run)) = found else {
+                continue;
+            };
+            // The boundaries this quantum made that the reference has
+            // not: split alone, by limits, the first that diverges.
+            let primary = |stamp: &Value| counter(stamp, &units.primary, &units);
+            let ends: BTreeSet<u64> = reference.turned.iter().filter_map(primary).collect();
+            let candidates: Vec<Point> = run
+                .turned
+                .iter()
+                .filter_map(primary)
+                .filter(|at| *at > 0 && *at < horizon.at.max(1) && !ends.contains(at))
+                .collect::<BTreeSet<u64>>()
+                .into_iter()
+                .map(Point::primary)
+                .collect();
+            let mut narrowed = None;
+            for chunk in candidates.chunks(self.batch) {
+                report.runs += 1;
+                if let Some(found) = check.diverges(check.plan(None, chunk, Via::Limits)).await? {
+                    narrowed = Some(
+                        check
+                            .narrow(chunk, Via::Limits, found, &mut report.runs)
+                            .await?,
+                    );
+                    break;
+                }
+            }
+            let (point, difference, batch) = match narrowed {
+                Some((Some(point), found)) => (Some(point.clone()), found, vec![point]),
+                _ => (None, difference, Vec::new()),
+            };
+            report.divergence = Some(Divergence {
+                point,
+                batch,
+                via: Via::Quantum(*q),
+                operation: difference.operation,
+                what: difference.what,
+                straight: difference.straight,
+                split: difference.split,
+            });
+            return Ok(report);
+        }
+        // 4. Split runs: interleaved batches each way, then singles.
+        let mut split_by: BTreeMap<Point, BTreeSet<Via>> = BTreeMap::new();
+        let mut unsplit: BTreeMap<Point, String> = BTreeMap::new();
+        for (unit, points) in &chosen {
+            let batches = points.len().div_ceil(self.batch).max(1);
+            let interleaved: Vec<Vec<Point>> = (0..batches)
+                .map(|i| points.iter().skip(i).step_by(batches).cloned().collect())
+                .collect();
             for via in &self.via {
-                for batch in unit_points.chunks(self.batch) {
+                for batch in &interleaved {
                     report.runs += 1;
-                    let run = self.run_once(Some(&horizon), batch, *via).await?;
-                    let Some(difference) = compare(&reference, &run) else {
-                        continue;
+                    let run = match check.split_run(check.plan(None, batch, *via)).await? {
+                        Ok(run) => run,
+                        Err(hung) => {
+                            report.divergence =
+                                Some(check.named(batch, *via, hung, &mut report.runs).await?);
+                            return Ok(report);
+                        }
                     };
-                    let (point, difference) = self
-                        .narrow(
-                            &reference,
-                            &horizon,
-                            batch,
-                            *via,
-                            difference,
-                            &mut report.runs,
-                        )
-                        .await?;
+                    for point in &run.split {
+                        split_by.entry(point.clone()).or_default().insert(*via);
+                    }
+                    for (point, why) in &run.unsplit {
+                        unsplit.entry(point.clone()).or_insert_with(|| why.clone());
+                    }
+                    if let Some(difference) = compare(&reference, &run) {
+                        report.divergence = Some(
+                            check
+                                .named(batch, *via, difference, &mut report.runs)
+                                .await?,
+                        );
+                        return Ok(report);
+                    }
+                }
+            }
+            // A seeded handful split alone.
+            let mut state = self.sample_seed ^ fnv(unit) ^ 0x0515_71e5;
+            let mut alone = BTreeSet::new();
+            for _ in 0..self.singles.min(points.len()) {
+                alone.insert(
+                    points[(splitmix64(&mut state) % points.len() as u64) as usize].clone(),
+                );
+            }
+            for point in alone {
+                report.runs += 1;
+                let batch = [point.clone()];
+                let found = match check
+                    .split_run(check.plan(None, &batch, Via::Limits))
+                    .await?
+                {
+                    Ok(run) => compare(&reference, &run),
+                    Err(hung) => Some(hung),
+                };
+                if let Some(difference) = found {
                     report.divergence = Some(Divergence {
-                        point,
+                        point: Some(point.clone()),
                         batch: batch.to_vec(),
-                        via: *via,
+                        via: Via::Limits,
                         operation: difference.operation,
                         what: difference.what,
                         straight: difference.straight,
@@ -614,44 +858,32 @@ impl SplitCheck {
                 }
             }
         }
-        Ok(report)
-    }
-
-    /// Narrow a diverging batch to one point by bisection: the point and
-    /// its own difference, or `None` and the batch's when no single point
-    /// diverges alone.
-    async fn narrow(
-        &self,
-        reference: &Outcome,
-        horizon: &Point,
-        batch: &[Point],
-        via: Via,
-        difference: Difference,
-        runs: &mut usize,
-    ) -> Result<(Option<Point>, Difference), CheckError> {
-        // Through limits one point splits; through steps the least that
-        // does is a breakpoint and one step on, so a divergence is the
-        // step's target's, and the halves share their middle point (the
-        // step between them is checked too).
-        let (left, right) = match (via, batch) {
-            (Via::Limits, [point]) | (Via::Steps, [_, point]) => {
-                return Ok((Some(point.clone()), difference));
-            }
-            (Via::Steps, [_]) => return Ok((None, difference)),
-            (Via::Limits, _) => batch.split_at(batch.len() / 2),
-            (Via::Steps, _) => {
-                let mid = batch.len() / 2;
-                (&batch[..=mid], &batch[mid..])
-            }
-        };
-        for half in [left, right] {
-            *runs += 1;
-            let run = self.run_once(Some(horizon), half, via).await?;
-            if let Some(found) = compare(reference, &run) {
-                return Box::pin(self.narrow(reference, horizon, half, via, found, runs)).await;
+        // Checked: split in every way asked for.
+        for (_, points) in &chosen {
+            for point in points {
+                let ways = split_by.get(point).cloned().unwrap_or_default();
+                if self.via.iter().all(|via| ways.contains(via)) {
+                    report.points.push(point.clone());
+                } else {
+                    let missing: Vec<String> = self
+                        .via
+                        .iter()
+                        .filter(|via| !ways.contains(via))
+                        .map(ToString::to_string)
+                        .collect();
+                    let why = unsplit
+                        .get(point)
+                        .cloned()
+                        .unwrap_or_else(|| "never reached".to_string());
+                    skipped.push(Skipped {
+                        point: point.clone(),
+                        why: format!("not split via {}: {why}", missing.join(", ")),
+                    });
+                }
             }
         }
-        Ok((None, difference))
+        report.skipped = skipped;
+        Ok(report)
     }
 
     /// The points to check, by unit (in declaration order), and the
@@ -662,27 +894,39 @@ impl SplitCheck {
         units: &Units,
         split_units: &[String],
         horizon: &Point,
-    ) -> (Vec<(String, Vec<Point>)>, Vec<Point>) {
-        // Each unit's counter where the reference stopped (at the horizon,
-        // or at its end when the runs go on past it): no point at or past
-        // it is reached.
+    ) -> (Vec<(String, Vec<Point>)>, Vec<Skipped>) {
+        // Each unit's counter at the horizon (or where the reference
+        // finished, short of it): every point is below it, so its effect
+        // on the state is seen there.
         let bound = |unit: &str| -> u64 {
-            let at_end = reference
-                .final_stamp()
+            let at = reference
+                .held
+                .as_ref()
+                .or(reference.turned.last())
                 .and_then(|stamp| counter(stamp, unit, units))
                 .unwrap_or(0);
-            if self.until.is_some() && units.name_of(horizon) == unit {
-                at_end.min(horizon.at)
+            if units.name_of(horizon) == unit {
+                at.min(horizon.at)
             } else {
-                at_end
+                at
             }
         };
         let mut selected = Vec::new();
         let mut skipped = Vec::new();
         for point in &self.explicit {
             let unit = units.name_of(point);
-            if !split_units.contains(&unit) || point.at == 0 || point.at >= bound(&unit) {
-                skipped.push(point.clone());
+            let why = if !split_units.contains(&unit) {
+                Some("in a unit not split")
+            } else if point.at == 0 || point.at >= bound(&unit) {
+                Some("at 0, or not before the horizon")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                skipped.push(Skipped {
+                    point: point.clone(),
+                    why: why.to_string(),
+                });
             }
         }
         for unit in split_units {
@@ -731,15 +975,10 @@ impl SplitCheck {
 
     /// One run: held from its start, the horizon (if any) and the splits
     /// (all in one unit) set as breakpoints, released, driven to the
-    /// horizon or its end; its transcript, and its checkpoint at the
-    /// horizon.
-    async fn run_once(
-        &self,
-        horizon: Option<&Point>,
-        splits: &[Point],
-        via: Via,
-    ) -> Result<Outcome, CheckError> {
-        let logs: Logs = Arc::default();
+    /// horizon and on to its end with `finish`; its transcript, and its
+    /// checkpoint at the horizon.
+    async fn run_once(&self, plan: Plan<'_>) -> Result<Outcome, CheckError> {
+        let logs: Arc<Mutex<HashMap<String, HostStore>>> = Arc::default();
         let provider: Arc<TranscriptProvider> = {
             let logs = logs.clone();
             Arc::new(move |key: &str| {
@@ -759,6 +998,9 @@ impl SplitCheck {
         config = config
             .with_transcripts(TranscriptMode::Record(provider))
             .with_determinism(Determinism::Seeded { seed: self.seed });
+        if let Some(quantum) = plan.quantum {
+            config = config.with_turn_quantum(quantum);
+        }
         if let Some(console) = &self.console {
             let console = console();
             config = config.with_stdio_provider(Arc::new(move |_: &str| {
@@ -785,11 +1027,7 @@ impl SplitCheck {
             key: self.key.clone(),
             cell: assembly.cell(&self.block),
         };
-        // Without a horizon of the caller's, the runs go on past it to
-        // their ends, so the last turn is compared too.
-        let finish = self.until.is_none();
-        let result =
-            tokio::time::timeout(self.timeout, driver.drive(horizon, splits, via, finish)).await;
+        let result = tokio::time::timeout(plan.timeout, driver.drive(plan)).await;
         // Whatever happened, the instance ends: held, it runs nothing more.
         let _ = put(&mut driver.mgmt, &driver.handle, Value::Null).await;
         let _ = assembly.shutdown(Duration::from_secs(5)).await;
@@ -799,11 +1037,11 @@ impl SplitCheck {
                 return Err(CheckError::Timeout(format!(
                     "a run of block '{}' did not reach {} within {:?}",
                     self.key,
-                    match horizon {
-                        Some(h) if !finish => format!("the horizon {h}"),
+                    match plan.horizon {
+                        Some(h) if !plan.finish => format!("the horizon {h}"),
                         _ => "its end".to_string(),
                     },
-                    self.timeout
+                    plan.timeout
                 )))
             }
         };
@@ -834,12 +1072,109 @@ impl SplitCheck {
         if let End::Finished { stamp, .. } = &mut outcome.end {
             *stamp = outcome.turned.last().cloned();
         }
-        if horizon.is_none() || splits.is_empty() {
-            if let End::Failed(why) = &outcome.end {
-                return Err(CheckError::ReferenceFailed(why.clone()));
+        Ok(outcome)
+    }
+}
+
+/// What every run after the reference shares.
+struct Checking<'a> {
+    check: &'a SplitCheck,
+    reference: &'a Outcome,
+    horizon: &'a Point,
+    finish: bool,
+    timeout: Duration,
+}
+
+impl Checking<'_> {
+    /// A run against the horizon: the reference's quantum unless `quantum`.
+    fn plan<'p>(&'p self, quantum: Option<u64>, splits: &'p [Point], via: Via) -> Plan<'p> {
+        Plan {
+            quantum: Some(quantum.unwrap_or(REFERENCE_QUANTUM)),
+            horizon: Some(self.horizon),
+            splits,
+            via,
+            finish: self.finish,
+            timeout: self.timeout,
+        }
+    }
+
+    /// A run, or the difference of one that did not finish in time: a
+    /// split that sends the guest into a loop or a wait it never leaves
+    /// diverges.
+    async fn split_run(&self, plan: Plan<'_>) -> Result<Result<Outcome, Difference>, CheckError> {
+        match self.check.run_once(plan).await {
+            Ok(run) => Ok(Ok(run)),
+            Err(CheckError::Timeout(_)) => Ok(Err(state(
+                "end",
+                Some(Value::from(end_text(&self.reference.end))),
+                Some(Value::from(format!(
+                    "did not finish within {:?}",
+                    plan.timeout
+                ))),
+            ))),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether a run diverges from the reference, and how.
+    async fn diverges(&self, plan: Plan<'_>) -> Result<Option<Difference>, CheckError> {
+        Ok(match self.split_run(plan).await? {
+            Ok(run) => compare(self.reference, &run),
+            Err(hung) => Some(hung),
+        })
+    }
+
+    /// The divergence of a batch, narrowed.
+    async fn named(
+        &self,
+        batch: &[Point],
+        via: Via,
+        difference: Difference,
+        runs: &mut usize,
+    ) -> Result<Divergence, CheckError> {
+        let (point, difference) = self.narrow(batch, via, difference, runs).await?;
+        Ok(Divergence {
+            point,
+            batch: batch.to_vec(),
+            via,
+            operation: difference.operation,
+            what: difference.what,
+            straight: difference.straight,
+            split: difference.split,
+        })
+    }
+
+    /// Narrow a diverging batch to one point by bisection: the point and
+    /// its own difference, or `None` and the batch's when no single point
+    /// diverges alone.
+    async fn narrow(
+        &self,
+        batch: &[Point],
+        via: Via,
+        difference: Difference,
+        runs: &mut usize,
+    ) -> Result<(Option<Point>, Difference), CheckError> {
+        // Through limits one point splits; through steps the least that
+        // does is a breakpoint and one step on, so a divergence is the
+        // step's target's, and the halves share their middle point (the
+        // step between them is checked too).
+        let (left, right) = match (via, batch) {
+            (Via::Steps, [_, point]) => return Ok((Some(point.clone()), difference)),
+            (Via::Steps, [_]) => return Ok((None, difference)),
+            (Via::Steps, _) => {
+                let mid = batch.len() / 2;
+                (&batch[..=mid], &batch[mid..])
+            }
+            (_, [point]) => return Ok((Some(point.clone()), difference)),
+            _ => batch.split_at(batch.len() / 2),
+        };
+        for half in [left, right] {
+            *runs += 1;
+            if let Some(found) = self.diverges(self.plan(None, half, via)).await? {
+                return Box::pin(self.narrow(half, via, found, runs)).await;
             }
         }
-        Ok(outcome)
+        Ok((None, difference))
     }
 }
 
@@ -851,9 +1186,6 @@ struct Driver {
     key: String,
     cell: Option<BlockView>,
 }
-
-/// Each Block's transcript, by key.
-type Logs = Arc<Mutex<HashMap<String, HostStore>>>;
 
 /// What [`Driver::drive`] found.
 struct Driven {
@@ -867,6 +1199,10 @@ struct Driven {
     cursor: Option<u64>,
     /// Whether the run stopped there (rather than going on to its end).
     stopped_at_horizon: bool,
+    /// The points it split: a breakpoint hit, or a step landed on.
+    split: BTreeSet<Point>,
+    /// The points it could not split, and why.
+    unsplit: Vec<(Point, String)>,
 }
 
 impl Driver {
@@ -877,12 +1213,12 @@ impl Driver {
         })
     }
 
+    /// Set a breakpoint: its id, or `None` when the counter had already
+    /// passed it (a coarse unit stepped over it).
     async fn set(&mut self, point: &Point) -> Result<Option<String>, CheckError> {
         let at = format!("{}/breakpoints", self.block);
         match put(&mut self.mgmt, &at, point.breakpoint()).await {
             Ok(path) => Ok(path.iter().last().map(str::to_string)),
-            // Already passed (a coarse unit stepped over it): it can never
-            // be reached, so it splits nothing.
             Err(Error::Conflict { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
@@ -899,15 +1235,35 @@ impl Driver {
         Ok(())
     }
 
+    /// Whether the Block's run has ended (finished, or failed).
+    fn ended(&self) -> bool {
+        self.cell
+            .as_ref()
+            .is_none_or(|cell| matches!(cell.state(), BlockState::Stopped | BlockState::Failed))
+    }
+
+    /// Set `point`'s breakpoint, keeping its id, or note it unsplit.
+    async fn arm(
+        &mut self,
+        point: &Point,
+        ids: &mut BTreeMap<String, Point>,
+        driven: &mut Driven,
+    ) -> Result<(), CheckError> {
+        match self.set(point).await? {
+            Some(id) => {
+                ids.insert(id, point.clone());
+            }
+            None => driven.unsplit.push((
+                point.clone(),
+                "already passed when its breakpoint was set".to_string(),
+            )),
+        }
+        Ok(())
+    }
+
     /// Hold at the start, set the breakpoints, release, and drive to the
     /// horizon (checkpointed there), and on to the end with `finish`.
-    async fn drive(
-        &mut self,
-        horizon: Option<&Point>,
-        splits: &[Point],
-        via: Via,
-        finish: bool,
-    ) -> Result<Driven, CheckError> {
+    async fn drive(&mut self, plan: Plan<'_>) -> Result<Driven, CheckError> {
         let units = Units::of(&self.turn().await?, &self.key)?;
         let mut driven = Driven {
             units: units.clone(),
@@ -915,107 +1271,144 @@ impl Driver {
             capture: None,
             cursor: None,
             stopped_at_horizon: false,
+            split: BTreeSet::new(),
+            unsplit: Vec::new(),
         };
-        if let Some(horizon) = horizon {
-            units.check(horizon)?;
-        }
-        let horizon_id = match horizon {
-            Some(horizon) => self.set(horizon).await?,
+        let horizon_id = match plan.horizon {
+            Some(horizon) => {
+                units.check(horizon)?;
+                self.set(horizon).await?
+            }
             None => None,
         };
+        // The split points' breakpoints, by id.
+        let mut ids: BTreeMap<String, Point> = BTreeMap::new();
         let mut steps: VecDeque<Point> = VecDeque::new();
-        match via {
+        match plan.via {
             Via::Limits => {
-                for point in splits {
-                    self.set(point).await?;
+                for point in plan.splits {
+                    self.arm(point, &mut ids, &mut driven).await?;
                 }
             }
             Via::Steps => {
-                if let Some((first, rest)) = splits.split_first() {
-                    self.set(first).await?;
+                if let Some((first, rest)) = plan.splits.split_first() {
+                    self.arm(first, &mut ids, &mut driven).await?;
                     steps.extend(rest.iter().cloned());
                 }
             }
+            Via::Quantum(_) => {}
         }
+        let mut stepping = false;
         let paused = format!("{}/paused", self.handle);
         put(&mut self.mgmt, &paused, Value::Bool(false)).await?;
-        let at_horizon = |turn: &Value| {
-            horizon_id
-                .as_ref()
-                .is_some_and(|id| hit_ids(turn).contains(id))
-        };
         loop {
-            let turn = self.turn().await?;
+            let mut turn = self.turn().await?;
             let status = text(&turn, "status").unwrap_or_default();
             if status == "finished" || self.ended() {
+                for point in steps.drain(..) {
+                    driven
+                        .unsplit
+                        .push((point, "the run ended before its step".to_string()));
+                }
                 return Ok(driven);
             }
             if field(&turn, "held") != Some(&Value::Bool(true)) {
                 tokio::time::sleep(Duration::from_millis(1)).await;
                 continue;
             }
-            if at_horizon(&turn) && driven.held.is_none() {
+            let hits = hit_ids(&turn);
+            if horizon_id.as_ref().is_some_and(|id| hits.contains(id)) && driven.held.is_none() {
                 self.capture(&mut driven, &turn).await?;
-                if !finish {
+                if !plan.finish {
                     driven.stopped_at_horizon = true;
+                    for point in steps.drain(..) {
+                        driven
+                            .unsplit
+                            .push((point, "not reached before the horizon".to_string()));
+                    }
                     return Ok(driven);
                 }
             }
-            if !hit_ids(&turn).is_empty() {
-                // At a split point: step on to the next ones while the
-                // Block runs (a step after an idle return is no
-                // continuation); the rest become breakpoints.
-                let mut now = turn;
-                // A Block stopped at a breakpoint its turn was trimmed to
-                // reads `stopped`; one held there on an idle return reads
-                // `idle`.
-                while matches!(text(&now, "status").as_deref(), Some("running" | "stopped")) {
-                    let Some(next) = steps.pop_front() else {
-                        break;
-                    };
-                    let unit = units.name_of(&next);
-                    let at = field(&now, "stamp").and_then(|s| counter(s, &unit, &units));
-                    let Some(budget) = at.and_then(|at| next.at.checked_sub(at)).filter(|b| *b > 0)
-                    else {
-                        continue;
-                    };
-                    let mut step =
-                        BTreeMap::from([("budget".to_string(), Value::Unsigned(budget))]);
-                    if let Some(unit) = &next.unit {
-                        step.insert("unit".to_string(), Value::from(unit.as_str()));
-                    }
-                    let at = format!("{}/step", self.block);
-                    put(&mut self.mgmt, &at, Value::Map(step)).await?;
-                    now = self.turn().await?;
-                    if at_horizon(&now) && driven.held.is_none() {
-                        self.capture(&mut driven, &now).await?;
-                        if !finish {
-                            driven.stopped_at_horizon = true;
-                            return Ok(driven);
+            let split_hits: Vec<Point> =
+                hits.iter().filter_map(|id| ids.get(id).cloned()).collect();
+            if !split_hits.is_empty() {
+                stepping = true;
+                driven.split.extend(split_hits);
+            }
+            if hits.is_empty() && status != "stopped" {
+                // Held for a moment by something else.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                continue;
+            }
+            // Through steps, from a split point (never from the horizon
+            // alone): a step to each next point while the Block's last
+            // return lets a step continue it. A Block stopped at a
+            // breakpoint its turn was trimmed to reads `stopped`; one held
+            // there on an idle return reads `idle`.
+            while stepping
+                && matches!(
+                    text(&turn, "status").as_deref(),
+                    Some("running" | "stopped")
+                )
+            {
+                let Some(next) = steps.front().cloned() else {
+                    break;
+                };
+                let unit = units.name_of(&next);
+                let now = field(&turn, "stamp")
+                    .and_then(|s| counter(s, &unit, &units))
+                    .unwrap_or(0);
+                if next.at <= now {
+                    steps.pop_front();
+                    driven
+                        .unsplit
+                        .push((next, format!("passed before its step (at {now})")));
+                    continue;
+                }
+                let mut step =
+                    BTreeMap::from([("budget".to_string(), Value::Unsigned(next.at - now))]);
+                if let Some(unit) = &next.unit {
+                    step.insert("unit".to_string(), Value::from(unit.as_str()));
+                }
+                let at = format!("{}/step", self.block);
+                put(&mut self.mgmt, &at, Value::Map(step)).await?;
+                turn = self.turn().await?;
+                let landed = field(&turn, "stamp")
+                    .and_then(|s| counter(s, &unit, &units))
+                    .unwrap_or(0);
+                if landed >= next.at {
+                    steps.pop_front();
+                    driven.split.insert(next);
+                } else if landed == now {
+                    // No progress (an idle return): the rest are
+                    // breakpoints, below.
+                    break;
+                }
+                // Short of it: trimmed at another breakpoint (the
+                // horizon); the target stays, and the next step goes on.
+                if horizon_id
+                    .as_ref()
+                    .is_some_and(|id| hit_ids(&turn).contains(id))
+                    && driven.held.is_none()
+                {
+                    self.capture(&mut driven, &turn).await?;
+                    if !plan.finish {
+                        driven.stopped_at_horizon = true;
+                        for point in steps.drain(..) {
+                            driven
+                                .unsplit
+                                .push((point, "not reached before the horizon".to_string()));
                         }
+                        return Ok(driven);
                     }
                 }
-                while let Some(point) = steps.pop_front() {
-                    self.set(&point).await?;
-                }
-                self.resume().await?;
-                continue;
             }
-            if status == "stopped" {
-                // The guest's own stop: every run resumes it alike.
-                self.resume().await?;
-                continue;
+            // What steps could not reach becomes breakpoints.
+            while let Some(point) = steps.pop_front() {
+                self.arm(&point, &mut ids, &mut driven).await?;
             }
-            // Held for a moment by something else (a capture, a step).
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            self.resume().await?;
         }
-    }
-
-    /// Whether the Block's run has ended (finished, or failed).
-    fn ended(&self) -> bool {
-        self.cell
-            .as_ref()
-            .is_none_or(|cell| matches!(cell.state(), BlockState::Stopped | BlockState::Failed))
     }
 
     /// Checkpoint the held instance: the stamp it is held at, and the
@@ -1121,17 +1514,41 @@ struct Outcome {
     ops: Vec<Op>,
     /// Every turned line's stamp, in order.
     turned: Vec<Value>,
+    /// The budget of its first turn line.
+    first_budget: Option<u64>,
     /// The stamp where the run was held at the horizon, its checkpoint
     /// entry there, and how many operations preceded it.
     held: Option<Value>,
     capture: Option<Value>,
     ops_at_horizon: Option<usize>,
     end: End,
+    /// The points it split, and those it could not.
+    split: BTreeSet<Point>,
+    unsplit: Vec<(Point, String)>,
 }
 
-/// A run's operations, its turned stamps, and how many operations precede
-/// a cursor.
-type Operations = (Vec<Op>, Vec<Value>, Option<usize>);
+impl Outcome {
+    /// What a run that never ran compares as: the reference's end alone
+    /// (for a hung run's report).
+    fn clone_shallow(&self) -> Outcome {
+        Outcome {
+            units: self.units.clone(),
+            ops: Vec::new(),
+            turned: Vec::new(),
+            first_budget: None,
+            held: None,
+            capture: None,
+            ops_at_horizon: None,
+            end: self.end.clone(),
+            split: BTreeSet::new(),
+            unsplit: Vec::new(),
+        }
+    }
+}
+
+/// A run's operations, its turned stamps, its first turn's budget, and
+/// how many operations precede a cursor.
+type Operations = (Vec<Op>, Vec<Value>, Option<u64>, Option<usize>);
 
 /// The Block's operations from its transcript lines, and its turned
 /// stamps: repeat lines expanded; turn and turned lines left out (they
@@ -1142,6 +1559,7 @@ type Operations = (Vec<Op>, Vec<Value>, Option<usize>);
 fn operations_of(lines: &[Value], cursor: Option<u64>) -> Result<Operations, CheckError> {
     let mut ops = Vec::new();
     let mut turned = Vec::new();
+    let mut first_budget = None;
     let mut advanced_ns = 0u64;
     let mut before_cursor = None;
     for (index, (_, line)) in transcript::operations(lines)?.enumerate() {
@@ -1151,7 +1569,12 @@ fn operations_of(lines: &[Value], cursor: Option<u64>) -> Result<Operations, Che
         let advance = field(&line, "advance_ns").and_then(int).unwrap_or(0);
         advanced_ns = advanced_ns.saturating_add(advance);
         match text(&line, "op").as_deref() {
-            Some("turn") => continue,
+            Some("turn") => {
+                if first_budget.is_none() {
+                    first_budget = field(&line, "budget").and_then(int);
+                }
+                continue;
+            }
             Some("turned") => {
                 if let Some(stamp) = field(&line, "stamp") {
                     turned.push(stamp.clone());
@@ -1175,36 +1598,31 @@ fn operations_of(lines: &[Value], cursor: Option<u64>) -> Result<Operations, Che
     if before_cursor.is_none() && cursor.is_some() {
         before_cursor = Some(ops.len());
     }
-    Ok((ops, turned, before_cursor))
+    Ok((ops, turned, first_budget, before_cursor))
 }
 
 impl Outcome {
     fn from_lines(lines: &[Value], driven: Driven, end: End) -> Result<Self, CheckError> {
-        let (ops, turned, ops_at_horizon) = operations_of(lines, driven.cursor)?;
+        let (ops, turned, first_budget, ops_at_horizon) = operations_of(lines, driven.cursor)?;
         Ok(Self {
             units: driven.units,
             ops,
             turned,
+            first_budget,
             held: driven.held,
             capture: driven.capture,
             ops_at_horizon,
             end,
+            split: driven.split,
+            unsplit: driven.unsplit,
         })
-    }
-
-    /// Where the run stopped: the horizon's stamp, or its last turned one.
-    fn final_stamp(&self) -> Option<&Value> {
-        match &self.end {
-            End::Horizon => self.held.as_ref(),
-            _ => self.turned.last(),
-        }
     }
 }
 
 /// A checkpoint entry without what a split changes by construction: the
 /// turn count, the operation count (turn lines count), the breakpoints and
 /// the remainder of a trimmed turn are the runtime's bookkeeping, not the
-/// Block's state.
+/// Block's state (its counters are compared through the held stamp).
 fn comparable(entry: Value) -> Value {
     let mut entry = entry;
     if let Value::Map(map) = &mut entry {

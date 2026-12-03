@@ -2,25 +2,32 @@
 //! guest (Isotope spec 16, *Conformance*), over `featherweight-conformance`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
-use featherweight_conformance::{split::DEFAULT_MAX_WORK, Point, SplitCheck, Via};
+use featherweight_conformance::split::{DEFAULT_MAX_WORK, DEFAULT_SINGLES, MAX_BATCH};
+use featherweight_conformance::{Point, SplitCheck, Via};
 use featherweight_runtime::{CoreWasmEngine, ScriptedStdio};
 
 #[derive(Subcommand)]
 pub(crate) enum Check {
-    /// Check a turn-driven guest's split invariance (Isotope spec 16,
-    /// *Continuation and split invariance*): run it seeded (--seed, default
-    /// 0) through a management store, recording, once straight and then
-    /// with its turns split at every count where it does work (each
-    /// operation's stamp, in each declared unit), a seeded sample and
+    /// Check a turn-driven guest's split invariance (Isotope spec 16, *The
+    /// split check*): run it seeded (--seed, default 0) through a
+    /// management store, recording: a reference run whose turns end only
+    /// where the guest's own returns end them, held and checkpointed at a
+    /// horizon; runs under host quanta (its own and others); and runs with
+    /// its turns split below the horizon at every count where it does work
+    /// (each operation's stamp, in each declared unit), a seeded sample and
     /// --point, through breakpoints (limits, as a seek or `until` splits a
-    /// turn) and through steps, and compare each run's operations, stamps
-    /// and checkpoint (memory, globals, `/iso` state, counters) with the
-    /// straight run's. Exits 0 when every split matches, 1 naming the first
-    /// that does not (its unit and count, the operation and what differed),
-    /// 2 when the check cannot run.
+    /// turn) and through steps, in interleaved batches, and a few points
+    /// alone. Each run's operations, stamps, checkpoint (memory, globals,
+    /// `/iso` state, counters) and end are compared with the reference's.
+    /// Exits 0 when every run matches, 1 naming the first that does not
+    /// (its unit and count, the operation and what differed; a run that
+    /// does not finish in time is one), 2 when the check cannot run. Of
+    /// the global flags it takes --seed and --memory-limit; the other run
+    /// flags are refused, and --stop-timeout does not apply.
     Split(SplitArgs),
 }
 
@@ -38,9 +45,9 @@ pub(crate) struct SplitArgs {
     #[arg(long, value_name = "NAME")]
     block: Option<String>,
     /// Stop every run at [UNIT=]N, held, and compare there; points are
-    /// chosen before it. Default: where a straight run began its last turn,
-    /// every run then going on to its end (a guest that never finishes
-    /// needs --until).
+    /// chosen before it. Default: the last count short of its end at which
+    /// a straight run works, every run then going on to its end (a guest
+    /// that never finishes needs --until).
     #[arg(long, value_name = "[UNIT=]N")]
     until: Option<Point>,
     /// Also split at [UNIT=]N. Repeatable.
@@ -59,11 +66,23 @@ pub(crate) struct SplitArgs {
     /// Split only in UNIT (default: every declared unit). Repeatable.
     #[arg(long = "unit", value_name = "UNIT")]
     units: Vec<String>,
-    /// How turns are split.
+    /// Also split N of the points per unit alone, one run each.
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_SINGLES)]
+    singles: usize,
+    /// How turns are split at the points. Through steps, a divergence the
+    /// batch's first point alone causes is named at its second (the first
+    /// is split by a breakpoint); through limits, at the point itself.
     #[arg(long, value_enum, default_value_t = ViaArg::Both)]
     via: ViaArg,
-    /// Points per run (at most 63); a diverging batch is bisected.
-    #[arg(long, value_name = "N", default_value_t = 32)]
+    /// Compare a run under host quantum N (every ordinary turn's budget).
+    /// Repeatable; replaces the default quanta (the guest's own, one less,
+    /// and one making about seven turns before the horizon); 0 runs none.
+    #[arg(long, value_name = "N")]
+    quantum: Vec<u64>,
+    /// Points per run (at most 63, the default): one run of that many
+    /// splits, not that many independent checks; a diverging batch is
+    /// bisected.
+    #[arg(long, value_name = "N", default_value_t = MAX_BATCH)]
     batch: usize,
     /// Give the guest a console fed FILE's bytes, then EOF, in every run.
     #[arg(long, value_name = "FILE", conflicts_with = "open_input")]
@@ -72,7 +91,9 @@ pub(crate) struct SplitArgs {
     /// readiness never fires), in every run.
     #[arg(long)]
     open_input: bool,
-    /// How long one run may take, in seconds.
+    /// How long the straight and reference runs may take, in seconds;
+    /// every other run may take ten times the reference's time and 10 s
+    /// more, at most this, and one that takes longer diverges.
     #[arg(long, value_name = "SECS", default_value_t = 120)]
     timeout: u64,
 }
@@ -97,13 +118,24 @@ pub(crate) fn run(check: &Check, seed: u64, memory_limit: Option<usize>) -> i32 
             return 2;
         }
     };
-    // One engine for every run (it starts its epoch ticker on `rt`).
-    let engine = match memory_limit {
+    // One engine per binding for every run (each starts its epoch ticker on
+    // `rt`), with the raised ceiling, as `fw run --memory-limit` has them.
+    let engines = match memory_limit {
         None => None,
         Some(bytes) => {
             let _entered = rt.enter();
-            match CoreWasmEngine::with_limits(1, 10_000, bytes) {
-                Ok(engine) => Some(engine),
+            let built = CoreWasmEngine::with_limits(1, 10_000, bytes)
+                .map_err(|e| e.to_string())
+                .and_then(|core| {
+                    featherweight_component::ComponentEngine::with_limits(
+                        featherweight_runtime::adapter::DEFAULT_EPOCH_INTERVAL,
+                        bytes,
+                    )
+                    .map(|component| (core, component))
+                    .map_err(|e| e.to_string())
+                });
+            match built {
+                Ok(engines) => Some(engines),
                 Err(e) => {
                     eprintln!("fw: {e}");
                     return 2;
@@ -111,7 +143,7 @@ pub(crate) fn run(check: &Check, seed: u64, memory_limit: Option<usize>) -> i32 
             }
         }
     };
-    let check = match split_check(args, seed, engine) {
+    let check = match split_check(args, seed, engines) {
         Ok(check) => check,
         Err(message) => {
             eprintln!("fw: {message}");
@@ -130,10 +162,17 @@ pub(crate) fn run(check: &Check, seed: u64, memory_limit: Option<usize>) -> i32 
     }
 }
 
+/// The engines `--memory-limit` raises: the core binding's and the
+/// component adapter's.
+type Engines = (
+    Arc<CoreWasmEngine>,
+    Arc<featherweight_component::ComponentEngine>,
+);
+
 fn split_check(
     args: &SplitArgs,
     seed: u64,
-    engine: Option<std::sync::Arc<CoreWasmEngine>>,
+    engines: Option<Engines>,
 ) -> Result<SplitCheck, String> {
     let extension = args
         .artifact
@@ -177,6 +216,7 @@ fn split_check(
         .seed(seed)
         .work(args.max_work)
         .sample(args.sample, args.sample_seed)
+        .singles(args.singles)
         .batch(args.batch)
         .timeout(Duration::from_secs(args.timeout))
         .via(match args.via {
@@ -205,14 +245,24 @@ fn split_check(
     } else if args.open_input {
         check = check.console(ScriptedStdio::interactive);
     }
-    // What `fw run` loads: the builtins, component artifacts, and the core
-    // binding with the raised ceiling `--memory-limit` gives.
+    if !args.quantum.is_empty() {
+        check = check.quanta(args.quantum.iter().copied().filter(|q| *q > 0));
+    }
+    // What `fw run` loads: the builtins, component artifacts, and both
+    // bindings with the raised ceiling `--memory-limit` gives.
     check = check.configure(move |mut config| {
         featherweight_runtime::register_builtins(&mut config);
-        featherweight_component::register(&mut config);
-        match &engine {
-            Some(engine) => config.with_core_engine(engine.clone()),
-            None => config,
+        match &engines {
+            None => {
+                featherweight_component::register(&mut config);
+                config
+            }
+            Some((core, component)) => {
+                config.register_loader(Arc::new(
+                    featherweight_component::ComponentLoader::with_engine(component.clone()),
+                ));
+                config.with_core_engine(core.clone())
+            }
         }
     });
     Ok(check)

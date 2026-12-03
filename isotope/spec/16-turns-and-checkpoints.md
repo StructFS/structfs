@@ -165,7 +165,9 @@ A turn-driven Block declares its unit, or units, in its manifest (spec
   that declares `turn` for a module that does not export it.
 - `turn.quantum` (positive integer, optional): the budget the Block
   suggests for an ordinary turn, in the primary unit. The host chooses
-  each budget. Without a quantum or host configuration, the reference
+  each budget (the reference runtime's host configuration is
+  `RuntimeConfig::with_turn_quantum`, which replaces every Block's
+  quantum). Without a quantum or host configuration, the reference
   runtime uses `1_000_000`.
 - `turn.units` and `turn.primary`: several units, below.
 - `replay_key` (string, optional, any Block): see *The replay key*.
@@ -1437,11 +1439,13 @@ four children beneath each assembly, with the same shapes.
   (the default) or `"held"`, which spawns the instance with its
   management hold taken before any Block starts (`paused` reads `true`,
   each Block's `turn.status` `created`), so breakpoints can be set before
-  its first turn and nothing runs until `paused false`. Another `start` is
-  `invalid_argument`, and an instance that cannot be held (a run-driven
-  Block, or one that will replay) is refused `conflict`, as `paused true`
-  would be. `iso/proc` spawns running: `start: "held"` there is
-  `invalid_argument`. Writing `{"from": …}` restores (*Restoring*). The listing follows
+  its first turn and nothing runs until `paused false`. Another `start`,
+  or a key other than `definition`, `grants` and `start`, is
+  `invalid_argument`. An instance with a run-driven Block cannot be held
+  and is refused `conflict`; so is one with a Block that will replay,
+  whose replayed turns would pass no gate (stricter than `paused true`,
+  which admits a Block not started yet). `iso/proc` spawns running:
+  `start: "held"` there is `invalid_argument`. Writing `{"from": …}` restores (*Restoring*). The listing follows
   the handle protocol: `instances` and `instances/outstanding` read as
   `{"items": [Reference, …]}` (CLAUDE.md, *Handle protocol*). A spawned
   instance's Blocks start only once its handle exists, so the handle is
@@ -3408,8 +3412,9 @@ mirror in `featherweight/host/browser/test/fixtures/`. The kit's index is
 
 Every case has a `name` (unique), a `kind`, and `pins`, one sentence
 saying what the case holds a host to. The index names every file in the
-directory, and every file it names exists. File names are relative to
-the directory. The kinds are:
+directory but the native-only test sources the reference runner lists
+(`turn-caller.wat`, which no browser fixture mirrors), and every file it
+names exists. File names are relative to the directory. The kinds are:
 
 - **`transcript`**: one guest run, recorded or replayed.
   - `guest` is the module (`.wasm`), and `source`, when present, the
@@ -3429,8 +3434,10 @@ the directory. The kinds are:
     lines, or `fw --record`'s tagged Value lines), MUST produce exactly
     the bytes of `f`. It is present only for runs every host reproduces
     byte for byte.
-  - `replay` lists transcripts each of which MUST replay to its end with
-    no divergence and nothing left unconsumed.
+  - `replay` lists transcripts, each `{"file": f, "format": "spec12" |
+    "value-json"}` with its line format as for `record`, each of which
+    MUST replay to its end with no divergence and nothing left
+    unconsumed.
   - `exit_code`: every run, recorded or replayed, ends with this code.
 - **`checkpoint`**: `exports` lists checkpoint exports, each a Value JSON
   document `{"checkpoint", "items", "answers"}` (*Checkpoints are
@@ -3478,53 +3485,88 @@ same procedure:
    "held"` (*The Management Store*) under `Seeded` determinism, its
    transcript recorded, so its breakpoints are in force from its first
    turn.
-2. **The horizon.** One breakpoint, at the horizon `H`, is set in every
-   run: there the Block is held and checkpointed. `H` is the caller's;
-   by default it is where a straight run (no breakpoints) began its last
-   turn, in the primary unit, and every run then goes on from `H` to its
-   end. The **reference** run is the run with `H` alone.
-3. **The points.** In each declared unit, the points are every count at
-   which the reference run's operations are stamped (where the guest does
-   work), above 0 and below where the reference stopped, at most a bound
-   of them evenly spaced; a seeded random sample below that; and explicit
-   points.
-4. **Split runs.** Each batch of points in one unit (at most 63, with the
-   horizon within a Block's 64 breakpoints) is one run, split in one of
-   two ways: through **limits**, a breakpoint at every point, each
-   resumed at its hit (as a seek or `until` by unit splits a turn); and
-   through **steps**, a breakpoint at the first point, then a management
-   `step` to each next point (a continuation whose `woke` reads `step`),
-   until the Block returns idle, where the rest become breakpoints.
-5. **Compare** each split run with the reference: the Block's operations
-   in order, repeat lines expanded and turn and turned lines left out
-   (they record the runtime's calls), each with its stamp and the clock
-   advance so far; at `H`, the stamp and the checkpoint entry (memory
-   by page name, globals, `iso`, `wake`, `status`, `effects`,
-   `providers`), without `turns`, `cursor`, `breakpoints` and
-   `remainder`, which are the runtime's bookkeeping; and the ends (exit
-   code, last stamp). The first difference is the earlier of the first
-   operation that differs before `H`, the state at `H`, and a later
-   operation.
-6. **Narrow** a batch that diverges by bisection to one point (through
-   steps, to the target of the step that diverges), and report it: its
-   unit and count, the index of the first differing operation (turn
-   lines not counted) or the checkpoint field (`memory page 2`, `global
-   calls`, `iso.clock`), and both sides.
+2. **The probe and the horizon.** A straight run with the Block's own
+   quantum gives its units, its quantum (its first turn's budget) and
+   the **horizon** `H`: the caller's, or by default the last count, in
+   the primary unit and short of the run's end, at which it does work.
+   One breakpoint at `H` is set in every later run: there the Block is
+   held and checkpointed, and with the default `H` the run then goes on
+   to its end.
+3. **The reference.** The **reference** run has a host quantum (the host
+   chooses each budget, *The manifest*) so large that its turns end only
+   where the Block's own returns end them (idle, stopped, finished) and
+   at `H`. Every run below is compared with it, so a count where a turn
+   of the Block's own quantum ends is a split the reference does not
+   have.
+4. **Quantum runs.** The reference under other host quanta (by default
+   the Block's own, one less, coprime with it, and one making about
+   seven turns before `H`): every boundary each makes is checked at
+   once.
+5. **The points.** In each declared unit, the points are every count
+   below `H` (in that unit, its counter at `H`) at which the reference
+   run's operations are stamped (where the guest does work), above 0, at
+   most a bound of them evenly spaced; a seeded random sample below that;
+   and explicit points. Every point is below `H`, so a split's effect on
+   the state is seen in the checkpoint there.
+6. **Split runs.** The points of one unit form interleaved batches
+   (batch `i` of `k` takes points `i`, `i + k`, `i + 2k`, …, so its split
+   turns stay long and varied), of at most 63 points (with `H`, within a
+   Block's 64 breakpoints). A batch is one run of that many splits, not
+   that many independent checks. Each batch is split in two ways:
+   through **limits**, a breakpoint at every point, each resumed at its
+   hit (as a seek or `until` by unit splits a turn); and through
+   **steps**, a breakpoint at the first point, then a management `step`
+   to each next point (a continuation whose `woke` reads `step`). A step
+   trimmed short by another breakpoint is continued, never lost; where
+   the Block returns idle, the rest become breakpoints. A seeded handful
+   of points is also split alone, one run each. A point is reported
+   checked only once a breakpoint at it was hit or a step landed on it,
+   in every way asked for; a point passed before its breakpoint or step
+   (a coarse unit stepping over it) is reported skipped.
+7. **Compare** each run with the reference: the Block's operations in
+   order, repeat lines expanded and turn and turned lines left out (they
+   record the runtime's calls), each with its stamp and the clock advance
+   so far; at `H`, the stamp and the checkpoint entry (memory by page
+   name, globals, `iso`, `wake`, `wake_after`, `status`, `effects`,
+   `providers`, `units`), without `turns`, `cursor`, `breakpoints` and
+   `remainder`, which are the runtime's bookkeeping (the counters are
+   compared through the stamp); and the ends (exit code, last stamp).
+   The first difference is the earlier of the first operation that
+   differs before `H`, the state at `H`, and a later operation. A run
+   that does not end (or reach `H`) in ten times the reference's time
+   and 10 s more diverges (`end`): a split that sends the guest into a
+   loop or a wait it never leaves breaks split invariance.
+8. **Narrow** a batch that diverges by bisection to one point (through
+   steps, to the target of the step that diverges, so a divergence the
+   batch's first point alone causes is named at its second; through
+   limits, at the point itself), and a quantum run that diverges to the
+   one of its boundaries that diverges split alone. Report it: its unit
+   and count, the index of the first differing operation (turn lines not
+   counted) or the checkpoint field (`memory page 2`, `global calls`,
+   `iso.clock`), and both sides.
 
 Every count is a point the runtime may split at, so a guest that passes
-at every work count in every unit, by both ways, makes each operation
-fall on the same side of every split there as in one longer turn.
-Checkpoints name pages by their hashes, so a run's comparison costs one
-capture (incremental with `written_pages`) and no memory bytes, and runs
-grow with the points over the batch, which keeps the check feasible on
-a guest with a 1 GiB memory. The check's own tests pass the reference
-fixtures through limits, and catch a guest that redoes the work at the
-count it stands at when a turn begins (an extra operation, named at its
-split) and one that counts its turns in a global (named by its
-checkpoint). Through steps it names the reference fixtures' one
-deviation: they keep a `woke` other than `budget` in page 0 for their
-`read woke` answer, so a stepped continuation's memory differs from a
-budget one's.
+at every work count in every unit, by both ways and under the quanta,
+makes each operation fall on the same side of every split there as in
+one longer turn.
+
+**Cost.** Every run starts afresh and runs the guest from its start to
+`H` (and on to its end by default), and takes one capture there, which
+hashes every non-zero page of memory and holds a copy of it in that
+run's archive until the run ends: for a 1 GiB memory, about 1 GiB of
+SHA-256 and up to 1 GiB more memory per run, at peak twice the guest's.
+The comparison holds no memory bytes, only page names. A check takes 2
++ |quanta| + units × ways × ⌈points / batch⌉ + units × singles runs,
+and about 2·log2(batch) more to narrow a divergence: with the defaults,
+256 work counts in one unit take 19 runs.
+
+The check's own tests pass the reference fixtures through limits, steps
+and quanta, and catch, each named at its point: a guest that redoes the
+work at the count it stands at when a turn begins, through limits and
+through steps; one that does so only on its own quantum's grid (caught
+by a quantum run); one that counts its turns in a global, and one that
+does so only late in its run (caught by the checkpoint at `H`); and one
+that hangs in a continuation.
 
 ## Open Questions
 
@@ -3556,15 +3598,15 @@ budget one's.
    and the runtime's tests checked it only for the fixture.
    *Resolved:* the split check (*Conformance*, *The split check*;
    `featherweight-conformance`, `fw check split`) runs a Block author's
-   own guest split at every count where it does work, in every declared
-   unit, through limits and through steps, and compares operations,
-   stamps and checkpoints with a straight run, naming the first split
-   that differs; the host conformance kit (*The host conformance kit*)
-   is zaqaru's ask 8's other half. Run on the reference fixtures it found
-   that they keep a stepped turn's `woke` in memory (their `read woke`
-   aid), so they are split invariant through limits but not through
-   steps; fixing them regenerates every cross-host fixture built from
-   them, which is left for a release that regenerates those anyway.
+   own guest under several host quanta and split at every count where
+   it does work, in every declared unit, through limits and through
+   steps, and compares operations, stamps and checkpoints with a
+   reference run, naming the first that differs; the host conformance
+   kit (*The host conformance kit*) is zaqaru's ask 8's other half. Run
+   on the reference fixtures it found that they kept a stepped turn's
+   `woke` in memory (their `read woke` aid); they now read `woke` only
+   in a turn that does not continue the last, and pass through steps
+   too.
 8. **Resuming an inspected fork** is allowed, and in-place observation
    rolls back, so the fork is still the original's state. *Recommendation:*
    no marker is needed. A fork resumed `running` is a "what if" run by
