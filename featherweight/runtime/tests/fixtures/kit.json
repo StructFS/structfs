@@ -134,6 +134,32 @@
       "exit_code": 0
     },
     {
+      "name": "turn-clocker-steps",
+      "kind": "transcript",
+      "pins": "Spec 16's steps of an idle Block (*Stepping an idle Block*): held idle on a 50 s iso/time/after watch, a step reaches the wake (its turn line's woke reads step with the watch, its advance the span), a time breakpoint before the wake stops the next step with no turn, and the steps after reach the wake again.",
+      "guest": "turn-clocker.wasm",
+      "source": "turn-clocker.wat",
+      "block": "cross-host/block",
+      "args": [],
+      "determinism": {"seed": 7},
+      "console": "none",
+      "replay": [{"file": "turns-step-watch-recorded.jsonl", "format": "spec12"}],
+      "exit_code": 0
+    },
+    {
+      "name": "turn-counter-deadline-steps",
+      "kind": "transcript",
+      "pins": "Spec 16's steps of an idle Block (*Stepping an idle Block*): the counter held idle at 5000 on its 60 s deadline; a step moves its clock to the deadline (woke step, deadline true, the advance on its line), the next finishes it.",
+      "guest": "turn-counter.wasm",
+      "source": "turn-counter.wat",
+      "block": "cross-host/block",
+      "args": ["5002", "60000"],
+      "determinism": {"seed": 7},
+      "console": "quiet",
+      "replay": [{"file": "turns-step-deadline-recorded.jsonl", "format": "spec12"}],
+      "exit_code": 0
+    },
+    {
       "name": "checkpoint/counter",
       "kind": "checkpoint",
       "pins": "Spec 16's checkpoints as values (*Checkpoints are values*, *Restoring*): a seeded turn-counter checkpointed idle on either host imports into a fresh management store with its pages and blobs, restores, and answers as the original's fork did.",
