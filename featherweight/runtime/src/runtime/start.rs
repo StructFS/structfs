@@ -192,8 +192,11 @@ impl RtCtx {
 
         // Time stands still while the instance is held (spec 16): its holds
         // keep the scheduler's passages of time off this Block's clock.
-        if let (Some((holds, _)), Some(clock)) = (block.cell.holds(), iso.sources.shared_clock()) {
+        if let (Some((holds, key)), Some(clock)) = (block.cell.holds(), iso.sources.shared_clock())
+        {
             holds.attach_clock(&clock);
+            // Its `time` unit, for breakpoints (spec 16).
+            holds.attach_block_clock(key, &clock);
         }
         let sim_key = block.transcript_key.clone();
         // Enroll before the task exists: the schedule's view of who is
@@ -286,11 +289,9 @@ impl TranscriptSource {
             // horizon's prefix once the checkpoint's are in
             // (`Namespace::restore`); a stamp's, at the landing.
             TranscriptSource::ReplayFrom(store, cursor, until) => {
-                BlockTranscript::replaying_from(store, cursor, until, |at| {
-                    wiring.resumable(at).is_some()
-                })
-                .await
-                .map_err(|e| format!("transcript for block '{key}': {e}"))
+                BlockTranscript::replaying_from(store, cursor, until, |at| wiring.replay_safe(at))
+                    .await
+                    .map_err(|e| format!("transcript for block '{key}': {e}"))
             }
             TranscriptSource::Seek(store, to, round) => {
                 let seeking = match round {
@@ -299,7 +300,7 @@ impl TranscriptSource {
                 };
                 let transcript =
                     seeking.map_err(|e| format!("seek transcript for block '{key}': {e}"))?;
-                let profile = transcript.preamble_profile(|at| wiring.resumable(at).is_some());
+                let profile = transcript.preamble_profile(|at| wiring.replay_safe(at));
 
                 if let Some((index, at)) = &profile.peer_write {
                     return Err(format!(

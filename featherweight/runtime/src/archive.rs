@@ -321,6 +321,11 @@ pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>
     let Some(Value::Map(blocks)) = map.get("blocks") else {
         return bad("blocks is a map".into());
     };
+    // The `time` unit needs a virtual clock (spec 16, *The `time` unit*).
+    let live = map.get("determinism").and_then(|d| match d {
+        Value::Map(d) => d.get("mode").cloned(),
+        _ => None,
+    }) == Some(Value::from("live"));
     for (key, entry) in blocks {
         let Value::Map(entry) = entry else {
             return bad(format!("block '{key}' is not a map"));
@@ -436,6 +441,32 @@ pub(crate) fn checkpoint_items(value: &Value) -> Result<BTreeSet<(Kind, String)>
                         return bad(format!(
                             "block '{key}' stamp is a non-negative integer, or a map of its \
                              units' counters"
+                        ));
+                    }
+                }
+                // Breakpoints (spec 16): `{set, next, hit?}`, every id a
+                // canonical decimal below `next`, every unit one the entry
+                // declares, or `time` under a virtual clock.
+                "breakpoints" => {
+                    let declared: Vec<String> = match (entry.get("units"), entry.get("unit")) {
+                        (Some(units), _) => units_of(units).unwrap_or_default(),
+                        (None, Some(Value::String(unit))) => vec![unit.clone()],
+                        _ => Vec::new(),
+                    };
+                    let fits = crate::breakpoint::parse(value).is_some_and(|parsed| {
+                        parsed
+                            .set
+                            .values()
+                            .chain(parsed.hit.iter().map(|(_, b)| b))
+                            .all(|b| {
+                                declared.contains(&b.unit)
+                                    || (b.unit == crate::turn::TIME_UNIT && !live)
+                            })
+                    });
+                    if !fits {
+                        return bad(format!(
+                            "block '{key}' breakpoints is {{set, next, hit?}} in its units (or \
+                             time, under a virtual clock)"
                         ));
                     }
                 }

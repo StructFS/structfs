@@ -594,6 +594,21 @@ pub(crate) fn read_handle(
                 "observe".to_string(),
                 Value::String(format!("{INSTANCES}/{at}/observe")),
             )]));
+            // Breakpoints (spec 16, *Breakpoints*): id → Reference, each
+            // `{unit, at}`; reading them has no effect.
+            let breakpoints = || {
+                Value::Map(
+                    holds
+                        .breakpoint_ids(&key)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|bid| {
+                            let link = Reference::new(format!("{at}/breakpoints/{bid}"));
+                            (bid.to_string(), link.to_value())
+                        })
+                        .collect(),
+                )
+            };
             Some(match rest {
                 [] => Some(Value::Map(BTreeMap::from([
                     (
@@ -604,10 +619,18 @@ pub(crate) fn read_handle(
                         "step".to_string(),
                         Reference::new(format!("{at}/step")).to_value(),
                     ),
+                    (
+                        "breakpoints".to_string(),
+                        Reference::new(format!("{at}/breakpoints")).to_value(),
+                    ),
                     ("endpoints".to_string(), endpoints),
                 ]))),
                 ["turn", rest @ ..] => navigate(turn, rest),
                 ["step", rest @ ..] => navigate(step_schema(), rest),
+                ["breakpoints"] => Some(breakpoints()),
+                ["breakpoints", bid, rest @ ..] => PathComponent::id_of(bid)
+                    .and_then(|bid| holds.breakpoint(&key, bid))
+                    .and_then(|breakpoint| navigate(breakpoint, rest)),
                 ["endpoints", rest @ ..] => navigate(endpoints, rest),
                 _ => None,
             })
@@ -656,6 +679,42 @@ pub(crate) async fn write_handle(
                 Some(_) => Err(Error::permission_denied(
                     "observation is read-only: a write to observe/... is refused",
                 )),
+            }
+        }
+        // Breakpoints (spec 16, *Breakpoints*): no hold is taken, so a
+        // write is answered at once from anywhere.
+        ["blocks", name, "breakpoints", rest @ ..] => {
+            let Some(key) = PathComponent::key_of(name)
+                .map(|key| key.into_owned())
+                .filter(|key| holds.turn_value(key).is_some())
+            else {
+                return Some(Err(Error::not_found(sub.clone())));
+            };
+            match (rest, value) {
+                ([], Value::Null) => holds.delete_breakpoint(&key, None).map(|()| sub.clone()),
+                ([], value) => holds.set_breakpoint(&key, &value).map(|id| {
+                    Path::from_components(vec![
+                        "blocks".to_string(),
+                        name.to_string(),
+                        "breakpoints".to_string(),
+                        id.to_string(),
+                    ])
+                }),
+                ([bid, more @ ..], value) => {
+                    let id = PathComponent::id_of(bid);
+                    let exists = id.and_then(|id| holds.breakpoint(&key, id)).is_some();
+                    match (id, more.is_empty(), value) {
+                        (Some(id), true, Value::Null) => holds
+                            .delete_breakpoint(&key, Some(id))
+                            .map(|()| sub.clone()),
+                        // A breakpoint is replaced by deleting it and setting
+                        // another; ids are minted only by the collection.
+                        _ if exists => Err(Error::conflict(
+                            "a breakpoint is immutable: delete it and set another",
+                        )),
+                        _ => Err(Error::not_found(sub.clone())),
+                    }
+                }
             }
         }
         ["blocks", name, verb @ ("turn" | "step")] => {
@@ -861,7 +920,7 @@ const TEMPLATES: &[Template] = &[
     node(
         "instances/outstanding/{id}/blocks/{name}",
         OBSERVATION,
-        "One Block: {turn, step, endpoints}",
+        "One Block: {turn, step, breakpoints, endpoints}",
     ),
     node(
         "instances/outstanding/{id}/blocks/{name}/endpoints",
@@ -884,11 +943,14 @@ const TEMPLATES: &[Template] = &[
         ..node(
             "instances/outstanding/{id}/blocks/{name}/turn",
             None,
-            "The Block's turns: {status, held, unit, stamp?, turns, wake?, checkpointable, \
-             reason?, step?}; status is \
-             created, running, idle, stopped or finished; held while the instance holds any \
-             hold; step is \"pending\" or {failed} for a step requested from inside the \
-             instance; a run-driven Block reads run_driven: true in place of unit",
+            "The Block's turns: {status, held, unit, units?, stamp?, turns, wake?, \
+             checkpointable, reason?, step?, hit?, missed?}; status is created, running, idle, \
+             stopped or finished; held while the instance holds any hold; units (the unit \
+             names in index order) and a stamp map for a Block that declares several units; \
+             hit lists the breakpoints it is stopped at and missed those it passed before they \
+             took effect ({id, unit, at, stamp}), until its release; step is \"pending\" or \
+             {failed} for a step requested from inside the instance; a run-driven Block reads \
+             run_driven: true in place of unit",
         )
     },
     Template {
@@ -900,6 +962,30 @@ const TEMPLATES: &[Template] = &[
             None,
             "Hold the instance, run one ordinary turn of the Block (reason step) once the hold \
              is established, and release; answers when the turn returns",
+        )
+    },
+    Template {
+        writable: true,
+        accepts: Some(
+            "{\"at\": n, \"unit\"?: u}: set a breakpoint at n in unit u (a declared unit, or \
+             time; the primary when left out); null deletes every one",
+        ),
+        returns: Some("instances/outstanding/{id}/blocks/{name}/breakpoints/{id}"),
+        ..node(
+            "instances/outstanding/{id}/blocks/{name}/breakpoints",
+            None,
+            "The Block's breakpoints, id -> Reference: each stops it exactly where its unit's \
+             counter reaches at (taking effect at its next boundary; one already reached then \
+             is missed), in its stop hold",
+        )
+    },
+    Template {
+        writable: true,
+        accepts: Some("null: delete the breakpoint"),
+        ..node(
+            "instances/outstanding/{id}/blocks/{name}/breakpoints/{id}",
+            None,
+            "One breakpoint: {unit, at}; immutable (delete it and set another)",
         )
     },
     Template {

@@ -670,6 +670,8 @@ pub(crate) struct BlockPlan {
     /// Every unit the Block declares, in index order (the primary first):
     /// its `units`, or its one `unit`.
     pub(crate) units: Vec<String>,
+    /// Its breakpoints (`{set, next, hit?}`), when it had any.
+    pub(crate) breakpoints: Option<Value>,
     pub(crate) turns: u64,
     pub(crate) cursor: Option<u64>,
     pub(crate) providers: Vec<(String, Value)>,
@@ -1029,6 +1031,7 @@ impl BlockPlan {
                 (_, Some(Value::String(unit))) => vec![unit.clone()],
                 _ => Vec::new(),
             },
+            breakpoints: map.get("breakpoints").cloned(),
             turns: number(map.get("turns")).unwrap_or(0),
             cursor: number(
                 map.get("cursor")

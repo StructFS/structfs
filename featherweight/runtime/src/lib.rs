@@ -80,6 +80,7 @@ pub(crate) mod archive;
 pub use archive::VerifiedItem;
 pub mod assembly;
 pub mod block;
+pub(crate) mod breakpoint;
 pub(crate) mod checkpoint;
 pub mod console;
 pub use console::{

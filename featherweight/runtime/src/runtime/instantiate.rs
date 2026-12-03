@@ -770,9 +770,15 @@ impl RuntimeInner {
                     block.turns,
                     block.wake.clone(),
                 );
-                // Captured stopped: its stop hold is taken now, before
-                // anything can release it (a replayed Block takes none).
-                if status == "stopped" && !replaying {
+                // Its breakpoints, under the same ids (in force at its
+                // handoff when it replays).
+                let hit = block.breakpoints.as_ref().is_some_and(|breakpoints| {
+                    holds.restore_breakpoints(&key, breakpoints, replaying)
+                });
+                // Captured stopped, or stopped at a breakpoint (idle
+                // included): its stop hold is taken now, before anything
+                // can release it (a replayed Block takes none).
+                if (status == "stopped" || hit) && !replaying {
                     holds.stop(&key);
                 }
                 restores.insert(name.clone(), restore.clone().expect("present"));

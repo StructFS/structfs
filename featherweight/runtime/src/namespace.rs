@@ -462,6 +462,26 @@ impl WiringTable {
         }
     }
 
+    /// Whether a replayed write to `path` leaves the live world nothing
+    /// missing at a seek's handoff: it went through a resumable mount
+    /// (whose provider reconciles), or to a path its mount says is a sink
+    /// (a management store's writes on the writer's own instance, spec 16,
+    /// *Sinks*: "a seek past such a write is not refused for it").
+    pub(crate) fn replay_safe(&self, path: &Path) -> bool {
+        if self.resumable(path).is_some() {
+            return true;
+        }
+        let Some(route) = self.lens_route(path) else {
+            return false;
+        };
+        let Target::Store(host) = &route.target else {
+            return false;
+        };
+        host.sink_writes
+            .as_ref()
+            .is_some_and(|sink| sink(&route.rest))
+    }
+
     /// Where `path`'s descriptor lives: the store it finally reaches
     /// through any grants, and its path there (each grant's base joined
     /// in front), so the lens is read at `meta/<base>/<rest>` on that
@@ -1204,7 +1224,7 @@ impl Namespace {
         }
         let wiring = self.wiring.clone();
         let pause = transcript.pauses();
-        let profile = transcript.land(|at| wiring.resumable(at).is_some());
+        let profile = transcript.land(|at| wiring.replay_safe(at));
         if let Some((index, at)) = profile.peer_write {
             return Err(Error::conflict(format!(
                 "cannot land the seek past entry {index}: the prefix writes to '{at}', an \

@@ -162,6 +162,22 @@ struct BlockTurn {
     step_failed: Option<String>,
     /// The Block's cell: whether it has started at all.
     cell: Weak<BlockCell>,
+    /// Its breakpoints (spec 16, *Breakpoints*).
+    breakpoints: crate::breakpoint::Breakpoints,
+    /// A turn of it is in flight: a breakpoint written now takes effect
+    /// when the turn returns.
+    turning: bool,
+    /// Its virtual clock, under `Seeded` and `Simulation` (the `time`
+    /// unit).
+    clock: Option<Weak<crate::determinism::VirtualClock>>,
+}
+
+impl BlockTurn {
+    /// The `time` counter: the Block's virtual `iso/time/monotonic`, peeked.
+    fn time(&self) -> Option<u64> {
+        let clock = self.clock.as_ref()?.upgrade()?;
+        u64::try_from(clock.peek_ns()).ok()
+    }
 }
 
 /// A turn's targets: its budget, in the primary unit, and its limits in
@@ -529,7 +545,16 @@ impl Holds {
     fn change<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
         let out = {
             let mut state = self.lock();
+            let was = state.held();
             let out = change(&mut state);
+            // The last hold released: every Block of the instance is
+            // released, and its breakpoints' `hit` and `missed` go (spec
+            // 16, *Breakpoints*).
+            if was && !state.held() {
+                for info in state.blocks.values_mut() {
+                    info.breakpoints.released();
+                }
+            }
             state.retime();
             // Time stands still while held: the scheduler's passages of
             // time skip the instance's virtual clocks too.
@@ -607,6 +632,9 @@ impl Holds {
                 step_pending: false,
                 step_failed: None,
                 cell: Arc::downgrade(cell),
+                breakpoints: Default::default(),
+                turning: false,
+                clock: None,
             },
         );
     }
@@ -1016,6 +1044,14 @@ impl Holds {
         if let Some(wake) = &info.wake {
             map.insert("wake".to_string(), wake.clone());
         }
+        // Breakpoints (spec 16): what the Block is stopped at, and what it
+        // missed since its last release.
+        if let Some(hit) = info.breakpoints.hit_value() {
+            map.insert("hit".to_string(), hit);
+        }
+        if let Some(missed) = info.breakpoints.missed_value() {
+            map.insert("missed".to_string(), missed);
+        }
         if info.step_pending {
             map.insert("step".to_string(), Value::from("pending"));
         } else if let Some(failed) = &info.step_failed {
@@ -1037,10 +1073,234 @@ impl Holds {
             return Err(no_block(key));
         }
         self.change(|state| {
-            state.stops.remove(key);
-            state.solo.remove(key);
+            let stopped = state.stops.remove(key) | state.solo.remove(key);
+            // Released: what it stopped at, and what it missed, go.
+            if let Some(info) = state.blocks.get_mut(key).filter(|_| stopped) {
+                info.breakpoints.released();
+            }
         });
         Ok(())
+    }
+
+    // === Breakpoints (spec 16, *Breakpoints*) ===
+
+    /// `write <inst>/blocks/<b>/breakpoints {"unit"?: u, "at": n}`: mint a
+    /// breakpoint; its id. It takes effect at the Block's next boundary —
+    /// at once when no turn of it is in flight and it does not replay. A
+    /// unit the Block does not declare is `invalid_argument`; `time` under
+    /// `Live`, an `at` its counter had already reached at its last
+    /// boundary, and a run-driven or finished Block are `conflict`. No hold
+    /// is taken, so it is answered at once, from inside the instance too.
+    pub(crate) fn set_breakpoint(&self, key: &str, value: &Value) -> Result<u64, Error> {
+        let (unit, at) = crate::breakpoint::request(value)?;
+        self.report_change_result(|state| {
+            let live = state.instance.as_ref().is_some_and(|instance| {
+                instance
+                    .determinism
+                    .get(&structfs_core_store::path!("mode"))
+                    == Some(&Value::from("live"))
+            });
+            let Some(info) = state.blocks.get_mut(key) else {
+                return Err(no_block(key));
+            };
+            let refused = |why: String| {
+                Err(Error::conflict(format!(
+                    "cannot set a breakpoint on block '{key}': {why}"
+                )))
+            };
+            let Some(primary) = info.loaded.unit.clone() else {
+                return refused("it is run-driven".into());
+            };
+            let unit = info
+                .loaded
+                .resolve_unit(unit.as_deref(), true)?
+                .unwrap_or_else(|| primary.clone());
+            if unit == crate::turn::TIME_UNIT && (live || info.clock.is_none()) {
+                return refused("the time unit needs a virtual clock".into());
+            }
+            if info.status == "finished" {
+                return refused("it has finished".into());
+            }
+            let time = info.time();
+            let now = crate::breakpoint::Counters {
+                stamp: info.stamp.as_ref(),
+                primary: &primary,
+                time,
+            };
+            let counter = match now.of(&unit) {
+                Some(counter) => counter,
+                // Nothing counted yet: it starts at 0.
+                None if info.status == "created" => 0,
+                None => {
+                    return refused(format!("it exports no counter in {unit}"));
+                }
+            };
+            if at <= counter {
+                return refused(format!(
+                    "{unit} {at} is already passed: the block's counter in {unit} is {counter}"
+                ));
+            }
+            let id = info
+                .breakpoints
+                .add(crate::breakpoint::Breakpoint { unit, at })?;
+            if !info.turning && !info.replaying {
+                info.breakpoints.take_effect(&now);
+            }
+            Ok(id)
+        })
+    }
+
+    /// [`Self::report_change`] for a change that may be refused.
+    fn report_change_result<T>(
+        &self,
+        change: impl FnOnce(&mut State) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let out = change(&mut self.lock());
+        self.gate.notify();
+        out
+    }
+
+    /// `blocks/<b>/breakpoints`: the ids of `key`'s breakpoints, or `None`
+    /// for no such Block.
+    pub(crate) fn breakpoint_ids(&self, key: &str) -> Option<Vec<u64>> {
+        self.lock()
+            .blocks
+            .get(key)
+            .map(|info| info.breakpoints.ids())
+    }
+
+    /// `blocks/<b>/breakpoints/<id>`: `{unit, at}`.
+    pub(crate) fn breakpoint(&self, key: &str, id: u64) -> Option<Value> {
+        self.lock()
+            .blocks
+            .get(key)?
+            .breakpoints
+            .get(id)
+            .map(crate::breakpoint::Breakpoint::to_value)
+    }
+
+    /// Delete breakpoint `id` of `key` (`None`: every one). `not_found`
+    /// when it is gone.
+    pub(crate) fn delete_breakpoint(&self, key: &str, id: Option<u64>) -> Result<(), Error> {
+        self.report_change_result(|state| {
+            let Some(info) = state.blocks.get_mut(key) else {
+                return Err(no_block(key));
+            };
+            match id {
+                None => {
+                    info.breakpoints.clear();
+                    Ok(())
+                }
+                Some(id) if info.breakpoints.delete(id) => Ok(()),
+                Some(id) => Err(Error::not_found(Path::from_components(vec![
+                    "blocks".to_string(),
+                    PathComponent::encode(key).to_string(),
+                    "breakpoints".to_string(),
+                    id.to_string(),
+                ]))),
+            }
+        })
+    }
+
+    /// The driver: a turn of `key` is (or is no longer) in flight.
+    pub(crate) fn turning(&self, key: &str, turning: bool) {
+        if let Some(info) = self.lock().blocks.get_mut(key) {
+            info.turning = turning;
+        }
+    }
+
+    /// `key`'s virtual clock (the `time` unit), once it has one.
+    pub(crate) fn attach_block_clock(
+        &self,
+        key: &str,
+        clock: &Arc<crate::determinism::VirtualClock>,
+    ) {
+        if let Some(info) = self.lock().blocks.get_mut(key) {
+            info.clock = Some(Arc::downgrade(clock));
+        }
+    }
+
+    /// The driver, before an ordinary live turn of `key`, which stands at
+    /// `stamp`: what was written takes effect (missed when passed), and
+    /// the distance to the nearest breakpoint in force in each unit, by
+    /// unit, is what trims the turn.
+    pub(crate) fn breakpoints_ahead(
+        &self,
+        key: &str,
+        stamp: Option<&crate::transcript::Stamp>,
+    ) -> BTreeMap<String, u64> {
+        self.report_change_result(|state| {
+            let Some(info) = state.blocks.get_mut(key) else {
+                return Ok(BTreeMap::new());
+            };
+            let Some(primary) = info.loaded.unit.clone() else {
+                return Ok(BTreeMap::new());
+            };
+            let time = info.time();
+            let now = crate::breakpoint::Counters {
+                stamp,
+                primary: &primary,
+                time,
+            };
+            info.breakpoints.take_effect(&now);
+            Ok(info.breakpoints.nearest(&now))
+        })
+        .unwrap_or_default()
+    }
+
+    /// The driver, after an ordinary live turn of `key` that returned
+    /// `result` and left it at `stamp`: every breakpoint in force that it
+    /// reached is hit (dropped when the run is over, `result` `2`). Answers
+    /// whether any was hit: the Block then takes its stop hold.
+    pub(crate) fn evaluate_breakpoints(
+        &self,
+        key: &str,
+        stamp: Option<&crate::transcript::Stamp>,
+        result: i32,
+    ) -> bool {
+        self.report_change_result(|state| {
+            let Some(info) = state.blocks.get_mut(key) else {
+                return Ok(false);
+            };
+            let Some(primary) = info.loaded.unit.clone() else {
+                return Ok(false);
+            };
+            let time = info.time();
+            let now = crate::breakpoint::Counters {
+                stamp,
+                primary: &primary,
+                time,
+            };
+            Ok(info
+                .breakpoints
+                .evaluate(&now, result == crate::turn::FINISHED))
+        })
+        .unwrap_or(false)
+    }
+
+    /// What a checkpoint holds of `key`'s breakpoints, when it has any or
+    /// has minted any.
+    pub(crate) fn capture_breakpoints(&self, key: &str) -> Option<Value> {
+        let state = self.lock();
+        let info = state.blocks.get(key)?;
+        info.breakpoints.any().then(|| info.breakpoints.capture())
+    }
+
+    /// A restored Block's breakpoints (spec 16, *What a checkpoint holds*):
+    /// in force at once, or at its handoff when it replays; when it was
+    /// captured stopped at one, its stop hold is taken now, from its
+    /// instantiation. Answers whether it was.
+    pub(crate) fn restore_breakpoints(&self, key: &str, value: &Value, replaying: bool) -> bool {
+        let Some(restored) = crate::breakpoint::Breakpoints::restored(value, replaying) else {
+            return false;
+        };
+        let hit = restored.is_hit();
+        self.change(|state| {
+            if let Some(info) = state.blocks.get_mut(key) {
+                info.breakpoints = restored;
+            }
+        });
+        hit
     }
 
     /// Why `key` cannot be stepped, if it cannot.
@@ -1120,6 +1380,11 @@ impl Holds {
         self.steppable(key)?;
         let (reply, answer) = oneshot::channel();
         self.change(|state| {
+            // A step runs: what the Block was stopped at is no longer
+            // `hit` (spec 16, *Breakpoints*).
+            if let Some(info) = state.blocks.get_mut(key) {
+                info.breakpoints.stepped();
+            }
             state
                 .steps
                 .insert(key.to_string(), StepOrder { budget, reply });
