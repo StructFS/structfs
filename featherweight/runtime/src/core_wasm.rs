@@ -903,7 +903,7 @@ fn turn_driven_elsewhere() -> RuntimeError {
 mod checkpointable;
 mod turns;
 #[cfg(test)]
-pub(crate) use turns::GATE_SEAM;
+pub(crate) use turns::{GateSeam, GATE_SEAM};
 
 #[cfg(test)]
 mod tests;

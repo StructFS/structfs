@@ -493,6 +493,9 @@ pub(crate) enum Gate {
     Observe,
     /// Held, and nothing to do here: wait for a change.
     Wait,
+    /// The instance was held when it was shut down: the Block ends here,
+    /// at its gate, running nothing more (spec 16, *Holds*).
+    Ended,
 }
 
 impl Holds {
@@ -750,8 +753,14 @@ impl Holds {
 
     /// What `key`'s gate allows now. `owed` names the inside Requests it
     /// owes a serve turn, asked only while the instance is held.
+    /// Decided under the holds' own lock: an instance held when it was shut
+    /// down ends its Blocks here (`Ended`), however late in the driver's
+    /// pass the shutdown landed.
     pub(crate) fn gate(&self, key: &str, owed: impl FnOnce() -> Vec<u64>) -> Gate {
         let mut state = self.lock();
+        if state.ended_held {
+            return Gate::Ended;
+        }
         if !state.held() {
             // A Block stopped alone waits for its own release, serving the
             // calls its instance's turns make of it meanwhile.
@@ -788,10 +797,28 @@ impl Holds {
         state.established() && (state.steps.contains_key(key) || state.captures.contains_key(key))
     }
 
-    /// Count an ordinary turn in flight whatever is held: shutdown releases
-    /// every hold.
-    pub(crate) fn enter_released(&self) {
-        self.change(|state| state.in_flight += 1);
+    /// Whether a Block whose shutdown was requested ends at its gate: the
+    /// instance is still held (its holds end only after every cell's
+    /// shutdown is requested) or was held when it was shut down. One lock.
+    pub(crate) fn ends_at_shutdown(&self) -> bool {
+        let state = self.lock();
+        state.ended_held || state.held()
+    }
+
+    /// A shutdown wakes the Block: count its ordinary turn in flight and
+    /// answer `true` — unless the instance is held, or was held when it
+    /// was shut down, when it runs nothing more (`false`: it ends at its
+    /// gate). Decided under one lock, so a shutdown that ends the holds
+    /// concurrently is seen either way: still held, or ended held.
+    #[must_use]
+    pub(crate) fn enter_released(&self) -> bool {
+        self.change(|state| {
+            if state.ended_held || state.held() {
+                return false;
+            }
+            state.in_flight += 1;
+            true
+        })
     }
 
     /// `key`'s turn returned (`ordinary`: one counted in flight). Hold-taking
