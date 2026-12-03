@@ -2,7 +2,8 @@
 // (isotope/spec/11-core-wasm-binding.md).
 //
 // This is the whole host side of the Block ABI: two imports in the
-// `structfs` module, result delivery through the guest's `block_alloc`,
+// `structfs` module (and their byte-payload forms, `read_bytes` and
+// `write_bytes`), result delivery through the guest's `block_alloc`,
 // and the typed error taxonomy as negative status codes. No runtime
 // dependencies, no tooling — the compiled module runs in a browser or
 // in Node as-is, against the same guest binaries wasmtime runs.
@@ -12,6 +13,9 @@ import { decodeValueJsonBytes, encodeValueJsonBytes, VALUE_JSON } from "./value-
 export const status = {
   OK: 0,
   ABSENT: 1,
+  /// A `read_bytes` found a value that is not a byte string: the payload is
+  /// that value in the declared serialization (spec 11, *Byte payloads*).
+  NOT_BYTES: 2,
   NOT_FOUND: -1,
   PERMISSION_DENIED: -2,
   CONFLICT: -3,
@@ -564,43 +568,62 @@ export async function instantiate(
   const payload = (data: Uint8Array): StoreValue =>
     tagged ? decodeValueJsonBytes(data) : decodePayload(data);
 
+  // `read` answers in the declared serialization; `read_bytes` (`bytes`)
+  // answers a byte string as its bytes and anything else in the declared
+  // serialization with status NOT_BYTES (spec 11, *Byte payloads*).
+  const read = (pathPtr: number, pathLen: number, retPtr: number, bytes: boolean): number => {
+    // In an observation turn a ret record outside the arena is refused
+    // before the read is dispatched: nothing is written.
+    if (!inArena(unsigned(retPtr), 8)) return status.PERMISSION_DENIED;
+    const raw = decoder.decode(guestBytes(pathPtr, pathLen));
+    try {
+      const value = store.read(parsePath(raw));
+      if (value === undefined) {
+        deliver(retPtr, new Uint8Array(0));
+        return status.ABSENT;
+      }
+      if (bytes && value instanceof Uint8Array) {
+        return deliver(retPtr, value) ? status.OK : status.PERMISSION_DENIED;
+      }
+      const code = bytes ? status.NOT_BYTES : status.OK;
+      return deliver(retPtr, answer(value)) ? code : status.PERMISSION_DENIED;
+    } catch (error) {
+      return fail(retPtr, error);
+    }
+  };
+  // `write` decodes the payload in the declared serialization;
+  // `write_bytes` (`bytes`) takes it as the byte string it is.
+  const write = (
+    pathPtr: number,
+    pathLen: number,
+    dataPtr: number,
+    dataLen: number,
+    retPtr: number,
+    bytes: boolean,
+  ): number => {
+    if (!inArena(unsigned(retPtr), 8)) return status.PERMISSION_DENIED;
+    const raw = decoder.decode(guestBytes(pathPtr, pathLen));
+    const data = guestBytes(dataPtr, dataLen);
+    try {
+      const path = parsePath(raw);
+      const value = bytes ? data : payload(data);
+      const resultPath = store.write(path, value);
+      return deliver(retPtr, encoder.encode(resultPath)) ? status.OK : status.PERMISSION_DENIED;
+    } catch (error) {
+      return fail(retPtr, error);
+    }
+  };
+
   const imports: WebAssembly.Imports = {
     structfs: {
-      read(pathPtr: number, pathLen: number, retPtr: number): number {
-        // In an observation turn a ret record outside the arena is refused
-        // before the read is dispatched: nothing is written.
-        if (!inArena(unsigned(retPtr), 8)) return status.PERMISSION_DENIED;
-        const raw = decoder.decode(guestBytes(pathPtr, pathLen));
-        try {
-          const value = store.read(parsePath(raw));
-          if (value === undefined) {
-            deliver(retPtr, new Uint8Array(0));
-            return status.ABSENT;
-          }
-          return deliver(retPtr, answer(value)) ? status.OK : status.PERMISSION_DENIED;
-        } catch (error) {
-          return fail(retPtr, error);
-        }
-      },
-      write(
-        pathPtr: number,
-        pathLen: number,
-        dataPtr: number,
-        dataLen: number,
-        retPtr: number,
-      ): number {
-        if (!inArena(unsigned(retPtr), 8)) return status.PERMISSION_DENIED;
-        const raw = decoder.decode(guestBytes(pathPtr, pathLen));
-        const data = guestBytes(dataPtr, dataLen);
-        try {
-          const path = parsePath(raw);
-          const value = payload(data);
-          const resultPath = store.write(path, value);
-          return deliver(retPtr, encoder.encode(resultPath)) ? status.OK : status.PERMISSION_DENIED;
-        } catch (error) {
-          return fail(retPtr, error);
-        }
-      },
+      read: (pathPtr: number, pathLen: number, retPtr: number): number =>
+        read(pathPtr, pathLen, retPtr, false),
+      read_bytes: (pathPtr: number, pathLen: number, retPtr: number): number =>
+        read(pathPtr, pathLen, retPtr, true),
+      write: (pathPtr: number, pathLen: number, dataPtr: number, dataLen: number, retPtr: number): number =>
+        write(pathPtr, pathLen, dataPtr, dataLen, retPtr, false),
+      write_bytes: (pathPtr: number, pathLen: number, dataPtr: number, dataLen: number, retPtr: number): number =>
+        write(pathPtr, pathLen, dataPtr, dataLen, retPtr, true),
     },
   };
 

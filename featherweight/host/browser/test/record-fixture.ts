@@ -8,6 +8,10 @@
 // - console-js-recorded.jsonl: a live run of the console probe
 //   (console-probe.wat) in a worker against a scripted page console,
 //   recorded in tagged lines.
+// - bytes-js-recorded.jsonl: a live run of the bytes probe
+//   (bytes-probe.wat: plain JSON, console bytes through `read_bytes` and
+//   `write_bytes`, spec 11) against the same scripted console, recorded in
+//   tagged lines.
 // - turns-js-recorded.jsonl: a seeded run of the turn-driven counter
 //   (turn-counter.wat, spec 16), recorded; byte-identical to the native
 //   turns-recorded.jsonl, and replayed natively.
@@ -95,6 +99,27 @@ if (consoleCode !== 0) {
   throw new Error(`the console probe failed its operation #${consoleCode} on a live run`);
 }
 
+// The bytes probe (bytes-probe.wat: plain JSON, console bytes through
+// read_bytes/write_bytes), recorded live against the same page console in
+// tagged lines; the native tests replay it.
+const bytesTerminal = new BrowserConsole({ tty: { rows: 24, cols: 80 } });
+void bytesTerminal.write("hello");
+bytesTerminal.eof();
+void bytesTerminal.write("x\n");
+bytesTerminal.resize(30, 100);
+const bytesProbe = await WorkerHost.start({
+  createWorker: () => new Worker(new URL("../worker.ts", import.meta.url)),
+  wasm: await readFile(new URL("./fixtures/bytes-probe.wasm", import.meta.url)),
+  block: "probe",
+  console: bytesTerminal,
+  record: true,
+  transcriptFormat: "value-json",
+});
+const bytesCode = await bytesProbe.finished();
+if (bytesCode !== 0) {
+  throw new Error(`the bytes probe failed its operation #${bytesCode} on a live run`);
+}
+
 // The turn-driven counter (spec 16), recorded seeded in a batch run as
 // featherweight-runtime's tests/turns_cross_host.rs records it (spec 12
 // lines); the native tests replay it.
@@ -129,6 +154,7 @@ for (const [name, text] of [
   ["js-recorded.jsonl", recording.jsonl()],
   ["net-js-recorded.jsonl", network.transcript() ?? ""],
   ["console-js-recorded.jsonl", consoleProbe.transcript() ?? ""],
+  ["bytes-js-recorded.jsonl", bytesProbe.transcript() ?? ""],
   ["turns-js-recorded.jsonl", counter.built.recording?.jsonl() ?? ""],
   ["turns-waited-js-recorded.jsonl", waited.built.recording?.jsonl() ?? ""],
   ["iso-parity.jsonl", parityJsonl(parity)],
