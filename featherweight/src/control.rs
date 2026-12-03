@@ -440,7 +440,8 @@ mod unix {
                     .create(&private);
             match made {
                 Ok(()) => return Ok(private),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried < 100 => {
+                // The last of the 100 names taken: refused, naming it.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried + 1 < 100 => {
                     // One a killed `fw` of this user left (empty, 0700) is
                     // cleared, so leftovers never pile up; then this name
                     // is tried again. Anything else there is passed over.
@@ -937,19 +938,27 @@ mod socket_tests {
         assert_eq!(std::fs::read_dir(&deep).unwrap().count(), 0);
     }
 
-    /// Staging directories left by a killed `fw` are passed over.
+    /// Take staging name `.fw{n}` in `dir` as another `fw` staging there
+    /// does: a directory with something in it, so it is never taken for a
+    /// leftover, whatever the umask makes its mode.
+    fn occupy(dir: &std::path::Path, n: u32) {
+        let taken = dir.join(format!(".fw{n}"));
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("socket"), b"").unwrap();
+    }
+
+    /// Staging directories in use are passed over.
     #[test]
     fn a_stale_staging_directory_is_passed_over() {
         let dir = tempfile::tempdir().unwrap();
-        for n in 0..100 {
-            let _ = std::fs::create_dir(dir.path().join(format!(".fw{n}")));
+        for n in (0..100).filter(|n| *n != 57) {
+            occupy(dir.path(), n);
         }
-        std::fs::remove_dir(dir.path().join(".fw57")).unwrap();
         let socket = ControlSocket::bind(&dir.path().join("s")).unwrap();
         assert!(dir.path().join("s").exists());
         drop(socket);
         // All taken: refused, naming one.
-        std::fs::create_dir(dir.path().join(".fw57")).unwrap();
+        occupy(dir.path(), 57);
         let refused = ControlSocket::bind(&dir.path().join("t")).err().unwrap();
         assert!(
             refused.contains("staging directory") && refused.contains(".fw"),
@@ -958,16 +967,15 @@ mod socket_tests {
     }
 
     /// Wherever a call starts, it tries every name once: the one free name
-    /// is found from each start. (The start came from a counter that other
-    /// threads' calls advanced between this call's tries, so a call could
-    /// pass a free name over and fail "File exists".)
+    /// is found from each start. (This checks the helper each call now
+    /// goes through; it does not reproduce the cross-thread skip the shared
+    /// counter used to cause.)
     #[test]
     fn every_start_tries_every_staging_name() {
         let dir = tempfile::tempdir().unwrap();
-        for n in 0..100 {
-            std::fs::create_dir(dir.path().join(format!(".fw{n}"))).unwrap();
+        for n in (0..100).filter(|n| *n != 57) {
+            occupy(dir.path(), n);
         }
-        std::fs::remove_dir(dir.path().join(".fw57")).unwrap();
         for start in 0..200 {
             let made = super::unix::stage_dir_from(dir.path(), start).unwrap();
             assert_eq!(made, dir.path().join(".fw57"), "from {start}");
