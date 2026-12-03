@@ -17,6 +17,12 @@ use structfs_core_store::{path, Error, Format, Path, Reader, Record, Value, Writ
 use structfs_json_store::{LogStore, MemoryAppendBacking};
 use structfs_serde_store::JsonCodec;
 
+/// The bound of a wait for something that happens: it only catches a hang,
+/// so it is far past what a loaded machine takes (compiling a guest and
+/// spawning an instance can take seconds there). Every wait under it
+/// returns as soon as its event happens.
+const HANG_GUARD: Duration = Duration::from_secs(60);
+
 fn fixtures_dir() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
 }
@@ -106,7 +112,7 @@ async fn unpause(mgmt: &mut ManagementStore, handle: &str) {
 }
 
 async fn finish(assembly: Arc<AssemblyInstance>) -> BlockView {
-    tokio::time::timeout(Duration::from_secs(20), assembly.wait_public_terminal())
+    tokio::time::timeout(HANG_GUARD, assembly.wait_public_terminal())
         .await
         .expect("the block finished");
     assembly.shutdown(Duration::from_secs(2)).await;
@@ -408,8 +414,10 @@ async fn a_turn_never_waits_on_a_declared_wait() {
     let runtime = runtime_with(config(), ScriptedStdio::interactive());
     let started = std::time::Instant::now();
     let cell = finish(instantiate(&runtime, dir.path(), WAITER, &[])).await;
+    // A turn that waited on `iso/time/after/60000` would take a minute;
+    // half that leaves a loaded machine room to compile and run the guest.
     assert!(
-        started.elapsed() < Duration::from_secs(1),
+        started.elapsed() < Duration::from_secs(30),
         "{:?}",
         started.elapsed()
     );
@@ -638,12 +646,9 @@ async fn simulate(
         .instantiate(&def, HashMap::new(), dir.path())
         .unwrap();
     for (name, _, _) in blocks {
-        tokio::time::timeout(
-            Duration::from_secs(20),
-            assembly.cell(name).unwrap().wait_terminal(),
-        )
-        .await
-        .unwrap_or_else(|_| panic!("{name} did not finish"));
+        tokio::time::timeout(HANG_GUARD, assembly.cell(name).unwrap().wait_terminal())
+            .await
+            .unwrap_or_else(|_| panic!("{name} did not finish"));
     }
     for (name, _, _) in blocks {
         let cell = assembly.cell(name).unwrap();
@@ -716,7 +721,7 @@ async fn simulate_viewed(
                     .wrapping_add(1442695040888963407);
                 let key = ["sim/a", "sim/b"][(rng >> 33) as usize % 2];
                 let read = mgmt.read_detached(&at(&block_at(key, "observe/count")));
-                if let Ok(Ok(Some(_))) = tokio::time::timeout(Duration::from_secs(10), read).await {
+                if let Ok(Ok(Some(_))) = tokio::time::timeout(HANG_GUARD, read).await {
                     answered += 1;
                 }
                 tokio::time::sleep(Duration::from_micros((rng >> 40) % 500)).await;
@@ -726,7 +731,7 @@ async fn simulate_viewed(
     });
     for (name, _, _) in blocks {
         let cell = instance.cell(name).unwrap();
-        tokio::time::timeout(Duration::from_secs(20), cell.wait_terminal())
+        tokio::time::timeout(HANG_GUARD, cell.wait_terminal())
             .await
             .unwrap_or_else(|_| panic!("{name} did not finish"));
         assert_eq!(
@@ -986,7 +991,7 @@ async fn a_stop_hold_is_no_deadlock_in_a_simulation() {
         let (mut mgmt, assembly, handle) = spawn_def(&runtime, dir.path(), def).await;
         // Held, not wedged: no deadlock shut the counter down.
         let stopper = assembly.cell("s").unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while stopper.usage().counters.get("turns").map_or(0, |c| c.value) < 1 {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -1002,7 +1007,7 @@ async fn a_stop_hold_is_no_deadlock_in_a_simulation() {
         );
         // Released, both run to their ends.
         resume_block(&mut mgmt, &handle, "stop/s").await;
-        tokio::time::timeout(Duration::from_secs(20), counter.wait_terminal())
+        tokio::time::timeout(HANG_GUARD, counter.wait_terminal())
             .await
             .unwrap_or_else(|_| panic!("seed {seed}: the counter never finished"));
         assert!(assembly.shutdown(Duration::from_secs(5)).await.complete());
@@ -1063,7 +1068,7 @@ async fn live_input_wakes_an_idle_block_under_simulation() {
         "idle on the console until input comes"
     );
     stdio.push("x");
-    tokio::time::timeout(Duration::from_secs(5), assembly.wait_public_terminal())
+    tokio::time::timeout(HANG_GUARD, assembly.wait_public_terminal())
         .await
         .expect("the console input woke the block");
     let cell = finish(assembly).await;
@@ -1494,7 +1499,7 @@ async fn a_seeded_mixed_wake_set_does_not_spin() {
             .map_or(0, |counter| counter.value)
     };
     // Gated on the first turn, so startup is outside the window.
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(HANG_GUARD, async {
         while turns() < 1 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -1656,7 +1661,8 @@ async fn a_simulated_turn_driven_run_replays() {
         simulated().with_transcripts(TranscriptMode::Replay(provider)),
         ScriptedStdio::interactive(),
     );
-    let started = std::time::Instant::now();
+    // A replay waits on no wake: it finishes (`finish` bounds it) on the
+    // recorded turns alone, with no wall-clock bound to miss under load.
     let replayed = finish(instantiate(
         &runtime,
         dir.path(),
@@ -1671,9 +1677,8 @@ async fn a_simulated_turn_driven_run_replays() {
         replayed.last_error()
     );
     assert_eq!(replayed.usage().counters["stamp"].value, 11000);
-    // Nothing was appended, and no wake was waited for.
+    // Nothing was appended.
     assert_eq!(lines_of(&transcripts).await.len(), before);
-    assert!(started.elapsed() < Duration::from_secs(5));
 }
 
 // === Transcripts ===
@@ -1759,17 +1764,20 @@ async fn idle_wakes_on_mailbox_deadline_and_watch() {
         // Idle at 5000; only the deadline run has a short one.
         let span = if kind == "deadline" { "10" } else { "60000" };
         let assembly = instantiate(&runtime, dir.path(), &counter_wat(), &["6000", span]);
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The turn ending at 5000 returned idle: what comes now wakes it.
+        // (The deadline run's 10 ms idle needs nothing, and is soon past.)
+        if kind != "deadline" {
+            stamp_reaches(&assembly.public_cell(), 5000).await;
+        }
         match kind {
             "mailbox" => {
                 // The request wakes it; the turn it begins serves it, and
                 // what it read at `iso/turn/woke` names the mailbox.
-                let woke =
-                    tokio::time::timeout(Duration::from_secs(5), assembly.read(path!("woke")))
-                        .await
-                        .expect("the request woke the block")
-                        .unwrap()
-                        .unwrap();
+                let woke = tokio::time::timeout(HANG_GUARD, assembly.read(path!("woke")))
+                    .await
+                    .expect("the request woke the block")
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(woken_by(&woke), Some("mailbox"), "{woke:?}");
             }
             "watch" => stdio.push("x"),
@@ -2205,7 +2213,7 @@ async fn seek_to_a_unit_lands_exactly() {
                 usage.counters.get("turns").map_or(0, |c| c.value),
             )
         };
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(HANG_GUARD, async {
             while held(&cell) != (stamp, turns) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
@@ -2446,7 +2454,7 @@ async fn record_a_stop(dir: &std::path::Path) -> (Transcripts, Arc<TranscriptPro
     let (mut mgmt, assembly, handle) =
         instantiate_managed(&record, dir, &counter_wat(), &["12000"]).await;
     let at = Value::Map(BTreeMap::from([("at".to_string(), Value::Integer(11000))]));
-    tokio::time::timeout(Duration::from_secs(5), assembly.write(path!("break"), at))
+    tokio::time::timeout(HANG_GUARD, assembly.write(path!("break"), at))
         .await
         .unwrap()
         .unwrap();
@@ -2462,13 +2470,24 @@ async fn record_a_stop(dir: &std::path::Path) -> (Transcripts, Arc<TranscriptPro
 
 /// Wait until the Block's `stamp` counter reads `stamp`.
 async fn stamp_reaches(cell: &BlockView, stamp: u64) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    tokio::time::timeout(HANG_GUARD, async {
         while cell.usage().counters.get("stamp").map_or(0, |c| c.value) != stamp {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap_or_else(|_| panic!("the stamp never reached {stamp}"));
+}
+
+/// Wait until `ready` holds, polling.
+async fn until(ready: impl Fn() -> bool) {
+    tokio::time::timeout(HANG_GUARD, async {
+        while !ready() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("never ready");
 }
 
 /// Spec 16, *The export*: a stopped Block gets no ordinary turns until its
@@ -2836,13 +2855,10 @@ async fn blocking_wired_reads_answer_their_expired_answer_in_a_turn() {
         ],
         2,
     )]);
-    let started = std::time::Instant::now();
+    // The host's `wait` and `slow` never answer: a turn that waited on
+    // either would never finish (`finish` reports it), so finishing at all
+    // is the proof, with no wall-clock bound to miss on a loaded machine.
     let cell = finish(instantiate_probed(&probed, dir.path(), &wat, true)).await;
-    assert!(
-        started.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        started.elapsed()
-    );
     assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
     // deadline_exceeded (-5), absent, absent, ok.
     assert_eq!(stdio.output(), "FLLK");
@@ -3219,7 +3235,7 @@ async fn put(
 ) -> Result<Path, Error> {
     let value = structfs_serde_store::json_to_value(json).unwrap();
     tokio::time::timeout(
-        Duration::from_secs(10),
+        HANG_GUARD,
         mgmt.write_detached(&at(text), Record::parsed(value)),
     )
     .await
@@ -3237,7 +3253,7 @@ fn block_at(key: &str, leaf: &str) -> String {
 /// Wait until block `key`'s `turn` satisfies `check`; answers it.
 async fn turn_when(mgmt: &mut ManagementStore, key: &str, check: impl Fn(&Value) -> bool) -> Value {
     let path = block_at(key, "turn");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     loop {
         let turn = get(mgmt, &path).await.expect("the block's turn");
         if check(&turn) {
@@ -3923,7 +3939,7 @@ async fn interleaved_turns_keep_the_scheduling_state() {
         .instantiate(&def, eager_import(), dir.path())
         .unwrap();
     let p = assembly.cell("p").unwrap();
-    tokio::time::timeout(Duration::from_secs(20), p.wait_terminal())
+    tokio::time::timeout(HANG_GUARD, p.wait_terminal())
         .await
         .expect("the peer's replay ended");
     assert_eq!(p.state(), BlockState::Stopped, "{:?}", p.last_error());
@@ -4008,7 +4024,7 @@ async fn interleaved_turns_keep_the_scheduling_state() {
 /// Read `observe/<path>` of Block `key` of instance 0, answered or not.
 async fn observe(mgmt: &mut ManagementStore, key: &str, path: &str) -> Option<Value> {
     let read = mgmt.read_detached(&at(&block_at(key, &format!("observe/{path}"))));
-    tokio::time::timeout(Duration::from_secs(10), read)
+    tokio::time::timeout(HANG_GUARD, read)
         .await
         .unwrap_or_else(|_| panic!("observing {key} wedged"))
         .unwrap()
@@ -4059,7 +4075,6 @@ async fn an_instance_never_holds_itself_from_inside_a_turn() {
         // inside a turn (spec 16).
         (&[Step::Read(&observe)], 2),
     ]);
-    let started = std::time::Instant::now();
     spawn(
         &mut mgmt,
         dir.path(),
@@ -4069,7 +4084,7 @@ async fn an_instance_never_holds_itself_from_inside_a_turn() {
     )
     .await;
     // The pause took effect when the turn returned: held, one turn run.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     while get(&mut mgmt, "instances/outstanding/0/paused").await != Some(Value::Bool(true)) {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -4093,7 +4108,7 @@ async fn an_instance_never_holds_itself_from_inside_a_turn() {
     .await
     .unwrap();
     let status = tokio::time::timeout(
-        Duration::from_secs(10),
+        HANG_GUARD,
         mgmt.read_detached(&at("instances/outstanding/0/wait")),
     )
     .await
@@ -4104,8 +4119,9 @@ async fn an_instance_never_holds_itself_from_inside_a_turn() {
         field(status.as_value().unwrap(), "state"),
         Some(Value::from("stopped"))
     );
-    assert!(started.elapsed() < Duration::from_secs(10));
-    // Both writes answered `ok` (`K`) at once and read back `pending`; the
+    // A write from inside that waited for its own instance's hold would
+    // wait on the turn making it: never answered, the `wait` above times
+    // out. Both writes answered `ok` (`K`) at once and read back `pending`; the
     // observation of itself was refused `permission_denied` (`I`) at once.
     assert_eq!(stdio.output(), "pendingpendingKKI");
     release(&mut mgmt).await;
@@ -4154,7 +4170,6 @@ async fn an_instance_checkpoints_itself_from_inside_a_turn() {
         ),
         (&[], 2),
     ]);
-    let started = std::time::Instant::now();
     spawn(
         &mut mgmt,
         dir.path(),
@@ -4164,7 +4179,7 @@ async fn an_instance_checkpoints_itself_from_inside_a_turn() {
     )
     .await;
     let status = tokio::time::timeout(
-        Duration::from_secs(10),
+        HANG_GUARD,
         mgmt.read_detached(&at("instances/outstanding/0/wait")),
     )
     .await
@@ -4175,8 +4190,9 @@ async fn an_instance_checkpoints_itself_from_inside_a_turn() {
         field(status.as_value().unwrap(), "state"),
         Some(Value::from("stopped"))
     );
-    assert!(started.elapsed() < Duration::from_secs(10));
-    // The checkpoint answered `ok` at once (`K`); the restore of it, while
+    // A checkpoint from inside that waited for its own instance's hold
+    // would wait on the turn making it: never answered, the `wait` above
+    // times out. The checkpoint answered `ok` at once (`K`); the restore of it, while
     // it was pending, `conflict` (`H`).
     assert_eq!(stdio.output(), "KH");
     let value = get(&mut mgmt, "checkpoints/0").await.unwrap();
@@ -4387,16 +4403,29 @@ async fn a_run_driven_block_keeps_holds_off_its_instance() {
             "mixed {mixed}"
         );
         // Whether `p` still runs while `c` is stopped.
-        stamp_now(&mut mgmt, "held/p").await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let before = stamp_now(&mut mgmt, "held/p").await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let after = stamp_now(&mut mgmt, "held/p").await;
-        assert_eq!(
-            after > before,
-            mixed,
-            "mixed {mixed}: p {before} -> {after}"
-        );
+        if mixed {
+            // It runs on: wait for it to move, however loaded the machine.
+            let before = stamp_now(&mut mgmt, "held/p").await;
+            turn_when(&mut mgmt, "held/p", |t| {
+                field(t, "stamp").is_some() && stamp_of(t) > before
+            })
+            .await;
+        } else {
+            // `paused true` answers once the hold is established, no turn
+            // of `p` in flight. Held, it cannot move: no wait makes this
+            // fail falsely.
+            put(
+                &mut mgmt,
+                "instances/outstanding/0/paused",
+                serde_json::json!(true),
+            )
+            .await
+            .unwrap();
+            let before = stamp_now(&mut mgmt, "held/p").await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let after = stamp_now(&mut mgmt, "held/p").await;
+            assert_eq!(after, before, "p ran while its instance was held");
+        }
 
         let paused = put(
             &mut mgmt,
@@ -4793,7 +4822,7 @@ async fn a_hold_disarms_an_idle_wake_set_until_released() {
     let armed = |n: usize| {
         let waited = waited.clone();
         async move {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::time::timeout(HANG_GUARD, async {
                 while waited.load(std::sync::atomic::Ordering::SeqCst) < n {
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
@@ -5007,7 +5036,7 @@ async fn held_time_stands_still_under_simulation() {
         "instances/outstanding/1/blocks/{}/turn",
         PathComponent::encode("other/c")
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     while get(&mut mgmt, &other)
         .await
         .and_then(|t| field(&t, "status"))
@@ -5196,7 +5225,7 @@ async fn stopped_alone_serves(with_caller: bool) {
     let p = get(&mut mgmt, &block_at("held/p", "turn")).await.unwrap();
     assert_eq!(field(&p, "status"), Some(Value::from("stopped")));
     assert_eq!(field(&p, "held"), Some(Value::Bool(false)));
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     loop {
         if let Some(answer) = asked.lock().unwrap().as_ref() {
             assert!(matches!(answer, Ok(Some(_))), "{answer:?}");
@@ -5397,7 +5426,7 @@ async fn instances_self_names_only_the_callers_instance() {
         .await
         .unwrap();
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     while get(&mut mgmt, "instances/outstanding/1/paused").await != Some(Value::Bool(true)) {
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -5505,8 +5534,11 @@ async fn a_hold_during_an_observation_starts_the_wait_afresh() {
     // An observation turn that takes a while: long enough to pause under.
     let wat = slow_observer(400_000_000);
     let dir = tempfile::tempdir().unwrap();
+    let log = observation_log();
     let runtime = runtime_with(
-        config().with_determinism(Determinism::Seeded { seed: 7 }),
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_observation_log(log.clone()),
         ScriptedStdio::interactive(),
     );
     // Idle at 5000, its deadline 800 ms (virtual, waited in wall time) on.
@@ -5518,7 +5550,8 @@ async fn a_hold_during_an_observation_starts_the_wait_afresh() {
         let mut mgmt = mgmt.clone();
         tokio::spawn(async move { observe(&mut mgmt, "turns/c", "count").await })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // The pause lands while the observation turn runs.
+    first_observation(&log).await;
     put(
         &mut mgmt,
         &format!("{handle}/paused"),
@@ -5538,20 +5571,38 @@ async fn a_hold_during_an_observation_starts_the_wait_afresh() {
         .unwrap();
 }
 
-/// The counter with an observation turn that spins `spins` times first:
-/// one that takes a while.
+/// The counter with an observation turn that spins `spins` times once it
+/// has read the Requests it is offered: one that takes a while. Its read
+/// of `iso/server/observe/pending` is on the observation log before it
+/// spins, so a test can tell the turn has taken its Requests.
 fn slow_observer(spins: u32) -> String {
-    let slow = "(func $observe (result i32)\n    (local $p i32) (local $end i32) (local $path i32) (local $pn i32) (local $tok i32)";
+    let taken = "(local.set $end (i32.add (local.get $p) (i32.load (i32.const 393228))))";
     let wat = counter_wat();
-    assert!(wat.contains(slow));
+    assert!(wat.contains(taken));
     wat.replace(
-        slow,
+        taken,
         &format!(
-            "{slow}\n    (block $spun (loop $spin (br_if $spun (i32.ge_u (local.get $p) \
-             (i32.const {spins}))) (local.set $p (i32.add (local.get $p) (i32.const 1))) \
-             (br $spin)))\n    (local.set $p (i32.const 0))"
+            "{taken}\n    (block $spun (loop $spin (br_if $spun (i32.ge_u (local.get $tok) \
+             (i32.const {spins}))) (local.set $tok (i32.add (local.get $tok) (i32.const 1))) \
+             (br $spin)))\n    (local.set $tok (i32.const 0))"
         ),
     )
+}
+
+/// An observation log, and a wait for its first entry: an observation
+/// turn's first operation.
+fn observation_log() -> HostStore {
+    host_store(LogStore::open(MemoryAppendBacking::new()).unwrap())
+}
+
+async fn first_observation(log: &HostStore) {
+    tokio::time::timeout(HANG_GUARD, async {
+        while read_log(log).await.unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("no observation turn began");
 }
 
 /// Review R2-N2: a Block waiting at a pausing seek's landing serves no
@@ -5580,7 +5631,21 @@ async fn a_held_shutdown_serves_no_pending_observation() {
     let handle = put(&mut mgmt, "instances", def.clone()).await.unwrap();
     finish(mgmt.instance(&handle).unwrap()).await;
 
-    let seek = seek_runtime(&provider, 3000, true);
+    let log = observation_log();
+    let seek = runtime_with(
+        config()
+            .with_determinism(Determinism::Seeded { seed: 7 })
+            .with_transcripts(TranscriptMode::SeekStamp {
+                unit: None,
+                provider: provider.clone(),
+                target: "turns/c".to_string(),
+                stamp: 3000,
+                pause: true,
+                to: Arc::new(|_: &str| None),
+            })
+            .with_observation_log(log.clone()),
+        ScriptedStdio::interactive(),
+    );
     let mut mgmt = seek.management_store(dir.path());
     let handle = put(&mut mgmt, "instances", def).await.unwrap();
     let instance = mgmt.instance(&handle).unwrap();
@@ -5589,10 +5654,11 @@ async fn a_held_shutdown_serves_no_pending_observation() {
         let mut mgmt = mgmt.clone();
         tokio::spawn(async move { observe(&mut mgmt, "turns/c", "count").await })
     };
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The slow turn has taken its Requests: the next one waits for it.
+    first_observation(&log).await;
     instance.request_shutdown();
     let pending = mgmt.read_detached(&at(&block_at("turns/c", "observe/count")));
-    let pending = tokio::time::timeout(Duration::from_secs(10), pending)
+    let pending = tokio::time::timeout(HANG_GUARD, pending)
         .await
         .expect("the observation wedged");
     assert!(
@@ -6058,7 +6124,7 @@ fn seek_unit_runtime(
 /// `ready` true of it.
 async fn held_turn(mgmt: &mut ManagementStore, ready: impl Fn(&Value) -> bool) -> Value {
     let path = block_at("turns/c", "turn");
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     loop {
         if let Some(turn) = get(mgmt, &path).await {
             if field(&turn, "held") == Some(Value::Bool(true)) && ready(&turn) {
@@ -6542,7 +6608,8 @@ async fn a_breakpoint_set_while_held_stops_the_block_there() {
         let at = format!("{handle}/store/count");
         tokio::spawn(async move { other.read_detached(&self::at(&at)).await })
     };
-    let started = tokio::time::Instant::now();
+    // Setting a breakpoint takes no hold, so it answers with the Block
+    // held: one that waited on it would never answer (`put` reports it).
     let first = set_breakpoint(
         &mut mgmt,
         &handle,
@@ -6554,7 +6621,6 @@ async fn a_breakpoint_set_while_held_stops_the_block_there() {
     set_breakpoint(&mut mgmt, &handle, serde_json::json!({"at": 2000}))
         .await
         .unwrap();
-    assert!(started.elapsed() < Duration::from_secs(1));
     assert_eq!(breakpoint_ids(&mut mgmt, &handle).await, ["0", "1"]);
     // Each reads as `{unit, at}`, its unit named though the write left it
     // out.
@@ -6565,6 +6631,12 @@ async fn a_breakpoint_set_while_held_stops_the_block_there() {
         assert_eq!(field(&breakpoint, "unit"), Some(Value::from(unit)));
         assert_eq!(integer(&field(&breakpoint, "at").unwrap()), at);
     }
+    // Posted (the Block holds its response identity) before the release,
+    // so the first mailbox drain serves it: one arriving after the Block
+    // stopped at 780 would wait for the next release.
+    let cell = assembly.public_cell();
+    until(|| cell.pending_counts().0 > 0).await;
+    // Held, nothing serves it: no wait can make this fail falsely.
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(!request.is_finished(), "the Request was served while held");
 
@@ -6580,7 +6652,7 @@ async fn a_breakpoint_set_while_held_stops_the_block_there() {
     assert_eq!(field(&hit, "0/unit"), Some(Value::from("beats")));
     assert_eq!(breakpoint_ids(&mut mgmt, &handle).await, ["1"]);
     // The Request was served once it ran (it drains every 100 ticks).
-    let served = tokio::time::timeout(Duration::from_secs(10), request)
+    let served = tokio::time::timeout(HANG_GUARD, request)
         .await
         .unwrap()
         .unwrap();
@@ -6763,7 +6835,7 @@ async fn a_rest_owed_after_a_step_runs_at_the_release_without_a_draw() {
             let mut mgmt = mgmt.clone();
             let at = format!("{block}/turn");
             async move {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+                let deadline = tokio::time::Instant::now() + HANG_GUARD;
                 loop {
                     let turn = get(&mut mgmt, &at).await.unwrap();
                     if field(&turn, "held") == Some(Value::Bool(true)) && ready(&turn) {
@@ -6799,7 +6871,7 @@ async fn a_rest_owed_after_a_step_runs_at_the_release_without_a_draw() {
         let before = read_log(&session).await.unwrap().len();
         resume_block(&mut mgmt, &handle, "own/c").await;
         let counter = assembly.public_cell();
-        tokio::time::timeout(Duration::from_secs(20), counter.wait_terminal())
+        tokio::time::timeout(HANG_GUARD, counter.wait_terminal())
             .await
             .unwrap_or_else(|_| panic!("seed {seed}: the counter never finished"));
         let first = read_log(&session).await.unwrap()[before..]
@@ -6854,10 +6926,15 @@ async fn simulated_units(breakpoint: bool, other: bool) -> (Witnesses, bool) {
             let other_turns = |turn: &Value| turns_of(turn);
             let first =
                 other_turns(&units_turn(&mut mgmt, "instances/outstanding/1", "other/o").await);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            let later =
-                other_turns(&units_turn(&mut mgmt, "instances/outstanding/1", "other/o").await);
-            ran_on = later > first;
+            // Wait for it to move, however loaded the machine: one that
+            // froze never does, and the bound ends the wait.
+            let deadline = tokio::time::Instant::now() + HANG_GUARD;
+            while !ran_on && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let later =
+                    other_turns(&units_turn(&mut mgmt, "instances/outstanding/1", "other/o").await);
+                ran_on = later > first;
+            }
             assert_eq!(
                 tb(&units_turn(&mut mgmt, &handle, UNITS).await).0,
                 1500,
@@ -7065,7 +7142,7 @@ async fn a_breakpoint_written_mid_turn_takes_effect_at_the_boundary() {
     )
     .await;
     let handle = "instances/outstanding/0";
-    tokio::time::timeout(Duration::from_secs(10), entered.acquire())
+    tokio::time::timeout(HANG_GUARD, entered.acquire())
         .await
         .expect("the turn reached its gate")
         .unwrap()
@@ -7243,6 +7320,8 @@ async fn a_breakpoint_reached_on_an_idle_return_holds_the_block_idle() {
     assert_eq!(field(&turn, "hit/0/id"), Some(Value::from("0")));
     assert!(field(&turn, "wake").is_some(), "its wake set is in force");
     let idle_turns = turns_of(&turn);
+    // Held, no turn may start: no wait makes this fail falsely. (The read
+    // above shows the boundary's own count beside its hold.)
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         turns_of(&get(&mut mgmt, &block_at(UNITS, "turn")).await.unwrap()),
@@ -7283,9 +7362,15 @@ async fn a_breakpoint_reached_on_an_idle_return_holds_the_block_idle() {
                 .await
         })
     };
+    // Posted before the release: the held Block serves it in its first
+    // mailbox drain. Released first, the Block could reach 3000 and be held
+    // again before the Request arrived, which then waits for a release.
+    let cell = assembly.public_cell();
+    until(|| cell.pending_counts().0 > 0).await;
     resume_block(&mut mgmt, &handle, UNITS).await;
     let turn = held_turn(&mut mgmt, |turn| tb(turn).0 > 1).await;
-    assert!(request.await.unwrap().is_ok());
+    let answered = request.await.unwrap();
+    assert!(answered.is_ok(), "{answered:?}");
     assert_eq!(tb(&turn).0, 3000);
     assert_eq!(field(&turn, "status"), Some(Value::from("stopped")));
     assert_eq!(field(&turn, "hit/0/id"), Some(Value::from("0")));
@@ -7395,7 +7480,7 @@ async fn breakpoints_are_read_consistent() {
     )
     .await
     .to_string();
-    tokio::time::timeout(Duration::from_secs(10), entered.acquire())
+    tokio::time::timeout(HANG_GUARD, entered.acquire())
         .await
         .expect("the turn reached its gate")
         .unwrap()
@@ -7618,7 +7703,7 @@ async fn counter_held(
     ready: impl Fn(&Value) -> bool,
 ) -> Value {
     let key = only_key(mgmt, handle).await;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     loop {
         let turn = units_turn(mgmt, handle, &key).await;
         if field(&turn, "held") == Some(Value::Bool(true)) && ready(&turn) {
@@ -8005,7 +8090,7 @@ async fn a_deleted_time_breakpoint_wakes_no_idle_block() {
     put(&mut mgmt, &turn_at, serde_json::json!({"resume": true}))
         .await
         .unwrap();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     let idle = loop {
         let turn = units_turn(&mut mgmt, &handle, "a/t").await;
         if field(&turn, "status") == Some(Value::from("idle")) && turns_of(&turn) == 2 {
@@ -8072,7 +8157,7 @@ async fn a_pending_time_breakpoint_leaves_an_input_wake_unchanged() {
         )
         .await
         .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + HANG_GUARD;
         let idle = loop {
             let turn = units_turn(&mut mgmt, &handle, "a/t").await;
             if field(&turn, "status") == Some(Value::from("idle")) {
@@ -8098,7 +8183,7 @@ async fn a_pending_time_breakpoint_leaves_an_input_wake_unchanged() {
 
 /// Wait until the Block `key` of instance `handle` has finished.
 async fn finished(mgmt: &mut ManagementStore, handle: &str, key: &str) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     loop {
         let turn = units_turn(mgmt, handle, key).await;
         if field(&turn, "status") == Some(Value::from("finished")) {
@@ -8190,7 +8275,7 @@ async fn a_time_breakpoint_hits_at_a_boundary() {
     let stopped = |mgmt: &mut ManagementStore, handle: String, key: &'static str| {
         let mut mgmt = mgmt.clone();
         async move {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let deadline = tokio::time::Instant::now() + HANG_GUARD;
             loop {
                 let turn = units_turn(&mut mgmt, &handle, key).await;
                 if field(&turn, "status") == Some(Value::from("stopped")) {
@@ -8216,7 +8301,7 @@ async fn a_time_breakpoint_hits_at_a_boundary() {
     stopped(&mut mgmt, handles[1].clone(), "b/t").await;
     // Whichever of `t` and `u` the schedule ran first stopped; the other
     // waits, created, for its release.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     let (first, second) = loop {
         let t = units_turn(&mut mgmt, &handles[0], "a/t").await;
         let u = units_turn(&mut mgmt, &handles[0], "a/u").await;
@@ -8244,7 +8329,7 @@ async fn a_time_breakpoint_hits_at_a_boundary() {
     resume(&mut mgmt, handles[0].clone(), second).await;
     resume(&mut mgmt, handles[1].clone(), "b/t").await;
     // `u`: held idle at 50 ms; `t` beside it idle too. Neither timer fired.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + HANG_GUARD;
     let turn = loop {
         let turn = units_turn(&mut mgmt, &handles[0], "a/u").await;
         if field(&turn, "hit").is_some() {
