@@ -1932,8 +1932,14 @@ async fn a_held_fork_is_captured_with_the_arms_it_waits_to_arm() {
     };
     let captured = arms(&entry(&mut mgmt, first, "held/c").await);
     let unread = captured[2].clone().unwrap();
+    // Both fired unread. Which came first is the wall clock's (a loaded
+    // machine can deliver the 5 ms timer before the 1 ms one); what this
+    // test pins is that every fork keeps the order the capture recorded.
+    let order = tags(&unread);
+    let mut fired = order.clone();
+    fired.sort_by_key(|tag| format!("{tag:?}"));
     assert_eq!(
-        tags(&unread),
+        fired,
         [Value::from("s1"), Value::from("s2")],
         "{captured:?}"
     );
@@ -1968,7 +1974,7 @@ async fn a_held_fork_is_captured_with_the_arms_it_waits_to_arm() {
     }
     let released = echoed(&outs, &one_key, 2).await;
     assert_eq!(field(&released[0], "reason"), Some(Value::from("restore")));
-    assert_eq!(tags(&released[1]), [Value::from("s1"), Value::from("s2")]);
+    assert_eq!(tags(&released[1]), order);
     assert_eq!(echoed(&outs, &two_key, 2).await, released);
     release(&mut mgmt, one).await;
     release(&mut mgmt, two).await;
