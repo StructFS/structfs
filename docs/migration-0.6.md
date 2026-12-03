@@ -177,14 +177,19 @@ path may behave differently from the handoff on.
 | 0.5.0 | 0.6.0 |
 | --- | --- |
 | `featherweight-guest` always depended on `serde` and `serde_json` | Both are optional, behind the default feature `codec-diagnostics` (implied by `value-codecs` and `state`); with `default-features = false` and neither feature, `HostError::codec` is always `None` and `message` keeps the codec envelope's text |
-| `sdk::status::name(2)` was `unknown` | `not_bytes`: `read_bytes`'s answer for a value that is not a byte string (spec 11, *Byte payloads*) |
-| A plain-JSON block could not read or write byte strings (`random/bytes`, console `rx`/`tx`, network payloads): a codec error | `sdk::read_bytes`/`sdk::write_bytes` (the `structfs.read_bytes`/`write_bytes` imports) carry them as bytes, no codec |
+| `sdk::status::name(2)` and `name(3)` were `unknown` | `not_bytes` (`read_bytes`'s answer for a value that is not a byte string, spec 11 *Byte payloads*) and `tagged` |
+| A plain-JSON block could not read or write byte strings (`random/bytes`, console `rx`/`tx`, TCP payloads): a codec error | `sdk::read_bytes`/`sdk::write_bytes` (the `structfs.read_bytes`/`write_bytes` imports) carry them as bytes, no codec |
+| A `read` of a value the declared serialization cannot carry (plain JSON and bytes, a UDP datagram) failed `-9` (`unsupported_value`), the value lost | Status 3, the value in Value JSON v1 (spec 11, *Values the serialization cannot carry*); `read_typed` reports it as a `HostError` whose `tagged()` is that text, `read_value` decodes it |
+| The browser host's default (`spec12`) transcript lines rendered byte strings as arrays, which replayed as arrays | A line holding a byte string is a tagged Value JSON line; recordings made before replay their arrays as arrays |
+| The browser binding answered (or threw a `RangeError` for) a transfer over 64 MiB, a stray `block_alloc` buffer, and a write's data range before its path | `GuestContractError` traps, as natively; an invalid path is answered `-7` before the data is read |
 
 A crate that depends on the SDK with `default-features = false` and reads
 `HostError::codec` enables `codec-diagnostics`. A hand-written host of the
 core binding (spec 11) provides `read_bytes` and `write_bytes` beside
 `read` and `write`, or guests that import them fail to instantiate; guests
-that do not are unaffected.
+that do not are unaffected. A guest that branched on `-9` from reading
+bytes under plain JSON handles status 3 instead (or reads them with
+`read_bytes`).
 
 ## Featherweight: the browser host
 

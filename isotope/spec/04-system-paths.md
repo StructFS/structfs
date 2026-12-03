@@ -354,14 +354,15 @@ non-numeric `n` is `invalid_argument`. The answer is a byte string, which
 plain JSON cannot carry. A core-wasm Block takes it with `read_bytes`
 (spec 11, *Byte payloads*): the bytes as they are, whatever its declared
 serialization. Through an ordinary `read`, a Block declaring
-`application/json` gets a codec error (`unsupported_value`; core-wasm
-status `-9` with the spec 11 codec diagnostic envelope); one declaring a
-format with bytes (CBOR, FlexBuffers, or the tagged Value JSON) gets them
-encoded. The surface answers the read; the error comes from the binding,
-when it encodes that answer in the Block's format. A transcript (spec 12)
-records the surface's answer, so the read appears there as `found` with
-the bytes, and a replay answers the Block's read as the live run did —
-the bytes to `read_bytes`, the same codec error to a plain-JSON `read`.
+`application/json` gets them in Value JSON v1 with core-wasm status `3`
+(spec 11, *Values the serialization cannot carry*: plain JSON has no byte
+strings); one declaring a format with bytes (CBOR, FlexBuffers, or the
+tagged Value JSON) gets them encoded. The surface answers the read; the
+binding chooses how the answer crosses. A transcript (spec 12) records
+the surface's answer, so the read appears there as `found` with the
+bytes (on a tagged line), and a replay answers the Block's read as the
+live run did — the bytes to `read_bytes`, status `3` to a plain-JSON
+`read`.
 
 `time/after/{ms}` likewise refuses a non-numeric `ms` as
 `invalid_argument` (`time/after: bad duration`), and a span past

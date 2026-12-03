@@ -227,8 +227,11 @@ isotope/              # The Isotope virtual-OS specification (not a crate)
   the SDK binding: `read`/`write` in the declared serialization, and
   `read_bytes`/`write_bytes`, a byte string with no codec — status 2
   when a `read_bytes` value is not one, in the declared serialization;
-  both hosts, the `bytes-probe` fixture; `featherweight-guest` with
-  default features off depends on nothing). Other bindings are adapters via
+  status 3 when a read's value is one that serialization cannot carry, in
+  Value JSON v1; both hosts trap the same contract breaks; fixtures
+  `bytes-probe`, `udp-probe`, `contract-probe`; interchange transcript
+  lines holding bytes are tagged; `featherweight-guest` with default
+  features off depends on nothing). Other bindings are adapters via
   `RuntimeConfig::register_loader`: `featherweight-component` runs WIT
   component artifacts (the core has no WIT knowledge); WASI is a shim
   above the ABI (`featherweight-wasi`), never a runtime dep

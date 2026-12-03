@@ -33,8 +33,16 @@ declares:
 - `read_bytes("iso/console/rx/4096")` answers `Some(RawRead::Bytes(..))`
   (empty at the console's EOF), `None` when absent, or — when the node
   holds a value that is not a byte string — `Some(RawRead::Encoded(..))`,
-  that value in the declared serialization (status `NOT_BYTES`, 2). The
-  read happened once; don't read again for it.
+  that value in the declared serialization (status `NOT_BYTES`, 2), or
+  `Some(RawRead::Tagged(..))`, that value in Value JSON v1 where the
+  declared serialization cannot carry it (status `TAGGED`, 3: a UDP
+  datagram under plain JSON). The read happened once; don't read again
+  for it.
+
+A `read_typed` of a value the declared serialization cannot carry answers
+it the same way, status 3: `Err(error)` with `error.tagged()` the Value
+JSON v1 text — the read's answer, not a failure. `read_value` decodes it
+for you.
 
 With default features off the SDK depends on nothing — no serde — so a
 block that moves bytes this way and spells its few structured writes as
@@ -57,10 +65,10 @@ bytes_echo --target wasm32-unknown-unknown --release`), as of 0.6.0:
 
 | features | `bytes_echo.wasm` |
 | --- | --- |
-| `--no-default-features` (the lean SDK) | 30,669 bytes |
-| default (`codec-diagnostics`: serde, serde_json) | 127,116 bytes |
+| `--no-default-features` (the lean SDK) | 30,855 bytes |
+| default (`codec-diagnostics`: serde, serde_json) | 127,297 bytes |
 
-For comparison the `kernel` example, on `value-codecs`, is 517,136 bytes.
+For comparison the `kernel` example, on `value-codecs`, is 517,952 bytes.
 `featherweight`'s `tests/kernel.rs` builds the lean `bytes_echo` and runs
 it against a scripted terminal.
 

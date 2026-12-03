@@ -520,14 +520,21 @@ Numbers render by kind, as the StructFS Value distinguishes them:
   written as `null` where a host serializes them at all; the plain-JSON
   boundary codec refuses them (decoding `1e999` is a `codec` error of kind
   `out_of_range`, encoding one is `unsupported_value`).
-- **Byte strings** are an array of their byte values.
+- **Byte strings** are an array of their byte values — in a digest's
+  rendering (below). A plain line cannot hold one faithfully (a reader
+  takes the array for an array), so an entry that holds a byte string
+  anywhere is written as a tagged line instead (next paragraph), and
+  every reader decides per line which form it reads. Lines without bytes
+  stay plain.
 
 A float and an integer of equal value (`1.0`, `1`) are different
 answers and different payloads. A
 host's own store may encode each entry losslessly instead — the reference
 `fw` writes each line as a tagged StructFS Value v1 envelope
 (`["structfs-value",1,…]`), which keeps bytes and full-width integers
-exact — provided it still reads plain interchange lines. Integer values are
+exact — provided it still reads plain interchange lines. Recordings made
+before byte-holding lines were tagged hold byte strings as plain arrays;
+they replay those as arrays. Integer values are
 written at full precision; a replaying host whose numbers are narrower
 than the recording's must preserve the exact rendering (nanosecond
 timestamps exceed 2^53).
@@ -539,7 +546,13 @@ payload has one digest on every host, and the reference hosts record one
 for every write whose payload reached the store. It remains optional per
 entry — a write refused before its payload decoded has none — and replay
 compares digests only when both sides have one. A missing digest weakens
-divergence detection for that entry; it never causes one.
+divergence detection for that entry; it never causes one. The rendering
+writes a byte string as the array of its byte values, so the digest does
+not tell a byte string from the array of the same numbers (a
+`write_bytes` of `00 ff 0a` from a `write` of `[0,255,10]`, spec 11): a
+replay does not catch a guest that switches between the two. It stays so
+because a kind-aware rendering would change the digest of every
+byte-string write already recorded.
 
 ### Repeated Operations
 

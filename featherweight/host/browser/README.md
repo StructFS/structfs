@@ -5,12 +5,17 @@ A strict-TypeScript host for the core-wasm binding
 native runtime executes with wasmtime run here, in a browser or in
 Node, with no runtime dependencies. Two imports (`read`, `write`) and
 their byte-payload forms (`read_bytes`, `write_bytes`: a byte string as
-its bytes, no codec; status 2 for a value that is not one), `block_alloc`
-delivery, the typed error taxonomy as status codes — the binding's
-host side, demonstrated portable. The bytes probe
+its bytes, no codec; status 2 for a value that is not one), status 3 for
+a read whose value the declared serialization cannot carry (in Value JSON
+v1), `block_alloc` delivery, the typed error taxonomy as status codes,
+and the native guest-contract traps (the 64 MiB transfer cap, ranges
+outside memory, the path checked before the data) — the binding's host
+side, demonstrated portable. The bytes probe
 (`test/fixtures/bytes-probe.wat`, a plain-JSON guest moving console bytes
-through the byte imports) records here byte-identically to the native
-`bytes-rust-recorded.jsonl`, and both hosts' recordings replay on both.
+through the byte imports) and the UDP probe (`udp-probe.wat`, datagrams
+answered with status 3) record here byte-identically to the native
+`bytes-rust-recorded.jsonl` and `udp-rust-recorded.jsonl`, and both hosts'
+recordings replay on both; `contract-probe.wat` pins the traps.
 
 Transcripts (`isotope/spec/12-determinism.md`) are supported in the
 same wire format the native runtime writes: a run recorded by `fw
@@ -37,7 +42,7 @@ as natively (`operations(lines)` expands a transcript).
 | `hash.ts` | FNV-1a 64 and splitmix64 — the digest and entropy primitives both hosts share |
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. A section it does not serve (`iso/net/...`), or a path off a fixed-shape section's `meta` templates (`iso/console/stderr`), is refused at routing (`no_route`; `proc`, never granted here, `permission_denied`) for reads, writes and watches; an open section (`env`, `timers`, `watches`) answers absent for a name it does not hold; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |
 | `determinism.ts` | Seeded time and entropy (spec 12), bit-identical to the native runtime — the committed seeded fixture holds both hosts to one derivation |
-| `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (plain spec 12 lines, or `fw --record`'s tagged lines); class records, repeat lines, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
+| `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (spec 12 interchange lines — plain, a line holding a byte string tagged so its bytes replay as bytes — or `fw --record`'s tagged lines); class records, repeat lines, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
 | `turns.ts` | Turn-driven Blocks (spec 16): the manifest's `turn` (one unit, or several with `turn.units`, their counters and `turn_limit` checked against the exports) and `replay_key`, turn targets (`TurnBudget`: a budget and limits), wake sets, the turn state `iso/turn` serves, and `driveTurns`, the native driving loop |
 | `stamp.ts` | A Block's stamp (an integer, or a map of every declared unit's counter) and repeat lines' stamp progressions, as natively |
 | `breakpoint.ts` | A Block's breakpoints (spec 16, *Breakpoints*; the native `breakpoint.rs`): pending, in force, hit and missed, trims, captures |
@@ -142,8 +147,9 @@ as natively (`operations(lines)` expands a transcript).
   `DuplicateKey` (a repeated object key, which `JSON.parse` would accept),
   `InvalidUnicode` (a lone surrogate), `OutOfRange` — never the JS
   parser's own position text.
-- `iso/random/bytes/{n}` answers a `Uint8Array` (a byte string: plain-JSON
-  guests get a codec `unsupported_value`, as natively); `n` past 1 MiB is
+- `iso/random/bytes/{n}` answers a `Uint8Array` (a byte string: a
+  plain-JSON guest's `read` gets it in Value JSON v1, status 3, and its
+  `read_bytes` the bytes, as natively); `n` past 1 MiB is
   `resource_limit`. `iso/time/after/{ms}` past 9223372036854 ms is
   `invalid_argument`; the virtual clock saturates at i64::MAX ns.
 - Numbers keep their kind: a payload's `1.0` decodes to a `JsonFloat`
@@ -313,11 +319,14 @@ overridden by the network's `limits` and then each grant's (fields of
   numbers, so nothing stale is read. Only a closed channel makes every
   later operation unavailable.
 - **Bytes need a byte-capable codec, or the byte imports**: `rx` answers
-  Bytes, which plain JSON cannot carry through `read` (a codec
-  `unsupported_value`, as natively); a networked guest either moves
-  payloads with `read_bytes`/`write_bytes` (spec 11, *Byte payloads*) or
-  declares `application/vnd.structfs.value+json;version=1`
-  (`value-json.ts`), as `net-probe.wat` does.
+  Bytes, which plain JSON cannot carry; a plain-JSON `read` gets them in
+  Value JSON v1, status 3, as natively. A networked guest moves TCP
+  payloads with `read_bytes`/`write_bytes` (spec 11, *Byte payloads*);
+  UDP's `recv` (a `{from, bytes}` map) reaches a plain-JSON guest with
+  status 3, and `send` takes a string `bytes`. A guest sending datagrams
+  that are not UTF-8 declares
+  `application/vnd.structfs.value+json;version=1` (`value-json.ts`), as
+  `net-probe.wat` does.
 - Not here: a host edge or outbound connections to the page, and UDP to
   the page.
 
@@ -333,7 +342,8 @@ port and must reproduce them byte for byte. `net-probe.wat`, a networked
 guest, is recorded natively under `fw`'s own grant
 (`net-rust-recorded.jsonl`, tagged lines) and replayed here — and recorded
 here in the same format byte-identically — while this host's recording
-(`net-js-recorded.jsonl`) replays natively; both hosts seek either
+(`net-js-recorded.jsonl`, the interchange form: its `rx` answers are
+tagged lines) replays natively; both hosts seek either
 recording past its `tcp/listen` (and past its connect) and must exit the
 same way.
 
