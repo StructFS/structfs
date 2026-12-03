@@ -564,13 +564,13 @@ export class Archive {
     this.stored = Math.max(0, this.stored - item.bytes.length);
   }
 
-  /// An item's bytes.
   /// Whether the store holds item `name` (`insert` then keeps the bytes it
   /// has, never the ones given).
   has(kind: Kind, name: string): boolean {
     return this.items(kind).has(name);
   }
 
+  /// An item's bytes.
   get(kind: Kind, name: string): Uint8Array | undefined {
     return this.items(kind).get(name)?.bytes;
   }

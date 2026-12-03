@@ -24,7 +24,21 @@ import { decodeValueJson, encodeValueJson } from "../value-json.ts";
 const parity = JSON.parse(readFileSync(new URL("./fixtures/cbor-parity.json", import.meta.url), "utf8")) as {
   encode: [string, string][];
   decode: [string, { value: string; cbor: string } | { error: string }][];
+  json: [string, string][];
+  probe: [string, number, string][];
 };
+
+test("a RawJson encodes as the native JSON codec reads its text (floats stay floats, integers exact)", () => {
+  assert.ok(parity.json.length > 0);
+  for (const [text, cbor] of parity.json) {
+    assert.equal(hex(encodeCbor(new RawJson(text))), cbor, text);
+    // The same in Value JSON: re-read from the native bytes, the tagged
+    // documents agree.
+    assert.equal(encodeValueJson(new RawJson(text)), encodeValueJson(decodeCbor(unhex(cbor))), text);
+  }
+  assert.equal(encodeValueJson(new RawJson("1.0")), '["structfs-value",1,["float","3ff0000000000000"]]');
+  assert.equal(encodeValueJson(new RawJson('{"b":18446744073709551615}')), '["structfs-value",1,["map",[["b",["int","18446744073709551615"]]]]]');
+});
 
 const hex = (bytes: Uint8Array): string => Buffer.from(bytes).toString("hex");
 const unhex = (text: string): Uint8Array => new Uint8Array(Buffer.from(text, "hex"));
@@ -145,6 +159,14 @@ test("a CBOR guest writes and reads its values in CBOR", async () => {
   assert.equal(guest.manifest().serialization, "application/cbor");
   const call = (name: string): number => (guest.exports as unknown as Record<string, () => number>)[name]?.() ?? NaN;
 
+  // Each export answers as the native binding answered it (the fixture's
+  // `probe`, recorded natively): the same status, the same bytes.
+  for (const [name, code, bytes] of parity.probe) {
+    assert.equal(call(name), code, name);
+    assert.equal(hex(delivered(guest)), bytes, name);
+  }
+  values.clear();
+
   assert.equal(call("write_map"), status.OK);
   assert.deepEqual(values.get("k"), { a: 1, b: new Uint8Array([1, 2]) });
   // Read back in the canonical form: keys in UTF-8 byte order.
@@ -211,11 +233,28 @@ test("a serialization this host does not speak is refused at load, never read as
       serialization,
     );
   }
-  // As natively, no serialization (or a non-string one) is plain JSON.
+  // As natively, no serialization (or a non-string one) is the
+  // definition's: plain JSON by default.
   for (const manifest of ["{}", '{"serialization":7}']) {
     const guest = await instantiate(manifestOnly(manifest), store);
     assert.doesNotThrow(() => guest.manifest(), manifest);
+    const declared = await instantiate(manifestOnly(manifest), store, { serialization: "application/x-flexbuffers" });
+    assert.throws(() => declared.manifest(), (error) => error instanceof StoreError && error.code === status.INVALID_ARGUMENT, manifest);
   }
+});
+
+test("a management spawn's manifest naming no serialization speaks its definition's", async () => {
+  const mgmt = new ManagementStore();
+  const artifact = await mgmt.write("blobs", manifestOnly("{}"));
+  await assert.rejects(
+    mgmt.write("instances", {
+      assembly: "a",
+      blocks: { b: { artifact, serialization: "application/x-flexbuffers" } },
+      public: "b",
+    }),
+    (error) => error instanceof StoreError && error.code === status.INVALID_ARGUMENT && /flexbuffers/.test(error.message),
+  );
+  mgmt.close();
 });
 
 test("a management store refuses to spawn a guest of a serialization it does not speak", async () => {

@@ -34,7 +34,9 @@ native kind. The native runtime also speaks `application/x-flexbuffers`;
 this host does not, and refuses a manifest declaring it (or any other
 serialization it does not speak) as it is read, with a typed
 `invalid_argument` naming the ones it speaks (`SERIALIZATIONS`) — never
-reading the guest's bytes as JSON.
+reading the guest's bytes as JSON. A manifest naming none speaks the one
+its definition declares (`serialization`, `application/json` by
+default), as natively.
 
 Transcripts (`isotope/spec/12-determinism.md`) are supported in the
 same wire format the native runtime writes: a run recorded by `fw
@@ -884,15 +886,17 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   is refused (`conflict`, naming it), and one not in the envelope
   (`invalid_argument`). The page reaches a Block's published port
   (`grant(key)`'s `publish`) with `browserNetwork.connect(port)` and
-  `whenListening(port)`, a restored Block's once it is live. As natively
-  a host port is claimed while a listener is bound on it, not when it is
-  granted: a fork granted the port its live original's listener holds
-  runs and keeps its listener, re-bound **unpublished** (`published:
-  false`: it listens and serves inside the network, never `lost`, and
-  stays unpublished when the port frees), as does any other instance's
-  listen on a claimed port (spec 16, *Restoring*); the page reaches
-  whichever listener holds it. `grant(key)` is asked with the fork's own
-  key (`held/c#2`), so a page can grant a fork publications of its own. Each Block's endpoint is named for its transcript key, one to one
+  `whenListening(port)`, a restored Block's once it is live. As natively,
+  **published host ports are the first instance's** (spec 16,
+  *Restoring*): a later instance — a fork restored beside it, or another
+  spawn, its key carrying `#n` — is granted what `grant` gives its key
+  without the count, less every publication and pass-through, so its
+  listeners, re-bound at restore or opened later, listen on its own
+  endpoint (`published: false`) and never contend for host ports nor read
+  `lost` for them. A host port is claimed while a first instance's
+  listener is bound on it (another first instance's listen there answers
+  `conflict`). A fork the page must reach is restored in a
+  `ManagementStore` of its own, where it is the first instance. Each Block's endpoint is named for its transcript key, one to one
   (`endpointName`: letters and digits as they are, any other byte as `_`
   and two hex digits, so `held/c#2` is `held_2fc_232`), and dropped from
   the switch when it stops. Guest ids are minted up to
@@ -978,11 +982,11 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
 - **Memory**: what an instance, its checkpoints and forks hold is each
   live linear memory, one stored copy of every distinct nonzero page
   (shared by every checkpoint that names it), and the artifact (its blob,
-  and the engine's compiled module). A capture hashes pages in place and
-  copies only a page it stores new, so a checkpoint of an unchanged
-  memory copies nothing; a restore writes only the image's pages and
-  zeroes only what is not zero below the module's initial memory, never
-  touching the pages it grows. `test/memory-bench.ts` measures it (`node
+  and the engine's compiled module). A capture copies only a page it
+  stores new, and stores exactly the bytes it hashed (copied, then
+  hashed), so a checkpoint of an unchanged memory copies nothing; a
+  restore writes only the image's pages and zeroes only what is not zero
+  below the memory as instantiated, never touching the pages it grows. `test/memory-bench.ts` measures it (`node
   --expose-gc test/memory-bench.ts`): for a 688 MiB memory with 7534
   nonzero pages and a 64 MiB data segment, an instance, a checkpoint, a
   held fork and a second checkpoint went from 2985 to 2181 MiB of RSS

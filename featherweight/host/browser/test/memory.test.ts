@@ -37,7 +37,9 @@ test("a capture copies only the pages it stores new", async () => {
     Counting.copies = 0;
     const job = new CaptureJob(archive);
     await capturePages(memory, tracker, undefined, new Set(), job);
-    job.fail();
+    // As committed (its pages stay, held by its references): the next
+    // capture is incremental against it.
+    job.committed = true;
     return Counting.copies;
   };
   assert.equal(await capture(), pages - 2, "the first capture copies each page it stores");

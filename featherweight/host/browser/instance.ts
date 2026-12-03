@@ -521,7 +521,10 @@ export class Instance {
       read: (path) => (target as HostStore).read(path),
       write: (path, value) => (target as HostStore).write(path, value),
     };
-    const guest = await instantiate(options.module, forward);
+    // A manifest naming no serialization speaks its definition's.
+    const blocks = options.definition["blocks"] as Record<string, Record<string, unknown>> | undefined;
+    const serialization = blocks?.[options.block]?.["serialization"];
+    const guest = await instantiate(options.module, forward, typeof serialization === "string" ? { serialization } : {});
     const manifest = guest.manifest();
     const declared: { text?: string; exports: ReturnType<typeof moduleExports> } = {
       exports: moduleExports(options.artifact),
@@ -627,7 +630,10 @@ export class Instance {
       }
     } else if (options.record === true) {
       config.record = true;
-      if (options.transcriptSink !== undefined) config.sink = options.transcriptSink;
+      if (options.transcriptSink !== undefined) {
+        config.sink = options.transcriptSink;
+        config.onSinkError = (error) => instance?.sinkFailed(error);
+      }
     }
     if (options.console !== undefined) config.console = options.console;
     if (options.onStdio !== undefined) config.onStdio = options.onStdio;
@@ -1016,6 +1022,22 @@ export class Instance {
     wake();
   }
 
+  /// The transcript sink threw (its first error, inside the operation that
+  /// recorded a line): the operation and the recording stand; the instance
+  /// fails at its next boundary, its error naming the sink.
+  private sinkFault: StoreError | undefined;
+
+  sinkFailed(error: unknown): void {
+    if (this.sinkFault !== undefined) return;
+    const why = error instanceof Error ? error.message : String(error);
+    this.sinkFault = new StoreError(
+      status.OTHER,
+      `block '${this.key}': its transcript sink (ManagementOptions.transcriptSink) failed: ${why}`,
+      { kind: "other" },
+    );
+    this.signal();
+  }
+
   /// The Block's console changed while it waits on it (the page's nudge:
   /// `ManagementOptions.console`'s `wake`): the console may nudge again,
   /// and the instance looks.
@@ -1043,6 +1065,8 @@ export class Instance {
   private async drive(): Promise<void> {
     try {
       for (;;) {
+        // A failed transcript sink fails the run at the boundary after it.
+        if (this.sinkFault !== undefined) throw this.sinkFault;
         // Shut down while held, or immediately: the instance ends where it
         // stands — no turn, and it never goes live (no thaw, no re-armed
         // timers, no restored terminal mode) — and serves no observation
@@ -1177,6 +1201,7 @@ export class Instance {
           continue;
         }
         const result = this.runTurn(undefined);
+        if (this.sinkFault !== undefined) throw this.sinkFault;
         if (result === FINISHED) break;
         await nextTask();
       }
@@ -1293,10 +1318,15 @@ export class Instance {
 
   private end(): void {
     this.shutDown = true;
+    // Its recording is complete: the sink gets the rest (`endSink` never
+    // throws; nothing here may, or `wait` would never settle).
+    try {
+      this.built.recording?.endSink();
+    } catch {
+      // Belt and braces: the end goes on.
+    }
     this.alive?.();
     this.alive = undefined;
-    // Its recording is complete: the sink gets the rest.
-    this.built.recording?.endSink();
     this.idle?.cancel();
     this.idle = undefined;
     // A stopped Block's view is released: its watches end unfired, its

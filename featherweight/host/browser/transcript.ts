@@ -489,6 +489,9 @@ export interface RecordingOptions {
   /// JSON document, no newline), in order — every line but a repeat line
   /// still growing, which goes once it ends or the recording does.
   sink?: (line: string) => void;
+  /// The sink threw (its first error): it is given nothing more. The
+  /// operation recording it is unaffected; the owner decides the run's fate.
+  onSinkError?: (error: unknown) => void;
 }
 
 /// The kind label of any thrown error: a StoreError's own kind when it
@@ -642,34 +645,54 @@ export class RecordingStore implements HostStore {
     this.stamp = options.stamp;
     this.advance = options.advance;
     this.sink = options.sink;
+    this.onSinkError = options.onSinkError;
   }
 
   private readonly advance: (() => bigint) | undefined;
   private sink: ((line: string) => void) | undefined;
+  private readonly onSinkError: ((error: unknown) => void) | undefined;
   /// How many lines the sink has been given.
   private sunk = 0;
+  /// What the sink threw, the first time it did: it is given nothing
+  /// more.
+  sinkError: unknown = undefined;
+
+  /// Give the sink the lines before `end`. A sink that throws never
+  /// reaches the store path (the guest's answer, the recording): its
+  /// first error is kept, it is given nothing more, and `onSinkError` is
+  /// told.
+  private give(end: number): void {
+    const sink = this.sink;
+    if (sink === undefined) return;
+    try {
+      while (this.sunk < end) {
+        sink(encodeValueJson(this.entries[this.sunk] as TranscriptEntry));
+        this.sunk += 1;
+      }
+    } catch (error) {
+      this.sink = undefined;
+      this.sinkError = error;
+      try {
+        this.onSinkError?.(error);
+      } catch {
+        // Told once; its own failure changes nothing.
+      }
+    }
+  }
 
   /// Give the sink every line that is final: all but a repeat line still
   /// growing (the encoder's open run, always the last line).
   private drain(): void {
     if (this.sink === undefined) return;
     const open = this.encoder.run !== undefined && this.entries[this.entries.length - 1] === (this.encoder.run as unknown);
-    const end = open ? this.entries.length - 1 : this.entries.length;
-    while (this.sunk < end) {
-      this.sink(encodeValueJson(this.entries[this.sunk] as TranscriptEntry));
-      this.sunk += 1;
-    }
+    this.give(open ? this.entries.length - 1 : this.entries.length);
   }
 
   /// The recording ends (its Block's run did): the sink is given every
   /// line not yet given — a repeat line still growing included — and no
-  /// more.
+  /// more. Never throws.
   endSink(): void {
-    if (this.sink === undefined) return;
-    while (this.sunk < this.entries.length) {
-      this.sink(encodeValueJson(this.entries[this.sunk] as TranscriptEntry));
-      this.sunk += 1;
-    }
+    this.give(this.entries.length);
     this.sink = undefined;
   }
 

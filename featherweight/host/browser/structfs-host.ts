@@ -507,6 +507,10 @@ export interface InstantiateOptions {
   /// The most linear memory a guest's manifest may declare
   /// (`memory.max`); a need above it is refused when the manifest is read.
   memoryCeiling?: number;
+  /// The serialization the Block's definition declares (an assembly's
+  /// `serialization`, `application/json` by default): what a manifest
+  /// naming none speaks, as natively.
+  serialization?: string;
 }
 
 /// A wasm `i32` address or length, as the unsigned `u32` spec 11 reads.
@@ -574,6 +578,7 @@ export async function instantiate(
   options: InstantiateOptions = {},
 ): Promise<Guest> {
   const memoryCeiling = options.memoryCeiling ?? DEFAULT_MEMORY_CEILING;
+  const declaredSerialization = options.serialization ?? PLAIN_JSON;
   let exports: GuestExports;
 
   // Views into guest memory are never cached: block_alloc may grow the
@@ -805,9 +810,10 @@ export async function instantiate(
     manifestSource = decoder.decode(guestBytes(ptr, len));
     const parsed = JSON.parse(manifestSource) as GuestManifest;
     admitDeclaredMemory(parsed, memoryCeiling, initialBytes);
-    // As natively, a manifest that names no serialization (or not as a
-    // string) speaks plain JSON; one this host does not speak is refused.
-    codec = codecFor(typeof parsed.serialization === "string" ? parsed.serialization : PLAIN_JSON);
+    // As natively (`wasm_format`), a manifest that names no serialization
+    // (or not as a string) speaks the one its definition declares (plain
+    // JSON by default); one this host does not speak is refused.
+    codec = codecFor(typeof parsed.serialization === "string" ? parsed.serialization : declaredSerialization);
     return parsed;
   };
   let manifestSource: string | undefined;

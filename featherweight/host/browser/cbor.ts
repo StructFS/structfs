@@ -16,7 +16,15 @@
 // i64 (`out_of_range`), and anything past the default `Limits`
 // (`resource_limit`).
 
-import { codecError, compareUtf8, JsonFloat, RawJson, type StoreError, type StoreValue } from "./structfs-host.ts";
+import {
+  codecError,
+  compareUtf8,
+  decodePayload,
+  JsonFloat,
+  RawJson,
+  type StoreError,
+  type StoreValue,
+} from "./structfs-host.ts";
 
 /** The media type a guest declares for StructFS CBOR v1 (the native `Format::CBOR`). */
 export const CBOR = "application/cbor";
@@ -120,7 +128,9 @@ class Budget {
 }
 
 const utf8 = new TextEncoder();
-const strictUtf8 = new TextDecoder("utf-8", { fatal: true });
+// `ignoreBOM`: a leading U+FEFF is a character of the string, as natively
+// (by default a TextDecoder strips it from every string it decodes).
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
@@ -322,7 +332,10 @@ function lower(value: StoreValue, depth: number, budget: Budget, spent = false):
       if (n < I64_MIN || n > U64_MAX) throw budget.fail("out_of_range");
       return { t: "int", v: n };
     }
-    return relower(JSON.parse(value.text) as unknown, depth, budget);
+    // Any other JSON text is read as the native JSON codec reads it
+    // (`1.0` a float, every integer exact), never by `JSON.parse`, which
+    // makes `1.0` an integer and rounds past 2^53.
+    return relower(decodePayload(utf8.encode(value.text)), depth, budget);
   }
   if (value instanceof Uint8Array) {
     budget.payload(value.length, true);

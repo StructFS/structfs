@@ -394,18 +394,27 @@ test("pass-through listens bind as an edge would: conflicts refused, addresses h
   assert.throws(() => b.write("tcp/listen", map({ port: 80 })), /Address already in use/);
 });
 
-test("an instance's listen on a port another instance holds binds unpublished, never refused", () => {
+test("a later instance (#n) publishes nothing: its listens are its own, the host ports the first instance's", () => {
   const network = new BrowserNetwork();
-  const publish = { publish: [{ guest: 80, host: "127.0.0.1:8080" }] };
-  const granted = instanceNetwork(network, () => publish);
+  const asked: string[] = [];
+  const granted = instanceNetwork(network, (key) => {
+    asked.push(key);
+    return { publish: [{ guest: 80, host: "127.0.0.1:8080" }], allow_unpublished: true };
+  });
   const original = granted.view("held/c");
   const fork = granted.view("held/c#2");
+  // The fork is granted its block's grant, asked by the key without the count.
+  assert.deepEqual(asked, ["held/c", "held/c"]);
   original.write("tcp/listen", map({ port: 80 }));
   assert.equal(original.read("tcp/listeners/0/published"), true);
   // The fork listens, unpublished: the page still reaches the original.
   fork.write("tcp/listen", map({ port: 80 }));
   assert.equal(fork.read("tcp/listeners/0/state"), "listening");
   assert.equal(fork.read("tcp/listeners/0/published"), false);
+  // Nor does it pass through (allow_unpublished is the first instance's).
+  fork.write("tcp/listen", map({ port: 3000 }));
+  assert.equal(fork.read("tcp/listeners/1/published"), false);
+  assert.throws(() => network.connect(3000));
   const page = network.connect(8080);
   assert.equal(page.local, "held_2fc:80");
   page.reset();
@@ -413,14 +422,13 @@ test("an instance's listen on a port another instance holds binds unpublished, n
   const peer = granted.view("peer");
   peer.write("tcp/connect", map({ to: "held_2fc_232:80" }));
   assert.notEqual(fork.read("tcp/listeners/0/accept"), undefined);
-  // The original gone, the fork's listener stays unpublished; its next
-  // listen there holds the port.
+  // The original gone, the fork still publishes nothing, whenever it listens.
   granted.drop?.("held/c");
   assert.throws(() => network.connect(8080));
   fork.write("tcp/listeners/0", null);
   fork.write("tcp/listen", map({ port: 80 }));
-  assert.equal(fork.read("tcp/listeners/1/published"), true);
-  assert.equal(network.connect(8080).local, "held_2fc_232:80");
+  assert.equal(fork.read("tcp/listeners/2/published"), false);
+  assert.throws(() => network.connect(8080));
 });
 
 test("page streams: cancel shuts receive only; close ends a pending read cleanly", async () => {

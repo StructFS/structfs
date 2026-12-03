@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { after, test } from "node:test";
 
-import { fromJsonl, toJsonl } from "../transcript.ts";
+import { fromJsonl, RecordingStore, toJsonl } from "../transcript.ts";
 import { isTaggedLine } from "../value-json.ts";
 import {
   blob,
@@ -71,6 +71,63 @@ test("a recording persists line by line in fw --record's format, and replays fro
   await mgmt.read(`instances/outstanding/${fork}/wait`);
   const ended = (await mgmt.read(`instances/outstanding/${fork}`)) as Record<string, unknown>;
   assert.deepEqual([ended["state"], ended["code"]], ["stopped", 0]);
+});
+
+/// Run the counter with a sink that throws from its `failAt`th line on:
+/// the lines it was given, the instance, and its in-memory transcript.
+async function throwingSink(failAt: number) {
+  let calls = 0;
+  const mgmt = seededStore(SEED, {
+    record: true,
+    transcriptSink: () => () => {
+      calls += 1;
+      if (calls >= failAt) throw new Error(`disk full at line ${calls}`);
+    },
+  });
+  const inst = instanceOf(await mgmt.write("instances", definition(await blob(mgmt, await fixture("turn-counter.wasm")), ["6000", "10"])));
+  // `wait` settles whatever the sink did.
+  await mgmt.read(`instances/outstanding/${inst}/wait`);
+  const handle = (await mgmt.read(`instances/outstanding/${inst}`)) as Record<string, unknown>;
+  const error = mgmt.instance(inst)?.error;
+  return { calls, handle, error, lines: fromJsonl(mgmt.transcript("held/c") ?? "") };
+}
+
+test("a sink that throws fails the instance, naming the sink; the guest and the recording never see it", async () => {
+  const { calls, handle, error, lines } = await throwingSink(3);
+  // Given nothing after its first throw.
+  assert.equal(calls, 3);
+  assert.deepEqual([handle["state"], handle["code"]], ["failed", 1]);
+  assert.ok(error instanceof Error && /transcript sink/.test(error.message) && /disk full at line 3/.test(error.message), String(error));
+  // No operation was answered with the sink's error, and none recorded twice.
+  const text = JSON.stringify(lines, (_key, value: unknown) => (typeof value === "bigint" ? String(value) : value));
+  assert.ok(!text.includes("disk full"), "the sink's error reached the recording");
+  const ops = lines.filter((line) => line.op === "read" || line.op === "write").map((line) => `${line.op} ${String(line.path)}`);
+  const reads = ops.filter((op) => op.startsWith("read iso/self/args"));
+  assert.equal(new Set(reads).size, reads.length, `an operation recorded twice: ${reads.join(", ")}`);
+});
+
+test("a recording's sink that throws never throws into the store, nor from endSink", () => {
+  const told: unknown[] = [];
+  let calls = 0;
+  const recording = new RecordingStore(
+    { read: () => 1, write: (path) => path },
+    {
+      sink: () => {
+        calls += 1;
+        throw new Error("full");
+      },
+      onSinkError: (error) => told.push(error),
+    },
+  );
+  // Repeated reads: one plain line, then a repeat line held open.
+  for (let i = 0; i < 5; i += 1) assert.equal(recording.read("x"), 1);
+  assert.equal(recording.write("y", 2), "y");
+  assert.doesNotThrow(() => recording.endSink());
+  assert.equal(calls, 1);
+  assert.equal(told.length, 1);
+  assert.ok(recording.sinkError instanceof Error);
+  // Every operation recorded once, as it was answered.
+  assert.ok(recording.jsonl().split("\n").every((line) => !line.includes("full")));
 });
 
 test("without a sink for a key, its recording stays in memory only", async () => {

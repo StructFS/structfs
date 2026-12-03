@@ -110,6 +110,9 @@ export interface ManagementOptions {
    * it ends or the run does (its finish, failure or release). The lines a
    * sink received are always the recording's prefix in whole lines;
    * `transcripts` reads them back, here or natively (`fw --replay`).
+   * A sink that throws is given nothing more, and its instance fails at
+   * its next boundary with an error naming the sink; the operation whose
+   * line it was given is answered and recorded as it happened.
    */
   transcriptSink?: (key: string) => ((line: string) => void) | undefined;
   /**

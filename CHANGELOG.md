@@ -113,6 +113,10 @@ marks changes that need caller edits or change observable behaviour.
   `invalid_argument` naming the ones it speaks (`SERIALIZATIONS`). Before,
   any serialization but Value JSON was silently treated as plain JSON, so
   a CBOR guest's every write failed and its reads arrived as JSON text.
+  A manifest naming no serialization speaks its definition's (as
+  natively). A `RawJson` value is lowered as the native JSON codec reads
+  its text (`1.0` a float, integers exact) in both CBOR and Value JSON,
+  no longer through `JSON.parse`; CBOR text keeps a leading U+FEFF.
 
 - browser host: a live instance keeps Node alive (zaqaru prototype,
   problem 6). An instance held, stopped, or idle with no timer pending
@@ -142,23 +146,28 @@ marks changes that need caller edits or change observable behaviour.
 - browser host: less memory for checkpoints and forks (zaqaru prototype,
   problem 6: 2–2.8 GB for one instance, a checkpoint and a fork). A
   capture copied every page it hashed and held the copies to its end, a
-  whole memory per capture even when it stored nothing; it now hashes in
-  place and copies only a page it stores new. A restore filled the whole
-  fresh memory with zeros, committing every page; it now zeroes only what
-  is not zero below the module's initial memory. `isZero` reads 32-bit
+  whole memory per capture even when it stored nothing; it now copies
+  only a page it stores new, storing exactly the bytes it hashed (a page
+  with no stored predecessor is copied, then hashed; one hashed in place
+  and found new is copied and hashed again), and hashes the rest in
+  place. A restore filled the whole fresh memory with zeros, committing
+  every page; it now zeroes only what is not zero below the memory as
+  instantiated, never touching the pages it grows. `isZero` reads 32-bit
   words, no longer allocating a BigInt per word. On a synthetic 688 MiB
   image (`test/memory-bench.ts`), an instance, a checkpoint, a held fork
   and a second checkpoint went from 2985 to 2181 MiB of RSS.
 
-- browser host: a running fork keeps its listener on a port its original
-  holds (zaqaru prototype, problem 6; spec 16, *Restoring*). In
-  `instanceNetwork`, a listen on a host port another instance's listener
-  claims binds unpublished (`published: false`: it serves inside the
-  network, the port stays its holder's) instead of failing, so a fork
-  granted the original's publications no longer reads `lost` there.
-  **Breaking:** another instance's fresh listen on a claimed port
-  succeeds unpublished where it answered `conflict` ("Address already in
-  use").
+- browser host: published host ports are the first instance's (zaqaru
+  prototype, problem 6; spec 16, *Restoring*, the native rule). In
+  `instanceNetwork`, a later instance (its key carrying `#n`: a fork
+  beside its original, or another spawn) is granted what `grant` gives
+  its key without the count, less every publication and pass-through: its
+  listeners listen on its own endpoint (`published: false`) and never
+  contend for host ports, so a running fork no longer reads `lost` where
+  its original holds the port. **Breaking:** a later instance publishes
+  nothing even when the port is free, and `grant` is asked with the key
+  without its count; a fork the page must reach is restored in a
+  `ManagementStore` of its own.
 
 - browser host: several turn units, targets in any unit, breakpoints
   and the `time` unit (spec 16), ported from the reference runtime with

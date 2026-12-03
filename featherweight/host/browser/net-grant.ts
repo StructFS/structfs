@@ -185,32 +185,6 @@ export class GrantedView implements NetView {
     this.allowUnpublished = allowUnpublished;
   }
 
-  /// A listen whose host address another view's listener holds binds
-  /// unpublished instead of being refused (a management store's
-  /// instances: `instanceNetwork`).
-  yieldsTaken = false;
-  /// The address of the listen being opened, while the switch asks
-  /// whether it is published.
-  private opening: { addr: StoreValue } | undefined;
-
-  /// Whether the listen being opened on guest `port` is published: it is
-  /// reachable and — for a view that yields — its host address is free.
-  publishes(port: number): boolean {
-    if (!this.reachable(port)) return false;
-    if (!this.yieldsTaken || this.opening === undefined) return true;
-    try {
-      const binding = this.hostBinding(port, this.opening.addr);
-      return binding === undefined || !this.taken(binding);
-    } catch {
-      // A malformed address is refused once the switch has opened.
-      return true;
-    }
-  }
-
-  private taken(binding: ReturnType<typeof hostAddress>): boolean {
-    return this.others().some((other) => overlaps(other, binding));
-  }
-
   /// Whether a listen on guest `port` is reachable from the page: it is
   /// published, or unpublished listens pass through (and `expose`, when
   /// declared, names it).
@@ -316,17 +290,8 @@ export class GrantedView implements NetView {
       // The switch opens first (its refusals come first); then, for a
       // port the page reaches, the host binding — refused, and the switch
       // listener closed again, when another block holds an overlapping
-      // address (as an edge's bind fails `Address already in use`) — or,
-      // for a view that yields, left unpublished: it listens inside the
-      // network, `published: false`, the address staying its holder's.
-      const addr = value !== null && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, StoreValue>)["addr"] : undefined;
-      this.opening = { addr };
-      let opened: string;
-      try {
-        opened = this.endpoint.write(path, value);
-      } finally {
-        this.opening = undefined;
-      }
+      // address (as an edge's bind fails `Address already in use`).
+      const opened = this.endpoint.write(path, value);
       // The port the switch validated and bound — the one it chose, for a
       // port-0 listen, which (as natively, where the union passes the
       // chosen port on) the page reaches too when it may.
@@ -336,8 +301,10 @@ export class GrantedView implements NetView {
       try {
         const binding = port === 0 ? undefined : this.hostBinding(port, request["addr"]);
         if (binding !== undefined) {
-          if (!this.taken(binding)) this.bound.set(port, binding);
-          else if (!this.yieldsTaken) throw new StoreError(status.CONFLICT, "Address already in use");
+          if (this.others().some((other) => overlaps(other, binding))) {
+            throw new StoreError(status.CONFLICT, "Address already in use");
+          }
+          this.bound.set(port, binding);
         }
       } catch (error) {
         this.endpoint.write(opened, null);
@@ -490,10 +457,10 @@ export class BrowserNetwork {
   /// another view's grant holds is refused — unless `claimAtBind`, as for
   /// a management store's instances (`instanceNetwork`), where a host port
   /// is claimed only while a listener is bound on it: another view's
-  /// listen there binds unpublished (`published: false`; it listens and
-  /// serves inside the network, the page does not reach it, and it stays
-  /// unpublished when the port frees), so a running fork whose original
-  /// holds the port keeps its listener (spec 16, *Restoring*).
+  /// listen there answers `conflict` ("Address already in use"), and a
+  /// restored Block's re-bind there fails, its listener reading `lost`.
+  /// (`instanceNetwork` grants a later instance no publications, so its
+  /// forks never meet this.)
   view(block: string, grant: NetworkGrant = {}, options: { claimAtBind?: boolean } = {}): ResumeView {
     for (const key of Object.keys(grant)) {
       if (!GRANT_FIELDS.includes(key)) throw invalid(`the network grant has no field '${key}'`);
@@ -530,8 +497,7 @@ export class BrowserNetwork {
     for (const name of grant.reserved ?? []) checkEndpointName(name);
     const endpoint = this.switch.endpoint(block, "", new BufferBudget(limits.buffer_bytes), limits);
     const granted = new GrantedView(endpoint, published, grant.expose, grant.allow_unpublished ?? false);
-    granted.yieldsTaken = options.claimAtBind === true;
-    endpoint.publishing((port) => granted.publishes(port));
+    endpoint.publishing((port) => granted.reachable(port));
     granted.others = () =>
       [...this.views.values()].filter((v) => v.granted !== granted).flatMap((v) => [...v.granted.claims().values()]);
     try {
@@ -648,13 +614,16 @@ export function endpointName(key: string): string {
  * (`grant(key)`, nothing published by default), named for its transcript
  * key (`endpointName`), and dropped from the switch when it stops. The
  * page reaches a Block's published port with `network.connect(port)` (and
- * `whenListening`), a fork's as the original's. A host port is claimed
- * while a listener is bound on it: a fork granted the port its live
- * original's listener holds runs, and its listener there binds
- * unpublished — it listens and serves inside the network, reading
- * `published: false`, never `lost` — and so does any other view's listen
- * on a claimed port (spec 16, *Restoring*); once the original's listener
- * goes, the next listen to bind the port holds it.
+ * `whenListening`). Published host ports are the first instance's (spec
+ * 16, *Restoring*): a later instance — a fork restored beside it, or
+ * another spawn, its key carrying `#n` — is granted what `grant` gives its
+ * key without the count, less every publication and pass-through: its
+ * listeners listen on its own endpoint (`published: false`) whether or
+ * not the first instance holds the port, and never contend for host
+ * ports nor read `lost` for them. A host port is claimed while a first
+ * instance's listener is bound on it; another first instance's listen
+ * there answers `conflict`. A fork the page must reach is restored in a
+ * `ManagementStore` of its own, where it is the first instance.
  */
 export function instanceNetwork(
   network: BrowserNetwork,
@@ -663,7 +632,14 @@ export function instanceNetwork(
 ): InstanceNetwork {
   return {
     import: importName,
-    view: (key) => network.view(endpointName(key), grant(key), { claimAtBind: true }),
+    view: (key) => {
+      const count = /#\d+$/.exec(key);
+      if (count === null) return network.view(endpointName(key), grant(key), { claimAtBind: true });
+      const granted = { ...grant(key.slice(0, count.index)) };
+      delete granted.publish;
+      delete granted.allow_unpublished;
+      return network.view(endpointName(key), granted, { claimAtBind: true });
+    },
     drop: (key) => network.drop(endpointName(key)),
   };
 }
