@@ -1938,6 +1938,32 @@ mod tests {
             .unwrap();
     }
 
+    /// A held Block that passed its gate's held-shutdown check (here, back
+    /// from an observation) and then saw its shutdown requested ends at the
+    /// gate: the shutdown wake does not release it into a turn. The seam
+    /// widens the window between the check and the wake.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_shutdown_requested_inside_a_held_gate_runs_no_turn() {
+        let (_runtime, mut mgmt, _dir, turn) = stopped(crate::Determinism::Live).await;
+        let handle = crate::spawn::handle_of(&mgmt.inner.instances, &path!("outstanding/0"))
+            .expect("the handle");
+        let cell = handle.instance().public_cell();
+        let turns = || cell.usage().counters.get("turns").map_or(0, |c| c.value);
+        let before = turns();
+        let pause = std::time::Duration::from_millis(300);
+        *crate::core_wasm::GATE_SEAM.lock().unwrap() = Some(("one/s".to_string(), pause));
+        // The observation wakes the held Block; once it is answered the
+        // Block passes its gate again, into the seam.
+        let observe = turn.replace("/turn", "/observe/count");
+        let _ = mgmt.read_detached(&Path::parse(&observe).unwrap()).await;
+        handle.instance().request_shutdown();
+        let ended =
+            tokio::time::timeout(std::time::Duration::from_secs(10), cell.wait_terminal()).await;
+        *crate::core_wasm::GATE_SEAM.lock().unwrap() = None;
+        ended.expect("the block never ended");
+        assert_eq!(turns(), before, "a held Block ran a turn at its shutdown");
+    }
+
     /// Review R2-S1: a Block that ends at its gate because its held
     /// instance's holds ended stopped, even when its own shutdown was never
     /// requested (here the holds end alone).

@@ -1243,6 +1243,11 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime: a held instance shut down could still run one
+  ordinary turn of a Block that had just passed its gate's held-shutdown
+  check (back from an observation turn, say) when the shutdown was
+  requested: the gate's shutdown wake released it without looking at the
+  holds. The wake now ends such a Block at its gate, as the check does.
 - featherweight (`fw`): a control socket's staging directory name came
   from a process-wide counter read on every try, so binds on other
   threads could make one skip the only free name of the 100 and fail

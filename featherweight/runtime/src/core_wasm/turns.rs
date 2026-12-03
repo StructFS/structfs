@@ -292,6 +292,26 @@ fn ended_held() -> RuntimeError {
     RuntimeError::Store(StoreError::cancelled(hold::ENDED_HELD))
 }
 
+/// Tests only: a pause in the gate of the Block with this transcript key,
+/// after the pass's held-shutdown check and before its shutdown wake, to
+/// widen the window a shutdown can be requested in.
+#[cfg(test)]
+pub(crate) static GATE_SEAM: std::sync::Mutex<Option<(String, std::time::Duration)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn gate_seam(key: &str) {
+    let pause = GATE_SEAM
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(seam, _)| seam == key)
+        .map(|(_, pause)| *pause);
+    if let Some(pause) = pause {
+        tokio::time::sleep(pause).await;
+    }
+}
+
 /// A seek to a unit of a Block with no stamp: it exports no `turn_stamp`,
 /// or a counter reads negative (which the stamp's contract rules out).
 fn unexported(target: &UnitPoint, declares: bool) -> RuntimeError {
@@ -1205,7 +1225,17 @@ impl CoreWasmBlock {
                 namespace(store).end_grant().await;
                 continue;
             }
+            #[cfg(test)]
+            gate_seam(key).await;
             if cell.shutdown_requested() {
+                // Requested since the check at the top of this pass: a Block
+                // of an instance held when it is shut down ends here too,
+                // never released into a turn (the cells' requests come
+                // before the holds end, so the hold is still seen here or
+                // `ended_held` is set).
+                if holds.ended_held() || holds.held() {
+                    return Err(ended_held());
+                }
                 if let Status::Idle(None) = status {
                     // Shutdown is a wake: the wait answers at once.
                     *status = Status::Idle(Self::idle(namespace(store).idle_wait().await?));
