@@ -15,7 +15,9 @@ Block per instance; `Simulation` is later (*What Changes From Today*).
 **Units** — several declared units (`turn.units`, `turn_limit`),
 targets in any unit, breakpoints at `blocks/<b>/breakpoints`
 and the built-in `time` unit — are implemented in the reference runtime
-and `fw` (`--at BLOCK@UNIT=N`); the browser host does not have them yet.
+and `fw` (`--at BLOCK@UNIT=N`), and in the browser host (seeks by
+`seekStamp`; under its seeded sources for `time`), all but a restore's
+`until`, which the browser host does not take.
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from
@@ -2832,13 +2834,18 @@ Node checks it needs:
   reach a Block's published port.
 
 It has all of these. Units follow the same contract there: the browser
-host takes the same manifests, records the same lines (the cross-host
-fixtures pin them byte for byte, test 23), serves the same breakpoints
-and `turn` fields, and lands the same targets in any unit, `time`
-included, at the same first stopping points. Units are not implemented
-there yet; the reference runtime has them, and its fixtures
-(`turn-counter-units`, `turns-units-recorded.jsonl`) are mirrored for
-the port. A browser cannot cap a module's own memory, so
+host takes the same manifests (reading each counter's and `turn_limit`'s
+type from the module's binary, since a browser cannot reflect them),
+records the same lines (`turns-units-recorded.jsonl` replays there and
+is recorded there byte for byte, tests 23 and 39), serves the same
+breakpoints and `turn` fields, and lands the same seeks in any unit,
+`time` included under its seeded sources, at the same first stopping
+points; a checkpoint with breakpoints and a stamp map crosses between
+the hosts both ways (`checkpoint-units-recorded.json`). It has no
+`Simulation`, so the parts of *Units and breakpoints under determinism*
+that need it do not apply there, and it takes no restore `until`: a fork
+restored held, given a breakpoint and released, runs live to the same
+point instead. A browser cannot cap a module's own memory, so
 there an observation turn's `memory.grow` is pinned by running a
 checkpointable module rewritten: each `memory.grow` calls an appended
 function that answers -1 while an appended, exported global is set (the

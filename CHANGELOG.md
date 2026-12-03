@@ -10,6 +10,31 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- browser host: several turn units, targets in any unit, breakpoints
+  and the `time` unit (spec 16), ported from the reference runtime with
+  the same records byte for byte. Load checks `turn.units`/`turn.primary`
+  and each counter and `turn_limit` against the module's exports, read
+  from its binary (`wasm-module.ts` `moduleExports`), with the native
+  refusals (a repeated unit name found in the manifest's text). Turn
+  lines carry `limits`, turned lines, entries and repeat lines stamp maps
+  and per-unit progressions, the compat record `units` (a mismatch
+  refused before start); a replay arms each recorded limit and refuses
+  one outside the declared units. A seek (`seekStamp: {unit, at}`) lands
+  in any declared unit, or in `time` under seeded sources (inside an
+  idle stretch included); the split check is `< N`, the remainder
+  computed from the counters. Instances serve `step {"budget", "unit"}`,
+  `turn`'s `units`, stamp map, `time`, `hit` and `missed`, and
+  `blocks/<b>/breakpoints` with the native lifecycle (taking effect at
+  the boundary, missed when passed, trims as budgets and limits, stop
+  holds idle on an idle return, the rest a trimmed turn owes run at the
+  release, none for a step, an idle return ending it; `time` ones a
+  time wake that only bounds the idle wait); checkpoints hold `units`,
+  the stamp map, `breakpoints` and a `remainder` map, and an import is
+  checked as natively. `turns-units-recorded.jsonl` replays here and is
+  recorded here byte for byte; a checkpoint with breakpoints and a stamp
+  map (`checkpoint-units-recorded.json`, by the native ignored
+  `regenerate_units_checkpoint_fixture`) crosses hosts both ways. Not
+  here: a restore's `until` (this host's restore never took one).
 - featherweight-runtime, fw: the `time` unit (spec 16, *The `time`
   unit*), the Block's virtual `iso/time/monotonic` in nanoseconds, under
   `Seeded` and `Simulation`. `turn` reads `time` (peeked) there. A seek

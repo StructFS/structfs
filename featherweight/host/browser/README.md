@@ -33,7 +33,9 @@ as natively (`operations(lines)` expands a transcript).
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. A section it does not serve (`iso/net/...`), or a path off a fixed-shape section's `meta` templates (`iso/console/stderr`), is refused at routing (`no_route`; `proc`, never granted here, `permission_denied`) for reads, writes and watches; an open section (`env`, `timers`, `watches`) answers absent for a name it does not hold; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |
 | `determinism.ts` | Seeded time and entropy (spec 12), bit-identical to the native runtime — the committed seeded fixture holds both hosts to one derivation |
 | `transcript.ts` | Spec 12 transcripts: `RecordingStore`/`ReplayingStore` wrapping any store, canonical JSONL to/from the native runtime's format (plain spec 12 lines, or `fw --record`'s tagged lines); class records, repeat lines, effect payloads on request; `preambleProfile` sizes a seek's fast-forward |
-| `turns.ts` | Turn-driven Blocks (spec 16): the manifest's `turn` and `replay_key`, wake sets, the turn state `iso/turn` serves, and `driveTurns`, the native driving loop |
+| `turns.ts` | Turn-driven Blocks (spec 16): the manifest's `turn` (one unit, or several with `turn.units`, their counters and `turn_limit` checked against the exports) and `replay_key`, turn targets (`TurnBudget`: a budget and limits), wake sets, the turn state `iso/turn` serves, and `driveTurns`, the native driving loop |
+| `stamp.ts` | A Block's stamp (an integer, or a map of every declared unit's counter) and repeat lines' stamp progressions, as natively |
+| `breakpoint.ts` | A Block's breakpoints (spec 16, *Breakpoints*; the native `breakpoint.rs`): pending, in force, hit and missed, trims, captures |
 | `manage.ts` | `ManagementStore` (spec 16, *The Management Store*): `instances` (spawn, restore, handles with `paused`, `accept`, `checkpoints`, `blocks/<b>/{turn, step, endpoints, observe}`, `store`, `wait`), `checkpoints`, `pages`, `blobs` and `meta`, every operation asynchronous; `guestView`, the store as a Block of an instance sees it (`instances/self`) |
 | `instance.ts` | `Instance`: one turn-driven Block driven between turns on its thread, with counted holds (management, stop, step, capture, unaccepted effects), steps, captures, restores, its network view, and observation turns (in place, or live views) |
 | `observe.ts` | `Observations`: a Block's observation Requests (spec 16, the native `block/observe.rs`), taken only in observation turns |
@@ -557,6 +559,27 @@ block.built.recording?.jsonl();           // turn lines, stamps, compat record
   hands off live. A line's `advance_ns`, and an older native recording's
   clock records (lines that are not operations), are added to a seek's
   fast-forward.
+- **Several units** (spec 16, *The manifest*): `"turn": {"units": {name:
+  counter global}, "primary": name}` is checked at load as natively (at
+  most 8, names without `@`, `=`, `/` or controls, never `time`, a repeat
+  refused from the manifest's text; each counter an exported mutable
+  `i64`, the primary's `turn_stamp`; `turn_limit (i32, i64) -> ()`
+  exported), the module's exports read from its binary. Such a Block's
+  stamps are maps (`{"beats": n, "ticks": n}`) on entries and turned
+  lines, its repeat lines hold a progression per unit, its turn lines
+  record `limits` (armed with `turn_limit` in ascending unit index before
+  `turn`, and armed again from the line under replay; a limit outside
+  the declared units is a divergence), and its compat record holds
+  `units` — a replay of another declaration is refused before start
+  (`UnitsMismatch`, a `conflict`). The driver meters `stamp` (the
+  primary) and `stamp:<unit>`. A seek lands in any unit: `seekStamp:
+  {unit, at, pause?}` (a declared unit, or `time` under seeded sources,
+  landing inside an idle stretch when its next line's advance covers the
+  point); a recorded turn that reaches the point is split by a limit, its
+  remainder (the recorded targets less what the short turn spent, by the
+  counters) the continuation's first turn, and a split is checked `< N`.
+  A unit the Block does not declare is `invalid_argument`; `time` under
+  live time is `conflict`.
 - **Shutdown**: a turn-driven Block reads `iso/shutdown/requested` true
   once its shutdown is asked for — the worker's shutdown word (set by
   `WorkerHost.shutdown()`, before the mailbox's Null is taken), or
@@ -589,6 +612,15 @@ recorded byte-identically, and this host's recordings
 natively. `turn-stopper.wat` (a guest that stops, and would finish once
 its shutdown is requested) is published with them: shut down while
 stopped it ends at its gate after its one turn, on both hosts.
+`turn-counter-units.wat` (two units, `ticks` and a coarse `beats`) and
+its `-limittrap` variant are mirrored from the native fixtures with
+`turns-units-recorded.jsonl` (breakpoints, steps in `beats`, idle phases):
+it replays here, and this host records the same run byte for byte
+(`test/breakpoints.test.ts`); `checkpoint-units-recorded.json` (by the
+native ignored `regenerate_units_checkpoint_fixture`) is a checkpoint
+with breakpoints, a hit, a stamp map and an owed rest, which this host
+restores and exports byte for byte. `test/units.test.ts` and
+`test/breakpoints.test.ts` port spec tests 33–47 and 49.
 
 ## Instances, holds and checkpoints
 
@@ -704,6 +736,28 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   `PageConnection.local` (`held_2fc_232:80`). No two keys share a name,
   even compared case-blind, and a key (always `<assembly>/<block>`) never
   spells an address or `localhost`.
+- **Steps and breakpoints in any unit** (spec 16, *Controlling turns*,
+  *Breakpoints*): `step {"budget": n, "unit"?: u}` runs `turn_limit(u, n)`
+  with `turn(i64::MAX)` for another declared unit (`time` and undeclared
+  units `invalid_argument`); `turn` reads `units`, a stamp map, `time`
+  (seeded), `hit` and `missed`. `blocks/<b>/breakpoints` takes `{"at": n,
+  "unit"?: u}` (answered at once, from the Block's own turn too; listed
+  id → Reference, each `{unit, at}`, deleted with Null, at most 64), as
+  natively: a write takes effect at the Block's next boundary (its own,
+  from inside its turn, when that turn returns), one passed there is
+  missed; every live ordinary turn and step is trimmed toward the nearest
+  in each unit and stops exactly at it, taking the stop hold (idle on an
+  idle return; one hold where the Block returns `3`; none on `2`); the
+  rest of a trimmed ordinary turn runs at the release (a step owes none,
+  an idle return ends it); a `time` one is hit at the boundary a turn's
+  clock reads pass it, or inside an idle stretch, a time wake of the
+  runtime's own that only bounds the wait. A Block replaying (a restore
+  with `replay`) takes none until it hands off, which here it never does
+  (the replay ends the run). Checkpoints hold `units`, the stamp map,
+  `breakpoints` (`{set, next, hit?}`) and the owed rest as `remainder`, and
+  a fork takes them back under the same ids. A restore's `until` is not
+  served here; a fork restored held, given a breakpoint and released,
+  runs live to it instead.
 - **Failures**: a step whose turn traps fails the Block, as any turn that
   traps does: the instance reads `failed`, and holds and checkpoints are
   refused (`conflict`).
@@ -876,7 +930,8 @@ and the console probe and its native recording by
 and the turn counter's binary and native recording by
 `cargo test -p featherweight-runtime --test turns_cross_host -- --ignored regenerate_turns_fixture`,
 and the checkpoint guests and native export by
-`cargo test -p featherweight-runtime --test checkpoints_cross_host -- --ignored regenerate_checkpoint_fixtures`
+`cargo test -p featherweight-runtime --test checkpoints_cross_host -- --ignored regenerate_checkpoint_fixtures`,
+and the units checkpoint by `... --ignored regenerate_units_checkpoint_fixture`
 (run them before `record-fixture.ts`). Each writes
 both fixture directories, which must stay byte-identical
 (the native `the_cross_host_fixtures_are_mirrored` test checks). The error
