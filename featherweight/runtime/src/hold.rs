@@ -176,6 +176,9 @@ struct BlockTurn {
     /// Its virtual clock, under `Seeded` and `Simulation` (the `time`
     /// unit).
     clock: Option<Weak<crate::determinism::VirtualClock>>,
+    /// Why its run failed, `{kind, message}`: once set, its `status` (still
+    /// `finished` here) reads `failed`.
+    error: Option<Value>,
 }
 
 impl BlockTurn {
@@ -679,6 +682,7 @@ impl Holds {
                 turn_time: None,
                 restored_time: None,
                 clock: None,
+                error: None,
             },
         );
     }
@@ -954,12 +958,14 @@ impl Holds {
         });
     }
 
-    /// `key`'s run ended: it is finished, and a step or capture queued for
-    /// it (the capture then fails), or its stop hold, goes with it.
-    pub(crate) fn ended(&self, key: &str) {
+    /// `key`'s run ended: it is finished (failed, with `error`'s `{kind,
+    /// message}`, when its run failed), and a step or capture queued for it
+    /// (the capture then fails), or its stop hold, goes with it.
+    pub(crate) fn ended(&self, key: &str, error: Option<Value>) {
         let withdrawn = self.change(|state| {
             if let Some(info) = state.blocks.get_mut(key) {
                 info.status = "finished";
+                info.error = error;
                 // It replays nothing any more.
                 info.replaying = false;
             }
@@ -1091,8 +1097,14 @@ impl Holds {
     pub(crate) fn turn_value(&self, key: &str) -> Option<Value> {
         let state = self.lock();
         let info = state.blocks.get(key)?;
+        // A failed run reads `failed`, and why (spec 16, *Controlling
+        // turns*).
+        let status = match &info.error {
+            Some(_) => "failed",
+            None => info.status,
+        };
         let mut map = BTreeMap::from([
-            ("status".to_string(), Value::from(info.status)),
+            ("status".to_string(), Value::from(status)),
             ("held".to_string(), Value::Bool(state.held())),
             ("turns".to_string(), Value::Unsigned(info.turns)),
         ]);
@@ -1121,6 +1133,9 @@ impl Holds {
         }
         if let Some(wake) = &info.wake {
             map.insert("wake".to_string(), wake.clone());
+        }
+        if let Some(error) = &info.error {
+            map.insert("error".to_string(), error.clone());
         }
         // Under a virtual clock, the Block's `iso/time/monotonic`, peeked:
         // where a `time` target or breakpoint landed (spec 16).
@@ -2261,7 +2276,7 @@ mod tests {
         stepping.await.unwrap().unwrap();
         assert!(!holds.held(), "the step released its hold");
         // A finished Block cannot be stepped.
-        holds.ended("a");
+        holds.ended("a", None);
         assert!(matches!(
             holds.request_step("a", 1, None).await,
             Err(Error::Conflict { .. })
@@ -2374,7 +2389,7 @@ mod tests {
                 tokio::task::yield_now().await;
             }
             match end {
-                true => holds.ended("a"),
+                true => holds.ended("a", None),
                 false => holds.shut_down(),
             }
             let result = tokio::time::timeout(Duration::from_secs(5), capturing)

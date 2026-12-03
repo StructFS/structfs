@@ -1461,7 +1461,8 @@ four children beneath each assembly, with the same shapes.
   beneath it as the same path beneath a handle (a watch on
   `instances/self/wait` is a watch on the handle's `wait`).
 - **The handle.** `<inst>` keeps its status read `{name, state, code?}` and
-  adds `paused` and `accept` (by value) and `checkpoints` and `blocks` (as
+  adds `paused` and `accept` (by value), `error` (`{kind, message}`, once
+  its public Block failed) and `checkpoints` and `blocks` (as
   `Reference`s).
 - **No side-effecting References.** A listing never carries a `Reference`
   whose target's read has effects: one that sends a Request to a Block or
@@ -2245,9 +2246,31 @@ write <inst>/paused false                        # release the management hold
 ```
 
 - `turn.status` is the Block's last turn result (`running`, `idle`,
-  `stopped`, `finished`) or `created`. `held` is `true` while the instance
-  holds any hold. `wake` is the wake set in force. An idle held Block
-  waits on nothing until released.
+  `stopped`, `finished`) or `created`, or `failed` once its run failed (a
+  trap, a refused seek or restore, an exhausted backstop). `held` is
+  `true` while the instance holds any hold. `wake` is the wake set in
+  force. An idle held Block waits on nothing until released.
+- A failed Block's `turn` reads why: `error`, `{kind, message}`. `kind`
+  is the error's label (`conflict`, `resource_limit`, … as in spec 11's
+  table) when the run failed with a store error, and `other` otherwise (a
+  trap); `message` is what the run failed with, a host's own wording. Its
+  instance's handle reads the same `error` beside `state: "failed"` when
+  the failed Block is its public one:
+
+  ```
+  read  <inst>/blocks/container/turn
+  → {"status": "failed", "held": true, "unit": "instructions", "turns": 0,
+     "checkpointable": true,
+     "error": {"kind": "conflict", "message": "the checkpoint holds the state
+               of the resumable mount 'services/network', which the
+               restored namespace does not wire"}}
+  read  <inst>
+  → {"name": "container", "state": "failed", "code": 1, "error": {…}, …}
+  ```
+
+  A Block whose run ended because it was shut down (its error a cancelled
+  read, or its held instance shut down) stopped: it reads `finished`,
+  with no `error`.
 - A Block that declares several units reads `units` (its unit names in
   index order) beside `unit` (the primary), and its `stamp` is a map of
   every unit's counter, as on its turned lines:

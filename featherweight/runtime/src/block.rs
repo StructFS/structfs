@@ -82,6 +82,21 @@ pub enum BlockState {
     Failed,
 }
 
+/// A failure as the management store reports it (spec 16): `{kind,
+/// message}`, the kind a store error's label (`conflict`,
+/// `resource_limit`, …) when the run failed with a typed one, else `other`
+/// (a trap, say), and the message the run failed with.
+pub(crate) fn failure_value(typed: Option<&crate::RuntimeError>, message: &str) -> Value {
+    let kind = match typed {
+        Some(crate::RuntimeError::Store(error)) => crate::ErrorKind::of(error).label(),
+        _ => "other",
+    };
+    Value::Map(BTreeMap::from([
+        ("kind".to_string(), Value::from(kind)),
+        ("message".to_string(), Value::from(message)),
+    ]))
+}
+
 impl BlockState {
     /// Spec string form.
     pub fn as_str(&self) -> &'static str {
@@ -542,6 +557,16 @@ impl BlockCell {
         }
     }
 
+    /// Why a failed run failed, `{kind, message}` ([`failure_value`]);
+    /// `None` unless the cell is `failed`.
+    pub(crate) fn failure(&self) -> Option<Value> {
+        if self.state() != BlockState::Failed {
+            return None;
+        }
+        let message = self.last_error()?;
+        Some(failure_value(self.last_failure().as_deref(), &message))
+    }
+
     /// Terminal-status envelope: `{name, state, code}`.
     pub(crate) fn status_value(&self) -> Value {
         Value::Map(BTreeMap::from([
@@ -689,5 +714,39 @@ mod tests {
         let second = cell.monotonic_nanos();
         assert!(second >= first, "{first} then {second}");
         assert!(!cell.simulated() && cell.sim().is_none());
+    }
+
+    /// A failure's `{kind, message}`: a typed store error's label, else
+    /// `other`; only a failed cell reports one.
+    #[test]
+    fn a_failure_reads_as_kind_and_message() {
+        let conflict = crate::RuntimeError::Store(structfs_core_store::Error::conflict("no"));
+        let value = failure_value(Some(&conflict), "store error: conflict: no");
+        assert_eq!(
+            value.get(&structfs_core_store::path!("kind")),
+            Some(&Value::from("conflict"))
+        );
+        assert_eq!(
+            value.get(&structfs_core_store::path!("message")),
+            Some(&Value::from("store error: conflict: no"))
+        );
+        let trap = crate::RuntimeError::wasm("turn", "unreachable");
+        for typed in [Some(&trap), None] {
+            assert_eq!(
+                failure_value(typed, "x").get(&structfs_core_store::path!("kind")),
+                Some(&Value::from("other"))
+            );
+        }
+        let cell = BlockCell::new("bad", FailurePolicy::FailFast);
+        cell.note_failure(conflict);
+        cell.record_error("store error: conflict: no");
+        assert_eq!(cell.failure(), None);
+        cell.set_state(BlockState::Failed);
+        assert_eq!(
+            cell.failure()
+                .unwrap()
+                .get(&structfs_core_store::path!("kind")),
+            Some(&Value::from("conflict"))
+        );
     }
 }

@@ -204,9 +204,11 @@ expires at once, so use `structfs_service::now()` there.
 
 A synchronous embedder no longer needs Tokio: `RuntimeConfig::standalone()`
 builds an executor the runtime owns, and `ManagementStore::blocking()`
-drives it from plain threads. `Runtime::shutdown_executor(timeout)` (or a
-drop, waiting up to 5 s) shuts that executor down; it does not shut the
-instances down gracefully, so release them first.
+drives it from plain threads; `Runtime::handle()` hands its executor to
+host stores that need one (`NetworkGrant::import`).
+`Runtime::shutdown_executor(timeout)` (or a drop, waiting up to 5 s)
+shuts that executor down; it does not shut the instances down
+gracefully, so release them first.
 
 Recordings made before this change replay unchanged: replay answers `iso/`
 operations from the transcript, so a recorded absent for an unserved path

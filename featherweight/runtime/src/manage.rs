@@ -658,10 +658,19 @@ pub(crate) fn block_name(key: &str) -> String {
 
 /// The handle's own read, `outstanding/<id>` relative to the spawn
 /// collection: its status, `paused`, `blocks` and `endpoints`.
-pub(crate) fn handle_value(status: Value, holds: &crate::hold::Holds, id: u64) -> Value {
+pub(crate) fn handle_value(
+    status: Value,
+    error: Option<Value>,
+    holds: &crate::hold::Holds,
+    id: u64,
+) -> Value {
     let Value::Map(mut map) = status else {
         return status;
     };
+    // A failed public Block: why (`{kind, message}`).
+    if let Some(error) = error {
+        map.insert("error".to_string(), error);
+    }
     map.insert("paused".to_string(), holds.paused_value());
     map.insert("accept".to_string(), holds.accept_value());
     map.insert(
@@ -975,7 +984,7 @@ const TEMPLATES: &[Template] = &[
         ..node(
             "instances/outstanding/{id}",
             None,
-            "One instance: {name, state, code, paused, accept, blocks, checkpoints, endpoints}",
+            "One instance: {name, state, code, error?, paused, accept, blocks, checkpoints, endpoints}; error ({kind, message}) says why a failed public Block failed",
         )
     },
     Template {
@@ -1068,8 +1077,8 @@ const TEMPLATES: &[Template] = &[
             "instances/outstanding/{id}/blocks/{name}/turn",
             None,
             "The Block's turns: {status, held, unit, units?, stamp?, turns, wake?, \
-             checkpointable, reason?, step?, hit?, missed?}; status is created, running, idle, \
-             stopped or finished; held while the instance holds any hold; units (the unit \
+             error?, checkpointable, reason?, step?, hit?, missed?}; status is created, running, \
+             idle, stopped, finished or failed (error, {kind, message}, says why); held while the instance holds any hold; units (the unit \
              names in index order) and a stamp map for a Block that declares several units; \
              hit lists the breakpoints it is stopped at and missed those it passed before they \
              took effect ({id, unit, at, stamp}), until its release; step is \"pending\" or \

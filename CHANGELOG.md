@@ -1246,6 +1246,14 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Fixed
 
+- featherweight-runtime, featherweight-browser-host: a failed Block was
+  invisible through the management store: its `blocks/<b>/turn` read `status: "finished"`, with
+  no reason, and its instance `{state: "failed", code: 1}`; the message
+  was reachable only from Rust (`BlockView::last_error`). Its `turn` now
+  reads `status: "failed"` with `error: {kind, message}` (the store
+  error's label, else `other`), and the instance's handle the same
+  `error` when its public Block failed, on both hosts (spec 16,
+  *Controlling turns*). A Block shut down still reads `finished`.
 - featherweight-runtime, fw: a declared `memory.max` above the memory
   ceiling is still refused (a guest may rely on growing to what it
   declares, so capping it would move the failure to a later

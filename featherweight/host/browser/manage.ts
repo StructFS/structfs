@@ -1195,7 +1195,7 @@ const TEMPLATES: Template[] = [
     ...node(
       "instances/outstanding/{id}",
       undefined,
-      "One instance: {name, state, code, paused, accept, blocks, checkpoints, endpoints}",
+      "One instance: {name, state, code, error?, paused, accept, blocks, checkpoints, endpoints}; error ({kind, message}) says why a failed public Block failed",
     ),
     writable: true,
     accepts: "null: shut the instance down and release the handle",
@@ -1257,8 +1257,9 @@ const TEMPLATES: Template[] = [
     ...node(
       "instances/outstanding/{id}/blocks/{name}/turn",
       undefined,
-      "The Block's turns: {status, held, unit, units?, stamp?, turns, wake?, checkpointable, reason?, step?, " +
-        "hit?, missed?}; status is created, running, idle, stopped or finished; held while the instance holds any " +
+      "The Block's turns: {status, held, unit, units?, stamp?, turns, wake?, error?, checkpointable, reason?, " +
+        "step?, hit?, missed?}; status is created, running, idle, stopped, finished or failed (error, {kind, message}, " +
+        "says why); held while the instance holds any " +
         "hold; units (the unit names in index order) and a stamp map for a Block that declares several units; hit " +
         "lists the breakpoints it is stopped at and missed those it passed before they took effect ({id, unit, at, " +
         "stamp}), until its release; step is \"pending\" or {failed} for a step requested from inside the instance; " +

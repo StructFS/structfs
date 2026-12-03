@@ -306,9 +306,15 @@ impl HandleProtocol for SpawnProtocol {
             // Status: {name, state, code}; on the management surface also
             // paused, blocks and endpoints (spec 16).
             let status = || {
-                let status = handle.instance.public_cell().status_value();
+                let public = handle.instance.public_cell();
+                let status = public.status_value();
                 match management {
-                    true => crate::manage::handle_value(status, &handle.instance.holds, handle.id),
+                    true => crate::manage::handle_value(
+                        status,
+                        public.0.failure(),
+                        &handle.instance.holds,
+                        handle.id,
+                    ),
                     false => status,
                 }
             };

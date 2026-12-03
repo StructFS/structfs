@@ -122,7 +122,17 @@ test("a step whose turn traps fails the Block, which is then not held or capture
   await turnWhen(mgmt, inst, "held/c", statusIs("idle"));
   const error = await refusal(mgmt.write(blockAt(inst, "held/c", "step"), { budget: 7 }));
   assert.ok(!(error instanceof StoreError), String(error));
-  assert.equal(((await mgmt.read(`instances/outstanding/${inst}`)) as Record<string, unknown>)["state"], "failed");
+  // Failed, and why, on the instance and on its Block's `turn`, as
+  // natively (spec 16, *Controlling turns*).
+  const instance = (await mgmt.read(`instances/outstanding/${inst}`)) as Record<string, unknown>;
+  assert.equal(instance["state"], "failed");
+  const failure = instance["error"] as Record<string, unknown>;
+  assert.equal(failure["kind"], "other");
+  assert.equal(typeof failure["message"], "string");
+  const turn = (await mgmt.read(blockAt(inst, "held/c", "turn"))) as Record<string, unknown>;
+  assert.equal(turn["status"], "failed");
+  assert.deepEqual(turn["error"], failure);
+  assert.equal(await mgmt.read(`instances/outstanding/${inst}/error/kind`), "other");
   const refused = await refusal(mgmt.write(`instances/outstanding/${inst}/checkpoints`, {}));
   assert.ok(refused instanceof StoreError && refused.code === status.CONFLICT, String(refused));
   const paused = await refusal(mgmt.write(`instances/outstanding/${inst}/paused`, true));

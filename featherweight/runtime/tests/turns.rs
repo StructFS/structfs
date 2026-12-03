@@ -5049,6 +5049,46 @@ async fn held_time_stands_still_under_simulation() {
     );
 }
 
+/// Spec 16, *Controlling turns*: a failed public Block's instance reads
+/// `state: "failed"` with its `error` (`{kind, message}`), as its `turn`
+/// does; an instance that stopped cleanly reads no `error`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_block_reads_its_error_through_the_management_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = runtime_with(config(), ScriptedStdio::interactive());
+    let trapper = literal_module(
+        TURNS_MANIFEST,
+        &[],
+        r#"(func (export "turn") (param i64) (result i32) unreachable)"#,
+    );
+    let (mut mgmt, _assembly, handle) =
+        instantiate_managed(&runtime, dir.path(), &trapper, &[]).await;
+    let turn = turn_when(&mut mgmt, "turns/c", status_is("failed")).await;
+    let error = field(&turn, "error").expect("the failure");
+    let instance = get(&mut mgmt, &handle).await.unwrap();
+    assert_eq!(field(&instance, "state"), Some(Value::from("failed")));
+    assert_eq!(field(&instance, "error"), Some(error.clone()));
+    assert_eq!(field(&error, "kind"), Some(Value::from("other")));
+    assert!(
+        matches!(field(&error, "message"), Some(Value::String(m)) if m.contains("unreachable")),
+        "{error:?}"
+    );
+    // Navigable, as any field of the handle.
+    assert_eq!(
+        get(&mut mgmt, &format!("{handle}/error/kind"))
+            .await
+            .unwrap(),
+        Value::from("other")
+    );
+
+    let (mut mgmt, assembly, handle) =
+        instantiate_managed(&runtime, dir.path(), &counter_wat(), &["3"]).await;
+    finish(assembly).await;
+    let instance = get(&mut mgmt, &handle).await.unwrap();
+    assert_eq!(field(&instance, "state"), Some(Value::from("stopped")));
+    assert_eq!(field(&instance, "error"), None);
+}
+
 /// Spec 16, *Holds*: a nested assembly's failing Block shuts its siblings
 /// down, which releases nothing: only the instance's own shutdown does, so
 /// the instance can still be held.
@@ -5092,8 +5132,17 @@ async fn a_nested_blocks_failure_leaves_its_instance_holdable() {
     )
     .await
     .unwrap();
-    turn_when(&mut mgmt, "held/sub/bad", status_is("finished")).await;
+    // A failed Block reads `failed`, and why (zaqaru prototype, problem 4).
+    let bad = turn_when(&mut mgmt, "held/sub/bad", status_is("failed")).await;
+    let error = field(&bad, "error").expect("the failure");
+    assert_eq!(field(&error, "kind"), Some(Value::from("other")));
+    assert!(
+        matches!(field(&error, "message"), Some(Value::String(m)) if m.contains("unreachable")),
+        "{error:?}"
+    );
     turn_when(&mut mgmt, "held/c", status_is("idle")).await;
+    let c = get(&mut mgmt, &block_at("held/c", "turn")).await.unwrap();
+    assert_eq!(field(&c, "error"), None);
     put(
         &mut mgmt,
         "instances/outstanding/0/paused",
@@ -5269,7 +5318,7 @@ async fn a_pausing_seek_that_cannot_land_stays_paused() {
         .with_imports(eager_import());
     put(&mut mgmt, "instances", def()).await.unwrap();
     // The target's seek is refused: its run ends.
-    turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    turn_when(&mut mgmt, "held/c", status_is("failed")).await;
     turn_when(&mut mgmt, "held/p", |t| {
         field(t, "stamp").is_some() && stamp_of(t) == boundary
     })
@@ -7202,7 +7251,7 @@ async fn a_seek_refuses_writes_by_a_handle_it_cannot_place() {
     .await;
     assert_eq!(handle.to_string(), "instances/outstanding/0");
     // Refused at the landing: the Block fails there.
-    let turn = turn_when(&mut mgmt, "held/c", status_is("finished")).await;
+    let turn = turn_when(&mut mgmt, "held/c", status_is("failed")).await;
     assert_eq!(stamp_of_map(&turn), 4000, "{turn:?}");
     release(&mut mgmt).await;
 }

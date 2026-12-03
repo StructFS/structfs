@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use structfs_core_store::{Format, Path};
+use structfs_core_store::{Format, Path, Value};
 
 use super::loader::WasmBlockDriver;
 use super::RtCtx;
@@ -610,20 +610,48 @@ impl Drop for RunGuard {
         // stopped server frees its published host ports at once, not when
         // the assembly is dropped).
         self.block.wiring.stopped();
+        let failed = failure(&self.block, &outcome);
         // Its run is over: a step queued for it, or its stop hold, goes
-        // with it (spec 16, *Holds*).
+        // with it (spec 16, *Holds*); a failure is reported with it.
         if let Some((holds, key)) = self.block.cell.holds() {
-            holds.ended(key);
+            holds.ended(key, failed.as_ref().map(error_value));
         }
-        finalize(&self.block, outcome);
+        finalize(&self.block, outcome, failed.is_some());
     }
 }
 
-/// Record a finished driver run on the cell and apply the failure policy.
-fn finalize(block: &BlockRuntime, result: std::result::Result<(), String>) {
-    block.cell.usage.finish();
+/// Why a finished driver run failed: its typed error, when the run failed
+/// with the one noted on the way, and its message. `None` for a run that
+/// ended well, or one whose error was intentional termination: a Block
+/// whose shutdown was requested, or that ended at its gate because its
+/// held instance was shut down (spec 16), whatever order it learned of the
+/// shutdown in.
+fn failure(
+    block: &BlockRuntime,
+    result: &std::result::Result<(), String>,
+) -> Option<(Option<Arc<crate::RuntimeError>>, String)> {
+    let message = result.as_ref().err()?;
     // A typed error noted on the way stands only if the run failed with
     // it (a later divergence, say, replaces it).
+    let typed = block
+        .cell
+        .last_failure()
+        .filter(|error| *message == error.to_string());
+    let ended_held = typed.as_deref().is_some_and(crate::hold::is_ended_held);
+    if block.cell.shutdown_requested() || ended_held {
+        return None;
+    }
+    Some((typed, message.clone()))
+}
+
+fn error_value((typed, message): &(Option<Arc<crate::RuntimeError>>, String)) -> Value {
+    crate::block::failure_value(typed.as_deref(), message)
+}
+
+/// Record a finished driver run on the cell and apply the failure policy;
+/// `failed` is what [`failure`] found.
+fn finalize(block: &BlockRuntime, result: std::result::Result<(), String>, failed: bool) {
+    block.cell.usage.finish();
     let typed = block.cell.last_failure();
     if !matches!((&result, &typed), (Err(message), Some(error)) if *message == error.to_string()) {
         block.cell.clear_failure();
@@ -631,11 +659,7 @@ fn finalize(block: &BlockRuntime, result: std::result::Result<(), String>) {
     match result {
         Ok(()) => block.cell.set_state(BlockState::Stopped),
         Err(message) => {
-            // A Block that ended at its gate because its held instance was
-            // shut down stopped (spec 16), whatever order it learned of the
-            // shutdown in.
-            let ended_held = typed.as_deref().is_some_and(crate::hold::is_ended_held);
-            if block.cell.shutdown_requested() || ended_held {
+            if !failed {
                 // Errors while tearing down (cancelled parked reads) are
                 // intentional termination, not failure.
                 block.cell.clear_failure();

@@ -5809,8 +5809,11 @@ async fn an_until_refuses_writes_on_a_peer_by_its_handle() {
             let (fork, key) = fork_until(&mut mgmt, cp, serde_json::json!({"stamp": 4000}))
                 .await
                 .unwrap();
-            let turn = turn_when(&mut mgmt, fork, &key, status_is("finished")).await;
+            // Failed, and why: the refusal, typed.
+            let turn = turn_when(&mut mgmt, fork, &key, status_is("failed")).await;
             assert_eq!(ticks_of(&turn), 4000, "{turn:?}");
+            let error = field(&turn, "error").expect("why it failed");
+            assert_eq!(field(&error, "kind"), Some(Value::from("conflict")));
             release(&mut mgmt, fork).await;
             fork
         }

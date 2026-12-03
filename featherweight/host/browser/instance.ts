@@ -83,12 +83,13 @@ import {
   type TurnSpec,
 } from "./turns.ts";
 import { stampValue, u64Of, type Stamp } from "./stamp.ts";
-import type { UnitPoint } from "./transcript.ts";
+import { kindOf, type UnitPoint } from "./transcript.ts";
 import { breakpointRequest, Breakpoints, counterAt, type Breakpoint, type Counters } from "./breakpoint.ts";
 import { moduleExports, PIN_GLOBAL, type ModuleShape } from "./wasm-module.ts";
 
-/** A Block's turn status, as `<inst>/blocks/<b>/turn` reads it. */
-export type BlockStatus = "created" | "running" | "idle" | "stopped" | "finished";
+/** A Block's turn status, as `<inst>/blocks/<b>/turn` reads it (`failed` only reads: a failed run is
+ * `finished` with an `error`). */
+export type BlockStatus = "created" | "running" | "idle" | "stopped" | "finished" | "failed";
 
 /** How an instance's time and entropy run (spec 12). */
 export type Determinism = { mode: "live" } | { mode: "seeded"; seed: number };
@@ -1264,10 +1265,20 @@ export class Instance {
 
   private fail(error: unknown): void {
     if (this.state === "stopped" || this.state === "failed") return;
+    // Its run is over: `turn` reads `failed`, with why.
+    this.status = "finished";
     this.state = "failed";
     this.code = 1;
     this.error = error;
     this.end();
+  }
+
+  /// Why the run failed, as `<inst>` and `turn` read it (spec 16): `{kind,
+  /// message}`, the kind a store error's label, else `other`.
+  private errorValue(): Record<string, unknown> | undefined {
+    if (this.state !== "failed") return undefined;
+    const message = this.error instanceof Error ? this.error.message : String(this.error);
+    return { kind: kindOf(this.error), message };
   }
 
   private end(): void {
@@ -1306,9 +1317,13 @@ export class Instance {
     return this.state === "stopped" || this.state === "failed";
   }
 
-  /// `{name, state, code}`, as the handle reads.
+  /// `{name, state, code, error?}`, as the handle reads (`error` once
+  /// failed).
   statusValue(): Record<string, unknown> {
-    return { name: this.block, state: this.state, code: this.code };
+    const value: Record<string, unknown> = { name: this.block, state: this.state, code: this.code };
+    const error = this.errorValue();
+    if (error !== undefined) value["error"] = error;
+    return value;
   }
 
   /// Graceful shutdown (spec 05): requested of the Block, and every hold
@@ -1447,8 +1462,9 @@ export class Instance {
 
   /// `<inst>/blocks/<b>/turn`.
   turnValue(): Record<string, unknown> {
+    const error = this.errorValue();
     const value: Record<string, unknown> = {
-      status: this.status,
+      status: error === undefined ? this.status : "failed",
       held: this.held(),
       turns: this.driver.count,
       unit: this.spec.unit,
@@ -1470,6 +1486,7 @@ export class Instance {
     const missed = this.breakpoints.missedValue();
     if (missed !== undefined) value["missed"] = missed;
     if (this.turns.wake !== undefined) value["wake"] = this.turns.wake.value;
+    if (error !== undefined) value["error"] = error;
     if (this.stepPending) value["step"] = "pending";
     else if (this.stepFailed !== undefined) value["step"] = { failed: this.stepFailed };
     return value;
