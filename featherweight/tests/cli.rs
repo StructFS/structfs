@@ -251,6 +251,68 @@ fn seeks_land_at_a_unit() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
 }
 
+/// Spec 16 tests 34 and 48: `--at BLOCK@UNIT=N` seeks the runtime's
+/// `turn-counter-units` fixture in its second unit, `beats` (and in `time`,
+/// its virtual clock); a unit it does not declare fails the run. Where only
+/// this crate is present (an extracted `.crate`), the fixture is not, and
+/// the test has nothing to run.
+#[test]
+fn seeks_land_in_a_second_unit() {
+    let units = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("runtime/tests/fixtures/turn-counter-units.wasm");
+    if !units.exists() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(units, dir.path().join("counter.wasm")).unwrap();
+    std::fs::write(
+        dir.path().join("counter.json"),
+        r#"{"assembly":"counted","blocks":{"c":{"artifact":"counter.wasm","args":["3000"]}},"public":"c"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("recording")).unwrap();
+    success(run(
+        dir.path(),
+        &[
+            "run",
+            "counter.json",
+            "--seed",
+            "3",
+            "--record",
+            "recording",
+        ],
+    ));
+    for at in ["counted/c@beats=1502", "counted/c@time=1000000"] {
+        success(run(
+            dir.path(),
+            &[
+                "run",
+                "counter.json",
+                "--seed",
+                "3",
+                "--seek",
+                "recording",
+                "--at",
+                at,
+            ],
+        ));
+    }
+    let output = run(
+        dir.path(),
+        &[
+            "run",
+            "counter.json",
+            "--seed",
+            "3",
+            "--seek",
+            "recording",
+            "--at",
+            "counted/c@bars=10",
+        ],
+    );
+    assert!(!output.status.success(), "{output:?}");
+}
+
 /// A run-driven public block that reads `count` from counters `c` and `d`
 /// until each has finished (its read fails), so both run and are called
 /// while they run.
