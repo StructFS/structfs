@@ -486,10 +486,12 @@ export function turnDeclaration(
   return turn;
 }
 
-/// A replay (or seek, or restore) refused before the Block starts: the
-/// transcript's (or checkpoint's) unit declaration and the artifact's
-/// disagree (spec 16, *The replay key*). A one-unit declaration matches
-/// any artifact that declares one unit. A `conflict`.
+/**
+ * A replay (or seek, or restore) refused before the Block starts: the
+ * transcript's (or checkpoint's) unit declaration and the artifact's
+ * disagree (spec 16, *The replay key*). A one-unit declaration matches
+ * any artifact that declares one unit. A `conflict`.
+ */
 export class UnitsMismatch extends StoreError {
   constructor(recorded: readonly string[] | undefined, declared: readonly string[] | undefined) {
     const shown = (units: readonly string[] | undefined): string =>
@@ -509,9 +511,11 @@ export function sameUnits(recorded: readonly string[] | undefined, declared: rea
   return recorded.length === declared.length && recorded.every((unit, i) => unit === declared[i]);
 }
 
-/// A replay (or seek) refused before the Block starts: the transcript's
-/// replay key and the artifact's disagree, a key on one side only
-/// included (spec 16, *The replay key*). A `conflict`.
+/**
+ * A replay (or seek) refused before the Block starts: the transcript's
+ * replay key and the artifact's disagree, a key on one side only
+ * included (spec 16, *The replay key*). A `conflict`.
+ */
 export class ReplayKeyMismatch extends StoreError {
   readonly recorded: string | undefined;
   readonly declared: string | undefined;

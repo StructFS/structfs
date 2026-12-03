@@ -123,9 +123,11 @@ export interface RepeatLine {
   stamp?: unknown;
 }
 
-/// A line of a transcript: an operation, a class record (a descriptor
-/// pinned for a mount, meta-lens.ts) or a repeat line — the last two not
-/// operations, but lines — or one of spec 16's lines (turns.ts).
+/**
+ * A line of a transcript: an operation, a class record (a descriptor
+ * pinned for a mount) or a repeat line — the last two not operations, but
+ * lines — or one of spec 16's turn lines.
+ */
 export type TranscriptLine = TranscriptEntry | ClassRecord | RepeatLine | Spec16Line;
 
 /// The longest cycle a repeat line may name (and the recorders detect).
@@ -279,12 +281,14 @@ function cutSegments(segments: readonly Segment[], until: number): Segment[] {
   return cut;
 }
 
-/// A transcript's operations, its repeat lines expanded, each with the
-/// line index it occupies (class records skipped) — the native
-/// `transcript::operations`. Malformed repeat lines are refused at the
-/// call; the expansion is lazy, so a hostile count costs only as many
-/// operations as the caller takes (bound what you take from an untrusted
-/// transcript).
+/**
+ * A transcript's operations, its repeat lines expanded, each with the
+ * line index it occupies (class records skipped) — the native
+ * `transcript::operations`. Malformed repeat lines are refused at the
+ * call; the expansion is lazy, so a hostile count costs only as many
+ * operations as the caller takes (bound what you take from an untrusted
+ * transcript).
+ */
 export function operations(
   lines: readonly TranscriptLine[],
 ): IterableIterator<{ line: number; entry: TranscriptEntry }> {
@@ -455,10 +459,12 @@ class RunEncoder {
   }
 }
 
-/// How recorded lines are written: spec 12 interchange lines (the
-/// committed fixtures' form: plain JSON, except that a line holding a byte
-/// string is tagged, so the bytes replay as bytes) or tagged Value JSON
-/// lines throughout (`fw --record`'s own form).
+/**
+ * How recorded lines are written: spec 12 interchange lines (the
+ * committed fixtures' form: plain JSON, except that a line holding a byte
+ * string is tagged, so the bytes replay as bytes) or tagged Value JSON
+ * lines throughout (`fw --record`'s own form).
+ */
 export type LineFormat = "spec12" | "value-json";
 
 /// Options for [`RecordingStore`].
@@ -529,18 +535,19 @@ export function digestOf(value: StoreValue): string | undefined {
   return fnv1a64Hex(`{"parsed":${canonicalText(value)}}`);
 }
 
-/// Serialize entries to the JSONL the native runtime reads and writes,
-/// in canonical form (structfs-host.ts `canonicalText`): every object's
-/// keys sorted as the native BTreeMap sorts them — the entry's own
-/// (`answer`, `op`, `path`, `wrote`), the failed error's, and those of
-/// any map inside a found value — with RawJson spliced verbatim. A
-/// recording made here is byte-identical to one the native host makes
-/// of the same answers.
-///
-/// In `spec12` form a line holding a byte string anywhere is written as a
-/// tagged Value JSON line all the same: plain JSON would render the bytes
-/// as an array of numbers, which a replay would read back as an array
-/// (spec 12, *The Interop Format*). Every other line stays plain.
+/**
+ * Serialize entries to the JSONL the native runtime reads and writes,
+ * in canonical form (`canonicalText`): every object's keys sorted as the
+ * native BTreeMap sorts them — the entry's own (`answer`, `op`, `path`,
+ * `wrote`), the failed error's, and those of any map inside a found
+ * value — with RawJson spliced verbatim. A recording made here is
+ * byte-identical to one the native host makes of the same answers.
+ *
+ * In `spec12` form a line holding a byte string anywhere is written as a
+ * tagged Value JSON line all the same: plain JSON would render the bytes
+ * as an array of numbers, which a replay would read back as an array
+ * (spec 12, *The Interop Format*). Every other line stays plain.
+ */
 export function toJsonl(entries: readonly TranscriptLine[], format: LineFormat = "spec12"): string {
   return entries
     .map((entry) =>
@@ -549,7 +556,7 @@ export function toJsonl(entries: readonly TranscriptLine[], format: LineFormat =
     .join("\n");
 }
 
-/// Whether a byte string appears anywhere in `value`.
+/** Whether a byte string appears anywhere in `value`. */
 export function holdsBytes(value: unknown): boolean {
   if (value instanceof Uint8Array) return true;
   if (value === null || typeof value !== "object") return false;
@@ -557,10 +564,12 @@ export function holdsBytes(value: unknown): boolean {
   return Object.values(value as Record<string, unknown>).some(holdsBytes);
 }
 
-/// Parse JSONL entries, preserving what JSON.parse would lose: a float
-/// stays a float (`1.0` → `JsonFloat`, which renders back as `1.0`), and an
-/// integer JSON.parse would round (beyond 2^53) stays exact as RawJson —
-/// anywhere in a line.
+/**
+ * Parse JSONL entries, preserving what JSON.parse would lose: a float
+ * stays a float (`1.0` → `JsonFloat`, which renders back as `1.0`), and an
+ * integer JSON.parse would round (beyond 2^53) stays exact as RawJson —
+ * anywhere in a line.
+ */
 export function fromJsonl(text: string): TranscriptEntry[] {
   const entries: TranscriptEntry[] = [];
   for (const [index, line] of text.split("\n").entries()) {
@@ -600,8 +609,10 @@ export function fromJsonl(text: string): TranscriptEntry[] {
   return entries;
 }
 
-/// Execute live, keeping every boundary answer — refusals included.
-/// A store wrapper: same interface in, transcript out.
+/**
+ * Execute live, keeping every boundary answer — refusals included.
+ * A store wrapper: same interface in, transcript out.
+ */
 export class RecordingStore implements HostStore {
   /// Every line: operations, the class records before them (which, as
   /// `fromJsonl` reads them, are lines with `op: "class"`), and repeat
@@ -800,13 +811,15 @@ export interface PreambleProfile {
 const U64_MAX = 2n ** 64n - 1n;
 const MAX_ENTROPY_BYTES = 1 << 20;
 
-/// The native runtime's preamble rules, over the (truncated) prefix:
-/// each read answered `found` of `iso/random/uuid` draws 2 words,
-/// `iso/random/int` 1, `iso/random/bytes/{n}` ceil(n/8);
-/// `iso/time/now`, `now_unix_ns` and `monotonic` consume 1 tick, and
-/// `iso/time/after/{ms}` consumes `ms` ticks. Refusals and absences
-/// consumed nothing. A line's `advance_ns` (and an older recording's clock
-/// record) adds its ticks, rounded up, as natively.
+/**
+ * The native runtime's preamble rules, over the (truncated) prefix:
+ * each read answered `found` of `iso/random/uuid` draws 2 words,
+ * `iso/random/int` 1, `iso/random/bytes/{n}` ceil(n/8);
+ * `iso/time/now`, `now_unix_ns` and `monotonic` consume 1 tick, and
+ * `iso/time/after/{ms}` consumes `ms` ticks. Refusals and absences
+ * consumed nothing. A line's `advance_ns` (and an older recording's clock
+ * record) adds its ticks, rounded up, as natively.
+ */
 export function preambleProfile(
   entries: readonly TranscriptLine[],
   until = Infinity,
@@ -947,14 +960,16 @@ function dropOperations(segments: readonly Segment[], n: number): Segment[] {
   return kept;
 }
 
-/// Answer every operation from the transcript. The inner store does
-/// not exist: the transcript is the world, and a question the recorded
-/// run never asked — or a write with different data — is divergence,
-/// reported loudly with the entry index. A divergence fails the run, not
-/// just the operation (spec 12): from the first one every later operation
-/// fails with the same error, and `divergence()` holds it for the run's
-/// verdict. With `live` set, exhausting the (possibly truncated)
-/// transcript hands off to live execution instead.
+/**
+ * Answer every operation from the transcript. The inner store does
+ * not exist: the transcript is the world, and a question the recorded
+ * run never asked — or a write with different data — is divergence,
+ * reported loudly with the entry index. A divergence fails the run, not
+ * just the operation (spec 12): from the first one every later operation
+ * fails with the same error, and `divergence()` holds it for the run's
+ * verdict. With `live` set, exhausting the (possibly truncated)
+ * transcript hands off to live execution instead.
+ */
 export class ReplayingStore implements HostStore {
   /// Operations consumed, and where: the segment, and how many of its
   /// operations.

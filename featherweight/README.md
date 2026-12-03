@@ -82,6 +82,13 @@ Try `spawn {"assembly": "child", "blocks": {"kv": "builtin:kv"}, "public": "kv"}
 in the shell: spawn(2) is a write to `iso/proc`, wait(2) is a blocking
 read of the returned handle, and kill(2) is a Null write to it.
 
+The shell also has the management store `fw` runs the demo through at
+`/ctx/manage` (Isotope spec 16): `read /ctx/manage/instances/self` is the
+demo's own instance. Its blocks are run-driven, so pausing it is
+`conflict`, but an instance of turn-driven blocks written to
+`/ctx/manage/instances` can be paused, stepped, given breakpoints and
+checkpointed from the prompt.
+
 `fw --help` lists the orthogonal run flags, accepted before or after the
 subcommand: `--record DIR [--record-effects]`, `--replay DIR`, `--seek DIR
 [--at SEQ | --at BLOCK@N | --at BLOCK@UNIT=N [--pause]]` (transcripts;
@@ -90,8 +97,8 @@ a turn-driven block, by its transcript key, to stamp N of its primary
 unit, `BLOCK@UNIT=N` to N in another unit it declares or in `time` (its
 virtual clock, under `--seed` or `--sim`) — `BLOCK` is what precedes the
 last `@`, `UNIT` what precedes the first `=` after it — and `--pause`
-holds its instance there until the run is stopped: `fw` mounts no
-management store, so nothing else can release it), `--seed N` or `--sim N`
+holds its instance there until a client of `--control SOCKET` releases
+it, below; without `--control` it is a usage error), `--seed N` or `--sim N`
 (determinism), and `--session FILE`
 (the forensic session log), plus the grants below and `--memory-limit
 BYTES` (each wasm block's linear-memory limit; `512M`, `4G` accepted). A
@@ -101,7 +108,8 @@ refused with a `resource_limit` error otherwise. Without the flag an
 undeclared block gets 64 MiB and a declared need is admitted up to 4 GiB.
 
 Checkpoints (Isotope spec 16) cross processes as files. `fw run ASSEMBLY
---checkpoints DIR` runs the assembly through a management store, wired to
+--checkpoints DIR` runs the assembly through a management store (as
+`--control` does, below), wired to
 an assembly that imports `$manage`, so its turn-driven blocks can
 checkpoint their own instance (`write
 services/manage/instances/self/checkpoints {}`); when the run ends every
@@ -167,6 +175,61 @@ session log stays empty). An empty `PATH`, or `--checkpoints` beside
 at once, and `fw` dies of it. `fw --record DIR` also writes
 `DIR/observation.jsonl`, the observation log: what observation turns did,
 which no transcript or session log holds.
+
+### Driving a run from outside: `--control`
+
+`fw run`, `fw restore` and `fw shell` take `--control SOCKET`: the run's
+management store is served on a Unix-domain socket at SOCKET, so another
+process — a person at a terminal, or a debugger — drives the running
+instance through the store's own paths (spec 16, *The Management
+Store*). `fw ctl SOCKET read PATH` and `fw ctl SOCKET write PATH VALUE`
+are the client:
+
+```console
+$ fw run counter.json --seed 3 --seek rec --at counted/c@1500 --pause \
+    --control ctl.sock --checkpoints saved &
+$ fw ctl ctl.sock read instances/outstanding/0/blocks       # the block names
+$ fw ctl ctl.sock read instances/outstanding/0/blocks/B/turn   # held at stamp 1500
+$ fw ctl ctl.sock write instances/outstanding/0/blocks/B/breakpoints '{"at": 2000}'
+$ fw ctl ctl.sock write instances/outstanding/0/paused false   # release the pause
+$ fw ctl ctl.sock read instances/outstanding/0/blocks/B/observe/count
+$ fw ctl ctl.sock write instances/outstanding/0/checkpoints '{}'  # → saved/checkpoints/0.json
+$ fw ctl ctl.sock write instances/outstanding/0/blocks/B/turn '{"resume": true}'
+```
+
+(`B` is the block's name as the `blocks` listing spells it.) A read prints
+the value as one JSON line (a lossless Value JSON v1 document when plain
+JSON cannot carry it, such as a page's bytes), and nothing when the path
+is absent; a write takes JSON (or a Value JSON v1 document) and prints the
+path it answered; a refusal prints its kind (`fw: conflict: …`) and exits
+1, as does a reply that does not come within `--timeout SECS` (0 for no
+limit; by default 30 s for a read, so pass 0 for a parked read such as
+`…/wait`, and no limit for a write, since a capture, a step or a pause
+may take long and giving up abandons it).
+`fw ctl` runs nothing, so the run flags are refused with it. A checkpoint
+a client takes is written to `--checkpoints DIR` before the write is
+answered; one that cannot be written is still taken, but the write is
+refused with the reason (the run's end tries again). The socket is
+created owner-only (mode 0600), a SOCKET that already exists is refused
+(exit 2: another run's, or one a run that was SIGKILLed left behind, to be
+removed by hand), and it is removed when `fw` exits, a panic included. A
+SOCKET too long for a socket address (103 bytes on macOS, 107 on Linux)
+is refused up front. A client that shuts down only its writing after a
+request (`socat`, `nc -N`) is answered; one that hangs up fully
+mid-operation abandons the operation, and a request line the client
+never ended with its newline is refused, not performed. The protocol is one JSON request per line, `{"op": "read", "path"}`
+or `{"op": "write", "path", "value"}`, answered by one line, `{"ok":
+VALUE}` (`null` when absent) or `{"error": {"kind", "message"}}`, with
+values as Value JSON v1 (`featherweight::control`): a store over a
+socket, not a management API.
+
+Nothing but a management client can release a held instance, so
+`--pause` without `--control` is a usage error, and so is `fw restore`
+of a checkpoint taken with a block stopped (at a breakpoint, say), which
+restores holding it. `--control` beside `fw restore --observe` is one too:
+the inspected fork is released as soon as its reads end. Unix only: on
+other platforms `--control` and `fw ctl` are usage errors; drive the
+runtime's management store from an embedding there.
 
 ### Stopping
 
@@ -332,7 +395,9 @@ the REPL's network mount serves the same at `observe`.
   observes, and shuts down assemblies through the same spawn protocol (its
   `instances` collection), and holds and steps turn-driven instances
   (`instances/outstanding/{id}/paused`, `…/blocks/<b>/{turn, step}`,
-  spec 16) — no separate management API
+  spec 16) — no separate management API; `fw --control SOCKET` serves a
+  run's to other processes (`fw ctl`), and `fw shell` mounts it at
+  `/ctx/manage`
 - **Capability discipline**: unwired paths are denied (reads and writes
   alike); filesystem/network access is granted by wiring, never ambient
 - **The network** (`structfs-net`, spec 15): `$net` as an instanced

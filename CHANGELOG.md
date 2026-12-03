@@ -10,6 +10,30 @@ marks changes that need caller edits or change observable behaviour.
 
 ### Added
 
+- browser host: a publishable npm package, `featherweight-browser-host`
+  0.6.0 (zaqaru ask 7). `index.ts` is its public entry point: the
+  management store (instances, holds, turns, steps, breakpoints,
+  checkpoints, observation), `prepareBlock`, `WorkerHost`, transcripts,
+  the session log, the console, the network, and the value and error
+  types; anything it does not export is internal. `npm pack` builds ES
+  modules and `.d.ts` declarations into `dist/` (`tsconfig.build.json`,
+  run by `prepack`, which cleans it first), with an `exports` map whose
+  `worker` and `net-worker` subpaths are the worker entry points; the
+  root import has no side effects (`RemoteNetwork` moved to
+  `net-remote.ts`; `net-worker.ts` is only the entry that serves). The
+  exported API carries JSDoc into its declarations (`IsoStore`'s host
+  plumbing is internal); `engines` is Node >= 22, and CI runs the package
+  check on Node 22.x and 24.x beside the pinned 25.9.0. The browser README maps each Rust
+  management-store operation to its JavaScript call and names the
+  Rust-only ones. `scripts/check-browser-package.sh`, run by
+  `check-release.sh`, builds visibly, checks the packed file list,
+  installs the tarball into a fresh directory, checks that importing the
+  root in a worker scope registers nothing, and runs
+  `tests/browser-host-consumer` against it under Node (turns, a step, an
+  observation, a checkpoint, a restore, an export and import into a fresh
+  store, and a resident Block in the package's worker);
+  `docs/releasing.md` describes the manual `npm publish`. Nothing is
+  published.
 - browser host: several turn units, targets in any unit, breakpoints
   and the `time` unit (spec 16), ported from the reference runtime with
   the same records byte for byte. Load checks `turn.units`/`turn.primary`
@@ -281,6 +305,27 @@ marks changes that need caller edits or change observable behaviour.
   `turn {"resume": true}`) to let a held instance run.
   `AssemblyInstance::shutdown` now ends the instance's holds as
   `request_shutdown` does.
+- featherweight: `fw run|restore|shell --control SOCKET` serves the run's
+  management store on a Unix-domain socket (spec 16, *Through `fw`*;
+  open questions 6 and 14 resolved), so another process can release a
+  `--pause`, step, set breakpoints, take checkpoints and observe while
+  the run goes on. The socket is created mode 0600, refused when the
+  path exists, and removed on exit. The protocol is a store over a
+  socket (`featherweight::control`): one JSON request per line
+  (`{"op": "read"|"write", "path", "value"?}`), one reply per line
+  (`{"ok": V}`, `{"ok": null}` when absent, or `{"error": {"kind",
+  "message"}}`), values as StructFS Value JSON v1. `fw ctl SOCKET read
+  PATH` and `fw ctl SOCKET write PATH VALUE` are its client (`--timeout
+  SECS`: by default 30 s for a read, none for a write; run flags
+  refused). A half-closed connection is answered, a fully closed one
+  abandons its operation, a SOCKET too long for a socket address is
+  refused up front, an unended request line is refused unperformed, and a
+  reply past 64 MiB is refused `resource_limit`. A checkpoint
+  a client takes is written to `--checkpoints DIR` at once
+  (`featherweight::checkpoints::export_checkpoint`), and the write is
+  refused with the reason when it cannot be. `fw shell` wires the
+  store to the demo shell at `/ctx/manage`. Unix only; elsewhere
+  `--control` and `fw ctl` are usage errors.
 - featherweight: `fw restore DIR ID --observe [BLOCK=]PATH` (repeatable)
   inspects a checkpoint instead of running it: restored held, each path
   read on the Block's observation path, one JSON line printed per read
@@ -429,8 +474,8 @@ marks changes that need caller edits or change observable behaviour.
   unholdable (`conflict`); there a `stopped` Block stops alone, as
   before. A pausing seek holds its instance from instantiation (the other
   Blocks round their horizons up to their next turned line) and hands off
-  when the hold is released; `fw` mounts no management store, so there
-  only stopping the run releases it. The instance's shutdown (not one
+  when the hold is released (in `fw`, by a `--control` client: `--pause`
+  needs `--control`). The instance's shutdown (not one
   Block's) releases every hold, after which `paused true` and `step` are
   `conflict`. A Block stopped alone serves, in serve turns, the calls its
   instance's Blocks make of it, run-driven ones included. A spawned
@@ -708,7 +753,19 @@ marks changes that need caller edits or change observable behaviour.
   `HostError::codec` is `None` and `message` is the envelope's text.
   `sdk::status::name(2)` is `not_bytes` and `name(3)` is `tagged` (both
   were `unknown`).
-
+- featherweight: **Breaking** `fw --pause` without `--control SOCKET` is a
+  usage error (exit 2): nothing could release the pause, so the run held
+  until it was killed. So is `fw restore` of a checkpoint that restores a
+  stopped Block (at a breakpoint or its own `stopped` return) without
+  `--control`, and `--control` beside `fw restore --observe`. `fw shell`
+  now runs its demo through a management store, wired to the shell at
+  `/ctx/manage`, and `--verify-pages`/`--checkpoint-quota` apply to it
+  and to any `--control` run.
+- featherweight-runtime, browser host: `read iso/server` names every
+  child `iso/meta` describes beneath it: `observe` (the observation path,
+  spec 16) and `cancelled` join `requests` and `responses`, each with a
+  description, on both hosts. Resolves spec 16 open question 17; the
+  shared `iso-parity.jsonl` fixture is regenerated.
 - featherweight-runtime: **Breaking** a split for a seek or an `until`
   checks only that the operations stamped below its point preceded it
   (spec 16, *Seek to a unit*): one stamped exactly at the point may follow

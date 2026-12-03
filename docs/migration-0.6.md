@@ -201,6 +201,8 @@ stop losing those values to `-9`.
 | `IdleWait.polled()` said whether an idle wait had to be polled | Removed: an idle wait is never polled |
 | A fork restored running from a checkpoint captured stopped went live (timers, watches, the network) only once its stop hold was released | It goes live at once, as natively; only the management hold or a held restore's holds keep it from going live |
 | A checkpoint whose `providers` was not empty was refused at its restore | The network's state is restored when the Block wires the network import (`ManagementOptions.network`), in fw's envelope `{profile: "structfs.network", state}`; any other entry is refused |
+| The host was imported module by module from the checkout (`./manage.ts`, `./worker-host.ts`, …) | It is the npm package `featherweight-browser-host`: import from the package root (its `index.ts`), and start workers from `featherweight-browser-host/worker` and `/net-worker`. Modules and members it does not export (`ManagementStore.archive`, `instance`, `compile`, `compilations`) are internal. `RemoteNetwork` (and `serveNetwork`) moved from `net-worker.ts` to `net-remote.ts`, so importing them starts nothing; `net-worker.ts` is now only the network worker's entry |
+| `read iso/server` listed `requests` and `responses` | It lists `cancelled` and `observe` too, on both hosts |
 
 ## Featherweight: WASI
 
@@ -222,9 +224,13 @@ to a new file `logs`. Rename such files or directories.
 | SIGTERM, SIGINT or SIGHUP killed `fw` at once | A graceful assembly shutdown (`iso/shutdown/requested`); repeats never escalate; `--stop-timeout SECS` (default 10) forces it; SIGQUIT still exits at once |
 | A `stdio/stdin` read or `console/ready` waited on input through a shutdown request; `console/rx/{max}` answered absent | Once a graceful shutdown is requested, what is queued is still read (a partial line as a last line), then they answer EOF (`rx` empty) for good; an immediate one still fails them as `cancelled` |
 | `fw run`'s public block with no `stdio` got `null` | `host`; say `"stdio": "null"` to keep it silent |
+| `--seek DIR --at BLOCK@N --pause` held the instance until the run was killed | Usage error without `--control SOCKET`; with it, a client releases the pause (`fw ctl SOCKET write instances/outstanding/0/paused false`) |
+| `fw restore` of a checkpoint holding a stopped block held until killed | Usage error without `--control SOCKET`; with it, a client resumes the block (`turn {"resume": true}`) |
+| `fw shell` ran its demo without a management store | Through one, wired to the shell at `/ctx/manage` |
 
 Drop the network flags from replay command lines, give blocks keys that
 differ by more than case or punctuation when recording, and drop loopback
 rules: loopback is always the block's own. Guests that should stop on a
 signal read `iso/shutdown/requested`; scripts that relied on an instant
-kill send SIGQUIT or pass a short `--stop-timeout`.
+kill send SIGQUIT or pass a short `--stop-timeout`. Give a pausing seek
+`--control SOCKET` and release it with `fw ctl` (Unix only).

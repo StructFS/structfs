@@ -166,9 +166,11 @@ export interface BrowserConsoleOptions {
   onMode?: (mode: TtyMode) => void;
 }
 
-/// The page's side of a console: input in, output out, the terminal's size
-/// announced and its mode observed. Attach it to a block with
-/// `WorkerHost.start({console})`.
+/**
+ * The page's side of a console: input in, output out, the terminal's size
+ * announced and its mode observed. Attach it to a block with
+ * `WorkerHost.start({console})`.
+ */
 export class BrowserConsole {
   /// Everything the block writes, `tx` and `err` in the order the native
   /// console delivers them. Bytes are taken from the block's output queue
@@ -593,16 +595,18 @@ export class BrowserConsole {
   }
 }
 
-/// A host terminal's cooked line discipline, for a page (an xterm) that
-/// wants one: natively the terminal echoes, edits and sends whole lines in
-/// cooked mode, but a page has no terminal driver, so its keystrokes reach
-/// the block as typed unless it runs one. Feed it keystrokes
-/// (`xterm.onData`); in raw mode they pass straight through. Cooked: each
-/// printable character is echoed and kept; Backspace (DEL or BS) erases the
-/// last one; Ctrl-U the line; Enter (CR or LF) echoes `\r\n` and sends the
-/// line with `\n`; Ctrl-D sends a partial line as it stands, or on an
-/// empty line is a one-shot EOF (`eof()`); Ctrl-C discards the line
-/// (there are no signals). Other control characters are kept, unechoed.
+/**
+ * A host terminal's cooked line discipline, for a page (an xterm) that
+ * wants one: natively the terminal echoes, edits and sends whole lines in
+ * cooked mode, but a page has no terminal driver, so its keystrokes reach
+ * the block as typed unless it runs one. Feed it keystrokes
+ * (`xterm.onData`); in raw mode they pass straight through. Cooked: each
+ * printable character is echoed and kept; Backspace (DEL or BS) erases the
+ * last one; Ctrl-U the line; Enter (CR or LF) echoes `\r\n` and sends the
+ * line with `\n`; Ctrl-D sends a partial line as it stands, or on an
+ * empty line is a one-shot EOF (`eof()`); Ctrl-C discards the line
+ * (there are no signals). Other control characters are kept, unechoed.
+ */
 export class CookedLine {
   private readonly console: BrowserConsole;
   private readonly echo: (text: string) => void;
@@ -662,9 +666,11 @@ const NO_RAW = "console/tty/mode: not a terminal, so it has no raw mode";
 const NO_RESIZE = "console/tty/size/changed: not a terminal, so its size never changes";
 const INTERRUPTED = "console wait interrupted by shutdown";
 
-/// What a block's `iso/console` is served from: the page's console
-/// (`GuestConsole`), or none (`NullConsole`: at EOF, no terminal, output
-/// that never fills).
+/**
+ * What a block's `iso/console` is served from: the page's console
+ * (`GuestConsole`), or none (`NullConsole`: at EOF, no terminal, output
+ * that never fills).
+ */
 export interface ConsoleSide {
   /// Whether a console is attached: then `read iso` lists it and
   /// `iso/stdio` reads and writes through it.
@@ -704,8 +710,10 @@ export interface ConsoleSide {
   nudged(): void;
 }
 
-/// No console attached: input at EOF, no terminal, output that never fills
-/// (written to `onOut`).
+/**
+ * No console attached: input at EOF, no terminal, output that never fills
+ * (written to `onOut`).
+ */
 export class NullConsole implements ConsoleSide {
   readonly attached = false;
   private readonly onOut: (stream: "stdout" | "stderr", bytes: Uint8Array) => void;
@@ -760,9 +768,11 @@ export class NullConsole implements ConsoleSide {
   nudged(): void {}
 }
 
-/// The guest's side of a page's console (in the block's worker): the
-/// native `Console` and `ConsoleOutput` semantics over the shared buffers.
-/// Its parking reads use Atomics.wait, so they run in a worker (or Node).
+/**
+ * The guest's side of a page's console (in the block's worker): the
+ * native `Console` and `ConsoleOutput` semantics over the shared buffers.
+ * Its parking reads use Atomics.wait, so they run in a worker (or Node).
+ */
 export class GuestConsole implements ConsoleSide {
   readonly attached = true;
   private readonly control: Int32Array;

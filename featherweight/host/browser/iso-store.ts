@@ -53,65 +53,87 @@ export interface ServerEnvelope {
   data?: unknown;
 }
 
+/** How an `IsoStore` serves a Block's `/iso` surface. */
 export interface IsoStoreOptions {
-  /// The block's stable key (its assembly-scoped transcript key); the
-  /// surface answers `block:{key}` at iso/self/id, as the native
-  /// runtime does. Defaults to "block".
+  /**
+   * The block's stable key (its assembly-scoped transcript key); the
+   * surface answers `block:{key}` at iso/self/id, as the native
+   * runtime does. Defaults to "block".
+   */
   block?: string;
-  /// The block's identity surface.
+  /** The block's arguments (`iso/self/args`). */
   args?: string[];
+  /** The block's environment (`iso/env`). */
   env?: Record<string, string>;
-  /// Overrides the built-in queue: (timeoutMs?) => request value | null
-  /// (null is the shutdown signal). With a timeout it may give up and
-  /// answer `undefined` (nothing arrived); without one it parks until
-  /// something does. Armed watches pass the time to their deadline.
+  /**
+   * Overrides the built-in queue: (timeoutMs?) => request value | null
+   * (null is the shutdown signal). With a timeout it may give up and
+   * answer `undefined` (nothing arrived); without one it parks until
+   * something does. Armed watches pass the time to their deadline.
+   */
   mailbox?: (timeoutMs?: number) => unknown;
-  /// When the event `mailbox` last answered was sent, on the clock both
-  /// threads share (`sharedClock`). Events are delivered in the order
-  /// they arrived or fell due, as natively: a timer or timed watch that
-  /// fell due before an event was sent comes first, and none after a
-  /// shutdown that was sent first. Without it, an event counts as sent
-  /// when it is taken.
+  /**
+   * When the event `mailbox` last answered was sent, on the clock both
+   * threads share (`sharedClock`). Events are delivered in the order
+   * they arrived or fell due, as natively: a timer or timed watch that
+   * fell due before an event was sent comes first, and none after a
+   * shutdown that was sent first. Without it, an event counts as sent
+   * when it is taken.
+   */
   mailboxSentAt?: () => number | undefined;
-  /// Called for iso/server/responses/{id} writes.
+  /** Called for iso/server/responses/{id} writes. */
   onResponse?: (id: number, value: unknown) => void;
-  /// Called for stdout/stderr writes.
+  /** Called for stdout/stderr writes. */
   onStdio?: (stream: string, text: string) => void;
-  /// Called for iso/log/{level} writes.
+  /** Called for iso/log/{level} writes. */
   onLog?: (level: string, value: unknown) => void;
-  /// Deterministic time and entropy (spec 12): seeded sources instead
-  /// of the world. Same seed and block key as the native runtime give
-  /// the same run.
+  /**
+   * Deterministic time and entropy (spec 12): seeded sources instead
+   * of the world. Same seed and block key as the native runtime give
+   * the same run.
+   */
   sources?: SeededSources;
-  /// How watches reach targets outside `iso/` (a granted store's
-  /// watchable paths): the namespace's meta lens, and the waiter that
-  /// fires them into the mailbox. Without it every such target is
-  /// unwired.
+  /**
+   * How watches reach targets outside `iso/` (a granted store's
+   * watchable paths): the namespace's meta lens, and the waiter that
+   * fires them into the mailbox. Without it every such target is
+   * unwired.
+   */
   watchRoute?: WatchRoute;
-  /// The granted mount prefixes `iso/capabilities` lists.
+  /** The granted mount prefixes `iso/capabilities` lists. */
   capabilities?: string[];
-  /// The block's console (spec 09): the page's (`GuestConsole`, through
-  /// `WorkerHost`'s `console`). Without one, `iso/console` is served as
-  /// natively for a block with none attached — input at EOF, no terminal,
-  /// `tx`/`err` to `onStdio`.
+  /**
+   * The block's console (spec 09): the page's (`GuestConsole`, through
+   * `WorkerHost`'s `console`). Without one, `iso/console` is served as
+   * natively for a block with none attached — input at EOF, no terminal,
+   * `tx`/`err` to `onStdio`.
+   */
   console?: ConsoleSide;
-  /// Deterministic simulation (spec 12): mailbox timers and watches are
-  /// refused as `Conflict`, as natively — their delivery order would be
-  /// wall-clock, not seeded — and a seek re-arms none.
+  /**
+   * Deterministic simulation (spec 12): mailbox timers and watches are
+   * refused as `Conflict`, as natively — their delivery order would be
+   * wall-clock, not seeded — and a seek re-arms none.
+   */
   simulated?: boolean;
-  /// A turn-driven Block's turn state (spec 16, turns.ts): `iso/turn` is
-  /// served, declared-blocking reads inside a turn never wait, and an
-  /// idle Block waits on its wake set (`idleWait`). Without it, `iso/turn`
-  /// is refused `not_found`.
+  /**
+   * A turn-driven Block's turn state (spec 16): `iso/turn` is served,
+   * declared-blocking reads inside a turn never wait, and an idle Block
+   * waits on its wake set (`idleWait`). Without it, `iso/turn` is refused
+   * `not_found`.
+   */
   turns?: Turns;
-  /// Whether the host has requested the Block's shutdown (a worker's
-  /// shutdown word): a turn-driven Block's `iso/shutdown/requested` reads
-  /// it at once, before the mailbox's Null is taken.
+  /**
+   * Whether the host has requested the Block's shutdown (a worker's
+   * shutdown word): a turn-driven Block's `iso/shutdown/requested` reads
+   * it at once, before the mailbox's Null is taken.
+   */
   shuttingDown?: () => boolean;
-  /// The Block's observation Requests (spec 16, observe.ts): taken at
-  /// `iso/server/observe` and `observe/pending`, answered at
-  /// `observe/responses/{token}`, only in an observation turn. Without
-  /// them the paths answer as outside one.
+  /**
+   * The Block's observation Requests (spec 16): taken at
+   * `iso/server/observe` and `observe/pending`, answered at
+   * `observe/responses/{token}`, only in an observation turn. Without
+   * them the paths answer as outside one.
+   */
   observations?: Observations;
 }
 
@@ -526,7 +548,11 @@ const watchability = (
 const idOf = (text: string): number | undefined =>
   /^(0|[1-9]\d{0,14})$/.test(text) ? Number(text) : undefined;
 
+// Every child `iso/meta` describes, the observation path (spec 16)
+// included.
 const SERVER = {
+  cancelled: "read cancelled/{token}: whether the caller gave up",
+  observe: "read: next observation Request, in an observation turn; write observe/responses/{token}",
   requests: "read: next mailbox event (blocking)",
   responses: "write responses/{token}",
 };
@@ -669,6 +695,12 @@ const route = (path: string, turnDriven = false): void => {
   throw new StoreError(status.NOT_FOUND, "", { kind: "no_route", path });
 };
 
+/**
+ * A Block's `/iso` surface (spec 04), answering as the native runtime's:
+ * the mailbox, responses, identity, env, stdio, logs, time, randomness,
+ * timers, watches, the console and shutdown. Queue requests with
+ * `enqueue` for a batch run; a resident Block's mailbox is its worker's.
+ */
 export class IsoStore implements HostStore {
   readonly block: string;
   readonly args: string[];
@@ -759,12 +791,15 @@ export class IsoStore implements HostStore {
   /// Post a routed watch's firing (`{"$watch": id, error?}`) to the batch
   /// queue, as a worker's mailbox receives one: an instance's mounts wait
   /// on their own paths (instance.ts).
+  /** @internal */
   post(event: { $watch: number; error?: unknown }): void {
     this.queue.push({ envelope: event as unknown as ServerEnvelope, at: sharedClock() });
   }
 
-  /// Queue a server-protocol request (batch mode): mints the
-  /// respond_to path and returns the response id to collect afterward.
+  /**
+   * Queue a server-protocol request (batch mode): mints the
+   * respond_to path and returns the response id to collect afterward.
+   */
   enqueue(op: string, path: string, data: unknown = null): number {
     const id = this.nextResponse++;
     const envelope: ServerEnvelope = {
@@ -815,6 +850,7 @@ export class IsoStore implements HostStore {
   /// a cancel it writes (in a step) reaches the timers and watches it
   /// waits to arm, with their unread events, as it would reach them armed
   /// (the native `PrefixArms::cancel`).
+  /** @internal */
   waitingCancel: ((kind: "timer" | "watch", id: number) => void) | undefined;
 
   /// `iso/timers`: the pending timers by id.
@@ -935,6 +971,7 @@ export class IsoStore implements HostStore {
   /// Reserve timer and watch ids below these: ids a restore (or its
   /// replayed prefix) holds, before its arms are armed (a step before
   /// going live numbers past them).
+  /** @internal */
   reserveIds(nextTimer: number, nextWatch: number): void {
     this.nextTimer = Math.max(this.nextTimer, nextTimer);
     this.nextWatch = Math.max(this.nextWatch, nextWatch);
@@ -947,6 +984,7 @@ export class IsoStore implements HostStore {
   /// store's watch judged by the pinned descriptors (one no longer
   /// watchable is dropped). New ids count past every id the prefix
   /// minted. Under simulation none is re-armed, as natively.
+  /** @internal */
   rearm(arms: RearmedArms): void {
     if (this.turns !== undefined && arms.wake !== undefined) {
       try {
@@ -998,6 +1036,7 @@ export class IsoStore implements HostStore {
   /// the live console (a replay never touched it). One the live console
   /// cannot take (raw without a terminal) is reported as a warning, not
   /// fatal — as natively.
+  /** @internal */
   setTtyMode(mode: TtyMode): void {
     try {
       this.console.setMode(mode);
@@ -1325,12 +1364,14 @@ export class IsoStore implements HostStore {
   /// The live `iso/time/monotonic` reading, in nanoseconds: this host's
   /// monotonic clock, offset to continue a restored Block's (spec 16,
   /// *Restoring*), and standing still while the Block is held.
+  /** @internal */
   liveMonotonicNs(): bigint {
     const now = this.frozenAt ?? performance.now();
     return BigInt(Math.round(now * 1e6)) + this.clockOffsetNs;
   }
 
   /// Continue the live clock from `ns` (a restore), now.
+  /** @internal */
   continueMonotonicFrom(ns: bigint): void {
     this.clockOffsetNs += ns - this.liveMonotonicNs();
   }
@@ -1338,6 +1379,7 @@ export class IsoStore implements HostStore {
   /// The Block's instance is held (spec 16, *Time stands still while
   /// held*): its live clock stops, and its timers and timed watches keep
   /// their remaining spans until `thaw`.
+  /** @internal */
   freeze(): void {
     if (this.frozenAt !== undefined) return;
     this.frozenAt = performance.now();
@@ -1356,6 +1398,7 @@ export class IsoStore implements HostStore {
   /// The last hold was released: the clock moves again from where it
   /// stood, and every timer and timed watch not yet due is due as far
   /// ahead as it was when the hold came.
+  /** @internal */
   thaw(): void {
     if (this.frozenAt === undefined) return;
     const stood = performance.now() - this.frozenAt;
@@ -1377,6 +1420,7 @@ export class IsoStore implements HostStore {
   /// mode, the declared interface, the clock, and the seeded sources. The
   /// guest-chosen fields are as the guest chose them (checkpoint.ts holds
   /// them).
+  /** @internal */
   capture(): Record<string, unknown> {
     const now = this.now();
     const timers: Record<string, unknown> = {};
@@ -1439,6 +1483,7 @@ export class IsoStore implements HostStore {
   /// *Restoring*, 3): its sources, clock and interface now; its timers,
   /// watches, ids, unread events and terminal mode when it goes live
   /// (`goLive` with what this answers).
+  /** @internal */
   restore(iso: Record<string, unknown>): RestoredArms {
     const sources = iso["sources"];
     if (this.sources === undefined) {
@@ -1527,15 +1572,18 @@ export class IsoStore implements HostStore {
   /// events are posted again, in order, ahead of anything else; then its
   /// timers and watches are armed with their remaining spans, and its
   /// terminal mode set.
+  /** @internal */
   goLive(arms: RestoredArms): void {
     this.reposted.push(...arms.unread);
     if (arms.ttyMode !== undefined) this.setTtyMode(arms.ttyMode);
     this.rearm(arms);
   }
 
-  /// Request the shutdown of a turn-driven Block (spec 05): it wakes an
-  /// idle Block, and `iso/shutdown/requested` reads true. (A worker's
-  /// mailbox null is the request too.)
+  /**
+   * Request the shutdown of a turn-driven Block (spec 05): it wakes an
+   * idle Block, and `iso/shutdown/requested` reads true. (A worker's
+   * mailbox null is the request too.)
+   */
   requestShutdown(): void {
     this.shutdownAsked = true;
   }
@@ -1672,6 +1720,7 @@ export class IsoStore implements HostStore {
   /// instant (`seededIdleUntil`), recorded on the next operation line.
   /// Every wake found ready is listed in the `woke` it answers, as
   /// natively.
+  /** @internal */
   idleWait(): unknown {
     const wait = this.beginIdle();
     try {
@@ -1698,6 +1747,7 @@ export class IsoStore implements HostStore {
   /// holds*, `wake_after`): under seeded sources, each `time/after/{ms}`
   /// watch of the wake set is due `ms` after the virtual now, as natively
   /// (`fix_wake`). Nothing live.
+  /** @internal */
   fixWake(): void {
     const turns = this.turns;
     const now = this.sources?.peekMonotonicNs();
@@ -1719,6 +1769,7 @@ export class IsoStore implements HostStore {
   /// leaving the virtual clock where it stood. `idleWait` is the blocking
   /// loop over it; an instance (instance.ts) polls it between its own
   /// work.
+  /** @internal */
   beginIdle(options: { timeBreak?: () => bigint | undefined } = {}): IdleWait {
     const turns = this.turns;
     if (turns === undefined) throw new StoreError(status.CONFLICT, "not a turn-driven block");
@@ -1906,6 +1957,7 @@ export class IsoStore implements HostStore {
 
   /// The page's console nudged a caller that waits on it without a
   /// mailbox (an instance, instance.ts): it may nudge again.
+  /** @internal */
   consoleNudged(): void {
     this.console.nudged();
   }

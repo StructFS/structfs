@@ -8,7 +8,7 @@
 
 import { RawJson } from "./structfs-host.ts";
 
-/// A stamp: one unit's counter, or every declared unit's by name.
+/** A stamp: one unit's counter, or every declared unit's by name. */
 export type Stamp = bigint | { readonly [unit: string]: bigint };
 
 const U64_LIMIT = 2n ** 64n;

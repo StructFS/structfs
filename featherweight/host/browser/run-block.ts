@@ -25,27 +25,38 @@ function bytesOf(wasm: BufferSource | WebAssembly.Module): Uint8Array | undefine
   return new Uint8Array(wasm.buffer, wasm.byteOffset, wasm.byteLength);
 }
 
+/** A Block instantiated and composed by `prepareBlock`, ready to run. */
 export interface BlockRun {
+  /** The instantiated guest. */
   guest: Guest;
+  /** Its manifest. */
   manifest: GuestManifest;
+  /** Its composed boundary: the store, and the recording when `record`. */
   built: BlockStore;
-  /// The turn declaration, for a turn-driven block.
+  /** The turn declaration, for a turn-driven block. */
   spec?: TurnSpec;
+  /** The turn state, for a turn-driven block. */
   turns?: Turns;
-  /// Drive the block to its end: its exit code.
+  /** Drive the block to its end (its turns, or `run`): its exit code. */
   run(): number;
 }
 
+/** How `prepareBlock` instantiates and drives a Block. */
 export interface PrepareOptions extends InstantiateOptions {
-  /// Drive options a host adds (the stop-hold release, the session
-  /// witness of turn lines, immediate shutdown, the meter).
+  /**
+   * Drive options a host adds (the stop-hold release, the session
+   * witness of turn lines, immediate shutdown, the meter).
+   */
   drive?: Partial<Pick<DriveOptions, "release" | "witness" | "cancelled" | "meter">>;
 }
 
-/// Instantiate `wasm` and compose its boundary from `config`. The store
-/// is composed after the manifest is read, since a turn-driven block's
-/// surface differs (`iso/turn`, stamps); the guest's imports reach it
-/// through a forwarding store, and nothing calls them before `run`.
+/**
+ * Instantiate `wasm` and compose its boundary from `config`: one Block
+ * outside an instance, in a batch run. The store is composed after the
+ * manifest is read, since a turn-driven block's surface differs
+ * (`iso/turn`, stamps); the guest's imports reach it through a forwarding
+ * store, and nothing calls them before `run`.
+ */
 export async function prepareBlock(
   wasm: BufferSource,
   config: BlockStoreConfig,

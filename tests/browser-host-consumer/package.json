@@ -1,0 +1,6 @@
+{
+  "name": "featherweight-browser-host-consumer-check",
+  "private": true,
+  "type": "module",
+  "description": "Installs the packed featherweight-browser-host tarball and runs a small instance against it (scripts/check-browser-package.sh)"
+}

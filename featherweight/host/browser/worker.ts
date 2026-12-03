@@ -99,7 +99,7 @@ export type WorkerMessage =
 const workerScope = typeof self !== "undefined" ? self : undefined;
 const nodePort = workerScope
   ? null
-  : (await import("node:worker_threads")).parentPort;
+  : (await import(/* webpackIgnore: true */ /* @vite-ignore */ "node:worker_threads")).parentPort;
 
 const post = (message: WorkerMessage): void => {
   if (workerScope) workerScope.postMessage(message);
