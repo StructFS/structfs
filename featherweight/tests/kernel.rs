@@ -78,42 +78,84 @@ fn affects_the_build(key: &str) -> bool {
 /// target directory of its own.
 fn kernel_wasm() -> &'static PathBuf {
     static BUILT: OnceLock<PathBuf> = OnceLock::new();
-    BUILT.get_or_init(|| {
-        let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let target = FsPath::new(env!("CARGO_TARGET_TMPDIR")).join("kernel-guest");
-        let mut build = Command::new(env!("CARGO"));
-        for (key, _) in std::env::vars_os() {
-            let key = key.to_string_lossy().into_owned();
-            if affects_the_build(&key) {
-                build.env_remove(&key);
-            }
+    BUILT.get_or_init(|| guest_example("kernel", &["--features", "value-codecs"]))
+}
+
+/// A `featherweight-guest` example, built for `wasm32-unknown-unknown`
+/// with `features` (cargo arguments), into the guests' own target
+/// directory.
+fn guest_example(name: &str, features: &[&str]) -> PathBuf {
+    let workspace = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let target = FsPath::new(env!("CARGO_TARGET_TMPDIR")).join("kernel-guest");
+    let mut build = Command::new(env!("CARGO"));
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy().into_owned();
+        if affects_the_build(&key) {
+            build.env_remove(&key);
         }
-        let output = build
-            .current_dir(&workspace)
-            .env("CARGO_TARGET_DIR", &target)
-            .args([
-                "build",
-                "--locked",
-                "--release",
-                "-p",
-                "featherweight-guest",
-                "--example",
-                "kernel",
-                "--features",
-                "value-codecs",
-                "--target",
-                "wasm32-unknown-unknown",
-            ])
-            .output()
-            .expect("cargo runs");
-        assert!(
-            output.status.success(),
-            "building the kernel guest for wasm32-unknown-unknown failed \
-             (is the target installed? `rustup target add wasm32-unknown-unknown`):\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        target.join("wasm32-unknown-unknown/release/examples/kernel.wasm")
-    })
+    }
+    let output = build
+        .current_dir(&workspace)
+        .env("CARGO_TARGET_DIR", &target)
+        .args([
+            "build",
+            "--locked",
+            "--release",
+            "-p",
+            "featherweight-guest",
+            "--example",
+            name,
+            "--target",
+            "wasm32-unknown-unknown",
+        ])
+        .args(features)
+        .output()
+        .expect("cargo runs");
+    assert!(
+        output.status.success(),
+        "building the {name} guest for wasm32-unknown-unknown failed \
+         (is the target installed? `rustup target add wasm32-unknown-unknown`):\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    target.join(format!(
+        "wasm32-unknown-unknown/release/examples/{name}.wasm"
+    ))
+}
+
+/// The lean SDK end to end (spec 11, *Byte payloads*): `bytes_echo`, built
+/// with the SDK's default features off (no serde), declares plain JSON and
+/// echoes the console byte for byte — bytes no JSON string holds, through
+/// `read_bytes` and `write_bytes` — until its EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_lean_guest_echoes_console_bytes_without_a_codec() {
+    let wasm = guest_example("bytes_echo", &["--no-default-features"]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::copy(wasm, dir.path().join("echo.wasm")).unwrap();
+    let stdio = ScriptedStdio::terminal(24, 80);
+    let input: &[u8] = b"hello \0\xff\xfe bytes\n";
+    stdio.push(input);
+    stdio.push_eof();
+    let provided = stdio.clone();
+    let runtime = Runtime::new(
+        RuntimeConfig::new(tokio::runtime::Handle::current()).with_stdio_provider(Arc::new(
+            move |_: &str| Some(Arc::new(provided.clone()) as Arc<dyn Stdio>),
+        )),
+    );
+    let def = AssemblyDef::from_str(
+        r#"{"assembly": "echo", "blocks": {"echo": {"artifact": "echo.wasm", "stdio": "host"}}, "public": "echo"}"#,
+    )
+    .unwrap();
+    let assembly = runtime
+        .instantiate(&def, HashMap::new(), dir.path())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), assembly.wait_public_terminal())
+        .await
+        .expect("the echo finished");
+    assembly.shutdown(Duration::from_secs(5)).await;
+    let cell = assembly.public_cell();
+    assert_eq!(cell.state(), BlockState::Stopped, "{:?}", cell.last_error());
+    assert_eq!(cell.exit_code(), 0);
+    assert_eq!(stdio.output_bytes(), input);
 }
 
 #[test]
