@@ -1240,7 +1240,13 @@ place of the stamp.
 **Other Blocks.** The landing operation is the target Block's last
 operation before the landing point. Its session-log witness gives a `seq`,
 and every other Block's horizon is computed from that `seq` exactly as
-`fw --at SEQ` computes horizons today (spec 12, *Seek*). A target's call to
+`fw --at SEQ` computes horizons today (spec 12, *Seek*). The horizons are
+found before anything runs, from the target's transcript alone, which
+cannot say on which side of the landing an operation stamped exactly at
+the point falls (*What is not checked*): they count every such operation
+of the split turn before the landing (the reference
+`transcript::unit_horizon_in`), and only the target's own replay decides
+its side. A target's call to
 a peer within the split turn is answered from the target's own transcript,
 so no peer is consulted. When the seek **pauses** at the landing point
 (for inspection) rather than handing off, every other Block replays on to
