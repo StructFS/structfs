@@ -43,6 +43,27 @@
 //! stops, its view is released: its listeners close and its published
 //! host ports are freed while the assembly runs on.
 //!
+//! A later instance of the assembly — a fork a management store restores
+//! in the same run, or the definition spawned again — is served too
+//! (Isotope spec 16, *Restoring*, *Networked forks and published ports*):
+//! its keys carry a `#n` count (`app/web#2`), so the block is looked up by
+//! its path without it. The instance is the runtime's identity for the
+//! whole tree ([`featherweight_runtime::ImportInstance`]), numbered by the
+//! grant in the order it first sees each (the first `None`, then 2, 3, …,
+//! never reused, forgotten with the instance's last view): its endpoints
+//! are scoped to that ordinal (`app#2`: its blocks reach each other by
+//! name, never another instance's, whatever their keys' counts). The
+//! ordinal is internal: each view is named for the
+//! [`observer`](NetworkGrant::observer) by its block's key from the top
+//! assembly (`web#2`, `svc/web#3`), the name its `blocks/<b>`, its
+//! transcript and `--at` use. Published ports are the first
+//! instance's: a later one publishes nothing, so a fork's listener stays
+//! on its switch scope and never contends for the original's host port —
+//! even once the original has ended, and for a definition spawned again
+//! on purpose. Outbound rules still apply to it. To reach a fork from the
+//! host, restore it in its own process (`fw restore DIR ID -p …`), where
+//! it is the first instance.
+//!
 //! A block may declare what it needs ([`BlockNeeds`]: `expose`, `connect`,
 //! `links` under `blocks.<name>.network`); the declaration narrows the
 //! command line's grant, never widens it, and the block reads the result
@@ -55,8 +76,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use featherweight_runtime::{
-    async_host_store, instanced_host_store, resumable_host_store, AssemblyDef, HostStore, Replayed,
-    SeekResume,
+    instanced_host_store, instanced_host_store_in, resumable_host_store, AssemblyDef, HostStore,
+    ImportInstance, Replayed, SeekResume,
 };
 use structfs_core_store::{
     DetachedFuture, DetachedReader, DetachedWriter, Error, Path, Record, Value,
@@ -511,7 +532,14 @@ impl NetworkGrant {
     /// [`Policy`]-wrapped [`Edge`] running its sockets on `runtime` — the
     /// grant's rules narrowed by the block's declared [`BlockNeeds`], its
     /// declared links set on its switch endpoint. Every view is registered
-    /// with the grant's [`observer`](Self::observer).
+    /// with the grant's [`observer`](Self::observer). Later instances of
+    /// `def` (forks restored through a management store) get views of
+    /// their own, scoped to their instance and publishing nothing — even
+    /// once the first instance has ended and freed its ports, and for a
+    /// definition spawned again on purpose, which publishes nothing rather
+    /// than being refused; `--allow-connect` rules still apply to them, so
+    /// a running fork's outbound connections are effects of its own (the
+    /// module docs).
     ///
     /// # Errors
     ///
@@ -538,12 +566,31 @@ impl NetworkGrant {
         let grant = self.clone();
         let def = def.clone();
         let top = format!("{}/", def.name);
-        Ok(instanced_host_store(move |block: &str, key: &str| {
+        let ordinals = Ordinals::default();
+        Ok(instanced_host_store_in(move |made: &ImportInstance<'_>| {
+            let block = made.block;
+            // A later instance of the assembly (a fork restored through a
+            // management store, or the definition spawned again) has keys
+            // ending in a `#n` count: the block is the same block.
+            let (base, _) = instance_count(made.key);
+            // Its instance is the runtime's identity for the whole tree,
+            // one ordinal for every block of it (a key's own count is
+            // per block, and two instantiations at once can interleave):
+            // held by the view, so the instance's entry goes with its last.
+            let held = ordinals.hold(made.instance);
+            let instance = held.ordinal;
             // The block's path from the top assembly names it in rules;
-            // its scope (its assembly instance) bounds whom it reaches by
-            // name.
-            let path = key.strip_prefix(&top).unwrap_or(key);
-            let scope = key.rsplit_once('/').map(|(scope, _)| scope).unwrap_or("");
+            // its scope (its assembly instance, by ordinal) bounds whom it
+            // reaches by name. Its view is named by its key from the top
+            // assembly, `#n` included: the name its `blocks/<b>`, its
+            // transcript and `--at` use.
+            let path = base.strip_prefix(&top).unwrap_or(base);
+            let view = made.key.strip_prefix(&top).unwrap_or(made.key).to_string();
+            let parent = base.rsplit_once('/').map(|(scope, _)| scope).unwrap_or("");
+            let scope = match instance {
+                None => parent.to_string(),
+                Some(n) => format!("{parent}#{n}"),
+            };
             // Fail closed: a block the grant was not checked for gets no
             // network, never the grant undeclared.
             let declared = needs.get(path).cloned().ok_or_else(|| {
@@ -555,7 +602,7 @@ impl NetworkGrant {
             // One buffer budget across the block's layers: its switch
             // endpoint, its edge and its policy's own queues.
             let budget = BufferBudget::new(block_limits().buffer_bytes);
-            let endpoint = switch.budgeted_endpoint(scope, block, budget.clone())?;
+            let endpoint = switch.budgeted_endpoint(&scope, block, budget.clone())?;
             // Links never leave the switch: the assembly's own business;
             // nor do the assembly's names, while their blocks are down.
             for (name, peer) in &declared.needs.links {
@@ -565,28 +612,111 @@ impl NetworkGrant {
             // The host's loopback (and its own addresses, but those a
             // rule names) is never the guest's; every `local` reads with
             // the guest's own (switch) address.
-            // Its lookups are accounted by its path, so a restarted
+            // Its lookups are accounted by its view's name, so a restarted
             // block shares the account its last view left running.
             let config = grant
                 .literal_rules(path)
                 .into_iter()
                 .fold(edge_config.clone(), EdgeConfig::admit_host_addr)
-                .with_lookup_key(path)
+                .with_lookup_key(&view)
                 .with_buffer_budget(budget.clone());
             let host = Edge::with_config(runtime.clone(), config);
             // Outbound host connections show local ports from the
             // endpoint's own counter: one port space for the block.
-            let config = grant.policy_config(&def, path, block, &declared);
+            let mut config = grant.policy_config(&def, path, block, &declared);
+            // Published ports are the first instance's: a later one (a
+            // fork beside the original) listens on its switch scope alone,
+            // never contending for the host ports the original holds.
+            if instance.is_some() {
+                config.publish.clear();
+                config.publish_udp.clear();
+            }
             let edge = Policy::from_config(host, &config)?
                 .limits(block_limits())
                 .buffer_budget(budget)
                 .ephemeral_ports(endpoint.ephemeral_ports());
-            let view = Resume::new(Union::new(endpoint, edge));
-            grant.observer.register(path, &view);
+            let resume = Resume::new(Union::new(endpoint, edge));
+            grant.observer.register(&view, &resume);
+            let view = resume;
             // Every provider serves the profile's meta lens: its
             // descriptors decide watches and transcript classes.
-            Ok(resumable_host_store(view.clone(), Arc::new(NetResume(view))).with_meta_lens())
+            let mut resume = NetResume::live(view.clone());
+            resume.held = Some(held);
+            Ok(resumable_host_store(view, Arc::new(resume)).with_meta_lens())
         }))
+    }
+}
+
+/// The assembly instances a grant serves, by runtime identity: the first
+/// is the run's own (ordinal `None`), later ones numbered from 2 in the
+/// order they are first seen, never reused. An instance's entry lives as
+/// long as a view of it does ([`OrdinalHold`]).
+#[derive(Clone, Default)]
+struct Ordinals(Arc<std::sync::Mutex<OrdinalTable>>);
+
+#[derive(Default)]
+struct OrdinalTable {
+    /// Instances numbered so far (the first had none).
+    minted: u64,
+    /// Live instances: their ordinal and how many views hold it.
+    live: BTreeMap<u64, (Option<u64>, usize)>,
+}
+
+impl Ordinals {
+    /// `instance`'s ordinal, held for one view.
+    fn hold(&self, instance: u64) -> OrdinalHold {
+        let mut table = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let next = match table.minted {
+            0 => None,
+            n => Some(n + 1),
+        };
+        let entry = table.live.entry(instance).or_insert((next, 0));
+        entry.1 += 1;
+        let (ordinal, first) = (entry.0, entry.1 == 1);
+        if first {
+            table.minted += 1;
+        }
+        OrdinalHold {
+            ordinals: self.clone(),
+            instance,
+            ordinal,
+        }
+    }
+}
+
+/// One view's hold on its instance's ordinal: the last released forgets
+/// the instance.
+struct OrdinalHold {
+    ordinals: Ordinals,
+    instance: u64,
+    ordinal: Option<u64>,
+}
+
+impl Drop for OrdinalHold {
+    fn drop(&mut self) {
+        let mut table = self.ordinals.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = table.live.get_mut(&self.instance) {
+            entry.1 = entry.1.saturating_sub(1);
+            if entry.1 == 0 {
+                table.live.remove(&self.instance);
+            }
+        }
+    }
+}
+
+/// A transcript key without its `#n` instance count, and the count: `a/b#2`
+/// is `("a/b", Some(2))`, `a/b` is `("a/b", None)`. The runtime counts
+/// instantiations of a block per key (`…/kv`, then `…/kv#2`); a key whose
+/// `#` is not followed by digits alone has no count.
+fn instance_count(key: &str) -> (&str, Option<u64>) {
+    match key.rsplit_once('#') {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+            match n.parse() {
+                Ok(n) => (base, Some(n)),
+                Err(_) => (key, None),
+            }
+        }
+        _ => (key, None),
     }
 }
 
@@ -772,14 +902,38 @@ fn is_assembly(artifact: &str) -> bool {
 /// asks, and every other operation that reached it would be
 /// `PermissionDenied` — so an `observation` path, served live under
 /// replay, fails as unmounted.
+///
+/// It is also `$net` for a host that only inspects checkpoints (Isotope
+/// spec 16, *Restoring*): a checkpoint holding a block's network state
+/// restores beside it held. The state is taken into a [`Resume`] handle
+/// table that no live network backs: a restore's `replay` to an `until`
+/// shows it the handles the replayed stretch opens, accepts and closes, as
+/// a live view's is shown them, so a checkpoint of the fork holds the
+/// handles its guest believes in. The fork can be observed, stepped and
+/// checkpointed, but it never goes live, since no live network could take
+/// the state back: `paused false` is `Conflict` naming the mount, other
+/// releases leave it held, and restoring it `running` is that `Conflict`.
+/// A step's network operations are `PermissionDenied`, as every operation
+/// on this mount is.
 pub fn unmounted() -> HostStore {
-    instanced_host_store(|_: &str, _: &str| Ok(async_host_store(Unmounted).with_meta_lens()))
+    instanced_host_store(|_: &str, _: &str| {
+        let resume = NetResume::inspecting(Resume::new(Unmounted));
+        Ok(resumable_host_store(Unmounted, Arc::new(resume)).with_meta_lens())
+    })
 }
 
+#[derive(Clone)]
 struct Unmounted;
 
 fn not_mounted() -> Error {
-    Error::permission_denied("the network is not mounted while a run replays")
+    Error::permission_denied(
+        "the network is not mounted (a replay, or a host that only inspects checkpoints)",
+    )
+}
+
+/// Nothing to close: it holds nothing.
+impl Release for Unmounted {
+    fn release(&self) {}
 }
 
 impl DetachedReader for Unmounted {
@@ -801,7 +955,41 @@ impl DetachedWriter for Unmounted {
 }
 
 /// Feeds a seek's replayed prefix to a block's [`Resume`].
-struct NetResume<N>(Resume<N>);
+struct NetResume<N> {
+    view: Resume<N>,
+    /// `false` for [`unmounted`]'s table: it holds the handles a
+    /// checkpoint and a replay give it, and never goes live.
+    live: bool,
+    /// Whether [`unmounted`]'s table was given anything, which only then
+    /// is a checkpoint's to hold (a whole-run replay gives it nothing).
+    given: std::sync::atomic::AtomicBool,
+    /// A grant's view holds its instance's ordinal while it lives.
+    held: Option<OrdinalHold>,
+}
+
+impl<N> NetResume<N> {
+    fn live(view: Resume<N>) -> Self {
+        Self {
+            view,
+            live: true,
+            given: std::sync::atomic::AtomicBool::new(true),
+            held: None,
+        }
+    }
+
+    fn inspecting(view: Resume<N>) -> Self {
+        Self {
+            view,
+            live: false,
+            given: std::sync::atomic::AtomicBool::new(false),
+            held: None,
+        }
+    }
+
+    fn give(&self) {
+        self.given.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 fn value_of(record: &Record) -> Option<Value> {
     record
@@ -817,18 +1005,21 @@ where
     /// The block stopped: close everything its view holds, freeing its
     /// published host ports and failing reads still parked on it.
     fn stopped(&self) {
-        self.0.release();
+        self.view.release();
     }
 
     fn replayed(&self, operation: Replayed<'_>) {
+        self.give();
         match operation {
             Replayed::Read { path, answer } => {
                 let found = answer.as_ref().ok().and_then(|found| found.as_ref());
-                self.0.observe_read(path, found.and_then(value_of).as_ref());
+                self.view
+                    .observe_read(path, found.and_then(value_of).as_ref());
             }
             Replayed::Write { path, data, answer } => {
                 if let Some(request) = value_of(data) {
-                    self.0.observe_write(path, &request, answer.as_ref().ok());
+                    self.view
+                        .observe_write(path, &request, answer.as_ref().ok());
                 }
             }
             _ => {}
@@ -836,17 +1027,28 @@ where
     }
 
     fn resume(&self) -> DetachedFuture<()> {
-        let resume = self.0.resume();
+        if !self.live {
+            return Box::pin(async { Err(not_mounted()) });
+        }
+        let resume = self.view.resume();
         Box::pin(async move {
             resume.await;
             Ok(())
         })
     }
 
+    /// Whether the view is a live network's ([`unmounted`]'s is not).
+    fn goes_live(&self) -> bool {
+        self.live
+    }
+
     /// A checkpoint holds the handles the block's view holds (Isotope spec
-    /// 16, `providers`).
+    /// 16, `providers`); [`unmounted`]'s, only once it was given any.
     fn export(&self) -> DetachedFuture<Option<Value>> {
-        let export = self.0.export();
+        if !self.given.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(async { Ok(None) });
+        }
+        let export = self.view.export();
         Box::pin(async move {
             let state = export.await?;
             Ok(Some(Value::Map(std::collections::BTreeMap::from([
@@ -870,7 +1072,9 @@ where
         if map.len() != 2 || map.get("profile") != Some(&Value::from("structfs.network")) {
             return Err(shape());
         }
-        self.0.import(map.get("state").ok_or_else(shape)?)
+        self.view.import(map.get("state").ok_or_else(shape)?)?;
+        self.give();
+        Ok(())
     }
 }
 
@@ -909,7 +1113,7 @@ mod tests {
     /// the profile it is, `{profile: "structfs.network", state}`.
     #[tokio::test]
     async fn a_network_state_is_imported_only_as_its_profile() {
-        let view = NetResume(Resume::new(structfs_net::MemoryNetwork::new()));
+        let view = NetResume::live(Resume::new(structfs_net::MemoryNetwork::new()));
         let exported = view.export().await.unwrap().unwrap();
         let other = |profile: &str| {
             let mut state = exported.clone();
@@ -925,11 +1129,39 @@ mod tests {
             }
             state
         }] {
-            let fresh = NetResume(Resume::new(structfs_net::MemoryNetwork::new()));
+            let fresh = NetResume::live(Resume::new(structfs_net::MemoryNetwork::new()));
             assert!(fresh.import(&refused).is_err(), "{refused:?}");
         }
-        let fresh = NetResume(Resume::new(structfs_net::MemoryNetwork::new()));
+        let fresh = NetResume::live(Resume::new(structfs_net::MemoryNetwork::new()));
         fresh.import(&other("structfs.network")).unwrap();
+    }
+
+    /// An instance keeps one ordinal while any view of it lives, and is
+    /// forgotten with its last; ordinals are never reused.
+    #[test]
+    fn ordinals_live_with_their_views() {
+        let ordinals = Ordinals::default();
+        let first = ordinals.hold(10);
+        assert_eq!(first.ordinal, None);
+        let (a, b) = (ordinals.hold(20), ordinals.hold(20));
+        assert_eq!((a.ordinal, b.ordinal), (Some(2), Some(2)));
+        drop(a);
+        assert_eq!(ordinals.hold(20).ordinal, Some(2));
+        drop(b);
+        assert!(!ordinals.0.lock().unwrap().live.contains_key(&20));
+        assert_eq!(ordinals.hold(30).ordinal, Some(3));
+        assert_eq!(ordinals.hold(10).ordinal, None);
+    }
+
+    /// A later instance's key ends in its `#n` count; nothing else does.
+    #[test]
+    fn instance_counts_split_from_keys() {
+        assert_eq!(instance_count("a/b"), ("a/b", None));
+        assert_eq!(instance_count("a/b#2"), ("a/b", Some(2)));
+        assert_eq!(instance_count("a/svc/web#12"), ("a/svc/web", Some(12)));
+        for plain in ["a/b#", "a/b#x", "a/b#2x", "a/b#99999999999999999999999"] {
+            assert_eq!(instance_count(plain), (plain, None), "{plain}");
+        }
     }
 
     #[test]
@@ -1334,7 +1566,7 @@ mod tests {
             })
             .cloned()
             .unwrap_or_else(|| panic!("{name}: no network state"));
-            let view = NetResume(Resume::new(structfs_net::MemoryNetwork::new()));
+            let view = NetResume::live(Resume::new(structfs_net::MemoryNetwork::new()));
             view.import(&state)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(view.export().await.unwrap(), Some(state), "{name}");

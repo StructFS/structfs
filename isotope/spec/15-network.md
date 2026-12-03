@@ -458,7 +458,10 @@ ephemeral counter, so the Block sees one port space. A Block wired to an
 instanced import starts with its Assembly rather than lazily (spec 05):
 peers reach it through the network, which lazy startup cannot see. A
 spawn-time grant of `services/network` hands the child a slice of the
-spawner's own view.
+spawner's own view. A later instance of the Assembly — a fork a
+management store restores in the same run (spec 16, *Through `fw`*) —
+gets views of its own, scoped to its instance, and publishes nothing:
+published ports are the first instance's.
 
 Authority comes from the command line — what the host exposes is the
 host's decision:
@@ -567,7 +570,9 @@ answered entirely from the transcript and runs **with no network
 mounted**: `fw --replay` provides `$net` unmounted — no switch, no host
 sockets, no published ports — serving only the profile's descriptors at
 `meta` (the replay itself classifies from the transcript's class
-records, never from a store), and nothing leaves.
+records, never from a store), and nothing leaves. The same unmounted
+`$net` holds a restored checkpoint's network state for inspection only:
+the fork restores held and never goes live (spec 16, *Restoring*).
 
 The network is a live input: no seed governs what a peer sends or when.
 A seeded or simulated run reproduces a networked Block through its

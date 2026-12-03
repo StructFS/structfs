@@ -11,6 +11,7 @@
 //   │       ├── wait                 park until terminal (not listed)
 //   │       ├── paused               bool, or "pending": the management hold
 //   │       ├── accept               mounts whose effects a fork accepts
+//   │       ├── inert                mounts holding a fork for good: [] (no inspecting mount here)
 //   │       ├── checkpoints          write {} → take one; read: id → Reference
 //   │       ├── endpoints            {store: <path>}: unlisted paths, as strings
 //   │       └── blocks/<b>/
@@ -593,6 +594,7 @@ export class ManagementStore {
           ...instance.statusValue(),
           paused: instance.pausedValue(),
           accept: instance.acceptValue(),
+          inert: [],
           blocks: { path: `${at}/blocks` },
           checkpoints: { path: `${at}/checkpoints` },
           // Reads with effects are never listed as References.
@@ -602,6 +604,10 @@ export class ManagementStore {
         return navigate(instance.pausedValue(), rest);
       case "accept":
         return navigate(instance.acceptValue(), rest);
+      // Spec 16, *Restoring*: this host mounts nothing that cannot go
+      // live, so no fork is held for good.
+      case "inert":
+        return navigate([], rest);
       case "endpoints":
         return navigate({ store: `${at}/store` }, rest);
       case "checkpoints":
@@ -1249,7 +1255,7 @@ const TEMPLATES: Template[] = [
     ...node(
       "instances/outstanding/{id}",
       undefined,
-      "One instance: {name, state, code, paused, accept, blocks, checkpoints, endpoints}",
+      "One instance: {name, state, code, paused, accept, inert, blocks, checkpoints, endpoints}",
     ),
     writable: true,
     accepts: "null: shut the instance down and release the handle",
@@ -1281,6 +1287,12 @@ const TEMPLATES: Template[] = [
     writable: true,
     accepts: "a list of mounts: effects accepted for the fork's release",
   },
+  node(
+    "instances/outstanding/{id}/inert",
+    undefined,
+    "The mounts holding a fork for good: each holds checkpoint state it cannot take live (a host that only " +
+      "inspects), so the fork is observed, stepped and checkpointed held, and paused false is conflict naming the first",
+  ),
   {
     ...node(
       "instances/outstanding/{id}/checkpoints",

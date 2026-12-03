@@ -664,6 +664,7 @@ pub(crate) fn handle_value(status: Value, holds: &crate::hold::Holds, id: u64) -
     };
     map.insert("paused".to_string(), holds.paused_value());
     map.insert("accept".to_string(), holds.accept_value());
+    map.insert("inert".to_string(), holds.inert_value());
     map.insert(
         "blocks".to_string(),
         Reference::new(format!("outstanding/{id}/blocks")).to_value(),
@@ -695,6 +696,7 @@ pub(crate) fn read_handle(
     match parts.as_slice() {
         ["paused", rest @ ..] => Some(navigate(holds.paused_value(), rest)),
         ["accept", rest @ ..] => Some(navigate(holds.accept_value(), rest)),
+        ["inert", rest @ ..] => Some(navigate(holds.inert_value(), rest)),
         ["blocks"] => Some(Some(Value::Map(
             holds
                 .block_keys()
@@ -975,7 +977,8 @@ const TEMPLATES: &[Template] = &[
         ..node(
             "instances/outstanding/{id}",
             None,
-            "One instance: {name, state, code, paused, accept, blocks, checkpoints, endpoints}",
+            "One instance: {name, state, code, paused, accept, inert, blocks, checkpoints, \
+             endpoints}",
         )
     },
     Template {
@@ -1014,6 +1017,13 @@ const TEMPLATES: &[Template] = &[
              effect not accepted is conflict",
         )
     },
+    node(
+        "instances/outstanding/{id}/inert",
+        None,
+        "The mounts holding a fork for good: each holds checkpoint state it cannot take \
+         live (a host that only inspects), so the fork is observed, stepped and \
+         checkpointed held, and paused false is conflict naming the first",
+    ),
     Template {
         writable: true,
         accepts: Some("{} or {\"label\": <string>}: take a checkpoint"),
