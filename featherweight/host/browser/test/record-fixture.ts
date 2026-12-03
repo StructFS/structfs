@@ -123,7 +123,8 @@ if (bytesCode !== 0) {
 }
 
 // The UDP probe (udp-probe.wat: plain JSON on this host's in-memory
-// network; datagrams answer tagged, status 3), recorded in tagged lines.
+// network; a datagram fails `read`, and answers `read_bytes` tagged,
+// status 3), recorded in tagged lines.
 const udpProbe = await WorkerHost.start({
   createWorker: () => new Worker(new URL("../worker.ts", import.meta.url)),
   wasm: await readFile(new URL("./fixtures/udp-probe.wasm", import.meta.url)),

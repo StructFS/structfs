@@ -5,15 +5,17 @@ A strict-TypeScript host for the core-wasm binding
 native runtime executes with wasmtime run here, in a browser or in
 Node, with no runtime dependencies. Two imports (`read`, `write`) and
 their byte-payload forms (`read_bytes`, `write_bytes`: a byte string as
-its bytes, no codec; status 2 for a value that is not one), status 3 for
-a read whose value the declared serialization cannot carry (in Value JSON
-v1), `block_alloc` delivery, the typed error taxonomy as status codes,
+its bytes, no codec; status 2 for a value that is not one, status 3 for
+one the declared serialization cannot carry, in Value JSON v1, where a
+plain `read` fails -9), `block_alloc` delivery, the typed error taxonomy
+as status codes,
 and the native guest-contract traps (the 64 MiB transfer cap, ranges
 outside memory, the path checked before the data) — the binding's host
 side, demonstrated portable. The bytes probe
 (`test/fixtures/bytes-probe.wat`, a plain-JSON guest moving console bytes
-through the byte imports) and the UDP probe (`udp-probe.wat`, datagrams
-answered with status 3) record here byte-identically to the native
+through the byte imports) and the UDP probe (`udp-probe.wat`: a datagram
+lost to a plain `read`'s -9, another answered to `read_bytes` with status
+3) record here byte-identically to the native
 `bytes-rust-recorded.jsonl` and `udp-rust-recorded.jsonl`, and both hosts'
 recordings replay on both; `contract-probe.wat` pins the traps.
 
@@ -148,7 +150,7 @@ as natively (`operations(lines)` expands a transcript).
   `InvalidUnicode` (a lone surrogate), `OutOfRange` — never the JS
   parser's own position text.
 - `iso/random/bytes/{n}` answers a `Uint8Array` (a byte string: a
-  plain-JSON guest's `read` gets it in Value JSON v1, status 3, and its
+  plain-JSON guest's `read` gets a codec `unsupported_value`, and its
   `read_bytes` the bytes, as natively); `n` past 1 MiB is
   `resource_limit`. `iso/time/after/{ms}` past 9223372036854 ms is
   `invalid_argument`; the virtual clock saturates at i64::MAX ns.
@@ -319,11 +321,12 @@ overridden by the network's `limits` and then each grant's (fields of
   numbers, so nothing stale is read. Only a closed channel makes every
   later operation unavailable.
 - **Bytes need a byte-capable codec, or the byte imports**: `rx` answers
-  Bytes, which plain JSON cannot carry; a plain-JSON `read` gets them in
-  Value JSON v1, status 3, as natively. A networked guest moves TCP
-  payloads with `read_bytes`/`write_bytes` (spec 11, *Byte payloads*);
-  UDP's `recv` (a `{from, bytes}` map) reaches a plain-JSON guest with
-  status 3, and `send` takes a string `bytes`. A guest sending datagrams
+  Bytes, which plain JSON cannot carry: a plain-JSON `read` fails with a
+  codec `unsupported_value`, as natively, and a consumed value is lost. A
+  networked guest moves TCP payloads with `read_bytes`/`write_bytes`
+  (spec 11, *Byte payloads*); UDP's `recv` (a `{from, bytes}` map)
+  reaches a plain-JSON guest's `read_bytes` with status 3, and `send`
+  takes a string `bytes`. A guest sending datagrams
   that are not UTF-8 declares
   `application/vnd.structfs.value+json;version=1` (`value-json.ts`), as
   `net-probe.wat` does.

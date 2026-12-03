@@ -39,10 +39,11 @@ declares:
   datagram under plain JSON). The read happened once; don't read again
   for it.
 
-A `read_typed` of a value the declared serialization cannot carry answers
-it the same way, status 3: `Err(error)` with `error.tagged()` the Value
-JSON v1 text — the read's answer, not a failure. `read_value` decodes it
-for you.
+A `read_typed` (or `read_value`) of a value the declared serialization
+cannot carry fails with the codec error (-9), and on a consuming path the
+value is lost: read UDP `recv` or the mailbox under plain JSON with
+`read_bytes`. `RawRead::decode`, and `read_bytes_value` with
+`value-codecs`, turn any `read_bytes` answer into the Value it holds.
 
 With default features off the SDK depends on nothing — no serde — so a
 block that moves bytes this way and spells its few structured writes as

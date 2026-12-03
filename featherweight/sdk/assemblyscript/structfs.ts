@@ -42,9 +42,21 @@ function message(ret: usize): string {
 }
 
 /**
- * StructFS read: the bytes, or null when absent. Throws on error — and on
- * status 3, a value the declared serialization cannot carry, whose message
- * is then that value in Value JSON v1 (spec 11).
+ * A refused operation: its spec 11 status (negative; or a non-negative one
+ * the operation does not define, which is an error too) and the host's
+ * UTF-8 diagnostic.
+ */
+export class HostError extends Error {
+  constructor(public status: i32, message: string) {
+    super(message);
+  }
+}
+
+/**
+ * StructFS read: the bytes (status 0), or null when absent (1). Throws a
+ * HostError for any other status. A value the declared serialization
+ * cannot carry fails with -9, and on a consuming path it is lost: read
+ * such paths with readBytes (spec 11).
  */
 export function read(path: string): Uint8Array | null {
   const p = String.UTF8.encode(path);
@@ -61,7 +73,7 @@ export function read(path: string): Uint8Array | null {
   }
   const msg = message(ret);
   heap.free(ret);
-  throw new Error(msg); // status carries the typed taxonomy (spec 11)
+  throw new HostError(status, msg); // the typed taxonomy (spec 11)
 }
 
 /** StructFS write: the result path. Throws on error. */
@@ -77,7 +89,7 @@ export function write(path: string, data: Uint8Array): string {
   if (status != 0) {
     const msg = message(ret);
     heap.free(ret);
-    throw new Error(msg);
+    throw new HostError(status, msg);
   }
   heap.free(ret);
   return result;
@@ -116,7 +128,7 @@ export function readBytes(path: string): RawRead | null {
   }
   const msg = message(ret);
   heap.free(ret);
-  throw new Error(msg);
+  throw new HostError(status, msg);
 }
 
 /** StructFS write of a byte string, with no codec: the result path. Throws on error. */
@@ -131,6 +143,6 @@ export function writeBytes(path: string, data: Uint8Array): string {
   );
   const msg = message(ret);
   heap.free(ret);
-  if (status != 0) throw new Error(msg);
+  if (status != 0) throw new HostError(status, msg);
   return msg;
 }

@@ -5,8 +5,9 @@ The complete StructFS ABI surface for an AssemblyScript block, per
 and their byte-payload forms, one `block_alloc` export, and safe
 `read`/`write` and `readBytes`/`writeBytes` wrappers (`readBytes`
 answers a `RawRead`: the bytes, status 0; another value in the declared
-serialization, 2; or one it cannot carry, in Value JSON v1, 3) — one
-file, no bindgen, no component tooling.
+serialization, 2; or one it cannot carry, in Value JSON v1, 3); every
+refusal throws a `HostError` carrying its status — one file, no bindgen,
+no component tooling.
 
 A block adds its own `manifest(ret: usize): i32` (fill the ret record
 with JSON bytes, return 0) and `run(): i32` (the exit code), then

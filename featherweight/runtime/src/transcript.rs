@@ -1455,6 +1455,7 @@ impl Line {
 /// the bytes as an array of numbers and a replay would read back an array.
 /// `fw --record` writes every line tagged; this is the form for hosts and
 /// fixtures that exchange plain lines.
+#[doc(hidden)] // the test backings' line form; not a supported API
 pub fn interchange_line(entry: &Value) -> Result<String, Error> {
     use structfs_core_store::{Codec, Format};
     if holds_bytes(entry) {
@@ -1467,6 +1468,7 @@ pub fn interchange_line(entry: &Value) -> Result<String, Error> {
 
 /// Read one transcript line in either form: tagged Value JSON v1 when it
 /// is one, plain JSON otherwise.
+#[doc(hidden)] // the test backings' line form; not a supported API
 pub fn parse_line(line: &str) -> Result<Value, Error> {
     use structfs_core_store::{Codec, Format};
     if line.trim_start().starts_with("[\"structfs-value\"") {

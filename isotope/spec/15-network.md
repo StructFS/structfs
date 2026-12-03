@@ -45,7 +45,7 @@ option name.
 | `udp/sockets` | `{id: Reference}` | — |
 | `udp/sockets/{id}` | `{local, pending}` | Null: close |
 | `udp/sockets/{id}/recv` | `{from, bytes}`, or absent | — |
-| `udp/sockets/{id}/send` | its descriptor | `{to, bytes}` |
+| `udp/sockets/{id}/send` | its descriptor | `{to, bytes}` (`bytes` Bytes, or a string's UTF-8) |
 | `udp/sockets/{id}/ready/{read,write}` | parks for readiness | — |
 | `policy` | the Block's effective policy (below) | — (`forbidden` at and beneath it) |
 | `docs` | the profile's documentation (docs protocol) | — |
@@ -627,9 +627,10 @@ format, so a networked Block recorded by `fw` replays in the browser and
 vice versa, and a seek hands off through the host's `Resume` as above.
 A networked core-wasm Block that declares plain JSON moves TCP payloads
 (`rx/{max}`, `tx`) with `read_bytes` and `write_bytes` (spec 11, *Byte
-payloads*). UDP's are maps holding a byte string: `recv` reaches it whole
-in Value JSON v1 (spec 11 status `3`, *Values the serialization cannot
-carry*), and `send` takes a string `bytes` (its UTF-8); a datagram that is
+payloads*). UDP's are maps holding a byte string: `read_bytes` of `recv`
+reaches it whole in Value JSON v1 (spec 11 status `3`, *Values the
+serialization cannot carry*) — a plain `read` fails `-9`, and the consumed
+datagram is lost — and `send` takes a string `bytes` (its UTF-8); a datagram that is
 not UTF-8 needs a declared serialization that carries byte strings (the
 tagged Value JSON profile, or CBOR natively), which moves every payload
 through `read` and `write`.

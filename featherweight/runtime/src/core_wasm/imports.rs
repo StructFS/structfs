@@ -240,16 +240,18 @@ impl Reply {
         payload: None,
     };
 
-    /// `value` in the declared serialization, status `ok`. A value that
-    /// serialization cannot carry (its encoder refuses it,
-    /// `unsupported_value`: a byte string or a non-finite float under plain
-    /// JSON) crosses in Value JSON v1 instead, status `TAGGED` — the one
-    /// read's answer, never dropped for a codec error (spec 11, *Values the
-    /// serialization cannot carry*).
-    fn encoded<C: Codec>(codec: &C, format: &Format, value: &Value, ok: i32) -> Self {
+    /// A `read_bytes` answer for a value that is not a byte string: in the
+    /// declared serialization, status `NOT_BYTES`; or, where that
+    /// serialization cannot carry it (its encoder refuses it,
+    /// `unsupported_value`: a byte string or a non-finite float inside it
+    /// under plain JSON, a CBOR or FlexBuffers refusal), in Value JSON v1,
+    /// status `TAGGED` — the one read's answer, never dropped for a codec
+    /// error (spec 11, *Values the serialization cannot carry*). A plain
+    /// `read` keeps v1's answer, the codec error.
+    fn encoded<C: Codec>(codec: &C, format: &Format, value: &Value) -> Self {
         match codec.encode(value, format) {
             Ok(bytes) => Self {
-                status: ok,
+                status: status::NOT_BYTES,
                 payload: Some(bytes.to_vec()),
             },
             Err(error) if uncarried(&error) && *format != Format::VALUE_JSON => {
@@ -270,24 +272,20 @@ impl Reply {
         format: &Format,
         result: std::result::Result<Option<Record>, StoreError>,
     ) -> Self {
-        match result {
-            Err(error) => Self::error(&error),
+        match result.and_then(|found| {
+            found
+                .map(|record| record.into_bytes(codec, format))
+                .transpose()
+        }) {
+            Ok(Some(bytes)) => Self::ok(bytes.to_vec()),
             Ok(None) => Self::ABSENT,
-            // Already in the declared serialization: as it is.
-            Ok(Some(Record::Raw {
-                bytes, format: at, ..
-            })) if at == *format => Self::ok(bytes.to_vec()),
-            Ok(Some(record)) => match record.into_value(codec as &dyn Codec) {
-                Ok(value) => Self::encoded(codec, format, &value, status::OK),
-                Err(error) => Self::error(&error),
-            },
+            Err(error) => Self::error(&error),
         }
     }
 
     /// A `read_bytes` answer (spec 11, *Byte payloads*): a byte string's
     /// bytes as they are (a store's opaque `application/octet-stream`
-    /// record included); any other value in the declared serialization,
-    /// status `NOT_BYTES` (or `TAGGED` where it cannot carry it), so the
+    /// record included); any other value as [`Reply::encoded`] says, so the
     /// guest has it without reading again (a read may consume).
     fn read_bytes<C: Codec>(
         codec: &C,
@@ -302,7 +300,7 @@ impl Reply {
             })) if at == Format::OCTET_STREAM => Self::ok(bytes.to_vec()),
             Ok(Some(record)) => match record.into_value(codec as &dyn Codec) {
                 Ok(Value::Bytes(bytes)) => Self::ok(bytes),
-                Ok(value) => Self::encoded(codec, format, &value, status::NOT_BYTES),
+                Ok(value) => Self::encoded(codec, format, &value),
                 Err(error) => Self::error(&error),
             },
         }
@@ -857,10 +855,10 @@ mod tests {
         assert_eq!(ret_record(1, 0x0203), [1, 0, 0, 0, 3, 2, 0, 0]);
     }
 
-    /// A value the declared serialization cannot carry crosses in Value
-    /// JSON v1, status 3, to `read` and to `read_bytes`; one it can carry
-    /// answers as before; and `read_bytes` takes a store's opaque
-    /// octet-stream record as the bytes it is.
+    /// A value the declared serialization cannot carry crosses to
+    /// `read_bytes` in Value JSON v1, status 3 (a plain `read` keeps its
+    /// codec error); one it can carry answers as before; and `read_bytes`
+    /// takes a store's opaque octet-stream record as the bytes it is.
     #[test]
     fn uncarried_values_cross_tagged_and_octet_streams_as_bytes() {
         use structfs_serde_store::{MultiCodec, ValueJsonCodec};
@@ -880,13 +878,12 @@ mod tests {
         };
         let found = |value: &Value| Ok(Some(Record::parsed(value.clone())));
         for value in [datagram.clone(), Value::Float(f64::NAN)] {
-            for reply in [
-                Reply::read(&codec, &Format::JSON, found(&value)),
-                Reply::read_bytes(&codec, &Format::JSON, found(&value)),
-            ] {
-                assert_eq!(reply.status, status::TAGGED, "{value:?}");
-                assert_eq!(reply.payload, Some(tagged(&value)));
-            }
+            let raw = Reply::read_bytes(&codec, &Format::JSON, found(&value));
+            assert_eq!(raw.status, status::TAGGED, "{value:?}");
+            assert_eq!(raw.payload, Some(tagged(&value)));
+            // A plain `read` keeps v1's answer: the codec error.
+            let plain = Reply::read(&codec, &Format::JSON, found(&value));
+            assert_eq!(plain.status, status::OTHER, "{value:?}");
         }
         // Formats that carry it answer it as ever.
         let cbor = Reply::read(&codec, &Format::CBOR, found(&datagram));
@@ -895,6 +892,8 @@ mod tests {
             cbor.payload,
             Some(codec.encode(&datagram, &Format::CBOR).unwrap().to_vec())
         );
+        let cbor = Reply::read_bytes(&codec, &Format::CBOR, found(&datagram));
+        assert_eq!(cbor.status, status::NOT_BYTES);
         let not_bytes = Reply::read_bytes(&codec, &Format::VALUE_JSON, found(&datagram));
         assert_eq!(not_bytes.status, status::NOT_BYTES);
         assert_eq!(not_bytes.payload, Some(tagged(&datagram)));

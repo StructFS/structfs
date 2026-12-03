@@ -2494,7 +2494,7 @@ fn json_reader_wat(at: &str) -> String {
               (call $read (i32.const 1200) (i32.const {len}) (i32.const 1024)))
             (if (i32.eq (local.get $status) (i32.const 1))
               (then (return (i32.const 100))))
-            (if (i32.ne (local.get $status) (i32.const 0))
+            (if (i32.lt_s (local.get $status) (i32.const 0))
               (then
                 (drop (call $write (i32.const 1136) (i32.const 18)
                   (i32.load (i32.const 1024)) (i32.load (i32.const 1028))
@@ -2555,25 +2555,23 @@ async fn an_unserved_iso_section_is_refused_not_absent() {
 }
 
 /// Spec 04: `iso/random/bytes/{n}` answers a byte string, which plain JSON
-/// cannot carry, so a block declaring `application/json` that reads it with
-/// `read` gets it in Value JSON v1, status 3 (spec 11, *Values the
-/// serialization cannot carry*) — chosen by the binding as it encodes the
-/// answer, never a codec error that would drop the read's answer. The
-/// transcript records the surface's answer (`found`, the bytes), and a
-/// replay answers the guest's read the same way.
+/// cannot carry, so a block declaring `application/json` gets a codec
+/// error (`unsupported_value`, status -9) — raised by the binding as it
+/// encodes the answer in the block's format (status 3 is `read_bytes`'s
+/// alone: spec 11, *Values the serialization cannot carry*). The transcript
+/// records the surface's answer, before that encoding (`found`, the bytes),
+/// and a replay of it fails the guest's read the same way.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_json_block_reading_random_bytes_gets_them_tagged() {
+async fn a_json_block_reading_random_bytes_gets_a_codec_error() {
     let at = "iso/random/bytes/32";
     let (cell, read, provider) = record_json_reader(at).await;
-    assert_eq!(cell.exit_code(), -3, "{:?}", cell.last_error());
-    // The guest wrote what it was handed to its interface (as JSON: Value
-    // JSON v1 is JSON text), the tagged byte string.
-    let tagged = cell.interface().expect("the tagged answer");
+    assert_eq!(cell.exit_code(), 9, "{:?}", cell.last_error());
+    let diagnostic = cell.interface().expect("the codec diagnostic envelope");
     assert_eq!(
-        tagged.get(&path!("0")),
-        Some(&Value::from("structfs-value"))
+        diagnostic.get(&path!("codec/kind")),
+        Some(&Value::from("unsupported_value")),
+        "{diagnostic:?}"
     );
-    assert_eq!(tagged.get(&path!("2/0")), Some(&Value::from("bytes")));
     assert!(
         read.get(&path!("answer/found")).is_some(),
         "the surface's answer is transcribed: {read:?}"
@@ -2581,5 +2579,5 @@ async fn a_json_block_reading_random_bytes_gets_them_tagged() {
     // Replayed, the guest sees the same status (its interface write is
     // answered from the transcript, not applied).
     let replayed = run_json_reader(at, TranscriptMode::Replay(provider)).await;
-    assert_eq!(replayed.exit_code(), -3, "{:?}", replayed.last_error());
+    assert_eq!(replayed.exit_code(), 9, "{:?}", replayed.last_error());
 }

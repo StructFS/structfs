@@ -524,8 +524,10 @@ Numbers render by kind, as the StructFS Value distinguishes them:
   rendering (below). A plain line cannot hold one faithfully (a reader
   takes the array for an array), so an entry that holds a byte string
   anywhere is written as a tagged line instead (next paragraph), and
-  every reader decides per line which form it reads. Lines without bytes
-  stay plain.
+  every reader decides per line which form it reads: a line whose text
+  begins `["structfs-value"` (an array whose first element is that
+  string) is tagged, and any other line is plain — a plain line is an
+  object, so the two never collide. Lines without bytes stay plain.
 
 A float and an integer of equal value (`1.0`, `1`) are different
 answers and different payloads. A

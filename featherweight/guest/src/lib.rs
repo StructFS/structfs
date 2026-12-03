@@ -29,11 +29,10 @@ pub mod sdk {
         /// payload is that value in the declared serialization
         /// ([`super::RawRead::Encoded`]).
         pub const NOT_BYTES: i32 = 2;
-        /// A read found a value the declared serialization cannot carry (a
-        /// byte string or a non-finite float under plain JSON): the payload
-        /// is that value in Value JSON v1 (`read_typed` reports it as a
-        /// [`super::HostError`] whose [`super::HostError::tagged`] is that
-        /// text; [`super::RawRead::Tagged`] for `read_bytes`).
+        /// A `read_bytes` found a value the declared serialization cannot
+        /// carry (a byte string or a non-finite float inside it, under
+        /// plain JSON): the payload is that value in Value JSON v1
+        /// ([`super::RawRead::Tagged`]). A plain read never answers it.
         pub const TAGGED: i32 = 3;
         /// An operation required a path that does not exist.
         pub const NOT_FOUND: i32 = -1;
@@ -130,30 +129,37 @@ pub mod sdk {
     }
 
     /// Decode with an explicitly selected profile matching the guest manifest.
-    /// A value that profile cannot carry, which the host hands over in Value
-    /// JSON v1 (status [`status::TAGGED`]), is decoded from that.
     #[cfg(feature = "value-codecs")]
     pub fn read_value(
         path: &str,
         codec: &structfs_serde_store::ValueCodec,
     ) -> Result<Option<structfs_serde_store::Value>, ValueError> {
-        use structfs_serde_store::{Codec, Format, ValueJsonCodec};
-        match read_typed(path) {
-            Ok(found) => found
-                .map(|b| {
-                    codec
-                        .decode(&b.into(), &codec.profile().format())
-                        .map_err(ValueError::Codec)
-                })
-                .transpose(),
-            Err(error) => match error.tagged() {
-                Some(text) => ValueJsonCodec
-                    .decode(&text.as_bytes().to_vec().into(), &Format::VALUE_JSON)
-                    .map(Some)
-                    .map_err(ValueError::Codec),
-                None => Err(ValueError::Host(error)),
-            },
-        }
+        use structfs_serde_store::Codec;
+        read_typed(path)
+            .map_err(ValueError::Host)?
+            .map(|b| {
+                codec
+                    .decode(&b.into(), &codec.profile().format())
+                    .map_err(ValueError::Codec)
+            })
+            .transpose()
+    }
+
+    /// [`read_value`] through `read_bytes`: whatever the node holds, never
+    /// lost to a codec error — a byte string as `Value::Bytes`, another value
+    /// decoded with `codec`, and one `codec`'s format cannot carry decoded
+    /// from the Value JSON v1 the host hands it in (status
+    /// [`status::TAGGED`]). The read for a consuming path (a UDP `recv`, the
+    /// mailbox) whose answer may hold bytes under plain JSON.
+    #[cfg(feature = "value-codecs")]
+    pub fn read_bytes_value(
+        path: &str,
+        codec: &structfs_serde_store::ValueCodec,
+    ) -> Result<Option<structfs_serde_store::Value>, ValueError> {
+        read_bytes(path)
+            .map_err(ValueError::Host)?
+            .map(|raw| raw.decode(codec))
+            .transpose()
     }
 
     /// Encode with the declared profile before invoking the host import.
@@ -216,14 +222,6 @@ pub mod sdk {
                 message,
                 codec: None,
             }
-        }
-
-        /// For a read answered [`status::TAGGED`] — a value the declared
-        /// serialization cannot carry — that value as Value JSON v1 text
-        /// (the read happened; this is its answer, not a failure). `None`
-        /// for every other status.
-        pub fn tagged(&self) -> Option<&str> {
-            (self.status == status::TAGGED).then_some(self.message.as_str())
         }
     }
     impl std::fmt::Display for HostError {
@@ -361,9 +359,15 @@ pub mod sdk {
         HostError::from_diagnostic(status, diagnostic)
     }
 
-    /// StructFS read: `Ok(Some(bytes))`, `Ok(None)` when absent, or the
-    /// host's typed error (status category plus diagnostic) on failure.
-    /// Use `.map_err(|e| e.message)` where only the text matters.
+    /// StructFS read: status 0 is `Ok(Some(bytes))` (in the declared
+    /// serialization), status 1 `Ok(None)` (absent), and any other status
+    /// the host's typed error (status category plus diagnostic) — a
+    /// negative one a failure, an unknown non-negative one too (spec 11's
+    /// `read` answers only 0, 1 and negatives; status 2 and 3 are
+    /// `read_bytes`'s). A value the declared serialization cannot carry is a
+    /// codec error (-9), and on a consuming path it is lost: read such paths
+    /// with [`read_bytes`]. Use `.map_err(|e| e.message)` where only the
+    /// text matters.
     pub fn read_typed(path: &str) -> Result<Option<Vec<u8>>, HostError> {
         let mut ret = Ret { ptr: 0, len: 0 };
         let status = unsafe { read(path.as_ptr(), path.len() as i32, &mut ret) };
@@ -416,6 +420,26 @@ pub mod sdk {
                 RawRead::Encoded(_) | RawRead::Tagged(_) => None,
             }
         }
+
+        /// The Value it holds: a byte string as `Value::Bytes`, an encoded
+        /// value decoded with `codec` (the block's declared profile), a
+        /// tagged one decoded from Value JSON v1.
+        #[cfg(feature = "value-codecs")]
+        pub fn decode(
+            self,
+            codec: &structfs_serde_store::ValueCodec,
+        ) -> Result<structfs_serde_store::Value, ValueError> {
+            use structfs_serde_store::{Codec, Format, Value, ValueJsonCodec};
+            match self {
+                RawRead::Bytes(bytes) => Ok(Value::Bytes(bytes)),
+                RawRead::Encoded(encoded) => codec
+                    .decode(&encoded.into(), &codec.profile().format())
+                    .map_err(ValueError::Codec),
+                RawRead::Tagged(tagged) => ValueJsonCodec
+                    .decode(&tagged.into(), &Format::VALUE_JSON)
+                    .map_err(ValueError::Codec),
+            }
+        }
     }
 
     /// StructFS read of a byte string, with no codec (the `read_bytes`
@@ -427,12 +451,23 @@ pub mod sdk {
     pub fn read_bytes(path: &str) -> Result<Option<RawRead>, HostError> {
         let mut ret = Ret { ptr: 0, len: 0 };
         let status = unsafe { raw_read(path.as_ptr(), path.len() as i32, &mut ret) };
+        if status == status::ABSENT {
+            return Ok(None);
+        }
+        match raw_kind(status) {
+            Some(kind) => Ok(Some(kind(take(ret)))),
+            None => Err(refused(status, ret)),
+        }
+    }
+
+    /// What a `read_bytes` status that delivers a value makes of its
+    /// payload; `None` for absent and the refusals.
+    pub(crate) fn raw_kind(status: i32) -> Option<fn(Vec<u8>) -> RawRead> {
         match status {
-            status::OK => Ok(Some(RawRead::Bytes(take(ret)))),
-            status::NOT_BYTES => Ok(Some(RawRead::Encoded(take(ret)))),
-            status::TAGGED => Ok(Some(RawRead::Tagged(take(ret)))),
-            status::ABSENT => Ok(None),
-            _ => Err(refused(status, ret)),
+            status::OK => Some(RawRead::Bytes),
+            status::NOT_BYTES => Some(RawRead::Encoded),
+            status::TAGGED => Some(RawRead::Tagged),
+            _ => None,
         }
     }
 
@@ -709,14 +744,45 @@ mod codec_diagnostic_tests {
         assert_eq!((OK, ABSENT, NOT_BYTES, TAGGED), (0, 1, 2, 3));
     }
 
-    /// A read answered `TAGGED` carries its value's Value JSON v1 text.
+    /// A `read_bytes` answered 2 or 3 is the node's value, not a failure:
+    /// the SDK hands it over as `Encoded` or `Tagged`, and `decode` turns
+    /// each (and a byte string) into the Value the store holds.
     #[test]
-    fn a_tagged_answer_is_the_value_not_a_failure() {
-        use super::sdk::status::TAGGED;
-        let text = r#"["structfs-value",1,["bytes","AP8="]]"#;
-        let answer = HostError::from_diagnostic(TAGGED, text.into());
-        assert_eq!(answer.tagged(), Some(text));
-        assert_eq!(HostError::from_diagnostic(-9, text.into()).tagged(), None);
+    fn read_bytes_answers_map_to_raw_reads() {
+        use super::sdk::{raw_kind, status, RawRead};
+        let tagged = br#"["structfs-value",1,["map",[["bytes",["bytes","AP8="]]]]]"#;
+        let answers = [
+            (status::OK, RawRead::Bytes(vec![0, 255])),
+            (status::NOT_BYTES, RawRead::Encoded(b"30".to_vec())),
+            (status::TAGGED, RawRead::Tagged(tagged.to_vec())),
+        ];
+        for (code, expected) in answers {
+            let payload = match &expected {
+                RawRead::Bytes(b) | RawRead::Encoded(b) | RawRead::Tagged(b) => b.clone(),
+            };
+            assert_eq!(raw_kind(code).map(|kind| kind(payload)), Some(expected));
+        }
+        for code in [status::ABSENT, status::OTHER, status::NOT_FOUND, 4] {
+            assert!(raw_kind(code).is_none(), "{code}");
+        }
+        #[cfg(feature = "value-codecs")]
+        {
+            use structfs_serde_store::{CodecProfile, Value, ValueCodec};
+            let codec = ValueCodec::new(CodecProfile::Json);
+            let datagram = RawRead::Tagged(tagged.to_vec()).decode(&codec).unwrap();
+            assert_eq!(
+                datagram,
+                Value::Map([("bytes".to_string(), Value::Bytes(vec![0, 255]))].into())
+            );
+            assert_eq!(
+                RawRead::Encoded(b"30".to_vec()).decode(&codec).unwrap(),
+                Value::Integer(30)
+            );
+            assert_eq!(
+                RawRead::Bytes(vec![7]).decode(&codec).unwrap(),
+                Value::Bytes(vec![7])
+            );
+        }
     }
 
     /// The names are the runtime's error labels (`ErrorKind::label`).

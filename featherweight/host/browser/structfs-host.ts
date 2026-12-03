@@ -16,7 +16,7 @@ export const status = {
   /// A `read_bytes` found a value that is not a byte string: the payload is
   /// that value in the declared serialization (spec 11, *Byte payloads*).
   NOT_BYTES: 2,
-  /// A read found a value the declared serialization cannot carry: the
+  /// A `read_bytes` found a value the declared serialization cannot carry: the
   /// payload is that value in Value JSON v1 (spec 11, *Values the
   /// serialization cannot carry*).
   TAGGED: 3,
@@ -591,17 +591,18 @@ export async function instantiate(
   // store bridge exists: plain JSON, or the tagged Value JSON profile
   // (which carries byte strings, so a networked guest can read `rx`).
   let tagged = false;
-  /// `value` in the declared serialization, status `ok` — or, when that
-  /// serialization cannot carry it (plain JSON and a byte string or a
-  /// non-finite float: `unsupported_value`), in Value JSON v1 with status
-  /// TAGGED, so the one read's answer is never dropped for a codec error
-  /// (spec 11, *Values the serialization cannot carry*).
-  const answer = (value: StoreValue, ok: Status): [Uint8Array, Status] => {
+  /// `value` in the declared serialization, status `ok`. For `read_bytes`
+  /// (`fallback`), a value that serialization cannot carry (plain JSON and
+  /// a byte string or a non-finite float: `unsupported_value`) crosses in
+  /// Value JSON v1 with status TAGGED, so the one read's answer is never
+  /// dropped for a codec error (spec 11, *Values the serialization cannot
+  /// carry*); a plain `read` keeps v1's answer, the codec error.
+  const answer = (value: StoreValue, ok: Status, fallback: boolean): [Uint8Array, Status] => {
     if (tagged) return [encodeValueJsonBytes(value), ok];
     try {
       return [encoder.encode(wireText(value)), ok];
     } catch (error) {
-      if (error instanceof StoreError && error.detail.codec?.kind === "unsupported_value") {
+      if (fallback && error instanceof StoreError && error.detail.codec?.kind === "unsupported_value") {
         return [encodeValueJsonBytes(value), status.TAGGED];
       }
       throw error;
@@ -627,7 +628,7 @@ export async function instantiate(
       if (bytes && value instanceof Uint8Array) {
         return deliver(retPtr, value) ? status.OK : status.PERMISSION_DENIED;
       }
-      const [encoded, code] = answer(value, bytes ? status.NOT_BYTES : status.OK);
+      const [encoded, code] = answer(value, bytes ? status.NOT_BYTES : status.OK, bytes);
       return deliver(retPtr, encoded) ? code : status.PERMISSION_DENIED;
     } catch (error) {
       return fail(retPtr, error);

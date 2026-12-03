@@ -121,15 +121,15 @@ What the payload is depends on the status:
 | `0` (manifest) | the manifest JSON bytes, placed by the guest |
 | `1` (absent) | none — ret is zeroed |
 | `2` (read_bytes: not bytes) | the value, in the block's declared serialization |
-| `3` (read, read_bytes: not carried) | the value, in Value JSON v1 |
+| `3` (read_bytes: not carried) | the value, in Value JSON v1 |
 | `< 0` (error) | a UTF-8 diagnostic message |
 
 ## Status codes
 
-`0` success, `1` absent (reads only), `2` not a byte string (`read_bytes`
-only; a success, see *Byte payloads*), `3` a value the declared
-serialization cannot carry, in Value JSON v1 (reads only; a success, see
-*Values the serialization cannot carry*). Errors are negative, carrying the
+`0` success, `1` absent (reads only), `2` not a byte string and `3` a
+value the declared serialization cannot carry, in Value JSON v1
+(`read_bytes` only; successes, see *Byte payloads*). `read` answers only
+`0`, `1` and negatives, as it always has. Errors are negative, carrying the
 protocol error taxonomy (spec 06) — the typed contract survives this
 binding natively:
 
@@ -149,8 +149,9 @@ binding natively:
 Guests must treat any negative status they do not recognize as an error;
 `-10` was added after `-1`…`-9`, and a guest written against the shorter
 table sees it as an unknown error with a readable diagnostic. A guest
-written before status `3` sees it as an unknown status whose "diagnostic"
-is the value's Value JSON v1 text: UTF-8, so nothing of it is lost.
+must also treat a non-negative status an import does not define as an
+error (the sketch below does): only modules that import `read_bytes` see
+`2` and `3`.
 
 A host traps the call in progress — never answers it — when the guest
 breaks the contract: a path, data or ret range outside its memory, a
@@ -196,8 +197,8 @@ whatever the declared serialization:
   - absent: status `1`, ret zeroed, as `read`;
   - any other value: status **`2`**, the value **in the declared
     serialization**, exactly what `read` would have answered — or, when
-    that serialization cannot carry it, status `3` in Value JSON v1, as
-    `read` (below);
+    that serialization cannot carry it, status **`3`** in Value JSON v1
+    (below), where `read` fails;
   - an error: the error's status and diagnostic, as `read`.
 
 Status `2` is not an error, and the guest need not read again: a read
@@ -208,42 +209,52 @@ one decodes the payload as an ordinary answer.
 
 UDP payloads are not byte strings at the path a Block reads: `recv`
 answers `{from, bytes}` and `send` takes `{to, bytes}` (spec 15), maps
-holding one. `read_bytes(recv)` therefore answers status `3`
-(below) under plain JSON, with the datagram whole; `write_bytes(send)`
-writes a bare byte string where a map is wanted, and is refused. A
-plain-JSON Block sends with `write` and a string `bytes` (its UTF-8); a
-datagram that is not UTF-8 needs a declared format with bytes.
+holding one. `read_bytes(recv)` therefore answers status `3` (below)
+under plain JSON, with the datagram whole; `write_bytes(send)` writes a
+bare byte string where a map is wanted, and is refused. A plain-JSON
+Block sends with `write` and a string `bytes` (its UTF-8); a datagram
+that is not UTF-8 needs a declared format with bytes.
 
 ### Values the serialization cannot carry
 
 A read's answer may be a value its Block's declared serialization has no
 form for: a byte string or a non-finite float under plain JSON, a UDP
-datagram (a map holding a byte string), a mailbox event carrying bytes.
-Refusing it with a codec error would lose it on a consuming path — the
-datagram is gone once `recv` answered. So `read` and `read_bytes` answer
-such a value with status **`3`**, the payload **that value in Value JSON
-v1** (`application/vnd.structfs.value+json;version=1`, the tagged profile
-every reference host speaks; it carries every Value). The host decides by
-the encoder's own refusal (`unsupported_value` on encode); any other codec
-failure stays an error. A Block declaring Value JSON never sees status
-`3`.
+datagram (a map holding a byte string), a mailbox event carrying bytes —
+and, natively, whatever a CBOR or FlexBuffers encoder refuses (a
+FlexBuffers map key holding NUL; the browser host speaks neither).
 
-Status `3` is a success. A guest with no Value JSON decoder treats it as a
-protocol error of its own, its payload (UTF-8 text) readable as a
-diagnostic; a guest written before status `3` sees an unknown status
-whose "diagnostic" is that text, so nothing is lost either way. The Rust
-SDK's `read_value` decodes it transparently; `read_typed` reports it as a
-`HostError` whose `tagged()` is the text, and `read_bytes` as
-`RawRead::Tagged`.
+- **A plain `read`** of such a value fails with the encoder's codec error,
+  status `-9` (`unsupported_value`), as it always has. The read happened:
+  **on a consuming path the value is lost** — the datagram is gone once
+  `recv` answered, the event once the mailbox did.
+- **`read_bytes`** answers it with status **`3`**, the payload **that value
+  in Value JSON v1** (`application/vnd.structfs.value+json;version=1`, the
+  tagged profile every reference host speaks; it carries every Value). The
+  host decides by the encoder's own refusal (`unsupported_value` on
+  encode); any other codec failure stays an error. A Block declaring Value
+  JSON never sees status `3`.
 
-Why Value JSON and a status rather than the alternatives: refusing (a
-negative status) loses a consumed value; answering in the declared
-serialization with the bytes rewritten (as arrays, or base64 strings)
-would hand a plain-JSON guest a different value than the store answered,
-silently; and a per-Block fallback format would be one more manifest
-field for every host to honour. Value JSON is already the reference
-hosts' lossless form (transcripts, `fw --record`), so the fallback needs
-no new codec on either host.
+So a Block that reads a consuming path whose answer may hold bytes its
+serialization cannot carry — UDP `recv`, the mailbox
+(`iso/server/requests`) under plain JSON — reads it with `read_bytes`.
+Status `3` is a success. A guest with no Value JSON decoder treats it as
+a protocol error of its own, its payload (UTF-8 text) readable as a
+diagnostic. The Rust SDK's `read_bytes` answers it as `RawRead::Tagged`,
+and `read_bytes_value` decodes any `read_bytes` answer to a Value.
+
+Why only `read_bytes`: `read` is a v1 import, and rule 5 promises a
+module that does not import a new function runs as before — a guest
+modelled on the sketch below, which takes any non-negative status for
+data, would read a status-`3` payload as its own plain JSON, and Value
+JSON is valid JSON, so it would decode it without error into a value the
+store never held. Only modules that import `read_bytes` know the new
+statuses. Why Value JSON and a status rather than the alternatives:
+answering in the declared serialization with the bytes rewritten (as
+arrays, or base64 strings) would hand a plain-JSON guest a different
+value than the store answered, silently; and a per-Block fallback format
+would be one more manifest field for every host to honour. Value JSON is
+already the reference hosts' lossless form (transcripts, `fw --record`),
+so the fallback needs no new codec on either host.
 
 The choice is the guest's, per operation: it calls `read_bytes` exactly
 where it wants bytes (`rx/{max}`, `random/bytes/{n}`) and `write_bytes`
@@ -266,7 +277,7 @@ How the rest of the system sees them:
   of a `read_bytes` and a `read` of the same answer are the same entry,
   and a `write_bytes` records its byte string. A replay serves the
   recorded Value, and the binding answers it as it answered live — bytes,
-  status `2` or status `3`. The plain interchange line renders a byte
+  status `2`, status `3`, or `read`'s codec error. The plain interchange line renders a byte
   string as an array of numbers, which a replay would read back as an
   array; so every line that holds a byte string is written as a tagged
   Value JSON line instead, in any line format (spec 12, *The Interop
@@ -285,16 +296,18 @@ How the rest of the system sees them:
   outside it.
 - **The server protocol** (spec 07): a Block serving Requests reads them
   from `iso/server/requests` and answers with response envelopes, which
-  are maps; neither is a byte string, so `read_bytes` and `write_bytes`
-  do not apply there. A Request whose `data` is a byte string reaches a
-  plain-JSON server whole, as status `3`; answering one with bytes still
-  needs a declared format with bytes. *Follow-up:* a byte-payload form of
+  are maps; `write_bytes` does not apply there. A Request whose `data` is
+  a byte string reaches a plain-JSON server whole through
+  `read_bytes(iso/server/requests)`, as status `3` (a plain `read` fails
+  `-9` and the Request is lost); answering one with bytes still needs a
+  declared format with bytes. *Follow-up:* a byte-payload form of
   the response envelope, should a server need one.
 
 Both reference hosts implement them identically (the native runtime's
 `core_wasm`, the browser host's `structfs-host.ts`); the bytes probe
-(`bytes-probe.wat`) and the UDP probe (`udp-probe.wat`, status `3` on
-the in-memory network), in both hosts' test fixtures, run the same
+(`bytes-probe.wat`) and the UDP probe (`udp-probe.wat`: on the in-memory
+network a plain `read` of `recv` fails `-9`, a `read_bytes` answers `3`),
+in both hosts' test fixtures, run the same
 guests under both and record byte-identical transcripts, which each
 replays; `contract-probe.wat` holds both hosts to the same traps.
 The other bindings are adapters (spec 10) and do not expose these
@@ -427,7 +440,9 @@ export function read(path: string): Uint8Array | null {
   const status = structfs_read(changetype<usize>(p), p.byteLength, ret);
   const bytes = status == 1 ? null : takeRet(ret); // absent: ret stays zeroed
   heap.free(ret);
-  if (status < 0) {
+  // Any status but 0 and 1 is an error — a negative one, and a
+  // non-negative one `read` does not define.
+  if (status != 0 && status != 1) {
     const b = bytes!;
     throw new Error(String.UTF8.decodeUnsafe(b.dataStart, b.length));
   }
@@ -448,7 +463,8 @@ reference SDK, which wraps all four imports (`read`, `write`,
 The Rust SDK, `featherweight-guest`, wraps all four imports: `sdk::read_typed`
 and `sdk::write_typed` (bytes in the declared serialization), and
 `sdk::read_bytes` (a `RawRead`: the bytes, status 2's encoded value, or
-status 3's tagged one) and `sdk::write_bytes`. With its default features off it depends on nothing — no
+status 3's tagged one; `read_bytes_value`, with `value-codecs`, decodes
+any of them to a Value) and `sdk::write_bytes`. With its default features off it depends on nothing — no
 serde — so a guest that moves bytes with the raw operations and spells its
 few structured writes as static JSON text carries no codec; its default
 `codec-diagnostics` feature parses the codec envelope below.
@@ -465,8 +481,8 @@ JSON media type, CBOR and FlexBuffers according to the
 [Value v1 codec contracts](../../docs/specs/structfs-value-v1.md).
 Do not infer support for another MIME type from the general protocol. ABI status
 1 remains absence; status 0 with encoded Null remains present (status 2 is
-`read_bytes`'s alone; status 3 answers a value the declared format cannot
-carry, in Value JSON v1). Negative status
+`read_bytes`'s alone, and so is status 3, a value the declared format
+cannot carry, in Value JSON v1). Negative status
 codes preserve categories; optional UTF-8 codec envelopes preserve structured
 native codec diagnostics as described below. Typed profile faults can use successful Value reply
 envelopes to retain additional structure.

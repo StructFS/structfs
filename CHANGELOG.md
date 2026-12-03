@@ -664,28 +664,30 @@ marks changes that need caller edits or change observable behaviour.
   UDP payloads are maps (`{from, bytes}`), not byte strings: see status 3.
 - **Status 3: a value the declared serialization cannot carry** (spec 11,
   *Values the serialization cannot carry*; `protocol::status::TAGGED`).
-  A `read` or `read_bytes` whose answer the block's format has no form for
-  (plain JSON and a byte string or non-finite float, a UDP datagram, an
-  event carrying bytes) answers it in Value JSON v1 with status 3 instead
-  of failing `-9`, so a consuming read (`recv`, `rx`, the mailbox) never
-  drops its value for a codec error. On both hosts; the cross-host UDP
-  probe (`udp-probe.wat`) receives datagrams this way as a plain-JSON
-  block and records byte-identical transcripts on both.
+  A `read_bytes` whose answer the block's format has no form for (plain
+  JSON and a byte string or non-finite float inside a value, a UDP
+  datagram, a mailbox event carrying bytes; natively also a CBOR or
+  FlexBuffers refusal) answers it in Value JSON v1 with status 3, so a
+  consuming read (`recv`, the mailbox) never drops its value for a codec
+  error. A plain `read` is unchanged: it still fails `-9`, and on a
+  consuming path the value is lost — read such paths with `read_bytes`.
+  On both hosts; the cross-host UDP probe (`udp-probe.wat`) shows both as
+  a plain-JSON block and records byte-identical transcripts on both.
 - **Transcripts: a line holding a byte string is tagged in the interchange
   form** (spec 12). The browser host's default `spec12` lines rendered
   byte strings as arrays, which replayed as arrays (a `read_bytes` replay
   answered status 2, silently); such lines are now written as tagged
-  Value JSON lines, the rest stay plain.
-  `featherweight_runtime::transcript::interchange_line` and `parse_line`
-  are the native form of the rule.
+  Value JSON lines (detected by their `["structfs-value"` prefix), the
+  rest stay plain.
 - browser host: the binding now traps where the native one does — a
   transfer over 64 MiB, a `block_alloc` buffer or ret record outside
   memory — and checks a write's path before its data range
   (`contract-probe.wat` runs the same cases on both hosts).
 - featherweight-guest: `sdk::read_bytes` (a `RawRead`: `Bytes`, `Encoded`
-  for status 2, `Tagged` for status 3) and `sdk::write_bytes`,
-  `sdk::status::NOT_BYTES` and `TAGGED`, `HostError::tagged()`, and
-  `read_value` decoding a status-3 answer; and the `bytes_echo` example,
+  for status 2, `Tagged` for status 3; `RawRead::decode` and, with
+  `value-codecs`, `sdk::read_bytes_value` turn any of them into a Value)
+  and `sdk::write_bytes`, `sdk::status::NOT_BYTES` and `TAGGED`; and the
+  `bytes_echo` example,
   a lean guest echoing the console byte for byte. With default features
   off the SDK depends on nothing: the `bytes_echo` release build for
   wasm32 is 30,855 bytes, against 127,297 with the default
@@ -693,7 +695,8 @@ marks changes that need caller edits or change observable behaviour.
   `scripts/check-featherweight-release.sh` builds the lean SDK and the
   example and fails if the lean SDK has any dependency for wasm32 (or if
   listing them fails). The AssemblyScript SDK gains `readBytes` and
-  `writeBytes`.
+  `writeBytes`, and every refusal it throws is a `HostError` carrying its
+  status.
 
 ### Changed
 
@@ -705,11 +708,6 @@ marks changes that need caller edits or change observable behaviour.
   `HostError::codec` is `None` and `message` is the envelope's text.
   `sdk::status::name(2)` is `not_bytes` and `name(3)` is `tagged` (both
   were `unknown`).
-- featherweight-runtime, browser host: **Breaking** a plain-JSON block's
-  `read` of a value plain JSON cannot carry (`iso/random/bytes/{n}`, a
-  console or TCP `rx`, a UDP `recv`) answers status 3 with the value in
-  Value JSON v1, where it was a `-9` codec error (`unsupported_value`)
-  that dropped the value.
 
 - featherweight-runtime: **Breaking** a split for a seek or an `until`
   checks only that the operations stamped below its point preceded it
