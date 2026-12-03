@@ -106,6 +106,25 @@ test("a sink that throws fails the instance, naming the sink; the guest and the 
   assert.equal(new Set(reads).size, reads.length, `an operation recorded twice: ${reads.join(", ")}`);
 });
 
+test("a sink that fails on its first line (the compat record, before the instance exists) fails the run", async () => {
+  const { calls, handle, error } = await throwingSink(1);
+  assert.equal(calls, 1);
+  assert.deepEqual([handle["state"], handle["code"]], ["failed", 1]);
+  assert.ok(error instanceof Error && /transcript sink/.test(error.message), String(error));
+});
+
+test("a sink that fails only on the run's last line fails the run, as natively an unfinishable recording does", async () => {
+  // The same seeded run with a sink that never fails: how many lines it is given.
+  const clean = await throwingSink(Number.MAX_SAFE_INTEGER);
+  assert.deepEqual([clean.handle["state"], clean.handle["code"]], ["stopped", 0]);
+  const last = await throwingSink(clean.calls);
+  assert.equal(last.calls, clean.calls);
+  assert.deepEqual([last.handle["state"], last.handle["code"]], ["failed", 1]);
+  assert.ok(last.error instanceof Error && /transcript sink/.test(last.error.message), String(last.error));
+  // Its in-memory transcript is the clean run's: nothing it answered changed.
+  assert.deepEqual(last.lines, clean.lines);
+});
+
 test("a recording's sink that throws never throws into the store, nor from endSink", () => {
   const told: unknown[] = [];
   let calls = 0;

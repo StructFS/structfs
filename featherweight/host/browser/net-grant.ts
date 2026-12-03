@@ -608,11 +608,36 @@ export function endpointName(key: string): string {
   return name === "" ? "_" : name;
 }
 
+/// The transcript key an endpoint name spells (`endpointName`'s
+/// inverse), or `undefined` for a name it does not produce.
+function keyOfEndpoint(name: string): string | undefined {
+  const bytes: number[] = [];
+  for (let i = 0; i < name.length; i += 1) {
+    const c = name[i] as string;
+    if (/[a-z0-9]/.test(c)) bytes.push(c.charCodeAt(0));
+    else if (c === "_" && /^[0-9a-f]{2}$/.test(name.slice(i + 1, i + 3))) {
+      const byte = parseInt(name.slice(i + 1, i + 3), 16);
+      // A byte `endpointName` writes as itself is never escaped.
+      if (/[a-z0-9]/.test(String.fromCharCode(byte))) return undefined;
+      bytes.push(byte);
+      i += 2;
+    } else return undefined;
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * A management store's network (`ManagementOptions.network`) over the
  * page's `network`: each instance's Block is granted a view of its own
  * (`grant(key)`, nothing published by default), named for its transcript
- * key (`endpointName`), and dropped from the switch when it stops. The
+ * key (`endpointName`), and dropped from the switch when it stops. A
+ * later instance's links to Blocks of its own assembly reach its own
+ * instance's (`#n`) Blocks, as natively each instance is a scope of its
+ * own. The
  * page reaches a Block's published port with `network.connect(port)` (and
  * `whenListening`). Published host ports are the first instance's (spec
  * 16, *Restoring*): a later instance — a fork restored beside it, or
@@ -635,9 +660,25 @@ export function instanceNetwork(
     view: (key) => {
       const count = /#\d+$/.exec(key);
       if (count === null) return network.view(endpointName(key), grant(key), { claimAtBind: true });
-      const granted = { ...grant(key.slice(0, count.index)) };
+      const base = key.slice(0, count.index);
+      const granted = { ...grant(base) };
       delete granted.publish;
       delete granted.allow_unpublished;
+      // Its links reach its own instance's Blocks: a peer that is another
+      // Block of the same assembly (`endpointName` of a key there with no
+      // count) is that Block of this instance (`#n`), never the first
+      // instance's.
+      const slash = base.lastIndexOf("/");
+      const assembly = slash < 0 ? undefined : base.slice(0, slash + 1);
+      if (granted.links !== undefined && assembly !== undefined) {
+        granted.links = Object.fromEntries(
+          Object.entries(granted.links).map(([name, peer]) => {
+            const peerKey = keyOfEndpoint(peer);
+            const ours = peerKey !== undefined && peerKey.startsWith(assembly) && !peerKey.includes("#");
+            return [name, ours ? endpointName(`${peerKey}${count[0]}`) : peer];
+          }),
+        );
+      }
       return network.view(endpointName(key), granted, { claimAtBind: true });
     },
     drop: (key) => network.drop(endpointName(key)),

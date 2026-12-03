@@ -431,6 +431,31 @@ test("a later instance (#n) publishes nothing: its listens are its own, the host
   assert.throws(() => network.connect(8080));
 });
 
+test("a later instance's links reach its own instance's Blocks, never the first instance's", () => {
+  const network = new BrowserNetwork();
+  const asked: string[] = [];
+  const granted = instanceNetwork(network, (key) => {
+    asked.push(key);
+    // web links `db` to its assembly's db, and `ext` to a Block of another.
+    return key.endsWith("/web") ? { links: { db: endpointName("held/db"), ext: endpointName("other/svc") } } : {};
+  });
+  const db = granted.view("held/db");
+  granted.view("held/web");
+  const svc = granted.view("other/svc");
+  const db2 = granted.view("held/db#2");
+  const web2 = granted.view("held/web#2");
+  assert.deepEqual(asked, ["held/db", "held/web", "other/svc", "held/db", "held/web"]);
+  db.write("tcp/listen", map({ port: 5432 }));
+  db2.write("tcp/listen", map({ port: 5432 }));
+  svc.write("tcp/listen", map({ port: 7000 }));
+  web2.write("tcp/connect", map({ to: "db:5432" }));
+  assert.equal(db.read("tcp/listeners/0/accept"), undefined, "the fork reached the original's db");
+  assert.notEqual(db2.read("tcp/listeners/0/accept"), undefined, "the fork did not reach its own db");
+  // A link outside its assembly is kept as granted.
+  web2.write("tcp/connect", map({ to: "ext:7000" }));
+  assert.notEqual(svc.read("tcp/listeners/0/accept"), undefined);
+});
+
 test("page streams: cancel shuts receive only; close ends a pending read cleanly", async () => {
   const network = new BrowserNetwork();
   const web = network.view("web", { publish: [{ guest: 80, host: "127.0.0.1:8080" }] });

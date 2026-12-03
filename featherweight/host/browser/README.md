@@ -646,7 +646,11 @@ line once it is final, in order, as one tagged Value JSON document —
 recorded but a repeat line still growing, which goes once it ends or
 the recording does (an instance's finish, failure or release), so what a
 sink holds is always the recording's prefix in whole lines (a seek or a
-restore's `until` within it replays). `ManagementOptions.
+restore's `until` within it replays). A sink that throws never reaches
+the Block or the in-memory recording: it is given nothing more, and its
+instance fails with an error naming the sink (a run that would have
+finished fails when its last lines cannot be given, as natively a
+recording that cannot be finished fails its run). `ManagementOptions.
 transcripts` may answer a promise, so a restore's `replay` loads one back
 from storage (IndexedDB, a file).
 

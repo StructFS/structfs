@@ -644,6 +644,10 @@ export class Instance {
     checkReplayKey(manifest, built, spec);
     const made = new Instance(options, guest, built, spec, turns, netWatches, observations, stamp);
     instance = made;
+    // A sink that failed already (on the compat record, written before
+    // the instance existed) fails it at its first boundary.
+    const early = built.recording?.sinkError;
+    if (early !== undefined) made.sinkFailed(early);
     // A restore that fails here started nothing; its caller releases the
     // network view it made.
     if (restore !== undefined) made.restore(restore.plan, restore.archive);
@@ -1302,6 +1306,22 @@ export class Instance {
 
   private finish(code: number): void {
     if (this.state === "stopped" || this.state === "failed") return;
+    // The recording ends with the run: what the sink still lacks (a
+    // repeat line held open) goes now, and a sink that cannot take it
+    // fails the run — as natively a recording that cannot be finished
+    // fails it (`fw --record`), a transcript with a hole being worse than
+    // a failed run.
+    try {
+      this.built.recording?.endSink();
+    } catch {
+      // `endSink` never throws.
+    }
+    const sinkError = this.built.recording?.sinkError;
+    if (sinkError !== undefined) {
+      this.sinkFailed(sinkError);
+      this.fail(this.sinkFault);
+      return;
+    }
     this.status = "finished";
     this.state = "stopped";
     this.code = code;

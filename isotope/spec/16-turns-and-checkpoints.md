@@ -2127,14 +2127,22 @@ For each Block that has state, the runtime:
    a live instance therefore never competes with the original for
    published ports.
 
-   Published host ports are the first instance's of an assembly. A later
-   instance (a fork restored beside it, or another spawn, its keys
-   carrying `#n`) publishes nothing: its listeners, re-bound at restore or
-   opened later, listen on its own scope (`published: false`) whether or
-   not the first instance holds the port, and never contend for the host
-   ports nor read `lost` for them. A fork the host must reach is restored
-   where it is the first instance (natively `fw restore DIR ID -p …` in
-   its own process; in a browser, a `ManagementStore` of its own).
+**Networked forks and published ports.** A host that grants a network
+(spec 15) serves every instance of an assembly, a fork restored beside
+its original included, each instance on a scope of its own: its Blocks
+reach each other by name, never another instance's. Published ports
+(host listeners) are the **first** instance's alone; a later instance
+publishes nothing, so a running fork's listeners re-bind on its own
+scope and never contend for, or fail on, the host ports the original
+holds. This holds even after the original has ended and freed its
+ports, and for a definition spawned again on purpose (it, too, is a
+later instance), which publishes nothing rather than being refused.
+Outbound grants still apply to a later instance, so a running fork's
+outbound connections are new effects in the live world, as the
+original's were. A fork the host must reach is restored as the first
+instance of a host of its own (`fw restore DIR ID -p …`). The reference
+`fw` follows this rule (*Through `fw`*). The browser host follows it too
+(`instanceNetwork`).
 
 Blocks captured as `created` start as they would in a new instance.
 

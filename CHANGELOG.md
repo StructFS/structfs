@@ -141,7 +141,10 @@ marks changes that need caller edits or change observable behaviour.
   repeat line still growing goes once it ends or the run does, so a sink
   always holds the recording's prefix in whole lines. `ManagementOptions.transcripts`
   may answer a promise, so a restore's `replay` loads a transcript back
-  from storage.
+  from storage. A sink that throws (on any line, the first and the run's
+  last included) is given nothing more and fails its instance with an
+  error naming the sink; the operations it was recording are answered and
+  recorded as they happened.
 
 - browser host: less memory for checkpoints and forks (zaqaru prototype,
   problem 6: 2–2.8 GB for one instance, a checkpoint and a fork). A
@@ -161,7 +164,9 @@ marks changes that need caller edits or change observable behaviour.
   prototype, problem 6; spec 16, *Restoring*, the native rule). In
   `instanceNetwork`, a later instance (its key carrying `#n`: a fork
   beside its original, or another spawn) is granted what `grant` gives
-  its key without the count, less every publication and pass-through: its
+  its key without the count, less every publication and pass-through, its
+  links to Blocks of its own assembly rewritten to its own instance's
+  (`#n`) Blocks, so it never reaches another instance; its
   listeners listen on its own endpoint (`published: false`) and never
   contend for host ports, so a running fork no longer reads `lost` where
   its original holds the port. **Breaking:** a later instance publishes
