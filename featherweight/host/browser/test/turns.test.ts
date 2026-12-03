@@ -703,6 +703,11 @@ test("a time breakpoint is reached by a poll whose thread stalls past the deadli
   iso.write("iso/turn/wake", { deadline: { monotonic_ns: Number(start + 10n * MS) } });
   let now = Math.ceil(performance.now());
   let readings: number | undefined;
+  // The readings each poll took: the stall lands after the second, so the
+  // test means something only while a poll reads the clock exactly twice
+  // before it judges (asserted below, so a change to `poll` fails here
+  // rather than passing without a stall in the window).
+  const perPoll: number[] = [];
   const woke = standIn(
     () => {
       const reading = now;
@@ -715,6 +720,8 @@ test("a time breakpoint is reached by a poll whose thread stalls past the deadli
       for (let polls = 0; polls < 3; polls += 1) {
         readings = 0;
         const woken = wait.poll();
+        perPoll.push(readings);
+        readings = undefined;
         if (woken !== undefined) return woken;
       }
       return undefined;
@@ -722,6 +729,12 @@ test("a time breakpoint is reached by a poll whose thread stalls past the deadli
   );
   assert.equal(woke, HELD_AT_BREAK);
   assert.equal(sources.peekMonotonicNs(), start + 5n * MS);
+  // The first poll, before the breakpoint, read the clock twice (its
+  // input check, then its judgement) and found nothing due; the stall then
+  // came, and the second poll found the breakpoint. Any other count means
+  // the stall no longer falls where this test needs it.
+  assert.deepEqual(perPoll.slice(0, 1), [2], `readings per poll: ${perPoll}`);
+  assert.equal(perPoll.length, 2, `readings per poll: ${perPoll}`);
 });
 
 test("a Seeded idle woken by an input mid-span advances by the wall time waited", onManualClock(() => {

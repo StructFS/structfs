@@ -1921,6 +1921,11 @@ export class IsoStore implements HostStore {
     return {
       poll: (): unknown => {
         if (done) throw new StoreError(status.CONFLICT, "the idle wait has ended");
+        // An input ready at this poll wakes the Block before any time wake
+        // is judged, as natively an input ready when the wait is polled
+        // wins its biased select over a sleep that is also due: the clock
+        // then moves by the wall time waited (`finish`), and one past a
+        // `time` breakpoint holds the Block there, on both hosts alike.
         if (!ready && !timedOut && !inputReady()) {
           // A `time` breakpoint before the Block's own time wakes is the
           // instant reached when the wait has lasted the span to it, however
