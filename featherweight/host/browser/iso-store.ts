@@ -930,6 +930,14 @@ export class IsoStore implements HostStore {
   /// store's watch judged by the pinned descriptors (one no longer
   /// watchable is dropped). New ids count past every id the prefix
   /// minted. Under simulation none is re-armed, as natively.
+  /// Reserve timer and watch ids below these: ids a restore's replayed
+  /// prefix minted, before its arms are armed (a step before going live
+  /// numbers past them).
+  reserveIds(nextTimer: number, nextWatch: number): void {
+    this.nextTimer = Math.max(this.nextTimer, nextTimer);
+    this.nextWatch = Math.max(this.nextWatch, nextWatch);
+  }
+
   rearm(arms: RearmedArms): void {
     if (this.turns !== undefined && arms.wake !== undefined) {
       try {

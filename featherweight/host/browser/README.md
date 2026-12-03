@@ -752,12 +752,28 @@ const fork = await mgmt.write("instances", { from: { path: taken }, start: "held
   an idle return ends it); a `time` one is hit at the boundary a turn's
   clock reads pass it, or inside an idle stretch, a time wake of the
   runtime's own that only bounds the wait. A Block replaying (a restore
-  with `replay`) takes none until it hands off, which here it never does
-  (the replay ends the run). Checkpoints hold `units`, the stamp map,
-  `breakpoints` (`{set, next, hit?}`) and the owed rest as `remainder`, and
-  a fork takes them back under the same ids. A restore's `until` is not
-  served here; a fork restored held, given a breakpoint and released,
-  runs live to it instead.
+  with `replay`) takes none until it hands off at its `until`, where
+  those the replay passed are missed. Checkpoints hold `units`, the stamp
+  map, `breakpoints` (`{set, next, hit?}`) and the owed rest as
+  `remainder`, and a fork takes them back under the same ids.
+- **A restore's `until`** (spec 16, *Restoring*): `replay: {key:
+  {"transcript": name, "until": {"operations": n} | {"stamp": n} |
+  {"unit": u, "at": n}}}`, checked at the restore write as natively (a
+  checkpoint without a cursor cannot replay at all). The fork replays from
+  its checkpoint's cursor — while held too: replayed turns pass no gate —
+  and lands at the horizon, or at the first stopping point at the point,
+  splitting the recorded turn that crosses it (`time` inside an idle
+  stretch included); it stops counting as replaying before its landed
+  stamp is readable, so a capture there is taken at once. There seeded
+  sources are fast-forwarded past what it replayed (the checkpoint's
+  pending advance counted once), the prefix's wake set, timers, watches
+  and ids are its own, its network reconciles what the prefix opened, and
+  a checkpoint holds `cursor` for a chained `until` (none inside a split
+  turn or after a live turn). Held, it goes live at its release; running,
+  at once. Replayed management writes by handle are its own only on the
+  checkpoint's `instance`. `until-units-recorded.json` (by the native
+  ignored `regenerate_until_fixture`) pins the landing of an `until` in a
+  second unit on both hosts (`test/until.test.ts`).
 - **Failures**: a step whose turn traps fails the Block, as any turn that
   traps does: the instance reads `failed`, and holds and checkpoints are
   refused (`conflict`).
@@ -932,6 +948,7 @@ and the turn counter's binary and native recording by
 and the checkpoint guests and native export by
 `cargo test -p featherweight-runtime --test checkpoints_cross_host -- --ignored regenerate_checkpoint_fixtures`,
 and the units checkpoint by `... --ignored regenerate_units_checkpoint_fixture`
+and the `until` landing by `... --ignored regenerate_until_fixture`
 (run them before `record-fixture.ts`). Each writes
 both fixture directories, which must stay byte-identical
 (the native `the_cross_host_fixtures_are_mirrored` test checks). The error

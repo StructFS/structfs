@@ -33,8 +33,25 @@ marks changes that need caller edits or change observable behaviour.
   checked as natively. `turns-units-recorded.jsonl` replays here and is
   recorded here byte for byte; a checkpoint with breakpoints and a stamp
   map (`checkpoint-units-recorded.json`, by the native ignored
-  `regenerate_units_checkpoint_fixture`) crosses hosts both ways. Not
-  here: a restore's `until` (this host's restore never took one).
+  `regenerate_units_checkpoint_fixture`) crosses hosts both ways. A
+  restore's `replay` entry takes `{"transcript", "until"}` as natively:
+  `{"operations": n}`, `{"stamp": n}` or `{"unit": u, "at": n}` (`time`
+  under seeded sources), refused at the restore write as natively (no
+  cursor, before the cursor or stamp, past the end, an operation horizon
+  inside a recorded turn naming its nearest boundaries, an undeclared
+  unit). A held fork replays to it while held and lands there, no longer
+  counting as replaying once its stamp is readable; a running one goes
+  live there. The landing fast-forwards seeded sources past what was
+  replayed (a pending clock advance counted once), keeps the prefix's
+  wake set, timers, watches and ids, holds its cursor for a chained
+  `until` (none inside a split turn, none after a live turn), judges
+  replayed management writes by handle against the checkpoint's
+  `instance`, and lets breakpoints written meanwhile take effect (those
+  passed missed). A restore `until` in a second unit lands at the native
+  runtime's stamp map and image (`until-units-recorded.json`, by the
+  native ignored `regenerate_until_fixture`). Restoring with `replay`
+  now refuses a checkpoint holding no cursor (`conflict`), as natively,
+  where it replayed from operation 0.
 - featherweight-runtime, fw: the `time` unit (spec 16, *The `time`
   unit*), the Block's virtual `iso/time/monotonic` in nanoseconds, under
   `Seeded` and `Simulation`. `turn` reads `time` (peeked) there. A seek

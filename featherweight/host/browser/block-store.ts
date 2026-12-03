@@ -24,6 +24,7 @@ import {
   type RecordingOptions,
   type Replayed,
   type ReplayOptions,
+  type UnitPoint,
 } from "./transcript.ts";
 import type { Stamp } from "./stamp.ts";
 
@@ -103,6 +104,14 @@ export interface BlockStoreConfig {
   /// `at` (a declared unit, or `time` under seeded sources), then hand off
   /// (after holding there, with `pause`, until released). Not with `seek`.
   seekStamp?: SeekStamp;
+  /// With `replay` and `replayFrom`: a restore's `until` (spec 16,
+  /// *Restoring*) — replay to the operation horizon, or to the first
+  /// stopping point at a unit's point, and hand off there. Not with
+  /// `seek` or `seekStamp`.
+  until?: { operations: number } | UnitPoint;
+  /// With `until`: the clock ticks the checkpoint held pending, already in
+  /// the restored clock (counted once).
+  replayCredit?: bigint;
   /// Host stores wired into the namespace at their prefixes (spec 03; an
   /// instance's imports, instance.ts).
   mounts?: Mount[];
@@ -224,6 +233,9 @@ export interface BlockStore {
   /// The seeded sources, under determinism (a unit seek's landing
   /// fast-forwards them).
   sources?: SeededSources;
+  /// With a restore's `until`: the timers, watches, wake set and terminal
+  /// mode the replayed prefix leaves (seeded with the restored ones).
+  prefixArms?: PrefixArms;
 }
 
 /// Compose a block's boundary store.
@@ -332,6 +344,41 @@ export function createBlockStore(config: BlockStoreConfig): BlockStore {
       const unit: ReplayOptions["unit"] = "stamp" in point ? { at: point.stamp } : { unit: point.unit, at: point.at };
       if (point.pause !== undefined) unit.pause = point.pause;
       replayOptions.unit = unit;
+    }
+    const until = config.until;
+    if (until !== undefined) {
+      // A restore's `until` (spec 16, *Restoring*): replay on from the
+      // checkpoint's cursor to the horizon, then hand off; the instance
+      // decides when it goes live. The prefix's writes beneath a resumable
+      // mount, or that a mount judges its own sink writes as recorded, are
+      // no peer writes; the prefix's arms join the restored ones.
+      if (seek !== undefined || config.seekStamp !== undefined) throw new Error("a restore's until is not a seek");
+      replayOptions.live = namespace;
+      if ("operations" in until) replayOptions.until = until.operations;
+      else replayOptions.unit = until.unit === undefined ? { at: until.at } : { unit: until.unit, at: until.at };
+      if (config.replayCredit !== undefined) replayOptions.credit = config.replayCredit;
+      const arms = new PrefixArms();
+      built.prefixArms = arms;
+      const routed = (path: string): { mount: Mount; rest: string } | undefined => {
+        for (const mount of mounts) {
+          if (path === mount.prefix) return { mount, rest: "" };
+          if (path.startsWith(`${mount.prefix}/`)) return { mount, rest: path.slice(mount.prefix.length + 1) };
+        }
+        return undefined;
+      };
+      replayOptions.resumable = (path) => {
+        const at = routed(path);
+        return at !== undefined && (at.mount.resumable === true || at.mount.replaySink?.(at.rest) === true);
+      };
+      replayOptions.witness = (replayed: Replayed) => {
+        arms.observe(replayed);
+        const at = routed(replayed.path);
+        at?.mount.replayed?.(at.rest, replayed);
+      };
+      replayOptions.onHandoff = () => {
+        lens.mode = "live";
+        config.onLive?.();
+      };
     }
     if (seek !== undefined || config.seekStamp !== undefined) {
       // A seek: the network is resumable (spec 12, *Seek*). The prefix's

@@ -48,6 +48,9 @@ import {
 } from "./archive.ts";
 import { baseKey, blockPlan, type CaptureJob } from "./checkpoint.ts";
 import { breakpointValue } from "./breakpoint.ts";
+import { counterOf } from "./stamp.ts";
+import { checkReachable, fromJsonl, operationCount, turnAround, type UnitPoint } from "./transcript.ts";
+import { TIME_UNIT } from "./turns.ts";
 import type { ConsoleSide } from "./console.ts";
 import {
   Instance,
@@ -242,6 +245,11 @@ interface Compiled {
 interface Extra {
   restore?: InstanceOptions["restore"];
   replay?: string;
+  until?: InstanceOptions["until"];
+  /// The instance its checkpoint was taken from (`instance`): the
+  /// recording instance whose own writes, by handle, a replayed prefix
+  /// may hold as sinks (spec 16, *Sinks*).
+  recordedInstance?: number;
   held?: boolean;
   unaccepted?: Set<string>;
   accepted?: Set<string>;
@@ -285,6 +293,113 @@ function stepBudget(value: StoreValue): { budget: bigint; unit?: string } {
   if (unit === undefined) return { budget: n };
   if (typeof unit !== "string") throw malformed();
   return { budget: n, unit };
+}
+
+/// A restore's `replay` entry (spec 16, *Restoring*): a transcript's name,
+/// or `{"transcript": name, "until"?: …}`, `until` `{"operations": n}`,
+/// `{"stamp": n}` or `{"unit": u, "at": n}`. Any other shape is
+/// `invalid_argument`.
+function replayEntry(key: string, value: StoreValue): { name: string; until?: { operations: number } | UnitPoint } {
+  const malformed = (): StoreError =>
+    invalid(`replay.${key} names a transcript by a string, or is {"transcript": name, "until": …}`);
+  if (typeof value === "string") return { name: value };
+  if (!isMap(value) || Object.keys(value).some((k) => k !== "transcript" && k !== "until")) throw malformed();
+  const name = value["transcript"];
+  if (typeof name !== "string") throw malformed();
+  const until = value["until"];
+  if (until === undefined) return { name };
+  const shape = (): StoreError =>
+    invalid(`replay.${key}.until is {"operations": n}, {"stamp": n} or {"unit": u, "at": n}, n a non-negative integer`);
+  if (!isMap(until)) throw shape();
+  const keys = Object.keys(until);
+  if (keys.length === 2) {
+    const unit = until["unit"];
+    const at = unsignedOf(until["at"]);
+    if (typeof unit !== "string" || at === undefined) throw shape();
+    return { name, until: { unit, at } };
+  }
+  const n = keys.length === 1 ? unsignedOf(until[keys[0] as string]) : undefined;
+  if (n === undefined) throw shape();
+  if (keys[0] === "operations") {
+    if (n > BigInt(Number.MAX_SAFE_INTEGER)) throw shape();
+    return { name, until: { operations: Number(n) } };
+  }
+  if (keys[0] === "stamp") return { name, until: { at: n } };
+  throw shape();
+}
+
+/// Check a restore's replay of `key` against its checkpoint state and the
+/// transcript, before anything runs (the native `Replay::check`): a Block
+/// whose checkpoint holds no cursor cannot continue in replay; an `until`
+/// before the checkpoint's cursor or stamp, past the transcript's end, in
+/// `time` under live time, for a Block holding no stamp or no state, or
+/// an operation horizon inside a recorded turn, is `conflict`; a unit the
+/// Block does not declare is `invalid_argument`. A primary unit named is
+/// the stamp (`until` is normalized in place).
+function checkUntil(
+  key: string,
+  plan: ReturnType<typeof blockPlan>,
+  entry: Record<string, unknown>,
+  text: string,
+  until: { operations: number } | UnitPoint | undefined,
+  live: boolean,
+): void {
+  if (plan !== undefined && plan.cursor === undefined) {
+    throw conflict(
+      `replay.${key}: the checkpoint holds no transcript cursor for that block (its state is not a point of any transcript), so it cannot continue in replay`,
+    );
+  }
+  if (until === undefined) return;
+  const refused = (why: string): StoreError => conflict(`replay.${key}.until: ${why}`);
+  if (plan === undefined) {
+    throw refused("the checkpoint holds no state of that block, so it starts fresh and replays nothing");
+  }
+  const lines = fromJsonl(text);
+  if ("operations" in until) {
+    const n = until.operations;
+    const cursor = plan.cursor ?? 0;
+    if (n < cursor) throw refused(`operation ${n} is before the checkpoint's cursor, operation ${cursor}`);
+    const total = operationCount(lines);
+    if (n > total) throw refused(`operation ${n} is past the transcript's end: it holds only ${total} operations`);
+    // An operation horizon is a boundary: inside a recorded turn, the rest
+    // of the turn would run live, held or not.
+    const around = turnAround(lines, n);
+    if (around !== undefined) {
+      const after = around.after === undefined ? "none (the transcript ends inside the turn)" : `operation ${around.after}`;
+      throw refused(
+        `operation ${n} falls inside a recorded turn: the nearest turn boundaries are operation ${around.before} before it and ${after} after it (an \`until\` stamp lands inside a turn)`,
+      );
+    }
+    return;
+  }
+  const units = plan.units ?? (typeof entry["unit"] === "string" ? [entry["unit"]] : []);
+  let unit = until.unit;
+  if (unit === TIME_UNIT && live) throw refused("the time unit needs a virtual clock, and the checkpoint is live");
+  if (unit !== undefined && unit !== TIME_UNIT) {
+    if (unit === units[0]) unit = undefined;
+    else if (!units.includes(unit)) {
+      throw invalid(`replay.${key}.until: the block declares no unit '${unit}' (it declares ${units.join(", ")})`);
+    }
+  }
+  if (unit === undefined) delete until.unit;
+  else until.unit = unit;
+  const n = until.at;
+  const named = unit === undefined ? `stamp ${n}` : `${unit} ${n}`;
+  const clock = plan.iso["clock"];
+  const counter =
+    unit === TIME_UNIT
+      ? unsignedOf(isMap(clock) ? clock["monotonic_ns"] : undefined)
+      : plan.stamp === undefined
+        ? undefined
+        : counterOf(plan.stamp, unit, units[0]);
+  if (counter === undefined) throw refused("the checkpoint holds no stamp of that block (it exports no turn_stamp)");
+  if (n < counter) throw refused(`${named} is before the checkpoint's stamp, ${counter}`);
+  try {
+    checkReachable(lines, unit, n);
+  } catch (error) {
+    if (error instanceof StoreError && error.code === status.CONFLICT) throw refused(error.message);
+    throw error;
+  }
 }
 
 /// `{"resume": true}` (or Null: deleting the stop hold).
@@ -687,7 +802,17 @@ export class ManagementStore {
         if (name === this.options.manageImport) {
           // This store itself, as the instance's own Block sees it.
           const view = this.guestView(id);
-          return { prefix, store: view, sinkWrites: (rest) => view.sinkWrites(rest) };
+          const recorded = extra.recordedInstance;
+          // A replayed write by handle is the Block's own only on the
+          // recording instance's handle — never on whatever holds that id
+          // now; `instances/self` carries over (spec 16, *Sinks*).
+          const replaySink = (rest: string): boolean => {
+            const parts = rest.split("/");
+            if (parts[0] !== INSTANCES) return false;
+            if (parts[1] === SELF) return true;
+            return parts[1] === "outstanding" && recorded !== undefined && idOf(parts[2] ?? "") === recorded;
+          };
+          return { prefix, store: view, sinkWrites: (rest) => view.sinkWrites(rest), replaySink };
         }
         const store = imports[name];
         if (store === undefined) throw invalid(`the import '${name}' is not offered by this management store`);
@@ -720,6 +845,7 @@ export class ManagementStore {
     if (console !== undefined) options.console = console;
     if (extra.restore !== undefined) options.restore = extra.restore;
     if (extra.replay !== undefined) options.replay = extra.replay;
+    if (extra.until !== undefined) options.until = extra.until;
     if (extra.held !== undefined) options.held = extra.held;
     if (extra.unaccepted !== undefined) options.unaccepted = extra.unaccepted;
     if (extra.accepted !== undefined) options.accepted = extra.accepted;
@@ -825,23 +951,33 @@ export class ManagementStore {
         );
       }
       let replay: string | undefined;
+      let until: Extra["until"];
+      const plan = blockPlan(entryKey, entry);
       const named = request["replay"];
       if (named !== undefined) {
         if (!isMap(named)) throw invalid("replay maps block transcript keys to transcript names");
+        // Each entry's shape first: malformed whatever the store reads.
+        const entries = Object.entries(named).map(([key, value]) => {
+          const parsedEntry = replayEntry(key, value as StoreValue);
+          if (baseKey(key) !== base) throw invalid(`replay names '${key}', which the checkpoint does not hold`);
+          return { key, ...parsedEntry };
+        });
         const provider = this.options.transcripts;
         if (provider === undefined) {
           throw denied("this management store reads no transcripts (ManagementOptions.transcripts)");
         }
-        for (const [key, name] of Object.entries(named)) {
-          if (typeof name !== "string") throw invalid(`replay.${key} names a transcript by a string`);
-          if (baseKey(key) !== base) throw invalid(`replay names '${key}', which the checkpoint does not hold`);
+        for (const { key, name, until: point } of entries) {
           const text = provider(name);
           if (text === undefined) throw notFound(`transcripts/${name}`);
+          checkUntil(key, plan, entry, text, point, this.determinism.mode === "live");
           replay = text;
+          until = point;
         }
       }
-      const plan = blockPlan(entryKey, entry);
       const extra: Extra = {};
+      if (until !== undefined) extra.until = until;
+      const recorded = unsignedOf(value["instance"]);
+      if (recorded !== undefined) extra.recordedInstance = Number(recorded);
       if (plan !== undefined) {
         extra.restore = {
           plan,
@@ -990,7 +1126,7 @@ const TEMPLATES: Template[] = [
     writable: true,
     accepts:
       "an assembly definition, or {definition, grants}; or {from: <Reference to checkpoints/{id}>, start?: " +
-      "running|held, accept?: [mount], replay?: {key: transcript}} to restore a checkpoint as a fresh instance",
+      "running|held, accept?: [mount], replay?: {key: transcript | {transcript, until?}}} to restore a checkpoint as a fresh instance",
     returns: "instances/outstanding/{id}",
   },
   node("instances/outstanding", OBSERVATION, "The live instances"),

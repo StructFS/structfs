@@ -959,8 +959,28 @@ export class TurnDriver {
       throw new StoreError(status.CANCELLED, "block shutdown (immediate)", { kind: "cancelled" });
     }
     if (this.ended) return "end";
-    // A seek to a unit lands at the first boundary at which its unit's
-    // counter reaches its point (the primary's: equals it).
+    this.landIfReached();
+    if (this.ended) return "end";
+    if (this.replays()) {
+      const replay = replaying as ReplayingStore;
+      if (!replay.exhausted()) return "turn";
+      // A whole-run replay whose transcript ends at a boundary: the
+      // recorded run ended there.
+      if (!replay.handsOff()) return "end";
+      // A seek to a unit that ran out has not landed.
+      const target = replay.stampHorizon();
+      if (target !== undefined) throw unitRefused(target, this.counterIn(targetUnit(spec, target)) ?? 0n);
+    }
+    return this.liveGate();
+  }
+
+  /// A seek (or a restore's `until`) to a unit lands at the first boundary
+  /// at which its unit's counter reaches its point (the primary's: equals
+  /// it). Checked at every gate, and at once after a replayed turn: a
+  /// landing stops counting as a replay before the boundary it lands at
+  /// is readable (spec 16, *Holds*).
+  private landIfReached(): void {
+    const { spec, replaying } = this.options;
     const target = replaying?.stampHorizon();
     if (target !== undefined) {
       const unit = targetUnit(spec, target);
@@ -978,18 +998,12 @@ export class TurnDriver {
         now < target.at &&
         target.at <= now + (replaying as ReplayingStore).nextAdvanceNs();
       if (now >= target.at || inside) this.land(inside ? target.at : undefined);
-      if (this.ended) return "end";
     }
-    if (this.replays()) {
-      const replay = replaying as ReplayingStore;
-      if (!replay.exhausted()) return "turn";
-      // A whole-run replay whose transcript ends at a boundary: the
-      // recorded run ended there.
-      if (!replay.handsOff()) return "end";
-      // A seek to a unit that ran out has not landed.
-      const target = replay.stampHorizon();
-      if (target !== undefined) throw unitRefused(target, this.counterIn(targetUnit(spec, target)) ?? 0n);
-    }
+  }
+
+  /// The gate of a live Block: what it owes before its next turn.
+  private liveGate(): Gate {
+    const { replaying } = this.options;
     // Live (a seek's prefix ending at this boundary goes live here).
     if (replaying !== undefined && replaying.handsOff()) replaying.handOff();
     const state = this.state;
@@ -1197,6 +1211,10 @@ export class TurnDriver {
       default:
         throw new Error(`turn returned ${result}, not 0, 1, 2 or 3`);
     }
+    // A replay that ends at this boundary lands here, before the boundary
+    // is readable as the Block's: no reader sees the landed stamp while
+    // the Block still counts as replaying (spec 16, *Holds*).
+    if (replayedEnd && result !== FINISHED) this.landIfReached();
     return result;
   }
 }

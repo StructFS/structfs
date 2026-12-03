@@ -299,6 +299,82 @@ export function operations(
   })();
 }
 
+/// How many operations a transcript holds (every one a repeat line stands
+/// for).
+export function operationCount(lines: readonly TranscriptLine[]): number {
+  return segmentsOf(lines).segments.reduce((sum, segment) => sum + segment.count, 0);
+}
+
+/// Where operation horizon `n` falls (the native `turn_around`): undefined
+/// at a boundary of the Block's turns; inside a recorded turn (after its
+/// turn line, before its turned line), the nearest boundaries — the
+/// operation count before that turn line, and after its turned line
+/// (undefined when the transcript ends inside the turn).
+export function turnAround(lines: readonly TranscriptLine[], n: number): { before: number; after?: number } | undefined {
+  let ops = 0;
+  let open: number | undefined;
+  for (const { entry } of operations(lines)) {
+    const op = (entry as unknown as { op: string }).op;
+    if (ops >= n && open === undefined) return undefined;
+    if (op === "turn") open = ops;
+    ops += 1;
+    if (op === "turned") {
+      if (open !== undefined && n > open && n < ops) return { before: open, after: ops };
+      open = undefined;
+    }
+  }
+  if (open !== undefined && n > open) return { before: open };
+  return undefined;
+}
+
+/// Whether a seek or `until` to `at` in `unit` (undefined: the primary;
+/// `time`: the clock from 0) is reached by the transcript (the native
+/// `unit_horizon_in`'s refusals): a `conflict` naming where it got, when
+/// it is not; `invalid_argument` for a unit its compat record does not
+/// declare.
+export function checkReachable(lines: readonly TranscriptLine[], unit: string | undefined, at: bigint): void {
+  const conflict = (message: string): StoreError => new StoreError(status.CONFLICT, message, { kind: "conflict" });
+  const named = unit === undefined ? `stamp ${at}` : `${unit} ${at}`;
+  const units = transcriptUnits(lines);
+  if (unit === "time") {
+    // The clock at every operation, as a seek's fast-forward computes it;
+    // reached at a boundary, or inside an idle stretch.
+    let ticks = 0n;
+    let open = false;
+    let idle = false;
+    for (const { entry } of operations(lines)) {
+      const now = ticks * 1_000_000n;
+      if (!open && (now >= at || (idle && at <= now + (naturalOf(entry.advance_ns) ?? 0n)))) return;
+      ticks += preambleProfile([entry]).clockTicks;
+      const op = (entry as unknown as { op: string }).op;
+      if (op === "turn") [open, idle] = [true, false];
+      else if (op === "turned") [open, idle] = [false, integerOf((entry as unknown as { result: unknown }).result) === 1];
+    }
+    const now = ticks * 1_000_000n;
+    if (!open && now >= at) return;
+    throw conflict(`cannot seek to time ${at}: the transcript's clock reaches ${now} and no point at ${at}`);
+  }
+  if (unit !== undefined && units !== undefined && !units.includes(unit)) {
+    throw new StoreError(
+      status.INVALID_ARGUMENT,
+      `cannot seek to ${named}: the block declares no unit '${unit}' (its units: ${units.join(", ")})`,
+      { kind: "invalid_argument" },
+    );
+  }
+  if (at === 0n) return;
+  const primary = units?.[0];
+  let now = 0n;
+  for (const { entry } of operations(lines)) {
+    const stamp = stampOf(entry);
+    if (stamp === undefined) continue;
+    const counter = typeof stamp === "bigint" ? stamp : stamp[unit ?? primary ?? ""];
+    if (counter === undefined) continue;
+    if (counter >= at) return;
+    if ((entry as unknown as { op: string }).op === "turned") now = counter;
+  }
+  throw conflict(`cannot seek to ${named}: the transcript reaches ${now} and no boundary at ${at}`);
+}
+
 /// The recorders' run detection (spec 12, *Repeated Operations*; the
 /// native `RunEncoder`, decision for decision): for each operation as it is
 /// recorded, whether it is its own line, starts a repeat line, or joins the
@@ -833,6 +909,26 @@ export interface ReplayOptions {
   /// `from` operations are the checkpoint's state, passed over (their
   /// class records kept); the replay answers from the next one.
   from?: number;
+  /// With `from`: the virtual-clock ticks the checkpoint held pending
+  /// (`sources.advance_ns`), already in the restored clock, which the
+  /// first replayed line carries too (counted once).
+  credit?: bigint;
+}
+
+/// `segments` past their first `n` operations (a repeat line cut inside
+/// keeps its cycle, its count what is left).
+function dropOperations(segments: readonly Segment[], n: number): Segment[] {
+  const kept: Segment[] = [];
+  let left = n;
+  for (const segment of segments) {
+    if (left >= segment.count) {
+      left -= segment.count;
+      continue;
+    }
+    kept.push(left === 0 ? segment : { ...segment, count: segment.count - left });
+    left = 0;
+  }
+  return kept;
 }
 
 /// Answer every operation from the transcript. The inner store does
@@ -874,6 +970,10 @@ export class ReplayingStore implements HostStore {
   private readonly lines: readonly TranscriptLine[];
   private unit: (UnitPoint & { pause: boolean }) | undefined;
   private readonly resumable: (path: string) => boolean;
+  /// A restore's cursor: the operations passed over, the checkpoint's
+  /// state; and the clock ticks its checkpoint held pending.
+  private readonly from: number;
+  private readonly credit: bigint;
 
   constructor(entries: readonly TranscriptLine[], options: ReplayOptions = {}) {
     // Class records (`op: "class"`, spec 12) pin descriptors for wired
@@ -907,6 +1007,8 @@ export class ReplayingStore implements HostStore {
       );
     }
     for (const { before, pin } of pins) if (before < until) options.lens?.adopt(pin);
+    this.from = options.from ?? 0;
+    this.credit = options.credit ?? 0n;
     if (options.from !== undefined) this.passOver(options.from);
     this.live = options.live;
     this.witness = options.witness;
@@ -920,7 +1022,7 @@ export class ReplayingStore implements HostStore {
       // target is a resumable mount, shown the prefix and reconciled at
       // the handoff (spec 12, *Seek*; the network: net-resume.ts). A seek
       // to a unit finds its prefix online, so judges it at its landing.
-      const write = this.peerWrite(this.segments);
+      const write = this.peerWrite(dropOperations(this.segments, this.from));
       if (write !== undefined) {
         throw new StoreError(
           status.CONFLICT,
@@ -1208,7 +1310,29 @@ export class ReplayingStore implements HostStore {
   /// recording's clock records): where a seek's fast-forward would put the
   /// clock now (spec 16, *The `time` unit*).
   replayedTicks(): bigint {
-    return preambleProfile(this.lines, this.consumed).clockTicks;
+    return this.forwardSince().clockTicks;
+  }
+
+  /// What the operations replayed past `from` (a restore's cursor) drew
+  /// from the seeded sources: the fast-forward a landing makes. A
+  /// restore's clock already holds the advance its checkpoint held
+  /// pending (`credit` ticks), which the first replayed line carries too:
+  /// it counts once (spec 16, *Restoring*).
+  forwardSince(): PreambleProfile {
+    const to = preambleProfile(this.lines, this.consumed);
+    if (this.from === 0) return to;
+    const at = preambleProfile(this.lines, this.from);
+    const less = (a: bigint, b: bigint): bigint => (a > b ? a - b : 0n);
+    return {
+      entropyWords: less(to.entropyWords, at.entropyWords),
+      clockTicks: this.consumed > this.from ? less(less(to.clockTicks, at.clockTicks), this.credit) : 0n,
+    };
+  }
+
+  /// The operations consumed (from the transcript's start, a restore's
+  /// passed-over prefix included).
+  consumedOperations(): number {
+    return this.consumed;
   }
 
   /// The clock advance the next recorded operation line carries, in
@@ -1226,7 +1350,7 @@ export class ReplayingStore implements HostStore {
   land(): PreambleProfile {
     const consumed = this.consumed;
     const prefix = cutSegments(segmentsOf(this.lines).segments, consumed);
-    const write = this.peerWrite(prefix);
+    const write = this.peerWrite(dropOperations(prefix, this.from));
     if (write !== undefined) {
       throw new StoreError(
         status.CONFLICT,
@@ -1347,6 +1471,28 @@ export class PrefixArms {
   /// clear, undefined when the prefix wrote none — the wake set in force
   /// at the handoff.
   wake: unknown;
+  /// A restore's unread events (spec 16, *What a checkpoint holds*): first
+  /// in its mailbox, so the first events its replayed prefix reads.
+  unread: { event: Record<string, unknown>; entry: Record<string, unknown> }[] = [];
+
+  /// Begin from a restored Block's arms: its timers (by their remaining
+  /// spans), watches, unread events, next ids and terminal mode — what a
+  /// restore's replayed prefix then arms, cancels and reads changes.
+  seed(arms: {
+    watches: ReadonlyMap<number, { path: string; tag: unknown }>;
+    timers?: ReadonlyMap<number, { ms: bigint; tag: unknown }>;
+    nextWatch?: number;
+    nextTimer?: number;
+    unread: { event: Record<string, unknown>; entry: Record<string, unknown> }[];
+    ttyMode?: "raw" | "cooked";
+  }): void {
+    for (const [id, watch] of arms.watches) this.watches.set(id, watch);
+    for (const [id, timer] of arms.timers ?? []) this.timers.set(id, timer);
+    this.nextWatch = Math.max(this.nextWatch, arms.nextWatch ?? 0);
+    this.nextTimer = Math.max(this.nextTimer, arms.nextTimer ?? 0);
+    this.unread = [...arms.unread];
+    if (arms.ttyMode !== undefined) this.consoleMode = arms.ttyMode;
+  }
 
   observe(replayed: Replayed): void {
     if (replayed.op === "write") {
@@ -1408,6 +1554,12 @@ export class PrefixArms {
   private observeEvent(found: unknown): void {
     const event = found as Record<string, unknown> | null;
     if (event === null || typeof event !== "object") return;
+    // A restore's unread events come first: the first timer or watch
+    // events read are they.
+    if ((event["op"] === "timer" || event["op"] === "ready") && this.unread.length > 0) {
+      this.unread.shift();
+      return;
+    }
     const tag = canonicalText(event["tag"] ?? null);
     if (event["op"] === "timer") {
       let shortest: [number, bigint] | undefined;

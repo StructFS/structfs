@@ -16,8 +16,8 @@ Block per instance; `Simulation` is later (*What Changes From Today*).
 targets in any unit, breakpoints at `blocks/<b>/breakpoints`
 and the built-in `time` unit — are implemented in the reference runtime
 and `fw` (`--at BLOCK@UNIT=N`), and in the browser host (seeks by
-`seekStamp`; under its seeded sources for `time`), all but a restore's
-`until`, which the browser host does not take.
+`seekStamp`, and a restore's `until`; under its seeded sources for
+`time`).
 
 Spec 12 defines a checkpoint as "a memory image plus a transcript cursor,
 taken at a quiescent point", and says a time-travel debugger follows from
@@ -1991,8 +1991,7 @@ write instances {"from": {"path": "checkpoints/3"}, "start": "held"}
     observation posted before the landing is answered at the replayed
     boundary it reaches first, so a caller waits for `turn` to report
     the landing's stamp. A restore has no pausing landing of its own;
-    `start: "held"` is how a fork is held at `until`. The browser host
-    does not take `until` yet.
+    `start: "held"` is how a fork is held at `until`.
 - Restore always creates a **fresh** instance: a new instantiation, a new
   `/iso` surface, and a new namespace built from the checkpoint's
   `definition`. It must be fresh because memory only grows. Restoring an
@@ -2843,9 +2842,9 @@ breakpoints and `turn` fields, and lands the same seeks in any unit,
 points; a checkpoint with breakpoints and a stamp map crosses between
 the hosts both ways (`checkpoint-units-recorded.json`). It has no
 `Simulation`, so the parts of *Units and breakpoints under determinism*
-that need it do not apply there, and it takes no restore `until`: a fork
-restored held, given a breakpoint and released, runs live to the same
-point instead. A browser cannot cap a module's own memory, so
+that need it do not apply there. It takes a restore's `until` in every
+shape, landing at the same stamp map and image as the reference runtime
+(`until-units-recorded.json`). A browser cannot cap a module's own memory, so
 there an observation turn's `memory.grow` is pinned by running a
 checkpointable module rewritten: each `memory.grow` calls an appended
 function that answers -1 while an appended, exported global is set (the

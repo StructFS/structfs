@@ -82,7 +82,8 @@ import {
   type TurnGuest,
   type TurnSpec,
 } from "./turns.ts";
-import { stampValue, type Stamp } from "./stamp.ts";
+import { stampValue, u64Of, type Stamp } from "./stamp.ts";
+import type { UnitPoint } from "./transcript.ts";
 import { breakpointRequest, Breakpoints, counterAt, type Breakpoint, type Counters } from "./breakpoint.ts";
 import { moduleExports, PIN_GLOBAL, type ModuleShape } from "./wasm-module.ts";
 
@@ -176,6 +177,9 @@ export interface InstanceOptions {
   record?: boolean;
   /// A restore that continues in replay from the checkpoint's cursor.
   replay?: string;
+  /// With `replay`: where the replay ends and the Block hands off (spec
+  /// 16, *Restoring*, `until`): an operation horizon, or a point in a unit.
+  until?: { operations: number } | UnitPoint;
   /// The page's console (console.ts); none by default.
   console?: ConsoleSide;
   /// A restore: the Block's captured state, the replay key its checkpoint
@@ -476,6 +480,10 @@ export class Instance {
       // rest a trimmed turn owes runs as the next ordinary turn.
       trim: (targets, before) => this.trim(targets, before),
       rest: (now) => this.takeRest(now),
+      // A restore's `until` landed in a unit: seeded sources are
+      // fast-forwarded past what the replay drew, before the clock moves
+      // into an idle stretch.
+      landed: () => this.forward(),
     };
     const session = options.session;
     if (session !== undefined) drive.witness = (event) => session({ block: options.key, ...event });
@@ -535,6 +543,12 @@ export class Instance {
         prefix: network.prefix,
         store,
         resumable: true,
+        // A restore's replayed prefix is shown to the view, which
+        // reconciles what it opened when the fork goes live.
+        replayed: (rest, replayed) => {
+          if (replayed.op === "read") view.observeRead(rest, replayed.found as StoreValue | undefined);
+          else view.observeWrite(rest, replayed.data as StoreValue, replayed.written);
+        },
         watch: (id, rest, at) => {
           const abort = new AbortController();
           netWatches.set(id, abort);
@@ -580,6 +594,14 @@ export class Instance {
     if (options.replay !== undefined) {
       config.replay = options.replay;
       if (restore?.plan.cursor !== undefined) config.replayFrom = restore.plan.cursor;
+      if (options.until !== undefined) {
+        // A restore's `until` (spec 16, *Restoring*): the clock advance
+        // its checkpoint held pending is already in the restored clock.
+        config.until = options.until;
+        const sources = restore?.plan.iso["sources"] as Record<string, unknown> | null | undefined;
+        const pending = u64Of(sources?.["advance_ns"]) ?? 0n;
+        config.replayCredit = (pending + 999_999n) / 1_000_000n;
+      }
     } else if (options.record === true) config.record = true;
     if (options.console !== undefined) config.console = options.console;
     if (options.onStdio !== undefined) config.onStdio = options.onStdio;
@@ -835,11 +857,65 @@ export class Instance {
     // When it goes live: its mounts reconcile (spec 15: connections reset,
     // listeners re-bound at the ports it saw, or lost), then its unread
     // events, timers and watches are armed.
-    const reconciled = Object.keys(plan.providers).length > 0 ? network : undefined;
+    // Under `until`, what the replayed prefix arms, cancels and reads
+    // changes them: they are the prefix's when it hands off, and a mount
+    // it first used there reconciles too.
+    this.restoredCursor = plan.cursor;
+    const prefix = this.built.prefixArms;
+    prefix?.seed(arms);
+    const reconciled = Object.keys(plan.providers).length > 0 || prefix !== undefined ? network : undefined;
     this.pendingLive = () => {
       reconciled?.view.resume();
-      this.built.iso.goLive(arms);
+      if (prefix === undefined) {
+        this.built.iso.goLive(arms);
+        return;
+      }
+      const live: Parameters<typeof this.built.iso.goLive>[0] = {
+        watches: prefix.watches,
+        timers: prefix.timers,
+        nextWatch: prefix.nextWatch,
+        nextTimer: prefix.nextTimer,
+        unread: prefix.unread,
+      };
+      if (prefix.consoleMode === "raw") live.ttyMode = "raw";
+      this.built.iso.goLive(live);
     };
+  }
+
+  /// The replay of a restore's `until` handed off (spec 16, *Restoring*):
+  /// seeded sources fast-forwarded past what it drew (once), the wake set
+  /// the prefix left in force, the ids it minted reserved, its time wakes
+  /// fixed again after an idle return, and — landed at a boundary — its
+  /// place in the transcript kept as the cursor a checkpoint here holds.
+  private forwarded = false;
+  private landedCursor: number | undefined;
+  private restoredCursor: number | undefined;
+
+  private forward(): void {
+    const replaying = this.built.replaying;
+    if (this.forwarded || replaying === undefined) return;
+    this.forwarded = true;
+    const profile = replaying.forwardSince();
+    this.built.sources?.fastForward(profile.entropyWords, profile.clockTicks);
+    // The first replayed line carried the checkpoint's pending advance:
+    // no later line carries it again.
+    if (replaying.consumedOperations() > (this.restoredCursor ?? 0)) {
+      this.built.sources?.takeUnrecordedNs();
+    }
+    const prefix = this.built.prefixArms;
+    if (prefix !== undefined) {
+      if (prefix.wake !== undefined) {
+        try {
+          this.turns.wake = prefix.wake === null ? undefined : parseWakeSet(prefix.wake as StoreValue);
+        } catch {
+          this.turns.wake = undefined;
+        }
+      }
+      this.built.iso.reserveIds(prefix.nextTimer, prefix.nextWatch);
+    }
+    if (this.driver.state.kind === "idle") this.built.iso.fixWake();
+    const split = this.driver.state.kind === "running" && this.driver.state.remainder !== undefined;
+    this.landedCursor = split ? undefined : replaying.consumedOperations();
   }
 
   /// Whether a restored Block may go live now (spec 16, *Restoring*, 4):
@@ -952,7 +1028,9 @@ export class Instance {
           await this.changed();
           continue;
         }
-        if (this.pendingLive !== undefined && this.mayGoLive()) {
+        // A Block replaying to its `until` goes live only from its handoff.
+        const replaying = this.driver.replayingNow();
+        if (this.pendingLive !== undefined && this.mayGoLive() && !replaying) {
           // A restored Block goes live (spec 16, *Restoring*, 4). Armed
           // while held, its timers are armed on the stopped clock and keep
           // their spans until the release.
@@ -960,7 +1038,9 @@ export class Instance {
           this.pendingLive = undefined;
           live();
         }
-        if (this.held()) {
+        // A held fork replays to its `until` all the same: replayed turns
+        // pass no gate (spec 16, *Restoring*).
+        if (this.held() && !replaying) {
           // Established at once: the wake set is disarmed, the clock stops.
           this.idle?.cancel();
           this.idle = undefined;
@@ -974,7 +1054,7 @@ export class Instance {
           await this.changed();
           continue;
         }
-        this.built.iso.thaw();
+        if (!this.held()) this.built.iso.thaw();
         // At each boundary of a running Block, one batch of observations
         // (spec 16, *One batch per boundary*): those pending as it begins.
         // What is posted meanwhile waits for the next boundary, after the
@@ -1063,6 +1143,8 @@ export class Instance {
     // was written meanwhile takes effect; a replayed turn is never
     // evaluated, its breakpoints waiting for the handoff.
     const hit = run?.live === true ? this.evaluate(result) : false;
+    // A live turn (a step included) leaves no point of the transcript.
+    if (run?.live === true) this.landedCursor = undefined;
     this.handedOff();
     // A breakpoint stopped an ordinary turn it trimmed: the turn owes its
     // rest, which runs at the release. A step owes none (spec 16, *A
@@ -1110,7 +1192,12 @@ export class Instance {
   /// passed are missed there (spec 16, *Under replay*).
   private handedOff(): void {
     const replaying = this.driver.replayingNow();
-    if (this.replayedLast && !replaying) this.settle();
+    if (this.replayedLast && !replaying) {
+      // A restore's `until` reached by its operation horizon (a unit's
+      // landing forwarded already, as it landed).
+      if (this.built.prefixArms !== undefined) this.forward();
+      this.settle();
+    }
     this.replayedLast = replaying;
   }
 
@@ -1791,6 +1878,12 @@ export class Instance {
     if (this.breakpoints.any()) part["breakpoints"] = this.breakpoints.capture(this.counters(true));
     const recording = this.built.recording;
     if (recording !== undefined) part["cursor"] = { operations: recording.operations };
+    // A fork landed at its `until` at a boundary, before any live turn:
+    // its cursor is the checkpoint's plus what it replayed, so a restore of
+    // this checkpoint can replay on (spec 16, *Restoring*).
+    else if (this.landedCursor !== undefined && !this.driver.replayingNow()) {
+      part["cursor"] = { operations: this.landedCursor };
+    }
     return part;
   }
 

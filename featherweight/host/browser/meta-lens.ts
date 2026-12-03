@@ -71,6 +71,14 @@ export interface Mount {
   /// Writes the mount itself says are sink writes (a management store's,
   /// on the writer's own instance; spec 16, *Sinks*), `rest` beneath it.
   sinkWrites?: (rest: string) => boolean;
+  /// Under a restore's `until`: whether a replayed write beneath the
+  /// mount was a sink write of the recording instance (spec 16, *Sinks*:
+  /// judged against the checkpoint's `instance`, never what holds a
+  /// handle id now). Such a write is no peer write.
+  replaySink?: (rest: string) => boolean;
+  /// Shown each operation a restore's replayed prefix made beneath the
+  /// mount (a resumable mount learns what it must reconcile).
+  replayed?: (rest: string, replayed: { op: "read"; found?: unknown } | { op: "write"; data: unknown; written?: string }) => void;
   /// Watches on the mount's paths (spec 09, and a wake set's, spec 16):
   /// wait on `rest` (beneath the prefix; `at` the namespace path) for
   /// watch `id`, its firing reaching the Block's mailbox as `{"$watch":
