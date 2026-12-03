@@ -19,6 +19,23 @@ lost to a plain `read`'s -9, another answered to `read_bytes` with status
 `bytes-rust-recorded.jsonl` and `udp-rust-recorded.jsonl`, and both hosts'
 recordings replay on both; `contract-probe.wat` pins the traps.
 
+A guest's manifest declares its serialization: `application/json`,
+`application/cbor` (StructFS CBOR v1, `cbor.ts`) or
+`application/vnd.structfs.value+json;version=1` (`value-json.ts`). The
+CBOR codec is a port of `structfs-serde-store`'s profile, byte for byte:
+shortest heads, map keys in UTF-8 byte order, every float as binary64,
+the native limits (16 MiB documents, depth 64, 65536 entries, 4 MiB
+strings, 8 MiB byte strings) and the native codec failure kinds.
+`test/fixtures/cbor-parity.json`, generated natively
+(`cargo test -p featherweight --test browser_cbor -- --ignored
+regenerate`), pins it: every value encodes to the native bytes and reads
+back re-encoding them, and every malformed document is refused with the
+native kind. The native runtime also speaks `application/x-flexbuffers`;
+this host does not, and refuses a manifest declaring it (or any other
+serialization it does not speak) as it is read, with a typed
+`invalid_argument` naming the ones it speaks (`SERIALIZATIONS`) — never
+reading the guest's bytes as JSON.
+
 Transcripts (`isotope/spec/12-determinism.md`) are supported in the
 same wire format the native runtime writes: a run recorded by `fw
 run --record` replays here, and a run recorded here replays there.
@@ -163,6 +180,7 @@ into a fresh directory and runs `tests/browser-host-consumer` against it (see
 |------|------|
 | `index.ts` | The package's public entry point: the supported API, re-exported from the modules below |
 | `structfs-host.ts` | The binding host: `instantiate(wasmBytes, store, {memoryCeiling})` → `{manifest, run}`; the `structfs` imports `read`, `write`, `read_bytes` and `write_bytes` (spec 11, *Byte payloads*); `manifest()` admits the guest's declared `memory.max` against the ceiling (4 GiB by default) and its initial memory, a typed `resource_limit` otherwise (spec 11; a browser cannot cap growth, so this is admission only); a `block_alloc` answering 0 traps the call (`GuestContractError`); validates guest paths (status -7) before any store sees them, as the native binding does; `canonicalText` (the canonical JSON rendering); malformed write payloads become `codec` failures delivered as the native diagnostic envelope |
+| `cbor.ts` | StructFS CBOR v1 (`application/cbor`): `encodeCbor`/`decodeCbor`, a byte-for-byte port of the native profile with its limits and failure kinds, pinned by `test/fixtures/cbor-parity.json` |
 | `errors.ts` | The typed error taxonomy (status, wire type, transcript label per kind), pinned to the native runtime's table by `test/fixtures/error-kinds.json` |
 | `hash.ts` | FNV-1a 64 and splitmix64 — the digest and entropy primitives both hosts share |
 | `iso-store.ts` | A minimal `/iso` surface answering as the native one does: mailbox, responses, `self`/`self/id`/`self/args`, env, stdio, logs, time, randomness, shutdown. A section it does not serve (`iso/net/...`), or a path off a fixed-shape section's `meta` templates (`iso/console/stderr`), is refused at routing (`no_route`; `proc`, never granted here, `permission_denied`) for reads, writes and watches; an open section (`env`, `timers`, `watches`) answers absent for a name it does not hold; unwritable `iso/` paths are refused; paths outside `iso/` are denied as unwired |

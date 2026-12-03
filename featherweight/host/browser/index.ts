@@ -27,6 +27,7 @@ export {
   instantiate,
   JsonFloat,
   RawJson,
+  SERIALIZATIONS,
   status,
   StoreError,
   type ErrorDetail,
@@ -39,6 +40,7 @@ export {
 } from "./structfs-host.ts";
 export { errorKinds, type ErrorKindRow } from "./errors.ts";
 export { decodeValueJson, encodeValueJson, VALUE_JSON } from "./value-json.ts";
+export { CBOR, decodeCbor, encodeCbor } from "./cbor.ts";
 export { encodeComponent, keyOf } from "./namecode.ts";
 
 // === One Block outside an instance: batch runs and turn-driven Blocks ===

@@ -25,7 +25,6 @@ import { NetClient } from "./net-client.ts";
 import type { NetRequest } from "./net-grant.ts";
 import type { LineFormat } from "./transcript.ts";
 import { type SessionEvent } from "./session.ts";
-import { VALUE_JSON } from "./value-json.ts";
 
 export interface WorkerInit {
   wasm: BufferSource;
@@ -196,13 +195,9 @@ onMessage(async (init) => {
     });
     built = block.built;
     const { iso, recording, replaying } = block.built;
+    // (A serialization this host does not speak was refused as the
+    // manifest was read: `codecFor`.)
     const manifest = block.manifest;
-    const serialization = manifest.serialization ?? "application/json";
-    if (serialization !== "application/json" && serialization !== VALUE_JSON) {
-      throw new Error(
-        `this host speaks application/json and ${VALUE_JSON}; the guest declares ${serialization}`,
-      );
-    }
     post({ type: "ready", manifest });
     const code = block.run();
     const exit: WorkerMessage = {

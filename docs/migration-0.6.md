@@ -245,6 +245,7 @@ stop losing those values to `-9`.
 | A checkpoint whose `providers` was not empty was refused at its restore | The network's state is restored when the Block wires the network import (`ManagementOptions.network`), in fw's envelope `{profile: "structfs.network", state}`; any other entry is refused |
 | The host was imported module by module from the checkout (`./manage.ts`, `./worker-host.ts`, …) | It is the npm package `featherweight-browser-host`: import from the package root (its `index.ts`), and start workers from `featherweight-browser-host/worker` and `/net-worker`. Modules and members it does not export (`ManagementStore.archive`, `instance`, `compile`, `compilations`) are internal. `RemoteNetwork` (and `serveNetwork`) moved from `net-worker.ts` to `net-remote.ts`, so importing them starts nothing; `net-worker.ts` is now only the network worker's entry |
 | `read iso/server` listed `requests` and `responses` | It lists `cancelled` and `observe` too, on both hosts |
+| A manifest declaring any serialization but Value JSON (`application/cbor`, `application/x-flexbuffers`, anything) was spoken to as plain JSON | `application/cbor` is spoken, byte-identical to the native codec; any other serialization this host does not speak (FlexBuffers included) is refused as the manifest is read, `invalid_argument`. Declare JSON, CBOR or Value JSON (`SERIALIZATIONS`) for a Block that runs here |
 
 ## Featherweight: WASI
 

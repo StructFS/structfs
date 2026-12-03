@@ -1,13 +1,16 @@
 // The core-wasm binding, hosted in strict TypeScript
 // (isotope/spec/11-core-wasm-binding.md).
 //
-// This is the whole host side of the Block ABI: two imports in the
+// This is the whole host side of the Block ABI (with the serializations a
+// manifest may declare: plain JSON, CBOR in cbor.ts, Value JSON in
+// value-json.ts): two imports in the
 // `structfs` module (and their byte-payload forms, `read_bytes` and
 // `write_bytes`), result delivery through the guest's `block_alloc`,
 // and the typed error taxonomy as negative status codes. No runtime
 // dependencies, no tooling — the compiled module runs in a browser or
 // in Node as-is, against the same guest binaries wasmtime runs.
 
+import { CBOR, decodeCbor, encodeCbor } from "./cbor.ts";
 import { decodeValueJsonBytes, encodeValueJsonBytes, VALUE_JSON } from "./value-json.ts";
 
 /** The spec 11 status codes: `OK`, `ABSENT`, and the typed errors. */
@@ -318,6 +321,57 @@ export function decodePayload(data: Uint8Array): StoreValue {
   return parsed;
 }
 
+/// The plain JSON serialization (`structfs-json/1`), a manifest's default.
+const PLAIN_JSON = "application/json";
+
+/// The FlexBuffers serialization, which the native runtime speaks and
+/// this host does not.
+const FLEXBUFFERS = "application/x-flexbuffers";
+
+/**
+ * The serializations a guest's manifest may declare in this host: plain
+ * JSON, StructFS CBOR v1 and StructFS Value JSON v1. The native runtime
+ * also speaks `application/x-flexbuffers`; this host refuses it at load.
+ */
+// (Spelled out, not `CBOR`/`VALUE_JSON`: those modules import this one,
+// so their bindings may not be initialized while this module evaluates.)
+export const SERIALIZATIONS: readonly string[] = [
+  PLAIN_JSON,
+  "application/cbor",
+  "application/vnd.structfs.value+json;version=1",
+];
+
+/// One serialization's codec, as the binding speaks it.
+interface WireCodec {
+  serialization: string;
+  encode(value: StoreValue): Uint8Array;
+  decode(bytes: Uint8Array): StoreValue;
+}
+
+/**
+ * The codec for a declared serialization, or a typed `invalid_argument`
+ * naming the ones this host speaks — never plain JSON in its place, which
+ * would answer the guest in a form it cannot read.
+ */
+export function codecFor(serialization: string): WireCodec {
+  switch (serialization) {
+    case PLAIN_JSON:
+      return { serialization, encode: (value) => encoder.encode(wireText(value)), decode: decodePayload };
+    case CBOR:
+      return { serialization, encode: encodeCbor, decode: decodeCbor };
+    case VALUE_JSON:
+      return { serialization, encode: (value) => encodeValueJsonBytes(value), decode: (bytes) => decodeValueJsonBytes(bytes) };
+    default: {
+      const native = serialization === FLEXBUFFERS ? " (the native runtime speaks it; this host does not)" : "";
+      throw new StoreError(
+        status.INVALID_ARGUMENT,
+        `unsupported serialization '${serialization}'${native}; this host speaks ${SERIALIZATIONS.join(", ")}`,
+        { kind: "invalid_argument" },
+      );
+    }
+  }
+}
+
 /// A high surrogate not followed by a low one, or a low one not preceded
 /// by a high one.
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
@@ -612,9 +666,10 @@ export async function instantiate(
 
   // The guest's declared serialization (spec 11), selected when its
   // manifest is read — as the native loader selects the codec before the
-  // store bridge exists: plain JSON, or the tagged Value JSON profile
-  // (which carries byte strings, so a networked guest can read `rx`).
-  let tagged = false;
+  // store bridge exists: plain JSON, StructFS CBOR v1, or the tagged
+  // Value JSON profile (the last two carry byte strings, so a networked
+  // guest can read `rx`).
+  let codec: WireCodec = codecFor(PLAIN_JSON);
   /// `value` in the declared serialization, status `ok`. For `read_bytes`
   /// (`fallback`), a value that serialization cannot carry (plain JSON and
   /// a byte string or a non-finite float: `unsupported_value`) crosses in
@@ -622,18 +677,21 @@ export async function instantiate(
   /// dropped for a codec error (spec 11, *Values the serialization cannot
   /// carry*); a plain `read` keeps v1's answer, the codec error.
   const answer = (value: StoreValue, ok: Status, fallback: boolean): [Uint8Array, Status] => {
-    if (tagged) return [encodeValueJsonBytes(value), ok];
     try {
-      return [encoder.encode(wireText(value)), ok];
+      return [codec.encode(value), ok];
     } catch (error) {
-      if (fallback && error instanceof StoreError && error.detail.codec?.kind === "unsupported_value") {
+      if (
+        fallback &&
+        codec.serialization !== VALUE_JSON &&
+        error instanceof StoreError &&
+        error.detail.codec?.kind === "unsupported_value"
+      ) {
         return [encodeValueJsonBytes(value), status.TAGGED];
       }
       throw error;
     }
   };
-  const payload = (data: Uint8Array): StoreValue =>
-    tagged ? decodeValueJsonBytes(data) : decodePayload(data);
+  const payload = (data: Uint8Array): StoreValue => codec.decode(data);
 
   // `read` answers in the declared serialization; `read_bytes` (`bytes`)
   // answers a byte string as its bytes and anything else in the declared
@@ -747,7 +805,9 @@ export async function instantiate(
     manifestSource = decoder.decode(guestBytes(ptr, len));
     const parsed = JSON.parse(manifestSource) as GuestManifest;
     admitDeclaredMemory(parsed, memoryCeiling, initialBytes);
-    tagged = parsed.serialization === VALUE_JSON;
+    // As natively, a manifest that names no serialization (or not as a
+    // string) speaks plain JSON; one this host does not speak is refused.
+    codec = codecFor(typeof parsed.serialization === "string" ? parsed.serialization : PLAIN_JSON);
     return parsed;
   };
   let manifestSource: string | undefined;

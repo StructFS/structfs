@@ -229,6 +229,17 @@
       }
     },
     {
+      "name": "cbor",
+      "kind": "table",
+      "pins": "Spec 11's application/cbor serialization: StructFS CBOR v1 (structfs-cbor/1) as the native codec writes and reads it, its refusals and limits, and a guest that declares it.",
+      "files": ["cbor-parity.json", "cbor-probe.wasm", "cbor-probe.wat"],
+      "format": "cbor-parity.json is a JSON map of two lists. encode: [value, cbor] pairs, the value as Value JSON v1 text and cbor the lowercase hex of the bytes the encoder writes for it; decoding those bytes reads the same value and re-encodes the same bytes. decode: [cbor, answer] pairs, answer {value, cbor} (what the decoder reads, as Value JSON v1 text, and its re-encoding) or {error: codec failure kind}. cbor-probe declares application/cbor; its exports write a CBOR map, a malformed document, and read the map back through read and read_bytes, each answering its import's status with the ret record at 1024.",
+      "checked_by": {
+        "native": "featherweight tests/browser_cbor.rs::the_cbor_fixture_is_current, the_cbor_probe_is_current",
+        "browser": "test/cbor.test.ts"
+      }
+    },
+    {
       "name": "class-records",
       "kind": "table",
       "pins": "Spec 12's class records (*Classes Declared by Stores*): pinned descriptors between operation lines, which operation counts skip.",
