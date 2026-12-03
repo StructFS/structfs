@@ -66,7 +66,10 @@ driven by `turn`, and its `run` is never called.
 - `turn(budget)` is the entry point of a turn-driven Block, called by the
   runtime in bounded turns in place of `run` (spec 16,
   `16-turns-and-checkpoints.md`, *Turns*); its manifest declares
-  `turn.unit`, and it may export `turn_stamp`.
+  `turn.unit`, and it may export `turn_stamp`. A Block that declares
+  several units (`turn.units`) exports each unit's counter, and
+  `turn_by(unit, budget)` and `turn_limit(unit, budget)` for budgets and
+  limits in them.
 
 ## The ret record
 

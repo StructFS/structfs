@@ -457,13 +457,15 @@ stands for operations, and every reader expands it. A turn-driven Block's
 transcript (spec 16) also holds `"turn"` and `"turned"` lines, which are
 operations, and an optional `"stamp"` on entries, turned lines and repeat
 lines (a run-driven Block that exports `turn_stamp` stamps its entries
-too). Under determinism, any operation line (an entry, a turn or a turned
+too). A Block that declares several units stamps with a map of them, and
+its turn lines may carry the budget's `"unit"` and `"limits"` (spec 16,
+*Turn lines*); a single-unit Block's lines keep the integer form. Under determinism, any operation line (an entry, a turn or a turned
 line) may carry `"advance_ns"`, the virtual time the Block's clock advanced
 since its previous line that no operation accounts for (spec 16, *Clock
 advances*); a replaying reader ignores it, and a seek adds it to the
 clock. Any Block's transcript opens with a `"compat"` record, which is not
-an operation, when its manifest declares a `replay_key` (spec 16, *The
-replay key*). A reader that predates these lines refuses the transcript
+an operation, when its manifest declares a `replay_key` or several units
+(spec 16, *The replay key*). A reader that predates these lines refuses the transcript
 or diverges at the line. A reader that predates `advance_ns` ignores the
 field, as it ignores any unknown field of a line it knows, so it replays
 such a transcript correctly but a seek through it lands with the clock
